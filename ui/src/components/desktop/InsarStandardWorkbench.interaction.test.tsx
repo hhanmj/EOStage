@@ -632,10 +632,13 @@ test("Switching SOP to SOP-01 or L2 engine to rust_local shows honest Planned st
       true,
     );
     assert.ok(view.getByTestId("insar-planned-engine-banner") !== null);
+    // [P1 #5] Only ONE primary switch-to-HyP3 button (inside right viewport, never duplicated in inspector).
+    assert.equal(view.queryByTestId("insar-switch-to-hyp3-btn"), null);
+    assert.ok(view.getByTestId("insar-viewport-switch-to-hyp3-btn") !== null);
   });
 
   // One-click switch back to HyP3 Cloud restores executable state
-  fireEvent.click(view.getByTestId("insar-switch-to-hyp3-btn"));
+  fireEvent.click(view.getByTestId("insar-viewport-switch-to-hyp3-btn"));
   await waitFor(() => {
     assert.equal(
       view.getByTestId("insar-l2-engine-pill").getAttribute("data-planned"),
@@ -725,6 +728,20 @@ test("Clicking an asset jumps to its producer node and syncs viewport; parameter
       assert.ok(view.getByTestId("insar-inspector-tab-params").textContent?.includes("1"));
     });
 
+    // [P1 #2] Parameterless node (post_process) must NOT claim global overrides or show reset button.
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-pipeline-overrides-badge") !== null);
+    });
+    fireEvent.click(view.getByTestId("insar-pipeline-node-post_process"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("insar-inspector-tab-params").textContent?.trim(), "参数");
+      assert.equal(view.queryByTestId("insar-reset-sop-defaults-btn"), null);
+    });
+    // Switch back to modify_network before resetting defaults
+    fireEvent.click(view.getByTestId("insar-pipeline-node-modify_network"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-reset-sop-defaults-btn") !== null);
+    });
     // Reset SOP defaults clears override and stale flags
     fireEvent.click(view.getByTestId("insar-reset-sop-defaults-btn"));
     await waitFor(() => {
@@ -778,6 +795,8 @@ test("Selecting two historical runs renders InsarRunCompareView with accurate pa
       assert.ok(metricsTable.includes("— / —"));
       assert.ok(metricsTable.includes("PASS"));
       assert.ok(metricsTable.includes("RISK"));
+      // [P1 #6] Narrow env pill groups status dots with compact count badge
+      assert.ok(view.getByTestId("insar-env-readiness-pill") !== null);
     });
   } finally {
     Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
@@ -1642,34 +1661,49 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       }),
     );
 
-    // [P2 #8] Linked workspace summary visible on L2 stack prepare even with no linked_manifest_id.
+    // [P1 #7] Linked workspace summary visible on L2 stack prepare with honest title (NOT "5 图层完备度").
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-pipeline-node-l2_stack_prepare") !== null);
     });
     fireEvent.click(view.getByTestId("insar-pipeline-node-l2_stack_prepare"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-viewport-linked-workspace-summary") !== null);
+      assert.ok(view.getByTestId("insar-viewport-stack").textContent?.includes("已关联 MintPy 工作区预览"));
+      assert.ok(!view.getByTestId("insar-viewport-stack").textContent?.includes("5 图层完备度"));
+      assert.ok(view.getByTestId("insar-viewport-ws-colorbar") !== null);
     });
 
-    // [P1 #4] Post-process QC tab renders 1-line verdict badge (only ONE InsarModeQualityCard in DOM!) + real velocity preview.
+    // [P1 #4] Post-process QC tab renders 1-line verdict badge (only ONE InsarModeQualityCard in DOM!),
+    // localized metric keys, middle-truncated verdict_id + copy button, NO duplicate AI buttons inside inspector,
+    // and real velocity preview + colorbar + thousands-separated pixel count.
     fireEvent.click(view.getByTestId("insar-pipeline-node-post_process"));
     fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-inspector-qc-verdict-badge") !== null);
       assert.equal(view.getAllByTestId("insar-mode-quality-card").length, 1);
       assert.ok(view.getByTestId("insar-viewport-velocity-preview-img") !== null);
+      assert.ok(view.getByTestId("insar-viewport-velocity-colorbar") !== null);
+      assert.ok(view.getByTestId("insar-viewport-velocity-preview").textContent?.includes("5,120"));
+      assert.ok(view.getByTestId("insar-copy-verdict-id-btn") !== null);
+      assert.equal(
+        view.getByTestId("insar-inspector-qc-panel").querySelectorAll('[data-testid="insar-assistant-trigger"]').length,
+        0,
+      );
       const dd = view.getByTestId("insar-inspector-qc-panel").querySelector("dd");
       assert.equal(dd?.getAttribute("title"), longVerdictId);
       assert.ok(dd?.className.includes("truncate"));
+      assert.ok(dd?.textContent?.includes("…"));
     });
 
-    // [P1 #5] Switching to SOP-01 (Planned L2) hides stale MintPy quality card and velocity preview.
+    // [P1 #5] Switching to SOP-01 (Planned L2) hides stale MintPy quality card, velocity preview, and stale logs.
     fireEvent.click(view.getByTestId("insar-sop-select"));
     fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-01/ })));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-viewport-planned-l2") !== null);
       assert.equal(view.queryByTestId("insar-mode-quality-card"), null);
       assert.equal(view.queryByTestId("insar-viewport-velocity-preview-img"), null);
+      assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("0 行"));
+      assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("本地 L2 引擎尚未运行"));
     });
 
     // [P2 #7] Live resize below 1024px collapses Asset Explorer automatically.

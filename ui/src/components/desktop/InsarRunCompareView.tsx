@@ -6,6 +6,7 @@ import {
   formatPipelineDuration,
   formatSanitizedDirDisplay,
 } from "@/lib/insarPipelineFormatting";
+import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
 import type { InsarProjectRunEntry } from "@/shell/api/insarProject";
 
 export interface InsarRunCompareViewProps {
@@ -17,8 +18,29 @@ function formatMaybeNumber(val: number | null | undefined, digits = 2): string {
   return typeof val === "number" && Number.isFinite(val) ? val.toFixed(digits) : "—";
 }
 
-function formatMaybeInt(val: number | null | undefined): string {
-  return typeof val === "number" && Number.isFinite(val) ? String(val) : "—";
+function formatMaybeInt(val: number | null | undefined, withGrouping = false): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  return withGrouping ? val.toLocaleString("en-US") : String(val);
+}
+
+function isPositiveFinite(val: number | null | undefined): val is number {
+  return typeof val === "number" && Number.isFinite(val) && val > 0;
+}
+
+function localizeRunState(state: string, t: ReturnType<typeof useI18n>["t"]): string {
+  switch (state.trim().toLowerCase()) {
+    case "completed":
+      return t("panels.insarProject.runStatusCompleted");
+    case "running":
+      return t("panels.insarProject.runStatusRunning");
+    case "failed":
+      return t("panels.insarProject.runStatusFailed");
+    case "cancelled":
+    case "canceled":
+      return t("panels.insarProject.runStatusCancelled");
+    default:
+      return state;
+  }
 }
 
 function formatParamValue(val: unknown): string {
@@ -100,8 +122,8 @@ export function InsarRunCompareView({
     },
     {
       label: t("panels.insarCompare.metricValidPixels"),
-      a: formatMaybeInt(runA.metrics.valid_sampled_pixels),
-      b: formatMaybeInt(runB.metrics.valid_sampled_pixels),
+      a: formatMaybeInt(runA.metrics.valid_sampled_pixels, true),
+      b: formatMaybeInt(runB.metrics.valid_sampled_pixels, true),
     },
     {
       label: t("panels.insarWorkbench.metricDurationTotal"),
@@ -115,6 +137,18 @@ export function InsarRunCompareView({
     },
   ];
 
+  const vabsA = runA.metrics.p98_abs_mm_yr;
+  const vabsB = runB.metrics.p98_abs_mm_yr;
+  const bothHaveColorbar = isPositiveFinite(vabsA) && isPositiveFinite(vabsB);
+  const sharedColorbar = bothHaveColorbar && Math.abs(vabsA - vabsB) < 0.01;
+  const colorbarScaleTag = bothHaveColorbar
+    ? t(
+        sharedColorbar
+          ? "panels.insarWorkbench.colorbarSharedScale"
+          : "panels.insarWorkbench.colorbarIndependentScale",
+      )
+    : undefined;
+
   const renderPreviewBox = (run: InsarProjectRunEntry, tag: string) => {
     // Strictly allow only backend-validated PNG data URLs under Tauri's CSP.
     const imgSrc = isSafePngDataUrl(run.preview_png_data_url)
@@ -126,18 +160,27 @@ export function InsarRunCompareView({
           <span className="font-semibold text-sp-text truncate">
             {tag}: <span className="font-mono">{run.run_id}</span>
           </span>
-          <span className="text-sp-text-muted shrink-0">{run.final_state}</span>
+          <span className="text-sp-text-muted shrink-0">
+            {localizeRunState(run.final_state, t)}
+          </span>
         </div>
         {imgSrc ? (
-          <img
-            src={imgSrc}
-            data-testid={`insar-run-compare-img-${run.run_id}`}
-            alt={run.run_id}
-            className={cn(
-              "w-full object-contain rounded-sp-sm border border-sp-line bg-sp-canvas",
-              previewLayout === "side_by_side" ? "max-h-[210px]" : "max-h-[260px]",
-            )}
-          />
+          <div className="space-y-2">
+            <img
+              src={imgSrc}
+              data-testid={`insar-run-compare-img-${run.run_id}`}
+              alt={run.run_id}
+              className={cn(
+                "w-full object-contain rounded-sp-sm border border-sp-line bg-sp-canvas",
+                previewLayout === "side_by_side" ? "max-h-[210px]" : "max-h-[260px]",
+              )}
+            />
+            <InsarVelocityColorbar
+              vabs={run.metrics.p98_abs_mm_yr}
+              scaleTag={colorbarScaleTag}
+              data-testid={`insar-run-compare-colorbar-${run.run_id}`}
+            />
+          </div>
         ) : (
           <div className="flex h-[180px] flex-col items-center justify-center gap-1 rounded-sp-sm border border-dashed border-sp-line bg-sp-canvas px-4 text-center text-xs text-sp-text-muted">
             <span>{t("panels.insarWorkbench.noPreviewAvailable")}</span>

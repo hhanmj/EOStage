@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
+  Copy,
   FolderOpen,
   Lock,
   RotateCcw,
@@ -13,7 +15,6 @@ import {
   formatPipelineDuration,
   formatSanitizedDirDisplay,
 } from "@/lib/insarPipelineFormatting";
-import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import type {
@@ -89,6 +90,52 @@ function statusLabelKey(status: StageQcStatus, isStale: boolean): MessageKey {
   }
 }
 
+const QC_METRIC_LABEL_KEYS: Record<string, MessageKey> = {
+  verdict_id: "panels.insarWorkbench.qcMetricVerdictId",
+  mode_quality_status: "panels.insarWorkbench.qcMetricQualityStatus",
+  base_mode: "panels.insarWorkbench.qcMetricBaseMode",
+  corrected_mode: "panels.insarWorkbench.qcMetricCorrectedMode",
+  stable_rms_no_median_mm: "panels.insarWorkbench.qcMetricStableRmsNo",
+  stable_rms_corrected_median_mm: "panels.insarWorkbench.qcMetricStableRmsCorrected",
+  dem_corr_no: "panels.insarWorkbench.qcMetricDemCorrNo",
+  dem_corr_corrected: "panels.insarWorkbench.qcMetricDemCorrCorrected",
+  valid_retention_ratio: "panels.insarWorkbench.qcMetricValidRetention",
+  pair_count: "panels.insarWorkbench.qcMetricPairCount",
+  epoch_count: "panels.insarWorkbench.qcMetricEpochCount",
+  min_mm_yr: "panels.insarWorkbench.qcMetricMinMmYr",
+  max_mm_yr: "panels.insarWorkbench.qcMetricMaxMmYr",
+  mean_mm_yr: "panels.insarWorkbench.qcMetricMeanMmYr",
+  p98_abs_mm_yr: "panels.insarWorkbench.qcMetricP98AbsMmYr",
+  valid_sampled_pixels: "panels.insarWorkbench.qcMetricValidPixels",
+  duration_ms_total: "panels.insarWorkbench.qcMetricDurationTotal",
+};
+
+function middleTruncateId(raw: string, head = 6, tail = 6): string {
+  if (raw.length <= head + tail + 3) return raw;
+  return `${raw.slice(0, head)}…${raw.slice(-tail)}`;
+}
+
+function formatQcMetricValue(key: string, value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (key === "valid_retention_ratio" && typeof value === "number" && Number.isFinite(value)) {
+    const pct = value <= 1 ? value * 100 : value;
+    return `${pct.toFixed(1)}%`;
+  }
+  if (key === "valid_sampled_pixels" && typeof value === "number" && Number.isFinite(value)) {
+    return value.toLocaleString("en-US");
+  }
+  if (key === "duration_ms_total" && typeof value === "number" && Number.isFinite(value)) {
+    return formatPipelineDuration(value);
+  }
+  if (key === "verdict_id") {
+    return middleTruncateId(String(value));
+  }
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? value.toLocaleString("en-US") : value.toFixed(3);
+  }
+  return String(value);
+}
+
 /**
  * Single-focus 3-tab inspector pane (Params | Inputs & Cache | QC Gate).
  * Renders ONLY the selected node's parameters with honest lock/default/modified
@@ -104,11 +151,11 @@ export function InsarNodeInspector({
   effectiveParams,
   onUpdateParam,
   onResetSopDefaults,
-  onSwitchToHyp3Cloud,
+  onSwitchToHyp3Cloud: _onSwitchToHyp3Cloud,
   onOpenClassicStep,
   onOpenEvidenceDir,
-  onDiagnoseError,
-  onInterpretResults,
+  onDiagnoseError: _onDiagnoseError,
+  onInterpretResults: _onInterpretResults,
   modeQuality = null,
   availableStacks = [],
   linkedManifestId = null,
@@ -122,10 +169,19 @@ export function InsarNodeInspector({
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
   const [workspaceDraft, setWorkspaceDraft] = useState<string>(linkedWorkspaceDir ?? "");
+  const [copiedVerdictId, setCopiedVerdictId] = useState(false);
 
   useEffect(() => {
     setWorkspaceDraft(linkedWorkspaceDir ?? "");
   }, [linkedWorkspaceDir]);
+
+  const handleCopyVerdictId = (rawId: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(rawId).catch(() => undefined);
+    }
+    setCopiedVerdictId(true);
+    window.setTimeout(() => setCopiedVerdictId(false), 1600);
+  };
 
   if (!recipe || !node) {
     return (
@@ -141,11 +197,21 @@ export function InsarNodeInspector({
   const isPlanned =
     activeL2Engine === "rust_local" || recipe.engine_support_state === "planned_l2";
   const status: StageQcStatus = qcReport?.status ?? (isPlanned ? "planned" : "pending");
-  const totalOverridesCount = Object.keys(paramOverrides).length;
 
   const isParamModified = (key: string): boolean =>
     Object.prototype.hasOwnProperty.call(paramOverrides, key);
   const isParamLocked = (key: string): boolean => node.locked_params.includes(key);
+
+  // [P1 #2] Attribute overrides strictly to THIS node's editable parameters.
+  const nodeEditableKeys = new Set(
+    (node.affected_param_keys.length > 0
+      ? node.affected_param_keys
+      : Object.keys(node.default_params)
+    ).filter((k) => !isParamLocked(k)),
+  );
+  const nodeOverridesCount = Object.keys(paramOverrides).filter((k) =>
+    nodeEditableKeys.has(k),
+  ).length;
 
   const paramBadge = (key: string) => {
     if (isParamLocked(key)) {
@@ -366,22 +432,19 @@ export function InsarNodeInspector({
       return (
         <div
           data-testid="insar-planned-engine-banner"
-          className="rounded-sp-sm border border-dashed border-sp-text-muted/50 bg-sp-card p-3 space-y-2 text-xs"
+          className="space-y-2 border-b border-sp-divider pb-3 text-xs"
         >
-          <div className="font-semibold text-sp-text">
-            {t("panels.insarWorkbench.plannedEngineTitle")}
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sp-text-muted">
+              {t("panels.insarWorkbench.engineStateLabel")}
+            </span>
+            <span className="inline-flex items-center rounded-sp-sm border border-dashed border-sp-text-muted/50 bg-sp-card px-2 py-0.5 font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.engineStatePlannedRust")}
+            </span>
           </div>
           <p className="text-sp-text-secondary leading-relaxed">
-            {t("panels.insarWorkbench.plannedEngineNotice")}
+            {t(recipe.description_key as MessageKey)}
           </p>
-          <button
-            type="button"
-            data-testid="insar-switch-to-hyp3-btn"
-            onClick={onSwitchToHyp3Cloud}
-            className="eo-settings-btn-primary h-7 px-3 text-xs"
-          >
-            {t("panels.insarWorkbench.switchToHyp3Btn")}
-          </button>
         </div>
       );
     }
@@ -458,46 +521,50 @@ export function InsarNodeInspector({
               </div>
             </div>
           )}
-          <div className="flex flex-wrap gap-1.5">
+          {(onVerifyBoundStack || onPrepareBoundWorkspace) && linkedManifestId && (
+            <div className="flex flex-wrap gap-2">
+              {onVerifyBoundStack && (
+                <button
+                  type="button"
+                  data-testid="insar-node-verify-stack-btn"
+                  onClick={onVerifyBoundStack}
+                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+                >
+                  {t("panels.insarWorkbench.verifyStackBtn")}
+                </button>
+              )}
+              {onPrepareBoundWorkspace && (
+                <button
+                  type="button"
+                  data-testid="insar-node-prepare-ws-btn"
+                  onClick={onPrepareBoundWorkspace}
+                  className="eo-settings-btn-primary h-7 px-2.5 text-xs"
+                >
+                  {t("panels.insarWorkbench.prepareWorkspaceBtn")}
+                </button>
+              )}
+            </div>
+          )}
+          <div className={cn(onImportLocalDir ? "grid grid-cols-2 gap-2" : "block")}>
             {onImportLocalDir && (
               <button
                 type="button"
                 data-testid="insar-node-import-local-btn"
                 onClick={onImportLocalDir}
-                className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+                className="eo-settings-btn-secondary h-8 w-full justify-center px-2.5 text-xs whitespace-nowrap"
               >
                 {t("panels.insarWorkbench.importLocalDirBtn")}
               </button>
             )}
-            {onVerifyBoundStack && linkedManifestId && (
-              <button
-                type="button"
-                data-testid="insar-node-verify-stack-btn"
-                onClick={onVerifyBoundStack}
-                className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
-              >
-                {t("panels.insarWorkbench.verifyStackBtn")}
-              </button>
-            )}
-            {onPrepareBoundWorkspace && linkedManifestId && (
-              <button
-                type="button"
-                data-testid="insar-node-prepare-ws-btn"
-                onClick={onPrepareBoundWorkspace}
-                className="eo-settings-btn-primary h-7 px-2.5 text-xs"
-              >
-                {t("panels.insarWorkbench.prepareWorkspaceBtn")}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => onOpenClassicStep("03")}
+              className="eo-settings-btn-secondary h-8 w-full justify-between px-2.5 text-xs whitespace-nowrap"
+            >
+              <span className="truncate">{t("panels.insarWorkbench.openDetailStepBtn")}</span>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => onOpenClassicStep("03")}
-            className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
-          >
-            <span>{t("panels.insarWorkbench.openDetailStepBtn")}</span>
-            <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
         </div>
       );
     }
@@ -562,9 +629,9 @@ export function InsarNodeInspector({
                 : "border-b-transparent text-sp-text-secondary hover:text-sp-text",
             )}
           >
-            {totalOverridesCount > 0
+            {nodeOverridesCount > 0
               ? t("panels.insarWorkbench.tabParamsOverrides", {
-                  count: String(totalOverridesCount),
+                  count: String(nodeOverridesCount),
                 })
               : t("panels.insarWorkbench.tabParams")}
           </button>
@@ -615,7 +682,7 @@ export function InsarNodeInspector({
               </p>
             )}
 
-            {totalOverridesCount > 0 && !isPlanned && (
+            {nodeOverridesCount > 0 && !isPlanned && (
               <button
                 type="button"
                 data-testid="insar-reset-sop-defaults-btn"
@@ -731,12 +798,6 @@ export function InsarNodeInspector({
                   >
                     {modeQuality.status}
                   </span>
-                  {onInterpretResults && (
-                    <InsarAssistantTrigger
-                      scenario="interpret_result"
-                      onTrigger={onInterpretResults}
-                    />
-                  )}
                 </div>
               </div>
             )}
@@ -770,40 +831,71 @@ export function InsarNodeInspector({
             )}
 
             {qcReport && Object.keys(qcReport.metrics).length > 0 ? (
-              <dl className="divide-y divide-sp-divider/60 tabular-nums">
-                {Object.entries(qcReport.metrics).map(([k, v]) => {
-                  const formatted =
-                    typeof v === "number"
-                      ? Number.isInteger(v)
-                        ? String(v)
-                        : v.toFixed(3)
-                      : String(v ?? "—");
-                  return (
-                    <div key={k} className="flex items-center justify-between gap-3 py-1.5 min-w-0">
-                      <dt className="font-mono text-sp-text-muted shrink-0 whitespace-nowrap">
-                        {k}
-                      </dt>
-                      <dd
-                        title={formatted}
-                        className="font-mono text-sp-text text-right min-w-0 flex-1 truncate"
+              <div className="space-y-3">
+                <dl className="divide-y divide-sp-divider/60 tabular-nums">
+                  {Object.entries(qcReport.metrics).map(([k, v]) => {
+                    const labelKey = QC_METRIC_LABEL_KEYS[k];
+                    const label = labelKey ? t(labelKey) : k;
+                    const rawString = v === null || v === undefined ? "—" : String(v);
+                    const formatted = formatQcMetricValue(k, v);
+                    const isVerdictId = k === "verdict_id" && v !== null && v !== undefined;
+                    return (
+                      <div
+                        key={k}
+                        data-testid={`insar-qc-metric-${k}`}
+                        className="flex items-center justify-between gap-3 py-1.5 min-w-0"
                       >
-                        {formatted}
-                      </dd>
-                    </div>
-                  );
-                })}
-              </dl>
+                        <dt className="text-sp-text-muted shrink-0 whitespace-nowrap">
+                          {label}
+                        </dt>
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1 justify-end">
+                          <dd
+                            title={rawString}
+                            className="font-mono text-sp-text text-right min-w-0 truncate"
+                          >
+                            {formatted}
+                          </dd>
+                          {isVerdictId && (
+                            <button
+                              type="button"
+                              data-testid="insar-copy-verdict-id-btn"
+                              onClick={() => handleCopyVerdictId(rawString)}
+                              aria-label={
+                                copiedVerdictId
+                                  ? t("panels.insarWorkbench.copiedVerdictId")
+                                  : t("panels.insarWorkbench.copyVerdictId")
+                              }
+                              title={
+                                copiedVerdictId
+                                  ? t("panels.insarWorkbench.copiedVerdictId")
+                                  : t("panels.insarWorkbench.copyVerdictId")
+                              }
+                              className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+                            >
+                              {copiedVerdictId ? (
+                                <Check className="h-3.5 w-3.5 text-sp-success-text" strokeWidth={2} />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </dl>
+
+                <details className="border-t border-sp-divider/60 pt-2">
+                  <summary className="cursor-pointer select-none text-xs text-sp-text-muted hover:text-sp-text-secondary">
+                    {t("panels.insarWorkbench.rawMetricKeysToggle")}
+                  </summary>
+                  <pre className="mt-2 max-h-40 overflow-auto rounded-sp-sm bg-sp-card p-2 font-mono text-xs text-sp-text-secondary whitespace-pre-wrap break-all">
+                    {JSON.stringify(qcReport.metrics, null, 2)}
+                  </pre>
+                </details>
+              </div>
             ) : (
               <p className="text-sp-text-muted">{t("panels.insarWorkbench.noQcMetricsYet")}</p>
-            )}
-
-            {onDiagnoseError && (qcReport?.blocking_error || (qcReport?.warnings.length ?? 0) > 0) && (
-              <InsarAssistantTrigger
-                scenario="pipeline_error"
-                onTrigger={() =>
-                  onDiagnoseError(qcReport?.blocking_error ?? qcReport?.warnings[0] ?? null)
-                }
-              />
             )}
           </div>
         )}

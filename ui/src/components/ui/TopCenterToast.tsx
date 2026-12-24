@@ -114,7 +114,7 @@ export function TopCenterToastHost() {
       data-testid="top-center-toast-host"
       aria-live="polite"
       aria-atomic="false"
-      className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[2600] flex flex-col items-center gap-1.5 pointer-events-none"
+      className="fixed top-14 right-4 z-[2600] flex flex-col items-end gap-1.5 pointer-events-none"
     >
       {toasts.map((toast) => (
         <div
@@ -124,7 +124,7 @@ export function TopCenterToastHost() {
             toast.exiting ? "grid-rows-[0fr] opacity-0" : "grid-rows-[1fr] opacity-100"
           )}
         >
-          <div className={cn("min-h-0 flex justify-center", toast.exiting && "overflow-hidden")}>
+          <div className={cn("min-h-0 flex justify-end", toast.exiting && "overflow-hidden")}>
             <div
               role="status"
               data-testid="top-center-toast"

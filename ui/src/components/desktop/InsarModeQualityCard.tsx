@@ -101,6 +101,12 @@ function formatNumber(value: number | null | undefined, digits = 2): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(digits) : "—";
 }
 
+function formatPixelCount(value: number | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toLocaleString("en-US")
+    : "—";
+}
+
 function formatPercent(value: number | null | undefined): string {
   return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
 }
@@ -233,7 +239,7 @@ export function InsarModeQualityCard({
               {t("panels.hyp3.inversionModeQualityValid")}
             </dt>
             <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
-              {valid?.no ?? "—"} → {valid?.corrected ?? "—"} ({formatPercent(valid?.retention_ratio)})
+              {formatPixelCount(valid?.no)} → {formatPixelCount(valid?.corrected)} ({formatPercent(valid?.retention_ratio)})
             </dd>
           </div>
         </dl>
@@ -334,7 +340,7 @@ export function InsarModeQualityCard({
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualityValid")}</dt>
           <dd className="whitespace-nowrap font-mono text-sp-text">
-            {valid?.no ?? "—"} → {valid?.corrected ?? "—"} ({formatPercent(valid?.retention_ratio)})
+            {formatPixelCount(valid?.no)} → {formatPixelCount(valid?.corrected)} ({formatPercent(valid?.retention_ratio)})
           </dd>
         </div>
       </dl>

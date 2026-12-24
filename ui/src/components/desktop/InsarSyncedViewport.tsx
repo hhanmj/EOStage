@@ -13,6 +13,7 @@ import { InsarBaselineNetworkChart } from "./InsarBaselineNetworkChart";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarLogDrawer } from "./InsarLogDrawer";
 import { InsarRunCompareView } from "./InsarRunCompareView";
+import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
 import type { SceneRow } from "@/lib/bridge";
 import type { Hyp3TrackedJob } from "@/shell/api/hyp3";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
@@ -64,6 +65,7 @@ export interface InsarSyncedViewportProps {
   overviewStats?: InsarViewportVelocityStats | null;
   logs: readonly string[];
   logsByStep?: ReadonlyArray<{ step: string; line: string }>;
+  logEmptyLabel?: string;
   workspaceDir: string | null;
   onOpenClassicStep: (step: "01" | "02" | "03" | "04" | "05") => void;
   onInterpretResults?: () => void;
@@ -96,6 +98,7 @@ export function InsarSyncedViewport({
   overviewStats = null,
   logs,
   logsByStep,
+  logEmptyLabel,
   workspaceDir,
   onOpenClassicStep,
   onInterpretResults,
@@ -242,11 +245,15 @@ export function InsarSyncedViewport({
       return (
         <div
           data-testid="insar-viewport-stack"
-          className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 bg-sp-surface"
+          className="flex-1 min-h-0 overflow-y-auto p-4 pb-6 space-y-4 bg-sp-surface"
         >
           <div className="flex items-center justify-between gap-2 border-b border-sp-divider pb-2">
             <h3 className="text-sm font-semibold text-sp-text">
-              {linkedStack ? linkedStack.name : t("panels.insarWorkbench.layerCompletenessLabel")}
+              {linkedStack
+                ? linkedStack.name
+                : effectiveWorkspace
+                  ? t("panels.insarWorkbench.linkedWorkspacePreviewTitle")
+                  : t("panels.insarWorkbench.layerCompletenessLabel")}
             </h3>
             <button
               type="button"
@@ -325,18 +332,24 @@ export function InsarSyncedViewport({
                 </span>
               </div>
               {velocityPreviewSrc && (
-                <img
-                  src={velocityPreviewSrc}
-                  data-testid="insar-viewport-ws-preview-img"
-                  alt={t("panels.hyp3.inversionResultTitle")}
-                  className="w-full max-h-[300px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
-                />
+                <div className="space-y-2">
+                  <img
+                    src={velocityPreviewSrc}
+                    data-testid="insar-viewport-ws-preview-img"
+                    alt={t("panels.hyp3.inversionResultTitle")}
+                    className="w-full max-h-[300px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
+                  />
+                  <InsarVelocityColorbar
+                    vabs={effectiveStats?.p98_abs_mm_yr}
+                    data-testid="insar-viewport-ws-colorbar"
+                  />
+                </div>
               )}
               <p
-                data-testid="insar-viewport-unbound-stack-hint"
+                data-testid="insar-viewport-linked-ws-hint"
                 className="text-xs text-sp-text-muted"
               >
-                {t("panels.insarWorkbench.unboundStackHint")}
+                {t("panels.insarWorkbench.linkedWorkspaceRebindHint")}
               </p>
             </div>
           ) : (
@@ -355,7 +368,7 @@ export function InsarSyncedViewport({
     return (
       <div
         data-testid="insar-viewport-inversion"
-        className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 bg-sp-surface"
+        className="flex-1 min-h-0 overflow-y-auto p-4 pb-6 space-y-4 bg-sp-surface"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-divider pb-2">
           <div className="space-y-0.5 min-w-0">
@@ -406,6 +419,10 @@ export function InsarSyncedViewport({
               alt={t("panels.hyp3.inversionResultTitle")}
               className="w-full max-h-[380px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
             />
+            <InsarVelocityColorbar
+              vabs={effectiveStats?.p98_abs_mm_yr}
+              data-testid="insar-viewport-velocity-colorbar"
+            />
             {effectiveStats && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-xs tabular-nums">
                 <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">
@@ -432,7 +449,7 @@ export function InsarSyncedViewport({
                   </div>
                   <div className="font-mono font-medium text-sp-text">
                     {typeof effectiveStats.valid_sampled_pixels === "number"
-                      ? String(effectiveStats.valid_sampled_pixels)
+                      ? effectiveStats.valid_sampled_pixels.toLocaleString("en-US")
                       : "—"}
                   </div>
                 </div>
@@ -477,6 +494,7 @@ export function InsarSyncedViewport({
       <InsarLogDrawer
         logs={logs}
         logsByStep={logsByStep}
+        emptyLabel={logEmptyLabel}
         workspaceDir={workspaceDir}
         selectedStageKey={activeNodeId ?? "workspace_prepare"}
       />

@@ -10,6 +10,7 @@ export interface InsarLogDrawerProps {
   logsByStep?: ReadonlyArray<{ step: string; line: string }>;
   workspaceDir: string | null;
   selectedStageKey: string;
+  emptyLabel?: string;
 }
 
 export function InsarLogDrawer({
@@ -17,6 +18,7 @@ export function InsarLogDrawer({
   logsByStep,
   workspaceDir,
   selectedStageKey,
+  emptyLabel,
 }: InsarLogDrawerProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -66,7 +68,7 @@ export function InsarLogDrawer({
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <Terminal className="h-3.5 w-3.5 text-sp-text-muted shrink-0" strokeWidth={1.75} />
           <span className="font-mono text-xs text-sp-text-secondary truncate min-w-0 flex-1">
-            {latest ? latest.text : t("panels.hyp3.pipelineLogsEmpty")}
+            {latest ? latest.text : (emptyLabel ?? t("panels.hyp3.pipelineLogsEmpty"))}
           </span>
           {latest?.utmNote && (
             <span className="hidden sm:inline-block rounded-sp-sm bg-sp-warning-bg px-1.5 py-0 text-xs text-sp-warning-text shrink-0 whitespace-nowrap">
@@ -142,8 +144,8 @@ export function InsarLogDrawer({
           {visibleLogs.length === 0 ? (
             <div data-testid="insar-log-drawer-empty" className="text-sp-text-muted">
               {filterMode === "stage"
-                ? t("panels.hyp3.pipelineLogsEmptyForStage")
-                : t("panels.hyp3.pipelineLogsEmpty")}
+                ? (emptyLabel ?? t("panels.hyp3.pipelineLogsEmptyForStage"))
+                : (emptyLabel ?? t("panels.hyp3.pipelineLogsEmpty"))}
             </div>
           ) : (
             visibleLogs.map((entry, idx) => (

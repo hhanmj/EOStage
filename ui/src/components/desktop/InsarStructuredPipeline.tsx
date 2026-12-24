@@ -20,6 +20,20 @@ import type {
   StageQcStatus,
 } from "@/shell/api/insarProject";
 
+const NODE_SHORT_LABEL_KEYS: Record<string, MessageKey> = {
+  l1_scene_pairing: "panels.insarPipeline.nodeScenePairing",
+  l2_hyp3_cloud_jobs: "panels.insarPipeline.shortHyp3Jobs",
+  l1_external_import: "panels.insarPipeline.shortExternalImport",
+  l2_stack_prepare: "panels.hyp3.pipelineShortWorkspacePrepare",
+  load_data: "panels.hyp3.pipelineShortLoadData",
+  modify_network: "panels.hyp3.pipelineShortModifyNetwork",
+  reference_point: "panels.hyp3.pipelineShortReferencePoint",
+  correct_unwrap_error: "panels.hyp3.pipelineShortUnwrapError",
+  invert_network: "panels.hyp3.pipelineShortInvertNetwork",
+  correct_troposphere: "panels.hyp3.pipelineShortCorrectTroposphere",
+  post_process: "panels.hyp3.pipelineShortPostProcess",
+};
+
 export interface InsarStructuredPipelineProps {
   recipe: InsarSopRecipe | null;
   activeL2Engine: InsarL2EngineKind | null;
@@ -32,6 +46,7 @@ export interface InsarStructuredPipelineProps {
   onRunPipeline: () => void;
   onCancelPipeline: () => void;
   canRunPipeline: boolean;
+  totalOverridesCount?: number;
 }
 
 function statusLabelKey(status: StageQcStatus, isStale: boolean): MessageKey {
@@ -100,6 +115,7 @@ export function InsarStructuredPipeline({
   onRunPipeline,
   onCancelPipeline,
   canRunPipeline,
+  totalOverridesCount = 0,
 }: InsarStructuredPipelineProps) {
   const { t } = useI18n();
 
@@ -174,6 +190,18 @@ export function InsarStructuredPipeline({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {totalOverridesCount > 0 && !isPlannedEngine && (
+            <span
+              data-testid="insar-pipeline-overrides-badge"
+              className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-warning-bg px-2 py-0.5 text-xs font-medium text-sp-warning-text tabular-nums whitespace-nowrap"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-sp-warning-text" aria-hidden="true" />
+              {t("panels.insarWorkbench.projectOverridesBadge", {
+                count: String(totalOverridesCount),
+              })}
+            </span>
+          )}
+
           <span
             data-testid="insar-pipeline-overall-qc"
             data-status={overallQcStatus}
@@ -249,9 +277,10 @@ export function InsarStructuredPipeline({
               data-layer={node.layer}
               data-status={rawStatus}
               data-stale={isStale ? "true" : "false"}
+              title={t(node.label_key as MessageKey)}
               onClick={() => onSelectNode(node.node_id)}
               className={cn(
-                "group flex-1 min-w-[110px] px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-sp-accent",
+                "group flex-1 min-w-[96px] px-2 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-sp-text/30",
                 isDashedPlanned
                   ? cn(
                       "rounded-sp-sm border border-dashed",
@@ -274,11 +303,11 @@ export function InsarStructuredPipeline({
                 isMuted && !isSelected && "opacity-70",
               )}
             >
-              {/* Row 1: Icon + short localized node name ONLY */}
+              {/* Row 1: Icon + concise localized node name ONLY */}
               <div className="flex items-center gap-1.5 min-w-0">
                 {renderNodeIcon(rawStatus, isStale)}
                 <span className="text-xs font-semibold text-sp-text truncate">
-                  {t(node.label_key as MessageKey)}
+                  {t(NODE_SHORT_LABEL_KEYS[node.node_id] ?? (node.label_key as MessageKey))}
                 </span>
               </div>
 

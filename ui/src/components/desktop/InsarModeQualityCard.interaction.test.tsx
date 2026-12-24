@@ -149,7 +149,7 @@ test("quality card preserves PASS and FAIL semantics and hides when not evaluate
   }));
   try {
     assert.equal(fail.getByTestId("insar-mode-quality-card").getAttribute("data-status"), "FAIL");
-    assert.match(fail.getByTestId("insar-mode-quality-card").textContent ?? "", /1000 → 100 \(10\.0%\)/);
+    assert.match(fail.getByTestId("insar-mode-quality-card").textContent ?? "", /1,000 → 100 \(10\.0%\)/);
   } finally {
     fail.unmount();
   }

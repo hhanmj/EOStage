@@ -54,6 +54,58 @@ const BUCKET_LABEL_KEYS: Record<string, MessageKey> = {
   "04_inversion_runs": "panels.insarProject.bucketInversionRuns",
 };
 
+function localizeAssetDisplay(
+  item: InsarAssetNode,
+  t: ReturnType<typeof useI18n>["t"],
+): { title: string; subtitle: string | null; statusBadge: string | null } {
+  const statusMap: Record<string, MessageKey> = {
+    completed: "panels.insarProject.runStatusCompleted",
+    running: "panels.insarProject.runStatusRunning",
+    failed: "panels.insarProject.runStatusFailed",
+    cancelled: "panels.insarProject.runStatusCancelled",
+    canceled: "panels.insarProject.runStatusCancelled",
+  };
+  const qcMap: Record<string, MessageKey> = {
+    PASS: "panels.insarProject.qualityStatusPass",
+    RISK: "panels.insarProject.qualityStatusRisk",
+    FAIL: "panels.insarProject.qualityStatusFail",
+    WARN: "panels.insarProject.qualityStatusWarn",
+  };
+
+  if (item.label === "linked_mintpy_workspace") {
+    return {
+      title: t("panels.insarProject.linkedWorkspaceLabel"),
+      subtitle:
+        item.metadata_hint === "linked_reference"
+          ? t("panels.insarProject.linkedReferenceHint")
+          : item.metadata_hint ?? null,
+      statusBadge: null,
+    };
+  }
+
+  const runMatch = /^(.+?)\s*\[([a-zA-Z_]+)\]$/.exec(item.label);
+  if (runMatch && statusMap[runMatch[2].toLowerCase()]) {
+    const localizedQc =
+      item.metadata_hint && qcMap[item.metadata_hint.toUpperCase()]
+        ? t(qcMap[item.metadata_hint.toUpperCase()])
+        : item.metadata_hint ?? null;
+    return {
+      title: runMatch[1],
+      subtitle: localizedQc,
+      statusBadge: t(statusMap[runMatch[2].toLowerCase()]),
+    };
+  }
+
+  const localizedHint =
+    item.metadata_hint === "linked_reference"
+      ? t("panels.insarProject.linkedReferenceHint")
+      : item.metadata_hint && qcMap[item.metadata_hint.toUpperCase()]
+        ? t(qcMap[item.metadata_hint.toUpperCase()])
+        : item.metadata_hint ?? null;
+
+  return { title: item.label, subtitle: localizedHint, statusBadge: null };
+}
+
 function bucketEmptyLabel(bucket: InsarAssetBucket, t: ReturnType<typeof useI18n>["t"]): string {
   switch (bucket.empty_reason) {
     case "no_local_rslc":
@@ -319,12 +371,26 @@ export function InsarAssetExplorer({
                                 !item.exists_on_disk && "opacity-60",
                               )}
                             >
-                              <div className="truncate">{item.label}</div>
-                              {item.metadata_hint && (
-                                <div className="truncate font-mono text-xs text-sp-text-muted">
-                                  {item.metadata_hint}
-                                </div>
-                              )}
+                              {(() => {
+                                const display = localizeAssetDisplay(item, t);
+                                return (
+                                  <>
+                                    <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                      <span className="truncate min-w-0">{display.title}</span>
+                                      {display.statusBadge && (
+                                        <span className="rounded-sp-sm bg-sp-surface border border-sp-line px-1.5 py-0 text-xs font-normal text-sp-text-secondary shrink-0 whitespace-nowrap">
+                                          {display.statusBadge}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {display.subtitle && (
+                                      <div className="truncate text-xs text-sp-text-muted">
+                                        {display.subtitle}
+                                      </div>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </button>
                           </div>
                         );

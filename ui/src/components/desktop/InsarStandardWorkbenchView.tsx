@@ -525,12 +525,16 @@ export function InsarStandardWorkbenchView({
     hasBoundSource &&
     pipelineState !== "running";
 
-  const isCurrentNodePlanned = Boolean(
-    activeNode &&
-      (inspection?.manifest.active_l2_engine === "rust_local" ||
-        activeRecipe?.engine_support_state === "planned_l2" ||
-        activeQcReport?.status === "planned"),
+  const isPlannedEngine = Boolean(
+    inspection?.manifest.active_l2_engine === "rust_local" ||
+      activeRecipe?.engine_support_state === "planned_l2",
   );
+
+  const isCurrentNodePlanned = Boolean(
+    activeNode && (isPlannedEngine || activeQcReport?.status === "planned"),
+  );
+
+  const totalOverridesCount = Object.keys(inspection?.manifest.param_overrides ?? {}).length;
 
   return (
     <div
@@ -591,6 +595,7 @@ export function InsarStandardWorkbenchView({
           );
         }}
         canRunPipeline={canRunCurrentPipeline}
+        totalOverridesCount={totalOverridesCount}
       />
 
       {/* Compact <1080px Inspector | Viewport Switch */}
@@ -712,9 +717,12 @@ export function InsarStandardWorkbenchView({
             resultMeta={resultMeta}
             overviewPreviewDataUrl={overviewPreviewDataUrl}
             overviewStats={overviewStats}
-            logs={logsTail}
-            logsByStep={logsByStep}
-            workspaceDir={workspaceDir}
+            logs={isPlannedEngine ? [] : logsTail}
+            logsByStep={isPlannedEngine ? [] : logsByStep}
+            logEmptyLabel={
+              isPlannedEngine ? t("panels.insarWorkbench.plannedLogEmpty") : undefined
+            }
+            workspaceDir={isPlannedEngine ? null : workspaceDir}
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}
             onInterpretResults={onInterpretResults}
             onPushToMap={onRequestPushToMap}
