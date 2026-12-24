@@ -3182,16 +3182,29 @@ impl Drop for ForceMacosDmgFallbackGuard {
     }
 }
 
-fn allow_unsigned_legacy_fallback(allow_test_loopback: bool) -> bool {
+fn signed_manifest_enforcement_enabled(
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> bool {
+    let has_active = crate::app_update_trust::has_active_trusted_keys(trusted_keys);
     #[cfg(test)]
     {
-        allow_test_loopback && !REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
+        has_active || REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
     }
     #[cfg(not(test))]
     {
-        let _ = allow_test_loopback;
-        false
+        has_active
     }
+}
+
+fn allow_unsigned_legacy_fallback(
+    _allow_test_loopback: bool,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> bool {
+    // Transition guard: until at least one real Ed25519 public key slot is marked
+    // `active: true` in TRUSTED_ED25519_KEYS, allow SHA256SUMS.txt + latest-release.json
+    // verification so builds shipped without active keys are never stranded on future
+    // releases. The moment any active key is embedded, Fail-Closed locks permanently.
+    !signed_manifest_enforcement_enabled(trusted_keys)
 }
 
 #[cfg(target_os = "macos")]
@@ -4041,7 +4054,7 @@ fn check_latest_release_from_url(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_latest_release_via_github_web(
+fn check_latest_release_via_github_web_with_keys(
     application: &AgentApplication,
     current_version: &str,
     endpoints: &ReleaseDiscoveryEndpoints,
@@ -4051,6 +4064,7 @@ fn check_latest_release_via_github_web(
     system_proxy_lookup: &SystemProxyLookup,
     user_cancelled: Option<&Arc<AtomicBool>>,
     checked_at: &str,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
 ) -> Result<(AppUpdateCheckResult, Option<VerifiedReleaseRecord>), DirectFetchError> {
     let maybe_tag = fetch_single_hop_redirect_tag(
         application,
@@ -4127,165 +4141,178 @@ fn check_latest_release_via_github_web(
     let mut selected_asset: Option<SelectedInstallerAsset> = None;
     let mut published_at: Option<String> = None;
 
-    // Prefer Ed25519-signed release-manifest.v1.json + .sig (v0.1.4+ releases).
-    // Fail closed if either file is malformed, mismatched, downgraded, or missing its pair.
-    let signed_manifest_url = format!(
-        "{}/{}/{}",
-        endpoints.github_download_base_url.trim_end_matches('/'),
-        latest_tag,
-        crate::app_update_trust::RELEASE_MANIFEST_FILENAME
-    );
-    let signed_sig_url = format!(
-        "{}/{}/{}",
-        endpoints.github_download_base_url.trim_end_matches('/'),
-        latest_tag,
-        crate::app_update_trust::RELEASE_MANIFEST_SIG_FILENAME
-    );
-    if let Some((manifest_bytes, sig_text)) = try_fetch_and_verify_signed_manifest_pair(
-        application,
-        &signed_manifest_url,
-        &signed_sig_url,
-        deadline,
-        allow_test_loopback,
-        allow_loopback_proxy_in_test,
-        system_proxy_lookup,
-        user_cancelled,
-    )? {
-        match select_verified_manifest_asset(
-            &manifest_bytes,
-            &sig_text,
-            current_version,
-            &latest_tag,
-            host_os,
-            host_arch,
-            macos_mode,
-            Some(endpoints),
-            None,
-            false,
-            allow_test_loopback,
-            crate::app_update_trust::TRUSTED_ED25519_KEYS,
-        ) {
-            Ok(Some((asset, pub_at))) => {
-                selected_asset = Some(asset);
-                published_at = pub_at;
-            }
-            Ok(None) => {}
-            Err(trust_err) => {
-                return Err(DirectFetchError::Terminal(trust_err.to_string()));
-            }
-        }
-    } else if !allow_unsigned_legacy_fallback(allow_test_loopback) {
-        return Err(DirectFetchError::Terminal(format!(
-            "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
-            crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
-        )));
-    } else if let Some(asset_name) = expected_official_asset_name(&latest_tag, host_os, host_arch) {
-        // Test-only legacy pre-Ed25519 fixture path (disabled unconditionally in production builds).
-        let sums_url = format!(
-            "{}/{}/SHA256SUMS.txt",
+    // When an active Ed25519 trust key is embedded (or explicitly required in tests),
+    // enforce signed release-manifest.v1.json + .sig and fail closed on any missing,
+    // malformed, mismatched, untrusted, or downgraded manifest.
+    // While no active trust key is embedded, skip remote Ed25519 verification and use
+    // SHA256SUMS.txt + latest-release.json SHA-256 verification so v0.1.4 remains
+    // upgradable to future v0.1.5+ releases.
+    let enforce_signed = signed_manifest_enforcement_enabled(trusted_keys);
+    let mut legacy_fallback_needed = !enforce_signed;
+    if enforce_signed {
+        let signed_manifest_url = format!(
+            "{}/{}/{}",
             endpoints.github_download_base_url.trim_end_matches('/'),
-            latest_tag
+            latest_tag,
+            crate::app_update_trust::RELEASE_MANIFEST_FILENAME
         );
-        let sums_bytes = match fetch_metadata_bytes_with_proxy_fallback(
+        let signed_sig_url = format!(
+            "{}/{}/{}",
+            endpoints.github_download_base_url.trim_end_matches('/'),
+            latest_tag,
+            crate::app_update_trust::RELEASE_MANIFEST_SIG_FILENAME
+        );
+        if let Some((manifest_bytes, sig_text)) = try_fetch_and_verify_signed_manifest_pair(
             application,
-            &sums_url,
-            UrlAllowlistKind::ReleaseCheck,
-            UrlAllowlistKind::ReleaseMetadataRedirect,
-            None,
+            &signed_manifest_url,
+            &signed_sig_url,
             deadline,
             allow_test_loopback,
             allow_loopback_proxy_in_test,
             system_proxy_lookup,
             user_cancelled,
         )? {
-            MetadataFetchResult::Body(bytes) => bytes,
-            MetadataFetchResult::NotFound => {
-                return Err(DirectFetchError::RetryableTransport(
-                    "UPDATE_WEB_SHA256SUMS_NOT_FOUND".to_owned(),
-                ));
+            match select_verified_manifest_asset(
+                &manifest_bytes,
+                &sig_text,
+                current_version,
+                &latest_tag,
+                host_os,
+                host_arch,
+                macos_mode,
+                Some(endpoints),
+                None,
+                false,
+                allow_test_loopback,
+                trusted_keys,
+            ) {
+                Ok(Some((asset, pub_at))) => {
+                    selected_asset = Some(asset);
+                    published_at = pub_at;
+                }
+                Ok(None) => {}
+                Err(trust_err) => {
+                    return Err(DirectFetchError::Terminal(trust_err.to_string()));
+                }
             }
-            MetadataFetchResult::HttpError(code) => {
-                return Err(DirectFetchError::RetryableTransport(format!(
-                    "UPDATE_WEB_SHA256SUMS_HTTP_{code}"
-                )));
-            }
-            MetadataFetchResult::BadEncoding | MetadataFetchResult::BadContentType => {
-                return Err(DirectFetchError::RetryableTransport(
-                    "UPDATE_WEB_SHA256SUMS_INVALID".to_owned(),
-                ));
-            }
-        };
-        let sums_text = String::from_utf8_lossy(&sums_bytes);
-        let sha256_from_sums = parse_sha256sums_for_asset(&sums_text, &asset_name);
+        } else if !allow_unsigned_legacy_fallback(allow_test_loopback, trusted_keys) {
+            return Err(DirectFetchError::Terminal(format!(
+                "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
+                crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+            )));
+        } else {
+            legacy_fallback_needed = true;
+        }
+    }
+    if legacy_fallback_needed {
+        if let Some(asset_name) = expected_official_asset_name(&latest_tag, host_os, host_arch) {
+            // Legacy SHA256SUMS.txt + latest-release.json path (used while no active Ed25519 key is embedded).
+            let sums_url = format!(
+                "{}/{}/SHA256SUMS.txt",
+                endpoints.github_download_base_url.trim_end_matches('/'),
+                latest_tag
+            );
+            let sums_bytes = match fetch_metadata_bytes_with_proxy_fallback(
+                application,
+                &sums_url,
+                UrlAllowlistKind::ReleaseCheck,
+                UrlAllowlistKind::ReleaseMetadataRedirect,
+                None,
+                deadline,
+                allow_test_loopback,
+                allow_loopback_proxy_in_test,
+                system_proxy_lookup,
+                user_cancelled,
+            )? {
+                MetadataFetchResult::Body(bytes) => bytes,
+                MetadataFetchResult::NotFound => {
+                    return Err(DirectFetchError::RetryableTransport(
+                        "UPDATE_WEB_SHA256SUMS_NOT_FOUND".to_owned(),
+                    ));
+                }
+                MetadataFetchResult::HttpError(code) => {
+                    return Err(DirectFetchError::RetryableTransport(format!(
+                        "UPDATE_WEB_SHA256SUMS_HTTP_{code}"
+                    )));
+                }
+                MetadataFetchResult::BadEncoding | MetadataFetchResult::BadContentType => {
+                    return Err(DirectFetchError::RetryableTransport(
+                        "UPDATE_WEB_SHA256SUMS_INVALID".to_owned(),
+                    ));
+                }
+            };
+            let sums_text = String::from_utf8_lossy(&sums_bytes);
+            let sha256_from_sums = parse_sha256sums_for_asset(&sums_text, &asset_name);
 
-        let mut size_bytes: Option<u64> = None;
-        let manifest_url = format!(
-            "{}/{}/latest-release.json",
-            endpoints.github_download_base_url.trim_end_matches('/'),
-            latest_tag
-        );
-        let mut manifest_conflict = false;
-        if Instant::now() < deadline {
-            if let Ok(MetadataFetchResult::Body(manifest_bytes)) =
-                fetch_metadata_bytes_with_proxy_fallback(
-                    application,
-                    &manifest_url,
-                    UrlAllowlistKind::ReleaseCheck,
-                    UrlAllowlistKind::ReleaseMetadataRedirect,
-                    Some("application/json"),
-                    deadline,
-                    allow_test_loopback,
-                    allow_loopback_proxy_in_test,
-                    system_proxy_lookup,
-                    user_cancelled,
-                )
-            {
-                if let Some(info) = parse_latest_release_manifest(
-                    &manifest_bytes,
-                    &latest_tag,
-                    &asset_name,
-                    host_os,
-                    host_arch,
-                ) {
-                    if let (Some(ref sums_sha), Some(ref manifest_sha)) =
-                        (&sha256_from_sums, &info.sha256)
-                    {
-                        if sums_sha != manifest_sha {
-                            manifest_conflict = true;
+            let mut size_bytes: Option<u64> = None;
+            let manifest_url = format!(
+                "{}/{}/latest-release.json",
+                endpoints.github_download_base_url.trim_end_matches('/'),
+                latest_tag
+            );
+            let mut manifest_conflict = false;
+            if Instant::now() < deadline {
+                if let Ok(MetadataFetchResult::Body(manifest_bytes)) =
+                    fetch_metadata_bytes_with_proxy_fallback(
+                        application,
+                        &manifest_url,
+                        UrlAllowlistKind::ReleaseCheck,
+                        UrlAllowlistKind::ReleaseMetadataRedirect,
+                        Some("application/json"),
+                        deadline,
+                        allow_test_loopback,
+                        allow_loopback_proxy_in_test,
+                        system_proxy_lookup,
+                        user_cancelled,
+                    )
+                {
+                    if let Some(info) = parse_latest_release_manifest(
+                        &manifest_bytes,
+                        &latest_tag,
+                        &asset_name,
+                        host_os,
+                        host_arch,
+                    ) {
+                        if let (Some(ref sums_sha), Some(ref manifest_sha)) =
+                            (&sha256_from_sums, &info.sha256)
+                        {
+                            if sums_sha != manifest_sha {
+                                manifest_conflict = true;
+                            }
                         }
-                    }
-                    if !manifest_conflict {
-                        published_at = info.published_at;
-                        size_bytes = info.size_bytes;
+                        if !manifest_conflict {
+                            published_at = info.published_at;
+                            size_bytes = info.size_bytes;
+                        }
                     }
                 }
             }
-        }
 
-        if !manifest_conflict {
-            if let Some(sha256) = sha256_from_sums {
-                let github_dl = build_official_mirror_download_url(
-                    &endpoints.github_download_base_url,
-                    &latest_tag,
-                    &asset_name,
-                    allow_test_loopback,
-                );
-                let gitcode_dl = build_official_mirror_download_url(
-                    &endpoints.gitcode_download_base_url,
-                    &latest_tag,
-                    &asset_name,
-                    allow_test_loopback,
-                );
-                if let Some(primary_dl) = gitcode_dl.clone().or_else(|| github_dl.clone()) {
-                    selected_asset = Some(SelectedInstallerAsset {
-                        asset_name,
-                        download_url: primary_dl,
-                        gitcode_download_url: gitcode_dl,
-                        github_download_url: github_dl,
-                        sha256: Some(sha256),
-                        size_bytes,
-                        install_strategy: current_os_install_strategy(host_os),
-                    });
+            if !manifest_conflict {
+                if let Some(sha256) = sha256_from_sums {
+                    let github_dl = build_official_mirror_download_url(
+                        &endpoints.github_download_base_url,
+                        &latest_tag,
+                        &asset_name,
+                        allow_test_loopback,
+                    );
+                    let gitcode_dl = build_official_mirror_download_url(
+                        &endpoints.gitcode_download_base_url,
+                        &latest_tag,
+                        &asset_name,
+                        allow_test_loopback,
+                    );
+                    if let Some(primary_dl) = gitcode_dl.clone().or_else(|| github_dl.clone()) {
+                        selected_asset = Some(SelectedInstallerAsset {
+                            asset_name,
+                            download_url: primary_dl,
+                            gitcode_download_url: gitcode_dl,
+                            github_download_url: github_dl,
+                            sha256: Some(sha256),
+                            size_bytes,
+                            install_strategy: current_os_install_strategy(host_os),
+                        });
+                    }
                 }
             }
         }
@@ -4344,6 +4371,31 @@ fn check_latest_release_multi_channel(
     system_proxy_lookup: &SystemProxyLookup,
     user_cancelled: Option<&Arc<AtomicBool>>,
 ) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
+    check_latest_release_multi_channel_with_keys(
+        application,
+        current_version,
+        endpoints,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+        crate::app_update_trust::TRUSTED_ED25519_KEYS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_multi_channel_with_keys(
+    application: &AgentApplication,
+    current_version: &str,
+    endpoints: &ReleaseDiscoveryEndpoints,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let make_offline = |msg: String| AppUpdateCheckResult {
         current_version: current_version.to_owned(),
@@ -4377,7 +4429,7 @@ fn check_latest_release_multi_channel(
     if !endpoints.github_web_latest_url.trim().is_empty() && Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
         let ch1_deadline = Instant::now() + (rem / 2).max(rem.min(Duration::from_secs(5)));
-        match check_latest_release_via_github_web(
+        match check_latest_release_via_github_web_with_keys(
             application,
             current_version,
             endpoints,
@@ -4387,6 +4439,7 @@ fn check_latest_release_multi_channel(
             system_proxy_lookup,
             user_cancelled,
             &checked_at,
+            trusted_keys,
         ) {
             Ok((res, rec)) => return (res, rec),
             Err(err)
@@ -4409,7 +4462,7 @@ fn check_latest_release_multi_channel(
     if !endpoints.gitcode_api_latest_url.trim().is_empty() && Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
         let ch2_deadline = Instant::now() + (rem * 2 / 3).max(rem.min(Duration::from_secs(4)));
-        let (res, rec) = check_latest_release_json_endpoint_inner(
+        let (res, rec) = check_latest_release_json_endpoint_with_keys(
             application,
             current_version,
             &endpoints.gitcode_api_latest_url,
@@ -4420,6 +4473,7 @@ fn check_latest_release_multi_channel(
             allow_loopback_proxy_in_test,
             system_proxy_lookup,
             user_cancelled,
+            trusted_keys,
         );
         if res.message_zh.contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
             || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -4434,7 +4488,7 @@ fn check_latest_release_multi_channel(
 
     // Channel 3: GitHub REST API (last-resort fallback only)
     if !endpoints.github_api_latest_url.trim().is_empty() && Instant::now() < deadline {
-        return check_latest_release_json_endpoint_inner(
+        return check_latest_release_json_endpoint_with_keys(
             application,
             current_version,
             &endpoints.github_api_latest_url,
@@ -4445,6 +4499,7 @@ fn check_latest_release_multi_channel(
             allow_loopback_proxy_in_test,
             system_proxy_lookup,
             user_cancelled,
+            trusted_keys,
         );
     }
 
@@ -4492,6 +4547,35 @@ fn check_latest_release_json_endpoint_inner(
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
     user_cancelled: Option<&Arc<AtomicBool>>,
+) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
+    check_latest_release_json_endpoint_with_keys(
+        application,
+        current_version,
+        check_url,
+        endpoints,
+        source_is_gitcode,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+        crate::app_update_trust::TRUSTED_ED25519_KEYS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_json_endpoint_with_keys(
+    application: &AgentApplication,
+    current_version: &str,
+    check_url: &str,
+    endpoints: Option<&ReleaseDiscoveryEndpoints>,
+    source_is_gitcode: bool,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
 ) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let make_offline = |msg: String| AppUpdateCheckResult {
@@ -4709,9 +4793,11 @@ fn check_latest_release_json_endpoint_inner(
         crate::app_update_trust::RELEASE_MANIFEST_SIG_FILENAME,
         allow_test_loopback,
     );
+    let enforce_signed = signed_manifest_enforcement_enabled(trusted_keys);
+    let use_signed_manifest_path = has_update && enforce_signed;
     let has_signed_manifest_assets = signed_manifest_url.is_some() || signed_sig_url.is_some();
 
-    if has_update && has_signed_manifest_assets {
+    if use_signed_manifest_path && has_signed_manifest_assets {
         let (Some(m_url), Some(s_url)) = (signed_manifest_url, signed_sig_url) else {
             return (
                 make_offline(format!(
@@ -4754,7 +4840,7 @@ fn check_latest_release_json_endpoint_inner(
                     fallback_dl.as_deref(),
                     source_is_gitcode,
                     allow_test_loopback,
-                    crate::app_update_trust::TRUSTED_ED25519_KEYS,
+                    trusted_keys,
                 ) {
                     Ok(Some((asset, pub_at))) => {
                         if published_at.is_none() {
@@ -4781,7 +4867,9 @@ fn check_latest_release_json_endpoint_inner(
                 return (make_offline(fetch_err.into_message()), None);
             }
         }
-    } else if has_update && !allow_unsigned_legacy_fallback(allow_test_loopback) {
+    } else if use_signed_manifest_path
+        && !allow_unsigned_legacy_fallback(allow_test_loopback, trusted_keys)
+    {
         return (
             make_offline(format!(
                 "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
@@ -4790,7 +4878,7 @@ fn check_latest_release_json_endpoint_inner(
             None,
         );
     } else if has_update {
-        // Test-only legacy pre-Ed25519 fixture path (disabled unconditionally in production builds).
+        // Legacy SHA256SUMS.txt + latest-release.json path (used while no active Ed25519 key is embedded).
         if let Some(expected_asset) = expected_official_asset_name(latest_tag, host_os, host_arch) {
             if let Some(sums_url) =
                 find_asset_download_url_by_name(&payload, "SHA256SUMS.txt", allow_test_loopback)
@@ -4865,7 +4953,7 @@ fn check_latest_release_json_endpoint_inner(
         }
     }
 
-    let mut selected_asset = if has_signed_manifest_assets {
+    let mut selected_asset = if use_signed_manifest_path && has_signed_manifest_assets {
         signed_selected_asset
     } else if manifest_conflict || (source_is_gitcode && sha256_from_sums.is_none()) {
         None
@@ -7324,8 +7412,12 @@ fn download_and_apply_app_update_with_source_and_controls_inner(
             maybe_rec.ok_or_else(|| {
                 if !check_res.has_update {
                     "UPDATE_NO_NEWER_RELEASE: 服务端未确认存在可安装的新版本".to_owned()
-                } else {
+                } else if signed_manifest_enforcement_enabled(
+                    crate::app_update_trust::TRUSTED_ED25519_KEYS,
+                ) {
                     "UPDATE_MISSING_SHA256: 官方发布未提供已签名 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
+                } else {
+                    "UPDATE_MISSING_SHA256: 官方发布未提供有效 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
                 }
             })?
         }
@@ -10246,7 +10338,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         // 1. Metadata check in Direct mode fails direct connect -> retries once via System Proxy
         let (check_res, _) = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + METADATA_CHECK_TIMEOUT,
             true,
@@ -10263,7 +10355,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let install_res = download_and_apply_app_update_inner_with_resolver(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -10319,7 +10411,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .expect("save manual proxy mode");
         let manual_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -10340,7 +10432,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .expect("save direct proxy mode");
         let no_proxy_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -10384,7 +10476,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let sha_err = download_and_apply_app_update_inner_with_resolver(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -10584,7 +10676,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             format!("http://127.0.0.1:{bad_redir_port}/repos/hhanmj/EOStage/releases/latest");
         let redir_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &redir_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -10653,7 +10745,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let disk_err = download_and_apply_app_update_inner_with_resolver(
             &app,
             &blocking_file,
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -11193,7 +11285,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -11383,7 +11475,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             "http://127.0.0.1:9/repos/hhanmj/EOStage/releases/latest",
             &in_flight,
@@ -11647,7 +11739,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -11746,7 +11838,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -11891,7 +11983,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -12039,7 +12131,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             let res = download_and_apply_app_update_inner_with_controls(
                 &app_1,
                 &out_dir_1,
-                "0.1.3",
+                "0.1.4",
                 &req_1,
                 &stall_meta_url,
                 &in_flight_1,
@@ -12107,7 +12199,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res_2 = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req_2,
             &ok_meta_url,
             &in_flight,
@@ -13416,6 +13508,15 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn multi_channel_fails_closed_when_signed_manifest_sig_stripped_or_invalid() {
+        struct RequireSignedGuard(bool);
+        impl Drop for RequireSignedGuard {
+            fn drop(&mut self) {
+                REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.set(self.0));
+            }
+        }
+        let prev = REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.replace(true));
+        let _guard = RequireSignedGuard(prev);
+
         let tmp = TestTempDir::new("upd-signed-fail-closed");
         let app = test_application(tmp.path());
         let valid_sha = "d".repeat(64);
@@ -13609,6 +13710,381 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         );
         let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
         let _ = server.join();
+    }
+
+    #[test]
+    fn inactive_trust_keys_fall_back_to_sha256sums_for_v015_signed_and_unsigned_releases() {
+        let tmp = TestTempDir::new("upd-inactive-keys-v015-fallback");
+        let app = test_application(tmp.path());
+        let valid_sha = "a".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.1.5", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+        let latest_json = serde_json::json!({
+            "schema_version": 1,
+            "version": "0.1.5",
+            "tag_name": "v0.1.5",
+            "published_at": "2026-12-30T10:00:00Z",
+            "assets": {
+                "windows_x64": {
+                    "name": "EOStage_0.1.5_x64-setup.exe",
+                    "size": 123456,
+                    "sha256": valid_sha,
+                },
+                "macos_aarch64": {
+                    "name": "EOStage_0.1.5_aarch64.dmg",
+                    "size": 123456,
+                    "sha256": valid_sha,
+                },
+            }
+        })
+        .to_string();
+
+        // Case 1: v0.1.5 publishes release-manifest.v1.json + .sig signed by a future key
+        // alongside SHA256SUMS.txt + latest-release.json. With inactive TRUSTED_ED25519_KEYS,
+        // v0.1.4 skips Ed25519 verification and discovers v0.1.5 cleanly via SHA-256.
+        let sums_1 = sums_body.clone();
+        let latest_1 = latest_json.clone();
+        let (base_signed, server_signed) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.1.5/release-manifest.v1.json" {
+                let body = r#"{"schema_version":1,"key_id":"future-2027-key","version":"0.1.5","tag":"v0.1.5","published_at":"2026-12-30T10:00:00Z","artifacts":{}}"#;
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body.as_bytes().to_vec(),
+                )
+            } else if path == "/gh/download/v0.1.5/release-manifest.v1.json.sig" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    b"FUTURE_SIG\n".to_vec(),
+                )
+            } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_1.clone().into_bytes(),
+                )
+            } else if path == "/gh/download/v0.1.5/latest-release.json" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    latest_1.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps_signed = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_signed}/gh/latest"),
+            github_download_base_url: format!("{base_signed}/gh/download"),
+            gitcode_api_latest_url: format!("{base_signed}/gc/latest"),
+            gitcode_download_base_url: format!("{base_signed}/gc/download"),
+            github_api_latest_url: format!("{base_signed}/gh/api"),
+        };
+        let (res_signed, rec_signed) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_signed,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        );
+        assert_eq!(res_signed.status, "update_available", "{res_signed:?}");
+        assert!(res_signed.has_update);
+        assert_eq!(res_signed.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            res_signed.installer_sha256.as_deref(),
+            Some(valid_sha.as_str())
+        );
+        assert!(rec_signed.is_some());
+        let _ = std::net::TcpStream::connect(base_signed.trim_start_matches("http://"));
+        let _ = server_signed.join();
+
+        // Case 2: v0.1.5 has NO signed manifest (only SHA256SUMS.txt + latest-release.json).
+        let sums_2 = sums_body.clone();
+        let latest_2 = latest_json.clone();
+        let (base_unsigned, server_unsigned) =
+            spawn_multi_route_http_server(6, move |path, base| {
+                if path == "/gh/latest" {
+                    (
+                        "302 Found".to_owned(),
+                        vec![(
+                            "Location".to_owned(),
+                            format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                        )],
+                        Vec::new(),
+                    )
+                } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        sums_2.clone().into_bytes(),
+                    )
+                } else if path == "/gh/download/v0.1.5/latest-release.json" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        latest_2.clone().into_bytes(),
+                    )
+                } else {
+                    ("404 Not Found".to_owned(), vec![], Vec::new())
+                }
+            });
+        let eps_unsigned = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_unsigned}/gh/latest"),
+            github_download_base_url: format!("{base_unsigned}/gh/download"),
+            gitcode_api_latest_url: format!("{base_unsigned}/gc/latest"),
+            gitcode_download_base_url: format!("{base_unsigned}/gc/download"),
+            github_api_latest_url: format!("{base_unsigned}/gh/api"),
+        };
+        let (res_unsigned, rec_unsigned) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_unsigned,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        );
+        assert_eq!(res_unsigned.status, "update_available", "{res_unsigned:?}");
+        assert!(res_unsigned.has_update);
+        assert_eq!(res_unsigned.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            res_unsigned.installer_sha256.as_deref(),
+            Some(valid_sha.as_str())
+        );
+        assert!(rec_unsigned.is_some());
+        let _ = std::net::TcpStream::connect(base_unsigned.trim_start_matches("http://"));
+        let _ = server_unsigned.join();
+
+        // Case 3: Channel 2/3 JSON endpoint with future-signed assets listed alongside
+        // SHA256SUMS.txt also falls back cleanly when no active trust key is embedded.
+        let sums_3 = sums_body;
+        let asset_name_3 = asset_name;
+        let (base_json, server_json) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/api" {
+                let body = serde_json::json!({
+                    "tag_name": "v0.1.5",
+                    "draft": false,
+                    "prerelease": false,
+                    "html_url": format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                    "assets": [
+                        {
+                            "name": "release-manifest.v1.json",
+                            "browser_download_url": format!("{base}/dl/release-manifest.v1.json")
+                        },
+                        {
+                            "name": "release-manifest.v1.json.sig",
+                            "browser_download_url": format!("{base}/dl/release-manifest.v1.json.sig")
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                        },
+                        {
+                            "name": asset_name_3,
+                            "browser_download_url": format!("{base}/dl/{asset_name_3}")
+                        }
+                    ]
+                })
+                .to_string();
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body.into_bytes(),
+                )
+            } else if path == "/dl/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_3.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let (res_json, rec_json) = check_latest_release_json_endpoint_with_keys(
+            &app,
+            "0.1.4",
+            &format!("{base_json}/gh/api"),
+            None,
+            false,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        );
+        assert_eq!(res_json.status, "update_available", "{res_json:?}");
+        assert!(res_json.has_update);
+        assert_eq!(res_json.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            res_json.installer_sha256.as_deref(),
+            Some(valid_sha.as_str())
+        );
+        assert!(rec_json.is_some());
+        let _ = std::net::TcpStream::connect(base_json.trim_start_matches("http://"));
+        let _ = server_json.join();
+    }
+
+    #[test]
+    fn active_trust_key_strictly_enforces_fail_closed_without_test_flag() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse kp");
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes.copy_from_slice(kp.public_key().as_ref());
+        let active_keys = [crate::app_update_trust::TrustedUpdateKey {
+            key_id: "eostage-release-2026-primary",
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        let tmp = TestTempDir::new("upd-active-key-fail-closed");
+        let app = test_application(tmp.path());
+        let valid_sha = "b".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.1.5", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Case 1: missing manifest + .sig -> MUST fail closed with UPDATE_SIGNATURE_INVALID.
+        let sums_missing = sums_body.clone();
+        let (base_missing, server_missing) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_missing.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps_missing = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_missing}/gh/latest"),
+            github_download_base_url: format!("{base_missing}/gh/download"),
+            gitcode_api_latest_url: format!("{base_missing}/gc/latest"),
+            gitcode_download_base_url: format!("{base_missing}/gc/download"),
+            github_api_latest_url: format!("{base_missing}/gh/api"),
+        };
+        let (res_missing, rec_missing) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_missing,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            &active_keys,
+        );
+        assert!(rec_missing.is_none());
+        assert_eq!(res_missing.status, "offline_error");
+        assert!(
+            res_missing.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res_missing.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_missing.trim_start_matches("http://"));
+        let _ = server_missing.join();
+
+        // Case 2: manifest signed by an untrusted key_id -> MUST fail closed.
+        let other_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("other keygen");
+        let other_kp = Ed25519KeyPair::from_pkcs8(other_pkcs8.as_ref()).expect("other kp");
+        let untrusted_manifest = r#"{"schema_version":1,"key_id":"untrusted-key","version":"0.1.5","tag":"v0.1.5","published_at":"2026-12-30T10:00:00Z","artifacts":{}}"#;
+        let untrusted_sig = base64::engine::general_purpose::STANDARD
+            .encode(other_kp.sign(untrusted_manifest.as_bytes()).as_ref());
+        let (base_untrusted, server_untrusted) =
+            spawn_multi_route_http_server(6, move |path, base| {
+                if path == "/gh/latest" {
+                    (
+                        "302 Found".to_owned(),
+                        vec![(
+                            "Location".to_owned(),
+                            format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                        )],
+                        Vec::new(),
+                    )
+                } else if path == "/gh/download/v0.1.5/release-manifest.v1.json" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        untrusted_manifest.as_bytes().to_vec(),
+                    )
+                } else if path == "/gh/download/v0.1.5/release-manifest.v1.json.sig" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        format!("{untrusted_sig}\n").into_bytes(),
+                    )
+                } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        sums_body.clone().into_bytes(),
+                    )
+                } else {
+                    ("404 Not Found".to_owned(), vec![], Vec::new())
+                }
+            });
+        let eps_untrusted = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_untrusted}/gh/latest"),
+            github_download_base_url: format!("{base_untrusted}/gh/download"),
+            gitcode_api_latest_url: format!("{base_untrusted}/gc/latest"),
+            gitcode_download_base_url: format!("{base_untrusted}/gc/download"),
+            github_api_latest_url: format!("{base_untrusted}/gh/api"),
+        };
+        let (res_untrusted, rec_untrusted) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_untrusted,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            &active_keys,
+        );
+        assert!(rec_untrusted.is_none());
+        assert_eq!(res_untrusted.status, "offline_error");
+        assert!(
+            res_untrusted
+                .message_zh
+                .contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res_untrusted.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_untrusted.trim_start_matches("http://"));
+        let _ = server_untrusted.join();
     }
 
     #[test]

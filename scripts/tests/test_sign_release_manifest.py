@@ -298,7 +298,7 @@ class TestManifestBuildSignVerify(unittest.TestCase):
         self.assertIn('manifest_v1_name = "release-manifest.v1.json"', content)
         self.assertIn('manifest_v1_sig_name = "release-manifest.v1.json.sig"', content)
         self.assertIn("if has_v1_manifest != has_v1_sig:", content)
-        self.assertIn("target_semver >= (0, 1, 4)", content)
+        self.assertIn("target_semver >= (0, 1, 5)", content)
         self.assertIn("reject_duplicate_keys", content)
         self.assertLess(
             content.index("manifest_v1_name,"),
