@@ -285,7 +285,7 @@ pub fn parse_burst_xml_file(
         && selector.is_none_or(|s| {
             s.relative_burst_id.is_none() && s.burst_index.is_none() && s.azimuth_time.is_none()
         }) {
-        infer_numeric_burst_index(xml_path, tiff_path)
+        infer_numeric_burst_index(xml_path, tiff_path)?
     } else {
         None
     };
@@ -302,18 +302,29 @@ pub fn parse_burst_xml_str(
     parse_burst_xml_element_inner(&root, selector, inferred_id, None)
 }
 
-fn infer_numeric_burst_index(xml_path: &Path, tiff_path: Option<&Path>) -> Option<usize> {
-    for p in [tiff_path, Some(xml_path)].into_iter().flatten() {
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            let trimmed = stem.trim();
-            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(idx) = trimmed.parse::<usize>() {
-                    return Some(idx);
-                }
-            }
+fn parse_numeric_stem(path: &Path) -> Option<usize> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+        stem.parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+fn infer_numeric_burst_index(
+    xml_path: &Path,
+    tiff_path: Option<&Path>,
+) -> Result<Option<usize>, BurstL2Error> {
+    let xml_num = parse_numeric_stem(xml_path);
+    let tiff_num = tiff_path.and_then(parse_numeric_stem);
+    if let (Some(ti), Some(xi)) = (tiff_num, xml_num) {
+        if ti != xi {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "numeric burst stem mismatch between TIFF ({ti}) and XML ({xi})"
+            )));
         }
     }
-    None
+    Ok(tiff_num.or(xml_num))
 }
 
 fn infer_burst_id_from_paths(xml_path: &Path, tiff_path: Option<&Path>) -> Option<ParsedBurstId> {

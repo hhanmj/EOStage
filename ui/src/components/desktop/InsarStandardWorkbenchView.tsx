@@ -551,6 +551,39 @@ export function InsarStandardWorkbenchView({
         return;
       }
       const targetProjectId = inspection.manifest.project_id;
+      const rawExtra = inputs.extra_burst_pairs ?? [];
+      if (rawExtra.length > 8) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.burstExtraPairLimitErr"),
+        }));
+        return;
+      }
+      const normalizedExtra: Array<{
+        master_tiff: string;
+        master_xml: string;
+        secondary_tiff: string;
+        secondary_xml: string;
+      }> = [];
+      for (let idx = 0; idx < rawExtra.length; idx += 1) {
+        const p = rawExtra[idx];
+        const norm = {
+          master_tiff: p.master_tiff.trim(),
+          master_xml: p.master_xml.trim(),
+          secondary_tiff: p.secondary_tiff.trim(),
+          secondary_xml: p.secondary_xml.trim(),
+        };
+        if (!norm.master_tiff || !norm.master_xml || !norm.secondary_tiff || !norm.secondary_xml) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.burstExtraPairIncompleteErr", {
+              n: String(idx + 2),
+            }),
+          }));
+          return;
+        }
+        normalizedExtra.push(norm);
+      }
       setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
@@ -582,13 +615,7 @@ export function InsarStandardWorkbenchView({
           geocode_resolution_deg: Number(
             inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
           ),
-          extra_burst_pairs: (inputs.extra_burst_pairs ?? []).filter(
-            (p) =>
-              p.master_tiff.trim() &&
-              p.master_xml.trim() &&
-              p.secondary_tiff.trim() &&
-              p.secondary_xml.trim(),
-          ),
+          extra_burst_pairs: normalizedExtra,
           esd_enabled: inputs.esd_enabled ?? true,
         });
         setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
@@ -614,6 +641,50 @@ export function InsarStandardWorkbenchView({
         return;
       }
       const targetProjectId = inspection.manifest.project_id;
+      const rawExtra = inputs.extra_burst_pairs ?? [];
+      if (rawExtra.length > 8) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.burstExtraPairLimitErr"),
+        }));
+        return;
+      }
+      const normalizedExtra: Array<{
+        master_tiff: string;
+        master_xml: string;
+        secondary_tiff: string;
+        secondary_xml: string;
+      }> = [];
+      for (let idx = 0; idx < rawExtra.length; idx += 1) {
+        const p = rawExtra[idx];
+        const norm = {
+          master_tiff: p.master_tiff.trim(),
+          master_xml: p.master_xml.trim(),
+          secondary_tiff: p.secondary_tiff.trim(),
+          secondary_xml: p.secondary_xml.trim(),
+        };
+        if (!norm.master_tiff || !norm.master_xml || !norm.secondary_tiff || !norm.secondary_xml) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.burstExtraPairIncompleteErr", {
+              n: String(idx + 2),
+            }),
+          }));
+          return;
+        }
+        normalizedExtra.push(norm);
+      }
+      const normalizedInputs: LocalBurstPairInputs = {
+        master_tiff: inputs.master_tiff.trim(),
+        master_xml: inputs.master_xml.trim(),
+        secondary_tiff: inputs.secondary_tiff.trim(),
+        secondary_xml: inputs.secondary_xml.trim(),
+        dem_path: inputs.dem_path?.trim() || null,
+        master_eof: inputs.master_eof?.trim() || null,
+        secondary_eof: inputs.secondary_eof?.trim() || null,
+        extra_burst_pairs: normalizedExtra,
+        esd_enabled: inputs.esd_enabled ?? true,
+      };
       const mlRange = Number(inspection.effective_params.multilook_range ?? 10);
       const mlAzimuth = Number(inspection.effective_params.multilook_azimuth ?? 2);
       const writeRslc = Boolean(inspection.effective_params.write_rslc ?? true);
@@ -642,7 +713,7 @@ export function InsarStandardWorkbenchView({
         // Persist inputs first so reloading project keeps them bound, and immediately sync React state.
         const updated = await updateInsarProjectRecipe({
           project_id: targetProjectId,
-          local_burst_inputs: inputs,
+          local_burst_inputs: normalizedInputs,
         });
         if (activeProjectIdRef.current === targetProjectId) {
           applyInspection(updated);
@@ -666,14 +737,8 @@ export function InsarStandardWorkbenchView({
           unwrap_min_component_pixels: unwrapMinPx,
           geocode_enabled: geocodeEnabled,
           geocode_resolution_deg: geocodeResDeg,
-          extra_burst_pairs: (inputs.extra_burst_pairs ?? []).filter(
-            (p) =>
-              p.master_tiff.trim() &&
-              p.master_xml.trim() &&
-              p.secondary_tiff.trim() &&
-              p.secondary_xml.trim(),
-          ),
-          esd_enabled: inputs.esd_enabled ?? true,
+          extra_burst_pairs: normalizedExtra,
+          esd_enabled: normalizedInputs.esd_enabled,
           overwrite: true,
         });
         const doneLine = `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`;

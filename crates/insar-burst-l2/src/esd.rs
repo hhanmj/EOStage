@@ -181,7 +181,8 @@ pub fn detect_burst_overlap(
         )));
     }
     let line_shift = dt_start / dt_az;
-    let k_line_start = line_shift.ceil() as usize;
+    let integer_row_shift = line_shift.round() as usize;
+    let k_line_start = integer_row_shift;
     let k_line_end = curr.lines_per_burst;
     let curr_stop_s = (curr.lines_per_burst.saturating_sub(1) as f64) * dt_az;
     let overlap_duration_s = curr_stop_s - dt_start;
@@ -190,7 +191,6 @@ pub fn detect_burst_overlap(
             "adjacent bursts have no positive temporal overlap (dt_start={dt_start:.4} s, dur={curr_stop_s:.4} s)"
         )));
     }
-    let integer_row_shift = line_shift.round() as usize;
     Ok(BurstOverlapWindow {
         k_line_start,
         k_line_end,
@@ -226,24 +226,29 @@ pub fn accumulate_overlap_esd(
     valid_pixels: &mut usize,
 ) {
     let samples = ovl_k.samples.min(ovl_next.samples);
-    let rows = ovl_k.lines.min(ovl_next.lines);
-    if rows == 0 || samples == 0 {
+    let rows_k = ovl_k.lines;
+    let rows_n = ovl_next.lines;
+    if rows_k == 0 || rows_n == 0 || samples == 0 {
         return;
     }
 
     // Fast 1x5 range boxcar coherence estimate inside each overlap slice for Cramér-Rao weighting.
     let half_w = 2usize;
-    for r in 0..rows {
+    for r in 0..rows_k {
         let lk = (ovl.k_line_start + r) as f64;
-        let ln = lk - ovl.line_shift;
-        if ln < 0.0 {
+        // Match nearest common azimuth sampling instant so fractional line_shift never shifts by 1 row.
+        let rn_isize = (lk - ovl.line_shift).round() as isize;
+        if rn_isize < 0 || rn_isize >= rows_n as isize {
             continue;
         }
-        let base = r * samples;
+        let rn = rn_isize as usize;
+        let base_k = r * ovl_k.samples;
+        let base_n = rn * ovl_next.samples;
         for s in 0..samples {
-            let idx = base + s;
-            let ik = ovl_k.ifg_complex[idx];
-            let inext = ovl_next.ifg_complex[idx];
+            let idx_k = base_k + s;
+            let idx_n = base_n + s;
+            let ik = ovl_k.ifg_complex[idx_k];
+            let inext = ovl_next.ifg_complex[idx_n];
             if !(ik.re.is_finite()
                 && ik.im.is_finite()
                 && inext.re.is_finite()
@@ -257,16 +262,17 @@ pub fn accumulate_overlap_esd(
             let (mut sn, mut mn, mut tn) = (Complex64::new(0.0, 0.0), 0.0f64, 0.0f64);
             let mut n_box = 0usize;
             for cc in c0..=c1 {
-                let jj = base + cc;
-                let a = ovl_k.ifg_complex[jj];
-                let b = ovl_next.ifg_complex[jj];
+                let jk = base_k + cc;
+                let jn = base_n + cc;
+                let a = ovl_k.ifg_complex[jk];
+                let b = ovl_next.ifg_complex[jn];
                 if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
                     sk += Complex64::new(a.re as f64, a.im as f64);
-                    mk += ovl_k.master_power[jj] as f64;
-                    tk += ovl_k.secondary_power[jj] as f64;
+                    mk += ovl_k.master_power[jk] as f64;
+                    tk += ovl_k.secondary_power[jk] as f64;
                     sn += Complex64::new(b.re as f64, b.im as f64);
-                    mn += ovl_next.master_power[jj] as f64;
-                    tn += ovl_next.secondary_power[jj] as f64;
+                    mn += ovl_next.master_power[jn] as f64;
+                    tn += ovl_next.secondary_power[jn] as f64;
                     n_box += 1;
                 }
             }
@@ -280,7 +286,7 @@ pub fn accumulate_overlap_esd(
                 continue;
             }
             let fk = instantaneous_doppler_hz(ramp_k, lk, s);
-            let fn_hz = instantaneous_doppler_hz(ramp_next, ln, s);
+            let fn_hz = instantaneous_doppler_hz(ramp_next, rn as f64, s);
             let df_hz = fk - fn_hz;
             if !df_hz.is_finite() || df_hz.abs() < 10.0 {
                 continue;

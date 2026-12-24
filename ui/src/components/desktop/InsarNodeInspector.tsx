@@ -983,6 +983,45 @@ export function InsarNodeInspector({
           burstDraft.secondary_tiff?.trim() &&
           burstDraft.secondary_xml?.trim(),
       );
+      const extraPairs = burstDraft.extra_burst_pairs ?? [];
+      const hasTooManyExtraPairs = extraPairs.length > 8;
+      const incompleteExtraPairIdx = extraPairs.findIndex((p) => {
+        const vals = [
+          p.master_tiff.trim(),
+          p.master_xml.trim(),
+          p.secondary_tiff.trim(),
+          p.secondary_xml.trim(),
+        ];
+        const filled = vals.filter(Boolean).length;
+        return filled > 0 && filled < 4;
+      });
+      const hasEmptyExtraPair = extraPairs.some(
+        (p) =>
+          !p.master_tiff.trim() &&
+          !p.master_xml.trim() &&
+          !p.secondary_tiff.trim() &&
+          !p.secondary_xml.trim(),
+      );
+      const extraPairValidationError = hasTooManyExtraPairs
+        ? t("panels.insarWorkbench.burstExtraPairLimitErr")
+        : incompleteExtraPairIdx >= 0
+          ? t("panels.insarWorkbench.burstExtraPairIncompleteErr", {
+              n: String(incompleteExtraPairIdx + 2),
+            })
+          : hasEmptyExtraPair
+            ? t("panels.insarWorkbench.burstExtraPairIncompleteErr", {
+                n: String(
+                  extraPairs.findIndex(
+                    (p) =>
+                      !p.master_tiff.trim() &&
+                      !p.master_xml.trim() &&
+                      !p.secondary_tiff.trim() &&
+                      !p.secondary_xml.trim(),
+                  ) + 2,
+                ),
+              })
+            : null;
+      const burstInputsValid = hasRequiredBurst && !extraPairValidationError;
       const renderBurstPathRow = (
         field: BurstStringPathKey,
         labelKey: MessageKey,
@@ -1104,13 +1143,22 @@ export function InsarNodeInspector({
                 {t("panels.insarWorkbench.burstAddExtraPairBtn")}
               </button>
             )}
+            {extraPairValidationError && (
+              <p
+                data-testid="insar-burst-extra-validation-error"
+                className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
+              >
+                {extraPairValidationError}
+              </p>
+            )}
             <div className="flex items-center gap-2 pt-1">
               {onUpdateLocalBurstInputs && (
                 <button
                   type="button"
                   data-testid="insar-burst-save-inputs-btn"
+                  disabled={Boolean(extraPairValidationError)}
                   onClick={() => onUpdateLocalBurstInputs(burstDraft)}
-                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs disabled:opacity-45"
                 >
                   {t("panels.insarWorkbench.burstSaveInputsBtn")}
                 </button>
@@ -1119,7 +1167,7 @@ export function InsarNodeInspector({
                 <button
                   type="button"
                   data-testid="insar-burst-preflight-btn"
-                  disabled={!hasRequiredBurst || localBurstPreflightBusy}
+                  disabled={!burstInputsValid || localBurstPreflightBusy}
                   onClick={() => void onPreflightLocalBurst(burstDraft)}
                   className="eo-settings-btn-primary h-7 px-2.5 text-xs disabled:opacity-45"
                 >
@@ -1203,9 +1251,14 @@ export function InsarNodeInspector({
                   type="checkbox"
                   data-testid="insar-burst-esd-toggle"
                   checked={burstDraft.esd_enabled ?? true}
-                  onChange={(e) =>
-                    setBurstDraft({ ...burstDraft, esd_enabled: e.target.checked })
-                  }
+                  onChange={(e) => {
+                    const next: LocalBurstPairInputs = {
+                      ...burstDraft,
+                      esd_enabled: e.target.checked,
+                    };
+                    setBurstDraft(next);
+                    onUpdateLocalBurstInputs?.(next);
+                  }}
                   className="h-3.5 w-3.5 accent-sp-accent-fill"
                 />
                 <span>{t("panels.insarWorkbench.burstEsdEnabledLabel")}</span>
@@ -1215,7 +1268,7 @@ export function InsarNodeInspector({
               <button
                 type="button"
                 data-testid="insar-burst-run-btn"
-                disabled={!hasRequiredBurst || localBurstRunning}
+                disabled={!burstInputsValid || localBurstRunning}
                 onClick={() => void onRunLocalBurst(burstDraft)}
                 className="eo-settings-btn-secondary h-8 w-full justify-center px-3 text-xs disabled:opacity-45"
               >

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use num_complex::{Complex32, Complex64};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::atomic_io;
@@ -205,6 +206,48 @@ pub fn stitch_midline_seam(
     })
 }
 
+/// Computes global `t0`-referenced integer azimuth row offsets to eliminate cumulative drift.
+fn compute_global_row_offsets(
+    metas: &[&BurstPhysicsMeta],
+) -> Result<(Vec<usize>, usize), BurstL2Error> {
+    if metas.is_empty() {
+        return Err(BurstL2Error::InvalidRequest(
+            "multi-burst metadata list is empty".to_string(),
+        ));
+    }
+    let t0 = metas[0].burst_start_time;
+    let dt_az = metas[0].azimuth_time_interval;
+    if !dt_az.is_finite() || dt_az <= 0.0 {
+        return Err(BurstL2Error::InvalidRequest(
+            "invalid azimuth_time_interval for multi-burst stitching".to_string(),
+        ));
+    }
+    let mut offsets = Vec::with_capacity(metas.len());
+    offsets.push(0usize);
+    let mut total_lines = metas[0].lines_per_burst;
+    for k in 1..metas.len() {
+        let dt = metas[k].burst_start_time.seconds_since(t0);
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "burst {k} start time does not advance monotonically from burst 0 (dt={dt:.6} s)"
+            )));
+        }
+        let off = (dt / dt_az).round() as usize;
+        if off <= offsets[k - 1] {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "burst {k} global row offset ({off}) is not strictly greater than previous ({})",
+                offsets[k - 1]
+            )));
+        }
+        offsets.push(off);
+        let end = off.checked_add(metas[k].lines_per_burst).ok_or_else(|| {
+            BurstL2Error::ArithmeticOverflow("multi-burst total_lines".to_string())
+        })?;
+        total_lines = total_lines.max(end);
+    }
+    Ok((offsets, total_lines))
+}
+
 /// Validates a multi-burst request strictly read-only with zero disk side effects.
 pub fn preflight_multi_burst_pair(
     req: &MultiBurstIfgRequest,
@@ -214,26 +257,46 @@ pub fn preflight_multi_burst_pair(
             "multi-burst request must contain at least 1 burst pair".to_string(),
         ));
     }
+    req.goldstein.validate()?;
+    req.unwrap.validate()?;
+    req.geocode.validate()?;
     req.esd.validate()?;
     let mut plans = Vec::with_capacity(req.pairs.len());
-    let mut metas = Vec::with_capacity(req.pairs.len());
+    let mut m_metas = Vec::with_capacity(req.pairs.len());
+    let mut s_metas = Vec::with_capacity(req.pairs.len());
     for pair in &req.pairs {
         let single = single_req_from_pair(req, pair);
         let validated = atomic_io::validate_inputs(&single)?;
         plans.push(validated.plan);
-        metas.push(validated.master_meta);
+        m_metas.push(validated.master_meta);
+        s_metas.push(validated.secondary_meta);
     }
-    let mut order: Vec<usize> = (0..metas.len()).collect();
-    order.sort_by_key(|&i| metas[i].burst_start_time);
+    let mut order: Vec<usize> = (0..m_metas.len()).collect();
+    order.sort_by_key(|&i| m_metas[i].burst_start_time);
 
-    let mut total_lines = metas[order[0]].lines_per_burst;
-    let mut row_off = 0usize;
+    let ordered_m: Vec<&BurstPhysicsMeta> = order.iter().map(|&i| &m_metas[i]).collect();
+    let mut merged_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for m in &ordered_m {
+        let (bb, _) = m
+            .geogrid
+            .burst_bounds(m.lines_per_burst, m.samples_per_burst);
+        merged_bbox[0] = merged_bbox[0].min(bb[0]);
+        merged_bbox[1] = merged_bbox[1].min(bb[1]);
+        merged_bbox[2] = merged_bbox[2].max(bb[2]);
+        merged_bbox[3] = merged_bbox[3].max(bb[3]);
+    }
     for w in order.windows(2) {
-        let ovl = detect_burst_overlap(&metas[w[0]], &metas[w[1]])?;
-        row_off = row_off.checked_add(ovl.integer_row_shift).ok_or_else(|| {
-            BurstL2Error::ArithmeticOverflow("multi-burst row offset".to_string())
-        })?;
-        total_lines = total_lines.max(row_off + metas[w[1]].lines_per_burst);
+        let _ = detect_burst_overlap(&m_metas[w[0]], &m_metas[w[1]])?;
+        let _ = detect_burst_overlap(&s_metas[w[0]], &s_metas[w[1]])?;
+    }
+    let (_, total_lines) = compute_global_row_offsets(&ordered_m)?;
+    if req.geocode.enabled {
+        let _ = req.geocode.validate_grid_bounds(merged_bbox)?;
     }
 
     let mut summary = plans[order[0]].clone();
@@ -244,6 +307,15 @@ pub fn preflight_multi_burst_pair(
             "multilook exceeds stitched burst dimensions".to_string(),
         ));
     }
+    let mut merged_warnings = Vec::new();
+    for i in &order {
+        for w in &plans[*i].warnings {
+            if !merged_warnings.contains(w) {
+                merged_warnings.push(w.clone());
+            }
+        }
+    }
+    summary.warnings = merged_warnings;
     Ok(summary)
 }
 
@@ -296,33 +368,40 @@ pub fn run_multi_burst_dinsar(
 
     let k_count = validated_pairs.len();
     let mut overlaps: Vec<BurstOverlapWindow> = Vec::with_capacity(k_count - 1);
-    let mut row_offsets: Vec<usize> = vec![0];
-    let mut total_lines = validated_pairs[0].1.master_meta.lines_per_burst;
-    let mut running_off = 0usize;
+    let ordered_m_refs: Vec<&BurstPhysicsMeta> = validated_pairs
+        .iter()
+        .map(|(_, v)| &v.master_meta)
+        .collect();
+    let (row_offsets, total_lines) = compute_global_row_offsets(&ordered_m_refs)?;
     for k in 0..(k_count - 1) {
         let ovl = detect_burst_overlap(
             &validated_pairs[k].1.master_meta,
             &validated_pairs[k + 1].1.master_meta,
         )?;
-        running_off = running_off
-            .checked_add(ovl.integer_row_shift)
-            .ok_or_else(|| {
-                BurstL2Error::ArithmeticOverflow("multi-burst row offset".to_string())
-            })?;
-        row_offsets.push(running_off);
-        total_lines =
-            total_lines.max(running_off + validated_pairs[k + 1].1.master_meta.lines_per_burst);
+        // Validate secondary burst ordering, swath/pol/sampling consistency, and positive overlap.
+        let _ = detect_burst_overlap(
+            &validated_pairs[k].1.secondary_meta,
+            &validated_pairs[k + 1].1.secondary_meta,
+        )?;
         overlaps.push(ovl);
     }
+    let _ = total_lines;
     let samples = validated_pairs[0].1.master_meta.samples_per_burst;
-    let mut warnings = validated_pairs[0].1.plan.warnings.clone();
+    let mut warnings = Vec::new();
+    for (_, v) in &validated_pairs {
+        for w in &v.plan.warnings {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+    }
     let dem: Option<GeoTiffDem> = validated_pairs[0].1.dem.take();
     let coh_win_rg = validated_pairs[0].1.coh_win_rg;
     let coh_win_az = validated_pairs[0].1.coh_win_az;
     let dem_source = validated_pairs[0].1.plan.dem_source.clone();
     stage_ms.insert("preflight".to_string(), t0.elapsed().as_millis() as u64);
 
-    // Build orbits, TOPS ramps, LUTs, and load SLC rasters.
+    // Build orbits, TOPS ramps, LUTs (with 24x24 external DEM extrema scan), and load SLC rasters.
     emit("geometry_lut", 0.12, "Building multi-burst geometry LUTs");
     let t_lut = Instant::now();
     let mut m_orbits = Vec::with_capacity(k_count);
@@ -340,14 +419,28 @@ pub fn run_multi_burst_dinsar(
             v.master_meta.lines_per_burst,
             v.master_meta.samples_per_burst,
         );
-        let lut = TwoStageGeometryLut::build(
-            &v.master_meta,
-            &mo,
-            &v.secondary_meta,
-            &so,
-            gg_hmin,
-            gg_hmax,
-        )?;
+        let (h_min, h_max) = if let Some(ref d) = dem {
+            let mut lo = gg_hmin;
+            let mut hi = gg_hmax;
+            let l_max = v.master_meta.lines_per_burst.saturating_sub(1) as f64;
+            let s_max = v.master_meta.samples_per_burst.saturating_sub(1) as f64;
+            for il in 0..=24 {
+                let l = l_max * (il as f64 / 24.0);
+                for is in 0..=24 {
+                    let s = s_max * (is as f64 / 24.0);
+                    let (lat, lon, _, _) = v.master_meta.geogrid.interpolate(l, s);
+                    if let Some(h) = d.sample_bilinear(lat, lon)? {
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                    }
+                }
+            }
+            (lo, hi)
+        } else {
+            (gg_hmin, gg_hmax)
+        };
+        let lut =
+            TwoStageGeometryLut::build(&v.master_meta, &mo, &v.secondary_meta, &so, h_min, h_max)?;
         let mr = TopsRampParams::from_meta(&v.master_meta, &mo)?;
         m_orbits.push(mo);
         s_orbits.push(so);
@@ -414,6 +507,8 @@ pub fn run_multi_burst_dinsar(
                     esd_total_px,
                     Some((ovl.k_line_start, ovl.k_line_end)),
                 )?;
+                let next_lines = validated_pairs[k + 1].1.master_meta.lines_per_burst;
+                let n_ovl_next = n_ovl.saturating_add(1).min(next_lines);
                 let on = compute_full_res_burst_ifg(
                     &master_slcs[k + 1],
                     &secondary_slcs[k + 1],
@@ -426,7 +521,7 @@ pub fn run_multi_burst_dinsar(
                     req.geometry_mode,
                     req.sinc_window,
                     esd_total_px,
-                    Some((0, n_ovl)),
+                    Some((0, n_ovl_next)),
                 )?;
                 accumulate_overlap_esd(
                     ovl,
@@ -536,49 +631,109 @@ pub fn run_multi_burst_dinsar(
         max_lut_res = max_lut_res.max(b.coreg_lut_max_residual_px);
     }
 
+    let dem_coverage_ratio = if dem.is_some() && dem_checked > 0 {
+        dem_used as f64 / dem_checked as f64
+    } else {
+        0.0
+    };
+    if dem.is_some() {
+        warnings.retain(|w| w != "PARTIAL_DEM_COVERAGE");
+        if dem_coverage_ratio < 0.01 {
+            return Err(BurstL2Error::DemNoOverlap {
+                coverage_ratio: dem_coverage_ratio,
+            });
+        }
+        if dem_coverage_ratio < 0.99 {
+            warnings.push("PARTIAL_DEM_COVERAGE".to_string());
+        }
+    }
+
     let ml_az = req.multilook_azimuth;
     let ml_rg = req.multilook_range;
     let out_h = stitched.lines / ml_az;
     let out_w = stitched.samples / ml_rg;
     let block_total = ml_az * ml_rg;
     let total_out = out_h * out_w;
+    let same_coh_win = coh_win_az == ml_az && coh_win_rg == ml_rg;
     let mut multilook_complex = vec![Complex32::new(0.0, 0.0); total_out];
     let mut wrapped_phase = vec![f32::NAN; total_out];
     let mut coherence = vec![f32::NAN; total_out];
     let mut amplitude_db = vec![f32::NAN; total_out];
 
-    for ol in 0..out_h {
-        let l0 = ol * ml_az;
-        for os in 0..out_w {
-            let s0 = os * ml_rg;
-            let mut sum_ifg = Complex64::new(0.0, 0.0);
-            let mut sum_m2 = 0.0f64;
-            let mut sum_s2 = 0.0f64;
-            let mut valid_n = 0usize;
-            for dl in 0..ml_az {
-                let row = (l0 + dl) * stitched.samples;
-                for ds in 0..ml_rg {
-                    let idx = row + s0 + ds;
-                    let z = stitched.ifg_complex[idx];
-                    if z.re.is_finite() && z.im.is_finite() {
-                        sum_ifg += Complex64::new(z.re as f64, z.im as f64);
-                        sum_m2 += stitched.master_power[idx] as f64;
-                        sum_s2 += stitched.secondary_power[idx] as f64;
-                        valid_n += 1;
+    // Parallel multilook + optional independent sliding coherence window matching single-burst mode.
+    multilook_complex
+        .par_chunks_mut(out_w)
+        .zip(wrapped_phase.par_chunks_mut(out_w))
+        .zip(coherence.par_chunks_mut(out_w))
+        .zip(amplitude_db.par_chunks_mut(out_w))
+        .enumerate()
+        .for_each(|(ol, (((ml_row, ph_row), coh_row), amp_row))| {
+            let l0 = ol * ml_az;
+            let lc = (l0 + ml_az / 2) as isize;
+            let half_az = (coh_win_az / 2) as isize;
+            let half_rg = (coh_win_rg / 2) as isize;
+            for os in 0..out_w {
+                let s0 = os * ml_rg;
+                let mut sum_ifg = Complex64::new(0.0, 0.0);
+                let mut sum_m2 = 0.0f64;
+                let mut sum_s2 = 0.0f64;
+                let mut valid_n = 0usize;
+                for dl in 0..ml_az {
+                    let row = (l0 + dl) * stitched.samples;
+                    for ds in 0..ml_rg {
+                        let idx = row + s0 + ds;
+                        let z = stitched.ifg_complex[idx];
+                        if z.re.is_finite() && z.im.is_finite() {
+                            sum_ifg += Complex64::new(z.re as f64, z.im as f64);
+                            sum_m2 += stitched.master_power[idx] as f64;
+                            sum_s2 += stitched.secondary_power[idx] as f64;
+                            valid_n += 1;
+                        }
+                    }
+                }
+                if valid_n * 2 >= block_total && sum_m2 > 0.0 && sum_s2 > 0.0 {
+                    let denom = (sum_m2 * sum_s2).sqrt();
+                    let norm = sum_ifg / denom;
+                    ml_row[os] = Complex32::new(norm.re as f32, norm.im as f32);
+                    ph_row[os] = sum_ifg.im.atan2(sum_ifg.re) as f32;
+                    amp_row[os] = (10.0 * (sum_m2 / (valid_n as f64) + 1e-12).log10()) as f32;
+                    if same_coh_win {
+                        coh_row[os] = (sum_ifg.norm() / denom).clamp(0.0, 1.0) as f32;
+                    } else {
+                        let sc = (s0 + ml_rg / 2) as isize;
+                        let mut c_ifg = Complex64::new(0.0, 0.0);
+                        let mut c_m2 = 0.0f64;
+                        let mut c_s2 = 0.0f64;
+                        let mut c_valid = 0usize;
+                        let mut c_total = 0usize;
+                        for rr in (lc - half_az)..(lc - half_az + coh_win_az as isize) {
+                            if rr < 0 || (rr as usize) >= stitched.lines {
+                                continue;
+                            }
+                            let row = (rr as usize) * stitched.samples;
+                            for cc in (sc - half_rg)..(sc - half_rg + coh_win_rg as isize) {
+                                if cc < 0 || (cc as usize) >= stitched.samples {
+                                    continue;
+                                }
+                                c_total += 1;
+                                let idx = row + (cc as usize);
+                                let z = stitched.ifg_complex[idx];
+                                if z.re.is_finite() && z.im.is_finite() {
+                                    c_ifg += Complex64::new(z.re as f64, z.im as f64);
+                                    c_m2 += stitched.master_power[idx] as f64;
+                                    c_s2 += stitched.secondary_power[idx] as f64;
+                                    c_valid += 1;
+                                }
+                            }
+                        }
+                        if c_total > 0 && c_valid * 2 >= c_total && c_m2 > 0.0 && c_s2 > 0.0 {
+                            coh_row[os] =
+                                (c_ifg.norm() / (c_m2 * c_s2).sqrt()).clamp(0.0, 1.0) as f32;
+                        }
                     }
                 }
             }
-            if valid_n * 2 >= block_total && sum_m2 > 0.0 && sum_s2 > 0.0 {
-                let denom = (sum_m2 * sum_s2).sqrt();
-                let oidx = ol * out_w + os;
-                let norm = sum_ifg / denom;
-                multilook_complex[oidx] = Complex32::new(norm.re as f32, norm.im as f32);
-                wrapped_phase[oidx] = sum_ifg.im.atan2(sum_ifg.re) as f32;
-                coherence[oidx] = (sum_ifg.norm() / denom).clamp(0.0, 1.0) as f32;
-                amplitude_db[oidx] = (10.0 * (sum_m2 / (valid_n as f64) + 1e-12).log10()) as f32;
-            }
-        }
-    }
+        });
     stage_ms.insert(
         "interferogram".to_string(),
         t_ifg.elapsed().as_millis() as u64,

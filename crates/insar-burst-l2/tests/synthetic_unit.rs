@@ -2672,5 +2672,270 @@ fn xml_custom_folder_numeric_stem_selector() {
     fs::copy(&xml_path, &bad_xml).unwrap();
     assert!(insar_burst_l2::parse_burst_xml_file(&bad_xml, Some(&bad_tiff), None).is_err());
 
+    // [m-1] Mismatched numeric stems (7.tiff + 8.xml) must fail closed.
+    let xml_8 = dir.join("8.xml");
+    fs::copy(&xml_path, &xml_8).unwrap();
+    assert!(insar_burst_l2::parse_burst_xml_file(&xml_8, Some(&tiff_path), None).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn esd_fractional_line_shift_zero_row_slip() {
+    let dt_az = 1.0 / 486.486_310_299_552_94;
+    let fs_rg = 64_345_238.125_714_28;
+    let tau_0 = 5.331_378e-3;
+    let k_s = 3_950.0;
+    let samples = 32usize;
+    let lines_per_burst = 1500usize;
+    let n_shift = 1482usize;
+    let overlap_rows = lines_per_burst - n_shift; // 18 rows
+    let eta_c = 0.5 * ((lines_per_burst - 1) as f64) * dt_az;
+
+    let ramp_k = TopsRampParams::from_polynomials(
+        k_s,
+        eta_c,
+        dt_az,
+        tau_0,
+        fs_rg,
+        samples,
+        tau_0,
+        vec![-2_320.0, 2.5e5],
+        tau_0,
+        vec![15.0, -4.0e3],
+    )
+    .unwrap();
+    let ramp_next = TopsRampParams::from_polynomials(
+        k_s,
+        eta_c,
+        dt_az,
+        tau_0,
+        fs_rg,
+        samples,
+        tau_0,
+        vec![-2_320.0, 2.5e5],
+        tau_0,
+        vec![12.0, -3.5e3],
+    )
+    .unwrap();
+
+    // Test fractional shifts N + 0.0002 (XML microsecond truncation) and N + 0.35.
+    for frac in [0.0002_f64, 0.35_f64] {
+        let line_shift = (n_shift as f64) + frac;
+        let ovl = insar_burst_l2::BurstOverlapWindow {
+            k_line_start: n_shift,
+            k_line_end: lines_per_burst,
+            line_shift,
+            integer_row_shift: n_shift,
+            overlap_duration_s: (overlap_rows as f64) * dt_az,
+        };
+        let true_shift_px = 0.006_f64;
+        let true_dt_s = true_shift_px * dt_az;
+        let mut ifg_k = vec![Complex32::new(0.0, 0.0); overlap_rows * samples];
+        let mut ifg_n = vec![Complex32::new(0.0, 0.0); overlap_rows * samples];
+        let mp = vec![1.0f32; overlap_rows * samples];
+        let sp = vec![1.0f32; overlap_rows * samples];
+
+        for r in 0..overlap_rows {
+            let lk = (ovl.k_line_start + r) as f64;
+            let rn = (lk - ovl.line_shift).round() as usize;
+            assert_eq!(rn, r, "expected exact nearest-row pairing for frac={frac}");
+            for s in 0..samples {
+                let fk = insar_burst_l2::instantaneous_doppler_hz(&ramp_k, lk, s);
+                let fn_hz = insar_burst_l2::instantaneous_doppler_hz(&ramp_next, rn as f64, s);
+                let base_phase = 0.5 * (r as f64 * 0.1 + s as f64 * 0.05);
+                let pk = base_phase + 2.0 * std::f64::consts::PI * fk * true_dt_s;
+                let pn = base_phase + 2.0 * std::f64::consts::PI * fn_hz * true_dt_s;
+                ifg_k[r * samples + s] = Complex32::new(pk.cos() as f32, pk.sin() as f32);
+                ifg_n[rn * samples + s] = Complex32::new(pn.cos() as f32, pn.sin() as f32);
+            }
+        }
+        let ovl_k = insar_burst_l2::BurstFullResIfg {
+            lines: overlap_rows,
+            samples,
+            ifg_complex: ifg_k,
+            master_power: mp.clone(),
+            secondary_power: sp.clone(),
+            rg_off_sum: 0.0,
+            az_off_sum: 0.0,
+            off_count: 0,
+            dem_used: 0,
+            dem_checked: 0,
+            coreg_lut_max_residual_px: 0.0,
+        };
+        let ovl_n = insar_burst_l2::BurstFullResIfg {
+            lines: overlap_rows,
+            samples,
+            ifg_complex: ifg_n,
+            master_power: mp,
+            secondary_power: sp,
+            rg_off_sum: 0.0,
+            az_off_sum: 0.0,
+            off_count: 0,
+            dem_used: 0,
+            dem_checked: 0,
+            coreg_lut_max_residual_px: 0.0,
+        };
+        let mut z_sum = num_complex::Complex64::new(0.0, 0.0);
+        let mut w_mag = 0.0f64;
+        let mut w_df = 0.0f64;
+        let mut valid_px = 0usize;
+        insar_burst_l2::accumulate_overlap_esd(
+            &ovl,
+            &ramp_k,
+            &ramp_next,
+            &ovl_k,
+            &ovl_n,
+            0.50,
+            &mut z_sum,
+            &mut w_mag,
+            &mut w_df,
+            &mut valid_px,
+        );
+        let est = insar_burst_l2::finalize_esd_estimate(z_sum, w_mag, w_df, valid_px, dt_az)
+            .expect("ESD estimate");
+        assert!(
+            (est.delta_l_px - true_shift_px).abs() < 0.0005,
+            "frac={frac}: got {:.6} px, want {true_shift_px:.6} px",
+            est.delta_l_px
+        );
+    }
+}
+
+#[test]
+fn multi_burst_rejects_out_of_order_secondary_and_dem_no_overlap() {
+    let dir = make_temp_dir("multiburst_neg");
+    let dirs = [
+        dir.join("m0"),
+        dir.join("m1"),
+        dir.join("s0"),
+        dir.join("s1"),
+    ];
+    for d in &dirs {
+        fs::create_dir_all(d).unwrap();
+    }
+    let dt_az = 0.002055556;
+    let t_m0 = UtcTimestamp::parse("2026-10-19T11:50:20.000000").unwrap();
+    let t_m1 = t_m0.add_seconds(12.0 * dt_az).unwrap(); // 4-line overlap on 16-line bursts
+    let t_s0 = UtcTimestamp::parse("2026-10-31T11:50:20.000000").unwrap();
+    let t_s1 = t_s0.add_seconds(12.0 * dt_az).unwrap();
+
+    let (m0_t, m0_x) = write_synthetic_burst_files(
+        &dirs[0],
+        "S1D",
+        "IW1",
+        "VV",
+        &t_m0.format_iso_micros(),
+        16,
+        32,
+        12,
+    );
+    let (m1_t, m1_x) = write_synthetic_burst_files(
+        &dirs[1],
+        "S1D",
+        "IW1",
+        "VV",
+        &t_m1.format_iso_micros(),
+        16,
+        32,
+        12,
+    );
+    let (s0_t, s0_x) = write_synthetic_burst_files(
+        &dirs[2],
+        "S1D",
+        "IW1",
+        "VV",
+        &t_s0.format_iso_micros(),
+        16,
+        32,
+        12,
+    );
+    let (s1_t, s1_x) = write_synthetic_burst_files(
+        &dirs[3],
+        "S1D",
+        "IW1",
+        "VV",
+        &t_s1.format_iso_micros(),
+        16,
+        32,
+        12,
+    );
+
+    // 1) Out-of-order secondary bursts (m0 paired with s1, m1 paired with s0) must fail closed.
+    let bad_req = insar_burst_l2::MultiBurstIfgRequest {
+        pairs: vec![
+            insar_burst_l2::BurstPairPaths {
+                master_tiff: m0_t.clone(),
+                master_xml: m0_x.clone(),
+                secondary_tiff: s1_t.clone(),
+                secondary_xml: s1_x.clone(),
+                master_burst_selector: None,
+                secondary_burst_selector: None,
+            },
+            insar_burst_l2::BurstPairPaths {
+                master_tiff: m1_t.clone(),
+                master_xml: m1_x.clone(),
+                secondary_tiff: s0_t.clone(),
+                secondary_xml: s0_x.clone(),
+                master_burst_selector: None,
+                secondary_burst_selector: None,
+            },
+        ],
+        master_eof: None,
+        secondary_eof: None,
+        dem_path: None,
+        output_dir: dir.join("out_bad_order"),
+        rslc_output_dir: None,
+        multilook_range: 2,
+        multilook_azimuth: 2,
+        coherence_window_range: None,
+        coherence_window_azimuth: None,
+        geometry_mode: insar_burst_l2::GeometryMode::TwoStageLut,
+        sinc_window: SincWindow::default(),
+        allow_zero_temporal_baseline: false,
+        overwrite: true,
+        write_rslc: false,
+        include_preview_legend: false,
+        goldstein: insar_burst_l2::GoldsteinConfig::default(),
+        unwrap: insar_burst_l2::UnwrapConfig::default(),
+        geocode: insar_burst_l2::GeocodeConfig::default(),
+        run_unwrap: false,
+        esd: insar_burst_l2::EsdConfig::default(),
+    };
+    assert!(insar_burst_l2::preflight_multi_burst_pair(&bad_req).is_err());
+
+    // 2) Non-overlapping external DEM must fail closed in multi-burst mode.
+    let far_dem = dir.join("far_dem.tif");
+    let dem_bytes = build_synthetic_dem_tiff(
+        16,
+        16,
+        DemSpec {
+            tiled: false,
+            deflate: false,
+            sample_fmt: 3,
+            bps: 32,
+            predictor: 1,
+            epsg: 4326,
+            lon0: 10.0,
+            lat0: 10.0,
+            step: 0.01,
+            nodata: None,
+        },
+        &vec![100.0f32; 256],
+        &[],
+    );
+    fs::write(&far_dem, dem_bytes).unwrap();
+    let mut dem_req = bad_req;
+    dem_req.pairs[0].secondary_tiff = s0_t;
+    dem_req.pairs[0].secondary_xml = s0_x;
+    dem_req.pairs[1].secondary_tiff = s1_t;
+    dem_req.pairs[1].secondary_xml = s1_x;
+    dem_req.dem_path = Some(far_dem);
+    let err = insar_burst_l2::run_multi_burst_dinsar(&dem_req, None).unwrap_err();
+    assert!(
+        matches!(err, BurstL2Error::DemNoOverlap { .. }),
+        "expected DemNoOverlap, got {err:?}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

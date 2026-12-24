@@ -1739,22 +1739,33 @@ fn compute_sop01_stale_flags(
     let cur_esd_en = inputs.map(|i| i.esd_enabled).unwrap_or(true);
 
     if let Some(ref sig) = bqc.signature {
+        let extra_matches = cur_extra.len() == sig.extra_burst_pairs.len()
+            && cur_extra
+                .iter()
+                .zip(sig.extra_burst_pairs.iter())
+                .all(|(a, b)| {
+                    a.master_tiff.trim() == b.master_tiff.trim()
+                        && a.master_xml.trim() == b.master_xml.trim()
+                        && a.secondary_tiff.trim() == b.secondary_tiff.trim()
+                        && a.secondary_xml.trim() == b.secondary_xml.trim()
+                });
         let rslc_stale = inputs.is_some()
             && ((cur_mt.is_some() && cur_mt.as_deref() != Some(sig.master_tiff.trim()))
                 || (cur_mx.is_some() && cur_mx.as_deref() != Some(sig.master_xml.trim()))
                 || (cur_st.is_some() && cur_st.as_deref() != Some(sig.secondary_tiff.trim()))
                 || (cur_sx.is_some() && cur_sx.as_deref() != Some(sig.secondary_xml.trim()))
-                || cur_extra != sig.extra_burst_pairs.as_slice());
+                || !extra_matches);
         let dem_orbit_stale = rslc_stale
             || (inputs.is_some()
                 && (cur_dem != normalize_opt_str(sig.dem_path.as_deref())
                     || cur_meof != normalize_opt_str(sig.master_eof.as_deref())
                     || cur_seof != normalize_opt_str(sig.secondary_eof.as_deref())));
+        let eff_write_rslc = cur_write_rslc && cur_extra.is_empty();
         let coreg_stale = rslc_stale
             || dem_orbit_stale
             || cur_ml_rg != sig.multilook_range
             || cur_ml_az != sig.multilook_azimuth
-            || cur_write_rslc != sig.write_rslc
+            || eff_write_rslc != sig.write_rslc
             || (!cur_extra.is_empty() && cur_esd_en != sig.esd_enabled)
             || cur_gold_en != sig.goldstein_enabled
             || cur_gold_mode != sig.goldstein_alpha_mode
@@ -3048,8 +3059,17 @@ pub fn update_project_recipe(
                         inp.secondary_eof.as_deref(),
                     )?,
                     extra_burst_pairs: {
-                        let mut out = Vec::with_capacity(inp.extra_burst_pairs.len().min(8));
-                        for (idx, p) in inp.extra_burst_pairs.iter().take(8).enumerate() {
+                        if inp.extra_burst_pairs.len() > 8 {
+                            return Err(shell_err(
+                                "INSAR_PROJECT_INVALID_PARAM",
+                                &format!(
+                                    "At most 8 adjacent extra burst pairs are supported (got {}).",
+                                    inp.extra_burst_pairs.len()
+                                ),
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(inp.extra_burst_pairs.len());
+                        for (idx, p) in inp.extra_burst_pairs.iter().enumerate() {
                             let mt = validate_optional_path_str(
                                 &format!("local_burst_inputs.extra_burst_pairs[{idx}].master_tiff"),
                                 Some(p.master_tiff.as_str()),
@@ -3074,6 +3094,15 @@ pub fn update_project_recipe(
                                 Some(p.secondary_xml.as_str()),
                             )?
                             .unwrap_or_default();
+                            if mt.is_empty() || mx.is_empty() || st.is_empty() || sx.is_empty() {
+                                return Err(shell_err(
+                                    "INSAR_PROJECT_INVALID_PARAM",
+                                    &format!(
+                                        "Adjacent burst pair #{} must have all 4 file paths specified.",
+                                        idx + 2
+                                    ),
+                                ));
+                            }
                             out.push(BurstPairInputPaths {
                                 master_tiff: mt,
                                 master_xml: mx,
@@ -5146,5 +5175,198 @@ mod tests {
         assert!(!m6["l2_local_coreg_ifg"]);
         assert!(!m6["l2_local_unwrap"]);
         assert!(m6["l3_dinsar_geocode_qc"]);
+    }
+
+    #[test]
+    fn sop01_multiburst_rejects_partial_or_excess_pairs_and_avoids_false_write_rslc_stale() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "MB Test".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let extra_pair = BurstPairInputPaths {
+            master_tiff: "/tmp/m2.tiff".to_owned(),
+            master_xml: "/tmp/m2.xml".to_owned(),
+            secondary_tiff: "/tmp/s2.tiff".to_owned(),
+            secondary_xml: "/tmp/s2.xml".to_owned(),
+        };
+
+        // 1) Half-filled extra burst pair must be rejected.
+        let mut partial = extra_pair.clone();
+        partial.secondary_xml = "".to_owned();
+        let partial_res = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(LocalBurstPairInputs {
+                    master_tiff: Some("/tmp/m1.tiff".to_owned()),
+                    master_xml: Some("/tmp/m1.xml".to_owned()),
+                    secondary_tiff: Some("/tmp/s1.tiff".to_owned()),
+                    secondary_xml: Some("/tmp/s1.xml".to_owned()),
+                    dem_path: None,
+                    master_eof: None,
+                    secondary_eof: None,
+                    extra_burst_pairs: vec![partial],
+                    esd_enabled: true,
+                })),
+                aoi_summary: None,
+            },
+        );
+        assert!(partial_res.is_err());
+
+        // 2) > 8 extra burst pairs must be rejected.
+        let excess_res = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(LocalBurstPairInputs {
+                    master_tiff: Some("/tmp/m1.tiff".to_owned()),
+                    master_xml: Some("/tmp/m1.xml".to_owned()),
+                    secondary_tiff: Some("/tmp/s1.tiff".to_owned()),
+                    secondary_xml: Some("/tmp/s1.xml".to_owned()),
+                    dem_path: None,
+                    master_eof: None,
+                    secondary_eof: None,
+                    extra_burst_pairs: vec![extra_pair.clone(); 9],
+                    esd_enabled: true,
+                })),
+                aoi_summary: None,
+            },
+        );
+        assert!(excess_res.is_err());
+
+        // 3) Valid multi-burst signature with write_rslc=false must NOT false-stale against default write_rslc=true.
+        let pair_dir = proj_root.join("03_Ifg_Stacks").join("pair_nb2");
+        fs::create_dir_all(&pair_dir).unwrap();
+        let qc = serde_json::json!({
+            "schema_version": 2,
+            "master_burst_id": "M (2 bursts)",
+            "secondary_burst_id": "S (2 bursts)",
+            "platform": "S1A",
+            "subswath": "IW2",
+            "polarization": "VV",
+            "pass_direction": "Descending",
+            "master_date": "20250105",
+            "secondary_date": "20250117",
+            "radar_wavelength_m": 0.05546576,
+            "multilook": [10, 2],
+            "coherence_window": [10, 2],
+            "output_shape": [100, 100],
+            "footprint_wgs84_bbox": [87.0, 28.0, 88.0, 29.0],
+            "temporal_baseline_days": 12.0,
+            "perp_baseline_m": -25.0,
+            "parallel_baseline_m": -3.0,
+            "master_orbit_source": "esa_pod_eof",
+            "secondary_orbit_source": "esa_pod_eof",
+            "dem_source": "external_geotiff",
+            "dem_coverage_ratio": 1.0,
+            "mean_range_offset_px": 0.2,
+            "mean_azimuth_offset_px": 0.05,
+            "coreg_lut_max_residual_px": 1e-6,
+            "warnings": [],
+            "valid_pixel_ratio": 0.95,
+            "mean_coherence": 0.72,
+            "median_coherence": 0.74,
+            "p90_coherence": 0.88,
+            "goldstein_enabled": true,
+            "goldstein_mean_alpha": 0.3,
+            "elapsed_ms_by_stage": {},
+            "total_elapsed_ms": 5000,
+            "artifacts": []
+        });
+        fs::write(pair_dir.join("burst_ifg_qc.json"), qc.to_string()).unwrap();
+        let sig = LocalBurstRunSignature {
+            master_tiff: "/tmp/m1.tiff".to_owned(),
+            master_xml: "/tmp/m1.xml".to_owned(),
+            secondary_tiff: "/tmp/s1.tiff".to_owned(),
+            secondary_xml: "/tmp/s1.xml".to_owned(),
+            dem_path: None,
+            master_eof: None,
+            secondary_eof: None,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            write_rslc: false,
+            goldstein_enabled: true,
+            goldstein_alpha_mode: "adaptive".to_owned(),
+            goldstein_alpha: 0.5,
+            unwrap_coherence_threshold: 0.25,
+            unwrap_min_component_pixels: 64,
+            geocode_enabled: true,
+            geocode_resolution_deg: insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG,
+            extra_burst_pairs: vec![extra_pair.clone()],
+            esd_enabled: true,
+        };
+        fs::write(
+            pair_dir.join(L2_RUN_SIGNATURE_FILENAME),
+            serde_json::to_vec(&sig).unwrap(),
+        )
+        .unwrap();
+
+        let insp = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::new()),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(LocalBurstPairInputs {
+                    master_tiff: Some("/tmp/m1.tiff".to_owned()),
+                    master_xml: Some("/tmp/m1.xml".to_owned()),
+                    secondary_tiff: Some("/tmp/s1.tiff".to_owned()),
+                    secondary_xml: Some("/tmp/s1.xml".to_owned()),
+                    dem_path: None,
+                    master_eof: None,
+                    secondary_eof: None,
+                    extra_burst_pairs: vec![extra_pair],
+                    esd_enabled: true,
+                })),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let coreg_qc = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_coreg_ifg")
+            .unwrap();
+        assert!(
+            !coreg_qc.stale_due_to_override,
+            "multi-burst run with write_rslc=false must stay non-stale"
+        );
     }
 }

@@ -2522,3 +2522,113 @@ test("SOP-01 isolates progress/run state per project, prevents completion hijack
     assert.ok(drawerA.includes("mean_coh=0.520"));
   });
 });
+
+test("SOP-01 multi-burst rejects half-filled extra pair and persists esd_enabled immediately", async () => {
+  setCurrentLocale("zh-CN");
+  const sop1Recipe = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  let manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_mb_test",
+    name: "Multi-Burst Test",
+    root_dir: "/tmp/proj-mb",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T00:00:00Z",
+    active_recipe_id: "sop_01_local_dinsar",
+    active_l2_engine: "rust_local",
+    local_burst_inputs: {
+      master_tiff: "/m1.tiff",
+      master_xml: "/m1.xml",
+      secondary_tiff: "/s1.tiff",
+      secondary_xml: "/s1.xml",
+      extra_burst_pairs: [],
+      esd_enabled: true,
+    },
+    param_overrides: {},
+    runs: [],
+  };
+  let lastSavedEsd: boolean | undefined;
+  const makeInsp = (): InsarProjectInspection => ({
+    manifest,
+    recipe: sop1Recipe,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-23T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop1Recipe.nodes.map((n): StageQcReport => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: { multilook_range: 10, multilook_azimuth: 2, write_rslc: true },
+  });
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async () => manifest,
+    inspectProject: async () => makeInsp(),
+    updateRecipe: async (req) => {
+      if (req.local_burst_inputs !== undefined) {
+        manifest = { ...manifest, local_burst_inputs: req.local_burst_inputs };
+        lastSavedEsd = req.local_burst_inputs?.esd_enabled;
+      }
+      return makeInsp();
+    },
+  });
+
+  const view = render(
+    React.createElement(InsarProcessingPage, { scenes: [], initialViewMode: "workbench" }),
+  );
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-burst-add-extra-btn") !== null);
+  });
+
+  // Add extra burst pair and fill only 1 field -> error banner shown, Save/Preflight disabled.
+  fireEvent.click(view.getByTestId("insar-burst-add-extra-btn"));
+  fireEvent.change(view.getByTestId("insar-burst-extra-0-master_tiff"), {
+    target: { value: "/m2.tiff" },
+  });
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-burst-extra-validation-error") !== null);
+    assert.equal(view.getByTestId("insar-burst-save-inputs-btn").hasAttribute("disabled"), true);
+    assert.equal(view.getByTestId("insar-burst-preflight-btn").hasAttribute("disabled"), true);
+  });
+
+  // Fill remaining 3 fields -> error clears, buttons enabled.
+  fireEvent.change(view.getByTestId("insar-burst-extra-0-master_xml"), {
+    target: { value: "/m2.xml" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-extra-0-secondary_tiff"), {
+    target: { value: "/s2.tiff" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-extra-0-secondary_xml"), {
+    target: { value: "/s2.xml" },
+  });
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("insar-burst-extra-validation-error"), null);
+    assert.equal(view.getByTestId("insar-burst-save-inputs-btn").hasAttribute("disabled"), false);
+  });
+
+  // Switch to l2_local_coreg_ifg and toggle esd_enabled -> persists immediately.
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+  const esdToggle = await waitFor(() => view.getByTestId("insar-burst-esd-toggle"));
+  fireEvent.click(esdToggle);
+  await waitFor(() => {
+    assert.equal(lastSavedEsd, false);
+  });
+});

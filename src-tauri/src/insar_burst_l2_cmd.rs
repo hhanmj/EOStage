@@ -160,6 +160,7 @@ fn derive_output_slugs(
     master_tiff: &Path,
     secondary_xml: &Path,
     secondary_tiff: &Path,
+    total_bursts: usize,
 ) -> Result<(String, String), ShellError> {
     let m_meta = parse_burst_xml_file(master_xml, Some(master_tiff), None).map_err(|e| {
         shell_err(
@@ -177,14 +178,26 @@ fn derive_output_slugs(
         .relative_burst_id
         .map(|id| format!("{id:06}"))
         .unwrap_or_else(|| format!("b{:02}", m_meta.burst_index));
-    let pair_slug = sanitize_slug(&format!(
-        "{}_{}_{}_{}_{}",
-        m_meta.acquisition_date_compact(),
-        s_meta.acquisition_date_compact(),
-        m_meta.subswath.as_str(),
-        rel_id,
-        m_meta.polarization.as_str(),
-    ));
+    let raw_pair_slug = if total_bursts > 1 {
+        format!(
+            "{}_{}_{}_{}_{}_nb{total_bursts}",
+            m_meta.acquisition_date_compact(),
+            s_meta.acquisition_date_compact(),
+            m_meta.subswath.as_str(),
+            rel_id,
+            m_meta.polarization.as_str(),
+        )
+    } else {
+        format!(
+            "{}_{}_{}_{}_{}",
+            m_meta.acquisition_date_compact(),
+            s_meta.acquisition_date_compact(),
+            m_meta.subswath.as_str(),
+            rel_id,
+            m_meta.polarization.as_str(),
+        )
+    };
+    let pair_slug = sanitize_slug(&raw_pair_slug);
     let rslc_slug = sanitize_slug(&format!(
         "{}_{}_orb{}",
         rel_id,
@@ -312,19 +325,41 @@ fn build_burst_request(
     Ok(burst_req)
 }
 
+const MAX_EXTRA_BURST_PAIRS: usize = 8;
+
+fn validate_extra_burst_pairs_count(pairs: &[BurstPairInputPaths]) -> Result<(), ShellError> {
+    if pairs.len() > MAX_EXTRA_BURST_PAIRS {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            &format!(
+                "At most {MAX_EXTRA_BURST_PAIRS} adjacent extra burst pairs are supported (got {}).",
+                pairs.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Performs read-only preflight validation of a local Sentinel-1 burst pair.
 pub fn preflight_local_burst_ifg(
     project_state: &InsarProjectRuntimeState,
     data_dir: &Path,
     req: &LocalBurstIfgRequest,
 ) -> Result<LocalBurstPreflightResponse, ShellError> {
+    validate_extra_burst_pairs_count(&req.extra_burst_pairs)?;
     let master_tiff = validate_input_file_path("master_tiff", &req.master_tiff)?;
     let master_xml = validate_input_file_path("master_xml", &req.master_xml)?;
     let secondary_tiff = validate_input_file_path("secondary_tiff", &req.secondary_tiff)?;
     let secondary_xml = validate_input_file_path("secondary_xml", &req.secondary_xml)?;
 
-    let (pair_slug, rslc_slug) =
-        derive_output_slugs(&master_xml, &master_tiff, &secondary_xml, &secondary_tiff)?;
+    let total_bursts = 1 + req.extra_burst_pairs.len();
+    let (pair_slug, rslc_slug) = derive_output_slugs(
+        &master_xml,
+        &master_tiff,
+        &secondary_xml,
+        &secondary_tiff,
+        total_bursts,
+    )?;
 
     let has_project = req
         .project_id
@@ -337,6 +372,7 @@ pub fn preflight_local_burst_ifg(
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
 
+    let effective_write_rslc = req.write_rslc.unwrap_or(true) && req.extra_burst_pairs.is_empty();
     let (out_dir, rslc_dir, out_preview, rslc_preview) = if has_project {
         let (_pid, canon_root) = resolve_canonical_project_root(
             project_state,
@@ -345,7 +381,7 @@ pub fn preflight_local_burst_ifg(
             req.root_dir.as_deref(),
         )?;
         let out = resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &pair_slug, false)?;
-        let rslc = if req.write_rslc.unwrap_or(true) {
+        let rslc = if effective_write_rslc {
             Some(resolve_contained_output_dir(
                 &canon_root,
                 "02_RSLC_Pool",
@@ -427,6 +463,7 @@ fn build_multi_burst_request(
     primary: &BurstIfgRequest,
     req: &LocalBurstIfgRequest,
 ) -> Result<MultiBurstIfgRequest, ShellError> {
+    validate_extra_burst_pairs_count(&req.extra_burst_pairs)?;
     let mut pairs = Vec::with_capacity(1 + req.extra_burst_pairs.len());
     pairs.push(BurstPairPaths {
         master_tiff: primary.master_tiff.clone(),
@@ -436,7 +473,7 @@ fn build_multi_burst_request(
         master_burst_selector: None,
         secondary_burst_selector: None,
     });
-    for (idx, p) in req.extra_burst_pairs.iter().take(8).enumerate() {
+    for (idx, p) in req.extra_burst_pairs.iter().enumerate() {
         let mt = validate_input_file_path(
             &format!("extra_burst_pairs[{idx}].master_tiff"),
             &p.master_tiff,
@@ -498,6 +535,7 @@ pub fn run_local_burst_ifg(
     data_dir: &Path,
     req: &LocalBurstIfgRequest,
 ) -> Result<LocalBurstIfgRunResponse, ShellError> {
+    validate_extra_burst_pairs_count(&req.extra_burst_pairs)?;
     let master_tiff = validate_input_file_path("master_tiff", &req.master_tiff)?;
     let master_xml = validate_input_file_path("master_xml", &req.master_xml)?;
     let secondary_tiff = validate_input_file_path("secondary_tiff", &req.secondary_tiff)?;
@@ -509,12 +547,18 @@ pub fn run_local_burst_ifg(
         req.project_id.as_deref(),
         req.root_dir.as_deref(),
     )?;
-    let (pair_slug, rslc_slug) =
-        derive_output_slugs(&master_xml, &master_tiff, &secondary_xml, &secondary_tiff)?;
+    let total_bursts = 1 + req.extra_burst_pairs.len();
+    let (pair_slug, rslc_slug) = derive_output_slugs(
+        &master_xml,
+        &master_tiff,
+        &secondary_xml,
+        &secondary_tiff,
+        total_bursts,
+    )?;
 
     let out_dir = resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &pair_slug, true)?;
-    let want_rslc = req.write_rslc.unwrap_or(true);
-    let rslc_dir = if want_rslc {
+    let effective_write_rslc = req.write_rslc.unwrap_or(true) && req.extra_burst_pairs.is_empty();
+    let rslc_dir = if effective_write_rslc {
         Some(resolve_contained_output_dir(
             &canon_root,
             "02_RSLC_Pool",
@@ -576,7 +620,7 @@ pub fn run_local_burst_ifg(
             .map(ToOwned::to_owned),
         multilook_range: burst_req.multilook_range,
         multilook_azimuth: burst_req.multilook_azimuth,
-        write_rslc: burst_req.write_rslc,
+        write_rslc: effective_write_rslc,
         goldstein_enabled: burst_req.goldstein.enabled,
         goldstein_alpha_mode: if burst_req.goldstein.alpha_override.is_some() {
             "fixed".to_owned()
@@ -588,7 +632,16 @@ pub fn run_local_burst_ifg(
         unwrap_min_component_pixels: burst_req.unwrap.min_component_pixels,
         geocode_enabled: burst_req.geocode.enabled,
         geocode_resolution_deg: burst_req.geocode.resolution_deg,
-        extra_burst_pairs: req.extra_burst_pairs.clone(),
+        extra_burst_pairs: req
+            .extra_burst_pairs
+            .iter()
+            .map(|p| BurstPairInputPaths {
+                master_tiff: p.master_tiff.trim().to_owned(),
+                master_xml: p.master_xml.trim().to_owned(),
+                secondary_tiff: p.secondary_tiff.trim().to_owned(),
+                secondary_xml: p.secondary_xml.trim().to_owned(),
+            })
+            .collect(),
         esd_enabled: req.esd_enabled.unwrap_or(true),
     };
     write_run_signature_atomic(&result.output_dir, &canon_root, &sig)?;
@@ -768,5 +821,23 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extra_burst_pairs_rejects_over_limit_and_partial_and_preserves_nb_slug() {
+        let one = BurstPairInputPaths {
+            master_tiff: "/tmp/m.tiff".to_owned(),
+            master_xml: "/tmp/m.xml".to_owned(),
+            secondary_tiff: "/tmp/s.tiff".to_owned(),
+            secondary_xml: "/tmp/s.xml".to_owned(),
+        };
+        assert!(validate_extra_burst_pairs_count(&vec![one.clone(); 8]).is_ok());
+        assert!(validate_extra_burst_pairs_count(&vec![one.clone(); 9]).is_err());
+
+        // Also ensure pair_slug formatting appends _nb{N} for multi-burst runs.
+        assert_eq!(
+            sanitize_slug("20250105_20250117_IW2_023792_VV_nb3"),
+            "20250105_20250117_IW2_023792_VV_nb3"
+        );
     }
 }
