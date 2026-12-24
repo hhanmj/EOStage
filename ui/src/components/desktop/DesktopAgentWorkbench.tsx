@@ -293,6 +293,7 @@ import { useAgentActivityNotifier } from "./agentActivityHooks";
 import {
   rememberApprovedOutputDir,
   recallApprovedOutputDir,
+  rememberApprovedNisarSubset,
 } from "@/shell/api/approvedOutputDirMemory";
 import {
   projectApproval,
@@ -3360,6 +3361,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
     >
   >([]);
   const [isSteering, setIsSteering] = useState(false);
+  const regenInFlightRef = useRef(false);
+  const [regenInFlight, setRegenInFlight] = useState(false);
   const pendingSteerPayloadRef = useRef<{
     text: string;
     attachments?: ComposerAttachment[];
@@ -6297,12 +6300,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
     try {
       setActionError(null);
       const rawSnapshot =
-        options?.nisarSubset && baseSnapshot && typeof baseSnapshot === "object"
-          ? { ...(baseSnapshot as Record<string, unknown>), nisar_subset: true }
+        typeof options?.nisarSubset === "boolean" &&
+        baseSnapshot &&
+        typeof baseSnapshot === "object"
+          ? { ...(baseSnapshot as Record<string, unknown>), nisar_subset: options.nisarSubset }
           : baseSnapshot;
       // 底层对应 agent_plan_approve (必须原样回传 snapshot)
       await bridge.agent.planApprove(planId, rawSnapshot, outputDir);
       rememberApprovedOutputDir(planId, outputDir);
+      rememberApprovedNisarSubset(planId, options?.nisarSubset);
       // 主动触发一次拉取最新 progress_card 事件
       if (activeSessionId) {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
@@ -6314,6 +6320,63 @@ function saveStoredSessionDraft(key: string, value: string): void {
     } catch (err: any) {
       setActionError(explainActionError(err, t("agent.workbench.approveFailed")));
     }
+  };
+
+  // 确认卡：已失效计划一键重新生成（防并发/防误作废当前待决卡/防连点）
+  const regenerateBlocked =
+    Boolean(activeRunId) ||
+    Boolean(activeRunParkedForConfirm) ||
+    Boolean(activeRunParkedForQuestion) ||
+    isSteering ||
+    regenInFlight;
+
+  const handleRegeneratePlan = (cardItem: StreamConfirmCardItem) => {
+    if (isFixtureMode) {
+      setDemoNotice(t("agent.workbench.demoNoEnqueue"));
+      return;
+    }
+    if (regenerateBlocked || regenInFlightRef.current) {
+      return;
+    }
+    regenInFlightRef.current = true;
+    setRegenInFlight(true);
+    const nonEmpty = (val: unknown): string | null =>
+      typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+    const snap = (cardItem.snapshot ?? {}) as unknown as Record<string, unknown>;
+    const srcLabel =
+      nonEmpty(snap.source_display_name_zh) ??
+      nonEmpty(snap.source) ??
+      "";
+    const rangeObj =
+      snap.range && typeof snap.range === "object"
+        ? (snap.range as Record<string, unknown>)
+        : null;
+    const aoiName = rangeObj ? nonEmpty(rangeObj.aoi_name) : null;
+    const wantSubset = snap.nisar_subset === true || snap.subset_mode === "aoi_subset";
+    const freqs = Array.isArray(snap.selected_frequencies)
+      ? snap.selected_frequencies.map(nonEmpty).filter((s): s is string => s !== null).join("+")
+      : "";
+    const freq = freqs || nonEmpty(snap.selected_frequency) || "";
+    const pols = Array.isArray(snap.selected_polarizations)
+      ? snap.selected_polarizations.map(nonEmpty).filter(Boolean).join("+")
+      : "";
+    const details: string[] = [];
+    if (srcLabel) details.push(`数据源：${srcLabel}`);
+    if (aoiName) details.push(`研究区：${aoiName}`);
+    if (wantSubset) details.push("按 AOI 范围裁剪");
+    if (freq) details.push(`频段 ${freq}`);
+    if (pols) details.push(`极化 ${pols}`);
+    const prompt =
+      details.length > 0
+        ? `请基于已选条件重新生成刚才已失效的下载计划（${details.join("，")}），不要跳过确认卡。`
+        : "请重新生成刚才已失效的下载计划，不要跳过确认卡。";
+    void handleSendText(prompt, {
+      clearComposerOnSuccess: false,
+      clearAttachmentsOnSuccess: false,
+    }).finally(() => {
+      regenInFlightRef.current = false;
+      setRegenInFlight(false);
+    });
   };
 
   // 确认卡：拒绝
@@ -7977,6 +8040,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   handleApprovePlan(planId, snapshot, outputDir, opts)
                                 }
                                 onReject={(planId) => handleRejectPlan(planId)}
+                                onRegeneratePlan={handleRegeneratePlan}
+                                regenerateDisabled={regenerateBlocked}
                                 onViewOnMap={() => void handleFocusScenesOnMap(confirmFocus)}
                                 onCancelAuto={(runId, createdIds) =>
                                   handleCancelAuto(item.plan_id, runId, createdIds)

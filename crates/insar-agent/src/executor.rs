@@ -428,6 +428,9 @@ impl<P: ToolPort> Executor<P> {
             }
             Err(class) => return Err(ExecutionError::Service(class)),
         };
+        if response.summary.get("ok") == Some(&json!(false)) {
+            return Err(ExecutionError::Service(ErrorClass::Business));
+        }
         self.last_local_summary = response.local_summary;
         if tool.confirmation == "plan_confirm" {
             let landed = response

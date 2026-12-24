@@ -711,3 +711,153 @@ fn batch_page_selected_reflects_stored_workbench_checked_scenes() {
     assert_eq!(default_items[1]["selected"], false);
     service.shutdown().unwrap();
 }
+
+#[test]
+fn application_batch_page_exposes_nisar_track_frame_direction_overlap_and_groups() {
+    let db = TempStore::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+    let batch_aoi = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.0, 38.0], [106.0, 38.0], [106.0, 39.0], [105.0, 39.0], [105.0, 38.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let full_cover = json!({
+        "type": "Polygon",
+        "coordinates": [[[104.5, 37.5], [106.5, 37.5], [106.5, 39.5], [104.5, 39.5], [104.5, 37.5]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let half_cover = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.5, 38.0], [107.0, 38.0], [107.0, 39.0], [105.5, 39.0], [105.5, 38.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let mk_nisar = |id: &str, name: &str, acq: &str, fp: Map<String, Value>| SnapshotItem {
+        item_id: id.to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        display_name: name.to_owned(),
+        acquisition_datetime: Some(acq.to_owned()),
+        footprint_geojson: Some(fp),
+        // Intentionally omit scalar track/frame/orbit_direction metadata to verify filename fallback.
+        metadata: Map::new(),
+        payload: Map::new(),
+        asset_access: None,
+        execution_policy: None,
+    };
+
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            batch: FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "nisar-groups-batch".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                created_at: "2026-10-20T00:00:00Z".to_owned(),
+                aoi_name: "宁夏研究区".to_owned(),
+                aoi_geojson: Some(batch_aoi),
+                query: json!({"logical_dataset": "sar.nisar.l.rslc.provisional.v1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                search_stats: None,
+                candidates: vec![
+                    mk_nisar(
+                        "n-1",
+                        "NISAR_L1_PR_RSLC_004_092_A_016_2005_DHDH_A_20260726T155803_20260726T155838_P05023_N_F_J_001.h5",
+                        "2026-07-26T15:58:03Z",
+                        full_cover.clone(),
+                    ),
+                    mk_nisar(
+                        "n-2",
+                        "NISAR_L1_PR_RSLC_005_092_A_016_2005_DHDH_A_20260807T155803_20260807T155838_P05023_N_F_J_002.h5",
+                        "2026-08-07T15:58:03Z",
+                        full_cover,
+                    ),
+                    mk_nisar(
+                        "n-3",
+                        "NISAR_L1_PR_RSLC_004_128_D_017_2005_DHDH_A_20260728T031200_20260728T031235_P05023_N_F_J_001.h5",
+                        "2026-07-28T03:12:00Z",
+                        half_cover,
+                    ),
+                ],
+            },
+            workbench: SearchWorkbenchState {
+                batch_id: "nisar-groups-batch".to_owned(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+    drop(store);
+
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog(fixture())),
+        Arc::new(HeldWorker),
+    ));
+    let mut port = HostPort::new(AgentApplication(Arc::clone(&service)));
+    let res = read(
+        &mut port,
+        "application_batch_page",
+        json!({"batch_id": "nisar-groups-batch", "revision": 0, "page": 0, "page_size": 10}),
+    );
+
+    let items = res["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["orbit_direction"], "ASCENDING");
+    assert_eq!(items[0]["track"], 92);
+    assert_eq!(items[0]["frame"], 16);
+    assert_eq!(items[0]["acquisition_time"], "2026-07-26T15:58:03Z");
+    assert_eq!(items[0]["aoi_overlap_pct"], 100.0);
+
+    assert_eq!(items[2]["orbit_direction"], "DESCENDING");
+    assert_eq!(items[2]["track"], 128);
+    assert_eq!(items[2]["frame"], 17);
+    assert_eq!(items[2]["aoi_overlap_pct"], 50.0);
+
+    let groups = res["track_frame_groups"]
+        .as_array()
+        .expect("track_frame_groups summary must be present");
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["orbit_direction"], "ASCENDING");
+    assert_eq!(groups[0]["track"], 92);
+    assert_eq!(groups[0]["frame"], 16);
+    assert_eq!(groups[0]["count"], 2);
+    assert_eq!(groups[0]["aoi_overlap_pct_max"], 100.0);
+    assert_eq!(groups[1]["orbit_direction"], "DESCENDING");
+    assert_eq!(groups[1]["track"], 128);
+    assert_eq!(groups[1]["frame"], 17);
+    assert_eq!(groups[1]["count"], 1);
+    assert_eq!(groups[1]["aoi_overlap_pct_max"], 50.0);
+    assert_eq!(res["track_frame_groups_scope"], "batch");
+
+    // Multi-page: requesting page 0 with page_size=1 AND compact fields must
+    // still expose track_frame_groups aggregated across ALL 3 batch scenes.
+    let paged = read(
+        &mut port,
+        "application_batch_page",
+        json!({
+            "batch_id": "nisar-groups-batch",
+            "revision": 0,
+            "page": 0,
+            "page_size": 1,
+            "fields": ["filename"]
+        }),
+    );
+    assert_eq!(paged["items"].as_array().unwrap().len(), 1);
+    let paged_groups = paged["track_frame_groups"]
+        .as_array()
+        .expect("full-batch track_frame_groups must survive paging and fields projection");
+    assert_eq!(paged_groups.len(), 2);
+    assert_eq!(paged["track_frame_groups_scope"], "batch");
+    service.shutdown().unwrap();
+}

@@ -1829,6 +1829,14 @@ export type AgentCardSnapshot = {
   source_display_name_zh?: string | null;
   source_resource_id?: string | null;
   selected_items_preview?: AgentCardSelectedItemPreview[];
+  nisar_subset?: boolean | null;
+  nisar_subset_available?: boolean | null;
+  subset_mode?: "aoi_subset" | "full_scene" | null;
+  selected_frequency?: string | null;
+  selected_frequencies?: string[] | null;
+  selected_polarizations?: string[] | null;
+  full_scene_bytes?: number | null;
+  estimated_subset_bytes?: number | null;
 };
 
 export type AgentConfirmCard = {

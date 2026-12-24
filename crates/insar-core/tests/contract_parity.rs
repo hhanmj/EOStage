@@ -1227,13 +1227,29 @@ fn agent_card_snapshot_counts_and_orbit_directions_default_when_absent() {
     assert_eq!(legacy.result_count, None);
     assert_eq!(legacy.already_queued_count, None);
     assert!(legacy.orbit_directions.is_empty());
+    assert_eq!(legacy.nisar_subset, None);
+    assert_eq!(legacy.nisar_subset_available, None);
+    assert_eq!(legacy.subset_mode, None);
+    assert_eq!(legacy.selected_frequency, None);
+    assert_eq!(legacy.selected_frequencies, None);
+    assert_eq!(legacy.selected_polarizations, None);
+    assert_eq!(legacy.estimated_subset_bytes, None);
+    assert_eq!(legacy.full_scene_bytes, None);
     let full = serde_json::json!({
         "source": "asf.sentinel1", "range": range, "estimated_bytes": null, "output_dir": null,
         "output_dir_source": null, "result_count": 3, "already_queued_count": 1,
         "orbit_directions": ["Ascending", "Descending"],
         "source_display_name_zh": null,
         "source_resource_id": null,
-        "selected_items_preview": []
+        "selected_items_preview": [],
+        "nisar_subset": null,
+        "nisar_subset_available": null,
+        "subset_mode": null,
+        "selected_frequency": null,
+        "selected_frequencies": null,
+        "selected_polarizations": null,
+        "estimated_subset_bytes": null,
+        "full_scene_bytes": null
     });
     let card: insar_core::AgentCardSnapshot = serde_json::from_value(full.clone()).unwrap();
     assert!(card.validate().is_ok());
