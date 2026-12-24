@@ -1844,3 +1844,126 @@ fn china_city_discovery_falls_back_to_local_gazetteer_on_datav_transport_error()
     assert_eq!(result.results[0].provider_object_id, "540400");
     assert_eq!(result.results[0].name, "林芝市");
 }
+
+#[test]
+fn linzhi_2200_vertex_multipolygon_resolves_persists_reloads_and_sets_working_aoi() {
+    use insar_core::{ContractError, ProviderResult};
+    let steps = 2_199usize;
+    let mut ring = Vec::with_capacity(steps + 1);
+    for i in 0..steps {
+        let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
+        let radius_x = 3.294_144_780_536_495;
+        let radius_y = 1.554_869_008_069_312;
+        ring.push(json!([
+            95.458_939_043_068_45 + radius_x * angle.cos(),
+            29.113_790_195_597_082 + radius_y * angle.sin()
+        ]));
+    }
+    ring.push(ring[0].clone());
+    let geom = json!({ "type": "MultiPolygon", "coordinates": [[ring]] });
+    let norm = insar_provider::boundary::validate_authoritative_polygonal_geometry(geom)
+        .expect("provider fast validation succeeds");
+
+    struct LinzhiChinaProvider(insar_provider::boundary::NormalizedGeometry);
+    impl ChinaBoundaryProvider for LinzhiChinaProvider {
+        fn options(&self, _province: &str, _city: &str) -> ProviderResult<ChinaAdminOptions> {
+            Ok(ChinaAdminOptions::default())
+        }
+        fn resolve_exact_adcode(&self, adcode: &str) -> ProviderResult<ProviderBoundaryFeature> {
+            assert_eq!(adcode, "540400");
+            Ok(ProviderBoundaryFeature {
+                provider_object_id: "540400".to_owned(),
+                name: "林芝市".to_owned(),
+                display_name: "林芝市".to_owned(),
+                country_code: Some("CN".to_owned()),
+                admin_level: Some("city".to_owned()),
+                geometry: self.0.geometry.clone(),
+                geometry_kind: self.0.geometry_kind.clone(),
+                bbox: self.0.bbox,
+                source: "DataV areas_v3".to_owned(),
+                attribution: None,
+            })
+        }
+        fn search(
+            &self,
+            _province: &str,
+            _city: &str,
+            _district: &str,
+            _query: &str,
+            _limit: usize,
+        ) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+            Err(ContractError::new(
+                "BOUNDARY_PROVIDER_UNAVAILABLE",
+                "unused",
+                serde_json::Map::new(),
+            )
+            .expect("error"))
+        }
+    }
+    struct UnusedGlobal;
+    impl GlobalBoundaryProvider for UnusedGlobal {
+        fn search(&self, _q: &str, _l: usize) -> ProviderResult<Vec<ProviderBoundaryFeature>> {
+            panic!("must not hit global provider")
+        }
+        fn discover(&self, _q: &str, _l: usize) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+            panic!("must not hit global provider")
+        }
+        fn resolve(&self, _id: &str) -> ProviderResult<ProviderBoundaryFeature> {
+            panic!("must not hit global provider")
+        }
+        fn discover_china(
+            &self,
+            _q: &str,
+            _l: usize,
+        ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
+            panic!("must not hit global provider")
+        }
+    }
+
+    let db = TempDatabase::new("linzhi-2200-resolve");
+    let app = ApplicationService::with_boundary_providers(
+        ApplicationServiceConfig::store(db.path()),
+        Arc::new(UnusedGlobal),
+        Arc::new(LinzhiChinaProvider(norm.clone())),
+    );
+    app.startup().expect("startup");
+
+    // 1. Resolve + persist into SQLite administrative_boundary_cache
+    let resolved = app
+        .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+            provider: "datav".to_owned(),
+            provider_object_id: "540400".to_owned(),
+        })
+        .expect("resolve 2,200-vertex Linzhi boundary without V3_STORE_INVALID_SNAPSHOT");
+    assert_eq!(resolved.provider_object_id, "540400");
+    assert_eq!(resolved.parent.as_deref(), Some("西藏自治区"));
+
+    // 2. Reload from SQLite cache
+    let reloaded = app
+        .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+            provider: "datav".to_owned(),
+            provider_object_id: "540400".to_owned(),
+        })
+        .expect("reload cached 2,200-vertex Linzhi boundary");
+    assert_eq!(reloaded.bbox.west.to_bits(), norm.bbox[0].to_bits());
+    assert_eq!(reloaded.bbox.north.to_bits(), norm.bbox[3].to_bits());
+
+    // 3. Bind real MultiPolygon into working AOI
+    let saved = app
+        .set_working_aoi(
+            &insar_application_service::ApplicationSetWorkingAoiRequest {
+                source_kind: "administrative_boundary".to_owned(),
+                geometry: reloaded.geometry.unwrap().as_object().unwrap().clone(),
+                bbox: vec![
+                    reloaded.bbox.west,
+                    reloaded.bbox.south,
+                    reloaded.bbox.east,
+                    reloaded.bbox.north,
+                ],
+                crs: "EPSG:4326".to_owned(),
+                display_name: "西藏自治区 / 林芝市".to_owned(),
+            },
+        )
+        .expect("set_working_aoi accepts 2,200-vertex Linzhi MultiPolygon");
+    assert_eq!(saved.display_name, "西藏自治区 / 林芝市");
+}

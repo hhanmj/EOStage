@@ -70,9 +70,12 @@ pub struct ValidatedAuthoritativePolygonalGeometry {
 }
 
 /// Validates a full, already-authoritative Polygon/MultiPolygon without applying
-/// the smaller ASF projection limits. A scalable Boolean union canonicalizes
-/// ring order/shared boundaries; a changed area fails closed rather than
-/// silently repairing a user or persisted authority.
+/// the smaller ASF projection limits. Clean geometries at any vertex count
+/// within the payload byte cap pass via the exact O((n + k) log n) sweep-line
+/// validator preserving exact vertex bits and geometry-derived bbox (zero
+/// Boolean-union fixed-point quantization drift across provider -> store -> AOI);
+/// only non-canonical inputs fall through to a Boolean union whose changed area
+/// fails closed rather than silently repairing an authority.
 pub fn validated_authoritative_polygonal_geojson(
     value: &Map<String, Value>,
 ) -> Option<ValidatedAuthoritativePolygonalGeometry> {
@@ -86,6 +89,9 @@ pub fn validated_authoritative_polygonal_geojson(
             geometry,
             geojson: value.clone(),
         });
+    }
+    if let Some(already_canonical) = validated_already_canonical_polygonal_inner(value) {
+        return Some(already_canonical);
     }
     canonical_authoritative_polygonal_geojson(value, false)
 }
@@ -105,6 +111,12 @@ pub fn validated_already_canonical_polygonal_geojson(
     if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
         return None;
     }
+    validated_already_canonical_polygonal_inner(value)
+}
+
+fn validated_already_canonical_polygonal_inner(
+    value: &Map<String, Value>,
+) -> Option<ValidatedAuthoritativePolygonalGeometry> {
     let geometry = parse_polygonal(value)?;
     if !structurally_valid_authoritative_geometry(&geometry) {
         return None;
