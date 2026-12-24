@@ -1773,6 +1773,13 @@ impl TaskStore {
                 &anchor.record_sha256,
                 &anchor.canonical_json,
             )?;
+            if anchor.anchor_kind == NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND {
+                crate::core_restore::validate_nisar_science_anchor_canonical_v2(
+                    &anchor.lineage_key_sha256,
+                    &anchor.record_sha256,
+                    &anchor.canonical_json,
+                )?;
+            }
             Ok(anchor)
         })
         .transpose()
@@ -1824,6 +1831,16 @@ impl TaskStore {
                 },
             )
             .optional()?;
+        let verified_cache = crate::core_restore::try_verified_nisar_recovery_telemetry_cache(
+            &request.anchor_kind,
+            &request.lineage_key_sha256,
+            &request.record_sha256,
+            &request.canonical_json,
+        );
+        let (verified_record_sha256, recovery_telemetry_json) = match verified_cache {
+            Some((digest, json)) => (Some(digest), Some(json)),
+            None => (None, None),
+        };
         match existing {
             None => {
                 if request.expected_record_sha256.is_some() {
@@ -1832,8 +1849,9 @@ impl TaskStore {
                 }
                 transaction.execute(
                     "INSERT INTO nisar_subset_execution_anchors_v2( \
-                         task_id, item_id, anchor_kind, lineage_key_sha256, record_sha256, canonical_json \
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                         task_id, item_id, anchor_kind, lineage_key_sha256, record_sha256, \
+                         canonical_json, verified_record_sha256, recovery_telemetry_json \
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         request.task_id,
                         request.item_id,
@@ -1841,6 +1859,8 @@ impl TaskStore {
                         request.lineage_key_sha256,
                         request.record_sha256,
                         request.canonical_json,
+                        verified_record_sha256,
+                        recovery_telemetry_json,
                     ],
                 )?;
             }
@@ -1860,7 +1880,8 @@ impl TaskStore {
                 }
                 let changed = transaction.execute(
                     "UPDATE nisar_subset_execution_anchors_v2 \
-                     SET record_sha256 = ?1, canonical_json = ?2 \
+                     SET record_sha256 = ?1, canonical_json = ?2, \
+                         verified_record_sha256 = ?8, recovery_telemetry_json = ?9 \
                      WHERE task_id = ?3 AND item_id = ?4 AND anchor_kind = ?5 \
                        AND lineage_key_sha256 = ?6 AND record_sha256 = ?7",
                     params![
@@ -1871,6 +1892,8 @@ impl TaskStore {
                         request.anchor_kind,
                         request.lineage_key_sha256,
                         record_sha256,
+                        verified_record_sha256,
+                        recovery_telemetry_json,
                     ],
                 )?;
                 if changed != 1 {

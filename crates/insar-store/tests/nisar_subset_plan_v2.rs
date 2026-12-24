@@ -697,6 +697,130 @@ fn recovery_telemetry_projects_valid_anchor_without_conflating_network_bytes() {
     assert_eq!(summary.network_bytes_received, Some(16_900_000));
     assert_eq!(summary.reusable_verified_bytes, Some(49_686_192));
     assert_eq!(summary.reused_verified_bytes, Some(47_876_062));
+
+    // P1-1: CAS eagerly populated verified_record_sha256 and recovery_telemetry_json on write.
+    drop(store);
+    let conn = Connection::open(database.path()).unwrap();
+    let (verified_sha, cached_json): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT verified_record_sha256, recovery_telemetry_json
+             FROM nisar_subset_execution_anchors_v2 WHERE task_id = ?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        verified_sha.is_some(),
+        "CAS must eagerly persist verified_record_sha256"
+    );
+    assert!(
+        cached_json
+            .as_deref()
+            .is_some_and(|raw| raw.contains("49686192") && raw.contains("47876062")),
+        "CAS must eagerly persist recovery_telemetry_json"
+    );
+    drop(conn);
+}
+
+#[test]
+fn archived_recovery_rejects_tampered_large_science_anchor_cryptographically() {
+    let database = TempDatabase::new("archived-recovery-tampered-large");
+    let mut store = TaskStore::open(database.path()).unwrap();
+    let source = archived_recovery_source(&mut store, database.path());
+    drop(store);
+
+    let checkpoint_canonical = format!(r#"{{"p":"{}"}}"#, "x".repeat(300 * 1024));
+    let predecessor_checkpoint_sha256 = Some("c".repeat(64));
+    let checkpoint_sha256 = "e".repeat(64);
+    let transition_sha256 = test_sha256(&(
+        &predecessor_checkpoint_sha256,
+        Some(7_u64),
+        8_u64,
+        &checkpoint_sha256,
+        &checkpoint_canonical,
+    ));
+    let pending_value = json!({
+        "predecessor_checkpoint_sha256": predecessor_checkpoint_sha256,
+        "predecessor_generation": 7_u64,
+        "checkpoint_generation": 8_u64,
+        "checkpoint_sha256": checkpoint_sha256,
+        "checkpoint_canonical_json": checkpoint_canonical,
+        "transition_sha256": transition_sha256,
+    });
+    let (record_sha256, valid_json) = signed_science_anchor('a', 7, Some(pending_value));
+    let tampered_json = valid_json.replacen("xxxx", "yyyy", 1);
+
+    let conn = Connection::open(database.path()).unwrap();
+    conn.execute(
+        "UPDATE nisar_subset_execution_anchors_v2
+         SET record_sha256 = ?1, canonical_json = ?2
+         WHERE task_id = ?3",
+        params![record_sha256, tampered_json, source.runtime.task_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = TaskStore::open(database.path()).unwrap();
+    assert!(matches!(
+        store.create_nisar_archived_recovery_v2(
+            &insar_store::StoreCreateNisarArchivedRecoveryV2Request {
+                source_task_id: source.snapshot.task_id,
+                source_item_id: ITEM_ID.to_owned(),
+                expected_source_revision: source.runtime.revision,
+                new_task_id: "archived-recovery-tampered-succ".to_owned(),
+                created_at: "2026-08-29T00:05:00Z".to_owned(),
+            }
+        ),
+        Err(StoreError::NisarSubsetExecutionAnchorInvalid)
+    ));
+}
+
+fn signed_science_anchor(
+    lineage_char: char,
+    generation: u64,
+    pending_transition: Option<Value>,
+) -> (String, String) {
+    let lineage = lineage_char.to_string().repeat(64);
+    let execution_binding = "d".repeat(64);
+    let committed = Some("c".repeat(64));
+    let record_sha256 = test_sha256(&(
+        &lineage,
+        &execution_binding,
+        generation,
+        &committed,
+        &pending_transition,
+    ));
+    let canonical_json = serde_json::to_string(&TestScienceAnchorRecord {
+        lineage_key_sha256: lineage,
+        execution_binding_sha256: execution_binding,
+        generation,
+        committed_checkpoint_sha256: committed,
+        committed_recovery_telemetry: None,
+        pending_transition,
+        record_sha256: record_sha256.clone(),
+    })
+    .unwrap();
+    (record_sha256, canonical_json)
+}
+
+fn signed_science_anchor_request(
+    task_id: &str,
+    lineage_char: char,
+    expected_record_sha256: Option<String>,
+    generation: u64,
+    pending_transition: Option<Value>,
+) -> StoreCompareAndSwapNisarSubsetExecutionAnchorV2Request {
+    let (record_sha256, canonical_json) =
+        signed_science_anchor(lineage_char, generation, pending_transition);
+    StoreCompareAndSwapNisarSubsetExecutionAnchorV2Request {
+        task_id: task_id.to_owned(),
+        item_id: ITEM_ID.to_owned(),
+        anchor_kind: NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND.to_owned(),
+        lineage_key_sha256: lineage_char.to_string().repeat(64),
+        expected_record_sha256,
+        record_sha256,
+        canonical_json,
+    }
 }
 
 fn archived_recovery_source(store: &mut TaskStore, database: &Path) -> insar_store::StoredTask {
@@ -705,20 +829,9 @@ fn archived_recovery_source(store: &mut TaskStore, database: &Path) -> insar_sto
     };
     let task_id = "archived-recovery-source";
     create_active_planned_task(store, database, task_id);
-    let anchor_json = json!({
-        "execution_binding_sha256": "d".repeat(64), "generation": 7,
-        "lineage_key_sha256": "a".repeat(64), "record_sha256": "b".repeat(64),
-        "committed_checkpoint_sha256": "c".repeat(64), "pending_transition": null
-    })
-    .to_string();
     store
-        .compare_and_swap_nisar_subset_execution_anchor_v2(&anchor_request(
-            task_id,
-            NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
-            'a',
-            None,
-            'b',
-            anchor_json,
+        .compare_and_swap_nisar_subset_execution_anchor_v2(&signed_science_anchor_request(
+            task_id, 'a', None, 7, None,
         ))
         .unwrap();
     store
@@ -813,7 +926,10 @@ fn archived_recovery_creates_paused_successor_without_mutating_source() {
         .unwrap()
         .unwrap();
     assert_eq!(proof.source_snapshot, source.snapshot);
-    assert_eq!(proof.source_anchor.record_sha256, "b".repeat(64));
+    assert_eq!(
+        proof.source_anchor.record_sha256,
+        signed_science_anchor('a', 7, None).0
+    );
     drop(store);
     let reopened = TaskStore::open(database.path()).unwrap();
     assert_eq!(
@@ -1951,23 +2067,18 @@ fn execution_anchor_cas_is_exact_stale_safe_lineage_bound_and_reopen_durable() {
             .unwrap(),
         None
     );
-    let genesis_json = r#"{"generation":0,"state":"pending"}"#.to_owned();
+    let genesis_req = signed_science_anchor_request(task_id, 'a', None, 0, None);
+    let genesis_sha = genesis_req.record_sha256.clone();
+    let genesis_json = genesis_req.canonical_json.clone();
     assert!(store
-        .compare_and_swap_nisar_subset_execution_anchor_v2(&anchor_request(
-            task_id,
-            NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
-            'a',
-            None,
-            'b',
-            genesis_json.clone(),
-        ))
+        .compare_and_swap_nisar_subset_execution_anchor_v2(&genesis_req)
         .unwrap());
     let expected_genesis = StoredNisarSubsetExecutionAnchorV2 {
         task_id: task_id.to_owned(),
         item_id: ITEM_ID.to_owned(),
         anchor_kind: NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND.to_owned(),
         lineage_key_sha256: "a".repeat(64),
-        record_sha256: "b".repeat(64),
+        record_sha256: genesis_sha.clone(),
         canonical_json: genesis_json,
     };
     assert_eq!(
@@ -1981,15 +2092,9 @@ fn execution_anchor_cas_is_exact_stale_safe_lineage_bound_and_reopen_durable() {
         Some(expected_genesis.clone())
     );
 
+    let stale_req = signed_science_anchor_request(task_id, 'a', Some("c".repeat(64)), 1, None);
     assert!(!store
-        .compare_and_swap_nisar_subset_execution_anchor_v2(&anchor_request(
-            task_id,
-            NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
-            'a',
-            Some("c".repeat(64)),
-            'd',
-            r#"{"generation":1,"state":"committed"}"#.to_owned(),
-        ))
+        .compare_and_swap_nisar_subset_execution_anchor_v2(&stale_req)
         .unwrap());
     assert_eq!(
         store
@@ -2001,28 +2106,18 @@ fn execution_anchor_cas_is_exact_stale_safe_lineage_bound_and_reopen_durable() {
             .unwrap(),
         Some(expected_genesis.clone())
     );
+    let conflict_req =
+        signed_science_anchor_request(task_id, 'e', Some(genesis_sha.clone()), 1, None);
     assert!(matches!(
-        store.compare_and_swap_nisar_subset_execution_anchor_v2(&anchor_request(
-            task_id,
-            NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
-            'e',
-            Some("b".repeat(64)),
-            'd',
-            r#"{"generation":1,"state":"committed"}"#.to_owned(),
-        )),
+        store.compare_and_swap_nisar_subset_execution_anchor_v2(&conflict_req),
         Err(StoreError::NisarSubsetExecutionAnchorLineageConflict)
     ));
 
-    let committed_json = r#"{"generation":1,"state":"committed"}"#.to_owned();
+    let committed_req = signed_science_anchor_request(task_id, 'a', Some(genesis_sha), 1, None);
+    let committed_sha = committed_req.record_sha256.clone();
+    let committed_json = committed_req.canonical_json.clone();
     assert!(store
-        .compare_and_swap_nisar_subset_execution_anchor_v2(&anchor_request(
-            task_id,
-            NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
-            'a',
-            Some("b".repeat(64)),
-            'd',
-            committed_json.clone(),
-        ))
+        .compare_and_swap_nisar_subset_execution_anchor_v2(&committed_req)
         .unwrap());
     assert_eq!(store.load_task_record(task_id).unwrap().unwrap(), before);
     drop(store);
@@ -2037,7 +2132,7 @@ fn execution_anchor_cas_is_exact_stale_safe_lineage_bound_and_reopen_durable() {
             )
             .unwrap(),
         Some(StoredNisarSubsetExecutionAnchorV2 {
-            record_sha256: "d".repeat(64),
+            record_sha256: committed_sha,
             canonical_json: committed_json,
             ..expected_genesis
         })
@@ -2052,21 +2147,72 @@ fn execution_anchor_roundtrips_large_science_pending_payload_and_all_writer_stat
     let mut store = TaskStore::open(database.path()).unwrap();
     create_active_planned_task(&mut store, database.path(), task_id);
 
-    let large_science_json = serde_json::to_string(&json!({
-        "generation": 0,
-        "pending_checkpoint_canonical_json": "x".repeat(1024 * 1024),
-        "state": "pending"
-    }))
+    let checkpoint_canonical = format!(r#"{{"p":"{}"}}"#, "x".repeat(1024 * 1024));
+    let predecessor_checkpoint_sha256 = Some("c".repeat(64));
+    let checkpoint_sha256 = "e".repeat(64);
+    let transition_sha256 = test_sha256(&(
+        &predecessor_checkpoint_sha256,
+        Some(0_u64),
+        1_u64,
+        &checkpoint_sha256,
+        &checkpoint_canonical,
+    ));
+    #[derive(Serialize)]
+    struct TestPendingTransition {
+        predecessor_checkpoint_sha256: Option<String>,
+        predecessor_generation: Option<u64>,
+        checkpoint_generation: u64,
+        checkpoint_sha256: String,
+        checkpoint_canonical_json: String,
+        transition_sha256: String,
+    }
+    #[derive(Serialize)]
+    struct TestScienceAnchorWithPending {
+        lineage_key_sha256: String,
+        execution_binding_sha256: String,
+        generation: u64,
+        committed_checkpoint_sha256: Option<String>,
+        pending_transition: Option<TestPendingTransition>,
+        record_sha256: String,
+    }
+    let pending_struct = Some(TestPendingTransition {
+        predecessor_checkpoint_sha256,
+        predecessor_generation: Some(0),
+        checkpoint_generation: 1,
+        checkpoint_sha256,
+        checkpoint_canonical_json: checkpoint_canonical,
+        transition_sha256,
+    });
+    let lineage = "1".repeat(64);
+    let execution_binding = "d".repeat(64);
+    let committed = Some("c".repeat(64));
+    let record_sha256 = test_sha256(&(
+        &lineage,
+        &execution_binding,
+        0_u64,
+        &committed,
+        &pending_struct,
+    ));
+    let large_science_json = serde_json::to_string(&TestScienceAnchorWithPending {
+        lineage_key_sha256: lineage.clone(),
+        execution_binding_sha256: execution_binding,
+        generation: 0,
+        committed_checkpoint_sha256: committed,
+        pending_transition: pending_struct,
+        record_sha256: record_sha256.clone(),
+    })
     .unwrap();
+    let large_req = StoreCompareAndSwapNisarSubsetExecutionAnchorV2Request {
+        task_id: task_id.to_owned(),
+        item_id: ITEM_ID.to_owned(),
+        anchor_kind: NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND.to_owned(),
+        lineage_key_sha256: lineage,
+        expected_record_sha256: None,
+        record_sha256,
+        canonical_json: large_science_json.clone(),
+    };
     assert!(store
-        .compare_and_swap_nisar_subset_execution_anchor_v2(&anchor_request(
-            task_id,
-            NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
-            '1',
-            None,
-            '2',
-            large_science_json.clone(),
-        ))
+        .compare_and_swap_nisar_subset_execution_anchor_v2(&large_req)
         .unwrap());
     assert_eq!(
         store
@@ -2156,15 +2302,10 @@ fn v21_open_existing_migrates_execution_anchor_schema_and_preserves_task_authori
         insar_store::STORE_SCHEMA_VERSION
     );
     assert_eq!(reopened.load_task_record(task_id).unwrap().unwrap(), before);
+    let v21_req = signed_science_anchor_request(task_id, 'a', None, 0, None);
+    let v21_json = v21_req.canonical_json.clone();
     assert!(reopened
-        .compare_and_swap_nisar_subset_execution_anchor_v2(&anchor_request(
-            task_id,
-            NISAR_SUBSET_SCIENCE_CHECKPOINT_ANCHOR_V2_KIND,
-            'a',
-            None,
-            'b',
-            r#"{"state":"pending"}"#.to_owned(),
-        ))
+        .compare_and_swap_nisar_subset_execution_anchor_v2(&v21_req)
         .unwrap());
     drop(reopened);
 
@@ -2179,7 +2320,7 @@ fn v21_open_existing_migrates_execution_anchor_schema_and_preserves_task_authori
             .unwrap()
             .unwrap()
             .canonical_json,
-        r#"{"state":"pending"}"#
+        v21_json
     );
 }
 

@@ -5414,12 +5414,38 @@ impl ApplicationService {
         request: &StoreTaskPageRequest,
     ) -> Result<StoreTaskPage, ApplicationServiceError> {
         let store = self.read_store_handle()?;
-        let result = store
-            .lock()
-            .map_err(|_| ApplicationServiceError::StatePoisoned)?
-            .load_task_page(request)
-            .map_err(ApplicationServiceError::from);
-        result
+        let (page, needs_nisar_backfill) = {
+            let guard = store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            // For v45-upgraded >256 KiB NISAR anchors with uncached telemetry,
+            // route this single read through the writer handle so verification
+            // and cache persistence happen once instead of double-hashing.
+            let needs_backfill = guard.is_read_only()
+                && guard.task_has_uncached_large_nisar_anchor(&request.task_id)?;
+            if needs_backfill {
+                (None, true)
+            } else {
+                (
+                    Some(
+                        guard
+                            .load_task_page(request)
+                            .map_err(ApplicationServiceError::from)?,
+                    ),
+                    false,
+                )
+            }
+        };
+        if needs_nisar_backfill {
+            let writer = self.store_handle()?;
+            let result = writer
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?
+                .load_task_page(request)
+                .map_err(ApplicationServiceError::from);
+            return result;
+        }
+        Ok(page.expect("task_page loaded on read handle when backfill is not required"))
     }
 
     /// Bounded read-only projection of the immutable SearchBatch referenced by

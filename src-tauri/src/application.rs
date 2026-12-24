@@ -81,13 +81,159 @@ impl insar_application_service::DemOperationPort for CompatWorkerOperationPort {
     }
 }
 
+#[derive(Clone)]
+pub struct StartupRuntimeWarmup {
+    inner: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl StartupRuntimeWarmup {
+    pub fn pending() -> Self {
+        Self {
+            inner: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        }
+    }
+
+    pub fn ready() -> Self {
+        Self {
+            inner: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn mark_ready(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut ready = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *ready = true;
+        cvar.notify_all();
+    }
+
+    /// Block cleanly until startup runtime recovery and Native GIS discovery finish.
+    /// The producer uses a drop guard so even an unexpected unwind signals readiness
+    /// and waiters can never observe a half-initialized `Unavailable` engine.
+    pub fn wait_ready(&self) {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return;
+        }
+        let guard = cvar
+            .wait_while(guard, |ready| !*ready)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(guard);
+    }
+
+    #[cfg(test)]
+    pub fn wait_ready_timeout(&self, timeout: std::time::Duration) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |ready| !*ready)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+    }
+}
+
+static ACTIVE_STARTUP_WARMUP: std::sync::OnceLock<StartupRuntimeWarmup> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn register_active_startup_warmup(warmup: &StartupRuntimeWarmup) {
+    let _ = ACTIVE_STARTUP_WARMUP.set(warmup.clone());
+}
+
+pub(crate) fn wait_active_startup_warmup() {
+    if let Some(warmup) = ACTIVE_STARTUP_WARMUP.get() {
+        warmup.wait_ready();
+    }
+}
+
+/// Serialize direct runtime-directory probes against `recover_interrupted_runtime_swaps`
+/// and in-place component installs. Callers MUST wait on `wait_active_startup_warmup()`
+/// before acquiring this lock to preserve strict lock ordering.
+pub(crate) fn with_runtime_component_install_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f()
+}
+
+pub(crate) type NetrcFingerprintEntry = (String, Option<(u64, i64, u32)>);
+
+pub(crate) fn netrc_metadata_fingerprint_for_paths(
+    paths: Vec<PathBuf>,
+) -> Vec<NetrcFingerprintEntry> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::metadata(&path).ok().and_then(|m| {
+                if !m.is_file() {
+                    return None;
+                }
+                let modified = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                Some((m.len(), modified.0, modified.1))
+            });
+            (path.to_string_lossy().into_owned(), meta)
+        })
+        .collect()
+}
+
+pub(crate) fn current_netrc_metadata_fingerprint() -> Vec<NetrcFingerprintEntry> {
+    netrc_metadata_fingerprint_for_paths(insar_download::default_netrc_paths())
+}
+
+#[cfg(test)]
+pub(crate) fn netrc_metadata_fingerprint_from_env(
+    is_windows: bool,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<NetrcFingerprintEntry> {
+    netrc_metadata_fingerprint_for_paths(insar_download::netrc_paths_from_env(is_windows, env))
+}
+
+#[cfg(test)]
+pub(crate) fn create_temp_netrc_test_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+pub(crate) fn write_temp_netrc_test_file(path: &std::path::Path, content: &str) {
+    std::fs::write(path, content).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn remove_temp_netrc_test_dir(dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 struct NativeGisOperationPort {
     engine: Arc<std::sync::RwLock<LazyNativeGisEngine>>,
     store_path: Option<PathBuf>,
+    startup_warmup: StartupRuntimeWarmup,
 }
 
 impl NativeGisOperationPort {
     fn snapshot_engine(&self) -> LazyNativeGisEngine {
+        self.startup_warmup.wait_ready();
         self.engine
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3439,6 +3585,7 @@ pub fn native_gis_capability_observations(
 pub struct ApplicationServiceState {
     service: Arc<ApplicationService>,
     native_gis_runtime: Option<Arc<std::sync::RwLock<LazyNativeGisEngine>>>,
+    startup_warmup: StartupRuntimeWarmup,
     /// Shared handle to the smoke-only loopback catalogue so the host can
     /// expose the exact search query the provider received. None outside the
     /// packaged UI-smoke mode.
@@ -3486,6 +3633,7 @@ impl ApplicationServiceState {
                 ApplicationServiceConfig::business_store(path),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3496,6 +3644,20 @@ impl ApplicationServiceState {
         path: PathBuf,
         observations: insar_application_service::CapabilityRuntimeObservations,
         engine: LazyNativeGisEngine,
+    ) -> Self {
+        Self::with_store_path_and_runtime_observations_and_lazy_native_gis_and_warmup(
+            path,
+            observations,
+            engine,
+            StartupRuntimeWarmup::ready(),
+        )
+    }
+
+    pub fn with_store_path_and_runtime_observations_and_lazy_native_gis_and_warmup(
+        path: PathBuf,
+        observations: insar_application_service::CapabilityRuntimeObservations,
+        engine: LazyNativeGisEngine,
+        startup_warmup: StartupRuntimeWarmup,
     ) -> Self {
         let store_path_for_port = path.clone();
         let config = ApplicationServiceConfig::business_store(path)
@@ -3514,13 +3676,19 @@ impl ApplicationServiceState {
                 Arc::new(NativeGisOperationPort {
                     engine: Arc::clone(&shared_engine),
                     store_path: Some(store_path_for_port),
+                    startup_warmup: startup_warmup.clone(),
                 }),
             )),
             native_gis_runtime: Some(shared_engine),
+            startup_warmup,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn wait_startup_warmup(&self) {
+        self.startup_warmup.wait_ready();
     }
 
     /// Hot-refresh the product-owned Native GIS runtime and capability
@@ -3533,7 +3701,22 @@ impl ApplicationServiceState {
         &self,
         inputs: &insar_gis::RuntimeRootInputs,
     ) -> bool {
-        self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product_with(inputs))
+        with_runtime_component_install_lock(|| {
+            self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product_with(inputs))
+        })
+    }
+
+    /// Startup warmup helper: recover interrupted swaps and refresh Native GIS
+    /// under a single install-lock acquisition so no gap exists between swap
+    /// recovery and initial engine discovery.
+    pub(crate) fn recover_and_refresh_native_gis_runtime(&self, root: &std::path::Path) -> bool {
+        let inputs = insar_gis::RuntimeRootInputs::from_process();
+        with_runtime_component_install_lock(|| {
+            recover_interrupted_runtime_swaps_locked(root, None);
+            self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product_with(
+                &inputs,
+            ))
+        })
     }
 
     pub(crate) fn refresh_native_gis_runtime_with(&self, fresh: LazyNativeGisEngine) -> bool {
@@ -3567,6 +3750,7 @@ impl ApplicationServiceState {
                 .attach_dem_operation_port(Arc::new(CompatWorkerOperationPort { worker })),
             ),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3599,6 +3783,7 @@ impl ApplicationServiceState {
                 .attach_dem_operation_port(Arc::new(CompatWorkerOperationPort { worker })),
             ),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: Some(catalog),
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3803,6 +3988,7 @@ impl ApplicationServiceState {
         &self,
         request: &DemTaskPlanRequest,
     ) -> Result<DemTaskPlan, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.plan_dem_task(request)
     }
 
@@ -3810,6 +3996,7 @@ impl ApplicationServiceState {
         &self,
         request: &DemTaskRequest,
     ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.create_dem_task(request)
     }
 
@@ -3817,6 +4004,7 @@ impl ApplicationServiceState {
         &self,
         request: &DemConversionRequest,
     ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.handoff_dem_conversion(request)
     }
 
@@ -3903,6 +4091,7 @@ impl ApplicationServiceState {
         &self,
         request: &StandaloneDemRequest,
     ) -> Result<serde_json::Value, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.standalone_dem(request)
     }
 
@@ -3910,6 +4099,7 @@ impl ApplicationServiceState {
         &self,
         request: &StandaloneDemAoiTaskRequest,
     ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.startup_warmup.wait_ready();
         self.service.create_standalone_dem_aoi_task(request)
     }
 
@@ -4062,6 +4252,7 @@ impl ApplicationServiceState {
         &self,
     ) -> Result<ProviderCapabilitiesResponse, insar_application_service::ApplicationServiceError>
     {
+        self.startup_warmup.wait_ready();
         self.service.provider_capabilities()
     }
 
@@ -4070,6 +4261,7 @@ impl ApplicationServiceState {
         capability_id: &str,
     ) -> Result<Option<EffectiveCapabilityStatus>, insar_application_service::ApplicationServiceError>
     {
+        self.startup_warmup.wait_ready();
         self.service.effective_capability(capability_id)
     }
 
@@ -4122,6 +4314,7 @@ impl ApplicationServiceState {
     }
 
     pub fn native_gis_engine(&self) -> Option<insar_gis::LazyNativeGisEngine> {
+        self.startup_warmup.wait_ready();
         self.native_gis_runtime
             .as_ref()
             .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
@@ -4567,6 +4760,7 @@ impl ApplicationServiceState {
         request: insar_application_service::OpticalDerivedPrecheckBatchRequest,
     ) -> Result<insar_gis::OpticalPrecheckReport, insar_application_service::ApplicationServiceError>
     {
+        self.startup_warmup.wait_ready();
         self.service.precheck_optical_aoi_coverage(request)
     }
 
@@ -4577,6 +4771,7 @@ impl ApplicationServiceState {
         insar_application_service::OpticalDerivedTaskCreatedResult,
         insar_application_service::ApplicationServiceError,
     > {
+        self.startup_warmup.wait_ready();
         self.service.create_optical_derived_task(request)
     }
 
@@ -5042,7 +5237,7 @@ mod tests {
         cleanup_native_dem_window_staging, native_dem_download, native_dem_download_sources,
         native_dem_source_vertical_datum, native_dem_window_staging_root,
         native_gis_capability_observations, prepare_native_task_output_path, store_search_progress,
-        ApplicationServiceState, CompatWorkerState,
+        ApplicationServiceState, CompatWorkerState, StartupRuntimeWarmup,
     };
     use insar_application_service::{
         AdminBoundarySearchRequest, ApplicationCatalogSearchAndFreezeRequest,
@@ -5670,6 +5865,7 @@ mod tests {
                 ApplicationServiceConfig::store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5733,6 +5929,7 @@ mod tests {
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5755,6 +5952,7 @@ mod tests {
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5839,6 +6037,7 @@ mod tests {
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
             native_gis_runtime: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -6644,8 +6843,20 @@ fn disabled_alias_runtime_components_report() -> RuntimeComponentsReport {
     }
 }
 
+fn inspect_runtime_components_after_warmup<T>(
+    warmup: Option<&StartupRuntimeWarmup>,
+    inspect: impl FnOnce() -> T,
+) -> T {
+    if let Some(warmup) = warmup {
+        warmup.wait_ready();
+    }
+    inspect()
+}
+
 pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
-    inspect_runtime_components_with(&insar_gis::RuntimeRootInputs::from_process())
+    inspect_runtime_components_after_warmup(ACTIVE_STARTUP_WARMUP.get(), || {
+        inspect_runtime_components_with(&insar_gis::RuntimeRootInputs::from_process())
+    })
 }
 
 pub(crate) fn inspect_runtime_components_with(
@@ -9962,6 +10173,7 @@ fn probe_native_gis_runtime_subprocess(staged_dir: &std::path::Path) -> Result<(
 pub fn install_runtime_component(
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
+    wait_active_startup_warmup();
     let root = discover_writable_runtime_root()?;
     install_runtime_component_at(&root, request)
 }
@@ -10968,7 +11180,8 @@ fn remove_benign_shell_metadata(
 /// non-bundle root: restores orphaned `<component>.old` / `<component>.old-*`
 /// directories when the live `<component>` directory is absent, and removes
 /// stale `.staging-*` / `.probe-scratch-*` directories.
-pub fn recover_interrupted_runtime_swaps(root: &std::path::Path) {
+#[cfg(test)]
+pub(crate) fn recover_interrupted_runtime_swaps(root: &std::path::Path) {
     let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
@@ -11317,6 +11530,7 @@ pub(crate) fn uninstall_runtime_component_at(
 pub fn uninstall_runtime_component(
     component_id: &str,
 ) -> Result<RuntimeComponentUninstallResult, String> {
+    wait_active_startup_warmup();
     uninstall_runtime_component_with(&insar_gis::RuntimeRootInputs::from_process(), component_id)
 }
 
@@ -18075,6 +18289,7 @@ mod extension_hub_and_component_install_tests {
         let port = NativeGisOperationPort {
             engine: Arc::new(std::sync::RwLock::new(LazyNativeGisEngine::unavailable())),
             store_path: None,
+            startup_warmup: StartupRuntimeWarmup::ready(),
         };
         let err = insar_application_service::DemOperationPort::call(
             &port,
@@ -19211,5 +19426,58 @@ mod extension_hub_and_component_install_tests {
             })),
             insar_core::NetworkSourceChannel::Earthdata
         );
+    }
+
+    #[test]
+    fn inspect_runtime_components_blocks_on_pending_warmup_recovery_swap() {
+        let root = temp_test_root("inspect-waits-warmup");
+        let gis_dir = root.join("runtime/gis");
+        let gis_old_dir = root.join("runtime/gis.old-123");
+        std::fs::create_dir_all(&gis_old_dir).unwrap();
+        std::fs::write(gis_old_dir.join("sentinel.txt"), "recovered").unwrap();
+
+        let warmup = StartupRuntimeWarmup::pending();
+        let warmup_waiter = warmup.clone();
+        let root_waiter = root.clone();
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_waiter = std::sync::Arc::clone(&observed);
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let started_waiter = std::sync::Arc::clone(&started);
+
+        let handle = std::thread::spawn(move || {
+            started_waiter.wait();
+            super::inspect_runtime_components_after_warmup(Some(&warmup_waiter), || {
+                observed_waiter.store(true, std::sync::atomic::Ordering::SeqCst);
+                let report =
+                    super::inspect_runtime_components_at_with_probe(&root_waiter, |_, _| Ok(()))
+                        .unwrap();
+                (
+                    report,
+                    root_waiter.join("runtime/gis/sentinel.txt").is_file(),
+                )
+            })
+        });
+
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !observed.load(std::sync::atomic::Ordering::SeqCst),
+            "inspect_runtime_components must block until StartupRuntimeWarmup finishes"
+        );
+        assert!(
+            !gis_dir.exists(),
+            "runtime/gis must still be absent before recovery swap completes"
+        );
+
+        super::recover_interrupted_runtime_swaps(&root);
+        assert!(gis_dir.join("sentinel.txt").is_file());
+        warmup.mark_ready();
+
+        let (_report, saw_recovered_gis) = handle.join().unwrap();
+        assert!(
+            saw_recovered_gis,
+            "inspect_runtime_components must observe recovered runtime/gis instead of transient missing state"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
