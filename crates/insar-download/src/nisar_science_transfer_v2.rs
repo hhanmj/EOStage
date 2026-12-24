@@ -2423,7 +2423,8 @@ struct StreamingQueueSharedState {
     in_flight_workers: std::sync::atomic::AtomicUsize,
     automatic_retries: std::sync::atomic::AtomicU32,
     remaining_req_slots: std::sync::atomic::AtomicU64,
-    remaining_extra_response_bytes: std::sync::atomic::AtomicU64,
+    remaining_response_bytes: std::sync::atomic::AtomicU64,
+    in_flight_response_bytes_held: std::sync::atomic::AtomicU64,
     backoff_until_ms: std::sync::atomic::AtomicU64,
     progress_bytes: std::sync::atomic::AtomicU64,
     in_flight_bytes: std::sync::Mutex<usize>,
@@ -3341,12 +3342,6 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 std::sync::atomic::Ordering::Relaxed,
             );
             if work_units.len() > 1 {
-                let total_unit_span_bytes = work_units
-                    .iter()
-                    .try_fold(0_u64, |acc, unit| acc.checked_add(unit.span_bytes()))
-                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
-                let remaining_extra_response_bytes =
-                    remaining_response_budget_bytes.saturating_sub(total_unit_span_bytes);
                 let queue_result = self.execute_streaming_work_queue(
                     work,
                     completed,
@@ -3366,7 +3361,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     work_units,
                     effective_parallel_workers,
                     remaining_req_slots,
-                    remaining_extra_response_bytes,
+                    remaining_response_budget_bytes,
                     range_count,
                     control,
                     transfer_progress,
@@ -4061,7 +4056,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
         work_units: Vec<ScienceWorkUnit>,
         max_workers: usize,
         remaining_req_slots: u64,
-        remaining_extra_response_bytes: u64,
+        remaining_response_budget_bytes: u64,
         range_count: usize,
         control: &WorkerControl,
         transfer_progress: &mut dyn FnMut(NisarScienceTransferProgressV2),
@@ -4088,9 +4083,10 @@ impl NisarSubsetScienceRangeExecutorV2 {
             in_flight_workers: std::sync::atomic::AtomicUsize::new(0),
             automatic_retries: std::sync::atomic::AtomicU32::new(0),
             remaining_req_slots: std::sync::atomic::AtomicU64::new(remaining_req_slots),
-            remaining_extra_response_bytes: std::sync::atomic::AtomicU64::new(
-                remaining_extra_response_bytes,
+            remaining_response_bytes: std::sync::atomic::AtomicU64::new(
+                remaining_response_budget_bytes,
             ),
+            in_flight_response_bytes_held: std::sync::atomic::AtomicU64::new(0),
             backoff_until_ms: std::sync::atomic::AtomicU64::new(0),
             progress_bytes: std::sync::atomic::AtomicU64::new(0),
             in_flight_bytes: std::sync::Mutex::new(0),
@@ -4238,18 +4234,54 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                 retry_after: None,
                             });
                         }
-                        if attempts > 1
-                            && !reserve_atomic_bytes(
-                                &shared_ref.remaining_extra_response_bytes,
-                                unit_span,
-                            )
-                        {
+                        // Item 187 R2-P1-1: reserve `unit_span` from the unified
+                        // byte budget pool on EVERY attempt (including attempt 1)
+                        // before sending any HTTP Range request.
+                        let bytes_reserved = loop {
+                            if reserve_atomic_bytes(&shared_ref.remaining_response_bytes, unit_span)
+                            {
+                                break true;
+                            }
+                            if shared_ref.stop_flag.load(Ordering::Acquire)
+                                || control.is_cancelled()
+                                || control.is_paused()
+                            {
+                                break false;
+                            }
+                            // Wait briefly only while sibling workers actually hold
+                            // in-flight byte reservations they might partially refund.
+                            if shared_ref
+                                .in_flight_response_bytes_held
+                                .load(Ordering::Acquire)
+                                > 0
+                            {
+                                let guard = shared_ref
+                                    .worker_permit_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let _ = shared_ref
+                                    .worker_permit_cv
+                                    .wait_timeout(guard, std::time::Duration::from_millis(10))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            break false;
+                        };
+                        if !bytes_reserved {
                             shared_ref
                                 .remaining_req_slots
                                 .fetch_add(reserved_slots, Ordering::AcqRel);
                             shared_ref.worker_permit_cv.notify_all();
+                            let error = if shared_ref.stop_flag.load(Ordering::Acquire)
+                                || control.is_cancelled()
+                                || control.is_paused()
+                            {
+                                stop_error(control)
+                            } else {
+                                NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded
+                            };
                             break Err(NisarSubsetScienceFetchFailureV2 {
-                                error: NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded,
+                                error,
                                 request_count: 0,
                                 observed_response_body_bytes: 0,
                                 http_status: None,
@@ -4257,6 +4289,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                 retry_after: None,
                             });
                         }
+                        shared_ref
+                            .in_flight_response_bytes_held
+                            .fetch_add(unit_span, Ordering::AcqRel);
                         let (seen_asset_gen, mut worker_asset) = shared_ref.snapshot_asset();
                         let initial_worker_asset = std::sync::Arc::clone(&worker_asset);
                         let auth_refresh_arg =
@@ -4285,6 +4320,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                 }
                             },
                         );
+                        shared_ref
+                            .in_flight_response_bytes_held
+                            .fetch_sub(unit_span, Ordering::AcqRel);
                         match res {
                             Ok(success) => {
                                 let unused = reserved_slots.saturating_sub(success.request_count);
@@ -4292,6 +4330,15 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                     shared_ref
                                         .remaining_req_slots
                                         .fetch_add(unused, Ordering::AcqRel);
+                                }
+                                let unused_bytes =
+                                    unit_span.saturating_sub(success.observed_response_body_bytes);
+                                if unused_bytes > 0 {
+                                    shared_ref
+                                        .remaining_response_bytes
+                                        .fetch_add(unused_bytes, Ordering::AcqRel);
+                                }
+                                if unused > 0 || unused_bytes > 0 {
                                     shared_ref.worker_permit_cv.notify_all();
                                 }
                                 break Ok(success);
@@ -4302,8 +4349,17 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                     shared_ref
                                         .remaining_req_slots
                                         .fetch_add(unused, Ordering::AcqRel);
-                                    shared_ref.worker_permit_cv.notify_all();
                                 }
+                                // Refund only unobserved bytes; observed bytes remain
+                                // permanently charged under the never-refund invariant.
+                                let unobserved_bytes =
+                                    unit_span.saturating_sub(failure.observed_response_body_bytes);
+                                if unobserved_bytes > 0 {
+                                    shared_ref
+                                        .remaining_response_bytes
+                                        .fetch_add(unobserved_bytes, Ordering::AcqRel);
+                                }
+                                shared_ref.worker_permit_cv.notify_all();
                                 // Item 187 P1-1: record EVERY failed/aborted attempt's
                                 // issued requests and observed bytes immediately so they
                                 // are never refunded on retry, error, cancel, or pause.
@@ -4673,6 +4729,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         if mark_interrupted {
                             cp.state = NisarSubsetScienceCheckpointStateV2::Interrupted;
                         }
+                        validate_checkpoint_budget_limits(cp, budget)?;
                         Ok(())
                     },
                 );
@@ -4841,6 +4898,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
             } else {
                 NisarSubsetScienceCheckpointStateV2::InProgress
             };
+            validate_checkpoint_budget_limits(cp, budget)?;
             Ok(())
         })?;
         if validate_full || checkpoint.state == NisarSubsetScienceCheckpointStateV2::Complete {
@@ -5687,6 +5745,28 @@ fn try_claim_auto_retry(counter: &std::sync::atomic::AtomicU32) -> bool {
         }
     }
     false
+}
+
+/// Defense-in-depth budget ceiling gate checked inside `persist_anchored_transition`
+/// BEFORE committing any SQLite CAS or writing `science-checkpoint-v2.json`
+/// (Item 187 R2-P1-1).
+fn validate_checkpoint_budget_limits(
+    cp: &NisarSubsetScienceCheckpointV2,
+    budget: &NisarValidatedScienceBudgetV2,
+) -> Result<(), NisarSubsetScienceTransferErrorV2> {
+    if cp.reserved_science_request_count > budget.max_science_request_count()
+        || cp
+            .committed_planning_request_count
+            .checked_add(cp.reserved_science_request_count)
+            .is_none_or(|total| total > budget.max_request_count())
+        || cp
+            .committed_planning_response_body_bytes
+            .checked_add(cp.reserved_science_response_body_bytes)
+            .is_none_or(|total| total > budget.max_response_body_bytes())
+    {
+        return Err(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded);
+    }
+    Ok(())
 }
 
 fn reserve_budget(
@@ -7438,7 +7518,8 @@ mod tests {
             in_flight_workers: std::sync::atomic::AtomicUsize::new(0),
             automatic_retries: std::sync::atomic::AtomicU32::new(0),
             remaining_req_slots: std::sync::atomic::AtomicU64::new(100),
-            remaining_extra_response_bytes: std::sync::atomic::AtomicU64::new(1000),
+            remaining_response_bytes: std::sync::atomic::AtomicU64::new(1000),
+            in_flight_response_bytes_held: std::sync::atomic::AtomicU64::new(0),
             backoff_until_ms: std::sync::atomic::AtomicU64::new(0),
             progress_bytes: std::sync::atomic::AtomicU64::new(0),
             in_flight_bytes: std::sync::Mutex::new(0),

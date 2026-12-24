@@ -2470,3 +2470,195 @@ fn streaming_parallel_single_flight_auth_refresh_recovers_401() {
         assert_eq!(&part_bytes[s..e], &source[s..e]);
     }
 }
+
+/// Regression test for Item 187 R2-P1-1:
+/// When prior partial-body failures leave `remaining_response_budget_bytes <
+/// total_unit_span_bytes` across >= 2 uncompleted Ranges entering
+/// `execute_streaming_work_queue` (`workers = 4`), the executor MUST gate even
+/// `attempts == 1` against the unified byte budget pool, return
+/// `CombinedBudgetExceeded` (never `RecoveryInvalid`), never exceed
+/// `max_response_body_bytes`, and leave a valid checkpoint on disk.
+#[test]
+fn streaming_parallel_partial_body_deficit_fails_with_combined_budget_exceeded_without_poisoning_checkpoint(
+) {
+    let case = retry_case("streaming-parallel-r2-budget-deficit");
+    let source = Arc::new(fs::read(&case.source_path).unwrap());
+    let etag = case.physical().source_validator().value.clone();
+    let total_size = case.physical().source_size();
+    let server_source = Arc::clone(&source);
+    let server_etag = etag.clone();
+    let round2_mode = Arc::new(AtomicBool::new(false));
+    let server_round2 = Arc::clone(&round2_mode);
+    let round2_served_bytes = Arc::new(AtomicUsize::new(0));
+    let server_r2_bytes = Arc::clone(&round2_served_bytes);
+
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        let full = &server_source[start as usize..end_exclusive as usize];
+        if !server_round2.load(Ordering::Acquire) {
+            // Round 1: serve half of the body then close so partial observed
+            // bytes are durably charged under the never-refund invariant.
+            let half = full.len() / 2;
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nETag: {}\r\nContent-Range: bytes {start}-{}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_etag,
+                end_exclusive - 1,
+                full.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&full[..half]);
+            let _ = stream.flush();
+        } else {
+            server_r2_bytes.fetch_add(full.len(), Ordering::AcqRel);
+            let resp = science_response(
+                "206 Partial Content",
+                &[
+                    ("ETag", server_etag.clone()),
+                    (
+                        "Content-Range",
+                        format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                    ),
+                    ("Content-Length", full.len().to_string()),
+                ],
+                full,
+            );
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+        }
+    });
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+
+    // Round 1: partial-body failures persist observed byte charges & Interrupted state.
+    let round1 = NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        science_asset(&server.url_root, case.physical(), Some(&etag), None, None),
+    )
+    .unwrap()
+    .with_parallel_range_workers(4)
+    .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let _r1_err = round1
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    let cp_r1 = case.checkpoint();
+    assert!(
+        counter(&cp_r1, "observed_science_response_body_bytes") > 0,
+        "round 1 must persist partial observed bytes: {cp_r1}"
+    );
+    assert!(
+        counter(&cp_r1, "failed_science_request_count") >= 1,
+        "round 1 must persist failed request count: {cp_r1}"
+    );
+
+    // Tighten remaining response byte budget so `remaining < total_unit_span_bytes`
+    // (leaving strictly less than even 1 single remaining Range so NO over-budget
+    // request may be sent in Round 2).
+    let budget = case.physical().budget_projection();
+    let completed_indices: std::collections::BTreeSet<usize> = cp_r1["completed_ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap() as usize)
+        .collect();
+    let uncompleted_lens: Vec<u64> = case
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !completed_indices.contains(idx))
+        .map(|(_, r)| r.len().unwrap())
+        .collect();
+    assert!(
+        uncompleted_lens.len() >= 2,
+        "need >= 2 uncompleted ranges to enter execute_streaming_work_queue"
+    );
+    let min_uncompleted = *uncompleted_lens.iter().min().unwrap();
+    let planning_bytes = counter(&cp_r1, "committed_planning_response_body_bytes");
+    let current_reserved = counter(&cp_r1, "reserved_science_response_body_bytes");
+    let remaining_now = budget
+        .max_response_body_bytes()
+        .saturating_sub(planning_bytes)
+        .saturating_sub(current_reserved);
+    let keep_allowance = (min_uncompleted / 2).min(remaining_now);
+    let extra_charge = remaining_now.saturating_sub(keep_allowance);
+    if extra_charge > 0 {
+        let (lineage, record) = case.anchor.state.lock().unwrap().clone().unwrap();
+        let advanced = advance_legacy_science_state_v2_for_test(
+            case.bootstrap.science_workspace_v2(),
+            &record,
+            &[LegacyScienceChangeV2ForTest::ChargeFailedBodyBytes(
+                extra_charge,
+            )],
+            false,
+        );
+        *case.anchor.state.lock().unwrap() = Some((lineage, advanced));
+    }
+
+    // Round 2: must enter streaming queue (`workers = 4`), refuse BEFORE sending
+    // over-budget requests, return CombinedBudgetExceeded, and keep checkpoint valid.
+    round2_mode.store(true, Ordering::Release);
+    let round2 = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let r2_err = round2
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        r2_err,
+        Error::CombinedBudgetExceeded,
+        "must fail with CombinedBudgetExceeded instead of RecoveryInvalid"
+    );
+    assert_eq!(
+        round2_served_bytes.load(Ordering::Acquire),
+        0,
+        "no over-budget HTTP Range request may be sent when remaining_response_bytes < unit_span"
+    );
+    let cp_r2 = case.checkpoint();
+    assert!(
+        counter(&cp_r2, "committed_planning_response_body_bytes")
+            + counter(&cp_r2, "reserved_science_response_body_bytes")
+            <= budget.max_response_body_bytes(),
+        "persisted checkpoint must never exceed max_response_body_bytes: {cp_r2}"
+    );
+    assert!(
+        cp_r2["state"].as_str() == Some("Interrupted")
+            || cp_r2["state"].as_str() == Some("InProgress"),
+        "checkpoint state must remain valid for budget upgrade/recovery: {cp_r2}"
+    );
+    // Verify checkpoint is NOT poisoned: re-executing still validates cleanly
+    // and returns CombinedBudgetExceeded (never RecoveryInvalid).
+    let r3_err = round2
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    server.stop();
+    assert_eq!(r3_err, Error::CombinedBudgetExceeded);
+}
