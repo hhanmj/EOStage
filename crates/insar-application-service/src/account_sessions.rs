@@ -192,7 +192,7 @@ fn batch_route_account(batch: &FrozenSearchBatch) -> Result<Option<AccountId>, T
     let resource_id = crate::unified_sources::source_for_batch(batch)
         .ok_or_else(|| preflight_invalid("无法验证该批次的数据源身份"))?;
     let registry =
-        ResourceRegistry::embedded_ref().map_err(|_| preflight_invalid("数据源注册表不可用"))?;
+        ResourceRegistry::active().map_err(|_| preflight_invalid("数据源注册表不可用"))?;
     let resource = registry
         .resource(&resource_id)
         .ok_or_else(|| preflight_invalid("数据源不存在"))?;

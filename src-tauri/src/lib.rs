@@ -7,6 +7,7 @@ mod application;
 mod cli_console;
 mod commands;
 mod compat_worker;
+pub mod control_plane;
 mod desktop_ui_prefs;
 mod diagnostics;
 mod eostage_account;
@@ -2211,6 +2212,11 @@ fn run_desktop_with_application_service(
                 startup_data_dir.clone(),
                 app.package_info().version.to_string(),
             );
+            let _ = crate::control_plane::load_cached_overlay_on_startup(&startup_data_dir);
+            crate::control_plane::start_background_refresh_thread(
+                app.handle().clone(),
+                startup_data_dir.clone(),
+            );
             if let Err(err) =
                 crate::transfer_engine_commands::reconcile_startup_transfer_prefs_with_service(
                     &startup_data_dir,
@@ -2816,6 +2822,8 @@ fn run_desktop_with_application_service(
             commands::shell_diagnostics_list,
             commands::shell_diagnostics_clear,
             commands::shell_diagnostics_upload,
+            commands::shell_get_control_plane_status,
+            commands::shell_refresh_control_plane,
             commands::shell_check_app_update,
             commands::shell_cancel_app_update_download,
             commands::shell_download_and_apply_app_update,

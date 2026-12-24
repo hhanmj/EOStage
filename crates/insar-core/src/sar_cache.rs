@@ -67,6 +67,22 @@ struct SarBurstCacheIdentity {
     burst_index: Option<i64>,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ACTIVE_OVERLAY_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Record the active verified control-plane overlay revision (`0` for the
+/// embedded baseline) so typed catalogue cache keys re-key whenever an overlay
+/// changes without altering baseline cache keys.
+pub fn set_active_control_plane_overlay_revision(revision: u64) {
+    ACTIVE_OVERLAY_REVISION.store(revision, Ordering::Release);
+}
+
+/// Read the active verified control-plane overlay revision (`0` for embedded).
+pub fn active_control_plane_overlay_revision() -> u64 {
+    ACTIVE_OVERLAY_REVISION.load(Ordering::Acquire)
+}
+
 #[derive(Serialize)]
 struct CatalogSearchCacheIdentity {
     family: &'static str,
@@ -86,6 +102,8 @@ struct CatalogSearchCacheIdentity {
     cursor: String,
     result_limit: Option<u64>,
     filters: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overlay_revision: Option<u64>,
 }
 
 fn is_default_catalog_route(route: &u64) -> bool {
@@ -164,12 +182,43 @@ fn has_aoi(query: &SarSearchQuery) -> bool {
 }
 
 pub fn catalog_search_cache_key(query: &CatalogSearchQuery) -> ProviderResult<String> {
-    catalog_search_cache_key_with_route(query, catalog_route_generation(query))
+    catalog_search_cache_key_with_route_and_overlay(
+        query,
+        catalog_route_generation(query),
+        active_control_plane_overlay_revision(),
+    )
 }
 
+/// Compute the typed-catalogue cache key against an explicit control-plane
+/// overlay revision so an in-flight search spanning a hot update keeps one
+/// consistent cache identity across lookup and sealing.
+pub fn catalog_search_cache_key_with_overlay_revision(
+    query: &CatalogSearchQuery,
+    overlay_revision: u64,
+) -> ProviderResult<String> {
+    catalog_search_cache_key_with_route_and_overlay(
+        query,
+        catalog_route_generation(query),
+        overlay_revision,
+    )
+}
+
+#[cfg(test)]
 fn catalog_search_cache_key_with_route(
     query: &CatalogSearchQuery,
     route: u64,
+) -> ProviderResult<String> {
+    catalog_search_cache_key_with_route_and_overlay(
+        query,
+        route,
+        active_control_plane_overlay_revision(),
+    )
+}
+
+fn catalog_search_cache_key_with_route_and_overlay(
+    query: &CatalogSearchQuery,
+    route: u64,
+    overlay_revision: u64,
 ) -> ProviderResult<String> {
     query.validate().map_err(|reason| {
         cache_error(
@@ -208,6 +257,7 @@ fn catalog_search_cache_key_with_route(
             .to_owned(),
         result_limit: query.result_limit,
         filters: Value::Object(query.filters.clone()),
+        overlay_revision: (overlay_revision > 0).then_some(overlay_revision),
     };
     let raw = serde_json::to_vec(&identity).expect("catalogue cache identity always serializes");
     Ok(format!("{:x}", Sha256::digest(raw)))
@@ -442,10 +492,30 @@ pub fn is_complete_catalog_superset(
     candidates_len: usize,
     complete_flag: bool,
 ) -> bool {
+    is_complete_catalog_superset_with_overlay_revision(
+        cached_query,
+        cached_key,
+        stats,
+        candidates_len,
+        complete_flag,
+        active_control_plane_overlay_revision(),
+    )
+}
+
+pub fn is_complete_catalog_superset_with_overlay_revision(
+    cached_query: &CatalogSearchQuery,
+    cached_key: &str,
+    stats: Option<&FrozenSearchStats>,
+    candidates_len: usize,
+    complete_flag: bool,
+    overlay_revision: u64,
+) -> bool {
     if !complete_flag || cached_query.cursor.is_some() || cached_query.validate().is_err() {
         return false;
     }
-    let Ok(expected_key) = catalog_search_cache_key(cached_query) else {
+    let Ok(expected_key) =
+        catalog_search_cache_key_with_overlay_revision(cached_query, overlay_revision)
+    else {
         return false;
     };
     if expected_key != cached_key {
@@ -1108,9 +1178,7 @@ fn catalog_dataset_family(logical_dataset: &str) -> CatalogDatasetFamily {
         CatalogDatasetFamily::LandsatC2L2
     } else if trimmed == "optical.hls.l30.v2" || trimmed == "optical.hls.s30.v2" {
         CatalogDatasetFamily::Hls
-    } else if trimmed == "sar.nisar.l.rslc.provisional.v1"
-        || trimmed == "sar.nisar.l.rslc.validated.v1"
-    {
+    } else if trimmed.starts_with("sar.nisar.l.rslc.") {
         CatalogDatasetFamily::Nisar
     } else if trimmed == "sar.alos-2.palsar-2.scansar.l1.1.v1" {
         CatalogDatasetFamily::Alos2

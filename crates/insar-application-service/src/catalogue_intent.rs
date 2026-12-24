@@ -53,11 +53,11 @@ pub struct ApplicationCatalogIntentSearchAndFreezeRequest {
 pub fn plan_catalogue_intent_request(
     request: &ApplicationCatalogIntentSearchAndFreezeRequest,
 ) -> Result<ApplicationCatalogSearchAndFreezeRequest, ApplicationServiceError> {
-    let registry = ResourceRegistry::embedded_ref()
+    let registry = ResourceRegistry::active()
         .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)?;
     let schemas = SearchFilterSchemaCatalog::embedded_ref()
         .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)?;
-    let search = plan_catalogue_intent(registry, schemas, &request.intent)?;
+    let search = plan_catalogue_intent(registry.as_ref(), schemas, &request.intent)?;
     Ok(ApplicationCatalogSearchAndFreezeRequest {
         request_id: request.request_id.clone(),
         search,

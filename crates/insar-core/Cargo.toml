@@ -7,9 +7,11 @@ repository.workspace = true
 description = "Rust core contracts for EOStage."
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 geo = "0.29"
 geojson = { version = "0.24", features = ["geo-types"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"

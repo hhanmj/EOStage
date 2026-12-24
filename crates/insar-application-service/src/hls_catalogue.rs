@@ -200,7 +200,7 @@ pub(super) fn map_hls_scene_product(
 /// Issue #3 R2 B5 review H1: a catalogue product is search-only when its
 /// Registry resource declares no active delivery capability (HLS v2.0 today).
 fn search_only_logical_dataset(logical_dataset: &str) -> Result<bool, ApplicationServiceError> {
-    let registry = ResourceRegistry::embedded_ref()
+    let registry = ResourceRegistry::active()
         .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)?;
     Ok(registry.resources.iter().any(|resource| match resource {
         ResourceDescriptor::ScienceDataset { common, science } => {

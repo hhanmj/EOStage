@@ -24740,7 +24740,7 @@ pub fn execute_open_geodata_query_with_progress(
             };
 
             if kw_catalog && (dataset == "nisar_products" || dataset == "nisar_asf_cmr") {
-                let catalog_entries: Vec<Value> = insar_provider::asf::nisar_catalog::nisar_product_catalog()
+                let catalog_entries: Vec<Value> = insar_provider::asf::nisar_catalog::nisar_product_catalog_active()
                     .iter()
                     .map(|entry| {
                         json!({
@@ -24753,6 +24753,11 @@ pub fn execute_open_geodata_query_with_progress(
                             "availability": entry.availability.label(),
                             "provider_endpoint": entry.provider_endpoint,
                             "supports_client_subset_v2": entry.supports_client_subset_v2,
+                            "crid": entry.crid,
+                            "product_specification_version": entry.product_specification_version,
+                            "temporal_start": entry.temporal_start,
+                            "temporal_end": entry.temporal_end,
+                            "deprecation_notice": entry.deprecation_notice,
                             "notes": entry.notes,
                         })
                     })
@@ -24774,6 +24779,7 @@ pub fn execute_open_geodata_query_with_progress(
                 return Ok(json!({
                     "ok": true,
                     "dataset": dataset,
+                    "catalog_overlay_revision": crate::control_plane::active_overlay_revision(),
                     "l_band_selectable_products": ["RSLC", "GSLC", "GCOV", "GUNW", "GOFF", "RIFG", "RUNW", "ROFF", "SME2"],
                     "catalog": catalog_entries,
                     "s_band_bhoonidhi": sband_entries,
@@ -24906,7 +24912,7 @@ pub fn execute_open_geodata_query_with_progress(
                 short_name == "ARIA_S1_GUNW" || nisar_resolved.is_some() || use_opera_umm_json;
             let base_cmr_url = if use_umm_json {
                 let query_short_names: Vec<&str> = match nisar_resolved {
-                    Some((_, ref names)) => names.clone(),
+                    Some((_, ref names)) => names.iter().map(String::as_str).collect(),
                     None => vec![short_name],
                 };
                 let temporal = match (start_d.as_deref(), end_d.as_deref()) {
@@ -24954,8 +24960,9 @@ pub fn execute_open_geodata_query_with_progress(
                     (Some(s), Some(e)) => Some((s, e)),
                     _ => None,
                 };
+                let tier_name_refs: Vec<&str> = tier_names.iter().map(String::as_str).collect();
                 let params = NisarTierFetchParams {
-                    tier_short_names: tier_names,
+                    tier_short_names: &tier_name_refs,
                     bbox,
                     temporal,
                     req_orbit,

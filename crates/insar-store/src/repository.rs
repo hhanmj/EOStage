@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use insar_core::{
-    catalog_search_cache_key, AssetExecutionAuthority, CatalogSearchQuery,
+    catalog_search_cache_key_with_overlay_revision, AssetExecutionAuthority, CatalogSearchQuery,
     FrozenOrbitAssociationV1, FrozenSearchBatch, FrozenSearchStats, FrozenTaskSnapshot,
     NisarSubsetPlanV2, RegionAoiState, SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest,
     StoreSearchBatchRequest, StoreUpdateWorkbenchRequest, TaskLifecycleStatus,
@@ -794,7 +794,7 @@ impl TaskStore {
         request_id: &str,
         search_stats: Option<FrozenSearchStats>,
         activate_workbench: bool,
-        cache_pointer: Option<(&str, i64)>,
+        cache_pointer: Option<(&str, i64, u64)>,
     ) -> Result<(), StoreError> {
         let transaction = self
             .connection
@@ -817,7 +817,7 @@ impl TaskStore {
         request_id: &str,
         search_stats: Option<FrozenSearchStats>,
         activate_workbench: bool,
-        cache_pointer: Option<(&str, i64)>,
+        cache_pointer: Option<(&str, i64, u64)>,
     ) -> Result<(), StoreError> {
         let transaction = self
             .connection
@@ -874,12 +874,13 @@ impl TaskStore {
             activate_workbench,
         };
         save_search_batch_in_transaction(&transaction, &request)?;
-        if let Some((cache_key, updated_at_epoch)) = cache_pointer {
+        if let Some((cache_key, updated_at_epoch, overlay_revision)) = cache_pointer {
             let frozen_query: CatalogSearchQuery =
                 serde_json::from_value(serde_json::Value::Object(request.batch.query.clone()))
                     .map_err(StoreError::Corrupt)?;
-            let expected_key = catalog_search_cache_key(&frozen_query)
-                .map_err(|error| StoreError::invalid(error.user_message))?;
+            let expected_key =
+                catalog_search_cache_key_with_overlay_revision(&frozen_query, overlay_revision)
+                    .map_err(|error| StoreError::invalid(error.user_message))?;
             if cache_key != expected_key {
                 return Err(StoreError::invalid(
                     "catalogue cache key does not match the frozen typed query",
@@ -923,7 +924,7 @@ impl TaskStore {
         crate::cache_maintenance::prune_disposable_search_batches_in_tx(
             &transaction,
             Some(&request.batch.batch_id),
-            cache_pointer.and_then(|(_, epoch)| u64::try_from(epoch).ok()),
+            cache_pointer.and_then(|(_, epoch, _)| u64::try_from(epoch).ok()),
             crate::cache_maintenance::SEARCH_CACHE_DEFAULT_TTL_SECONDS,
             crate::cache_maintenance::SEARCH_CACHE_MAX_ENTRIES,
             crate::cache_maintenance::SEARCH_CACHE_MAX_BYTES,
@@ -4043,7 +4044,7 @@ pub(crate) fn seal_staging_streaming_in_transaction(
     request_id: &str,
     search_stats: Option<FrozenSearchStats>,
     activate_workbench: bool,
-    cache_pointer: Option<(&str, i64)>,
+    cache_pointer: Option<(&str, i64, u64)>,
     terminal: SearchBatchProgressState,
 ) -> Result<(), StoreError> {
     let view_eligible =
@@ -4068,7 +4069,7 @@ pub(crate) fn seal_staging_streaming_in_transaction_with_eligibility(
     search_stats: Option<FrozenSearchStats>,
     activate_workbench_slot: bool,
     view_eligible: bool,
-    cache_pointer: Option<(&str, i64)>,
+    cache_pointer: Option<(&str, i64, u64)>,
     terminal: SearchBatchProgressState,
 ) -> Result<(), StoreError> {
     let staged = transaction
@@ -4231,12 +4232,13 @@ pub(crate) fn seal_staging_streaming_in_transaction_with_eligibility(
             &state_json,
         )?;
     }
-    if let Some((cache_key, updated_at_epoch)) = cache_pointer {
+    if let Some((cache_key, updated_at_epoch, overlay_revision)) = cache_pointer {
         let frozen_query: CatalogSearchQuery =
             serde_json::from_value(serde_json::Value::Object(header.query.clone()))
                 .map_err(StoreError::Corrupt)?;
-        let expected_key = catalog_search_cache_key(&frozen_query)
-            .map_err(|error| StoreError::invalid(error.user_message))?;
+        let expected_key =
+            catalog_search_cache_key_with_overlay_revision(&frozen_query, overlay_revision)
+                .map_err(|error| StoreError::invalid(error.user_message))?;
         if cache_key != expected_key {
             return Err(StoreError::invalid(
                 "catalogue cache key does not match the frozen typed query",
@@ -4279,7 +4281,7 @@ pub(crate) fn seal_staging_streaming_in_transaction_with_eligibility(
     crate::cache_maintenance::prune_disposable_search_batches_in_tx(
         transaction,
         Some(&batch_id),
-        cache_pointer.and_then(|(_, epoch)| u64::try_from(epoch).ok()),
+        cache_pointer.and_then(|(_, epoch, _)| u64::try_from(epoch).ok()),
         crate::cache_maintenance::SEARCH_CACHE_DEFAULT_TTL_SECONDS,
         crate::cache_maintenance::SEARCH_CACHE_MAX_ENTRIES,
         crate::cache_maintenance::SEARCH_CACHE_MAX_BYTES,

@@ -696,10 +696,27 @@ impl LiveCatalogSearch for AsfCatalogClient {
         query: &CatalogSearchQuery,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> ProviderResult<CatalogSearchResponse> {
-        let (route, profile) = resolve_asf_typed_catalogue_profile(query)?;
-        match route {
-            AsfTypedCatalogueRoute::Alos2 => self.search_alos2(query, profile, cancelled),
-            AsfTypedCatalogueRoute::Nisar => self.search_nisar(query, profile, cancelled),
+        match resolve_asf_typed_catalogue_profile(query) {
+            Ok((AsfTypedCatalogueRoute::Alos2, profile)) => {
+                self.search_alos2(query, profile, cancelled)
+            }
+            Ok((AsfTypedCatalogueRoute::Nisar, profile)) => {
+                self.search_nisar(query, profile, cancelled)
+            }
+            Err(err) if err.code == "CATALOGUE_ROUTE_UNAVAILABLE" => {
+                if let Some(active_spec) =
+                    insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                        &query.logical_dataset,
+                        &query.provider_id,
+                        &query.native_collection_id,
+                    )
+                {
+                    self.search_nisar_active_overlay(query, &active_spec, cancelled, &|_| {})
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -709,14 +726,27 @@ impl LiveCatalogSearch for AsfCatalogClient {
         cancelled: &(dyn Fn() -> bool + Sync),
         progress: &dyn Fn(CatalogSearchProviderProgress),
     ) -> ProviderResult<CatalogSearchResponse> {
-        let (route, profile) = resolve_asf_typed_catalogue_profile(query)?;
-        match route {
-            AsfTypedCatalogueRoute::Alos2 => {
+        match resolve_asf_typed_catalogue_profile(query) {
+            Ok((AsfTypedCatalogueRoute::Alos2, profile)) => {
                 self.search_alos2_with_progress(query, profile, cancelled, progress)
             }
-            AsfTypedCatalogueRoute::Nisar => {
+            Ok((AsfTypedCatalogueRoute::Nisar, profile)) => {
                 self.search_nisar_with_progress(query, profile, cancelled, progress)
             }
+            Err(err) if err.code == "CATALOGUE_ROUTE_UNAVAILABLE" => {
+                if let Some(active_spec) =
+                    insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                        &query.logical_dataset,
+                        &query.provider_id,
+                        &query.native_collection_id,
+                    )
+                {
+                    self.search_nisar_active_overlay(query, &active_spec, cancelled, progress)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 }
@@ -1057,6 +1087,16 @@ impl LiveCatalogSearch for ProductionCatalogRouter {
             | (NISAR_LOGICAL_DATASET, NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID) => {
                 self.asf.search_catalog(query, cancelled)
             }
+            (logical_dataset, provider_id, native_collection_id)
+                if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                    logical_dataset,
+                    provider_id,
+                    native_collection_id,
+                )
+                .is_some() =>
+            {
+                self.asf.search_catalog(query, cancelled)
+            }
             (BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID) => {
                 self.bhoonidhi
                     .as_ref()
@@ -1224,6 +1264,17 @@ impl LiveCatalogSearch for ProductionCatalogRouter {
             | (NISAR_LOGICAL_DATASET, NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID) => self
                 .asf
                 .search_catalog_streaming(query, cancelled, sink, progress),
+            (logical_dataset, provider_id, native_collection_id)
+                if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                    logical_dataset,
+                    provider_id,
+                    native_collection_id,
+                )
+                .is_some() =>
+            {
+                self.asf
+                    .search_catalog_streaming(query, cancelled, sink, progress)
+            }
             (BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID) => {
                 self.bhoonidhi
                     .as_ref()
@@ -1261,6 +1312,17 @@ impl LiveCatalogSearch for ProductionCatalogRouter {
             | (NISAR_LOGICAL_DATASET, NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID) => self
                 .asf
                 .search_catalog_with_progress(query, cancelled, progress),
+            (logical_dataset, provider_id, native_collection_id)
+                if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                    logical_dataset,
+                    provider_id,
+                    native_collection_id,
+                )
+                .is_some() =>
+            {
+                self.asf
+                    .search_catalog_with_progress(query, cancelled, progress)
+            }
             (BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID) => {
                 self.bhoonidhi
                     .as_ref()
@@ -1989,8 +2051,8 @@ impl Dispatcher {
         // ASF owns the compatibility projection, while provider-specific typed
         // routes must be projected by their owning application boundary.
         sources.extend(
-            ResourceRegistry::embedded_ref()
-                .expect("embedded Resource Registry must be valid")
+            ResourceRegistry::active()
+                .expect("active Resource Registry must be valid")
                 .sar_source_capabilities_for_providers(&[BHOONIDHI_PROVIDER_ID]),
         );
         capabilities.sources = sar_source_capabilities(
@@ -2214,12 +2276,27 @@ impl Dispatcher {
                         unreachable!("live acceptance candidate is feature-gated")
                     }
                 } else {
-                    DatasetRoutePolicyRegistry.resolve(
-                        &query.logical_dataset,
-                        &query.provider_id,
-                        &query.native_collection_id,
-                        route_use,
-                    )
+                    DatasetRoutePolicyRegistry
+                        .resolve(
+                            &query.logical_dataset,
+                            &query.provider_id,
+                            &query.native_collection_id,
+                            route_use,
+                        )
+                        .map(|_| ())
+                        .or_else(|err| {
+                            if insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                                &query.logical_dataset,
+                                &query.provider_id,
+                                &query.native_collection_id,
+                            )
+                            .is_some()
+                            {
+                                Ok(())
+                            } else {
+                                Err(err)
+                            }
+                        })
                 };
                 route.map_err(|_| {
                     ContractError::new(
@@ -2599,6 +2676,12 @@ fn sar_source_capabilities(
                                     use_case,
                                 )
                                 .is_ok()
+                                || insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                                    logical_dataset,
+                                    source_provider_id,
+                                    collection_id,
+                                )
+                                .is_some()
                         })
                 });
                 let profile_matches = source
@@ -2616,6 +2699,12 @@ fn sar_source_capabilities(
                                         && profile.provider_id == source_provider_id
                                         && profile.native_collection_id == collection_id
                                 })
+                                || insar_provider::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                                    logical_dataset,
+                                    source_provider_id,
+                                    collection_id,
+                                )
+                                .is_some()
                         },
                     );
                 let source_provider_available =
