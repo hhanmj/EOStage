@@ -3,6 +3,7 @@ import test from "node:test";
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
 import {
   clearScopedWorkbenchHandoffForSession,
+  computeBboxFromPolygonGeometry,
   computeBboxUnionForSync,
   computeManualWorkbenchHandoffAvailability,
   createWorkbenchHandoffSnapshot,
@@ -336,4 +337,37 @@ test("inferSearchParamsFromSyncedScenes extracts NISAR level and acquisition dat
   assert.equal(mixed.productType, null);
   assert.equal(mixed.startDate, "2026-01-05");
   assert.equal(mixed.endDate, "2026-01-08");
+});
+
+test("reverse sync from draft preserves draft sourceBatchId and computeBboxFromPolygonGeometry unwraps Feature/FeatureCollection", () => {
+  const draftScenes = [makeScene(1)];
+  const resolved = resolveAgentReverseSyncFromWorkspace({
+    sessionId: null,
+    sessionWorkspace: null,
+    draftWorkspace: {
+      workingAoi: null,
+      workingGeometry: {
+        type: "Feature",
+        properties: { name: "林芝市" },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[93.1, 28.5], [96.4, 28.5], [96.4, 30.8], [93.1, 30.8], [93.1, 28.5]]],
+        },
+      },
+      aoiLabel: "林芝市",
+      scenes: draftScenes,
+      batchTotalCount: 1,
+      resourceId: "science.sentinel-1.standard.v1",
+      sourceBatchId: "batch-draft-s1-77",
+    },
+  });
+  assert.equal(resolved.resolvedBatchId, "batch-draft-s1-77");
+  assert.deepEqual(computeBboxFromPolygonGeometry(resolved.targetGeo), {
+    west: 93.1,
+    south: 28.5,
+    east: 96.4,
+    north: 30.8,
+    crs: "EPSG:4326",
+  });
+  assert.equal(computeBboxFromPolygonGeometry(null), null);
 });

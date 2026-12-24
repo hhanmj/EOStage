@@ -633,3 +633,448 @@ test("Fallback extraFootprintLayers renders strictly hollow outlines (fill-opaci
     assert.ok(lineLayer.paint["line-opacity"] > 0, "Fallback synced-agent outline must remain visible");
   });
 });
+
+function makeS1LinzhiScene(idx: number, day: string): SceneRow {
+  const id = `S1A_IW_SLC__1SDV_LINZHI_${idx}_${day.replace(/-/g, "")}`;
+  const west = 93.3 + idx * 0.1;
+  const south = 28.7;
+  const east = west + 1.2;
+  const north = south + 1.1;
+  return {
+    scene_id: id,
+    product_key: id,
+    granule_name: id,
+    display_name: id,
+    product_type: "SLC",
+    orbit_direction: "ASCENDING",
+    relative_orbit: 41,
+    frame: 172,
+    path: 41,
+    polarization: "VV+VH",
+    acquisition_datetime: `${day}T11:22:33Z`,
+    provider: "asf",
+    platform: "Sentinel-1A",
+    beam_mode: "IW",
+    size_bytes: 4_500_000_000,
+    footprint_bbox: { west, south, east, north, crs: "EPSG:4326" },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
+    },
+  } as SceneRow;
+}
+
+test("P1-1: adopted Agent batch survives resource switch + route round-trip without resurrecting stale Honghe batch", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  clearAgentSessionWorkspaceCache();
+
+  const linzhiS1Scenes = [
+    makeS1LinzhiScene(1, "2026-03-01"),
+    makeS1LinzhiScene(2, "2026-03-13"),
+  ];
+  const linzhiS1Items = linzhiS1Scenes.map((sc) => ({
+    item_id: sc.scene_id,
+    provider_id: "asf",
+    display_name: sc.display_name,
+    acquisition_datetime: sc.acquisition_datetime,
+    footprint_geojson: sc.footprint_geojson ?? null,
+    metadata: {
+      logical_dataset: "sar.sentinel-1",
+      product_kind: "sar_scene",
+      properties: {
+        product_type: "SLC",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 41,
+        frame: 172,
+        path: 41,
+        polarization: "VV+VH",
+        beam_mode: "IW",
+      },
+      assets: [{ asset_key: "archive", size_bytes: 4_500_000_000 }],
+    },
+    payload: {},
+    asset_access: { expected_size_bytes: 4_500_000_000 },
+    execution_policy: null,
+  }));
+
+  const s1Source: SourceDescriptor = {
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1 SAR",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 300,
+    accounts: ["earthdata"],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const s2Source: SourceDescriptor = {
+    ...s1Source,
+    resource_id: "science.sentinel-2.l2a.v1",
+    group_id: "sentinel-2",
+    display_name_zh: "Sentinel-2 L2A",
+    family: "optical",
+    search_mode: "catalogue_intent",
+    filter_schema_id: "search.optical.sentinel-2.l2a.v1",
+    filter_schema_revision: 1,
+    accounts: ["cdse"],
+  };
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: createAgentBridgeForSync(),
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        state: "working",
+        source_kind: "administrative_boundary",
+        geometry: HONGHE_POLYGON,
+        bbox: [HONGHE_BBOX.west, HONGHE_BBOX.south, HONGHE_BBOX.east, HONGHE_BBOX.north],
+        crs: "EPSG:4326",
+        display_name: "云南省 / 红河县",
+      }),
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [s1Source, s2Source],
+        sourceViews: async () => [
+          {
+            resource_id: "science.sentinel-1.standard.v1",
+            batch_id: "batch-honghe-stale",
+            revision: 1,
+            item_count: HONGHE_STORE_ITEMS.length,
+            searched_at: "2026-12-01T00:00:00Z",
+            pending_request_id: null,
+            last_error: null,
+          },
+        ],
+        batchPage: async (requestedBatchId, requestedRevision, page, pageSize) => {
+          if (requestedBatchId === "batch-linzhi-s1") {
+            return {
+              batch_id: "batch-linzhi-s1",
+              revision: requestedRevision,
+              page,
+              page_size: pageSize,
+              total_count: linzhiS1Items.length,
+              items: linzhiS1Items,
+              rows: [],
+            };
+          }
+          return {
+            batch_id: "batch-honghe-stale",
+            revision: requestedRevision,
+            page,
+            page_size: pageSize,
+            total_count: HONGHE_STORE_ITEMS.length,
+            items: HONGHE_STORE_ITEMS,
+            rows: [],
+          };
+        },
+      },
+    },
+  });
+
+  await setAgentSessionWorkspaceState("sess-linzhi-nisar", {
+    workingAoi: LINZHI_BBOX,
+    workingGeometry: LINZHI_POLYGON,
+    aoiLabel: "西藏自治区林芝市",
+    resourceId: "science.sentinel-1.standard.v1",
+    batchId: "batch-linzhi-s1",
+    scenes: linzhiS1Scenes,
+    batchTotalCount: linzhiS1Scenes.length,
+    batches: [
+      {
+        batchId: "batch-linzhi-s1",
+        resourceId: "science.sentinel-1.standard.v1",
+        revision: 3,
+        scenes: linzhiS1Scenes,
+        rowStates: new Map(),
+        totalCount: linzhiS1Scenes.length,
+        updatedAtMs: Date.now(),
+      },
+    ],
+  });
+
+  window.location.hash = "#/agent";
+  const view = render(
+    <I18nProvider>
+      <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+    </I18nProvider>
+  );
+
+  fireEvent.click(await waitFor(() => view.getByText(/检索林芝可用 NISAR 数据/)));
+  await waitFor(() => {
+    const pill = view.queryByTestId("agent-context-batch-pill");
+    if (pill) fireEvent.click(pill);
+    assert.ok(view.queryByTestId("btn-sync-agent-to-workbench") !== null);
+  });
+  fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
+
+  await waitFor(() => {
+    const text = view.getByTestId("manual-workbench").textContent || "";
+    assert.ok(text.includes("S1A_IW_SLC__1SDV_LINZHI_1"));
+    assert.equal(text.includes("S1A_IW_SLC__1SDV_HONGHE_OLD_1"), false);
+  });
+
+  // Switch to S2 -> route to Downloads -> return to Workbench -> switch back to S1
+  const wb = view.getByTestId("manual-workbench");
+  const selectEl = wb.querySelector(
+    'select:has(option[value="science.sentinel-2.l2a.v1"])'
+  ) as HTMLSelectElement;
+  fireEvent.change(selectEl, { target: { value: "science.sentinel-2.l2a.v1" } });
+  await waitFor(() => assert.equal(selectEl.value, "science.sentinel-2.l2a.v1"));
+
+  window.location.hash = "#/downloads";
+  window.dispatchEvent(new Event("hashchange"));
+  await new Promise((r) => setTimeout(r, 30));
+  window.location.hash = "#/workbench";
+  window.dispatchEvent(new Event("hashchange"));
+
+  await waitFor(() => assert.ok(view.getByTestId("manual-workbench")));
+  const selectAfterReturn = view
+    .getByTestId("manual-workbench")
+    .querySelector('select:has(option[value="science.sentinel-1.standard.v1"])') as HTMLSelectElement;
+  fireEvent.change(selectAfterReturn, { target: { value: "science.sentinel-1.standard.v1" } });
+
+  await waitFor(() => {
+    const text = view.getByTestId("manual-workbench").textContent || "";
+    assert.ok(text.includes("S1A_IW_SLC__1SDV_LINZHI_1"), "Linzhi S1 must survive resource + route round-trip");
+    assert.equal(text.includes("S1A_IW_SLC__1SDV_HONGHE_OLD_1"), false, "Stale Honghe batch must NEVER resurrect");
+  });
+});
+
+test("P1-2 & P1-3 & P2-1: batchId=null freezes SourceView batch, Feature<Polygon> with null bbox persists as manual_polygon, stale AOI read is ignored, and same-source track/frame filters reset", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  clearAgentSessionWorkspaceCache();
+
+  const recordedBatches: any[] = [];
+  const persistedAois: Array<{ display_name: string; source_kind: string; geometry: any }> = [];
+  const clearAoiCalls: number[] = [];
+  const linzhiS1Scenes = [makeS1LinzhiScene(1, "2026-04-02")];
+  const linzhiS1Items = linzhiS1Scenes.map((sc) => ({
+    item_id: sc.scene_id,
+    provider_id: "asf",
+    display_name: sc.display_name,
+    acquisition_datetime: sc.acquisition_datetime,
+    footprint_geojson: sc.footprint_geojson ?? null,
+    metadata: {
+      logical_dataset: "sar.sentinel-1",
+      product_kind: "sar_scene",
+      properties: {
+        product_type: "SLC",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 41,
+        frame: 172,
+        path: 41,
+        polarization: "VV+VH",
+        beam_mode: "IW",
+      },
+      assets: [{ asset_key: "archive", size_bytes: 4_500_000_000 }],
+    },
+    payload: {},
+    asset_access: { expected_size_bytes: 4_500_000_000 },
+    execution_policy: null,
+  }));
+
+  const s1Source: SourceDescriptor = {
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1 SAR",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 300,
+    accounts: ["earthdata"],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+
+  let aoiReadDelayResolve: ((val: any) => void) | null = null;
+  let aoiReadCount = 0;
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: createAgentBridgeForSync(),
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => {
+        aoiReadCount += 1;
+        if (aoiReadCount === 2) {
+          return new Promise((resolve) => {
+            aoiReadDelayResolve = resolve;
+          });
+        }
+        return {
+          state: "working",
+          source_kind: "administrative_boundary",
+          geometry: HONGHE_POLYGON,
+          bbox: [HONGHE_BBOX.west, HONGHE_BBOX.south, HONGHE_BBOX.east, HONGHE_BBOX.north],
+          crs: "EPSG:4326",
+          display_name: "云南省 / 红河县",
+        };
+      },
+      setWorkingAoi: async (req: any) => {
+        persistedAois.push({
+          display_name: req.display_name,
+          source_kind: req.source_kind,
+          geometry: req.geometry,
+        });
+        return {
+          state: "working",
+          source_kind: req.source_kind,
+          geometry: req.geometry,
+          bbox: req.bbox,
+          crs: req.crs,
+          display_name: req.display_name,
+        };
+      },
+      clearWorkingAoi: async () => {
+        clearAoiCalls.push(Date.now());
+        return { state: "no_aoi" };
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [s1Source],
+        sourceViews: async () => [],
+        recordSourceViewBatch: async (req: any) => {
+          recordedBatches.push(req);
+          return {
+            persisted: true,
+            view: {
+              resource_id: req.resource_id,
+              batch_id: "batch-frozen-reverse-1",
+              revision: 1,
+              item_count: req.candidates.length,
+              searched_at: "2026-12-23T00:00:00Z",
+              pending_request_id: null,
+              last_error: null,
+            },
+          };
+        },
+        batchPage: async (requestedBatchId, requestedRevision, page, pageSize) => ({
+          batch_id: requestedBatchId,
+          revision: requestedRevision,
+          page,
+          page_size: pageSize,
+          total_count: linzhiS1Items.length,
+          items: linzhiS1Items,
+          rows: [],
+        }),
+      },
+    },
+  });
+
+  // Start on Workbench to set stale track/frame filters on same Sentinel-1 source
+  window.location.hash = "#/workbench";
+  const view = render(
+    <I18nProvider>
+      <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+    </I18nProvider>
+  );
+  await waitFor(() => assert.ok(view.getByTestId("manual-workbench")));
+  const wbInitial = view.getByTestId("manual-workbench");
+  const findConditionInput = (root: HTMLElement, labelText: string): HTMLInputElement | null => {
+    const spans = Array.from(root.querySelectorAll("span"));
+    const labelSpan = spans.find((s) => (s.textContent || "").trim() === labelText);
+    const wrapper = labelSpan?.closest("div.flex.flex-col") ?? null;
+    return (wrapper?.querySelector("input[type=\"text\"]") as HTMLInputElement | null) ?? null;
+  };
+  const pathInputInitial = findConditionInput(wbInitial, "Path");
+  const frameInputInitial = findConditionInput(wbInitial, "Frame");
+  if (pathInputInitial && frameInputInitial) {
+    fireEvent.change(pathInputInitial, { target: { value: "62" } });
+    fireEvent.change(frameInputInitial, { target: { value: "75" } });
+    assert.equal(pathInputInitial.value, "62");
+    assert.equal(frameInputInitial.value, "75");
+  }
+
+  // Seed Agent session with batchId: null, workingAoi: null, and Feature<Polygon> geometry
+  await setAgentSessionWorkspaceState("sess-linzhi-nisar", {
+    workingAoi: null,
+    workingGeometry: {
+      type: "Feature",
+      properties: { name: "西藏自治区林芝市" },
+      geometry: LINZHI_POLYGON,
+    },
+    aoiLabel: "西藏自治区林芝市",
+    resourceId: "science.sentinel-1.standard.v1",
+    batchId: null,
+    scenes: linzhiS1Scenes,
+    batchTotalCount: 1,
+  });
+
+  // Navigate to Agent and trigger sync
+  window.location.hash = "#/agent";
+  window.dispatchEvent(new Event("hashchange"));
+  fireEvent.click(await waitFor(() => view.getByText(/检索林芝可用 NISAR 数据/)));
+  await waitFor(() => {
+    const pill = view.queryByTestId("agent-context-batch-pill");
+    if (pill) fireEvent.click(pill);
+    assert.ok(view.queryByTestId("btn-sync-agent-to-workbench") !== null);
+  });
+  fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
+
+  await waitFor(() => {
+    const wb = view.getByTestId("manual-workbench");
+    assert.ok((wb.textContent || "").includes("西藏自治区林芝市"));
+    assert.ok((wb.textContent || "").includes("S1A_IW_SLC__1SDV_LINZHI_1"));
+  });
+
+  // P1-2: batchId=null froze a real SourceView batch via recordSourceViewBatch & row check works
+  assert.equal(recordedBatches.length, 1, "Expected recordSourceViewBatch to freeze batchId=null catalog scenes");
+  assert.equal(recordedBatches[0].resource_id, "science.sentinel-1.standard.v1");
+  const wbAfter = view.getByTestId("manual-workbench");
+  const frozenCheckBtn = Array.from(wbAfter.querySelectorAll("button")).find((el) => {
+    const label = el.getAttribute("aria-label") || el.getAttribute("title") || "";
+    return label === "勾选";
+  }) as HTMLButtonElement | undefined;
+  assert.ok(frozenCheckBtn !== undefined, "Frozen reverse-synced batch row must be selectable");
+  fireEvent.click(frozenCheckBtn);
+  await waitFor(() => {
+    assert.ok(
+      (frozenCheckBtn.getAttribute("aria-label") || "").includes("取消"),
+      "Frozen batch row check button must flip to uncheck"
+    );
+  });
+
+  // P1-3: Feature<Polygon> with workingAoi=null persisted as manual_polygon and NEVER cleared AOI
+  assert.equal(clearAoiCalls.length, 0, "Feature<Polygon> with null bbox must never call clearWorkingAoi");
+  await waitFor(() => {
+    assert.ok(
+      persistedAois.some((a) => a.display_name === "西藏自治区林芝市" && a.source_kind === "manual_polygon"),
+      `Expected manual_polygon persistence, got: ${JSON.stringify(persistedAois)}`
+    );
+  });
+
+  // P2-1: stale Path / Frame filters cleared on same-datasource sync
+  if (pathInputInitial && frameInputInitial) {
+    const pathAfter = findConditionInput(wbAfter, "Path");
+    const frameAfter = findConditionInput(wbAfter, "Frame");
+    assert.equal(pathAfter?.value ?? "", "", "Same-datasource sync must reset stale Path filter");
+    assert.equal(frameAfter?.value ?? "", "", "Same-datasource sync must reset stale Frame filter");
+  }
+
+  // P1-3 race guard: resolve any delayed stale getWorkingAoi() with old Honghe AOI -> Linzhi must remain!
+  if (aoiReadDelayResolve) {
+    aoiReadDelayResolve({
+      state: "working",
+      source_kind: "administrative_boundary",
+      geometry: HONGHE_POLYGON,
+      bbox: [HONGHE_BBOX.west, HONGHE_BBOX.south, HONGHE_BBOX.east, HONGHE_BBOX.north],
+      crs: "EPSG:4326",
+      display_name: "云南省 / 红河县",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const afterStaleRead = view.getByTestId("manual-workbench").textContent || "";
+    assert.ok(afterStaleRead.includes("西藏自治区林芝市"), "Stale getWorkingAoi response must not roll back synced AOI");
+    assert.equal(afterStaleRead.includes("红河县"), false, "Stale Honghe AOI must not reappear");
+  }
+});

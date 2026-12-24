@@ -343,6 +343,7 @@ export interface AgentDraftWorkspaceLike {
   scenes?: SceneRow[];
   batchTotalCount?: number;
   resourceId?: string | null;
+  sourceBatchId?: string | null;
 }
 
 /** Resolves reverse sync ("同步到地图工作台") from the active session or draft. */
@@ -403,7 +404,7 @@ export function resolveAgentReverseSyncFromWorkspace(input: {
   const resolvedBatchId =
     targetBatchId ??
     resolvedBatchEntry?.batchId ??
-    ws?.batchId ??
+    (sid ? ws?.batchId : draft.sourceBatchId?.trim() || null) ??
     null;
   const syncedScenes =
     resolvedBatchEntry?.scenes ?? (sid ? (ws?.scenes ?? []) : (draft.scenes ?? []));
@@ -475,6 +476,41 @@ export function normalizeReverseSyncPolygonGeometry(
       [validBbox.west, validBbox.south],
     ]],
   };
+}
+
+/** Computes an EPSG:4326 bounding box directly from Polygon/MultiPolygon coordinate rings. */
+export function computeBboxFromPolygonGeometry(
+  geometry: Record<string, unknown> | null | undefined
+): Bbox | null {
+  const unwrapped = normalizeReverseSyncPolygonGeometry(geometry, null);
+  if (!unwrapped) return null;
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
+  const visit = (node: unknown) => {
+    if (!Array.isArray(node)) return;
+    if (
+      node.length >= 2 &&
+      typeof node[0] === "number" &&
+      typeof node[1] === "number" &&
+      Number.isFinite(node[0]) &&
+      Number.isFinite(node[1])
+    ) {
+      const lng = node[0];
+      const lat = node[1];
+      if (lng < west) west = lng;
+      if (lat < south) south = lat;
+      if (lng > east) east = lng;
+      if (lat > north) north = lat;
+      return;
+    }
+    for (const child of node) visit(child);
+  };
+  visit(unwrapped.coordinates);
+  if (![west, south, east, north].every(Number.isFinite)) return null;
+  if (east <= west || north <= south) return null;
+  return { west, south, east, north, crs: "EPSG:4326" };
 }
 
 /** Computes a valid EPSG:4326 union bbox covering the synced AOI and scene extents. */
