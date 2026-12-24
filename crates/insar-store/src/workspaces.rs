@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
@@ -30,6 +31,7 @@ const MAX_SLUG_LEN: usize = 128;
 const MAX_URI_LEN: usize = 4096;
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const ALLOWED_URI_SCHEMES: [&str; 5] = ["file", "s3", "https", "ssh", "gee"];
+static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const SCHEMA_V47_WORKSPACES_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -353,6 +355,7 @@ fn migrate_legacy_spatial_context_tx(
     let mut updated_at = MIGRATION_TIMESTAMP.to_owned();
     let mut extra_map = serde_json::Map::new();
     let mut found_legacy = false;
+    let mut active_ws_region: Option<(String, String)> = None;
 
     if table_exists(transaction, "workspace_context")? {
         let legacy_ctx: Option<String> = transaction
@@ -379,6 +382,14 @@ fn migrate_legacy_spatial_context_tx(
                         aoi_name = name.to_owned();
                     }
                 }
+                if let (Some(ws_id), Some(reg_id)) = (
+                    parsed.get("workspace_id").and_then(Value::as_str),
+                    parsed.get("region_id").and_then(Value::as_str),
+                ) {
+                    if !ws_id.trim().is_empty() && !reg_id.trim().is_empty() {
+                        active_ws_region = Some((ws_id.to_owned(), reg_id.to_owned()));
+                    }
+                }
                 extra_map.insert("legacy_workspace_context".to_owned(), parsed);
             } else {
                 extra_map.insert(
@@ -389,53 +400,99 @@ fn migrate_legacy_spatial_context_tx(
         }
     }
 
-    if table_exists(transaction, "standalone_aoi_state")? {
-        struct LegacyStandaloneAoiRow {
-            geometry_json: String,
-            display_name: String,
-            west: f64,
-            south: f64,
-            east: f64,
-            north: f64,
-            crs: String,
-            updated_at: String,
+    struct LegacyAoiCandidate {
+        display_name: String,
+        geometry_json: String,
+        bbox_json: String,
+        updated_at: String,
+    }
+    let mut best_aoi: Option<LegacyAoiCandidate> = None;
+
+    if let Some((ref ws_id, ref reg_id)) = active_ws_region {
+        if table_exists(transaction, "region_aoi_state")? {
+            let reg_row: Option<LegacyAoiCandidate> = transaction
+                .query_row(
+                    "SELECT display_name, geometry_json, bbox_json, crs, updated_at
+                     FROM region_aoi_state WHERE workspace_id = ?1 AND region_id = ?2",
+                    params![ws_id, reg_id],
+                    |row| {
+                        let display_name: String = row.get(0)?;
+                        let geometry_json: String = row.get(1)?;
+                        let raw_bbox: String = row.get(2)?;
+                        let crs: String = row.get(3)?;
+                        let ts: String = row.get(4)?;
+                        let bbox_json = match serde_json::from_str::<Value>(&raw_bbox) {
+                            Ok(Value::Object(mut map)) => {
+                                map.entry("crs".to_owned())
+                                    .or_insert_with(|| Value::String(crs));
+                                Value::Object(map).to_string()
+                            }
+                            _ => raw_bbox,
+                        };
+                        Ok(LegacyAoiCandidate {
+                            display_name,
+                            geometry_json,
+                            bbox_json,
+                            updated_at: ts,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(cand) = reg_row {
+                best_aoi = Some(cand);
+            }
         }
-        let aoi_row: Option<LegacyStandaloneAoiRow> = transaction
+    }
+
+    if table_exists(transaction, "standalone_aoi_state")? {
+        let aoi_row: Option<LegacyAoiCandidate> = transaction
             .query_row(
                 "SELECT geometry_json, display_name, west, south, east, north, crs, updated_at
                  FROM standalone_aoi_state WHERE slot = 1",
                 [],
                 |row| {
-                    Ok(LegacyStandaloneAoiRow {
-                        geometry_json: row.get(0)?,
-                        display_name: row.get(1)?,
-                        west: row.get(2)?,
-                        south: row.get(3)?,
-                        east: row.get(4)?,
-                        north: row.get(5)?,
-                        crs: row.get(6)?,
-                        updated_at: row.get(7)?,
+                    let geometry_json: String = row.get(0)?;
+                    let display_name: String = row.get(1)?;
+                    let west: f64 = row.get(2)?;
+                    let south: f64 = row.get(3)?;
+                    let east: f64 = row.get(4)?;
+                    let north: f64 = row.get(5)?;
+                    let crs: String = row.get(6)?;
+                    let ts: String = row.get(7)?;
+                    Ok(LegacyAoiCandidate {
+                        display_name,
+                        geometry_json,
+                        bbox_json: json!({
+                            "west": west,
+                            "south": south,
+                            "east": east,
+                            "north": north,
+                            "crs": crs,
+                        })
+                        .to_string(),
+                        updated_at: ts,
                     })
                 },
             )
             .optional()?;
-        if let Some(row) = aoi_row {
-            found_legacy = true;
-            aoi_name = row.display_name;
-            aoi_geometry_json = Some(row.geometry_json);
-            aoi_bbox_json = Some(
-                json!({
-                    "west": row.west,
-                    "south": row.south,
-                    "east": row.east,
-                    "north": row.north,
-                    "crs": row.crs,
-                })
-                .to_string(),
-            );
-            if !row.updated_at.trim().is_empty() {
-                updated_at = row.updated_at;
+        if let Some(standalone) = aoi_row {
+            let take_standalone = match best_aoi.as_ref() {
+                None => true,
+                Some(existing) => standalone.updated_at >= existing.updated_at,
+            };
+            if take_standalone {
+                best_aoi = Some(standalone);
             }
+        }
+    }
+
+    if let Some(row) = best_aoi {
+        found_legacy = true;
+        aoi_name = row.display_name;
+        aoi_geometry_json = Some(row.geometry_json);
+        aoi_bbox_json = Some(row.bbox_json);
+        if !row.updated_at.trim().is_empty() {
+            updated_at = row.updated_at;
         }
     }
 
@@ -1035,33 +1092,49 @@ impl TaskStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut report = LegacyExperimentImportReport::default();
+        let mut used_slugs: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT slug FROM workspaces")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(|s| s.to_ascii_lowercase()).collect()
+        };
 
         for proj in &projects {
             let target_ws_id = if proj.project_id == crate::DEFAULT_EXPERIMENT_PROJECT_ID {
                 default_ws.workspace_id.clone()
             } else {
                 let ws_id = format!("ws-exp-{}", sanitize_identifier(&proj.project_id));
-                let slug = format!("exp-{}", sanitize_slug(&proj.project_id));
-                let scratch = store_parent
-                    .as_deref()
-                    .map(|p| p.join("workspaces").join(&ws_id).join("scratch"))
-                    .unwrap_or_else(|| PathBuf::from("workspaces").join(&ws_id).join("scratch"));
-                let inserted = tx.execute(
-                    "INSERT OR IGNORE INTO workspaces (
-                         workspace_id, name, slug, root_dir, scratch_root, default_target_id,
-                         manifest_sha256, is_default, archived, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, 0, 0, ?6, ?7)",
-                    params![
-                        ws_id,
-                        proj.title,
-                        slug,
-                        scratch.to_string_lossy().into_owned(),
-                        DEFAULT_WORKSPACE_TARGET_ID,
-                        proj.created_at,
-                        proj.updated_at,
-                    ],
+                let exists_ws: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)",
+                    [&ws_id],
+                    |row| row.get(0),
                 )?;
-                if inserted > 0 {
+                if !exists_ws {
+                    let base_slug = format!("exp-{}", sanitize_slug(&proj.project_id));
+                    let slug = pick_unique_slug(&base_slug, &used_slugs);
+                    used_slugs.insert(slug.to_ascii_lowercase());
+                    let scratch = store_parent
+                        .as_deref()
+                        .map(|p| p.join("workspaces").join(&ws_id).join("scratch"))
+                        .unwrap_or_else(|| {
+                            PathBuf::from("workspaces").join(&ws_id).join("scratch")
+                        });
+                    tx.execute(
+                        "INSERT INTO workspaces (
+                             workspace_id, name, slug, root_dir, scratch_root, default_target_id,
+                             manifest_sha256, is_default, archived, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, 0, 0, ?6, ?7)",
+                        params![
+                            ws_id,
+                            proj.title,
+                            slug,
+                            scratch.to_string_lossy().into_owned(),
+                            DEFAULT_WORKSPACE_TARGET_ID,
+                            proj.created_at,
+                            proj.updated_at,
+                        ],
+                    )?;
                     report.projects_imported += 1;
                 }
                 ws_id
@@ -1140,7 +1213,7 @@ impl TaskStore {
             let alias = pick_unique_alias(&base_alias, used);
             used.insert(alias.clone());
 
-            let uri = local_path_to_file_uri(Path::new(&item.primary_artifact_path));
+            let uri = normalize_legacy_artifact_uri(&item.primary_artifact_path)?;
             let note = json!({
                 "legacy_project_id": item.project_id,
                 "legacy_item_id": item.item_id,
@@ -1338,6 +1411,44 @@ impl TaskStore {
                 ],
             )?;
         }
+        if let Some(ref sp) = manifest.spatial {
+            let bbox_json = sp.bbox.map(|b| {
+                json!({
+                    "west": b[0],
+                    "south": b[1],
+                    "east": b[2],
+                    "north": b[3],
+                    "crs": "EPSG:4326",
+                })
+                .to_string()
+            });
+            let time_range_json = sp.time_range.as_ref().map(|tr| {
+                json!({
+                    "start": tr.start,
+                    "end": tr.end,
+                })
+                .to_string()
+            });
+            tx.execute(
+                "INSERT INTO workspace_spatial_contexts (
+                     workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
+                     time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
+                 ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, '{}', ?6)
+                 ON CONFLICT(workspace_id) DO UPDATE SET
+                     aoi_name = excluded.aoi_name,
+                     aoi_bbox_json = excluded.aoi_bbox_json,
+                     time_range_json = excluded.time_range_json,
+                     updated_at = excluded.updated_at",
+                params![
+                    workspace_id,
+                    sp.aoi_name,
+                    bbox_json,
+                    time_range_json,
+                    DEFAULT_BASEMAP_ID,
+                    updated_at,
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -1359,6 +1470,9 @@ impl WorkspaceManifest {
         validate_safe_relative_path(&self.paths.outputs_dir, "paths.outputs_dir")?;
         validate_safe_relative_path(&self.paths.lineage_log, "paths.lineage_log")?;
         if let Some(ref spatial) = self.spatial {
+            if spatial.aoi_name.len() > 512 || spatial.aoi_name.chars().any(char::is_control) {
+                return Err(StoreError::invalid("spatial.aoi_name is invalid"));
+            }
             if let Some(ref rel) = spatial.aoi_geojson_rel {
                 validate_safe_relative_path(rel, "spatial.aoi_geojson_rel")?;
             }
@@ -1367,25 +1481,45 @@ impl WorkspaceManifest {
                     return Err(StoreError::invalid("spatial.bbox is invalid"));
                 }
             }
+            if let Some(ref tr) = spatial.time_range {
+                validate_non_empty_text(&tr.start, "spatial.time_range.start", 64)?;
+                validate_non_empty_text(&tr.end, "spatial.time_range.end", 64)?;
+            }
         }
         let mut seen_aliases = HashSet::new();
         for mount in &self.mounts {
             let alias = validate_mount_alias(&mount.alias)?;
-            if !seen_aliases.insert(alias.to_owned()) {
+            if mount.access != DataMountAccessMode::ReadOnlyMount {
+                return Err(StoreError::invalid(
+                    "workspace manifest mounts must use access = \"read_only_mount\"",
+                ));
+            }
+            if alias.eq_ignore_ascii_case(DEFAULT_SCRATCH_MOUNT_ALIAS) {
+                return Err(StoreError::invalid(
+                    "workspace manifest mount alias 'scratch' is reserved",
+                ));
+            }
+            if !seen_aliases.insert(alias.to_ascii_lowercase()) {
                 return Err(StoreError::invalid(format!(
                     "duplicate mount alias in workspace manifest: {alias}"
                 )));
             }
             validate_mount_uri(&mount.uri)?;
+            if let Some(ref hint) = mount.media_hint {
+                if hint.len() > 64 || hint.chars().any(char::is_control) {
+                    return Err(StoreError::invalid("mount media_hint is invalid"));
+                }
+            }
             if let Some(ref note) = mount.note {
-                if note.chars().any(char::is_control) {
-                    return Err(StoreError::invalid(
-                        "mount note contains control characters",
-                    ));
+                if note.len() > 2048 || note.chars().any(char::is_control) {
+                    return Err(StoreError::invalid("mount note is invalid"));
                 }
             }
         }
         if let Some(ref local) = self.compute_local {
+            if let Some(ref conda_env) = local.conda_env {
+                validate_non_empty_text(conda_env, "compute.local.conda_env", 128)?;
+            }
             if local.network_policy != "deny" && local.network_policy != "allow_localhost" {
                 return Err(StoreError::invalid(format!(
                     "invalid compute.local.network_policy: {}",
@@ -1740,17 +1874,19 @@ pub fn write_workspace_manifest_atomic(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        "workspace.toml.tmp.{}.{}",
+        "workspace.toml.tmp.{}.{}.{}",
         std::process::id(),
-        nonce
+        nonce,
+        seq
     ));
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(serialized.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &target)?;
+        replace_manifest_file_atomic(&tmp, &target)?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -1758,6 +1894,42 @@ pub fn write_workspace_manifest_atomic(
         return Err(StoreError::Filesystem(err));
     }
     Ok(sha)
+}
+
+#[cfg(windows)]
+fn replace_manifest_file_atomic(tmp: &Path, target: &Path) -> Result<(), std::io::Error> {
+    const BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 120];
+    let mut last_err = None;
+    for attempt in 0..=BACKOFF_MS.len() {
+        match fs::rename(tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if let Ok(meta) = fs::metadata(target) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(target, perms);
+                    }
+                }
+                last_err = Some(err);
+                if let Some(&delay_ms) = BACKOFF_MS.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "failed to replace workspace manifest",
+        )
+    }))
+}
+
+#[cfg(not(windows))]
+fn replace_manifest_file_atomic(tmp: &Path, target: &Path) -> Result<(), std::io::Error> {
+    fs::rename(tmp, target)
 }
 
 pub fn read_workspace_manifest(
@@ -1781,62 +1953,59 @@ fn mirror_default_spatial_to_legacy_context_tx(
     tx: &Transaction<'_>,
     ctx: &WorkspaceSpatialContext,
 ) -> Result<(), StoreError> {
-    let extra: Value = serde_json::from_str(&ctx.extra_context_json).unwrap_or(Value::Null);
-    if let Some(legacy_obj) = extra
-        .get("legacy_workspace_context")
-        .filter(|v| v.is_object())
-        .cloned()
-    {
-        let mut merged = legacy_obj;
-        if let Some(map) = merged.as_object_mut() {
-            map.insert(
-                "updated_at".to_owned(),
-                Value::String(ctx.updated_at.clone()),
-            );
-            if !ctx.aoi_name.trim().is_empty() {
-                map.insert(
-                    "region_name".to_owned(),
-                    Value::String(ctx.aoi_name.clone()),
-                );
-            }
-        }
-        tx.execute(
-            "INSERT INTO workspace_context(slot, context_json) VALUES (1, ?1)
-             ON CONFLICT(slot) DO UPDATE SET context_json = excluded.context_json",
-            [merged.to_string()],
-        )?;
-        return Ok(());
-    }
-
-    // If a legacy workspace_context row already exists, update its metadata fields in place
-    // so existing readers remain structurally valid.
-    let existing: Option<String> = tx
+    // Always read the live slot=1 row first so post-migration project/region
+    // changes made via legacy APIs are never clobbered by a stale snapshot.
+    let live_raw: Option<String> = tx
         .query_row(
             "SELECT context_json FROM workspace_context WHERE slot = 1",
             [],
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(raw) = existing {
-        if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(map) = parsed.as_object_mut() {
-                map.insert(
-                    "updated_at".to_owned(),
-                    Value::String(ctx.updated_at.clone()),
-                );
-                if !ctx.aoi_name.trim().is_empty() {
-                    map.insert(
-                        "region_name".to_owned(),
-                        Value::String(ctx.aoi_name.clone()),
-                    );
+    let candidate_json = if let Some(raw) = live_raw {
+        serde_json::from_str::<Value>(&raw).ok()
+    } else {
+        let extra: Value = serde_json::from_str(&ctx.extra_context_json).unwrap_or(Value::Null);
+        extra
+            .get("legacy_workspace_context")
+            .filter(|v| v.is_object())
+            .cloned()
+    };
+    let Some(candidate) = candidate_json else {
+        return Ok(());
+    };
+    let Ok(mut state) = serde_json::from_value::<insar_core::WorkspaceContextState>(candidate)
+    else {
+        // Never write an invalid or non-canonical object into workspace_context(slot=1).
+        return Ok(());
+    };
+    state.updated_at = ctx.updated_at.clone();
+    if let Some(region_id) = state.region_id.as_deref() {
+        let next_name = ctx.aoi_name.trim();
+        if !next_name.is_empty() {
+            state.region_name = Some(next_name.to_owned());
+            for project in &mut state.projects {
+                for region in &mut project.regions {
+                    if region.region_id == region_id {
+                        region.region_name = next_name.to_owned();
+                    }
                 }
-                tx.execute(
-                    "UPDATE workspace_context SET context_json = ?1 WHERE slot = 1",
-                    [parsed.to_string()],
-                )?;
+            }
+            for region in &mut state.regions {
+                if region.region_id == region_id {
+                    region.region_name = next_name.to_owned();
+                }
             }
         }
     }
+    state.validate().map_err(StoreError::invalid)?;
+    crate::repository::validate_workspace_context_hierarchy(&state)?;
+    let encoded = serde_json::to_string(&state).map_err(StoreError::Corrupt)?;
+    tx.execute(
+        "INSERT INTO workspace_context(slot, context_json) VALUES (1, ?1)
+         ON CONFLICT(slot) DO UPDATE SET context_json = excluded.context_json",
+        [encoded],
+    )?;
     Ok(())
 }
 
@@ -1985,6 +2154,69 @@ fn validate_mount_alias(raw: &str) -> Result<&str, StoreError> {
     Ok(trimmed)
 }
 
+fn uri_hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn reject_encoded_controls_uri(input: &str) -> Result<(), StoreError> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (uri_hex_val(bytes[i + 1]), uri_hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded <= 0x1F || decoded == 0x7F {
+                    return Err(StoreError::invalid(
+                        "workspace mount uri contains percent-encoded control character",
+                    ));
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn reject_encoded_and_traversal_uri(path: &str) -> Result<(), StoreError> {
+    reject_encoded_controls_uri(path)?;
+    for seg in path.split(['/', '\\']) {
+        let bytes = seg.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (uri_hex_val(bytes[i + 1]), uri_hex_val(bytes[i + 2]))
+                {
+                    let decoded = (hi << 4) | lo;
+                    if decoded <= 0x1F || decoded == 0x7F || decoded == b'/' || decoded == b'\\' {
+                        return Err(StoreError::invalid(
+                            "workspace mount uri contains percent-encoded control or separator character",
+                        ));
+                    }
+                    out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        if String::from_utf8_lossy(&out) == ".." {
+            return Err(StoreError::invalid(
+                "workspace mount uri must not contain path traversal segments",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_mount_uri(raw: &str) -> Result<&str, StoreError> {
     let trimmed = validate_non_empty_text(raw, "mount uri", MAX_URI_LEN)?;
     let Some((scheme, rest)) = trimmed.split_once("://") else {
@@ -2001,13 +2233,126 @@ fn validate_mount_uri(raw: &str) -> Result<&str, StoreError> {
     if rest.is_empty() {
         return Err(StoreError::invalid("workspace mount uri body is empty"));
     }
-    let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
-    if path_part.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(StoreError::invalid(
-            "workspace mount uri must not contain path traversal segments",
-        ));
+    reject_encoded_controls_uri(rest)?;
+    if scheme_lower == "file" {
+        let path_part = if let Some(stripped) = rest.strip_prefix("localhost/") {
+            format!("/{stripped}")
+        } else if rest.starts_with('/') {
+            rest.to_owned()
+        } else {
+            return Err(StoreError::invalid(
+                "file mount uri must use an empty or localhost authority",
+            ));
+        };
+        let normalized = path_part.replace('\\', "/");
+        if normalized.starts_with("//") || normalized == "/" {
+            return Err(StoreError::invalid(
+                "file mount uri must not use UNC/remote paths or be empty",
+            ));
+        }
+        reject_encoded_and_traversal_uri(&normalized)?;
+        return Ok(trimmed);
     }
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let path_part = without_frag.split('?').next().unwrap_or(without_frag);
+    if scheme_lower == "ssh" {
+        let Some((authority, remote_path)) = path_part.split_once('/') else {
+            return Err(StoreError::invalid("ssh mount uri is missing remote path"));
+        };
+        if remote_path.trim().is_empty() {
+            return Err(StoreError::invalid("ssh mount uri remote path is empty"));
+        }
+        let (user_opt, host_port) = match authority.split_once('@') {
+            Some((u, hp)) => (Some(u), hp),
+            None => (None, authority),
+        };
+        if let Some(user) = user_opt {
+            if user.is_empty()
+                || user.starts_with('-')
+                || !user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(StoreError::invalid("ssh mount uri user is invalid"));
+            }
+        }
+        let host = match host_port.rsplit_once(':') {
+            Some((h, _)) if !host_port.ends_with(']') => h,
+            _ => host_port,
+        };
+        let valid_host =
+            if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+                !inner.is_empty()
+                    && inner
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            } else {
+                !host.is_empty()
+                    && !host.starts_with('-')
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            };
+        if !valid_host {
+            return Err(StoreError::invalid("ssh mount uri host is invalid"));
+        }
+        reject_encoded_and_traversal_uri(remote_path)?;
+        return Ok(trimmed);
+    }
+    reject_encoded_and_traversal_uri(path_part)?;
     Ok(trimmed)
+}
+
+fn normalize_legacy_artifact_uri(raw_path: &str) -> Result<String, StoreError> {
+    let trimmed = validate_non_empty_text(raw_path, "legacy artifact path", MAX_URI_LEN)?;
+    let normalized = trimmed.replace('\\', "/");
+    let is_abs = normalized.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(StoreError::invalid(
+                    "legacy artifact path contains unresolvable '..' traversal",
+                ));
+            }
+            continue;
+        }
+        stack.push(seg);
+    }
+    if stack.is_empty() {
+        return Err(StoreError::invalid("legacy artifact path is empty"));
+    }
+    let clean = if is_abs {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    };
+    let uri = local_path_to_file_uri(Path::new(&clean));
+    validate_mount_uri(&uri)?;
+    Ok(uri)
+}
+
+fn pick_unique_slug(base: &str, used_lower: &HashSet<String>) -> String {
+    let clipped: String = base.chars().take(MAX_SLUG_LEN).collect();
+    if !used_lower.contains(&clipped.to_ascii_lowercase()) {
+        return clipped;
+    }
+    for suffix in 2..=100_000 {
+        let suffix_str = format!("-{suffix}");
+        let prefix_len = MAX_SLUG_LEN.saturating_sub(suffix_str.len());
+        let candidate = format!(
+            "{}{}",
+            clipped.chars().take(prefix_len).collect::<String>(),
+            suffix_str
+        );
+        if !used_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    clipped
 }
 
 fn validate_safe_relative_path(raw: &str, field: &str) -> Result<(), StoreError> {
@@ -2215,6 +2560,45 @@ fn parse_toml_bbox(raw: &str) -> Result<[f64; 4], StoreError> {
     Ok(bbox)
 }
 
+fn split_toml_inline_entries(inner: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    let mut start = 0;
+    for (idx, ch) in inner.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            ',' => {
+                entries.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&inner[start..]);
+    entries
+}
+
 fn parse_toml_time_range(raw: &str) -> Result<WorkspaceManifestTimeRange, StoreError> {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
@@ -2224,7 +2608,7 @@ fn parse_toml_time_range(raw: &str) -> Result<WorkspaceManifestTimeRange, StoreE
     }
     let mut start: Option<String> = None;
     let mut end: Option<String> = None;
-    for pair in trimmed[1..trimmed.len() - 1].split(',') {
+    for pair in split_toml_inline_entries(&trimmed[1..trimmed.len() - 1]) {
         let pair = pair.trim();
         if pair.is_empty() {
             continue;

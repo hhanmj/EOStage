@@ -543,3 +543,303 @@ fn multi_workspace_isolation_prevents_mount_and_spatial_leakage() {
     assert!(store.delete_workspace(DEFAULT_WORKSPACE_ID).is_err());
     assert_eq!(store.list_workspace_mounts("ws-alpha").unwrap().len(), 1);
 }
+
+#[test]
+fn mount_uri_rejects_encoded_traversal_unc_and_ssh_injection() {
+    let dir = TempDir::new("uri-hardening");
+    let db_path = dir.path().join("store.sqlite3");
+    let mut store = TaskStore::open(&db_path).unwrap();
+
+    for (idx, bad_uri) in [
+        "file:///safe/%2e%2e/etc/passwd",
+        "file:///safe/%2E%2E/etc/passwd",
+        "file:///safe/..%2fetc/passwd",
+        "file:///safe/..%5cetc/passwd",
+        "file:///safe/file%00.tif",
+        "file://remote-host/share/a.tif",
+        "file:////remote-host/share/a.tif",
+        "file://localhost//remote-host/share/a.tif",
+        "s3://bucket/a/%2e%2e/secret",
+        "https://example.org/a/%2e%2e/b",
+        "ssh://-oProxyCommand=id@host.example.org/tmp/x",
+        "ssh://-oProxyCommand=id/tmp/x",
+        "gee://project/%2e%2e/secret",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let res = store.upsert_workspace_mount(&UpsertDataMountRequest {
+            mount_id: format!("mount-bad-{idx}"),
+            workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
+            alias: format!("bad_{idx}"),
+            uri: (*bad_uri).to_owned(),
+            access_mode: DataMountAccessMode::ReadOnlyMount,
+            media_hint: None,
+            note: String::new(),
+            timestamp: "2026-11-16T00:00:00Z".to_owned(),
+        });
+        assert!(res.is_err(), "expected rejection for URI: {bad_uri}");
+    }
+}
+
+#[test]
+fn manifest_rejects_scratch_root_reserved_alias_case_collisions_and_syncs_spatial() {
+    let dir = TempDir::new("manifest-hardening");
+    let ws_root = dir.path().join("repo");
+    fs::create_dir_all(&ws_root).unwrap();
+
+    let base_toml = WorkspaceManifest {
+        schema_version: WORKSPACE_MANIFEST_SCHEMA_VERSION,
+        workspace: WorkspaceManifestSection {
+            id: "ws-sync".to_owned(),
+            name: "Sync Workspace".to_owned(),
+            default_target: "local".to_owned(),
+        },
+        spatial: Some(WorkspaceManifestSpatial {
+            aoi_name: "Synced Basin".to_owned(),
+            bbox: Some([110.0, 30.0, 111.0, 31.0]),
+            aoi_geojson_rel: None,
+            time_range: Some(WorkspaceManifestTimeRange {
+                start: "2024-01-01,T0".to_owned(),
+                end: "2025-12-31".to_owned(),
+            }),
+        }),
+        paths: WorkspaceManifestPaths::default(),
+        mounts: vec![WorkspaceManifestMount {
+            alias: "Raw_1".to_owned(),
+            uri: "file:///mnt/archive/raw1".to_owned(),
+            access: DataMountAccessMode::ReadOnlyMount,
+            media_hint: Some("sar_safe".to_owned()),
+            note: None,
+        }],
+        compute_local: Some(WorkspaceManifestLocalCompute::default()),
+    };
+
+    // Comma inside quoted inline time_range value round-trips cleanly.
+    let serialized = base_toml.to_toml().unwrap();
+    assert_eq!(
+        WorkspaceManifest::from_toml(&serialized).unwrap(),
+        base_toml
+    );
+
+    // Reject access = "scratch_root".
+    let writable_mount = serialized.replace("read_only_mount", "scratch_root");
+    assert!(WorkspaceManifest::from_toml(&writable_mount).is_err());
+
+    // Reject reserved alias "scratch" (case-insensitive).
+    let reserved_alias = serialized.replace("alias = \"Raw_1\"", "alias = \"SCRATCH\"");
+    assert!(WorkspaceManifest::from_toml(&reserved_alias).is_err());
+
+    // Reject case-colliding mount aliases ("Raw_1" vs "raw_1").
+    let dup_case = format!(
+        "{serialized}\n[[mounts]]\nalias = \"raw_1\"\nuri = \"file:///mnt/archive/raw2\"\naccess = \"read_only_mount\"\n"
+    );
+    assert!(WorkspaceManifest::from_toml(&dup_case).is_err());
+
+    // Sync [spatial] from disk without wiping existing high-precision aoi_geometry_json.
+    let db_path = dir.path().join("store.sqlite3");
+    let mut store = TaskStore::open(&db_path).unwrap();
+    store
+        .create_workspace(&CreateWorkspaceRequest {
+            workspace_id: "ws-sync".to_owned(),
+            name: "Before Sync".to_owned(),
+            slug: "ws-sync".to_owned(),
+            root_dir: Some(ws_root.to_string_lossy().into_owned()),
+            scratch_root: ws_root.join("scratch").to_string_lossy().into_owned(),
+            default_target_id: None,
+            timestamp: "2026-11-16T00:00:00Z".to_owned(),
+        })
+        .unwrap();
+    let poly = sample_polygon_geojson();
+    store
+        .save_workspace_spatial_context(&WorkspaceSpatialContext {
+            workspace_id: "ws-sync".to_owned(),
+            aoi_name: "Initial AOI".to_owned(),
+            aoi_bbox_json: None,
+            aoi_geometry_json: Some(poly.clone()),
+            time_range_json: None,
+            active_basemap: "arcgisSatellite".to_owned(),
+            viewport_json: Some(r#"{"zoom":9}"#.to_owned()),
+            extra_context_json: r#"{"note":"keep"}"#.to_owned(),
+            updated_at: "2026-11-16T00:00:30Z".to_owned(),
+        })
+        .unwrap();
+
+    write_workspace_manifest_atomic(&ws_root, &base_toml).unwrap();
+    assert!(store
+        .sync_workspace_manifest_from_disk("ws-sync", "2026-11-16T00:05:00Z")
+        .unwrap());
+    let synced = store
+        .get_workspace_spatial_context("ws-sync")
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced.aoi_name, "Synced Basin");
+    assert_eq!(synced.aoi_geometry_json.as_deref(), Some(poly.as_str()));
+    assert_eq!(synced.viewport_json.as_deref(), Some(r#"{"zoom":9}"#));
+    assert_eq!(synced.extra_context_json, r#"{"note":"keep"}"#);
+    assert!(synced.aoi_bbox_json.is_some());
+    assert!(synced.time_range_json.is_some());
+}
+
+#[test]
+fn dual_write_shim_preserves_live_context_and_v47_migrates_region_aoi_state() {
+    let dir = TempDir::new("dual-write-region-aoi");
+    let db_path = dir.path().join("store.sqlite3");
+
+    {
+        let _store = TaskStore::open(&db_path).unwrap();
+    }
+
+    let poly = sample_polygon_geojson();
+    let legacy_ctx = sample_legacy_workspace_context("Initial Region", "2026-10-01T12:00:00Z");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS workspace_spatial_contexts;
+             DROP TABLE IF EXISTS workspace_data_mounts;
+             DROP TABLE IF EXISTS workspaces;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_context(slot, context_json) VALUES (1, ?1)
+             ON CONFLICT(slot) DO UPDATE SET context_json = excluded.context_json",
+            [&legacy_ctx],
+        )
+        .unwrap();
+        // Store polygon AOI strictly in region_aoi_state (no standalone_aoi_state row).
+        conn.execute(
+            "INSERT INTO region_aoi_state(
+                 workspace_id, region_id, revision, source_kind, geometry_json, bbox_json,
+                 crs, display_name, bound_at, updated_at
+             ) VALUES (?1, 'region-legacy-1', 1, 'manual_polygon', ?2, ?3, 'EPSG:4326', 'Region Polygon', '2026-10-03T08:00:00Z', '2026-10-03T09:00:00Z')",
+            params![
+                DEFAULT_WORKSPACE_ID,
+                &poly,
+                "[112.9, 39.75, 113.85, 40.35]",
+            ],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 46).unwrap();
+    }
+
+    let store = TaskStore::open_existing(&db_path).unwrap();
+    let migrated = store
+        .get_workspace_spatial_context(DEFAULT_WORKSPACE_ID)
+        .unwrap()
+        .expect("region_aoi_state should migrate into workspace_spatial_contexts");
+    assert_eq!(migrated.aoi_name, "Region Polygon");
+    assert_eq!(migrated.aoi_geometry_json.as_deref(), Some(poly.as_str()));
+
+    // Simulate post-migration project/region additions written directly to slot=1.
+    let live_ctx = json!({
+        "schema_version": 1,
+        "workspace_id": DEFAULT_WORKSPACE_ID,
+        "workspace_root": "",
+        "workspace_name": "Legacy Workspace",
+        "project_id": "project-live-2",
+        "project_name": "Live Project 2",
+        "region_id": "region-live-2",
+        "region_name": "Live Region 2",
+        "revision": 9,
+        "updated_at": "2026-11-10T00:00:00Z",
+        "projects": [{
+            "workspace_id": DEFAULT_WORKSPACE_ID,
+            "project_id": "project-live-2",
+            "project_name": "Live Project 2",
+            "safe_name": "live-project-2",
+            "regions": [{
+                "project_id": "project-live-2",
+                "region_id": "region-live-2",
+                "region_name": "Live Region 2",
+                "safe_name": "live-region-2"
+            }]
+        }],
+        "regions": [{
+            "project_id": "project-live-2",
+            "region_id": "region-live-2",
+            "region_name": "Live Region 2",
+            "safe_name": "live-region-2"
+        }]
+    })
+    .to_string();
+    drop(store);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE workspace_context SET context_json = ?1 WHERE slot = 1",
+            [&live_ctx],
+        )
+        .unwrap();
+    }
+
+    // Saving spatial context containing stale extra["legacy_workspace_context"] must
+    // preserve live project-live-2 / revision 9 AND keep core_restore() healthy.
+    let mut store = TaskStore::open_existing(&db_path).unwrap();
+    let mut updated = migrated;
+    updated.aoi_name = "Live Region Renamed".to_owned();
+    updated.updated_at = "2026-11-18T12:00:00Z".to_owned();
+    store.save_workspace_spatial_context(&updated).unwrap();
+
+    let live_after = store.load_workspace_context().unwrap().unwrap();
+    assert_eq!(live_after.project_id.as_deref(), Some("project-live-2"));
+    assert_eq!(live_after.revision, 9);
+    assert_eq!(
+        live_after.region_name.as_deref(),
+        Some("Live Region Renamed")
+    );
+    assert_eq!(live_after.regions[0].region_name, "Live Region Renamed");
+    assert_eq!(
+        live_after.projects[0].regions[0].region_name,
+        "Live Region Renamed"
+    );
+    let _restored = store.core_restore(true).unwrap();
+}
+
+#[test]
+fn legacy_experiment_import_handles_case_colliding_project_slugs_without_fk_failure() {
+    let dir = TempDir::new("legacy-slug-collision");
+    let store_path = dir.path().join("store.sqlite3");
+    let legacy_path = ExperimentProjectStore::sibling_path_for_task_store(&store_path);
+
+    {
+        let _legacy = ExperimentProjectStore::open(&legacy_path).unwrap();
+    }
+    {
+        let conn = Connection::open(&legacy_path).unwrap();
+        for (pid, title, item_id) in [
+            ("Proj-A", "Project Upper", "item-upper"),
+            ("proj-a", "Project Lower", "item-lower"),
+        ] {
+            conn.execute(
+                "INSERT INTO experiment_projects(project_id, title, aoi_display_name, aoi_bbox_json, aoi_geojson, created_at, updated_at)
+                 VALUES (?1, ?2, 'AOI', NULL, NULL, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+                params![pid, title],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO experiment_project_items (
+                     item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                     output_root, primary_artifact_path, provenance_path, size_bytes,
+                     sha256, bbox_json, license_id, added_at
+                 ) VALUES (?1, ?2, ?1, 'MPC', 'sentinel-2-l2a', 'cog_raster', 'out', '/data/sub/../scene.tif', NULL, 2048, 'sha', NULL, 'CC-BY-4.0', '2026-10-02T00:00:00Z')",
+                params![item_id, pid],
+            )
+            .unwrap();
+        }
+    }
+
+    let mut store = TaskStore::open(&store_path).unwrap();
+    let report = store
+        .import_legacy_experiment_projects_into_workspaces(&legacy_path, "2026-11-18T00:00:00Z")
+        .unwrap();
+    assert_eq!(report.projects_imported, 2);
+    assert_eq!(report.items_imported, 2);
+
+    let ws_upper = store.get_workspace("ws-exp-Proj-A").unwrap().unwrap();
+    let ws_lower = store.get_workspace("ws-exp-proj-a").unwrap().unwrap();
+    assert_ne!(ws_upper.slug, ws_lower.slug);
+
+    let mounts = store.list_workspace_mounts("ws-exp-Proj-A").unwrap();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].uri, "file:///data/scene.tif");
+}
