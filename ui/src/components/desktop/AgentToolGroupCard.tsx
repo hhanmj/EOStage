@@ -67,8 +67,26 @@ export function canLocateToolRoundOnMap(
     return false;
   }
   const rawRec = round as Record<string, unknown>;
-  if (rowStatus === "failed" || round.status === "failed" || rawRec.ok === false) {
+  if (rowStatus !== "done" || round.status !== "done" || rawRec.ok === false) {
     return false;
+  }
+  if (round.tool_id === "working_aoi_set") {
+    const inputRec =
+      rawRec.input && typeof rawRec.input === "object"
+        ? (rawRec.input as Record<string, unknown>)
+        : null;
+    if (
+      rawRec.clear === true ||
+      inputRec?.clear === true ||
+      rawRec.state === "none" ||
+      (typeof rawRec.input_summary === "string" &&
+        /\bclear\s*[:=]\s*true\b/i.test(rawRec.input_summary)) ||
+      (typeof rawRec.output_summary === "string" &&
+        rawRec.output_summary.includes("已清空"))
+    ) {
+      return false;
+    }
+    return true;
   }
   if (round.tool_id === "admin_boundary_search") {
     if (round.result_count === 0) return false;

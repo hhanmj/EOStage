@@ -31,12 +31,8 @@ import type {
   StreamGoalManifestItem,
   StreamItem,
   StreamPlanCardItem,
-  StreamProgressCardItem,
 } from "@/shell/api/agentStreamLogic";
-import {
-  findTerminalProgressForPlan,
-  projectPlanStepStatus,
-} from "@/shell/api/agentConversationLogic";
+import { projectPlanStepStatuses } from "@/shell/api/agentConversationLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
   renderToolSemanticGlyph,
@@ -87,11 +83,17 @@ export function deriveTurnTaskProgress(
         "run_id" in it && Boolean(it.run_id)
     )?.run_id ?? `turn-${lastUserIdx}`;
 
-  const hasTerminalEvent = slice.some(
-    (it) => it.kind === "conclusion" || it.kind === "error"
+  const hasConclusion = slice.some((it) => it.kind === "conclusion");
+  const hasFailureOrCancel = slice.some(
+    (it) => it.kind === "error" || it.kind === "stop_all"
   );
   const isTurnSettled =
-    hasTerminalEvent && (!activeRunId || activeRunId !== turnRunId);
+    (hasConclusion || hasFailureOrCancel) &&
+    (!activeRunId || activeRunId !== turnRunId);
+  const isTurnCleanlyCompleted =
+    hasConclusion &&
+    !hasFailureOrCancel &&
+    (!activeRunId || activeRunId !== turnRunId);
 
   let latestGoal: StreamGoalManifestItem | null = null;
   let latestPlan: StreamPlanCardItem | null = null;
@@ -142,49 +144,20 @@ export function deriveTurnTaskProgress(
 
   if (latestPlan && latestPlan.steps.length >= 2) {
     const planTail = slice.slice(latestPlanIdx + 1);
-    const terminalProgress = findTerminalProgressForPlan(
+    const projectedStatuses = projectPlanStepStatuses(
+      latestPlan.steps,
+      latestPlan.plan_id,
       planTail,
-      latestPlan.plan_id
+      { cleanTurnCompleted: isTurnCleanlyCompleted }
     );
-    const stepProgressByIndex = new Map<number, StreamProgressCardItem>();
-    for (const it of planTail) {
-      if (
-        it.kind === "progress_card" &&
-        it.plan_id === latestPlan.plan_id &&
-        typeof it.step_index === "number"
-      ) {
-        stepProgressByIndex.set(it.step_index, it);
-      }
-    }
-    const planProgressStatus =
-      terminalProgress && terminalProgress.step_index == null
-        ? terminalProgress.status
-        : terminalProgress?.status === "completed" ||
-            terminalProgress?.status === "failed" ||
-            terminalProgress?.status === "cancelled" ||
-            terminalProgress?.status === "interrupted" ||
-            terminalProgress?.status === "rejected" ||
-            terminalProgress?.status === "expired"
-          ? terminalProgress.status
-          : null;
 
     const steps: DerivedTaskProgressStep[] = latestPlan.steps.map((st, idx) => {
-      const stepProgress = stepProgressByIndex.get(idx) ?? null;
-      const effectiveProgressStatus =
-        stepProgress?.status ??
-        planProgressStatus ??
-        (isTurnSettled ? "completed" : null);
-      const effectiveProgressCode =
-        stepProgress?.code ?? terminalProgress?.code ?? null;
-      const projected = projectPlanStepStatus(
-        st.status,
-        effectiveProgressStatus,
-        effectiveProgressCode
-      );
+      const projected = projectedStatuses[idx] ?? "pending";
       let status: TaskProgressStepStatus = "pending";
       if (projected === "done" || projected === "approved") status = "done";
-      else if (projected === "running") status = "running";
-      else if (
+      else if (projected === "running") {
+        status = hasFailureOrCancel ? "failed" : "running";
+      } else if (
         projected === "failed" ||
         projected === "expired" ||
         projected === "rejected" ||
@@ -192,8 +165,6 @@ export function deriveTurnTaskProgress(
         projected === "interrupted"
       ) {
         status = "failed";
-      } else if (isTurnSettled) {
-        status = "done";
       }
 
       return {

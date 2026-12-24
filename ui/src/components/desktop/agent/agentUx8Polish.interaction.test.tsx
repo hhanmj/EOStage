@@ -1707,6 +1707,94 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       assert.strictEqual(suppressedView.queryByTestId("agent-task-progress-topbar"), null);
       assert.strictEqual(suppressedView.queryByTestId("agent-task-progress-pill"), null);
       suppressedView.unmount();
+
+      // P2-1: Turn ended via error/cancel after step 0 completed must NOT falsely report "已完成 2/2 步"
+      const cancelledTurnItems = [
+        { kind: "message", role: "user", seq: 1, run_id: "r-cancel", text: "林芝市 NISAR" } as any,
+        {
+          kind: "plan_card",
+          seq: 2,
+          run_id: "r-cancel",
+          plan_id: "p-cancel",
+          plan_hash: "h-cancel",
+          max_tier: 1,
+          steps: [
+            { tool_id: "working_aoi_set", label_zh: "设置工作区为林芝市", status: "pending" },
+            { tool_id: "search_start", label_zh: "检索 NISAR 数据", status: "pending" },
+          ],
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 3,
+          run_id: "r-cancel",
+          plan_id: "p-cancel",
+          step_index: 0,
+          tool_id: "working_aoi_set",
+          status: "done",
+          code: null,
+        } as any,
+        {
+          kind: "error",
+          seq: 4,
+          run_id: "r-cancel",
+          code: "cancelled",
+          status: "cancelled",
+          plan_id: "p-cancel",
+        } as any,
+      ];
+      const cancelledView = render(
+        <AgentTaskProgressCard
+          classifiedItems={cancelledTurnItems}
+          activeRunId={null}
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+        />
+      );
+      const cancelledPill = cancelledView.getByTestId("agent-task-progress-pill");
+      assert.ok(
+        cancelledPill.textContent?.includes("1/2"),
+        `expected 1/2 for cancelled turn, got: ${cancelledPill.textContent}`
+      );
+      assert.ok(
+        !cancelledPill.textContent?.includes("已完成"),
+        `cancelled turn must not claim 已完成: ${cancelledPill.textContent}`
+      );
+      fireEvent.click(cancelledPill.querySelector("button")!);
+      const cancelledRows = cancelledView.getAllByTestId("agent-task-progress-row");
+      assert.strictEqual(cancelledRows[0].getAttribute("data-step-status"), "done");
+      assert.strictEqual(cancelledRows[1].getAttribute("data-step-status"), "pending");
+      cancelledView.unmount();
+
+      // P2-1b: Running step when stop_all arrives settles to failed (not done)
+      const stoppedRunningItems = [
+        ...cancelledTurnItems.slice(0, 3),
+        {
+          kind: "progress_card",
+          seq: 4,
+          run_id: "r-cancel",
+          plan_id: "p-cancel",
+          step_index: 1,
+          tool_id: "search_start",
+          status: "running",
+          code: null,
+        } as any,
+        { kind: "stop_all", seq: 5, payload: {} } as any,
+      ];
+      const stoppedView = render(
+        <AgentTaskProgressCard
+          classifiedItems={stoppedRunningItems}
+          activeRunId={null}
+          compactWhenSplit={false}
+        />
+      );
+      const stoppedPill = stoppedView.getByTestId("agent-task-progress-pill");
+      assert.ok(stoppedPill.textContent?.includes("执行计划 1/2"));
+      assert.ok(stoppedView.getByTestId("agent-task-pill-icon-failed"));
+      fireEvent.click(stoppedPill.querySelector("button")!);
+      const stoppedRows = stoppedView.getAllByTestId("agent-task-progress-row");
+      assert.strictEqual(stoppedRows[0].getAttribute("data-step-status"), "done");
+      assert.strictEqual(stoppedRows[1].getAttribute("data-step-status"), "failed");
+      stoppedView.unmount();
     }
   );
 });

@@ -2833,37 +2833,86 @@ impl DesktopGeeAgentService {
         }
     }
 
+    fn parse_validate_boundary_admin_code(raw: &str) -> Result<(String, String), &'static str> {
+        if raw.is_empty() || raw.chars().count() > 160 || raw.chars().any(char::is_control) {
+            return Err("admin_code 格式无效（包含控制字符或超长）");
+        }
+        if let Some(id) = raw.strip_prefix("datav:") {
+            let trimmed = id.trim();
+            if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(("datav".to_owned(), trimmed.to_owned()));
+            }
+            return Err("datav admin_code 必须是 6 位数字编码");
+        }
+        if raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(("datav".to_owned(), raw.to_owned()));
+        }
+        let nom_id = raw.strip_prefix("nominatim:").map(str::trim).unwrap_or(raw);
+        if let Some((kind, num)) = nom_id.split_once(':') {
+            if matches!(kind, "node" | "way" | "relation")
+                && num.parse::<u64>().ok().is_some_and(|v| v > 0)
+            {
+                return Ok(("nominatim".to_owned(), format!("{kind}:{num}")));
+            }
+        }
+        Err("不支持的 admin_code 前缀或格式；仅支持 datav:XXXXXX 或 nominatim:<node|way|relation>:<id>")
+    }
+
     fn execute_aoi_validate_boundary(&self, input: &Value) -> Value {
-        let candidate_bbox = input
+        let mut candidate_bbox = input
             .get("bbox")
             .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
             .or_else(|| self.resolve_working_bbox());
-        let resolved_geometry = input
-            .get("admin_code")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|raw| {
-                let (provider, provider_object_id) = if let Some(id) = raw.strip_prefix("datav:") {
-                    ("datav", id.trim())
-                } else if let Some(id) = raw.strip_prefix("nominatim:") {
-                    ("nominatim", id.trim())
-                } else if raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_digit()) {
-                    ("datav", raw)
-                } else {
-                    return None;
-                };
-                self.inner
-                    .0
-                    .admin_boundary_resolve(
-                        &insar_application_service::AdminBoundaryResolveRequest {
-                            provider: provider.to_owned(),
-                            provider_object_id: provider_object_id.to_owned(),
-                        },
-                    )
-                    .ok()
-                    .and_then(|res| res.geometry)
-            });
+        let resolved_geometry = match input.get("admin_code").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let (provider, provider_object_id) =
+                    match Self::parse_validate_boundary_admin_code(raw.trim()) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => {
+                            return json!({
+                                "ok": false,
+                                "tool_id": "aoi_validate_boundary",
+                                "error": "INVALID_ADMIN_CODE",
+                                "message_zh": msg,
+                            });
+                        }
+                    };
+                match self.inner.0.admin_boundary_resolve(
+                    &insar_application_service::AdminBoundaryResolveRequest {
+                        provider,
+                        provider_object_id,
+                    },
+                ) {
+                    Ok(res) => {
+                        if candidate_bbox.is_none() {
+                            let rb = [res.bbox.west, res.bbox.south, res.bbox.east, res.bbox.north];
+                            if insar_agent::aoi::is_valid_bbox(rb) {
+                                candidate_bbox = Some(rb);
+                            }
+                        }
+                        if res.geometry.is_none() {
+                            return json!({
+                                "ok": false,
+                                "tool_id": "aoi_validate_boundary",
+                                "error": "ADMIN_BOUNDARY_GEOMETRY_MISSING",
+                                "message_zh": "该行政区编码未返回有效多边形几何，无法完成校验",
+                            });
+                        }
+                        res.geometry
+                    }
+                    Err(err) => {
+                        return json!({
+                            "ok": false,
+                            "tool_id": "aoi_validate_boundary",
+                            "error": "ADMIN_BOUNDARY_RESOLVE_FAILED",
+                            "code": err.code(),
+                            "message_zh": "行政区编码解析失败，请核对编码或重试",
+                        });
+                    }
+                }
+            }
+            _ => None,
+        };
         let geom_map = resolved_geometry
             .as_ref()
             .and_then(insar_agent::aoi::geometry);
@@ -9487,6 +9536,135 @@ data: [DONE]
         assert_eq!(aoi_check["ok"], true);
         assert_eq!(aoi_check["validation"]["status"], "oversized_warning");
         assert_eq!(aoi_check["validation"]["fallback_applied"], true);
+
+        // P1-3: invalid admin_code must fail closed even when a valid bbox is supplied alongside it
+        for bad_code in ["datav:bad", "invalid;drop", "tianditu:710100"] {
+            let invalid_admin = svc
+                .application_call_extension_tool(
+                    "aoi_validate_boundary",
+                    &json!({
+                        "admin_code": bad_code,
+                        "bbox": [117.1, 31.7, 117.5, 32.0]
+                    }),
+                )
+                .expect("aoi_validate_boundary handled")
+                .expect("aoi_validate_boundary returns structured envelope");
+            assert_eq!(invalid_admin["ok"], false, "bad_code={bad_code}");
+            assert_eq!(invalid_admin["error"], "INVALID_ADMIN_CODE");
+        }
+        let unresolvable_admin = svc
+            .application_call_extension_tool(
+                "aoi_validate_boundary",
+                &json!({
+                    "admin_code": "datav:999999",
+                    "bbox": [117.1, 31.7, 117.5, 32.0]
+                }),
+            )
+            .expect("aoi_validate_boundary handled")
+            .expect("aoi_validate_boundary returns structured envelope");
+        assert_eq!(unresolvable_admin["ok"], false);
+        assert_eq!(unresolvable_admin["error"], "ADMIN_BOUNDARY_RESOLVE_FAILED");
+
+        // P1-3: admin_code-only resolution reuses the resolved boundary bbox
+        let poly_geom = json!({
+            "type": "Polygon",
+            "coordinates": [[[117.1, 31.7], [117.5, 31.7], [117.5, 32.0], [117.1, 32.0], [117.1, 31.7]]]
+        });
+        struct StubGlobalBoundary;
+        impl insar_provider::boundary::GlobalBoundaryProvider for StubGlobalBoundary {
+            fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryFeature>>
+            {
+                Ok(Vec::new())
+            }
+            fn discover(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryCandidate>>
+            {
+                Ok(Vec::new())
+            }
+            fn resolve(
+                &self,
+                _id: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ProviderBoundaryFeature>
+            {
+                unreachable!("not used")
+            }
+            fn discover_china(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryCandidate>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        struct StubChinaBoundary(Value);
+        impl insar_provider::boundary::ChinaBoundaryProvider for StubChinaBoundary {
+            fn options(
+                &self,
+                _province: &str,
+                _city: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ChinaAdminOptions>
+            {
+                Ok(insar_provider::boundary::ChinaAdminOptions::default())
+            }
+            fn resolve_exact_adcode(
+                &self,
+                adcode: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ProviderBoundaryFeature>
+            {
+                Ok(insar_provider::boundary::ProviderBoundaryFeature {
+                    provider_object_id: adcode.to_owned(),
+                    name: "合肥市".to_owned(),
+                    display_name: "安徽省 / 合肥市".to_owned(),
+                    country_code: Some("CN".to_owned()),
+                    admin_level: Some("city".to_owned()),
+                    geometry: self.0.clone(),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [117.1, 31.7, 117.5, 32.0],
+                    source: "DataV areas_v3".to_owned(),
+                    attribution: None,
+                })
+            }
+            fn search(
+                &self,
+                _province: &str,
+                _city: &str,
+                _district: &str,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryFeature>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        let stubbed_app = insar_application_service::ApplicationService::with_boundary_providers(
+            insar_application_service::ApplicationServiceConfig::liveness_only(),
+            Arc::new(StubGlobalBoundary),
+            Arc::new(StubChinaBoundary(poly_geom)),
+        );
+        let stubbed_svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(stubbed_app)),
+        };
+        let admin_only = stubbed_svc
+            .application_call_extension_tool(
+                "aoi_validate_boundary",
+                &json!({ "admin_code": "datav:340100" }),
+            )
+            .expect("aoi_validate_boundary handled")
+            .expect("aoi_validate_boundary ok");
+        assert_eq!(admin_only["ok"], true, "{admin_only}");
+        assert_eq!(admin_only["validation"]["status"], "valid");
+        assert_eq!(
+            admin_only["validation"]["effective_bbox"],
+            json!([117.1, 31.7, 117.5, 32.0])
+        );
 
         let quota_tool = tools
             .iter()

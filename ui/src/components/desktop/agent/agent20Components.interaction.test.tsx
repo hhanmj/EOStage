@@ -583,6 +583,73 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       );
       cleanup();
 
+      // 6.1c P1-2: running / cancelled / interrupted 空间工具行与 clear:true 清空工作区行绝不渲染定位地图按钮
+      const nonDoneSpatialGroup: StreamToolGroupItem = {
+        kind: "tool_group",
+        seq: 3,
+        run_id: "run-9c",
+        status: "running",
+        rounds: [
+          {
+            run_id: "run-9c",
+            call_id: "c-run",
+            tool_id: "working_aoi_set",
+            status: "running",
+            summary_zh: "正在绑定工作区",
+          },
+          {
+            run_id: "run-9c",
+            call_id: "c-cancel",
+            tool_id: "map_workspace_action",
+            status: "cancelled",
+            summary_zh: "已取消定位",
+          },
+          {
+            run_id: "run-9c",
+            call_id: "c-int",
+            tool_id: "working_aoi_set",
+            status: "interrupted",
+            summary_zh: "连接中断",
+          },
+          {
+            run_id: "run-9c",
+            call_id: "c-clear",
+            tool_id: "working_aoi_set",
+            status: "done",
+            input_summary: "clear: true",
+            output_summary: "已清空工作区",
+            summary_zh: "已清空工作区",
+          },
+        ],
+      };
+      const nonDoneCollapsed = render(
+        <AgentToolGroupCard
+          item={nonDoneSpatialGroup}
+          isExpanded={false}
+          onLocateOnMap={() => undefined}
+        />
+      );
+      assert.strictEqual(
+        nonDoneCollapsed.queryAllByTestId("btn-tool-locate-map").length,
+        0,
+        "折叠态 running/cancelled/interrupted/clear 空间工具行不得渲染定位地图按钮"
+      );
+      cleanup();
+
+      const nonDoneExpanded = render(
+        <AgentToolGroupCard
+          item={nonDoneSpatialGroup}
+          isExpanded={true}
+          onLocateOnMap={() => undefined}
+        />
+      );
+      assert.strictEqual(
+        nonDoneExpanded.queryAllByTestId("btn-tool-locate-map").length,
+        0,
+        "展开态 running/cancelled/interrupted/clear 空间工具行不得渲染定位地图按钮"
+      );
+      cleanup();
+
       // 6.1b 详细模式下步骤详情默认展开，点击行可收起再点击可重新展开，且行尾无眼睛按钮
       const detailedView = render(
         <AgentToolGroupCard

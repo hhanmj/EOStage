@@ -392,10 +392,16 @@ pub fn validate_place_aoi(
     }
 
     // 2. Centroid drift against reference coordinate (catches homonym place mismatch).
-    // Only flag drift when the reference coordinate lies OUTSIDE the resolved bounding box:
-    // large western prefectures (e.g. Nyingchi, Nagqu, Ngari, Bayingolin) routinely place
-    // their administrative seat >120 km from the geometric centroid while remaining squarely
-    // inside the real boundary.
+    // Only exempt drift when the reference coordinate lies INSIDE the resolved bounding box
+    // AND both drift distance and outer bbox area stay within bounded prefecture-eccentricity
+    // caps. Large western prefectures (e.g. Nyingchi ~221k km² bbox, ~122 km seat drift) pass
+    // cleanly, while oceanic/enclave bboxes (e.g. Sansha ~1.35M km², Tokyo ~2.8M km²) and
+    // ultra-elongated boxes (>300 km drift) are still caught and blocked.
+    let max_in_bbox_drift_km = (config.max_centroid_drift_km * 2.5).max(300.0);
+    let max_in_bbox_area_km2 = config.max_area_km2 * 2.5;
+    let bbox_area_within_cap = resolved_bbox
+        .and_then(bbox_area_km2)
+        .is_none_or(|ba| ba <= max_in_bbox_area_km2);
     let ref_inside_bbox = match (resolved_bbox, reference_lat_lon) {
         (Some(b), Some((rlat, rlon))) => point_in_bbox(rlat, rlon, b),
         _ => false,
@@ -407,7 +413,9 @@ pub fn validate_place_aoi(
         _ => None,
     };
     if let (Some(drift), Some(fallback)) = (drift_km, fallback_from_ref) {
-        if drift > config.max_centroid_drift_km && !ref_inside_bbox {
+        let seat_eccentric_ok =
+            ref_inside_bbox && drift <= max_in_bbox_drift_km && bbox_area_within_cap;
+        if drift > config.max_centroid_drift_km && !seat_eccentric_ok {
             return AoiValidationReport {
                 status: AoiValidationStatus::CentroidDriftFallback,
                 area_km2: bbox_area_km2(fallback),
@@ -572,5 +580,43 @@ mod tests {
         assert!(!report.fallback_applied);
         assert!(report.area_km2.unwrap() < DEFAULT_MAX_AOI_AREA_KM2);
         assert!(report.centroid_drift_km.unwrap() > DEFAULT_MAX_CENTROID_DRIFT_KM);
+    }
+
+    #[test]
+    fn oceanic_wide_bbox_and_elongated_bbox_still_trip_centroid_drift_guard() {
+        // Oceanic/enclave MultiPolygon (small land area ~200 km², ~1.3M km² outer bbox, ref > 700 km from centroid)
+        let small_islands = json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[112.3, 16.8], [112.4, 16.8], [112.4, 16.9], [112.3, 16.9], [112.3, 16.8]]],
+                [[[117.8, 3.8], [117.9, 3.8], [117.9, 3.9], [117.8, 3.9], [117.8, 3.8]]]
+            ]
+        });
+        let oceanic = validate_place_aoi(
+            geometry(&small_islands),
+            None,
+            Some((16.83, 112.33)),
+            &AoiValidationConfig::default(),
+        );
+        assert_eq!(
+            oceanic.status,
+            AoiValidationStatus::CentroidDriftFallback,
+            "{oceanic:?}"
+        );
+        assert!(oceanic.fallback_applied);
+
+        // Ultra-elongated bbox (1400 km x 100 km < 150k km² area, ref inside box near one end: ~680 km drift)
+        let elongated = validate_place_aoi(
+            None,
+            Some([100.0, 30.0, 114.5, 30.9]),
+            Some((30.45, 100.2)),
+            &AoiValidationConfig::default(),
+        );
+        assert_eq!(
+            elongated.status,
+            AoiValidationStatus::CentroidDriftFallback,
+            "{elongated:?}"
+        );
+        assert!(elongated.fallback_applied);
     }
 }
