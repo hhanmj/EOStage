@@ -2662,3 +2662,269 @@ fn streaming_parallel_partial_body_deficit_fails_with_combined_budget_exceeded_w
     server.stop();
     assert_eq!(r3_err, Error::CombinedBudgetExceeded);
 }
+
+#[test]
+fn streaming_parallel_exhausted_request_budget_exits_promptly_without_deadlock() {
+    let case = retry_case("streaming-req-budget-exhaust");
+    let source = fs::read(&case.source_path).unwrap();
+    let etag = case.physical().source_validator().value.clone();
+    assert!(
+        case.ranges.len() >= 2,
+        "fixture must contain >= 2 ranges so multiple workers enter slot reservation"
+    );
+
+    let served_requests = Arc::new(AtomicUsize::new(0));
+    let server_served = Arc::clone(&served_requests);
+    let server_etag = etag.clone();
+    let total_size = source.len();
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        server_served.fetch_add(1, Ordering::AcqRel);
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        // Briefly hold the sole in-flight request so sibling workers park in
+        // the slot-reservation wait loop and verify they wake cleanly on exit.
+        thread::sleep(Duration::from_millis(40));
+        let slice = &source[start as usize..end_exclusive as usize];
+        let resp = science_response(
+            "206 Partial Content",
+            &[
+                ("ETag", server_etag.clone()),
+                (
+                    "Content-Range",
+                    format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                ),
+                ("Content-Length", slice.len().to_string()),
+            ],
+            slice,
+        );
+        let _ = stream.write_all(&resp);
+        let _ = stream.flush();
+    });
+
+    // Seed the checkpoint against the SAME server URL with all but 1 science
+    // request slot already spent so multiple concurrent workers collide on
+    // `remaining_req_slots == 0` while one worker holds the sole remaining
+    // reservation (PRRT_kwDOV-KneM7IltFT).
+    let seed_asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let seed_remote_source = NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+        seed_asset.effective_url(),
+        &case.work,
+        &case.completed,
+        case.physical(),
+    )
+    .unwrap();
+    let init_executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), seed_asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let seed_control = WorkerControl::default();
+    seed_control.set_paused_for_test(true);
+    let seed_auth = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: seed_remote_source,
+        anchor: &case.anchor,
+    };
+    let _ = init_executor.execute(&case.work, &case.completed, &seed_auth, &seed_control);
+
+    let cp_init = case.checkpoint();
+    let budget = case.physical().budget_projection();
+    let max_sci_reqs = budget.max_science_request_count().min(
+        budget
+            .max_request_count()
+            .saturating_sub(counter(&cp_init, "committed_planning_request_count")),
+    );
+    let already_reserved = counter(&cp_init, "reserved_science_request_count");
+    let to_charge = max_sci_reqs
+        .saturating_sub(already_reserved)
+        .saturating_sub(1);
+    assert!(to_charge > 0 || max_sci_reqs == 1);
+    if to_charge > 0 {
+        let (lineage, record) = case.anchor.state.lock().unwrap().clone().unwrap();
+        let advanced = advance_legacy_science_state_v2_for_test(
+            case.bootstrap.science_workspace_v2(),
+            &record,
+            &[LegacyScienceChangeV2ForTest::ChargeFailedRequests(
+                to_charge,
+            )],
+            false,
+        );
+        *case.anchor.state.lock().unwrap() = Some((lineage, advanced));
+    }
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_science_coalesce_max_span_bytes(0)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let err = thread::scope(|s| {
+        let exec_ref = &executor;
+        let work_ref = &case.work;
+        let completed_ref = &case.completed;
+        let auth_ref = &authority;
+        s.spawn(move || {
+            let res =
+                exec_ref.execute(work_ref, completed_ref, auth_ref, &WorkerControl::default());
+            let _ = done_tx.send(res);
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("workers deadlocked waiting for exhausted request slots")
+    })
+    .unwrap_err();
+    server.stop();
+
+    assert_eq!(err, Error::CombinedBudgetExceeded);
+    assert!(
+        served_requests.load(Ordering::Acquire) <= 1,
+        "at most 1 request may be served with 1 remaining request slot"
+    );
+    let cp_after = case.checkpoint();
+    assert!(
+        counter(&cp_after, "reserved_science_request_count") <= max_sci_reqs,
+        "persisted reserved_science_request_count must stay within budget: {cp_after}"
+    );
+}
+
+#[test]
+fn streaming_parallel_shutdown_persists_queued_and_in_flight_success_charges() {
+    let case = retry_case("streaming-shutdown-charge");
+    let source = fs::read(&case.source_path).unwrap();
+    let etag = case.physical().source_validator().value.clone();
+    assert!(case.ranges.len() >= 2, "fixture must contain >= 2 ranges");
+
+    let served_requests = Arc::new(AtomicUsize::new(0));
+    let served_bytes = Arc::new(AtomicUsize::new(0));
+    let fail_once_idx = Arc::new(AtomicUsize::new(0));
+    let server_reqs = Arc::clone(&served_requests);
+    let server_bytes = Arc::clone(&served_bytes);
+    let server_seq = Arc::clone(&fail_once_idx);
+    let server_etag = etag.clone();
+    let total_size = source.len();
+    let fail_seq = case.ranges.len().saturating_sub(1).min(2);
+
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        let seq = server_seq.fetch_add(1, Ordering::AcqRel);
+        server_reqs.fetch_add(1, Ordering::AcqRel);
+        if seq == fail_seq {
+            // Non-transient 404 triggers shutdown while concurrent workers
+            // finish serving 206 responses and hit `rx.try_recv()` or
+            // `tx.send(...)` Err(SendError) (PRRT_kwDOV-KneM7IltFb).
+            thread::sleep(Duration::from_millis(10));
+            let body = b"missing";
+            let resp = science_response(
+                "404 Not Found",
+                &[("Content-Length", body.len().to_string())],
+                body,
+            );
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+            return;
+        }
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        let slice = &source[start as usize..end_exclusive as usize];
+        server_bytes.fetch_add(slice.len(), Ordering::AcqRel);
+        let resp = science_response(
+            "206 Partial Content",
+            &[
+                ("ETag", server_etag.clone()),
+                (
+                    "Content-Range",
+                    format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                ),
+                ("Content-Length", slice.len().to_string()),
+            ],
+            slice,
+        );
+        let _ = stream.write_all(&resp);
+        let _ = stream.flush();
+    });
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_science_coalesce_max_span_bytes(0)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+
+    let mut observed_progress_bytes = 0_u64;
+    let err = executor
+        .execute_with_progress(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+            &mut |evt| {
+                if let crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Bytes(
+                    delta,
+                ) = evt
+                {
+                    observed_progress_bytes = observed_progress_bytes.saturating_add(delta);
+                }
+            },
+        )
+        .unwrap_err();
+    server.stop();
+
+    assert!(
+        !matches!(err, Error::Paused | Error::Cancelled),
+        "expected terminal non-transient failure, got {err:?}"
+    );
+    let cp = case.checkpoint();
+    let actual_reqs = served_requests.load(Ordering::Acquire) as u64;
+    let _server_bytes_attempted = served_bytes.load(Ordering::Acquire) as u64;
+    assert_eq!(
+        counter(&cp, "issued_science_request_count"),
+        actual_reqs,
+        "shutdown must persist EVERY issued request including discarded/queued Ok outcomes: {cp}"
+    );
+    assert_eq!(
+        counter(&cp, "reserved_science_request_count"),
+        actual_reqs,
+        "reserved_science_request_count must match actual issued requests: {cp}"
+    );
+    assert_eq!(
+        counter(&cp, "committed_science_request_count")
+            + counter(&cp, "failed_science_request_count"),
+        actual_reqs,
+        "committed + failed request counts must equal total issued requests: {cp}"
+    );
+    assert!(
+        counter(&cp, "observed_science_response_body_bytes") >= observed_progress_bytes,
+        "shutdown must persist ALL client-observed bytes (progress={observed_progress_bytes}) including discarded/queued Ok outcomes: {cp}"
+    );
+    assert_eq!(
+        counter(&cp, "reserved_science_response_body_bytes"),
+        counter(&cp, "observed_science_response_body_bytes"),
+        "reserved_science_response_body_bytes must match observed_science_response_body_bytes: {cp}"
+    );
+}

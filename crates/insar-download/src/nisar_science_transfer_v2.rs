@@ -2423,6 +2423,7 @@ struct StreamingQueueSharedState {
     in_flight_workers: std::sync::atomic::AtomicUsize,
     automatic_retries: std::sync::atomic::AtomicU32,
     remaining_req_slots: std::sync::atomic::AtomicU64,
+    in_flight_request_slots_held: std::sync::atomic::AtomicU64,
     remaining_response_bytes: std::sync::atomic::AtomicU64,
     in_flight_response_bytes_held: std::sync::atomic::AtomicU64,
     backoff_until_ms: std::sync::atomic::AtomicU64,
@@ -4083,6 +4084,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
             in_flight_workers: std::sync::atomic::AtomicUsize::new(0),
             automatic_retries: std::sync::atomic::AtomicU32::new(0),
             remaining_req_slots: std::sync::atomic::AtomicU64::new(remaining_req_slots),
+            in_flight_request_slots_held: std::sync::atomic::AtomicU64::new(0),
             remaining_response_bytes: std::sync::atomic::AtomicU64::new(
                 remaining_response_budget_bytes,
             ),
@@ -4197,8 +4199,13 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             {
                                 break 0;
                             }
-                            // Wait briefly if sibling workers temporarily hold unused slots.
-                            if shared_ref.in_flight_workers.load(Ordering::Acquire) > 1 {
+                            // Wait only while sibling workers actually hold refundable
+                            // request-slot reservations (not workers parked in this loop).
+                            if shared_ref
+                                .in_flight_request_slots_held
+                                .load(Ordering::Acquire)
+                                > 0
+                            {
                                 let guard = shared_ref
                                     .worker_permit_lock
                                     .lock()
@@ -4234,6 +4241,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                 retry_after: None,
                             });
                         }
+                        shared_ref
+                            .in_flight_request_slots_held
+                            .fetch_add(reserved_slots, Ordering::AcqRel);
                         // Item 187 R2-P1-1: reserve `unit_span` from the unified
                         // byte budget pool on EVERY attempt (including attempt 1)
                         // before sending any HTTP Range request.
@@ -4268,6 +4278,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             break false;
                         };
                         if !bytes_reserved {
+                            shared_ref
+                                .in_flight_request_slots_held
+                                .fetch_sub(reserved_slots, Ordering::AcqRel);
                             shared_ref
                                 .remaining_req_slots
                                 .fetch_add(reserved_slots, Ordering::AcqRel);
@@ -4321,6 +4334,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             },
                         );
                         shared_ref
+                            .in_flight_request_slots_held
+                            .fetch_sub(reserved_slots, Ordering::AcqRel);
+                        shared_ref
                             .in_flight_response_bytes_held
                             .fetch_sub(unit_span, Ordering::AcqRel);
                         match res {
@@ -4338,9 +4354,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                         .remaining_response_bytes
                                         .fetch_add(unused_bytes, Ordering::AcqRel);
                                 }
-                                if unused > 0 || unused_bytes > 0 {
-                                    shared_ref.worker_permit_cv.notify_all();
-                                }
+                                shared_ref.worker_permit_cv.notify_all();
                                 break Ok(success);
                             }
                             Err(failure) => {
@@ -4410,14 +4424,20 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         }
                     };
                     let failed_before_send = final_result.is_err();
-                    if tx
-                        .send(StreamingUnitOutcome {
-                            unit,
-                            result: final_result,
-                            attempts,
-                        })
-                        .is_err()
-                    {
+                    if let Err(send_err) = tx.send(StreamingUnitOutcome {
+                        unit,
+                        result: final_result,
+                        attempts,
+                    }) {
+                        // Never drop an unpersisted successful outcome's issued
+                        // requests or observed bytes during shutdown; failures
+                        // were already charged immediately above.
+                        if let Ok(success) = send_err.0.result {
+                            shared_ref.record_failed_charge(
+                                success.request_count,
+                                success.observed_response_body_bytes,
+                            );
+                        }
                         shared_ref.release_in_flight_bytes(unit_span_usize);
                         break;
                     }
@@ -4649,9 +4669,24 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     }
                 }
             }
-            // Drop receiver immediately before waiting for scoped workers to join so
-            // any worker blocked on `tx.send(...)` wakes up and exits without deadlock.
+            // Stop workers, drain any already-queued successful outcomes so their
+            // issued requests and observed bytes are durably charged under the
+            // never-refund invariant, then drop `rx` before joining workers.
+            // Any workers that subsequently hit `tx.send(...)` Err(SendError)
+            // record their own charges before exiting, and the post-scope flush
+            // persists everything together.
             shared.signal_stop();
+            while let Ok(outcome) = rx.try_recv() {
+                let unit_span_usize = usize::try_from(outcome.unit.span_bytes())
+                    .unwrap_or(SCIENCE_STREAM_MIN_IN_FLIGHT_BYTES_V2);
+                if let Ok(success) = outcome.result {
+                    shared.record_failed_charge(
+                        success.request_count,
+                        success.observed_response_body_bytes,
+                    );
+                }
+                shared.release_in_flight_bytes(unit_span_usize);
+            }
             drop(rx);
         });
 
@@ -7518,6 +7553,7 @@ mod tests {
             in_flight_workers: std::sync::atomic::AtomicUsize::new(0),
             automatic_retries: std::sync::atomic::AtomicU32::new(0),
             remaining_req_slots: std::sync::atomic::AtomicU64::new(100),
+            in_flight_request_slots_held: std::sync::atomic::AtomicU64::new(0),
             remaining_response_bytes: std::sync::atomic::AtomicU64::new(1000),
             in_flight_response_bytes_held: std::sync::atomic::AtomicU64::new(0),
             backoff_until_ms: std::sync::atomic::AtomicU64::new(0),

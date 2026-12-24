@@ -13783,9 +13783,22 @@ mod tests {
                 let in_flight_ref = &in_flight;
                 let max_in_flight_ref = &max_in_flight;
                 handles.push(scope.spawn(move || loop {
-                    let prev = rem_ref
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-                    if prev.is_err() {
+                    let mut cur_rem = rem_ref.load(Ordering::Acquire);
+                    let claimed = loop {
+                        if cur_rem == 0 {
+                            break false;
+                        }
+                        match rem_ref.compare_exchange_weak(
+                            cur_rem,
+                            cur_rem - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => cur_rem = actual,
+                        }
+                    };
+                    if !claimed {
                         break;
                     }
                     let cur = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
