@@ -1,6 +1,13 @@
 import { taskOutputDir } from "@/shell/api/taskLogic";
 import { taskCardSizeLine } from "@/shell/api/taskCardLogic";
 import { formatRunStarted } from "@/shell/api/agentRunBadges";
+import {
+  createLiveDeltaStore,
+  extractLiveSummaryPreview,
+  hasLiveDeltaContent,
+  useLiveDelta,
+  type LiveDeltaStore,
+} from "./agent/liveDeltaStore";
 
 /**
  * DesktopAgentWorkbench.tsx
@@ -661,6 +668,31 @@ function normalizeTerminalReplyText(text: string): string {
 
 interface TurnWorkProcessTreeProps {
   turnKey: string;
+  turnRunId?: string | null;
+  activeSessionId?: string | null;
+  isActive: boolean;
+  isPaused?: boolean;
+  isCancelling?: boolean;
+  pausedAccumMs?: number;
+  pauseStartedAtMs?: number | null;
+  frozenAtMs?: number | null;
+  isExpanded: boolean;
+  onToggle?: () => void;
+  onToggleTurn?: (turnKey: string, currentExpanded: boolean) => void;
+  startedAtMs: number | null;
+  durationMs: number;
+  toolStepCount: number;
+  runningToolHint: string | null;
+  liveSummaryPreview?: string | null;
+  liveDeltaStore?: LiveDeltaStore;
+  isContinuation?: boolean;
+  children: React.ReactNode;
+}
+
+interface ActiveTurnLiveHeaderProps {
+  turnKey: string;
+  turnRunId?: string | null;
+  activeSessionId?: string | null;
   isActive: boolean;
   isPaused?: boolean;
   isCancelling?: boolean;
@@ -673,13 +705,52 @@ interface TurnWorkProcessTreeProps {
   durationMs: number;
   toolStepCount: number;
   runningToolHint: string | null;
-  liveSummaryPreview: string | null;
+  liveDeltaStore: LiveDeltaStore;
   isContinuation?: boolean;
-  children: React.ReactNode;
 }
 
-function TurnWorkProcessTree({
+const NOOP_LIVE_DELTA_SUBSCRIBE = () => () => {};
+const NULL_LIVE_DELTA_SNAPSHOT = () => null;
+
+const ActiveTurnLiveHeader = React.memo(function ActiveTurnLiveHeader({
+  liveDeltaStore,
+  turnRunId,
+  activeSessionId,
+  isActive,
+  isExpanded,
+  ...rest
+}: ActiveTurnLiveHeaderProps) {
+  const shouldSubscribe = isActive && !isExpanded;
+  const getPreview = useCallback(
+    () =>
+      shouldSubscribe
+        ? extractLiveSummaryPreview(
+            liveDeltaStore.getSnapshot(),
+            turnRunId ?? null,
+            activeSessionId ?? null
+          )
+        : null,
+    [shouldSubscribe, liveDeltaStore, turnRunId, activeSessionId]
+  );
+  const liveSummaryPreview = React.useSyncExternalStore(
+    shouldSubscribe ? liveDeltaStore.subscribe : NOOP_LIVE_DELTA_SUBSCRIBE,
+    shouldSubscribe ? getPreview : NULL_LIVE_DELTA_SNAPSHOT,
+    NULL_LIVE_DELTA_SNAPSHOT
+  );
+  return (
+    <UnifiedTurnProcessHeader
+      {...rest}
+      isActive={isActive}
+      isExpanded={isExpanded}
+      liveSummaryPreview={liveSummaryPreview}
+    />
+  );
+});
+
+export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   turnKey,
+  turnRunId,
+  activeSessionId,
   isActive,
   isPaused,
   isCancelling,
@@ -688,38 +759,73 @@ function TurnWorkProcessTree({
   frozenAtMs,
   isExpanded,
   onToggle,
+  onToggleTurn,
   startedAtMs,
   durationMs,
   toolStepCount,
   runningToolHint,
-  liveSummaryPreview,
+  liveSummaryPreview = null,
+  liveDeltaStore,
   isContinuation = false,
   children,
 }: TurnWorkProcessTreeProps) {
+  const handleToggle = useCallback(() => {
+    if (onToggleTurn) {
+      onToggleTurn(turnKey, isExpanded);
+    } else if (onToggle) {
+      onToggle();
+    }
+  }, [isExpanded, onToggle, onToggleTurn, turnKey]);
+
   return (
     <div
       data-testid="agent-turn-process-block"
       data-turn-continuation={isContinuation ? "true" : "false"}
       className="flex flex-col gap-1 w-full"
     >
-      <UnifiedTurnProcessHeader
-        key={`turn-fold-${turnKey}`}
-        turnKey={turnKey}
-        isActive={isActive}
-        isPaused={isPaused}
-        isCancelling={isCancelling}
-        pausedAccumMs={pausedAccumMs}
-        pauseStartedAtMs={pauseStartedAtMs}
-        frozenAtMs={frozenAtMs}
-        isExpanded={isExpanded}
-        onToggle={onToggle}
-        startedAtMs={startedAtMs}
-        durationMs={durationMs}
-        toolStepCount={toolStepCount}
-        runningToolHint={runningToolHint}
-        liveSummaryPreview={liveSummaryPreview}
-        isContinuation={isContinuation}
-      />
+      {/* liveDeltaStore 存在时统一使用 ActiveTurnLiveHeader（叶子订阅 liveDeltaStore）；
+          不能在 isActive 变化时切换组件类型，否则头部会被卸载重挂载（丢失焦点/状态、测试引用失效） */}
+      {liveDeltaStore ? (
+        <ActiveTurnLiveHeader
+          key={`turn-fold-${turnKey}`}
+          turnKey={turnKey}
+          turnRunId={turnRunId}
+          activeSessionId={activeSessionId}
+          isActive={isActive}
+          isPaused={isPaused}
+          isCancelling={isCancelling}
+          pausedAccumMs={pausedAccumMs}
+          pauseStartedAtMs={pauseStartedAtMs}
+          frozenAtMs={frozenAtMs}
+          isExpanded={isExpanded}
+          onToggle={handleToggle}
+          startedAtMs={startedAtMs}
+          durationMs={durationMs}
+          toolStepCount={toolStepCount}
+          runningToolHint={runningToolHint}
+          liveDeltaStore={liveDeltaStore}
+          isContinuation={isContinuation}
+        />
+      ) : (
+        <UnifiedTurnProcessHeader
+          key={`turn-fold-${turnKey}`}
+          turnKey={turnKey}
+          isActive={isActive}
+          isPaused={isPaused}
+          isCancelling={isCancelling}
+          pausedAccumMs={pausedAccumMs}
+          pauseStartedAtMs={pauseStartedAtMs}
+          frozenAtMs={frozenAtMs}
+          isExpanded={isExpanded}
+          onToggle={handleToggle}
+          startedAtMs={startedAtMs}
+          durationMs={durationMs}
+          toolStepCount={toolStepCount}
+          runningToolHint={runningToolHint}
+          liveSummaryPreview={liveSummaryPreview}
+          isContinuation={isContinuation}
+        />
+      )}
       {isExpanded && (
         <div
           data-testid="agent-turn-process-tree-body"
@@ -730,7 +836,357 @@ function TurnWorkProcessTree({
       )}
     </div>
   );
+});
+
+interface ActiveEmbeddedLiveDeltaLeafProps {
+  liveDeltaStore: LiveDeltaStore;
+  activeRunId: string;
+  activeSessionId: string | null;
+  activeRunStartedAtMs: number | null;
+  classifiedItems: StreamItem[];
+  outerActive: boolean;
+  maxDurationMs?: number;
+  outerWorkClock?: {
+    startedAtMs: number;
+    pausedAccumMs: number;
+    pauseStartedAtMs: number | null;
+    frozenAtMs: number | null;
+  };
+  stepDetailMode: "concise" | "detailed";
 }
+
+const ActiveEmbeddedLiveDeltaLeaf = React.memo(function ActiveEmbeddedLiveDeltaLeaf({
+  liveDeltaStore,
+  activeRunId,
+  activeSessionId,
+  activeRunStartedAtMs,
+  classifiedItems,
+  outerActive,
+  maxDurationMs,
+  outerWorkClock,
+  stepDetailMode,
+}: ActiveEmbeddedLiveDeltaLeafProps) {
+  const liveDelta = useLiveDelta(liveDeltaStore);
+  const [liveThinkingExpanded, setLiveThinkingExpanded] = useState(true);
+  const [liveDeltaMinHeight, setLiveDeltaMinHeight] = useState(0);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setLiveDeltaMinHeight(0);
+    setLiveThinkingExpanded(true);
+  }, [activeRunId, activeSessionId]);
+
+  const showContent = hasLiveDeltaContent(liveDelta, activeRunId, activeSessionId);
+
+  useEffect(() => {
+    const el = innerRef.current;
+    if (!liveThinkingExpanded) {
+      setLiveDeltaMinHeight(0);
+      return;
+    }
+    if (!el || !showContent) return;
+    const measure = () => {
+      const nextHeight = Math.ceil(el.getBoundingClientRect().height);
+      if (nextHeight > 0) {
+        setLiveDeltaMinHeight((prev) => (nextHeight > prev ? nextHeight : prev));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [liveThinkingExpanded, showContent]);
+
+  if (!showContent || !liveDelta) return null;
+
+  return (
+    <div
+      data-testid="agent-live-delta-preview"
+      style={{
+        minHeight:
+          liveThinkingExpanded && liveDeltaMinHeight > 0
+            ? `${liveDeltaMinHeight}px`
+            : undefined,
+      }}
+      className="flex flex-col w-full select-text"
+    >
+      <div
+        ref={innerRef}
+        className="flex-1 min-w-0 flex flex-col gap-1.5 select-text"
+      >
+        {!classifiedItems.some(
+          (it) =>
+            it.kind === "thinking" &&
+            it.run_id === liveDelta.runId &&
+            it.step_index === liveDelta.stepIndex
+        ) && (
+          <AgentThinkingCard
+            status={liveDelta.thinkingStatus}
+            thinkingText={liveDelta.thinkingText}
+            startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
+            durationMs={liveDelta.durationMs}
+            outerActive={outerActive}
+            maxDurationMs={maxDurationMs}
+            outerWorkClock={outerWorkClock}
+            onExpandedChange={(exp) => {
+              setLiveThinkingExpanded(exp);
+              if (!exp) setLiveDeltaMinHeight(0);
+            }}
+            embeddedInTurn
+            stepDetailMode={stepDetailMode}
+          />
+        )}
+        {liveDelta.assistantText.trim().length > 0 && (
+          <div className="px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text">
+            <AgentMarkdownRenderer content={liveDelta.assistantText} streaming />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+interface ActiveStandaloneLiveDeltaLeafProps {
+  liveDeltaStore: LiveDeltaStore;
+  activeRunId: string;
+  activeSessionId: string | null;
+  activeRunStartedAtMs: number | null;
+  activeRunParked: boolean;
+  activeRunParkedForQuestion?: boolean;
+  activeRunCancelling: boolean;
+  classifiedItems: StreamItem[];
+  byRunId: ReadonlyMap<
+    string,
+    {
+      isActive: boolean;
+      isPaused: boolean;
+      isCancelling: boolean;
+      pausedAccumMs: number;
+      pauseStartedAtMs: number | null;
+      frozenAtMs: number | null;
+      startedAtMs: number | null;
+      durationMs: number;
+    }
+  >;
+  parkedClockByRun: Readonly<Record<string, ParkedClockEntry>>;
+  cancellingRunFrozenAt: Readonly<Record<string, number>>;
+  stepDetailMode: "concise" | "detailed";
+}
+
+const ActiveStandaloneLiveDeltaLeaf = React.memo(function ActiveStandaloneLiveDeltaLeaf({
+  liveDeltaStore,
+  activeRunId,
+  activeSessionId,
+  activeRunStartedAtMs,
+  activeRunParked,
+  activeRunParkedForQuestion = false,
+  activeRunCancelling,
+  classifiedItems,
+  byRunId,
+  parkedClockByRun,
+  cancellingRunFrozenAt,
+  stepDetailMode,
+}: ActiveStandaloneLiveDeltaLeafProps) {
+  const liveDelta = useLiveDelta(liveDeltaStore);
+  const [liveThinkingExpanded, setLiveThinkingExpanded] = useState(true);
+  const [liveDeltaMinHeight, setLiveDeltaMinHeight] = useState(0);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setLiveDeltaMinHeight(0);
+    setLiveThinkingExpanded(true);
+  }, [activeRunId, activeSessionId]);
+
+  const showContent = hasLiveDeltaContent(liveDelta, activeRunId, activeSessionId);
+
+  useEffect(() => {
+    const el = innerRef.current;
+    if (!liveThinkingExpanded) {
+      setLiveDeltaMinHeight(0);
+      return;
+    }
+    if (!el || !showContent) return;
+    const measure = () => {
+      const nextHeight = Math.ceil(el.getBoundingClientRect().height);
+      if (nextHeight > 0) {
+        setLiveDeltaMinHeight((prev) => (nextHeight > prev ? nextHeight : prev));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [liveThinkingExpanded, showContent]);
+
+  if (!activeRunParkedForQuestion && showContent && liveDelta) {
+    const liveRunMeta = byRunId.get(liveDelta.runId);
+    const liveOuterActive = liveRunMeta
+      ? liveRunMeta.isActive
+      : Boolean(
+          liveDelta.runId === activeRunId &&
+            !activeRunParked &&
+            !activeRunCancelling
+        );
+    const liveOuterClock =
+      liveRunMeta && liveRunMeta.startedAtMs
+        ? {
+            startedAtMs: liveRunMeta.startedAtMs,
+            pausedAccumMs: liveRunMeta.pausedAccumMs,
+            pauseStartedAtMs: liveRunMeta.pauseStartedAtMs,
+            frozenAtMs: liveRunMeta.frozenAtMs,
+          }
+        : activeRunStartedAtMs
+          ? {
+              startedAtMs: activeRunStartedAtMs,
+              pausedAccumMs:
+                parkedClockByRun[liveDelta.runId]?.pausedAccumMs ?? 0,
+              pauseStartedAtMs:
+                parkedClockByRun[liveDelta.runId]?.pauseStartedAtMs ?? null,
+              frozenAtMs: cancellingRunFrozenAt[liveDelta.runId] ?? null,
+            }
+          : undefined;
+
+    return (
+      <div
+        data-testid="agent-live-delta-preview"
+        style={{
+          minHeight:
+            liveThinkingExpanded && liveDeltaMinHeight > 0
+              ? `${liveDeltaMinHeight}px`
+              : undefined,
+        }}
+        className="flex flex-col w-full select-text"
+      >
+        <div
+          ref={innerRef}
+          className="flex-1 min-w-0 flex flex-col gap-2 select-text"
+        >
+          {!classifiedItems.some(
+            (it) =>
+              it.kind === "thinking" &&
+              it.run_id === liveDelta.runId &&
+              it.step_index === liveDelta.stepIndex
+          ) && (
+            <AgentThinkingCard
+              status={liveDelta.thinkingStatus}
+              thinkingText={liveDelta.thinkingText}
+              startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
+              durationMs={liveDelta.durationMs}
+              outerActive={liveOuterActive}
+              maxDurationMs={
+                liveRunMeta && !liveRunMeta.isActive && liveRunMeta.durationMs > 0
+                  ? liveRunMeta.durationMs
+                  : undefined
+              }
+              outerWorkClock={liveOuterClock}
+              onExpandedChange={(exp) => {
+                setLiveThinkingExpanded(exp);
+                if (!exp) setLiveDeltaMinHeight(0);
+              }}
+              embeddedInTurn={false}
+              stepDetailMode={stepDetailMode}
+            />
+          )}
+          {liveDelta.assistantText.trim().length > 0 && (
+            <AgentMarkdownRenderer content={liveDelta.assistantText} streaming />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!activeRunParked && !activeRunCancelling) {
+    return (
+      <div data-testid="agent-live-pending-thinking" className="w-full">
+        <AgentThinkingCard
+          status="thinking"
+          startedAtMs={liveDelta?.startedAtMs ?? activeRunStartedAtMs}
+          durationMs={null}
+          outerActive={!activeRunParked && !activeRunCancelling}
+        />
+      </div>
+    );
+  }
+
+  return null;
+});
+
+const EMPTY_EXPORTED_FILES: ReturnType<typeof exportedFilesByFinalReply> extends Map<
+  number,
+  infer V
+>
+  ? V
+  : never[] = [];
+
+interface MemoizedAssistantTurnRowProps {
+  idx: number;
+  text: string;
+  runId: string;
+  thinkingText?: string | null;
+  showThinkingCard: boolean;
+  thinkingDurationMs: number | null;
+  showElapsedWithoutText: boolean;
+  exportedFiles: typeof EMPTY_EXPORTED_FILES;
+  isFinalReply: boolean;
+  isRunning: boolean;
+  onRetryTurn: (runId: string) => void;
+  onStopRun: () => void;
+  usageTotal: AgentRunSummary["usage_total"] | null;
+}
+
+const MemoizedAssistantTurnRow = React.memo(function MemoizedAssistantTurnRow({
+  idx,
+  text,
+  runId,
+  thinkingText,
+  showThinkingCard,
+  thinkingDurationMs,
+  showElapsedWithoutText,
+  exportedFiles,
+  isFinalReply,
+  isRunning,
+  onRetryTurn,
+  onStopRun,
+  usageTotal,
+}: MemoizedAssistantTurnRowProps) {
+  const handleRetry = useCallback(() => onRetryTurn(runId), [onRetryTurn, runId]);
+  return (
+    <div
+      id={`eo-stream-item-${idx}`}
+      className="group flex flex-col w-full select-text"
+    >
+      <div
+        data-testid="agent-assistant-message"
+        className="flex-1 min-w-0 flex flex-col gap-2 text-sm leading-[1.65] text-sp-text break-words select-text"
+      >
+        {showThinkingCard && (
+          <AgentThinkingCard
+            status="done"
+            thinkingText={thinkingText}
+            durationMs={thinkingDurationMs}
+            showElapsedWithoutText={showElapsedWithoutText}
+          />
+        )}
+        <AgentMarkdownRenderer content={text} />
+        <AgentExportedFileResults files={exportedFiles} />
+        {isFinalReply && (
+          <AgentMessageActionBar
+            role="assistant"
+            content={text}
+            turnIndex={idx}
+            runId={runId}
+            isRunning={isRunning}
+            onRetryTurn={handleRetry}
+            onStopRun={onStopRun}
+            usageTotal={usageTotal}
+          />
+        )}
+      </div>
+    </div>
+  );
+});
 
 function terminalReplyText(item: StreamItem): string | null {
   return item.kind === "conclusion" ||
@@ -1476,23 +1932,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 3. 会话列表状态（真实模式取自 bridge.agent.sessionsList）
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const lastProcessedWorkspaceSeqRef = useRef<number>(0);
+  const liveDeltaStore = useMemo(() => createLiveDeltaStore(), []);
+  useEffect(() => () => liveDeltaStore.dispose(), [liveDeltaStore]);
   // Active session whose history has finished loading; while it does not match
   // `activeSessionId`, events from a previous session must not replay as live.
   const loadedHistorySessionRef = useRef<string>("");
-  const [liveDelta, setLiveDelta] = useState<{
-    runId: string;
-    stepIndex: number;
-    thinkingStatus: "idle" | "thinking" | "done";
-    thinkingText: string;
-    startedAtMs: number | null;
-    durationMs: number | null;
-    assistantText: string;
-  } | null>(null);
   const sessionDraftsRef = useRef<Record<string, string>>({});
   const [inputText, setInputTextState] = useState<string>(() =>
     loadStoredSessionDraft(openSessionId || "__new__")
   );
-  const [liveThinkingExpanded, setLiveThinkingExpanded] = useState<boolean>(true);
 
   // 活动会话：响应 openSessionId 切换与「新对话」nonce（各对话独立保存草稿，新建对话开启空白草稿），真正变化时上报上层
   const createdSessionPendingSendRef = useRef<string | null>(null);
@@ -1504,7 +1952,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onActiveSessionChange,
     onOpenSession: () => {
       setPendingSessionMode(null);
-      setLiveDelta(null);
+      liveDeltaStore.setImmediate(null);
       // A different session has its own seq space: reset both cursors and drop
       // the previous session's events before loadSessionHistory loads the new
       // history, so switching from a high-seq session never drops a low-seq
@@ -1528,7 +1976,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setInputTextState("");
       setComposerAttachments([]);
       setAttachmentError(null);
-      setLiveDelta(null);
+      liveDeltaStore.setImmediate(null);
       setEvents([]);
       setRuns([]);
       setActiveRunId(null);
@@ -1537,6 +1985,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
   });
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const prevLiveDeltaSessionIdRef = useRef(activeSessionId);
+  useEffect(() => {
+    if (prevLiveDeltaSessionIdRef.current !== activeSessionId) {
+      prevLiveDeltaSessionIdRef.current = activeSessionId;
+      liveDeltaStore.setImmediate(null);
+    }
+  }, [activeSessionId, liveDeltaStore]);
   const [agentResultsSortState, setAgentResultsSortState] = useState<SortState | null>(null);
   const agentBatchResourceById = useMemo(() => {
     const map = new Map<string, string>();
@@ -1614,8 +2069,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [_loadingSessions, setLoadingSessions] = useState<boolean>(true);
   const [loadingSessionHistory, setLoadingSessionHistory] = useState<boolean>(false);
   const showSessionHistorySkeleton = useDelayedFlag(loadingSessionHistory);
-  const [liveDeltaMinHeight, setLiveDeltaMinHeight] = useState<number>(0);
-  const liveDeltaInnerRef = useRef<HTMLDivElement | null>(null);
 
   // 4. 事件流与游标
   const [events, setEvents] = useState<AgentStreamEvent[]>([]);
@@ -2540,19 +2993,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [runs, lastPromptByRunId, fastPathByRunId]
   );
 
-  const hasActiveLiveDelta = Boolean(
-    activeRunId &&
-      liveDelta &&
-      liveDelta.runId === activeRunId &&
-      (liveDelta.thinkingStatus === "thinking" ||
-        liveDelta.thinkingText.trim().length > 0 ||
-        liveDelta.assistantText.trim().length > 0)
-  );
-
-  useEffect(() => {
-    setLiveDeltaMinHeight(0);
-    setLiveThinkingExpanded(true);
-  }, [activeRunId, activeSessionId]);
+  // hasActiveLiveDelta 与 liveDeltaMinHeight 重置已下沉至叶子流式组件，避免顶层工作台在每个 chunk 重渲染
 
   // 5a. 本对话的工作（任务与成果）：会话切换、运行列表更新（运行结束）与任务轮询时刷新
   const [sessionWork, setSessionWork] = useState<AgentWorkItem[] | null>(null);
@@ -3566,10 +4007,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (runningRun) {
         const parsed = runningRun.started_at ? Date.parse(runningRun.started_at) : NaN;
         ensureCachedRunStartedAt(runningRun.run_id, Number.isFinite(parsed) ? parsed : null);
+        const snap = liveDeltaStore.getSnapshot();
+        if (
+          snap &&
+          (snap.runId !== runningRun.run_id ||
+            (snap.sessionId != null && snap.sessionId !== sessionId))
+        ) {
+          liveDeltaStore.setImmediate(null);
+        }
         setActiveRunId(runningRun.run_id);
       } else {
         setActiveRunId(null);
-        setLiveDelta(null);
+        liveDeltaStore.setImmediate(null);
       }
     } catch (err) {
       setActionError(t("agent.workbench.historyLoadFailed"));
@@ -3578,7 +4027,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setLoadingSessionHistory(false);
       }
     }
-  }, [bridge?.agent, forcedSubscene, isFixtureMode, sessionGuard, t]);
+  }, [bridge?.agent, forcedSubscene, isFixtureMode, liveDeltaStore, sessionGuard, t]);
 
   useEffect(() => {
     const readAttachment = bridge?.agent?.readSessionAttachment;
@@ -3693,7 +4142,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 (e.kind === "message" && (e.payload as any)?.role === "assistant")
             )
           ) {
-            setLiveDelta((prev) =>
+            liveDeltaStore.setImmediate((prev) =>
               prev ? { ...prev, assistantText: "", thinkingStatus: "done" } : null
             );
           }
@@ -3732,7 +4181,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               }
             }
             setActiveRunId(null);
-            setLiveDelta(null);
+            liveDeltaStore.setImmediate(null);
             runThinkingStartedAtCache.delete(activeRunId);
             invalidateSubscriptionQuotaCache(resolvedChId);
             const updatedRuns = await bridge.agent!.runsList(activeSessionId);
@@ -3757,7 +4206,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             runThinkingStartedAtCache.delete(activeRunId);
             invalidateSubscriptionQuotaCache();
             setActiveRunId(null);
-            setLiveDelta(null);
+            liveDeltaStore.setImmediate(null);
           }
         }
       } catch {
@@ -3782,7 +4231,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }, 1500);
 
     return () => clearInterval(interval);
-  }, [activeRunId, activeSessionId, bridge?.agent, isFixtureMode, sessionGuard]);
+  }, [activeRunId, activeSessionId, bridge?.agent, isFixtureMode, liveDeltaStore, sessionGuard]);
 
   useEffect(() => {
     if (!activeRunId || !activeSessionId || isFixtureMode) {
@@ -3807,61 +4256,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         if (!payload || payload.session_id !== activeSessionId || payload.run_id !== activeRunId) {
           return;
         }
-        setLiveDelta((prev) => {
-          const sameStep =
-            prev &&
-            prev.runId === payload.run_id &&
-            prev.stepIndex === payload.step_index;
-          const base = sameStep
-            ? prev
-            : {
-                runId: payload.run_id,
-                stepIndex: payload.step_index,
-                thinkingStatus: "idle" as const,
-                thinkingText: "",
-                startedAtMs: payload.started_at_ms ?? Date.now(),
-                durationMs: null,
-                assistantText: "",
-              };
-          if (payload.kind === "thinking_start") {
-            const started = ensureCachedRunStartedAt(
-              payload.run_id,
-              payload.started_at_ms ?? base.startedAtMs
-            );
-            return {
-              ...base,
-              thinkingStatus: "thinking",
-              startedAtMs: started,
-            };
-          }
-          if (payload.kind === "thinking") {
-            const started = ensureCachedRunStartedAt(
-              payload.run_id,
-              payload.started_at_ms ?? base.startedAtMs
-            );
-            return {
-              ...base,
-              thinkingStatus: "thinking",
-              thinkingText: base.thinkingText + (payload.delta || ""),
-              startedAtMs: started,
-            };
-          }
-          if (payload.kind === "thinking_end") {
-            return {
-              ...base,
-              thinkingStatus: "done",
-              durationMs: payload.duration_ms ?? base.durationMs,
-            };
-          }
-          if (payload.kind === "text") {
-            return {
-              ...base,
-              thinkingStatus: base.thinkingStatus === "thinking" ? "done" : base.thinkingStatus,
-              assistantText: base.assistantText + (payload.delta || ""),
-            };
-          }
-          return base;
-        });
+        liveDeltaStore.applyDelta(payload, ensureCachedRunStartedAt);
       }
     );
 
@@ -3869,7 +4264,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       unsubStream();
       unsubDelta();
     };
-  }, [activeRunId, activeSessionId, isFixtureMode]);
+  }, [activeRunId, activeSessionId, isFixtureMode, liveDeltaStore]);
 
   const settledRunIds = useMemo(() => {
     const set = new Set<string>();
@@ -4210,13 +4605,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
           earliestItemStart === null ? item.started_at_ms : Math.min(earliestItemStart, item.started_at_ms);
       }
     }
-    const deltaStart = liveDelta?.runId === activeRunId ? liveDelta.startedAtMs : null;
+    const deltaSnap = liveDeltaStore.getSnapshot();
+    const deltaStart =
+      deltaSnap?.runId === activeRunId &&
+      (!deltaSnap.sessionId || deltaSnap.sessionId === activeSessionId)
+        ? deltaSnap.startedAtMs
+        : null;
     const candidate =
       (Number.isFinite(parsedRunStart) && parsedRunStart > 0 ? parsedRunStart : null) ??
       earliestItemStart ??
       deltaStart;
     return ensureCachedRunStartedAt(activeRunId, candidate);
-  }, [activeRunId, classifiedItems, liveDelta?.runId, liveDelta?.startedAtMs, runs]);
+  }, [activeRunId, activeSessionId, classifiedItems, liveDeltaStore, runs]);
 
   // 轮次级统一总工作过程时间线：
   // - 外层总计（工作中 / 已工作 X.X 秒）：记录整轮从开始到完成的实际端到端耗时，不再被单个思考耗时覆盖导致倒退；
@@ -4259,6 +4659,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         leadingInlineThinking: { text: string; durationMs: number | null } | null;
         trailingInlineThinking: { text: string; durationMs: number | null } | null;
         ownsActiveLiveDelta: boolean;
+        activeTurnRunId: string | null;
         isContinuation: boolean;
       }
     >();
@@ -4882,6 +5283,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           leadingInlineThinking: isLastSegment ? effectiveLeadingInlineThinking : null,
           trailingInlineThinking: isLastSegment ? effectiveTrailingInlineThinking : null,
           ownsActiveLiveDelta,
+          activeTurnRunId: ownsActiveLiveDelta ? activeRunId : null,
           isContinuation: segIsContinuation,
         });
 
@@ -4956,33 +5358,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     wallClockTurnMsByRun,
   ]);
 
-  useEffect(() => {
-    const el = liveDeltaInnerRef.current;
-    const isCollapsed =
-      !liveThinkingExpanded ||
-      Boolean(activeRunId && turnProcessMeta.collapsedActiveRunIds.has(activeRunId));
-    if (isCollapsed) {
-      setLiveDeltaMinHeight(0);
-      return;
-    }
-    if (!el || !hasActiveLiveDelta) return;
-    const measure = () => {
-      const nextHeight = Math.ceil(el.getBoundingClientRect().height);
-      if (nextHeight > 0) {
-        setLiveDeltaMinHeight((prev) => (nextHeight > prev ? nextHeight : prev));
-      }
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [
-    activeRunId,
-    hasActiveLiveDelta,
-    liveThinkingExpanded,
-    turnProcessMeta.collapsedActiveRunIds,
-  ]);
+  // liveDeltaMinHeight 与 ResizeObserver 已下沉至 ActiveEmbeddedLiveDeltaLeaf / ActiveStandaloneLiveDeltaLeaf 叶子组件
 
   // 统计本会话关联下载任务的进行中与已完成数量（供输入框上方统一眉栏展示）
   const sessionTaskProgress = useMemo(() => {
@@ -5302,7 +5678,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (options?.clearWorkbenchHandoffSnapshotId) {
         onDismissWorkbenchHandoff?.(options.clearWorkbenchHandoffSnapshotId);
       }
-      setLiveDelta(null);
+      liveDeltaStore.setImmediate(null);
       ensureCachedRunStartedAt(runId, Date.now());
       setActiveRunId(runId);
 
@@ -5602,7 +5978,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const prevActiveRunId = activeRunId;
     streamEpochRef.current += 1;
     setActiveRunId(null);
-    setLiveDelta(null);
+    liveDeltaStore.setImmediate(null);
     setQueuedMessages([]);
     pendingSteerPayloadRef.current = null;
     setIsSteering(false);
@@ -5726,7 +6102,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (submittingQuestionId) return;
       setSubmittingQuestionId(qId);
       setActionError(null);
-      setLiveDelta(null);
+      liveDeltaStore.setImmediate(null);
       try {
         await bridge.agent.questionAnswer(qId, answers, false);
         setAnsweredQuestionByKey((prev) => ({
@@ -5785,7 +6161,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (submittingQuestionId) return;
       setSubmittingQuestionId(qId);
       setActionError(null);
-      setLiveDelta(null);
+      liveDeltaStore.setImmediate(null);
       try {
         await bridge.agent.questionAnswer(qId, [], true);
         setAnsweredQuestionByKey((prev) => ({
@@ -5822,10 +6198,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }));
   };
 
+  const activeRunIdRef = useRef(activeRunId);
+  activeRunIdRef.current = activeRunId;
+  const classifiedItemsRef = useRef(classifiedItems);
+  classifiedItemsRef.current = classifiedItems;
+  const handleEditResendTurnRef = useRef(handleEditResendTurn);
+  handleEditResendTurnRef.current = handleEditResendTurn;
+
   // 重试指定运行（或最后一轮用户提问）
-  const handleRetryTurn = async (runId?: string) => {
-    if (activeRunId) return;
-    const userMessages = classifiedItems.filter(
+  const handleRetryTurn = useCallback(async (runId?: string) => {
+    if (activeRunIdRef.current) return;
+    const userMessages = classifiedItemsRef.current.filter(
       (it): it is StreamMessageItem => it.kind === "message" && it.role === "user"
     );
     const matched =
@@ -5839,8 +6222,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const matchedAttachments = Array.isArray(rawMatchedAtts)
       ? (rawMatchedAtts as WireAgentAttachment[])
       : [];
-    await handleEditResendTurn(matched.seq, matched.text, matchedAttachments);
-  };
+    await handleEditResendTurnRef.current(matched.seq, matched.text, matchedAttachments);
+  }, []);
 
   const activeDownloadCount = useMemo(
     () =>
@@ -5854,18 +6237,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
 
   // 取消当前 Run（点击瞬间立即冻结前后端双层计时器，仅中止 Agent 推理与阻塞工具，不影响下载中心传输）
-  const handleCancelRun = async () => {
-    if (!activeRunId || !bridge?.agent) return;
+  const handleCancelRun = useCallback(async () => {
+    const targetRunId = activeRunIdRef.current;
+    if (!targetRunId || !bridge?.agent) return;
     if (isFixtureMode) {
       setDemoNotice(t("agent.workbench.demoCancelUnavailable"));
       return;
     }
-    const targetRunId = activeRunId;
     const frozenNow = Date.now();
     setCancellingRunFrozenAt((prev) =>
       prev[targetRunId] !== undefined ? prev : { ...prev, [targetRunId]: frozenNow }
     );
-    setLiveDelta((prev) =>
+    liveDeltaStore.setImmediate((prev) =>
       prev && prev.runId === targetRunId
         ? { ...prev, thinkingStatus: prev.thinkingStatus === "thinking" ? "done" : prev.thinkingStatus }
         : prev
@@ -5882,7 +6265,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       });
       setActionError(t("agent.workbench.cancelRunFailed"));
     }
-  };
+  }, [bridge?.agent, isFixtureMode, liveDeltaStore, t]);
 
   // 确认卡选择目录辅助函数
   const pickDirectoryForCard = async (): Promise<string | null> => {
@@ -7079,19 +7462,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
               ref={agentDropContainerRef}
               className="chat flex flex-1 flex-col h-full bg-sp-surface min-w-0 border-r border-sp-line overflow-hidden select-text"
             >
-              {/* 消息区域包装容器 (flex-1 min-h-0 relative) */}
-              <div className="relative flex-1 min-h-0">
+              {/* 消息区域包装容器 (flex flex-col flex-1 min-h-0 relative) */}
+              <div className="relative flex flex-1 flex-col min-h-0">
                 <AgentTaskProgressCard
                   classifiedItems={classifiedItems}
                   activeRunId={activeRunId}
                   compactWhenSplit={isPanelOpen}
-                  className="absolute top-3 right-5 z-20"
+                  layoutSlot="top-bar"
                 />
                 {/* 消息滚动流 */}
                 <div
                   ref={scrollContainerRef}
                   onScroll={handleScroll}
-                  className="cds-scroll-fade-y h-full overflow-y-auto sp-scroll-gutter"
+                  className="cds-scroll-fade-y flex-1 min-h-0 overflow-y-auto sp-scroll-gutter"
                 >
                 <div className="w-full max-w-[760px] mx-auto px-6 pt-6 pb-12 flex flex-col gap-4">
                   {!isRealDesktop && !isFixtureMode ? (
@@ -7381,51 +7764,38 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               <AgentMarkdownRenderer content={item.text} />
                             </div>
                           ) : (
-                            <div
+                            <MemoizedAssistantTurnRow
                               key={idx}
-                              id={`eo-stream-item-${idx}`}
-                              className="group flex flex-col w-full select-text"
-                            >
-                              <div
-                                data-testid="agent-assistant-message"
-                                className="flex-1 min-w-0 flex flex-col gap-2 text-sm leading-[1.65] text-sp-text break-words select-text"
-                              >
-                                {!turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx) && (
-                                  <AgentThinkingCard
-                                    status="done"
-                                    thinkingText={item.thinking_text}
-                                    durationMs={
-                                      item.thinking_ms ??
-                                      (lastTerminalIdxByRunId.get(item.run_id) === idx
-                                        ? (turnDurationMsByRun.get(item.run_id) ?? null)
-                                        : null)
-                                    }
-                                    showElapsedWithoutText={
-                                      lastTerminalIdxByRunId.get(item.run_id) === idx &&
-                                      !runsWithStandaloneThinkingCard.has(item.run_id)
-                                    }
-                                  />
-                                )}
-                                <AgentMarkdownRenderer content={item.text} />
-                                <AgentExportedFileResults files={exportedFilesByReplyIndex.get(idx) ?? []} />
-                                {isFinalReply && (
-                                  <AgentMessageActionBar
-                                    role="assistant"
-                                    content={item.text}
-                                    turnIndex={idx}
-                                    runId={item.run_id}
-                                    isRunning={activeRunId === item.run_id}
-                                    onRetryTurn={() => handleRetryTurn(item.run_id)}
-                                    onStopRun={() => handleCancelRun()}
-                                    usageTotal={
-                                      lastTerminalIdxByRunId.get(item.run_id) === idx
-                                        ? (usageTotalByRun.get(item.run_id) ?? null)
-                                        : null
-                                    }
-                                  />
-                                )}
-                              </div>
-                            </div>
+                              idx={idx}
+                              text={item.text}
+                              runId={item.run_id}
+                              thinkingText={item.thinking_text}
+                              showThinkingCard={
+                                !turnProcessMeta.turnHasProcessBlockByItemIdx.has(idx)
+                              }
+                              thinkingDurationMs={
+                                item.thinking_ms ??
+                                (lastTerminalIdxByRunId.get(item.run_id) === idx
+                                  ? (turnDurationMsByRun.get(item.run_id) ?? null)
+                                  : null)
+                              }
+                              showElapsedWithoutText={
+                                lastTerminalIdxByRunId.get(item.run_id) === idx &&
+                                !runsWithStandaloneThinkingCard.has(item.run_id)
+                              }
+                              exportedFiles={
+                                exportedFilesByReplyIndex.get(idx) ?? EMPTY_EXPORTED_FILES
+                              }
+                              isFinalReply={isFinalReply}
+                              isRunning={activeRunId === item.run_id}
+                              onRetryTurn={handleRetryTurn}
+                              onStopRun={handleCancelRun}
+                              usageTotal={
+                                lastTerminalIdxByRunId.get(item.run_id) === idx
+                                  ? (usageTotalByRun.get(item.run_id) ?? null)
+                                  : null
+                              }
+                            />
                           );
                         }
 
@@ -7939,15 +8309,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       }
                       };
 
-                      const hasLiveDeltaContent = Boolean(
-                        activeRunId &&
-                          liveDelta &&
-                          liveDelta.runId === activeRunId &&
-                          (liveDelta.thinkingStatus === "thinking" ||
-                            liveDelta.thinkingText.trim().length > 0 ||
-                            liveDelta.assistantText.trim().length > 0)
-                      );
-
                       return turnProcessMeta.renderItemIndices.map((idx) => {
                         if (turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) {
                           return null;
@@ -7957,23 +8318,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         }
                         const processGroup = turnProcessMeta.processGroupByFirstIdx.get(idx);
                         if (processGroup) {
-                          const liveSummaryPreview =
-                            processGroup.isActive &&
-                            !processGroup.isExpanded &&
-                            liveDelta &&
-                            liveDelta.thinkingText.trim().length > 0
-                              ? liveDelta.thinkingText
-                                  .trim()
-                                  .split(/\r?\n/)
-                                  .map((l) => l.trim())
-                                  .filter(Boolean)
-                                  .slice(-1)[0] ?? null
-                              : null;
-                          const showEmbeddedLiveDelta =
-                            processGroup.ownsActiveLiveDelta &&
-                            processGroup.isExpanded &&
-                            hasLiveDeltaContent &&
-                            liveDelta !== null;
                           const processGroupOuterWorkClock =
                             processGroup.startedAtMs &&
                             (processGroup.isActive ||
@@ -7994,6 +8338,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             <TurnWorkProcessTree
                               key={`turn-fold-wrap-${processGroup.turnKey}`}
                               turnKey={processGroup.turnKey}
+                              turnRunId={processGroup.activeTurnRunId}
+                              activeSessionId={activeSessionId}
                               isActive={processGroup.isActive}
                               isPaused={processGroup.isPaused}
                               isCancelling={processGroup.isCancelling}
@@ -8001,14 +8347,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               pauseStartedAtMs={processGroup.pauseStartedAtMs}
                               frozenAtMs={processGroup.frozenAtMs}
                               isExpanded={processGroup.isExpanded}
-                              onToggle={() =>
-                                toggleTurnExpand(processGroup.turnKey, processGroup.isExpanded)
-                              }
+                              onToggleTurn={toggleTurnExpand}
                               startedAtMs={processGroup.startedAtMs}
                               durationMs={processGroup.durationMs}
                               toolStepCount={processGroup.toolStepCount}
                               runningToolHint={processGroup.runningToolHint}
-                              liveSummaryPreview={liveSummaryPreview}
+                              liveDeltaStore={liveDeltaStore}
                               isContinuation={processGroup.isContinuation}
                             >
                               {processGroup.leadingInlineThinking && (
@@ -8038,56 +8382,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   embeddedInTurn
                                 />
                               )}
-                              {showEmbeddedLiveDelta && liveDelta && (
-                                <div
-                                  data-testid="agent-live-delta-preview"
-                                  style={{
-                                    minHeight:
-                                      liveThinkingExpanded && liveDeltaMinHeight > 0
-                                        ? `${liveDeltaMinHeight}px`
-                                        : undefined,
-                                  }}
-                                  className="flex flex-col w-full select-text"
-                                >
-                                  <div
-                                    ref={liveDeltaInnerRef}
-                                    className="flex-1 min-w-0 flex flex-col gap-1.5 select-text"
-                                  >
-                                    {!classifiedItems.some(
-                                      (it) =>
-                                        it.kind === "thinking" &&
-                                        it.run_id === liveDelta.runId &&
-                                        it.step_index === liveDelta.stepIndex
-                                    ) && (
-                                      <AgentThinkingCard
-                                        status={liveDelta.thinkingStatus}
-                                        thinkingText={liveDelta.thinkingText}
-                                        startedAtMs={
-                                          liveDelta.startedAtMs ?? activeRunStartedAtMs
-                                        }
-                                        durationMs={liveDelta.durationMs}
-                                        outerActive={processGroup.isActive}
-                                        maxDurationMs={processGroupMaxDurationMs}
-                                        outerWorkClock={processGroupOuterWorkClock}
-                                        onExpandedChange={(exp) => {
-                                          setLiveThinkingExpanded(exp);
-                                          if (!exp) setLiveDeltaMinHeight(0);
-                                        }}
-                                        embeddedInTurn
-                                        stepDetailMode={stepDetailMode}
-                                      />
-                                    )}
-                                    {liveDelta.assistantText.trim().length > 0 && (
-                                      <div className="px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text">
-                                        <AgentMarkdownRenderer
-                                          content={liveDelta.assistantText}
-                                          streaming
-                                        />
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
-                              )}
+                              {processGroup.ownsActiveLiveDelta &&
+                                processGroup.isExpanded &&
+                                activeRunId && (
+                                  <ActiveEmbeddedLiveDeltaLeaf
+                                    liveDeltaStore={liveDeltaStore}
+                                    activeRunId={activeRunId}
+                                    activeSessionId={activeSessionId}
+                                    activeRunStartedAtMs={activeRunStartedAtMs}
+                                    classifiedItems={classifiedItems}
+                                    outerActive={processGroup.isActive}
+                                    maxDurationMs={processGroupMaxDurationMs}
+                                    outerWorkClock={processGroupOuterWorkClock}
+                                    stepDetailMode={stepDetailMode}
+                                  />
+                                )}
                             </TurnWorkProcessTree>
                           );
                         }
@@ -8136,109 +8445,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     </>
                   )}
 
-                  {/* 首个工作过程树落盘前的实时流式预览（一旦该轮已有 <TurnWorkProcessTree>，所有未确认的流式思考与工具前过渡正文一律收编入树内，折叠态绝不外泄） */}
+                  {/* 首个工作过程树落盘前的实时流式预览与等待态（仅叶子组件订阅 liveDeltaStore，工作台顶层与历史轮次 0 重渲染） */}
                   {activeRunId &&
-                    !activeRunParkedForQuestion &&
-                    liveDelta &&
-                    liveDelta.runId === activeRunId &&
-                    (liveDelta.thinkingStatus === "thinking" ||
-                      liveDelta.thinkingText.trim().length > 0 ||
-                      liveDelta.assistantText.trim().length > 0) &&
-                    !turnProcessMeta.activeRunIdsWithHeader.has(liveDelta.runId) && (
-                      <div
-                        data-testid="agent-live-delta-preview"
-                        style={{
-                          minHeight:
-                            liveThinkingExpanded && liveDeltaMinHeight > 0
-                              ? `${liveDeltaMinHeight}px`
-                              : undefined,
-                        }}
-                        className="flex flex-col w-full select-text"
-                      >
-                        <div ref={liveDeltaInnerRef} className="flex-1 min-w-0 flex flex-col gap-2 select-text">
-                          {!classifiedItems.some(
-                            (it) =>
-                              it.kind === "thinking" &&
-                              it.run_id === liveDelta.runId &&
-                              it.step_index === liveDelta.stepIndex
-                          ) &&
-                            (() => {
-                              const liveRunMeta = turnProcessMeta.byRunId.get(liveDelta.runId);
-                              const liveOuterActive = liveRunMeta
-                                ? liveRunMeta.isActive
-                                : Boolean(
-                                    liveDelta.runId === activeRunId &&
-                                      !activeRunParked &&
-                                      !activeRunCancelling
-                                  );
-                              const liveOuterClock =
-                                liveRunMeta && liveRunMeta.startedAtMs
-                                  ? {
-                                      startedAtMs: liveRunMeta.startedAtMs,
-                                      pausedAccumMs: liveRunMeta.pausedAccumMs,
-                                      pauseStartedAtMs: liveRunMeta.pauseStartedAtMs,
-                                      frozenAtMs: liveRunMeta.frozenAtMs,
-                                    }
-                                  : activeRunStartedAtMs
-                                    ? {
-                                        startedAtMs: activeRunStartedAtMs,
-                                        pausedAccumMs:
-                                          parkedClockByRun[liveDelta.runId]?.pausedAccumMs ?? 0,
-                                        pauseStartedAtMs:
-                                          parkedClockByRun[liveDelta.runId]?.pauseStartedAtMs ??
-                                          null,
-                                        frozenAtMs: cancellingRunFrozenAt[liveDelta.runId] ?? null,
-                                      }
-                                    : undefined;
-                              return (
-                                <AgentThinkingCard
-                                  status={liveDelta.thinkingStatus}
-                                  thinkingText={liveDelta.thinkingText}
-                                  startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
-                                  durationMs={liveDelta.durationMs}
-                                  outerActive={liveOuterActive}
-                                  maxDurationMs={
-                                    liveRunMeta && !liveRunMeta.isActive && liveRunMeta.durationMs > 0
-                                      ? liveRunMeta.durationMs
-                                      : undefined
-                                  }
-                                  outerWorkClock={liveOuterClock}
-                                  onExpandedChange={(exp) => {
-                                    setLiveThinkingExpanded(exp);
-                                    if (!exp) setLiveDeltaMinHeight(0);
-                                  }}
-                                  embeddedInTurn={false}
-                                  stepDetailMode={stepDetailMode}
-                                />
-                              );
-                            })()}
-                          {liveDelta.assistantText.trim().length > 0 && (
-                            <AgentMarkdownRenderer content={liveDelta.assistantText} streaming />
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                  {/* 首个思考/过程事件到达前的单行思考等待态（无 EO 头像块，唯一停止入口为输入框变形停止键） */}
-                  {activeRunId &&
-                    !activeRunParked &&
-                    !activeRunCancelling &&
-                    !turnProcessMeta.activeRunIdsWithHeader.has(activeRunId) &&
-                    !(
-                      liveDelta &&
-                      liveDelta.runId === activeRunId &&
-                      (liveDelta.thinkingStatus === "thinking" ||
-                        liveDelta.thinkingText.trim().length > 0 ||
-                        liveDelta.assistantText.trim().length > 0)
-                    ) && (
-                      <div data-testid="agent-live-pending-thinking" className="w-full">
-                        <AgentThinkingCard
-                          status="thinking"
-                          startedAtMs={liveDelta?.startedAtMs ?? activeRunStartedAtMs}
-                          durationMs={null}
-                          outerActive={!activeRunParked && !activeRunCancelling}
-                        />
-                      </div>
+                    !turnProcessMeta.activeRunIdsWithHeader.has(activeRunId) && (
+                      <ActiveStandaloneLiveDeltaLeaf
+                        liveDeltaStore={liveDeltaStore}
+                        activeRunId={activeRunId}
+                        activeSessionId={activeSessionId}
+                        activeRunStartedAtMs={activeRunStartedAtMs}
+                        activeRunParked={activeRunParked}
+                        activeRunParkedForQuestion={activeRunParkedForQuestion}
+                        activeRunCancelling={activeRunCancelling}
+                        classifiedItems={classifiedItems}
+                        byRunId={turnProcessMeta.byRunId}
+                        parkedClockByRun={parkedClockByRun}
+                        cancellingRunFrozenAt={cancellingRunFrozenAt}
+                        stepDetailMode={stepDetailMode}
+                      />
                     )}
                 </div>
               </div>

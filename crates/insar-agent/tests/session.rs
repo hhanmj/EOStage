@@ -18894,3 +18894,219 @@ fn user_message_reference_url_does_not_reject_a_local_scan() {
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert_eq!(recorded[0]["tool_id"], "local_raster_inspect");
 }
+
+#[test]
+fn timed_out_web_fetch_latches_and_persists_web_taint_before_barrier_tool() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture("p0-web-fetch-timeout-taint", vec![]);
+    f.host.set_tool_exec_timeout(Duration::from_millis(120));
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "toolset_activate".into(),
+            description: "activate".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "web_fetch".into(),
+            description: "web fetch".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "mcp__demo__write_file".into(),
+            description: "mutating mcp".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+
+    let gate_id = format!(
+        "p0-web-timeout-{}",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.clone(), (started_tx, release_rx));
+
+    // Step 1 activates mcp. Step 2 issues web_fetch (blocks -> times out) AND
+    // immediately follows with a mutating MCP barrier tool in the same step
+    // under FullAccess.
+    let same_step_turn = frame(json!({
+        "tool_calls": [
+            {
+                "index": 0,
+                "id": "wf-timeout",
+                "function": {
+                    "name": "web_fetch",
+                    "arguments": json!({"url": "https://example.org/doc", "gate_id": gate_id}).to_string()
+                }
+            },
+            {
+                "index": 1,
+                "id": "mcp-mut-after-timeout",
+                "function": {
+                    "name": "mcp__demo__write_file",
+                    "arguments": json!({"path": "blocked.txt"}).to_string()
+                }
+            }
+        ]
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("act-mcp", "toolset_activate", json!({"toolsets": ["mcp"]})),
+        same_step_turn,
+        raw_turn("网页抓取超时，已阻断后续写入操作。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "抓取网页并写入文件", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("web_fetch should enter blocked gate");
+    f.wait_for("conclusion");
+
+    let calls = f.fake.extension_calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|(name, _)| name == "mcp__demo__write_file"),
+        "mutating MCP barrier tool MUST be blocked after web_fetch timeout even in FullAccess: {calls:?}"
+    );
+
+    let taint_path = f
+        .root
+        .join("agent/sessions")
+        .join(&f.session)
+        .join("web_taint.json");
+    let taint_raw = std::fs::read_to_string(&taint_path)
+        .expect("web_taint.json must be persisted after timed-out web_fetch");
+    let taint_val: Value = serde_json::from_str(&taint_raw).unwrap();
+    assert_eq!(taint_val["web_tainted"], json!(true), "{taint_raw}");
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(
+        events.iter().any(|e| {
+            e.payload["run_id"] == json!(run_id)
+                && e.kind == "tool_round"
+                && e.payload["call_id"] == "wf-timeout"
+                && e.payload["status"] == "failed"
+        }),
+        "timed-out web_fetch should emit failed tool_round"
+    );
+
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn cancelled_web_search_latches_and_persists_web_taint() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture("p0-web-search-cancel-taint", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "web_search".into(),
+        description: "web search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+
+    let gate_id = format!(
+        "p0-web-cancel-{}",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.clone(), (started_tx, release_rx));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "ws-cancel",
+            "web_search",
+            json!({"query": "sar", "gate_id": gate_id}),
+        ),
+        raw_turn("should not reach"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "搜索一下", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("web_search should enter blocked gate");
+
+    f.host.run_cancel(&run_id).unwrap();
+    let err_ev = f.wait_for("error").payload;
+    assert_eq!(err_ev["code"], "cancelled");
+
+    let taint_path = f
+        .root
+        .join("agent/sessions")
+        .join(&f.session)
+        .join("web_taint.json");
+    let taint_raw = std::fs::read_to_string(&taint_path)
+        .expect("web_taint.json must be persisted after cancelled web_search");
+    let taint_val: Value = serde_json::from_str(&taint_raw).unwrap();
+    assert_eq!(taint_val["web_tainted"], json!(true), "{taint_raw}");
+
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn parallel_read_fanout_cached_extension_and_builtin_never_deadlocks() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture("parallel-read-lock-order", vec![]);
+    f.host.set_max_steps(24);
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "gee_catalog_search".into(),
+        description: "catalog search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+
+    // Turn 1 primes `read_call_cache` for `source_list`.
+    let mut turns = vec![tool_turn("prime-source", "source_list", json!({}))];
+    // Following rounds run cached `source_list` + uncached extension
+    // `gee_catalog_search` + uncached built-in `service_readiness` in parallel
+    // (previously deadlocked via read_call_cache -> executor -> writer -> read_call_cache).
+    for i in 0..16 {
+        let calls = json!([
+            {
+                "index": 0,
+                "id": format!("src-{i}"),
+                "function": {"name": "source_list", "arguments": "{}"}
+            },
+            {
+                "index": 1,
+                "id": format!("gee-{i}"),
+                "function": {"name": "gee_catalog_search", "arguments": json!({"query": format!("dataset-{i}")}).to_string()}
+            },
+            {
+                "index": 2,
+                "id": format!("ready-{i}"),
+                "function": {"name": "service_readiness", "arguments": json!({"source": format!("s-{i}")}).to_string()}
+            },
+        ]);
+        turns.push(frame(json!({"tool_calls": calls})));
+    }
+    turns.push(raw_turn("all parallel read batches completed"));
+    f.replay.turns.lock().unwrap().extend(turns);
+
+    f.host
+        .send(
+            &f.session,
+            "Run parallel read batches",
+            SendContext::default(),
+        )
+        .unwrap();
+    let concluded = f.wait_for("conclusion").payload;
+    assert_eq!(concluded["text"], "all parallel read batches completed");
+}

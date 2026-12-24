@@ -193,6 +193,7 @@ export interface AgentTaskProgressCardProps {
   classifiedItems: readonly StreamItem[];
   activeRunId?: string | null;
   compactWhenSplit?: boolean;
+  layoutSlot?: "inline" | "top-bar";
   className?: string;
 }
 
@@ -200,6 +201,7 @@ export function AgentTaskProgressCard({
   classifiedItems,
   activeRunId,
   compactWhenSplit = false,
+  layoutSlot = "inline",
   className,
 }: AgentTaskProgressCardProps) {
   const progress = useMemo(
@@ -328,6 +330,7 @@ export function AgentTaskProgressCard({
   const clearSpringStyles = useCallback(() => {
     const outer = outerRef.current;
     const cardBody = cardBodyRef.current;
+    const pillBody = pillBodyRef.current;
     const pillOverlay = pillOverlayRef.current;
     if (outer) {
       outer.style.width = "";
@@ -336,8 +339,11 @@ export function AgentTaskProgressCard({
       outer.style.overflow = "";
       outer.style.transform = "";
     }
+    if (pillBody) {
+      pillBody.style.opacity = "";
+    }
     if (pillOverlay) {
-      pillOverlay.style.opacity = "0";
+      pillOverlay.style.opacity = "";
     }
     if (cardBody) {
       cardBody.style.opacity = "";
@@ -616,7 +622,12 @@ export function AgentTaskProgressCard({
     }
   }, [clearSpringStyles, isExpanded, isVisible, stopRaf]);
 
-  if (!progress || !isVisible) {
+  if (
+    !progress ||
+    !isVisible ||
+    progress.steps.length === 0 ||
+    progress.totalCount <= 0
+  ) {
     return null;
   }
 
@@ -664,7 +675,7 @@ export function AgentTaskProgressCard({
           data-testid={isGhost ? undefined : "agent-task-pill-icon-done"}
           viewBox="0 0 16 16"
           fill="none"
-          className="h-3.5 w-3.5 shrink-0 text-sp-status-success"
+          className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
         >
           <path
             d="M3.5 8.5L6.5 11.5L12.5 4.5"
@@ -684,24 +695,27 @@ export function AgentTaskProgressCard({
     );
   };
 
-  return (
+  const cardElement = (
     <aside
       ref={outerRef}
       data-testid={isExpanded ? "agent-task-progress-card" : "agent-task-progress-pill"}
       data-spring-card="true"
       aria-label="本轮任务进度清单"
       className={cn(
-        "relative border border-sp-line bg-sp-surface/95 text-xs text-sp-text backdrop-blur-xs dark:bg-sp-card/95",
-        renderCardView
-          ? "w-[268px] rounded-[14px] sp-solid-glass-popover"
-          : "inline-flex items-center rounded-full sp-solid-glass-card",
+        "border border-sp-line bg-sp-surface text-xs text-sp-text dark:bg-sp-card",
+        layoutSlot === "top-bar" && renderCardView
+          ? "absolute top-1.5 right-5 z-30 w-[268px] rounded-[14px] sp-solid-glass-popover"
+          : renderCardView
+            ? "relative w-[268px] rounded-[14px] sp-solid-glass-popover"
+            : "relative inline-flex items-center rounded-full sp-solid-glass-card",
         className
       )}
     >
       {!renderCardView ? (
         <div
+          key="collapsed-pill"
           ref={pillBodyRef}
-          className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap"
+          className="relative z-10 inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap"
         >
           <button
             type="button"
@@ -723,9 +737,10 @@ export function AgentTaskProgressCard({
           </button>
         </div>
       ) : (
-        <>
+        <React.Fragment key="expanded-card">
           {/* 幽灵胶囊叠化层：既提供精准无误差的胶囊目标宽高，也在展开/收拢时平滑交叉叠化，杜绝收起回弹与跳变 */}
           <div
+            key="pill-overlay"
             ref={pillOverlayRef}
             aria-hidden="true"
             className="pointer-events-none absolute top-0 right-0 inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap opacity-0"
@@ -740,7 +755,7 @@ export function AgentTaskProgressCard({
             </span>
           </div>
 
-          <div ref={cardBodyRef} className="ml-auto w-[266px] p-2.5">
+          <div key="card-body" ref={cardBodyRef} className="relative z-10 ml-auto w-[266px] p-2.5">
             {/* Header */}
             <div className="flex items-center justify-between gap-2 pb-1.5">
               <button
@@ -802,7 +817,7 @@ export function AgentTaskProgressCard({
               style={{ width: `${pct}%` }}
               className={cn(
                 "h-full rounded-full transition-[width] duration-300",
-                progress.hasFailed ? "bg-sp-status-warning" : "bg-sp-status-success"
+                progress.hasFailed ? "bg-sp-status-warning" : "bg-emerald-600 dark:bg-emerald-400"
               )}
             />
           </div>
@@ -830,7 +845,7 @@ export function AgentTaskProgressCard({
                         <svg
                           viewBox="0 0 16 16"
                           fill="none"
-                          className="h-3.5 w-3.5 text-sp-status-success"
+                          className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
                         >
                           <path
                             d="M3.5 8.5L6.5 11.5L12.5 4.5"
@@ -875,8 +890,21 @@ export function AgentTaskProgressCard({
             })}
           </div>
           </div>
-        </>
+        </React.Fragment>
       )}
     </aside>
   );
+
+  if (layoutSlot === "top-bar") {
+    return (
+      <div
+        data-testid="agent-task-progress-topbar"
+        className="relative z-20 flex min-h-[38px] shrink-0 items-center justify-end border-b border-sp-line/60 bg-sp-surface px-5 py-1.5"
+      >
+        {cardElement}
+      </div>
+    );
+  }
+
+  return cardElement;
 }

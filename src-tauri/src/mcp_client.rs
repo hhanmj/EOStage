@@ -609,23 +609,33 @@ pub fn is_connector_tool_read_only(
     if !qualified_tool_name.starts_with("mcp__") {
         return false;
     }
+    let guard = match cache().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
     for conn in connectors {
         if !conn.enabled {
             continue;
         }
-        let tools = {
-            let cached = cache().lock().ok().and_then(|g| {
-                g.get(&conn.id)
-                    .filter(|e| e.endpoint == conn.endpoint.trim())
-                    .map(|e| e.tools.clone())
-            });
-            match cached {
-                Some(t) if !t.is_empty() => t,
-                _ => probe_connector_tools(conn).tools,
-            }
+        let endpoint = conn.endpoint.trim();
+        if endpoint.is_empty() {
+            continue;
+        }
+        // Strictly cache-only and fail-closed: this predicate runs synchronously
+        // inside Tokio's async event loop and must never spawn blocking HTTP/stdio
+        // probes (`reqwest::blocking::Client` panics when dropped on a Tokio thread).
+        let Some(entry) = guard.get(&conn.id) else {
+            continue;
         };
-        if let Some(matched) = tools
-            .into_iter()
+        if entry.endpoint != endpoint
+            || entry.transport != conn.transport
+            || entry.fetched_at.elapsed() >= CACHE_TTL
+        {
+            continue;
+        }
+        if let Some(matched) = entry
+            .tools
+            .iter()
             .find(|t| t.qualified_name == qualified_tool_name)
         {
             return matched.read_only_hint;
@@ -863,5 +873,82 @@ mod tests {
         assert!(!parsed[0].read_only_hint);
         assert!(parsed[1].read_only_hint);
         assert!(!parsed[2].read_only_hint);
+    }
+
+    #[test]
+    fn is_connector_tool_read_only_is_cache_only_and_never_probes_on_tokio() {
+        let conn = CustomConnectorRecord {
+            id: "cache-only-ro-test".into(),
+            name: "Cache Only Test".into(),
+            transport: "http".into(),
+            endpoint: "http://127.0.0.1:1/unreachable-mcp".into(),
+            description: "test".into(),
+            enabled: true,
+        };
+        let tool_name = "mcp__cache_only_ro_test__safe_reader";
+        invalidate_connector_cache(Some(&conn.id));
+
+        // 1. Cache miss inside Tokio runtime: must return false without panicking or probing.
+        let miss_result = insar_agent_model::block_on(async {
+            is_connector_tool_read_only(std::slice::from_ref(&conn), tool_name)
+        });
+        assert!(!miss_result, "cache miss must fail closed to false");
+
+        // Seed a fresh cache entry with read_only_hint = true.
+        let seeded_tool = McpToolInfo {
+            name: "safe_reader".into(),
+            qualified_name: tool_name.into(),
+            description: "read only".into(),
+            input_schema: json!({"type": "object"}),
+            read_only_hint: true,
+        };
+        if let Ok(mut guard) = cache().lock() {
+            guard.insert(
+                conn.id.clone(),
+                CachedToolsEntry {
+                    endpoint: conn.endpoint.clone(),
+                    transport: "http".into(),
+                    fetched_at: Instant::now(),
+                    tools: vec![seeded_tool.clone()],
+                },
+            );
+        }
+
+        // 2. Fresh hit with matching endpoint & transport returns true.
+        assert!(insar_agent_model::block_on(async {
+            is_connector_tool_read_only(std::slice::from_ref(&conn), tool_name)
+        }));
+
+        // 3. Transport mismatch must fail closed to false.
+        let mut wrong_transport = conn.clone();
+        wrong_transport.transport = "stdio".into();
+        assert!(!insar_agent_model::block_on(async {
+            is_connector_tool_read_only(std::slice::from_ref(&wrong_transport), tool_name)
+        }));
+
+        // 4. Endpoint mismatch must fail closed to false.
+        let mut wrong_endpoint = conn.clone();
+        wrong_endpoint.endpoint = "http://127.0.0.1:2/other-mcp".into();
+        assert!(!insar_agent_model::block_on(async {
+            is_connector_tool_read_only(std::slice::from_ref(&wrong_endpoint), tool_name)
+        }));
+
+        // 5. Expired TTL must fail closed to false without spawning a probe.
+        if let Ok(mut guard) = cache().lock() {
+            guard.insert(
+                conn.id.clone(),
+                CachedToolsEntry {
+                    endpoint: conn.endpoint.clone(),
+                    transport: "http".into(),
+                    fetched_at: Instant::now() - CACHE_TTL - Duration::from_secs(1),
+                    tools: vec![seeded_tool],
+                },
+            );
+        }
+        assert!(!insar_agent_model::block_on(async {
+            is_connector_tool_read_only(std::slice::from_ref(&conn), tool_name)
+        }));
+
+        invalidate_connector_cache(Some(&conn.id));
     }
 }
