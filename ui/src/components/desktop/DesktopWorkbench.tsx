@@ -1773,11 +1773,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
   }, []);
   const clearedSourceBatchesRef = useRef<Map<string, string>>(new Map());
+  const suppressedAoiOnlyResourcesRef = useRef<Set<string>>(new Set());
   const filterVisibleSourceViews = useCallback((views: SourceView[]): SourceView[] => {
     const cleared = clearedSourceBatchesRef.current;
-    if (cleared.size === 0) return views;
+    const suppressed = suppressedAoiOnlyResourcesRef.current;
+    if (cleared.size === 0 && suppressed.size === 0) return views;
     return views.filter((view) => {
       if (!view.batch_id) return true;
+      if (suppressed.has(view.resource_id)) return false;
       const clearedKey = cleared.get(view.resource_id);
       if (!clearedKey) return true;
       return clearedKey !== `${view.batch_id}:${view.revision ?? 0}`;
@@ -3290,6 +3293,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             const savedView = outcome.view;
             if (savedView.batch_id && persistReadRevision === sourceViewReadRevisionRef.current) {
+              suppressedAoiOnlyResourcesRef.current.delete(resourceId);
               if (syncedAgentWorkbenchBatchRef.current?.resourceId === resourceId) {
                 syncedAgentWorkbenchBatchRef.current = null;
               }
@@ -3784,8 +3788,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 applyFirstBatchPage(page);
               };
               const refreshAndSettleTerminal = async (settleBatch: boolean) => {
-                if (settleBatch && syncedAgentWorkbenchBatchRef.current?.resourceId === p.resource_id) {
-                  syncedAgentWorkbenchBatchRef.current = null;
+                if (settleBatch) {
+                  suppressedAoiOnlyResourcesRef.current.delete(p.resource_id);
+                  if (syncedAgentWorkbenchBatchRef.current?.resourceId === p.resource_id) {
+                    syncedAgentWorkbenchBatchRef.current = null;
+                  }
                 }
                 const rawViews = await getSourceViews({ fresh: true });
                 if (!isCurrent() || sourceViewRevision !== sourceViewReadRevisionRef.current) return;
@@ -5350,6 +5357,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               lookDirection,
             });
             const s1Progress = await searchStart(s1Req);
+            suppressedAoiOnlyResourcesRef.current.delete("science.sentinel-1.standard.v1");
             if (syncedAgentWorkbenchBatchRef.current?.resourceId === "science.sentinel-1.standard.v1") {
               syncedAgentWorkbenchBatchRef.current = null;
             }
@@ -7262,6 +7270,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
 
         clearedSourceBatchesRef.current.delete(activeResourceId);
+        suppressedAoiOnlyResourcesRef.current.delete(activeResourceId);
         const progress = await searchStart(
           searchReq,
           bypassCache ? { bypassCache: true } : undefined,
@@ -13586,6 +13595,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       //    When a standard catalog source arrives with scenes but no batchId, freeze a real
       //    SourceView batch via recordSourceViewBatch so download/clip/select-all all work.
       if (syncedScenes.length > 0) {
+        suppressedAoiOnlyResourcesRef.current.delete(nextResourceId);
+        // Capture generation AFTER applyResourceSwitchFilters() completes so a cross-resource
+        // sync never invalidates its own recordSourceViewBatch / getBatchPage continuation,
+        // while still aborting if the user switches resources concurrently during the await.
+        const freezeRequestGeneration = sourceSwitchGenerationRef.current;
         let adoptedBatchId = resolvedBatchId;
         let adoptedRevision = resolvedBatchRevision;
         let adoptedViewFromFreeze: SourceView | null = null;
@@ -13609,7 +13623,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 .map((sc) => sceneRowToSnapshotItem(sc, freezeProvider)),
               remote_total: Math.max(resolvedBatchTotalCount, syncedScenes.length),
             });
-            if (sourceSwitchGenerationRef.current !== syncRequestGeneration) return;
+            if (sourceSwitchGenerationRef.current !== freezeRequestGeneration) return;
             if (outcome?.persisted === true && outcome.view.batch_id) {
               adoptedViewFromFreeze = outcome.view;
               adoptedBatchId = outcome.view.batch_id;
@@ -13621,7 +13635,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   0,
                   RESULT_PAGE_SIZE
                 );
-                if (sourceSwitchGenerationRef.current !== syncRequestGeneration) return;
+                if (sourceSwitchGenerationRef.current !== freezeRequestGeneration) return;
               } catch {
                 // Fall back to synthesized page from syncedScenes + frozen batch metadata.
               }
@@ -13679,7 +13693,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
         }
       } else {
-        syncedAgentWorkbenchBatchRef.current = null;
+        // AOI-only sync: suppress stale SourceView auto-rehydration for nextResourceId
+        // across both the source auto-load effect and route-entry source_views refreshes
+        // until the user explicitly searches again or adopts a non-empty batch.
+        const staleView = sourceViewsRef.current.find((v) => v.resource_id === nextResourceId);
+        if (staleView?.batch_id) {
+          clearedSourceBatchesRef.current.set(
+            nextResourceId,
+            `${staleView.batch_id}:${staleView.revision ?? 0}`,
+          );
+        }
+        suppressedAoiOnlyResourcesRef.current.add(nextResourceId);
+        const remainingViews = sourceViewsRef.current.filter(
+          (v) => v.resource_id !== nextResourceId
+        );
+        sourceViewsRef.current = remainingViews;
+        setSourceViews(remainingViews);
+        if (syncedAgentWorkbenchBatchRef.current?.resourceId === nextResourceId) {
+          syncedAgentWorkbenchBatchRef.current = null;
+        }
         beginResultTransition();
         setSourceViewLoading(false);
       }
