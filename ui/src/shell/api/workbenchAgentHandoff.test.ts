@@ -517,4 +517,38 @@ test("normalizeReverseSyncResourceId covers contract logical datasets, OPEN_GEOD
     normalizeReverseSyncResourceId("unknown.future.alias.v9", []),
     null
   );
+
+  // NISAR S-band scenes without logical_dataset metadata must still infer S-band (never L-band).
+  const sBandIdOnly = makeScene(12, {
+    scene_id: "NISAR_S1_PR_RSLC_004_099_A_011_4005_DHDH_A_20260201T000000",
+    platform: "NISAR",
+  });
+  const sBandPlatformOnly = makeScene(13, {
+    scene_id: "GRANULE_001_20260201",
+    platform: "NISAR-S",
+  });
+  const sBandBarePrefix = makeScene(14, {
+    scene_id: "NISAR_S_PR_RSLC_001_20260201",
+    platform: "NISAR",
+  });
+  const sBandTextOnly = makeScene(15, {
+    scene_id: "NISAR_001_S-BAND_RSLC_20260201",
+    platform: "NISAR",
+  });
+  assert.equal(
+    normalizeReverseSyncResourceId("bhoonidhi", [sBandIdOnly]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("isro.nrsc.bhoonidhi", [sBandPlatformOnly]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("bhoonidhi", [sBandBarePrefix]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
+  assert.equal(
+    normalizeReverseSyncResourceId("bhoonidhi", [sBandTextOnly]),
+    "science.nisar.s.ssar.rslc.v1"
+  );
 });

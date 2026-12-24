@@ -878,7 +878,12 @@ function inferWorkbenchResourceIdFromScenes(scenes: readonly SceneRow[]): string
     ]
       .join(" ")
       .toUpperCase();
-    if (combinedUpper.includes("NISAR_S_") || (combinedUpper.includes("NISAR") && combinedUpper.includes("SSAR"))) {
+    if (
+      /(?:^|[^A-Z0-9])NISAR_S\d?_/.test(combinedUpper) ||
+      /(?:^|[^A-Z0-9])NISAR[-_\s]S(?:[^A-Z0-9]|$)/.test(combinedUpper) ||
+      (combinedUpper.includes("NISAR") && /(?:^|[^A-Z0-9])S[-_\s]?BAND(?:[^A-Z0-9]|$)/.test(combinedUpper)) ||
+      (combinedUpper.includes("NISAR") && combinedUpper.includes("SSAR"))
+    ) {
       return "science.nisar.s.ssar.rslc.v1";
     }
     if (isNisarSceneRow(s)) {
