@@ -23,6 +23,13 @@ pub const MAX_POLYGONAL_TOTAL_COORDS: usize = 4_096;
 /// Matches the reviewed native administrative Provider response ceiling. This
 /// is a transport/memory safety bound, not a polygon/ring product restriction.
 pub const MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded authoritative geometry ceilings protecting sweep-line topology checks
+/// against sub-8 MiB vertex/ring/polygon bombs while accommodating large real
+/// administrative boundaries (prefectures, provinces, and complex coastlines).
+pub const MAX_AUTHORITATIVE_POLYGONS: usize = 2_048;
+pub const MAX_AUTHORITATIVE_RINGS: usize = 4_096;
+pub const MAX_AUTHORITATIVE_TOTAL_COORDS: usize = 65_536;
+const MAX_AUTHORITATIVE_SWEEP_INTERSECTIONS: usize = 500_000;
 // These ceilings bound only derived longitude-domain topology work. They never
 // reject or rewrite admitted exact AOI geometry.
 const MAX_PROJECTED_TOPOLOGY_WORK: u64 = 250_000;
@@ -69,13 +76,127 @@ pub struct ValidatedAuthoritativePolygonalGeometry {
     pub bbox: [f64; 4],
 }
 
+enum AuthoritativeJsonLimit {
+    Within,
+    Exceeded,
+    Malformed,
+}
+
+enum AlreadyCanonicalResult {
+    Valid(ValidatedAuthoritativePolygonalGeometry),
+    InvalidOrNonCanonical,
+    ExceededBudget,
+}
+
+enum SweepOutcome {
+    Clean(HashMap<(u64, u64), HashSet<LocalRingVisit>>),
+    Invalid,
+    ExceededBudget,
+}
+
+enum AuthoritativeTopologyOutcome {
+    Valid,
+    Invalid,
+    ExceededBudget,
+}
+
+fn check_authoritative_json_limits(value: &Map<String, Value>) -> AuthoritativeJsonLimit {
+    let Some(coordinates) = value.get("coordinates").and_then(Value::as_array) else {
+        return AuthoritativeJsonLimit::Malformed;
+    };
+    let mut ring_count = 0usize;
+    let mut coord_count = 0usize;
+    let mut count_rings = |rings: &[Value]| -> AuthoritativeJsonLimit {
+        let Some(next_rings) = ring_count.checked_add(rings.len()) else {
+            return AuthoritativeJsonLimit::Exceeded;
+        };
+        if next_rings > MAX_AUTHORITATIVE_RINGS {
+            return AuthoritativeJsonLimit::Exceeded;
+        }
+        ring_count = next_rings;
+        for ring in rings {
+            let Some(positions) = ring.as_array() else {
+                return AuthoritativeJsonLimit::Malformed;
+            };
+            let Some(next_coords) = coord_count.checked_add(positions.len()) else {
+                return AuthoritativeJsonLimit::Exceeded;
+            };
+            if next_coords > MAX_AUTHORITATIVE_TOTAL_COORDS {
+                return AuthoritativeJsonLimit::Exceeded;
+            }
+            coord_count = next_coords;
+        }
+        AuthoritativeJsonLimit::Within
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("Polygon") => count_rings(coordinates),
+        Some("MultiPolygon") => {
+            if coordinates.len() > MAX_AUTHORITATIVE_POLYGONS {
+                return AuthoritativeJsonLimit::Exceeded;
+            }
+            for polygon in coordinates {
+                let Some(rings) = polygon.as_array() else {
+                    return AuthoritativeJsonLimit::Malformed;
+                };
+                match count_rings(rings) {
+                    AuthoritativeJsonLimit::Within => {}
+                    other => return other,
+                }
+            }
+            AuthoritativeJsonLimit::Within
+        }
+        _ => AuthoritativeJsonLimit::Malformed,
+    }
+}
+
+fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn normalize_ring_signed_zero(ring: LineString<f64>) -> LineString<f64> {
+    LineString(
+        ring.0
+            .into_iter()
+            .map(|coord| Coord {
+                x: normalize_zero(coord.x),
+                y: normalize_zero(coord.y),
+            })
+            .collect(),
+    )
+}
+
+fn normalize_multipolygon_signed_zero(geometry: MultiPolygon<f64>) -> MultiPolygon<f64> {
+    MultiPolygon(
+        geometry
+            .0
+            .into_iter()
+            .map(|polygon| {
+                let (exterior, interiors) = polygon.into_inner();
+                Polygon::new(
+                    normalize_ring_signed_zero(exterior),
+                    interiors
+                        .into_iter()
+                        .map(normalize_ring_signed_zero)
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
 /// Validates a full, already-authoritative Polygon/MultiPolygon without applying
-/// the smaller ASF projection limits. Clean geometries at any vertex count
-/// within the payload byte cap pass via the exact O((n + k) log n) sweep-line
-/// validator preserving exact vertex bits and geometry-derived bbox (zero
-/// Boolean-union fixed-point quantization drift across provider -> store -> AOI);
-/// only non-canonical inputs fall through to a Boolean union whose changed area
-/// fails closed rather than silently repairing an authority.
+/// the smaller ASF projection limits. Clean geometries within the authoritative
+/// byte, count, and sweep-intersection bounds pass via the exact O((n + k) log n)
+/// sweep-line validator preserving exact vertex bits, geometry-derived bbox, and
+/// strict 2D `{"type", "coordinates"}` output (zero Boolean-union fixed-point
+/// quantization drift across provider -> store -> AOI). Non-canonical inputs
+/// within budget fall through to a Boolean union whose changed area fails closed
+/// rather than silently repairing an authority; over-budget inputs fail closed
+/// immediately without attempting Boolean union.
 pub fn validated_authoritative_polygonal_geojson(
     value: &Map<String, Value>,
 ) -> Option<ValidatedAuthoritativePolygonalGeometry> {
@@ -83,15 +204,26 @@ pub fn validated_authoritative_polygonal_geojson(
     if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
         return None;
     }
+    if !matches!(
+        check_authoritative_json_limits(value),
+        AuthoritativeJsonLimit::Within
+    ) {
+        return None;
+    }
+    let prefer_multi = value.get("type").and_then(Value::as_str) == Some("MultiPolygon");
     if let Some(geometry) = validated_polygonal_geojson(value) {
+        let bbox = geometry_bbox(&geometry)?;
+        let geojson = polygonal_geojson_map(&geometry, prefer_multi)?;
         return Some(ValidatedAuthoritativePolygonalGeometry {
-            bbox: geometry_bbox(&geometry)?,
             geometry,
-            geojson: value.clone(),
+            geojson,
+            bbox,
         });
     }
-    if let Some(already_canonical) = validated_already_canonical_polygonal_inner(value) {
-        return Some(already_canonical);
+    match validated_already_canonical_polygonal_inner(value) {
+        AlreadyCanonicalResult::Valid(validated) => return Some(validated),
+        AlreadyCanonicalResult::ExceededBudget => return None,
+        AlreadyCanonicalResult::InvalidOrNonCanonical => {}
     }
     canonical_authoritative_polygonal_geojson(value, false)
 }
@@ -100,10 +232,10 @@ pub fn validated_authoritative_polygonal_geojson(
 /// Polygon/MultiPolygon geometries (e.g., post-transform provider output or
 /// SQLite boundary cache hits). Rejects malformed GeoJSON, non-finite or
 /// out-of-range coordinates, unclosed/zero-edge rings, zero-area polygons,
-/// oversized payloads, intra-ring self-intersections, inter-ring crossings,
-/// invalid hole containment, and overlapping polygon components at ALL vertex
-/// counts via scalable O((n + k) log n) sweep-line topology validation (without
-/// re-running an expensive Boolean union).
+/// oversized payloads/counts, sweep-intersection bombs, intra-ring
+/// self-intersections, inter-ring crossings, invalid hole containment, and
+/// overlapping polygon components via bounded O((n + k) log n) sweep-line
+/// topology validation (without re-running an expensive Boolean union).
 pub fn validated_already_canonical_polygonal_geojson(
     value: &Map<String, Value>,
 ) -> Option<ValidatedAuthoritativePolygonalGeometry> {
@@ -111,27 +243,52 @@ pub fn validated_already_canonical_polygonal_geojson(
     if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
         return None;
     }
-    validated_already_canonical_polygonal_inner(value)
+    if !matches!(
+        check_authoritative_json_limits(value),
+        AuthoritativeJsonLimit::Within
+    ) {
+        return None;
+    }
+    match validated_already_canonical_polygonal_inner(value) {
+        AlreadyCanonicalResult::Valid(validated) => Some(validated),
+        AlreadyCanonicalResult::InvalidOrNonCanonical | AlreadyCanonicalResult::ExceededBudget => {
+            None
+        }
+    }
 }
 
 fn validated_already_canonical_polygonal_inner(
     value: &Map<String, Value>,
-) -> Option<ValidatedAuthoritativePolygonalGeometry> {
-    let geometry = parse_polygonal(value)?;
+) -> AlreadyCanonicalResult {
+    let prefer_multi = value.get("type").and_then(Value::as_str) == Some("MultiPolygon");
+    let Some(geometry) = parse_polygonal(value) else {
+        return AlreadyCanonicalResult::InvalidOrNonCanonical;
+    };
     if !structurally_valid_authoritative_geometry(&geometry) {
-        return None;
+        return AlreadyCanonicalResult::InvalidOrNonCanonical;
     }
-    if !valid_authoritative_multipolygon(&geometry) {
-        return None;
+    match valid_authoritative_multipolygon(&geometry) {
+        AuthoritativeTopologyOutcome::Valid => {}
+        AuthoritativeTopologyOutcome::Invalid => {
+            return AlreadyCanonicalResult::InvalidOrNonCanonical;
+        }
+        AuthoritativeTopologyOutcome::ExceededBudget => {
+            return AlreadyCanonicalResult::ExceededBudget;
+        }
     }
     let area = geometry.unsigned_area();
     if !area.is_finite() || area <= 0.0 {
-        return None;
+        return AlreadyCanonicalResult::InvalidOrNonCanonical;
     }
-    let bbox = geometry_bbox(&geometry)?;
-    Some(ValidatedAuthoritativePolygonalGeometry {
+    let Some(bbox) = geometry_bbox(&geometry) else {
+        return AlreadyCanonicalResult::InvalidOrNonCanonical;
+    };
+    let Some(geojson) = polygonal_geojson_map(&geometry, prefer_multi) else {
+        return AlreadyCanonicalResult::InvalidOrNonCanonical;
+    };
+    AlreadyCanonicalResult::Valid(ValidatedAuthoritativePolygonalGeometry {
         geometry,
-        geojson: value.clone(),
+        geojson,
         bbox,
     })
 }
@@ -329,6 +486,7 @@ pub fn validated_polygonal_geojson(value: &Map<String, Value>) -> Option<MultiPo
         Geometry::MultiPolygon(polygons) => polygons,
         _ => return None,
     };
+    let geometry = normalize_multipolygon_signed_zero(geometry);
     valid_multipolygon(&geometry).then_some(geometry)
 }
 
@@ -366,6 +524,12 @@ fn canonical_authoritative_polygonal_geojson(
 ) -> Option<ValidatedAuthoritativePolygonalGeometry> {
     let serialized = serde_json::to_vec(&Value::Object(value.clone())).ok()?;
     if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
+        return None;
+    }
+    if !matches!(
+        check_authoritative_json_limits(value),
+        AuthoritativeJsonLimit::Within
+    ) {
         return None;
     }
     let prefer_multi = value.get("type").and_then(Value::as_str) == Some("MultiPolygon");
@@ -407,11 +571,12 @@ fn canonical_authoritative_polygonal_geojson(
 fn parse_polygonal(value: &Map<String, Value>) -> Option<MultiPolygon<f64>> {
     let geometry = GeoJsonGeometry::from_json_value(Value::Object(value.clone())).ok()?;
     let geometry = Geometry::try_from(geometry.value).ok()?;
-    match geometry {
-        Geometry::Polygon(polygon) => Some(MultiPolygon(vec![polygon])),
-        Geometry::MultiPolygon(polygons) => Some(polygons),
-        _ => None,
-    }
+    let geometry = match geometry {
+        Geometry::Polygon(polygon) => MultiPolygon(vec![polygon]),
+        Geometry::MultiPolygon(polygons) => polygons,
+        _ => return None,
+    };
+    Some(normalize_multipolygon_signed_zero(geometry))
 }
 
 fn structurally_valid_authoritative_polygon(polygon: &Polygon<f64>) -> bool {
@@ -470,7 +635,10 @@ fn valid_authoritative_union_component(polygon: &Polygon<f64>) -> bool {
         return false;
     }
 
-    if rings_pass_intersection_sweep(std::slice::from_ref(polygon), false).is_none() {
+    if !matches!(
+        rings_pass_intersection_sweep(std::slice::from_ref(polygon), false),
+        SweepOutcome::Clean(_)
+    ) {
         return false;
     }
 
@@ -539,14 +707,20 @@ fn valid_authoritative_polygon_areas(polygon: &Polygon<f64>) -> bool {
 /// Bentley-Ottmann intersection sweep, O(k log k) exact local interior-sector
 /// validation around every shared contact point, and an O(n log n) sweep-line
 /// containment-tree check.
-fn valid_authoritative_multipolygon(geometry: &MultiPolygon<f64>) -> bool {
+fn valid_authoritative_multipolygon(geometry: &MultiPolygon<f64>) -> AuthoritativeTopologyOutcome {
     if geometry.0.is_empty() || !geometry.0.iter().all(valid_authoritative_polygon_areas) {
-        return false;
+        return AuthoritativeTopologyOutcome::Invalid;
     }
-    let Some(contacts) = rings_pass_intersection_sweep(&geometry.0, true) else {
-        return false;
+    let contacts = match rings_pass_intersection_sweep(&geometry.0, true) {
+        SweepOutcome::Clean(contacts) => contacts,
+        SweepOutcome::Invalid => return AuthoritativeTopologyOutcome::Invalid,
+        SweepOutcome::ExceededBudget => return AuthoritativeTopologyOutcome::ExceededBudget,
     };
-    authoritative_topology_is_valid(&geometry.0, &contacts)
+    if authoritative_topology_is_valid(&geometry.0, &contacts) {
+        AuthoritativeTopologyOutcome::Valid
+    } else {
+        AuthoritativeTopologyOutcome::Invalid
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -587,7 +761,7 @@ fn local_visit_for_edge(edge: &AuthoritativeRingEdge, point: Coord<f64>) -> Loca
 fn rings_pass_intersection_sweep(
     polygons: &[Polygon<f64>],
     allow_intra_polygon_vertex_touch: bool,
-) -> Option<HashMap<(u64, u64), HashSet<LocalRingVisit>>> {
+) -> SweepOutcome {
     let mut ring_id = 0usize;
     let total_edges: usize = polygons
         .iter()
@@ -616,16 +790,21 @@ fn rings_pass_intersection_sweep(
     }
 
     let mut contacts: HashMap<(u64, u64), HashSet<LocalRingVisit>> = HashMap::new();
-    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut intersection_count = 0usize;
         for (first, second, intersection) in Intersections::from_iter(edges) {
+            intersection_count += 1;
+            if intersection_count > MAX_AUTHORITATIVE_SWEEP_INTERSECTIONS {
+                return SweepOutcome::ExceededBudget;
+            }
             if first.ring_id == second.ring_id {
                 if first.edge_count != second.edge_count {
-                    return false;
+                    return SweepOutcome::Invalid;
                 }
                 let first_before_second = (first.edge_id + 1) % first.edge_count == second.edge_id;
                 let second_before_first = (second.edge_id + 1) % second.edge_count == first.edge_id;
                 if !first_before_second && !second_before_first {
-                    return false;
+                    return SweepOutcome::Invalid;
                 }
                 let shared = if first_before_second {
                     first.line.end
@@ -639,10 +818,10 @@ fn rings_pass_intersection_sweep(
                         is_proper: false
                     } if point == shared
                 ) {
-                    return false;
+                    return SweepOutcome::Invalid;
                 }
             } else if !allow_intra_polygon_vertex_touch && first.polygon_id == second.polygon_id {
-                return false;
+                return SweepOutcome::Invalid;
             } else {
                 match intersection {
                     LineIntersection::SinglePoint {
@@ -653,15 +832,14 @@ fn rings_pass_intersection_sweep(
                         visits.insert(local_visit_for_edge(&first, point));
                         visits.insert(local_visit_for_edge(&second, point));
                     }
-                    _ => return false,
+                    _ => return SweepOutcome::Invalid,
                 }
             }
         }
-        true
-    }))
-    .unwrap_or(false);
+        SweepOutcome::Clean(contacts)
+    }));
 
-    ok.then_some(contacts)
+    outcome.unwrap_or(SweepOutcome::Invalid)
 }
 
 #[derive(Clone, Debug)]
@@ -1018,7 +1196,10 @@ impl Ord for ActiveContainmentEdge {
 }
 
 fn coord_key(coord: Coord<f64>) -> (u64, u64) {
-    (coord.x.to_bits(), coord.y.to_bits())
+    (
+        normalize_zero(coord.x).to_bits(),
+        normalize_zero(coord.y).to_bits(),
+    )
 }
 
 /// Checks OGC Simple Features interior connectivity for every polygon by
