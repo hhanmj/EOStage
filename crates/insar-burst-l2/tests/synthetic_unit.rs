@@ -3313,7 +3313,7 @@ fn hyp3_compat_stem_and_pair_export_match_mintpy_prep_hyp3() {
     };
     let (m_meta, s_meta) = make_synthetic_pair_meta(35.0, 0.0, 64, 64);
     let m_orbit = m_meta.build_orbit_interpolator().expect("orbit");
-    let stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "xiongba_seed");
+    let stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "xiongba_seed").expect("stem");
     assert_eq!(stem.len(), 60, "unexpected stem length for {stem}");
     assert!(
         stem.contains("_VVP012_INT40_G_ueF_") || stem.contains("_HHP012_INT40_G_ueF_"),
@@ -3405,14 +3405,66 @@ fn hyp3_compat_export_preserves_truthful_polarization_and_mode() {
     use insar_s1_safe::types::Polarization;
 
     let (mut m_meta, mut s_meta) = make_synthetic_pair_meta(25.0, 0.0, 64, 64);
-    m_meta.polarization = Polarization::VH;
-    s_meta.polarization = Polarization::VH;
-    let vh_stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "vh_seed");
-    assert!(vh_stem.contains("_VHP012_INT40_G_ueF_"), "stem={vh_stem}");
+    // Cross-pol VH / HV must fail closed because MintPy 1.6.4 prep_hyp3 accepts VV/HH only.
+    for cross in [Polarization::VH, Polarization::HV] {
+        m_meta.polarization = cross;
+        s_meta.polarization = cross;
+        let err = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "xpol_seed").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("VV/HH") && msg.contains("prep_hyp3"),
+            "err={msg}"
+        );
+        let m_orbit = m_meta.build_orbit_interpolator().expect("orbit");
+        let geo_dummy = GeocodedProduct {
+            width: 2,
+            height: 2,
+            west_deg: 98.25,
+            south_deg: 31.298,
+            east_deg: 98.252,
+            north_deg: 31.3,
+            resolution_deg: 0.001,
+            los_displacement_mm: vec![0.0; 4],
+            unwrapped_phase: vec![0.0; 4],
+            wrapped_phase: vec![0.0; 4],
+            coherence: vec![0.9; 4],
+            conn_comp: Some(vec![1; 4]),
+            dem_hae_m: Some(vec![3500.0; 4]),
+            lv_theta_rad: Some(vec![0.8; 4]),
+            lv_phi_rad: Some(vec![0.0; 4]),
+            valid_pixel_ratio: 1.0,
+            dem_fallback_ratio: 0.0,
+        };
+        let export_dir = make_temp_dir("mintpy_xpol_reject");
+        let export_err = write_mintpy_hyp3_compat_pair(
+            &export_dir,
+            "S1AA_20201011T232122_20201104T232122_VHP012_INT40_G_ueF_1234",
+            &geo_dummy,
+            &MintpyPairMetadata {
+                master_meta: &m_meta,
+                master_orbit: &m_orbit,
+                secondary_meta: &s_meta,
+                perp_baseline_m: 25.0,
+                multilook_range: 10,
+                multilook_azimuth: 2,
+                unwrap_method_label: "rust_costantini_mcf",
+            },
+        )
+        .unwrap_err();
+        assert!(export_err.to_string().contains("VV/HH"));
+        let _ = std::fs::remove_dir_all(&export_dir);
+    }
 
+    // Co-pol VV -> VVP + 1SDV.
+    m_meta.polarization = Polarization::VV;
+    s_meta.polarization = Polarization::VV;
+    let vv_stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "vv_seed").expect("vv stem");
+    assert!(vv_stem.contains("_VVP012_INT40_G_ueF_"), "stem={vv_stem}");
+
+    // Co-pol HH -> HHP + 1SDH.
     m_meta.polarization = Polarization::HH;
     s_meta.polarization = Polarization::HH;
-    let hh_stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "hh_seed");
+    let hh_stem = format_hyp3_compat_stem(&m_meta, &s_meta, 12.0, "hh_seed").expect("hh stem");
     assert!(hh_stem.contains("_HHP012_INT40_G_ueF_"), "stem={hh_stem}");
     let dir = make_temp_dir("mintpy_pol_hh");
     let m_orbit = m_meta.build_orbit_interpolator().expect("orbit");
@@ -3453,5 +3505,22 @@ fn hyp3_compat_export_preserves_truthful_polarization_and_mode() {
     .expect("export HH pair");
     let txt = std::fs::read_to_string(dir.join(format!("{hh_stem}.txt"))).expect("read txt");
     assert!(txt.contains("_IW_SLC__1SDH_"), "expected 1SDH in:\n{txt}");
+
+    // Forged _VHP stem must also be rejected even when metadata polarization is co-pol.
+    assert!(write_mintpy_hyp3_compat_pair(
+        &dir,
+        "S1AA_20201011T232122_20201104T232122_VHP012_INT40_G_ueF_1234",
+        &geo,
+        &MintpyPairMetadata {
+            master_meta: &m_meta,
+            master_orbit: &m_orbit,
+            secondary_meta: &s_meta,
+            perp_baseline_m: 25.0,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            unwrap_method_label: "rust_costantini_mcf",
+        },
+    )
+    .is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

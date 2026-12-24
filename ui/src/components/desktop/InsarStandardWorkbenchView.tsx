@@ -199,8 +199,16 @@ export function InsarStandardWorkbenchView({
   const [burstRunningByProject, setBurstRunningByProject] = useState<Record<string, boolean>>({});
   const [burstLogsByProject, setBurstLogsByProject] = useState<Record<string, string[]>>({});
   const activeProjectIdRef = useRef<string | null>(null);
-  const sbasPreflightGenRef = useRef(0);
+  const sbasPreflightReqIdByProjectRef = useRef<Record<string, number>>({});
+  const sbasPreflightGenByProjectRef = useRef<Record<string, number>>({});
   const lastHydratedKeyRef = useRef<string | null>(null);
+
+  const invalidateSbasPreflight = useCallback((projectId: string) => {
+    sbasPreflightGenByProjectRef.current[projectId] =
+      (sbasPreflightGenByProjectRef.current[projectId] ?? 0) + 1;
+    setSbasPreflightResultByProject((prev) => ({ ...prev, [projectId]: null }));
+    setSbasPreflightErrorByProject((prev) => ({ ...prev, [projectId]: null }));
+  }, []);
 
   const canCallProjectApi = isTauriDesktopHost() || hasInsarProjectTestAdapterForTests();
 
@@ -422,8 +430,7 @@ export function InsarStandardWorkbenchView({
         key === "multilook_range" ||
         key === "multilook_azimuth"
       ) {
-        sbasPreflightGenRef.current += 1;
-        setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+        invalidateSbasPreflight(targetProjectId);
       }
       try {
         const next = await updateInsarProjectRecipe({
@@ -435,21 +442,23 @@ export function InsarStandardWorkbenchView({
         // Locked parameter rejections keep state truthful.
       }
     },
-    [applyInspection, canCallProjectApi, inspection],
+    [applyInspection, canCallProjectApi, inspection, invalidateSbasPreflight],
   );
 
   const handleResetSopDefaults = useCallback(async () => {
     if (!canCallProjectApi || !inspection) return;
+    const targetProjectId = inspection.manifest.project_id;
+    invalidateSbasPreflight(targetProjectId);
     try {
       const next = await updateInsarProjectRecipe({
-        project_id: inspection.manifest.project_id,
+        project_id: targetProjectId,
         param_overrides: {},
       });
       applyInspection(next);
     } catch {
       // Preserve previous overrides on failure.
     }
-  }, [applyInspection, canCallProjectApi, inspection]);
+  }, [applyInspection, canCallProjectApi, inspection, invalidateSbasPreflight]);
 
   const handleBindStack = useCallback(
     async (manifestId: string | null) => {
@@ -846,8 +855,7 @@ export function InsarStandardWorkbenchView({
     async (inputs: LocalSbasStackInputs) => {
       if (!canCallProjectApi || !inspection) return;
       const targetProjectId = inspection.manifest.project_id;
-      sbasPreflightGenRef.current += 1;
-      setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      invalidateSbasPreflight(targetProjectId);
       try {
         const next = await updateInsarProjectRecipe({
           project_id: targetProjectId,
@@ -863,14 +871,16 @@ export function InsarStandardWorkbenchView({
         });
       }
     },
-    [applyInspection, canCallProjectApi, inspection],
+    [applyInspection, canCallProjectApi, inspection, invalidateSbasPreflight],
   );
 
   const handlePreflightLocalSbas = useCallback(
     async (inputs: LocalSbasStackInputs) => {
       if (!canCallProjectApi || !inspection) return;
       const targetProjectId = inspection.manifest.project_id;
-      const gen = ++sbasPreflightGenRef.current;
+      const myReqId = (sbasPreflightReqIdByProjectRef.current[targetProjectId] ?? 0) + 1;
+      sbasPreflightReqIdByProjectRef.current[targetProjectId] = myReqId;
+      const myGen = sbasPreflightGenByProjectRef.current[targetProjectId] ?? 0;
       const ep = inspection.effective_params;
       setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
@@ -896,7 +906,8 @@ export function InsarStandardWorkbenchView({
         });
         if (
           activeProjectIdRef.current !== targetProjectId ||
-          sbasPreflightGenRef.current !== gen
+          (sbasPreflightGenByProjectRef.current[targetProjectId] ?? 0) !== myGen ||
+          sbasPreflightReqIdByProjectRef.current[targetProjectId] !== myReqId
         ) {
           return;
         }
@@ -906,7 +917,8 @@ export function InsarStandardWorkbenchView({
       } catch (err) {
         if (
           activeProjectIdRef.current !== targetProjectId ||
-          sbasPreflightGenRef.current !== gen
+          (sbasPreflightGenByProjectRef.current[targetProjectId] ?? 0) !== myGen ||
+          sbasPreflightReqIdByProjectRef.current[targetProjectId] !== myReqId
         ) {
           return;
         }
@@ -914,7 +926,7 @@ export function InsarStandardWorkbenchView({
         setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
         emitTopToast({ tone: "danger", text: msg });
       } finally {
-        if (sbasPreflightGenRef.current === gen) {
+        if (sbasPreflightReqIdByProjectRef.current[targetProjectId] === myReqId) {
           setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
         }
       }

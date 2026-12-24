@@ -26,7 +26,7 @@ use crate::insar_project::{
     resolve_canonical_project_root, update_project_recipe, BurstPairInputPaths,
     InsarProjectRuntimeState, InsarProjectUpdateRecipeRequest, LocalBurstRunSignature,
     LocalSbasEpochInput, LocalSbasStackSignature, L2_RUN_SIGNATURE_FILENAME,
-    L2_SBAS_SIGNATURE_FILENAME,
+    L2_SBAS_SIGNATURE_FILENAME, L2_SBAS_SIGNATURE_SCHEMA_VERSION,
 };
 
 pub const L2_BURST_PROGRESS_EVENT: &str = "insar:l2-burst-progress";
@@ -936,7 +936,7 @@ fn build_sbas_engine_request(
     }
 
     let sig = LocalSbasStackSignature {
-        schema_version: insar_burst_l2::SBAS_STACK_SCHEMA_VERSION,
+        schema_version: L2_SBAS_SIGNATURE_SCHEMA_VERSION,
         epochs: sig_epochs,
         dem_path: dem_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         max_temporal_baseline_days: max_dt,
@@ -1107,10 +1107,13 @@ pub fn run_local_sbas_stack(
         req.project_id.as_deref(),
         req.root_dir.as_deref(),
     )?;
-    // Validate inputs & preflight BEFORE creating any output directories.
+    // Validate inputs & run full preflight (incl. canonical TIFF dedup, polarization, dimensions,
+    // DEM overlap, and graph connectivity) BEFORE claiming or creating any output directories.
     let preview_out_dir =
         resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", false)?;
     let (engine_req, sig) = build_sbas_engine_request(req, preview_out_dir)?;
+    engine_preflight_sbas(&engine_req)
+        .map_err(|e| shell_err("INSAR_L2_PREFLIGHT_FAILED", &e.to_string()))?;
 
     let cancel_flag = try_claim_sbas_run(&project_id)?;
     let _guard = CancelGuard {
@@ -1457,6 +1460,49 @@ mod tests {
         assert!(
             validate_input_file_path("master_tiff", &via_sym_ancestor.to_string_lossy()).is_err()
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn engine_preflight_rejects_duplicate_canonical_tiff_without_creating_output_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_l2_dup_tiff_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let tiff = base.join("burst.tiff");
+        let xml = base.join("burst.xml");
+        fs::write(&tiff, b"placeholder").unwrap();
+        fs::write(&xml, b"<product/>").unwrap();
+        let out = base.join("should_not_exist");
+        let req = EngineSbasRequest {
+            epochs: vec![
+                LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: tiff.clone(),
+                    xml_path: xml.clone(),
+                    eof_path: None,
+                    burst_selector: None,
+                },
+                LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: tiff,
+                    xml_path: xml,
+                    eof_path: None,
+                    burst_selector: None,
+                },
+            ],
+            dem_path: None,
+            output_dir: out.clone(),
+            network: LocalStackNetworkConfig::default(),
+        };
+        let err = engine_preflight_sbas(&req).unwrap_err();
+        assert!(err.to_string().contains("duplicate epoch TIFF path"));
+        assert!(!out.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

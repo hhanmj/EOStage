@@ -2965,3 +2965,221 @@ test("SOP-02 local SBAS workbench renders executable nodes, epoch editor, baseli
     );
   });
 });
+
+test("R2-3 & R2-7: SBAS preflight clears busy state when invalidated mid-flight and clears cache on Reset SOP Defaults", async () => {
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  let manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_sbas_r23",
+    name: "Xiongba SBAS R2-3",
+    root_dir: "/tmp/proj_sbas_r23",
+    created_at: "2026-12-24T00:00:00Z",
+    updated_at: "2026-12-24T00:00:00Z",
+    active_recipe_id: "sop_02_local_sbas",
+    active_l2_engine: "rust_local",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    local_sbas_inputs: {
+      epochs: [
+        { date: "20201011", tiff_path: "/e1.tiff", xml_path: "/e1.xml", eof_path: null },
+        { date: "20201104", tiff_path: "/e2.tiff", xml_path: "/e2.xml", eof_path: null },
+      ],
+      dem_path: "/dem.tif",
+    },
+    param_overrides: { k_nearest: 5 },
+    runs: [],
+  };
+  const makeInspection = (): InsarProjectInspection => ({
+    manifest,
+    recipe: sop02,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-24T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop02.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: n.node_id === "l1_rslc_pool" ? "pass" : "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {
+      max_temporal_baseline_days: 60,
+      max_perp_baseline_m: 200,
+      k_nearest:
+        typeof manifest.param_overrides.k_nearest === "number"
+          ? manifest.param_overrides.k_nearest
+          : 3,
+      unwrap_method: "mcf",
+      coherence_threshold: 0.25,
+      multilook_range: 10,
+      multilook_azimuth: 2,
+    },
+    overall_qc_status: "pending",
+  });
+  let resolveSlowPreflight: ((v: unknown) => void) | null = null;
+  let callCount = 0;
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        active_recipe_id: manifest.active_recipe_id,
+        active_l2_engine: manifest.active_l2_engine,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    createProject: async () => makeInspection(),
+    inspectProject: async () => makeInspection(),
+    updateRecipe: async (req) => {
+      if (req.param_overrides !== undefined) {
+        manifest = { ...manifest, param_overrides: req.param_overrides };
+      }
+      if (req.local_sbas_inputs !== undefined) {
+        manifest = { ...manifest, local_sbas_inputs: req.local_sbas_inputs };
+      }
+      return makeInspection();
+    },
+    recordRun: async () => makeInspection(),
+    openProjectDir: async () => undefined,
+    preflightLocalSbasStack: async () => {
+      callCount += 1;
+      const makeResp = () => ({
+        output_dir_preview: "/tmp/proj_sbas_r23/03_Ifg_Stacks/local_sbas_stack",
+        plan: {
+          epochs: [
+            {
+              index: 0,
+              date_compact: "20201011",
+              acquisition_utc: "2020-10-11T23:21:22Z",
+              platform: "S1A",
+              absolute_orbit: 34753,
+              has_eof: false,
+              bperp_to_ref_m: 3.5,
+            },
+            {
+              index: 1,
+              date_compact: "20201104",
+              acquisition_utc: "2020-11-04T23:21:22Z",
+              platform: "S1A",
+              absolute_orbit: 35103,
+              has_eof: false,
+              bperp_to_ref_m: 0,
+            },
+          ],
+          pairs: [
+            {
+              pair_index: 0,
+              reference_index: 0,
+              secondary_index: 1,
+              reference_date: "20201011",
+              secondary_date: "20201104",
+              temporal_baseline_days: 24,
+              perp_baseline_m: 3.5,
+              pair_slug: "20201011_20201104",
+              hyp3_stem: "S1AA_20201011T232122_20201104T232122_VVP024_INT40_G_ueF_1234",
+              is_mst_edge: false,
+            },
+          ],
+          reference_epoch_index: 1,
+          connected_components: 1,
+          target_grid: {
+            west_deg: 98.27,
+            north_deg: 31.26,
+            width: 100,
+            height: 100,
+            resolution_deg: 0.0002777777777777778,
+          },
+          dem_source: "dem.tif",
+          warnings: [],
+        },
+      });
+      if (callCount === 1) {
+        return (await new Promise((resolve) => {
+          resolveSlowPreflight = resolve;
+        })) as ReturnType<typeof makeResp>;
+      }
+      return makeResp();
+    },
+  });
+
+  const view = render(
+    React.createElement(InsarProcessingPage, { scenes: [], initialViewMode: "workbench" }),
+  );
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-sbas-preflight-btn"));
+  });
+
+  // Start slow preflight, then click Reset SOP Defaults mid-flight to bump invalidation gen.
+  fireEvent.click(view.getByTestId("insar-sbas-preflight-btn"));
+  await waitFor(() => {
+    assert.equal(
+      (view.getByTestId("insar-sbas-preflight-btn") as HTMLButtonElement).disabled,
+      true,
+    );
+    assert.ok(resolveSlowPreflight);
+  });
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l1_baseline_plan"));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-reset-sop-defaults-btn"));
+  });
+  fireEvent.click(view.getByTestId("insar-reset-sop-defaults-btn"));
+  await waitFor(() => {
+    assert.equal(Object.keys(manifest.param_overrides).length, 0);
+  });
+
+  // Resolve the invalidated in-flight preflight: stale chart must NOT render,
+  // AND preflight button busy state MUST clear cleanly (never stuck disabled).
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l1_rslc_pool"));
+  resolveSlowPreflight!({
+    output_dir_preview: "/tmp/proj_sbas_r23/03_Ifg_Stacks/local_sbas_stack",
+    plan: {
+      epochs: [],
+      pairs: [],
+      reference_epoch_index: 0,
+      connected_components: 1,
+      target_grid: {
+        west_deg: 98.27,
+        north_deg: 31.26,
+        width: 100,
+        height: 100,
+        resolution_deg: 0.0002777777777777778,
+      },
+      dem_source: "dem.tif",
+      warnings: [],
+    },
+  });
+  await waitFor(() => {
+    assert.equal(
+      (view.getByTestId("insar-sbas-preflight-btn") as HTMLButtonElement).disabled,
+      false,
+    );
+    assert.equal(view.queryByTestId("insar-viewport-sbas-network"), null);
+  });
+
+  // Set an override FIRST, run a fresh preflight (which switches to l1_baseline_plan and shows
+  // the chart), then click Reset SOP Defaults -> MUST clear the rendered chart itself.
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l1_baseline_plan"));
+  fireEvent.change(view.getByTestId("insar-param-k_nearest"), { target: { value: "4" } });
+  await waitFor(() => {
+    assert.equal(manifest.param_overrides.k_nearest, 4);
+  });
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l1_rslc_pool"));
+  fireEvent.click(view.getByTestId("insar-sbas-preflight-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-baseline-network-panel"));
+    assert.ok(view.getByTestId("insar-reset-sop-defaults-btn"));
+  });
+  fireEvent.click(view.getByTestId("insar-reset-sop-defaults-btn"));
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("insar-baseline-network-panel"), null);
+  });
+});

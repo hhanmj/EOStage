@@ -660,6 +660,18 @@ pub struct MintpyPairMetadata<'a> {
     pub unwrap_method_label: &'a str,
 }
 
+/// Validates that a Sentinel-1 polarization is accepted by MintPy 1.6.4 `prep_hyp3.py`.
+/// HyP3-compatible SBAS export supports co-pol `VV` and `HH` only (`VVP`/`HHP`).
+pub fn validate_hyp3_compat_polarization(pol: &str) -> Result<&'static str, BurstL2Error> {
+    match pol {
+        "VV" => Ok("VV"),
+        "HH" => Ok("HH"),
+        other => Err(BurstL2Error::InvalidRequest(format!(
+            "MintPy HyP3-compatible SBAS export supports co-pol VV/HH only; cross-pol {other} is not supported by MintPy prep_hyp3"
+        ))),
+    }
+}
+
 /// Formats a deterministic stem accepted by MintPy 1.6.4 `prep_hyp3._get_product_name_and_type`
 /// (`S1[ABCD]{2}_YYYYMMDDTHHMMSS_YYYYMMDDTHHMMSS_(VV|HH)P\d{3}_INT40_G_ueF_[0-9A-F]{4}`).
 pub fn format_hyp3_compat_stem(
@@ -667,22 +679,27 @@ pub fn format_hyp3_compat_stem(
     secondary_meta: &BurstPhysicsMeta,
     temporal_baseline_days: f64,
     hash_seed: &str,
-) -> String {
+) -> Result<String, BurstL2Error> {
+    let pol = validate_hyp3_compat_polarization(master_meta.polarization.as_str())?;
+    let sec_pol = validate_hyp3_compat_polarization(secondary_meta.polarization.as_str())?;
+    if pol != sec_pol {
+        return Err(BurstL2Error::IncompatiblePair {
+            field: "polarization".to_string(),
+            master: pol.to_string(),
+            secondary: sec_pol.to_string(),
+        });
+    }
     let p1 = master_meta.platform.as_str(); // "S1A" / "S1B" / "S1C" / "S1D"
     let p2 = secondary_meta.platform.as_str();
     let sat1 = p1.as_bytes().get(2).copied().unwrap_or(b'A') as char;
     let sat2 = p2.as_bytes().get(2).copied().unwrap_or(b'A') as char;
     let t1 = master_meta.burst_start_time.format_compact_utc();
     let t2 = secondary_meta.burst_start_time.format_compact_utc();
-    let pol = match master_meta.polarization.as_str() {
-        "HH" => "HH",
-        "HV" => "HV",
-        "VH" => "VH",
-        _ => "VV",
-    };
     let dt_days = temporal_baseline_days.abs().round().clamp(0.0, 999.0) as u32;
     let hash4 = fnv1a_hash4(hash_seed);
-    format!("S1{sat1}{sat2}_{t1}_{t2}_{pol}P{dt_days:03}_INT40_G_ueF_{hash4}")
+    Ok(format!(
+        "S1{sat1}{sat2}_{t1}_{t2}_{pol}P{dt_days:03}_INT40_G_ueF_{hash4}"
+    ))
 }
 
 fn fnv1a_hash4(seed: &str) -> String {
@@ -702,6 +719,20 @@ pub fn write_mintpy_hyp3_compat_pair(
     geo: &GeocodedProduct,
     meta: &MintpyPairMetadata<'_>,
 ) -> Result<Vec<String>, BurstL2Error> {
+    let m_pol = validate_hyp3_compat_polarization(meta.master_meta.polarization.as_str())?;
+    let s_pol = validate_hyp3_compat_polarization(meta.secondary_meta.polarization.as_str())?;
+    if m_pol != s_pol {
+        return Err(BurstL2Error::IncompatiblePair {
+            field: "polarization".to_string(),
+            master: m_pol.to_string(),
+            secondary: s_pol.to_string(),
+        });
+    }
+    if stem.contains("_VHP") || stem.contains("_HVP") {
+        return Err(BurstL2Error::InvalidRequest(
+            "MintPy HyP3-compatible SBAS export supports co-pol VV/HH only; cross-pol VH/HV is not supported by MintPy prep_hyp3".to_string(),
+        ));
+    }
     let conn_comp = geo.conn_comp.as_deref().ok_or_else(|| {
         BurstL2Error::InvalidRequest(
             "write_mintpy_hyp3_compat_pair requires GeocodedProduct.conn_comp".to_string(),

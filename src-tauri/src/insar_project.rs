@@ -1610,6 +1610,7 @@ fn params_from_effective_map(
 
 pub(crate) const L2_RUN_SIGNATURE_FILENAME: &str = ".eostage_l2_run_signature.json";
 pub(crate) const L2_SBAS_SIGNATURE_FILENAME: &str = ".eostage_l2_sbas_signature.json";
+pub(crate) const L2_SBAS_SIGNATURE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LocalSbasStackSignature {
@@ -1725,8 +1726,27 @@ fn compute_sop02_stale_flags(
         return (true, true, true);
     };
     let inputs = manifest.local_sbas_inputs.as_ref();
-    let rev_changed = !sig.input_file_revisions.is_empty()
-        && sig.input_file_revisions.iter().any(|(path, expected)| {
+    let has_inputs = !sig.epochs.is_empty() || sig.dem_path.is_some();
+    let missing_expected_rev = has_inputs
+        && (sig.schema_version < L2_SBAS_SIGNATURE_SCHEMA_VERSION
+            || sig.input_file_revisions.is_empty()
+            || sig
+                .dem_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|p| !sig.input_file_revisions.contains_key(p))
+            || sig.epochs.iter().any(|e| {
+                !sig.input_file_revisions.contains_key(e.tiff_path.trim())
+                    || !sig.input_file_revisions.contains_key(e.xml_path.trim())
+                    || e.eof_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|p| !sig.input_file_revisions.contains_key(p))
+            }));
+    let rev_changed = missing_expected_rev
+        || sig.input_file_revisions.iter().any(|(path, expected)| {
             file_revision_token(Path::new(path)).as_deref() != Some(expected.as_str())
         });
     let pool_stale = rev_changed
@@ -2826,20 +2846,11 @@ fn aggregate_stage_qc_reports(
 
                 let is_disabled_step = (step == "correct_troposphere"
                     && effective_tropo == "no"
-                    && run_stage_rec.is_none_or(|r| r.status != "completed"))
+                    && run_stage_rec
+                        .is_none_or(|r| r.status != "completed" && r.status != "skipped_cached"))
                     || (step == "correct_unwrap_error"
                         && effective_unwrap == "no"
                         && run_stage_rec.is_some_and(|r| r.status == "skipped_disabled"));
-
-                // Detect when the L2 SBAS stack was rewritten after the linked MintPy L3 run finished.
-                let sbas_newer_than_l3 = step == "load_data"
-                    && latest_sbas_qc.as_ref().is_some_and(|sqc| {
-                        let sbas_mtime = fs::metadata(&sqc.qc_path).and_then(|m| m.modified()).ok();
-                        let l3_mtime = marker_pair
-                            .as_ref()
-                            .and_then(|(_, mp)| fs::metadata(mp).and_then(|m| m.modified()).ok());
-                        matches!((sbas_mtime, l3_mtime), (Some(sm), Some(lm)) if sm > lm)
-                    });
 
                 if let Some((marker, marker_path)) = marker_pair {
                     evidence_paths.push(marker_path.to_string_lossy().into_owned());
@@ -2849,20 +2860,19 @@ fn aggregate_stage_qc_reports(
                         .affected_param_keys
                         .iter()
                         .any(|k| manifest.param_overrides.contains_key(k));
-                    let run_confirms_marker = !step_has_param_override
-                        && !sbas_newer_than_l3
+                    let run_confirms_marker = marker_matches
+                        && !step_has_param_override
                         && run_stage_rec.is_some_and(|r| {
-                            (r.status == "completed" || r.status == "skipped_disabled")
+                            (r.status == "completed"
+                                || r.status == "skipped_cached"
+                                || r.status == "skipped_disabled")
                                 && r.fingerprint == marker.fingerprint
                         });
                     let outputs_ok = is_disabled_step
                         || ws_pair
                             .as_ref()
                             .is_some_and(|(_, md)| stage_expected_outputs_exist(md, step));
-                    if (!marker_matches && !run_confirms_marker)
-                        || sbas_newer_than_l3
-                        || any_upstream_stale
-                    {
+                    if !marker_matches || any_upstream_stale {
                         stale_due_to_override = true;
                         any_upstream_stale = true;
                         warnings.push(
@@ -6140,20 +6150,29 @@ mod tests {
 
         let stack_dir = proj_root.join("03_Ifg_Stacks").join("local_sbas_stack");
         fs::create_dir_all(&stack_dir).unwrap();
+        let e1_tiff = _tmp.path().join("e1.tiff");
+        let e1_xml = _tmp.path().join("e1.xml");
+        let e2_tiff = _tmp.path().join("e2.tiff");
+        let e2_xml = _tmp.path().join("e2.xml");
+        let dem_file = _tmp.path().join("dem.tif");
+        for p in [&e1_tiff, &e1_xml, &e2_tiff, &e2_xml, &dem_file] {
+            fs::write(p, b"v1").unwrap();
+        }
         let epochs = vec![
             LocalSbasEpochInput {
                 date: Some("20201011".to_owned()),
-                tiff_path: "/e1.tiff".to_owned(),
-                xml_path: "/e1.xml".to_owned(),
+                tiff_path: e1_tiff.to_string_lossy().into_owned(),
+                xml_path: e1_xml.to_string_lossy().into_owned(),
                 eof_path: None,
             },
             LocalSbasEpochInput {
                 date: Some("20201104".to_owned()),
-                tiff_path: "/e2.tiff".to_owned(),
-                xml_path: "/e2.xml".to_owned(),
+                tiff_path: e2_tiff.to_string_lossy().into_owned(),
+                xml_path: e2_xml.to_string_lossy().into_owned(),
                 eof_path: None,
             },
         ];
+        let dem_str = dem_file.to_string_lossy().into_owned();
         let report = serde_json::json!({
             "schema_version": 1,
             "epoch_count": 2,
@@ -6193,10 +6212,10 @@ mod tests {
             serde_json::to_vec_pretty(&report).unwrap(),
         )
         .unwrap();
-        let sig = LocalSbasStackSignature {
+        let legacy_sig = LocalSbasStackSignature {
             schema_version: 1,
             epochs: epochs.clone(),
-            dem_path: Some("/dem.tif".to_owned()),
+            dem_path: Some(dem_str.clone()),
             max_temporal_baseline_days: 60.0,
             max_perp_baseline_m: 200.0,
             k_nearest: 3,
@@ -6208,12 +6227,11 @@ mod tests {
         };
         fs::write(
             stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
-            serde_json::to_vec_pretty(&sig).unwrap(),
+            serde_json::to_vec_pretty(&legacy_sig).unwrap(),
         )
         .unwrap();
-
-        // Matching inputs & defaults -> all SOP-02 local nodes fresh.
-        let fresh = update_project_recipe(
+        // Legacy v1 signature with empty input_file_revisions MUST be flagged stale.
+        let legacy_insp = update_project_recipe(
             &state,
             &ifg,
             &app_data,
@@ -6228,9 +6246,56 @@ mod tests {
                 local_burst_inputs: None,
                 local_sbas_inputs: Some(Some(LocalSbasStackInputs {
                     epochs: epochs.clone(),
-                    dem_path: Some("/dem.tif".to_owned()),
+                    dem_path: Some(dem_str.clone()),
                 })),
                 aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            legacy_insp
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l1_rslc_pool")
+                .unwrap()
+                .stale_due_to_override,
+            "legacy v1 empty input_file_revisions must be stale"
+        );
+
+        let mut revs = BTreeMap::new();
+        for p in [&e1_tiff, &e1_xml, &e2_tiff, &e2_xml, &dem_file] {
+            revs.insert(
+                p.to_string_lossy().into_owned(),
+                file_revision_token(p).unwrap(),
+            );
+        }
+        let sig = LocalSbasStackSignature {
+            schema_version: L2_SBAS_SIGNATURE_SCHEMA_VERSION,
+            epochs: epochs.clone(),
+            dem_path: Some(dem_str.clone()),
+            max_temporal_baseline_days: 60.0,
+            max_perp_baseline_m: 200.0,
+            k_nearest: 3,
+            unwrap_method: "mcf".to_owned(),
+            coherence_threshold: 0.25,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            input_file_revisions: revs,
+        };
+        fs::write(
+            stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&sig).unwrap(),
+        )
+        .unwrap();
+
+        // Matching inputs, revisions & defaults -> all SOP-02 local nodes fresh.
+        let fresh = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
             },
         )
         .unwrap();
@@ -6294,7 +6359,29 @@ mod tests {
                 .stale_due_to_override
         );
 
-        // Changing DEM -> cascades from l1_rslc_pool through l1_baseline_plan & l2_local_ifg_stack.
+        // In-place DEM replacement (same path, new size/mtime) MUST mark SOP-02 stale.
+        fs::write(&dem_file, b"v2_replaced_in_place").unwrap();
+        let replaced_insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            replaced_insp
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l1_rslc_pool")
+                .unwrap()
+                .stale_due_to_override,
+            "in-place DEM replacement must invalidate l1_rslc_pool"
+        );
+
+        // Changing DEM path -> cascades from l1_rslc_pool through l1_baseline_plan & l2_local_ifg_stack.
         let stale_dem = update_project_recipe(
             &state,
             &ifg,
@@ -6355,9 +6442,45 @@ mod tests {
         fs::write(mintpy_dir.join("temporalCoherence.h5"), b"h5").unwrap();
         fs::write(mintpy_dir.join("velocity.h5"), b"h5").unwrap();
 
+        let pair_dir = ws.join("interferograms").join("20201011_20201104");
+        fs::create_dir_all(&pair_dir).unwrap();
+        let pair_tif = pair_dir.join(
+            "S1AA_20201011T000000_20201104T000000_VVP024_INT40_G_ueF_0001_unw_phase_clip.tif",
+        );
+        fs::write(&pair_tif, b"tif_v1").unwrap();
+        let pair_sigs = collect_relative_pair_signature(&locate_effective_input_root(&ws, &ws));
+        let sop02_recipe = builtin_sop_recipes()
+            .into_iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop02LocalSbas)
+            .unwrap();
+        let base_eff = recipe_default_params(&sop02_recipe);
+        let base_cfg = params_from_effective_map(&base_eff);
+
         let mut stages_json = Vec::new();
+        let mut prev_fp = "root".to_owned();
         for step in MINTPY_STAGE_ORDER {
-            let fp = format!("custom_cfg_fp_{step}");
+            let fp = if *step == "load_data" {
+                compute_stage_fingerprint_with_context(
+                    step,
+                    "root",
+                    &pair_sigs,
+                    &[],
+                    &base_cfg,
+                    None,
+                    None,
+                )
+            } else {
+                compute_stage_fingerprint_with_context(
+                    step,
+                    &prev_fp,
+                    &[],
+                    &[],
+                    &base_cfg,
+                    None,
+                    None,
+                )
+            };
+            prev_fp = fp.clone();
             fs::write(
                 stages_dir.join(format!("{step}.done.json")),
                 serde_json::json!({
@@ -6467,6 +6590,126 @@ mod tests {
             .unwrap();
         assert!(!post.stale_due_to_override);
         assert!(post.warnings.is_empty());
+
+        // [R2-2] Touching sbas_stack_qc.json without modifying pair TIFFs must NOT falsely stale L3.
+        let qc_file = proj_root
+            .join("03_Ifg_Stacks")
+            .join("local_sbas_stack")
+            .join(insar_burst_l2::SBAS_STACK_QC_FILENAME);
+        fs::create_dir_all(qc_file.parent().unwrap()).unwrap();
+        fs::write(&qc_file, b"{}").unwrap();
+        let after_qc_touch = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !after_qc_touch
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "load_data")
+                .unwrap()
+                .stale_due_to_override,
+            "unchanged pair TIFFs must keep load_data fresh even if sbas_stack_qc.json is newer"
+        );
+
+        // [R2-1] Rewriting a pair TIFF MUST invalidate load_data even when run_status matches old marker.
+        fs::write(&pair_tif, b"tif_v2_rewritten").unwrap();
+        let after_tif_rewrite = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            after_tif_rewrite
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "load_data")
+                .unwrap()
+                .stale_due_to_override,
+            "rewritten pair TIFF must invalidate load_data despite matching run_status marker"
+        );
+        // Restore original pair bytes before testing tropo override isolation.
+        fs::write(&pair_tif, b"tif_v1").unwrap();
+        // Rebuild marker + run_status for load_data to verify tropo override isolation cleanly.
+        let orig_pair_sigs =
+            collect_relative_pair_signature(&locate_effective_input_root(&ws, &ws));
+        let mut prev_fp2 = "root".to_owned();
+        let mut stages_json2 = Vec::new();
+        for step in MINTPY_STAGE_ORDER {
+            let fp = if *step == "load_data" {
+                compute_stage_fingerprint_with_context(
+                    step,
+                    "root",
+                    &orig_pair_sigs,
+                    &[],
+                    &base_cfg,
+                    None,
+                    None,
+                )
+            } else {
+                compute_stage_fingerprint_with_context(
+                    step,
+                    &prev_fp2,
+                    &[],
+                    &[],
+                    &base_cfg,
+                    None,
+                    None,
+                )
+            };
+            prev_fp2 = fp.clone();
+            fs::write(
+                stages_dir.join(format!("{step}.done.json")),
+                serde_json::json!({
+                    "schema_version": 2, "step": step, "fingerprint": fp,
+                    "prev_fingerprint": "root", "duration_ms": 12345,
+                    "completed_at": "2026-12-24T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let status_str = if *step == "correct_unwrap_error" {
+                "skipped_disabled"
+            } else {
+                "completed"
+            };
+            stages_json2.push(serde_json::json!({
+                "step": step, "status": status_str, "fingerprint": fp,
+                "duration_ms": 12345, "skipped_cached": false,
+                "finished_at": "2026-12-24T00:01:00Z"
+            }));
+        }
+        fs::write(
+            meta_dir.join(RUN_STATUS_FILENAME),
+            serde_json::json!({
+                "run_id": "run_sbas_l3",
+                "workspace_dir": ws.to_string_lossy(),
+                "mintpy_dir": mintpy_dir.to_string_lossy(),
+                "state": "completed",
+                "current_step": null,
+                "stages": stages_json2,
+                "cfg_path": mintpy_dir.join("smallbaselineApp.cfg").to_string_lossy(),
+                "timeseries_base_path": null,
+                "timeseries_base_sha256": null,
+                "peak_memory_bytes": null,
+                "error": null,
+                "logs_tail": [],
+                "updated_at": "2026-12-24T00:01:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
 
         // Overriding tropo_method in manifest MUST still invalidate correct_troposphere & post_process.
         let stale = update_project_recipe(
@@ -6596,9 +6839,24 @@ mod tests {
             b"height_correlation",
         )
         .unwrap();
+        let sop02_recipe = builtin_sop_recipes()
+            .into_iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop02LocalSbas)
+            .unwrap();
+        let base_cfg = params_from_effective_map(&recipe_default_params(&sop02_recipe));
         let mut stages_json = Vec::new();
+        let mut prev_fp = "root".to_owned();
         for step in MINTPY_STAGE_ORDER {
-            let fp = format!("fp_{step}");
+            let fp = compute_stage_fingerprint_with_context(
+                step,
+                &prev_fp,
+                &[],
+                &[],
+                &base_cfg,
+                None,
+                None,
+            );
+            prev_fp = fp.clone();
             fs::write(
                 stages_dir.join(format!("{step}.done.json")),
                 serde_json::json!({
@@ -6637,7 +6895,7 @@ mod tests {
         .unwrap();
         // Make stack signature valid and older than the L3 run so L3 is evaluated cleanly.
         let sig = LocalSbasStackSignature {
-            schema_version: 1,
+            schema_version: L2_SBAS_SIGNATURE_SCHEMA_VERSION,
             epochs: Vec::new(),
             dem_path: None,
             max_temporal_baseline_days: 60.0,
@@ -6679,5 +6937,51 @@ mod tests {
             .unwrap();
         assert_eq!(tropo.status, StageQcStatus::Pass);
         assert!(!tropo.stale_due_to_override);
+
+        // [R2-1] Warm-cache skipped_cached on correct_troposphere with matching marker MUST report Cached.
+        let mut stages_cached = stages_json.clone();
+        for item in &mut stages_cached {
+            if item["step"] == "correct_troposphere" {
+                item["status"] = serde_json::json!("skipped_cached");
+                item["skipped_cached"] = serde_json::json!(true);
+            }
+        }
+        fs::write(
+            meta_dir.join(RUN_STATUS_FILENAME),
+            serde_json::json!({
+                "run_id": "run_tropo_cached",
+                "workspace_dir": ws.to_string_lossy(),
+                "mintpy_dir": mintpy_dir.to_string_lossy(),
+                "state": "completed",
+                "current_step": null,
+                "stages": stages_cached,
+                "cfg_path": mintpy_dir.join("smallbaselineApp.cfg").to_string_lossy(),
+                "timeseries_base_path": null,
+                "timeseries_base_sha256": null,
+                "peak_memory_bytes": null,
+                "error": null,
+                "logs_tail": [],
+                "updated_at": "2026-12-24T00:02:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let insp_cached = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(updated.manifest.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let tropo_cached = insp_cached
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "correct_troposphere")
+            .unwrap();
+        assert_eq!(tropo_cached.status, StageQcStatus::Cached);
+        assert!(!tropo_cached.stale_due_to_override);
     }
 }

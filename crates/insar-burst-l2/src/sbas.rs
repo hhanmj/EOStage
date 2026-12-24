@@ -19,8 +19,9 @@ use crate::atomic_io::{write_synced_file, StagingDir};
 use crate::dem::GeoTiffDem;
 use crate::error::BurstL2Error;
 use crate::geocode::{
-    format_hyp3_compat_stem, geocode_to_wgs84_with_geometry, write_mintpy_hyp3_compat_pair,
-    GeocodeConfig, MintpyPairMetadata, RadarLayers, TargetGrid, DEFAULT_GEOCODE_RESOLUTION_DEG,
+    format_hyp3_compat_stem, geocode_to_wgs84_with_geometry, validate_hyp3_compat_polarization,
+    write_mintpy_hyp3_compat_pair, GeocodeConfig, MintpyPairMetadata, RadarLayers, TargetGrid,
+    DEFAULT_GEOCODE_RESOLUTION_DEG,
 };
 use crate::geometry::{compute_baselines, TwoStageGeometryLut};
 use crate::goldstein::{apply_goldstein_filter, GoldsteinConfig};
@@ -347,11 +348,20 @@ fn load_and_validate_epochs(
 
     let mut warnings = Vec::new();
     let mut loaded: Vec<LoadedEpoch> = Vec::with_capacity(req.epochs.len());
+    let mut seen_tiffs: BTreeSet<PathBuf> = BTreeSet::new();
     for (idx, ep) in req.epochs.iter().enumerate() {
         if !ep.tiff_path.is_file() {
             return Err(BurstL2Error::InvalidRequest(format!(
                 "epoch {idx} TIFF does not exist: {}",
                 ep.tiff_path.display()
+            )));
+        }
+        let canon_tiff = fs::canonicalize(&ep.tiff_path)
+            .map_err(|e| BurstL2Error::io(format!("canonicalize epoch {idx} TIFF"), e))?;
+        if !seen_tiffs.insert(canon_tiff.clone()) {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "duplicate epoch TIFF path in SBAS stack: {}",
+                canon_tiff.display()
             )));
         }
         if !ep.xml_path.is_file() {
@@ -360,11 +370,14 @@ fn load_and_validate_epochs(
                 ep.xml_path.display()
             )));
         }
+    }
+    for (idx, ep) in req.epochs.iter().enumerate() {
         let mut meta = parse_burst_xml_file(
             &ep.xml_path,
             Some(&ep.tiff_path),
             ep.burst_selector.as_ref(),
         )?;
+        validate_hyp3_compat_polarization(meta.polarization.as_str())?;
         if let Some(ref eof_path) = ep.eof_path {
             let eof = parse_esa_pod_eof_full_file(eof_path)?;
             if let Some(mission) = eof.mission {
@@ -606,7 +619,7 @@ fn build_network_plan(
             "{}|{}|{}|{}|{}",
             m.meta.burst_id, s.meta.burst_id, m.date_compact, s.date_compact, m.meta.absolute_orbit
         );
-        let hyp3_stem = format_hyp3_compat_stem(&m.meta, &s.meta, dt, &seed);
+        let hyp3_stem = format_hyp3_compat_stem(&m.meta, &s.meta, dt, &seed)?;
         pairs.push(SbasPairSpec {
             pair_index: idx,
             reference_index: i,
@@ -706,19 +719,115 @@ fn compute_pair_signature(
     format!("{:x}", h.finalize())
 }
 
-fn has_valid_tiff_magic(path: &Path) -> bool {
-    use std::io::Read;
+const REQUIRED_SIDECAR_KEYS: &[&str] = &[
+    "Reference Granule:",
+    "Secondary Granule:",
+    "Baseline:",
+    "UTC time:",
+    "Heading:",
+    "Spacecraft height:",
+];
+
+fn has_valid_tiff_header(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
-    let mut header = [0u8; 4];
-    if f.read_exact(&mut header).is_err() {
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if file_len < 8 {
         return false;
     }
-    matches!(
-        header,
-        [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] | [b'I', b'I', 43, 0] | [b'M', b'M', 0, 43]
-    )
+    let mut hdr = [0u8; 8];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let magic = [hdr[0], hdr[1], hdr[2], hdr[3]];
+    match magic {
+        [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] => {
+            let le = magic[0] == b'I';
+            let ifd_off = if le {
+                u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
+            } else {
+                u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
+            };
+            if ifd_off < 8 || ifd_off.checked_add(2).is_none_or(|e| e > file_len) {
+                return false;
+            }
+            if f.seek(SeekFrom::Start(ifd_off)).is_err() {
+                return false;
+            }
+            let mut cnt_buf = [0u8; 2];
+            if f.read_exact(&mut cnt_buf).is_err() {
+                return false;
+            }
+            let entry_count = if le {
+                u16::from_le_bytes(cnt_buf)
+            } else {
+                u16::from_be_bytes(cnt_buf)
+            };
+            if entry_count == 0 {
+                return false;
+            }
+            let entries_bytes = u64::from(entry_count) * 12;
+            ifd_off
+                .checked_add(2)
+                .and_then(|o| o.checked_add(entries_bytes))
+                .is_some_and(|e| e <= file_len)
+        }
+        [b'I', b'I', 43, 0] | [b'M', b'M', 0, 43] => {
+            if file_len < 16 {
+                return false;
+            }
+            let le = magic[0] == b'I';
+            let offset_size = if le {
+                u16::from_le_bytes([hdr[4], hdr[5]])
+            } else {
+                u16::from_be_bytes([hdr[4], hdr[5]])
+            };
+            let zero = if le {
+                u16::from_le_bytes([hdr[6], hdr[7]])
+            } else {
+                u16::from_be_bytes([hdr[6], hdr[7]])
+            };
+            if offset_size != 8 || zero != 0 {
+                return false;
+            }
+            let mut off_buf = [0u8; 8];
+            if f.read_exact(&mut off_buf).is_err() {
+                return false;
+            }
+            let ifd_off = if le {
+                u64::from_le_bytes(off_buf)
+            } else {
+                u64::from_be_bytes(off_buf)
+            };
+            if ifd_off < 16 || ifd_off.checked_add(8).is_none_or(|e| e > file_len) {
+                return false;
+            }
+            if f.seek(SeekFrom::Start(ifd_off)).is_err() {
+                return false;
+            }
+            let mut cnt_buf = [0u8; 8];
+            if f.read_exact(&mut cnt_buf).is_err() {
+                return false;
+            }
+            let entry_count = if le {
+                u64::from_le_bytes(cnt_buf)
+            } else {
+                u64::from_be_bytes(cnt_buf)
+            };
+            if entry_count == 0 {
+                return false;
+            }
+            entry_count
+                .checked_mul(20)
+                .and_then(|b| ifd_off.checked_add(8)?.checked_add(b))
+                .is_some_and(|e| e <= file_len)
+        }
+        _ => false,
+    }
 }
 
 fn pair_outputs_valid(pair_dir: &Path, stem: &str) -> bool {
@@ -733,9 +842,9 @@ fn pair_outputs_valid(pair_dir: &Path, stem: &str) -> bool {
     if !required_tifs.iter().all(|name| {
         let p = pair_dir.join(name);
         fs::symlink_metadata(&p)
-            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 8)
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() >= 22)
             .unwrap_or(false)
-            && has_valid_tiff_magic(&p)
+            && has_valid_tiff_header(&p)
     }) {
         return false;
     }
@@ -744,8 +853,43 @@ fn pair_outputs_valid(pair_dir: &Path, stem: &str) -> bool {
         .map(|m| !m.file_type().is_symlink() && m.is_file())
         .unwrap_or(false)
         && fs::read_to_string(&txt_path)
-            .map(|s| s.contains("Reference Granule:"))
+            .map(|s| {
+                REQUIRED_SIDECAR_KEYS
+                    .iter()
+                    .all(|key| s.lines().any(|line| line.starts_with(key)))
+            })
             .unwrap_or(false)
+}
+
+fn should_write_sbas_qc(computed_count: usize, pruned_count: usize, qc_path: &Path) -> bool {
+    if computed_count > 0 || pruned_count > 0 {
+        return true;
+    }
+    !fs::symlink_metadata(qc_path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn prune_and_publish_qc<F>(
+    ifg_root: &Path,
+    expected_slugs: &BTreeSet<&str>,
+    qc_path: &Path,
+    computed_count: usize,
+    cancel: Option<&AtomicBool>,
+    build_qc_bytes: F,
+) -> Result<usize, BurstL2Error>
+where
+    F: FnOnce(usize) -> Result<Vec<u8>, BurstL2Error>,
+{
+    check_cancel(cancel)?;
+    let pruned = prune_stale_pair_dirs(ifg_root, expected_slugs)?;
+    // Final cancellation gate AFTER pruning and BEFORE publishing stack QC.
+    check_cancel(cancel)?;
+    if should_write_sbas_qc(computed_count, pruned, qc_path) {
+        let qc_bytes = build_qc_bytes(pruned)?;
+        write_synced_file(qc_path, &qc_bytes)?;
+    }
+    Ok(pruned)
 }
 
 fn prune_stale_pair_dirs(
@@ -1151,18 +1295,11 @@ pub fn run_local_sbas_stack(
         });
     }
 
-    // Final cancellation gate before pruning stale pairs or publishing stack QC.
-    check_cancel(cancel)?;
-    let expected_slugs: BTreeSet<&str> = plan.pairs.iter().map(|p| p.pair_slug.as_str()).collect();
-    let pruned = prune_stale_pair_dirs(&ifg_root, &expected_slugs)?;
-    if pruned > 0 {
-        all_warnings.push(format!(
-            "pruned {pruned} obsolete pair director{} from interferograms/",
-            if pruned == 1 { "y" } else { "ies" }
-        ));
-    }
-
-    let report = SbasStackReport {
+    let expected_slug_owned: BTreeSet<String> =
+        plan.pairs.iter().map(|p| p.pair_slug.clone()).collect();
+    let expected_slugs: BTreeSet<&str> = expected_slug_owned.iter().map(String::as_str).collect();
+    let qc_path = req.output_dir.join(SBAS_STACK_QC_FILENAME);
+    let mut report = SbasStackReport {
         schema_version: SBAS_STACK_SCHEMA_VERSION,
         epoch_count: plan.epochs.len(),
         pair_count: plan.pairs.len(),
@@ -1172,14 +1309,35 @@ pub fn run_local_sbas_stack(
         dem_source: plan.dem_source.clone(),
         pairs: pair_results,
         network: plan,
-        total_elapsed_ms: t_total.elapsed().as_millis() as u64,
+        total_elapsed_ms: 0,
         cancelled: false,
         warnings: all_warnings,
     };
-
-    let qc_bytes = serde_json::to_vec_pretty(&report)
-        .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))?;
-    write_synced_file(&req.output_dir.join(SBAS_STACK_QC_FILENAME), &qc_bytes)?;
+    let pruned = prune_and_publish_qc(
+        &ifg_root,
+        &expected_slugs,
+        &qc_path,
+        computed_count,
+        cancel,
+        |pruned_count| {
+            if pruned_count > 0 {
+                report.warnings.push(format!(
+                    "pruned {pruned_count} obsolete pair director{} from interferograms/",
+                    if pruned_count == 1 { "y" } else { "ies" }
+                ));
+            }
+            report.total_elapsed_ms = t_total.elapsed().as_millis() as u64;
+            serde_json::to_vec_pretty(&report)
+                .map_err(|e| BurstL2Error::InvalidRequest(e.to_string()))
+        },
+    )?;
+    if pruned > 0 && report.warnings.iter().all(|w| !w.starts_with("pruned ")) {
+        report.warnings.push(format!(
+            "pruned {pruned} obsolete pair director{} from interferograms/",
+            if pruned == 1 { "y" } else { "ies" }
+        ));
+    }
+    report.total_elapsed_ms = t_total.elapsed().as_millis() as u64;
 
     Ok(report)
 }
@@ -1239,14 +1397,11 @@ mod tests {
         ] {
             fs::write(base.join(format!("{stem}{suf}")), b"NOT_A_TIFF_123456").unwrap();
         }
-        fs::write(
-            base.join(format!("{stem}.txt")),
-            b"Reference Granule: S1A\n",
-        )
-        .unwrap();
+        let full_txt = b"Reference Granule: S1A\nSecondary Granule: S1A\nBaseline: 12.3\nUTC time: 100.0\nHeading: -12.0\nSpacecraft height: 700000.0\n";
+        fs::write(base.join(format!("{stem}.txt")), full_txt).unwrap();
         assert!(!pair_outputs_valid(&base, stem));
 
-        // Now write real TIFF magic bytes + verify missing Reference Granule still fails.
+        // Truncated 10-byte empty-IFD TIFF must be rejected.
         for suf in [
             "_unw_phase_clip.tif",
             "_corr_clip.tif",
@@ -1257,9 +1412,86 @@ mod tests {
         ] {
             fs::write(base.join(format!("{stem}{suf}")), b"II*\0\x08\0\0\0\0\0").unwrap();
         }
-        assert!(pair_outputs_valid(&base, stem));
-        fs::write(base.join(format!("{stem}.txt")), b"wrong sidecar\n").unwrap();
         assert!(!pair_outputs_valid(&base, stem));
+
+        // Valid classic TIFF header + 1 IFD entry (22 bytes) + full 6-key sidecar must pass.
+        let mut valid_tif = Vec::new();
+        valid_tif.extend_from_slice(b"II*\0");
+        valid_tif.extend_from_slice(&8u32.to_le_bytes());
+        valid_tif.extend_from_slice(&1u16.to_le_bytes());
+        valid_tif.extend_from_slice(&[0u8; 12]);
+        for suf in [
+            "_unw_phase_clip.tif",
+            "_corr_clip.tif",
+            "_conncomp_clip.tif",
+            "_dem_clip.tif",
+            "_lv_theta_clip.tif",
+            "_lv_phi_clip.tif",
+        ] {
+            fs::write(base.join(format!("{stem}{suf}")), &valid_tif).unwrap();
+        }
+        assert!(pair_outputs_valid(&base, stem));
+
+        // BigTIFF with truncated header must fail.
+        fs::write(
+            base.join(format!("{stem}_unw_phase_clip.tif")),
+            b"II+\0\x08\0\0\0\x10\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0",
+        )
+        .unwrap();
+        assert!(!pair_outputs_valid(&base, stem));
+
+        // Restore valid TIFF and verify incomplete sidecar (missing 5 required keys) fails.
+        fs::write(base.join(format!("{stem}_unw_phase_clip.tif")), &valid_tif).unwrap();
+        fs::write(
+            base.join(format!("{stem}.txt")),
+            b"Reference Granule: S1A\n",
+        )
+        .unwrap();
+        assert!(!pair_outputs_valid(&base, stem));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn noop_resume_preserves_qc_and_post_prune_cancel_skips_qc_write() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_sbas_qc_noop_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ifg = base.join("interferograms");
+        let keep = ifg.join("20201011_20201104");
+        fs::create_dir_all(&keep).unwrap();
+        let qc_path = base.join(SBAS_STACK_QC_FILENAME);
+        fs::write(&qc_path, b"{\"kept\":true}").unwrap();
+        assert!(!should_write_sbas_qc(0, 0, &qc_path));
+        assert!(should_write_sbas_qc(1, 0, &qc_path));
+        assert!(should_write_sbas_qc(0, 1, &qc_path));
+
+        let expected: BTreeSet<&str> = ["20201011_20201104"].into_iter().collect();
+        let mut called = false;
+        let pruned = prune_and_publish_qc(&ifg, &expected, &qc_path, 0, None, |_| {
+            called = true;
+            Ok(b"{\"rewritten\":true}".to_vec())
+        })
+        .unwrap();
+        assert_eq!(pruned, 0);
+        assert!(
+            !called,
+            "no-op resumed run must not rewrite sbas_stack_qc.json"
+        );
+        assert_eq!(fs::read(&qc_path).unwrap(), b"{\"kept\":true}");
+
+        // Verify pre-cancelled gate skips QC write.
+        let cancel = AtomicBool::new(true);
+        let err = prune_and_publish_qc(&ifg, &expected, &qc_path, 1, Some(&cancel), |_| {
+            Ok(b"{\"bad\":true}".to_vec())
+        })
+        .unwrap_err();
+        assert!(matches!(err, BurstL2Error::Cancelled));
+        assert_eq!(fs::read(&qc_path).unwrap(), b"{\"kept\":true}");
         let _ = fs::remove_dir_all(&base);
     }
 
