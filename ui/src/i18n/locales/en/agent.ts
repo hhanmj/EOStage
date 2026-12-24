@@ -284,7 +284,7 @@ export const agent: Messages["agent"] = {
     viewMapAndListSplit: "View map & list side by side",
     taskSubviewAria: "Task panel subviews",
     missingAccountsTitle: "Data service accounts needed",
-    missingAccountsBody: "Missing accounts for {accounts}. Add them to enable downloads and precise orbit matching.",
+    missingAccountsBody: "Missing accounts for {accounts}. Add them to enable search and download for those data sources.",
     accountListSep: ", ",
     dontNotifyAgain: "Don't show again",
     addAccountsBtn: "Add accounts",

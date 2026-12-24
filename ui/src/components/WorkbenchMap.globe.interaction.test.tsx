@@ -3430,6 +3430,58 @@ test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppresse
   }
 });
 
+test("AOI fill is strictly hollow (0) and scene footprints render strictly above AOI outline in both 2D and 3D with edit handles on top", async () => {
+  const globe = fakeRuntime();
+  const view = render(
+    <Harness
+      globe={globe}
+      selectedId={sceneKey}
+      drawMode="edit"
+      drawActive={true}
+    />,
+  );
+  const assertLayerStack = (label: string) => {
+    const order = globe.state.layerOrder;
+    const idx = (id: string) => {
+      const pos = order.indexOf(id);
+      assert.ok(pos >= 0, `${label}: expected layer ${id} in order ${JSON.stringify(order)}`);
+      return pos;
+    };
+    const latestAoiFillOpacity = globe.state.paints.get("globe-aoi-fill:fill-opacity")
+      ?? globe.layers.get("globe-aoi-fill")?.paint?.["fill-opacity"];
+    assert.equal(latestAoiFillOpacity, 0, `${label}: globe-aoi-fill must be hollow (fill-opacity 0)`);
+    assert.equal(globe.layers.get("globe-aoi-fill-outline")?.paint?.["line-color"], "#facc15");
+    assert.equal(
+      globe.layers.get("aoi-fill")?.paint?.["fill-opacity"],
+      0,
+      `${label}: active edit aoi-fill layer must be hollow (fill-opacity 0)`,
+    );
+    assert.ok(idx("globe-scene-fill") < idx("globe-aoi-fill"), `${label}: transparent scene-fill < aoi-fill`);
+    assert.ok(idx("globe-aoi-fill") < idx("globe-aoi-fill-outline"), `${label}: aoi-fill < aoi-outline`);
+    assert.ok(idx("globe-aoi-fill-outline") < idx("globe-hovered-halo"), `${label}: aoi-outline < hovered-halo`);
+    assert.ok(idx("globe-hovered-halo") < idx("globe-scene-fill-outline"), `${label}: hovered-halo < scene-outline`);
+    assert.ok(idx("globe-scene-fill-outline") < idx("globe-selected-fill"), `${label}: scene-outline < selected-fill`);
+    assert.ok(idx("globe-selected-fill") < idx("globe-selected-halo"), `${label}: selected-fill < selected-halo`);
+    assert.ok(idx("globe-selected-halo") < idx("globe-selected-fill-outline"), `${label}: selected-halo < selected-outline`);
+    assert.ok(idx("globe-selected-fill-outline") < idx("aoi-fill"), `${label}: selected-outline < edit aoi-fill`);
+    assert.ok(idx("aoi-fill") < idx("aoi-line"), `${label}: edit aoi-fill < aoi-line`);
+    assert.ok(idx("aoi-line") < idx("aoi-midpoints"), `${label}: edit aoi-line < aoi-midpoints`);
+    assert.ok(idx("aoi-midpoints") < idx("aoi-vertices"), `${label}: edit aoi-midpoints < aoi-vertices`);
+  };
+
+  await waitFor(() => {
+    assert.ok(globe.layers.has("globe-aoi-fill"));
+    assert.ok(globe.layers.has("globe-selected-fill-outline"));
+    assert.ok(globe.layers.has("aoi-vertices"));
+  });
+  assertLayerStack("2D mercator");
+
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await waitFor(() => assert.ok(globe.layers.has("aoi-vertices")));
+  assertLayerStack("3D globe");
+});
+
 test("3D->2D toggle auto-resets bearing/pitch to 0, honors reduced-motion, locks 2D rotation, and shares SSOT on Agent Split Map", async () => {
   const originalMatchMedia = window.matchMedia;
   const runScenario = async (label: string, isAgent: boolean, reducedMotion: boolean) => {

@@ -932,13 +932,6 @@ impl ApplicationService {
                     .ok_or_else(|| invalid("GACOS requires a current persisted AOI"))?,
             )
         };
-        if let Some(active) = active.as_ref() {
-            if &active.geometry != aoi_geojson || active.display_name != aoi_name {
-                return Err(invalid(
-                    "GACOS AOI geometry or display identity is stale relative to Store authority",
-                ));
-            }
-        }
         let authoritative = if aoi_source.is_some() {
             super::validated_authoritative_polygonal_geojson(aoi_geojson)
                 .ok_or_else(|| invalid("GACOS frozen AOI geometry is invalid"))?
@@ -946,8 +939,22 @@ impl ApplicationService {
             let active = active
                 .as_ref()
                 .expect("active AOI exists when no frozen import source is supplied");
-            super::validated_authoritative_polygonal_geojson(&active.geometry)
-                .ok_or_else(|| invalid("persisted GACOS AOI geometry is invalid"))?
+            let active_auth = super::validated_authoritative_polygonal_geojson(&active.geometry)
+                .ok_or_else(|| invalid("persisted GACOS AOI geometry is invalid"))?;
+            if active.display_name != aoi_name {
+                return Err(invalid(
+                    "GACOS AOI geometry or display identity is stale relative to Store authority",
+                ));
+            }
+            if &active.geometry != aoi_geojson {
+                let requested = super::validated_authoritative_polygonal_geojson(aoi_geojson);
+                if requested.as_ref().map(|geom| &geom.geojson) != Some(&active_auth.geojson) {
+                    return Err(invalid(
+                        "GACOS AOI geometry or display identity is stale relative to Store authority",
+                    ));
+                }
+            }
+            active_auth
         };
         let envelope = super::wrapped_aoi_envelope(&authoritative.geometry)
             .ok_or_else(|| invalid("GACOS AOI cannot derive request windows"))?;

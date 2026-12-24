@@ -412,6 +412,17 @@ test("AoiDrawMap syncs external requestedGeometry/bbox without boundBbox and cle
   const ring = fillFeatures[0].geometry.coordinates[0] as [number, number][];
   const maxLon = Math.max(...ring.map(([lon]) => lon));
   assert.equal(maxLon, 115);
+  assert.equal(fake.layers.get("aoi-fill")?.paint?.["fill-opacity"], 0, "AoiDrawMap aoi-fill must be hollow");
+  assert.equal(
+    fake.layers.get("aoi-draw-preview-geom-fill")?.paint?.["fill-opacity"],
+    0,
+    "preview AOI overlay fill must be hollow",
+  );
+  assert.equal(
+    fake.layers.get("aoi-draw-requested-fill")?.paint?.["fill-opacity"],
+    0,
+    "requested AOI overlay fill must be hollow",
+  );
 
   view.unmount();
 });

@@ -1191,15 +1191,36 @@ fn normalize_boundary_item(item: &mut Value) {
             arr.get(3)?.as_f64()?,
         ])
     }) {
-        let area = obj
+        let has_real_geometry = obj.get("geometry").and_then(Value::as_object).is_some();
+        let geom_area = obj
             .get("area_km2")
             .and_then(Value::as_f64)
-            .or_else(|| crate::aoi::bbox_area_km2(bbox_arr));
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let is_sub_province_admin = obj
+            .get("admin_level")
+            .or_else(|| obj.get("level"))
+            .and_then(Value::as_str)
+            .is_some_and(|lvl| {
+                matches!(
+                    lvl.trim().to_ascii_lowercase().as_str(),
+                    "city" | "district" | "county" | "prefecture"
+                )
+            });
+        let area = geom_area.or_else(|| crate::aoi::bbox_area_km2(bbox_arr));
         if let Some(area_km2) = area {
             if obj.get("area_km2").is_none_or(Value::is_null) {
                 obj.insert("area_km2".into(), json!(area_km2));
+                if !has_real_geometry && !obj.contains_key("area_source") {
+                    obj.insert("area_source".into(), json!("bbox_upper_bound"));
+                }
             }
-            if area_km2 > crate::aoi::DEFAULT_MAX_AOI_AREA_KM2 && !obj.contains_key("aoi_guard") {
+            // Concave/mountainous prefectures (e.g. Nyingchi ~114k km² real polygon vs
+            // ~221k km² outer bbox) overestimate by ~2x when measured from outer bbox alone.
+            // Do not falsely trip `oversized_warning` on a city/district candidate before
+            // its real administrative polygon is resolved.
+            let should_warn_oversized = area_km2 > crate::aoi::DEFAULT_MAX_AOI_AREA_KM2
+                && (has_real_geometry || geom_area.is_some() || !is_sub_province_admin);
+            if should_warn_oversized && !obj.contains_key("aoi_guard") {
                 obj.insert(
                     "aoi_guard".into(),
                     json!({

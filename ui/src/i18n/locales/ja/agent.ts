@@ -283,7 +283,7 @@ export const agent: Messages["agent"] = {
     viewMapAndListSplit: "地図と一覧を同時表示",
     taskSubviewAria: "タスクパネルのサブビュー",
     missingAccountsTitle: "データサービス認証情報が未設定",
-    missingAccountsBody: "{accounts} の認証情報が未設定です。追加すると対象データのダウンロードと精密軌道照合が利用できます。",
+    missingAccountsBody: "{accounts} アカウントが未設定です。設定すると対象データソースの検索・ダウンロードが利用できます。",
     accountListSep: "・",
     dontNotifyAgain: "今後表示しない",
     addAccountsBtn: "認証を追加",

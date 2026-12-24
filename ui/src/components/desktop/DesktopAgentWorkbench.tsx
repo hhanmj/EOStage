@@ -152,6 +152,7 @@ import {
   buildTaskCardModels,
   projectSearchCard,
   findTerminalProgressForPlan,
+  projectPlanStepStatuses,
   progressStatusLineZh,
   exportedFilesByFinalReply,
 } from "@/shell/api/agentConversationLogic";
@@ -7469,6 +7470,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   activeRunId={activeRunId}
                   compactWhenSplit={isPanelOpen}
                   layoutSlot="top-bar"
+                  hideWhenPlanCardInline
                 />
                 {/* 消息滚动流 */}
                 <div
@@ -7918,17 +7920,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         }
 
                         case "plan_card": {
-                          const terminalProgress = findTerminalProgressForPlan(
-                            classifiedItems.slice(idx + 1),
-                            item.plan_id
+                          const stepStatuses = projectPlanStepStatuses(
+                            item.steps,
+                            item.plan_id,
+                            classifiedItems.slice(idx + 1)
                           );
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full">
                               <AgentPlanCard
                                 item={item}
                                 sourceNames={sourceNames}
-                                progressStatus={terminalProgress?.status ?? null}
-                                progressCode={terminalProgress?.code ?? null}
+                                stepStatuses={stepStatuses}
                               />
                             </div>
                           );
