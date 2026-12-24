@@ -44,7 +44,7 @@ for (const capability of ["production", "development"]) {
       },
     } });
     const view = render(<I18nProvider><AppUpdateDialog open update={{
-      current_version: "0.1.3", latest_version: "v0.2.0", has_update: true,
+      current_version: "0.1.4", latest_version: "v0.2.0", has_update: true,
       release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0", release_notes: "",
       installer_asset_name: "EOStage_0.2.0_aarch64.dmg", installer_download_url: "https://github.com/hhanmj/EOStage/releases/download/v0.2.0/EOStage_0.2.0_aarch64.dmg",
       installer_sha256: "a".repeat(64), install_strategy: "macos_installer", checked_at: "", status: "update_available", message_zh: "",

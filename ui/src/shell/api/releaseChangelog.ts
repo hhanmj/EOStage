@@ -34,6 +34,81 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.1.4",
+    date: "2026-12-24",
+    title: "EOStage v0.1.4 正式版",
+    titleEn: "EOStage v0.1.4",
+    titleJa: "EOStage v0.1.4",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复智能体发起 NISAR 裁剪确认时误报方案过期、研究区未带入工具以及分页结果缺少轨道与帧信息的问题。",
+          "修复从智能体同步到地图工作台时数据源被误重置、非 Sentinel-1 景误显示精密轨道徽章以及隐藏地图切换时定位偏移的问题。",
+          "修复复杂行政区边界被误判、定位地图残留矩形预览框，以及 3D 地球切回 2D 视图未自动回正北方向的问题。",
+          "修复 Windows 自动更新在代理、DNS、IPv6 或文件占用场景下的失败问题，并恢复更新进度显示与伴随精密轨道任务级联取消。",
+          "修复 Sentinel-1 Burst 批量下载中的局部复用、暂停继续、分页筛选及超时恢复问题。",
+        ],
+        itemsEn: [
+          "Fixed assistant NISAR subset confirmation cards expiring prematurely, study areas failing to carry into tools, and missing track/frame metadata in paged results.",
+          "Fixed syncing from the assistant to the Map Workbench resetting datasets unexpectedly, non-Sentinel-1 scenes showing precise-orbit badges, and hidden maps misfitting after switching back.",
+          "Fixed complex administrative boundary parsing, lingering locate-map rectangle overlays, and 3D-to-2D view switches not resetting to north-up.",
+          "Fixed Windows auto-update failures under proxy, DNS, IPv6, and locked-file conditions, restored live update progress display, and cascaded cancellations to linked precise-orbit tasks.",
+          "Fixed Sentinel-1 Burst batch local reuse, pause/resume, partial-page paging, filtering, and timeout recovery issues.",
+        ],
+        itemsJa: [
+          "アシスタントの NISAR 切り出し確認カードが早期に期限切れになる問題、解析領域がツールに引き継がれない問題、ページ結果に軌道・フレーム情報が欠落する問題を修正しました。",
+          "アシスタントから地図ワークベンチへの同期時にデータソースが誤ってリセットされる問題、非 Sentinel-1 シーンに精密軌道バッジが表示される問題、非表示地図の表示切替時に位置合わせがずれる問題を修正しました。",
+          "複雑な行政境界の解析不具合、位置特定時の矩形プレビュー残存、3D 地球から 2D へ戻る際に北上が自動復元されない問題を修正しました。",
+          "Windows 自動更新でのプロキシ・DNS・IPv6・ファイルロック時の失敗を修正し、進捗表示と関連精密軌道タスクの連動キャンセルを復元しました。",
+          "Sentinel-1 Burst 一括ダウンロードでのローカル再利用、一時停止・再開、ページング、絞り込み、タイムアウト復旧を修正しました。",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "新增 SWOT L2 陆地水文产品检索、校验下载与快速地图叠加，并支持 NASA NISAR L 波段已验证官方产品集合与升降轨筛选去重。",
+          "新增签名安全更新校验与 macOS 原子自更新流程，并支持签名远端数据目录热更新。",
+          "为工作台与智能体新增独立的本地 Sentinel-1 Burst 转 ESA .SAFE 重构工具。",
+          "增强 GEE 云端计算体验，支持去云掩膜、传感器定标、工作区隔离与卷帘对比、科学配方执行及可复现脚本生成。",
+          "新增网络场景预设、第 10 个公共开放数据渠道、一键代理重试与上游故障脱敏诊断。",
+        ],
+        itemsEn: [
+          "Added SWOT L2 terrestrial hydrology search, verified download, and quick map overlay, plus NASA NISAR L-band Validated collection support with orbit filtering and deduplication.",
+          "Added signed release verification and atomic macOS self-updates alongside signed remote catalog hot-updates.",
+          "Added a standalone local Sentinel-1 Burst to ESA .SAFE reconstruction tool for both the workbench and assistant.",
+          "Expanded GEE cloud workflows with pixel cloud masking, sensor calibration, isolated split-map layers and swipe comparison, scientific recipes, and reproducible script generation.",
+          "Added network scene presets, a 10th public data channel, one-click proxy retry, and sanitized upstream failure diagnostics.",
+        ],
+        itemsJa: [
+          "SWOT L2 陸域水文プロダクトの検索・検証ダウンロード・地図オーバーレイに対応し、NASA NISAR L バンド検証済みコレクションと軌道フィルタ・重複排除を追加しました。",
+          "署名付き更新検証と macOS アトミック自動更新、および署名付きリモートカタログのホットアップデートに対応しました。",
+          "ワークベンチとアシスタントの両方にローカル Sentinel-1 Burst から ESA .SAFE への再構成ツールを追加しました。",
+          "GEE クラウド解析を強化し、雲マスク、センサ校正、ワークスペース分離・スワイプ比較、科学レシピ、再現可能スクリプト生成に対応しました。",
+          "ネットワークプリセット、10 番目のパブリックデータチャネル、ワンクリックプロキシ再試行、上流障害の安全な診断を追加しました。",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "显著加速 NISAR 在线裁剪传输与外置盘写入、Sentinel-1 整景批量下载，以及本地扫描、SAFE 组装和栅格预览速度。",
+          "优化应用启动与任务恢复响应，并通过虚拟化列表与流式增量渲染大幅提升大结果集与长对话的流畅度。",
+          "统一地图工作台与智能体结果列表的平铺、同幅、同轨归组体验，并新增 3D 按需指北针与内联结构化提问卡片。",
+        ],
+        itemsEn: [
+          "Accelerated NISAR online subset transfers and external-drive writes, full-scene Sentinel-1 downloads, local scanning, SAFE assembly, and raster previews.",
+          "Improved startup and task-restore responsiveness, and made large result lists and long streaming assistant chats noticeably smoother.",
+          "Unified Flat, Frame, and Track result grouping across the Map Workbench and assistant, and added a conditional 3D compass and inline structured question cards.",
+        ],
+        itemsJa: [
+          "NISAR オンライン切り出し転送と外付けドライブ書き込み、Sentinel-1 フルシーンダウンロード、ローカル走査、SAFE 再構成、ラスタープレビューを高速化しました。",
+          "起動とタスク復元の応答性を改善し、大量の検索結果や長文ストリーミング応答をより滑らかにしました。",
+          "地図ワークベンチとアシスタントの結果グループ化（フラット・同フレーム・同軌道）を統一し、条件付き 3D コンパスとインライン質問カードを追加しました。",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.1.3",
     date: "2026-12-22",
     title: "EOStage v0.1.3 正式版",

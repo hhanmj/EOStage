@@ -10246,7 +10246,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         // 1. Metadata check in Direct mode fails direct connect -> retries once via System Proxy
         let (check_res, _) = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + METADATA_CHECK_TIMEOUT,
             true,
@@ -10263,7 +10263,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let install_res = download_and_apply_app_update_inner_with_resolver(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -10319,7 +10319,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .expect("save manual proxy mode");
         let manual_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -10340,7 +10340,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .expect("save direct proxy mode");
         let no_proxy_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -10384,7 +10384,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let sha_err = download_and_apply_app_update_inner_with_resolver(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -10584,7 +10584,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             format!("http://127.0.0.1:{bad_redir_port}/repos/hhanmj/EOStage/releases/latest");
         let redir_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &redir_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -10653,7 +10653,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let disk_err = download_and_apply_app_update_inner_with_resolver(
             &app,
             &blocking_file,
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -11193,7 +11193,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -11383,7 +11383,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             "http://127.0.0.1:9/repos/hhanmj/EOStage/releases/latest",
             &in_flight,
@@ -11647,7 +11647,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -11746,7 +11746,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -11891,7 +11891,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -12039,7 +12039,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             let res = download_and_apply_app_update_inner_with_controls(
                 &app_1,
                 &out_dir_1,
-                "0.1.3",
+                "0.1.4",
                 &req_1,
                 &stall_meta_url,
                 &in_flight_1,
@@ -12107,7 +12107,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res_2 = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req_2,
             &ok_meta_url,
             &in_flight,

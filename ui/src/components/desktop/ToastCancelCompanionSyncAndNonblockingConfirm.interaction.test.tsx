@@ -200,7 +200,7 @@ function installSarBridge(overrides?: {
         ok: true,
         install_root: "D:\\EOStage",
         manifest_found: true,
-        app_version: "0.1.3",
+        app_version: "0.1.4",
         host_platform: "windows-x86_64",
         components: [
           {
