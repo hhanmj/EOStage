@@ -1937,6 +1937,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
                   unwrapped_valid_ratio: 0.885,
                   residue_count: 19637,
                   re_wrapped_rmse_rad: 5.06e-17,
+                  los_min_mm: -1853.76,
                   los_p98_abs_mm: 29.95,
                 }
               : n.node_id === "l3_dinsar_geocode_qc"
@@ -2151,7 +2152,16 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.ok(cb.textContent?.includes("+π"));
     // [P1 #3] Viewport warning includes actual DEM coverage percentage.
     assert.ok(view.getByTestId("insar-burst-warnings").textContent?.includes("6.7%"));
+    // [P1 #1] Preview img tightens cleanly when InsarLogDrawer is expanded.
+    assert.ok(view.getByTestId("insar-burst-preview-img").className.includes("max-h-[290px]"));
   });
+
+  fireEvent.click(view.getByTestId("insar-log-drawer-toggle-btn"));
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-log-drawer").getAttribute("data-expanded"), "true");
+    assert.ok(view.getByTestId("insar-burst-preview-img").className.includes("max-h-[210px]"));
+  });
+  fireEvent.click(view.getByTestId("insar-log-drawer-toggle-btn"));
 
   // Segmented toggle switches through all 5 layers including LOS Disp. (mm) with MintPy RdBu_r sign.
   fireEvent.click(view.getByTestId("insar-burst-preview-filt-btn"));
@@ -2273,6 +2283,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.equal(view.queryByTestId("insar-viewport-planned-l2"), null);
     assert.ok(view.getByTestId("insar-qc-metric-unwrapped_valid_ratio").textContent?.includes("88.5%"));
     assert.ok(view.getByTestId("insar-qc-metric-re_wrapped_rmse_rad") !== null);
+    assert.ok(view.getByTestId("insar-qc-metric-los_min_mm").textContent?.includes("-1,853.76 mm"));
   });
   fireEvent.click(view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc"));
   await waitFor(() => {
@@ -2624,9 +2635,18 @@ test("SOP-01 multi-burst rejects half-filled extra pair and persists esd_enabled
     assert.equal(view.getByTestId("insar-burst-save-inputs-btn").hasAttribute("disabled"), false);
   });
 
-  // Switch to l2_local_coreg_ifg and toggle esd_enabled -> persists immediately.
+  // Switch to l2_local_coreg_ifg and verify action order, write_rslc disabled state, and ESD persistence.
   fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+  const runBtn = await waitFor(() => view.getByTestId("insar-burst-run-btn"));
   const esdToggle = await waitFor(() => view.getByTestId("insar-burst-esd-toggle"));
+  assert.ok(
+    Boolean(runBtn.compareDocumentPosition(esdToggle) & Node.DOCUMENT_POSITION_FOLLOWING),
+    "Run button should appear above ESD toggle",
+  );
+  const writeRslcCheckbox = view.getByTestId("insar-param-write_rslc") as HTMLInputElement;
+  assert.equal(writeRslcCheckbox.disabled, true);
+  assert.equal(writeRslcCheckbox.checked, false);
+  assert.ok(view.getByTestId("insar-param-write-rslc-single-only-hint") !== null);
   fireEvent.click(esdToggle);
   await waitFor(() => {
     assert.equal(lastSavedEsd, false);

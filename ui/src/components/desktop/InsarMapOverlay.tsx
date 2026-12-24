@@ -275,7 +275,7 @@ export function InsarMapHudAndInspector({
           "pointer-events-auto border border-sp-line bg-sp-surface/95 shadow-overlay backdrop-blur-md text-xs transition-all motion-reduce:transition-none",
           cardCollapsed
             ? "rounded-full px-3 py-1.5 w-auto max-w-full"
-            : "w-[380px] max-w-full rounded-sp-card p-3 space-y-2",
+            : "w-[420px] max-w-full rounded-sp-card p-3 space-y-2",
         )}
       >
         <div className="flex items-center justify-between gap-2">

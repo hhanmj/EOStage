@@ -703,11 +703,16 @@ export function InsarStandardWorkbenchView({
       const geocodeResDeg = Number(
         inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
       );
+      const totalBursts = 1 + normalizedExtra.length;
       setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       setBurstLogsByProject((prev) => ({
         ...prev,
-        [targetProjectId]: ["[0%] start: Starting local single-burst D-InSAR"],
+        [targetProjectId]: [
+          totalBursts > 1
+            ? `[0%] start: Starting local multi-burst D-InSAR (${totalBursts} bursts)`
+            : "[0%] start: Starting local single-burst D-InSAR",
+        ],
       }));
       try {
         // Persist inputs first so reloading project keeps them bound, and immediately sync React state.

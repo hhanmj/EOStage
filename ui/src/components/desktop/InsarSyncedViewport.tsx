@@ -116,6 +116,7 @@ export function InsarSyncedViewport({
   const { t } = useI18n();
   const [l1View, setL1View] = useState<"map" | "baseline">("map");
   const [burstPreviewLayer, setBurstPreviewLayer] = useState<InsarBurstColorbarMode>("phase");
+  const [logDrawerExpanded, setLogDrawerExpanded] = useState(false);
 
   const effectiveWorkspace = linkedWorkspaceDir?.trim() || workspaceDir?.trim() || null;
   const latestRunWithPreview = [...runs]
@@ -290,11 +291,11 @@ export function InsarSyncedViewport({
       return (
         <div
           data-testid="insar-viewport-local-burst"
-          className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 pb-6 space-y-3 bg-sp-surface"
+          className="flex-1 min-h-0 overflow-y-auto px-4 pt-2 pb-4 space-y-2 bg-sp-surface"
         >
           {hasBurstResult ? (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-divider pb-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-divider pb-1.5">
                 <div
                   role="tablist"
                   className="inline-flex flex-wrap items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 text-xs gap-0.5"
@@ -334,7 +335,7 @@ export function InsarSyncedViewport({
               </div>
 
               {activeSrc && (
-                <div className="rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card p-1.5">
                   <img
                     src={activeSrc}
                     data-testid="insar-burst-preview-img"
@@ -343,7 +344,10 @@ export function InsarSyncedViewport({
                       burstTabs.find((tab) => tab.id === effectiveLayer)?.labelKey ??
                         "panels.insarWorkbench.burstTabWrappedPhase",
                     )}
-                    className="w-full max-h-[380px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
+                    className={cn(
+                      "w-full object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas",
+                      logDrawerExpanded ? "max-h-[210px]" : "max-h-[290px]",
+                    )}
                   />
                   <InsarBurstColorbar
                     mode={effectiveLayer}
@@ -354,7 +358,7 @@ export function InsarSyncedViewport({
               )}
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
-                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-1.5 border border-sp-divider">
                   <div className="text-sp-text-muted">
                     {t("panels.insarWorkbench.burstMetricMeanCoh")}
                   </div>
@@ -365,7 +369,7 @@ export function InsarSyncedViewport({
                     {formatStatNum(meanCoh, 3)}
                   </div>
                 </div>
-                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-1.5 border border-sp-divider">
                   <div className="text-sp-text-muted">
                     {t("panels.insarWorkbench.burstMetricMedianP90Coh")}
                   </div>
@@ -373,7 +377,7 @@ export function InsarSyncedViewport({
                     {formatStatNum(medianCoh, 3)} / {formatStatNum(p90Coh, 3)}
                   </div>
                 </div>
-                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-1.5 border border-sp-divider">
                   <div className="text-sp-text-muted">
                     {t("panels.insarWorkbench.burstMetricBaselines")}
                   </div>
@@ -381,7 +385,7 @@ export function InsarSyncedViewport({
                     {formatStatNum(bperp, 1)} m / {formatStatNum(btemp, 1)} d
                   </div>
                 </div>
-                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-1.5 border border-sp-divider">
                   <div className="text-sp-text-muted">
                     {t("panels.insarWorkbench.burstMetricValidRatio")}
                   </div>
@@ -760,6 +764,7 @@ export function InsarSyncedViewport({
         defaultFilterMode={
           activeRecipeId === "sop_01_local_dinsar" && isPlannedNode ? "stage" : "all"
         }
+        onExpandedChange={setLogDrawerExpanded}
       />
     </main>
   );

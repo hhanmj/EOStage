@@ -267,7 +267,10 @@ function formatQcMetricValue(
     typeof value === "number" &&
     Number.isFinite(value)
   ) {
-    return `${value.toFixed(2)} mm`;
+    return `${value.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })} mm`;
   }
   if (key === "re_wrapped_rmse_rad" && typeof value === "number" && Number.isFinite(value)) {
     return `${value === 0 ? "0.0" : value.toExponential(1)} rad`;
@@ -775,7 +778,9 @@ export function InsarNodeInspector({
     }
 
     if (key === "write_rslc" || key === "goldstein_enabled" || key === "geocode_enabled") {
-      const checked = Boolean(val);
+      const isMultiBurstWriteRslc =
+        key === "write_rslc" && (burstDraft.extra_burst_pairs?.length ?? 0) > 0;
+      const checked = isMultiBurstWriteRslc ? false : Boolean(val);
       const labelKey =
         key === "write_rslc"
           ? "panels.insarWorkbench.burstWriteRslcLabel"
@@ -788,25 +793,40 @@ export function InsarNodeInspector({
             <label
               htmlFor={controlId}
               title={
-                key === "write_rslc"
-                  ? t("panels.insarWorkbench.burstWriteRslcTooltip")
-                  : undefined
+                isMultiBurstWriteRslc
+                  ? t("panels.insarWorkbench.burstWriteRslcSingleOnlyHint")
+                  : key === "write_rslc"
+                    ? t("panels.insarWorkbench.burstWriteRslcTooltip")
+                    : undefined
               }
-              className="flex items-center gap-2 text-xs text-sp-text cursor-pointer min-w-0"
+              className={cn(
+                "flex items-center gap-2 text-xs min-w-0",
+                isMultiBurstWriteRslc
+                  ? "text-sp-text-muted cursor-not-allowed"
+                  : "text-sp-text cursor-pointer",
+              )}
             >
               <input
                 id={controlId}
                 type="checkbox"
                 data-testid={controlId}
-                disabled={locked || isPlanned}
+                disabled={locked || isPlanned || isMultiBurstWriteRslc}
                 checked={checked}
                 onChange={(e) => onUpdateParam(key, e.target.checked)}
-                className="h-3.5 w-3.5 accent-[var(--sp-accent-fill)]"
+                className="h-3.5 w-3.5 accent-[var(--sp-accent-fill)] disabled:cursor-not-allowed"
               />
               <span className="truncate">{t(labelKey)}</span>
             </label>
             {paramBadge(key)}
           </div>
+          {isMultiBurstWriteRslc && (
+            <p
+              data-testid="insar-param-write-rslc-single-only-hint"
+              className="pl-5 text-xs text-sp-text-muted"
+            >
+              {t("panels.insarWorkbench.burstWriteRslcSingleOnlyHint")}
+            </p>
+          )}
         </div>
       );
     }
@@ -1242,6 +1262,19 @@ export function InsarNodeInspector({
         const hasExtra = (burstDraft.extra_burst_pairs?.length ?? 0) > 0;
         return (
           <div className="space-y-2">
+            {onRunLocalBurst && (
+              <button
+                type="button"
+                data-testid="insar-burst-run-btn"
+                disabled={!burstInputsValid || localBurstRunning}
+                onClick={() => void onRunLocalBurst(burstDraft)}
+                className="eo-settings-btn-secondary h-8 w-full justify-center px-3 text-xs disabled:opacity-45"
+              >
+                {localBurstRunning
+                  ? t("panels.insarWorkbench.burstRunningBtn")
+                  : t("panels.insarWorkbench.burstRunBtn")}
+              </button>
+            )}
             {hasExtra && (
               <label
                 title={t("panels.insarWorkbench.burstEsdEnabledHint")}
@@ -1263,19 +1296,6 @@ export function InsarNodeInspector({
                 />
                 <span>{t("panels.insarWorkbench.burstEsdEnabledLabel")}</span>
               </label>
-            )}
-            {onRunLocalBurst && (
-              <button
-                type="button"
-                data-testid="insar-burst-run-btn"
-                disabled={!burstInputsValid || localBurstRunning}
-                onClick={() => void onRunLocalBurst(burstDraft)}
-                className="eo-settings-btn-secondary h-8 w-full justify-center px-3 text-xs disabled:opacity-45"
-              >
-                {localBurstRunning
-                  ? t("panels.insarWorkbench.burstRunningBtn")
-                  : t("panels.insarWorkbench.burstRunBtn")}
-              </button>
             )}
           </div>
         );
@@ -1607,7 +1627,7 @@ export function InsarNodeInspector({
         )}
 
         {activeTab === "qc" && (
-          <div data-testid="insar-inspector-qc-panel" className="space-y-3 text-xs">
+          <div data-testid="insar-inspector-qc-panel" className="space-y-3 pb-4 text-xs">
             {/* Compact 1-line verdict badge; full InsarModeQualityCard lives in the right viewport to avoid duplication */}
             {node.node_id === "post_process" && modeQuality && (
               <div

@@ -12,6 +12,7 @@ export interface InsarLogDrawerProps {
   selectedStageKey: string;
   emptyLabel?: string;
   defaultFilterMode?: "all" | "stage";
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
 export function InsarLogDrawer({
@@ -21,6 +22,7 @@ export function InsarLogDrawer({
   selectedStageKey,
   emptyLabel,
   defaultFilterMode = "all",
+  onExpandedChange,
 }: InsarLogDrawerProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -143,7 +145,11 @@ export function InsarLogDrawer({
             type="button"
             data-testid="insar-log-drawer-toggle-btn"
             aria-expanded={expanded}
-            onClick={() => setExpanded((prev) => !prev)}
+            onClick={() => {
+              const next = !expanded;
+              setExpanded(next);
+              onExpandedChange?.(next);
+            }}
             className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover cursor-pointer whitespace-nowrap"
           >
             <span>
