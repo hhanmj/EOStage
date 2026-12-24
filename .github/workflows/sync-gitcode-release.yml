@@ -251,9 +251,9 @@ jobs:
                   f"GitHub release {tag} must include both {manifest_v1_name} and "
                   f"{manifest_v1_sig_name} together (refusing unpaired mirror sync)."
               )
-          if target_semver >= (0, 1, 4) and not (has_v1_manifest and has_v1_sig):
+          if target_semver >= (0, 1, 5) and not (has_v1_manifest and has_v1_sig):
               sys.exit(
-                  f"GitHub release {tag} is >= v0.1.4 and must include both "
+                  f"GitHub release {tag} is >= v0.1.5 and must include both "
                   f"{manifest_v1_name} and {manifest_v1_sig_name}."
               )
 

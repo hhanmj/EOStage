@@ -68,21 +68,18 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
         category: "features",
         items: [
           "新增 SWOT L2 陆地水文产品检索、校验下载与快速地图叠加，并支持 NASA NISAR L 波段已验证官方产品集合与升降轨筛选去重。",
-          "新增签名安全更新校验与 macOS 原子自更新流程，并支持签名远端数据目录热更新。",
           "为工作台与智能体新增独立的本地 Sentinel-1 Burst 转 ESA .SAFE 重构工具。",
           "增强 GEE 云端计算体验，支持去云掩膜、传感器定标、工作区隔离与卷帘对比、科学配方执行及可复现脚本生成。",
           "新增网络场景预设、第 10 个公共开放数据渠道、一键代理重试与上游故障脱敏诊断。",
         ],
         itemsEn: [
           "Added SWOT L2 terrestrial hydrology search, verified download, and quick map overlay, plus NASA NISAR L-band Validated collection support with orbit filtering and deduplication.",
-          "Added signed release verification and atomic macOS self-updates alongside signed remote catalog hot-updates.",
           "Added a standalone local Sentinel-1 Burst to ESA .SAFE reconstruction tool for both the workbench and assistant.",
           "Expanded GEE cloud workflows with pixel cloud masking, sensor calibration, isolated split-map layers and swipe comparison, scientific recipes, and reproducible script generation.",
           "Added network scene presets, a 10th public data channel, one-click proxy retry, and sanitized upstream failure diagnostics.",
         ],
         itemsJa: [
           "SWOT L2 陸域水文プロダクトの検索・検証ダウンロード・地図オーバーレイに対応し、NASA NISAR L バンド検証済みコレクションと軌道フィルタ・重複排除を追加しました。",
-          "署名付き更新検証と macOS アトミック自動更新、および署名付きリモートカタログのホットアップデートに対応しました。",
           "ワークベンチとアシスタントの両方にローカル Sentinel-1 Burst から ESA .SAFE への再構成ツールを追加しました。",
           "GEE クラウド解析を強化し、雲マスク、センサ校正、ワークスペース分離・スワイプ比較、科学レシピ、再現可能スクリプト生成に対応しました。",
           "ネットワークプリセット、10 番目のパブリックデータチャネル、ワンクリックプロキシ再試行、上流障害の安全な診断を追加しました。",
@@ -93,17 +90,17 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
         items: [
           "显著加速 NISAR 在线裁剪传输与外置盘写入、Sentinel-1 整景批量下载，以及本地扫描、SAFE 组装和栅格预览速度。",
           "优化应用启动与任务恢复响应，并通过虚拟化列表与流式增量渲染大幅提升大结果集与长对话的流畅度。",
-          "统一地图工作台与智能体结果列表的平铺、同幅、同轨归组体验，并新增 3D 按需指北针与内联结构化提问卡片。",
+          "统一地图工作台与智能体结果列表的平铺、同幅、同轨归组体验，新增 3D 按需指北针与内联结构化提问卡片，并打磨「关于 EOStage」弹窗细节。",
         ],
         itemsEn: [
           "Accelerated NISAR online subset transfers and external-drive writes, full-scene Sentinel-1 downloads, local scanning, SAFE assembly, and raster previews.",
           "Improved startup and task-restore responsiveness, and made large result lists and long streaming assistant chats noticeably smoother.",
-          "Unified Flat, Frame, and Track result grouping across the Map Workbench and assistant, and added a conditional 3D compass and inline structured question cards.",
+          "Unified Flat, Frame, and Track result grouping across the Map Workbench and assistant, added a conditional 3D compass and inline structured question cards, and polished the About EOStage dialog.",
         ],
         itemsJa: [
           "NISAR オンライン切り出し転送と外付けドライブ書き込み、Sentinel-1 フルシーンダウンロード、ローカル走査、SAFE 再構成、ラスタープレビューを高速化しました。",
           "起動とタスク復元の応答性を改善し、大量の検索結果や長文ストリーミング応答をより滑らかにしました。",
-          "地図ワークベンチとアシスタントの結果グループ化（フラット・同フレーム・同軌道）を統一し、条件付き 3D コンパスとインライン質問カードを追加しました。",
+          "地図ワークベンチとアシスタントの結果グループ化（フラット・同フレーム・同軌道）を統一し、条件付き 3D コンパス、インライン質問カード、「EOStage について」ダイアログの細部を改善しました。",
         ],
       },
     ],

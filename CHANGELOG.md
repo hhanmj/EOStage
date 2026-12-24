@@ -2,10 +2,13 @@
 
 ## [0.1.4] - 2026-12-24
 
+### 概要
+EOStage v0.1.4 重点修复了智能体与地图工作台协同、NISAR 在线裁剪确认、行政区边界解析及 Windows 自动更新中的多项关键问题，新增 SWOT L2 陆地水文产品、NASA NISAR L 波段已验证集合与多项 GEE 云端计算能力，并对传输、渲染与启动性能进行了全面加速。
+
 ### 问题修复
 - **智能体 NISAR 裁剪确认、研究区透传与轨道/帧摘要修复（#176）：** 防止确认卡片勾选裁剪开关时误报方案过期（规范化开关状态回显并将方案有效期延长至 60 分钟），在打开/模型瞬时失败时保留待确认方案并在过期卡片提供一键「重新生成方案」；为建单步骤补齐显式裁剪频段、极化、模式与研究区参数（覆盖 ASF L 波段与 Bhoonidhi S 波段，不支持的数据集严格报错而不静默降级整景），修复会话工作研究区在扩展工具调用中被覆盖丢失的问题，并在分页结果中提供轨道、帧号、升降轨、覆盖率与同轨同帧分组摘要。
 - **智能体同步至地图工作台、POEORB 白名单与隐藏画布定位修复（#177、#173）：** 同步时完整承接研究区、数据源、时间范围、产品级别与真实检索结果批次；将 NISAR L/S 变体与历史别名统一规范为已注册资源 ID，防止静默重置为 Sentinel-1；为 Sentinel-1 精密轨道（POEORB）启用严格正白名单守卫，避免 NISAR 或其他非 Sentinel-1 景误显示轨道徽章；在隐藏预挂载的 MapLibre 画布切换可见时先同步调整至真实尺寸再执行范围聚焦，避免定位偏移或被提前消费。
-- **行政区边界解析、任务进度胶囊与研究区图层顺序修复（#175）：** 加固权威行政区多边形拓扑校验以支持超过 2,048 顶点的复杂边界而不产生包围盒漂移，规范化 GeoJSON 坐标并防御畸形几何；加固智能体定位按钮白名单与任务进度胶囊状态同步；保持研究区边框空心显示（位于栅格预览之上、影像足迹之下），并通用化缺失账号提示文案。
+- **行政区边界解析、任务进度胶囊与研究区图层顺序修复（#175）：** 加固权威行政区多边形拓扑校验以支持超过 2,048 顶点的复杂边界而不产生包围盒漂移，规范化 GeoJSON 坐标并防御畸形几何；加固智能体定位按钮白名单与任务进度胶囊状态同步；保持研究区边框空心显示（位于栅格预览之上、影像范围之下），并通用化缺失账号提示文案。
 - **3D 切回 2D 自动回北与按需 3D 指北针（#174）：** 从 3D 地球切回 2D 平面视图时自动将方位角与俯仰角复位为正北水平（支持系统「减少动态效果」设置直接跳变），并在 3D 模式下按需显示指北针。
 - **Windows 自动更新器代理/DNS/IPv6 与句柄锁定加固（#159）：** 在代理模式下跳过本地 DNS 预检以交由代理远端解析，仅针对官方更新域名放行常见 TUN Fake-IP 段（IPv4/IPv6），严格校验 Windows/macOS 系统代理地址并扩展诊断详情脱敏规则（含路径、UNC 与凭据），解决更新检查与下载中的连接异常和文件占用失败。
 - **智能体定位预览框、提问卡片与表格操作栏修复（#152、#165）：** 移除定位地图时提前绘制且易残留的粗略矩形框，将提问交互重构为内联结构化提问卡片；将智能体分屏地图来源胶囊的紫色圆点替换为中性图层图标，并对齐 Markdown 标题与表格复制/CSV/展开操作栏布局。
@@ -13,8 +16,6 @@
 - **应用更新进度订阅与伴随精密轨道级联取消修复（#140）：** 授权原生更新进度事件订阅并在更新弹窗中将实时速率独立成行显示（标题栏更新胶囊保持精简文案，悬停提示完整速率与镜像源），确保分景取消时同步级联取消无已交付兄妹项的伴随精密轨道任务，并拦截取消后晚到的伴随任务创建。
 
 ### 新功能
-- **Ed25519 双槽更新信任链与 macOS 原子自更新（#169）：** 引入双槽 Ed25519 签名发布清单校验（`release-manifest.v1.json` + `.sig`，缺失或异常均 Fail-Closed 阻断降级）与 SemVer 防降级保护；新增 macOS 应用包原子替换自更新流程（含符号链接链逐步安全校验与 DMG 回退引导），并同步打磨「关于 EOStage」弹窗样式。
-- **签名远端目录热更新与叠加层单一真相源（#160）：** 支持基于双槽 Ed25519 验签与官方域名白名单的远端目录叠加层热更新（ETag/304 零遥测刷新、断电安全磁盘缓存、启动零阻塞加载），统一手动工作台与智能体的资源注册表读取来源。
 - **NASA SWOT L2 陆地水文产品接入（#151）：** 新增 SWOT L2 水文目录检索、校验下载与快速地图叠加显示，扩展内陆水域与地表水文观测渠道。
 - **NASA NISAR L 波段 Validated 官方集合支持（#153）：** 支持 P05036 已验证（Validated）L 波段全 8 类科学产品集合与暂定（Provisional）集合并行检索，新增 CMR 权威 CRID 提取、服务端升降轨筛选及跨页/跨版本去重。
 - **GEE 云端计算科学增强与工作区隔离（#148、#155、#164、#166）：** 支持像元级去云掩膜、传感器定标、运行时自愈、动态重新配图与云端像元探测；实现智能体分屏地图与手动工作台之间的云端图层、卷帘和回合回滚完全隔离，计算确认卡片升级为面向科研人员的方案与配额摘要（附折叠只读溯源抽屉）；新增 GEE 科学计算护栏、GEE-Bench v1 基准、专家技能包、复合科学配方 DAG 执行与确定性零密钥可复现脚本生成器。
@@ -22,6 +23,7 @@
 - **受管外部直连流式下载与无障碍同步（#156）：** 为受管外部直连下载补齐流式实时进度、断点续传、去重、临时文件隔离及分项暂停/取消，并同步标题栏更新胶囊的无障碍标签。
 - **网络场景预设、第 10 个公共数据渠道与一键代理重试（#142）：** 新增 3 组网络场景预设、第 10 个免账号公共数据渠道与 GEM-15 代理路由支持，在明确的传输故障错误上提供一键切换代理重试。
 - **上游故障脱敏诊断与智能体/技能工程护栏（#144、#146、#147、#149、#150）：** 新增按故障触发的上游服务脱敏诊断与仅存在性凭据探测；为智能体工具目录引入负向能力边界声明、运行时护栏与声明式回放评估框架；新增技能确定性 CI 校验器、AST 脚本安全门禁、按需延迟加载目录（排除 `__pycache__/*.pyc`）与数据源端点健康定时巡检工作流。
+- **预置双槽 Ed25519 更新验签与远端目录叠加层客户端基座（#169、#160）：** 已在客户端代码预置双槽 Ed25519 发布清单验签、macOS 应用包原子替换自更新及签名远端目录叠加层热更新基座，并同步打磨「关于 EOStage」弹窗样式；上述签名功能待后续发布版本启用正式公钥与线上配置端点后生效，v0.1.4 本身继续使用 `SHA256SUMS.txt` + `latest-release.json` 进行更新校验，以保证平滑升级至未来版本。
 
 ### 体验优化
 - **NISAR V2 远端 HDF5 裁剪传输与 ExFAT 落盘加速（#178）：** 优化 V2 科学数据流式传输管线与 ExFAT 外置盘发布流程，落实统一字节预算门控并修复请求槽等待死锁与关停记账丢失。
@@ -32,6 +34,43 @@
 - **统一地图工作台与智能体结果归组组件（#161）：** 将两端的平铺 / 同幅 / 同轨归组状态与显隐筛选收敛至共享组件，交互行为与视觉样式完全一致。
 - **Sentinel-1 SLC 整景批量下载加速（#141）：** 支持复用新鲜的 307 S3 预签名 URL、本地高速磁盘直写（避免冗余 SSD 暂存）及按 429/503 压力自适应调整分段并发与停滞恢复。
 - **工程与 CI 稳定性（#139、#154、#162、#170、#171）：** 标准化双语发布说明模板与 `v` 前缀标题，引入 Windows CI `nextest` 指数退避重试与定时脆弱测试修复，新增底层工具扩展冻结门禁及 7 原语/错误处方契约校验。
+
+---
+
+### Summary
+EOStage v0.1.4 resolves key defects across assistant-to-workbench syncing, NISAR subset confirmation, administrative boundary parsing, and Windows auto-updates. It also introduces SWOT L2 hydrology support, NASA NISAR L-band Validated collections, expanded GEE cloud workflows, and broad performance gains across transfers, rendering, and startup.
+
+### Bug Fixes
+- **Assistant NISAR subset confirmation, AOI inheritance, and orbit/frame metadata (#176):** Fixed premature `plan_expired` errors when toggling subset switches (extending plan TTL to 60 minutes and adding one-click plan regeneration), added explicit frequency/polarization/mode/AOI fields for ASF L-band and Bhoonidhi S-band without silent full-scene fallback, stopped shadowing session AOIs in extension tools, and exposed track/frame/orbit/overlap summaries on paged results.
+- **Assistant-to-workbench sync, POEORB allowlist, and hidden-map resize (#177, #173):** Completed full handoff of AOI, dataset, date range, product level, and scene batches; normalized NISAR aliases so views never reset to Sentinel-1; enforced a strict Sentinel-1 allowlist for POEORB badges; and synchronously resized hidden MapLibre canvases before camera fit.
+- **Authoritative boundary parsing, progress pill sync, and AOI layering (#175):** Hardened topology validation for >2,048-vertex administrative polygons, normalized GeoJSON coordinates, tightened locate-button allowlists and task-progress pill sync, kept AOI outlines hollow above raster previews and below scene extents, and generalized missing-account copy.
+- **Automatic north reset on 3D-to-2D switch and conditional 3D compass (#174):** Reset bearing and pitch smoothly to north-up when returning to 2D (respecting reduced-motion preferences) and displayed a compass conditionally in 3D mode.
+- **Windows updater proxy/DNS/IPv6/file-lock fixes (#159):** Skipped local DNS pre-screening in proxy mode, scoped TUN Fake-IP exemptions strictly to official update hosts, validated system proxy URLs, and broadened diagnostic redaction.
+- **Locate-map preview overlay, inline question card, and table action bars (#152, #165):** Removed lingering coarse rectangle previews, introduced inline structured question cards, replaced the violet provenance pill dot with a neutral icon, and aligned Markdown table copy/CSV/expand controls.
+- **Sentinel-1 `SLC-BURST` field fixes (#143):** Added bounded structural checks for reusing unledgered `.tiff/.xml` bursts and fixed dual pause/resume, partial-page paging, Path/Swath filters, ASF timeouts, and destination labels.
+- **Update progress subscriptions and companion orbit cancellation (#140):** Restored native update progress events with a dedicated transfer-rate row (while keeping the titlebar pill concise with hover details), cascaded cancellations to linked precise-orbit tasks, and blocked late companion creation after cancellation.
+
+### New Features
+- **NASA SWOT L2 terrestrial hydrology (#151):** Added SWOT L2 catalog search, verified download, and fast map overlays.
+- **NASA NISAR L-band Validated collections (#153):** Supported Validated (P05036) alongside Provisional L-band collections with CRID extraction, server-side orbit filtering, and deduplication.
+- **GEE cloud scientific workflows and workspace isolation (#148, #155, #164, #166):** Added pixel cloud masking, sensor calibration, self-healing runtime, dynamic restyling, cloud pixel probes, workspace-isolated split-map cloud layers/swipe/rollback, scientist-facing confirmation cards, guardrails, GEE-Bench v1, compound DAG recipes, and deterministic zero-secret reproducible script generation.
+- **Standalone local Sentinel-1 Burst to ESA `.SAFE` tool (#145):** Added a local reconstruction tool accessible from both the Map Workbench and the assistant.
+- **Managed external direct-download streaming (#156):** Added live streaming progress, resume, dedup, temp-file isolation, per-item pause/cancel, and synced titlebar update pill accessibility labels.
+- **Network presets, 10th public channel, and one-click proxy retry (#142):** Added three network scene presets, a 10th open public channel, GEM-15 routing, and one-click proxy retry on transport failures.
+- **Upstream diagnostics and agent/skills guardrails (#144, #146, #147, #149, #150):** Added on-failure scrubbed upstream diagnostics, presence-only credential probing, negative-capability boundaries, declarative replay evaluation, deterministic Skills CI/AST validation (excluding `__pycache__/*.pyc`), and endpoint health monitoring.
+- **Pre-staged Ed25519 trust-chain and remote catalog overlay foundations (#169, #160):** Pre-staged dual-slot Ed25519 manifest verification, macOS atomic self-update, and signed remote catalog overlay client code, along with About modal polish. These signed features remain inactive until release public keys and the remote endpoint are enabled in a future release; v0.1.4 continues verifying updates via `SHA256SUMS.txt` + `latest-release.json` so upgrades to future releases remain seamless.
+
+### Improvements
+- **Faster NISAR V2 remote HDF5 transfers and ExFAT publication (#178):** Improved streaming pipelines with unified byte-budget gating and fixed request-slot wait deadlocks and shutdown accounting drops.
+- **Parallelized local scan, SAFE assembly, AOI filtering, and raster previews (#167, #168):** Parallelized directory scans, SAFE assembly, R-tree filtering, streaming previews, and bounded raster strips with safe PROJ handle lifetimes and nodata pass-through, plus coalesced progress writes and bounded NISAR range prefetch.
+- **SQLite WAL tuning, async startup warmup, and parallel credential cache (#163):** Enabled WAL `NORMAL`, materialized `core_restore` summaries, moved startup probes off the critical path, and parallelized keyring cache reads.
+- **Zero-storm streaming chat and parallel read-only tools (#158):** Added rAF-batched live deltas, incremental Markdown rendering, streaming secret scrubbing, parallel read-only tool calls, and strict web-taint isolation.
+- **Frontend rendering and chunking upgrades (#157):** Switched MapLibre hover/selection updates to `feature-state` O(1), added list virtualization, route-level code splitting, and `lazyWithRetry`.
+- **Unified result grouping components (#161):** Shared Flat/Frame/Track grouping state and visibility filters across the Map Workbench and assistant.
+- **Faster full-scene Sentinel-1 SLC batches (#141):** Reused fresh 307 S3 presigned URLs, bypassed redundant SSD staging on fast local disks, and tuned segmented concurrency dynamically under 429/503 pressure.
+- **Engineering and CI stability (#139, #154, #162, #170, #171):** Standardized the bilingual release-notes template and `v`-prefixed titles, added Windows CI `nextest` retry backoff and timing-flake fixes, and added tool-growth freeze and 7-primitive/error-prescription contracts.
+
+[完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/compare/v0.1.3...v0.1.4)
 
 ## [0.1.3] - 2026-12-22
 
