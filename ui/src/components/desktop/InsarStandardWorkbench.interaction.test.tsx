@@ -2129,6 +2129,15 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.ok(cb.textContent?.includes("蓝 = 远离视线 / 沉降"));
     assert.ok(cb.textContent?.includes("红 = 靠近视线 / 抬升"));
   });
+  // [Slice-2A] On L3 Geocode node with safe map overlay, exactly ONE Push-to-Map CTA renders (viewport top-right only).
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc"));
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("insar-inspector-push-to-map-btn"), null);
+    assert.equal(
+      view.container.querySelectorAll("[data-testid='insar-push-to-map-btn']").length,
+      1,
+    );
+  });
   fireEvent.click(view.getByTestId("insar-push-to-map-btn"));
   await waitFor(() => {
     assert.ok(pushedLayer !== null);
@@ -2149,6 +2158,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   });
 
   // Verify non-data:image/png;base64 URLs are strictly rejected.
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
   injectUnsafeUrl = true;
   fireEvent.click(view.getByTestId("insar-burst-run-btn"));
   await waitFor(() => {
@@ -2229,6 +2239,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.equal(view.queryByTestId("insar-viewport-planned-l2"), null);
     assert.ok(view.getByTestId("insar-qc-metric-geocode_shape").textContent?.includes("1,119 × 3,474"));
     assert.ok(view.getByTestId("insar-qc-metric-geocode_valid_pixel_ratio").textContent?.includes("98.1%"));
+    assert.equal(view.queryByTestId("insar-inspector-push-to-map-btn"), null);
   });
 });
 

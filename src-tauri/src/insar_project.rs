@@ -1742,7 +1742,7 @@ fn compute_sop01_stale_flags(
             || cur_unw_min != sig.unwrap_min_component_pixels;
         let geocode_stale = unwrap_stale
             || cur_geo_en != sig.geocode_enabled
-            || (cur_geo_en && (cur_geo_res - sig.geocode_resolution_deg).abs() > 1e-9);
+            || (cur_geo_en && (cur_geo_res - sig.geocode_resolution_deg).abs() > 1e-5);
         (
             rslc_stale,
             dem_orbit_stale,
@@ -5017,7 +5017,33 @@ mod tests {
         assert!(m5["l2_local_unwrap"]);
         assert!(m5["l3_dinsar_geocode_qc"]);
 
-        // Changing geocode_resolution_deg ONLY -> marks ONLY l3_dinsar_geocode_qc stale.
+        // Rounded 6-decimal UI value 0.000278 must match default 1/3600 (0.000277777...) without false stale.
+        let geo_rounded = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "geocode_resolution_deg".to_owned(),
+                    serde_json::json!(0.000278),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !qmap(&geo_rounded)["l3_dinsar_geocode_qc"],
+            "0.000278 must match default 1/3600 within 1e-5 epsilon"
+        );
+
+        // Changing geocode_resolution_deg materially -> marks ONLY l3_dinsar_geocode_qc stale.
         let geo_changed = update_project_recipe(
             &state,
             &ifg,

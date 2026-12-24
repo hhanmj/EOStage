@@ -47,7 +47,6 @@ export interface InsarNodeInspectorProps {
   onOpenEvidenceDir?: (path: string) => void;
   onDiagnoseError?: (summary?: string | null) => void;
   onInterpretResults?: () => void;
-  onPushLocalBurstToMap?: () => void;
   modeQuality?: InsarModeQualityVerdict | null;
   availableStacks?: readonly IfgStackSummary[];
   linkedManifestId?: string | null;
@@ -409,7 +408,6 @@ export function InsarNodeInspector({
   onOpenEvidenceDir,
   onDiagnoseError: _onDiagnoseError,
   onInterpretResults: _onInterpretResults,
-  onPushLocalBurstToMap,
   modeQuality = null,
   availableStacks = [],
   linkedManifestId = null,
@@ -802,11 +800,50 @@ export function InsarNodeInspector({
       );
     }
 
+    if (key === "geocode_resolution_deg") {
+      const rawRes =
+        typeof val === "number" && Number.isFinite(val) ? val : 0.0002777777777777778;
+      const presets: ReadonlyArray<{ value: string; num: number; labelKey: MessageKey }> = [
+        { value: "0.000278", num: 0.000278, labelKey: "panels.insarWorkbench.burstGeocodeRes30m" },
+        { value: "0.000556", num: 0.000556, labelKey: "panels.insarWorkbench.burstGeocodeRes60m" },
+        { value: "0.000833", num: 0.000833, labelKey: "panels.insarWorkbench.burstGeocodeRes90m" },
+      ];
+      const matched = presets.find((p) => Math.abs(p.num - rawRes) < 1e-5);
+      const selectedValue = matched ? matched.value : rawRes.toFixed(6);
+      const options = matched
+        ? presets.map((p) => ({ value: p.value, label: t(p.labelKey) }))
+        : [
+            ...presets.map((p) => ({ value: p.value, label: t(p.labelKey) })),
+            { value: selectedValue, label: `${selectedValue}°` },
+          ];
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.burstGeocodeResLabel")}
+            </span>
+            {paramBadge(key)}
+          </div>
+          <SpSelect
+            data-testid={controlId}
+            value={selectedValue}
+            disabled={locked || isPlanned}
+            options={options}
+            onChange={(v) => {
+              const parsed = Number.parseFloat(v);
+              if (Number.isFinite(parsed) && parsed >= 0.00005 && parsed <= 0.05) {
+                onUpdateParam(key, parsed);
+              }
+            }}
+          />
+        </div>
+      );
+    }
+
     if (
       key === "goldstein_alpha" ||
       key === "unwrap_coherence_threshold" ||
-      key === "unwrap_min_component_pixels" ||
-      key === "geocode_resolution_deg"
+      key === "unwrap_min_component_pixels"
     ) {
       const meta =
         key === "goldstein_alpha"
@@ -827,23 +864,14 @@ export function InsarNodeInspector({
                 step: 0.05,
                 isInt: false,
               }
-            : key === "unwrap_min_component_pixels"
-              ? {
-                  label: "panels.insarWorkbench.burstUnwrapMinPxLabel" as MessageKey,
-                  def: 64,
-                  min: 1,
-                  max: 10000,
-                  step: 16,
-                  isInt: true,
-                }
-              : {
-                  label: "panels.insarWorkbench.burstGeocodeResLabel" as MessageKey,
-                  def: 0.0002777777777777778,
-                  min: 0.00005,
-                  max: 0.05,
-                  step: 0.0001,
-                  isInt: false,
-                };
+            : {
+                label: "panels.insarWorkbench.burstUnwrapMinPxLabel" as MessageKey,
+                def: 64,
+                min: 1,
+                max: 10000,
+                step: 16,
+                isInt: true,
+              };
       const numVal = typeof val === "number" && Number.isFinite(val) ? val : meta.def;
       return (
         <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
@@ -1078,21 +1106,6 @@ export function InsarNodeInspector({
                   : t("panels.insarWorkbench.burstRunBtn")}
               </button>
             )}
-          </div>
-        );
-      }
-
-      if (node.node_id === "l3_dinsar_geocode_qc" && onPushLocalBurstToMap) {
-        return (
-          <div className="space-y-2">
-            <button
-              type="button"
-              data-testid="insar-inspector-push-to-map-btn"
-              onClick={onPushLocalBurstToMap}
-              className="eo-settings-btn-secondary h-8 w-full justify-center px-3 text-xs"
-            >
-              <span>{t("panels.hyp3.pushToMapBtn")}</span>
-            </button>
           </div>
         );
       }

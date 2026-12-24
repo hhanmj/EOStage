@@ -980,7 +980,6 @@ export function InsarStandardWorkbenchView({
             onOpenEvidenceDir={handleOpenDir}
             onDiagnoseError={onDiagnoseError}
             onInterpretResults={onInterpretResults}
-            onPushLocalBurstToMap={handlePushLocalBurstOverlay}
             modeQuality={modeQuality}
             availableStacks={availableStacks}
             linkedManifestId={inspection?.manifest.linked_manifest_id ?? null}

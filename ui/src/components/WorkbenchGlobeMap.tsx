@@ -810,6 +810,9 @@ export function WorkbenchGlobeMap({
   isVisible = true,
   resizeSuspended = false,
   focusBoundsRequest = null,
+  focusPadding,
+  focusMaxZoom,
+  focusDurationMs,
   onError,
 }: {
   projection?: MapLibreProjectionType;
@@ -847,6 +850,9 @@ export function WorkbenchGlobeMap({
   isVisible?: boolean;
   resizeSuspended?: boolean;
   focusBoundsRequest?: { bbox: Bbox; nonce?: number; seq?: number } | null;
+  focusPadding?: { top: number; right: number; bottom: number; left: number };
+  focusMaxZoom?: number;
+  focusDurationMs?: number;
   onError?: () => void;
 }) {
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -942,14 +948,18 @@ export function WorkbenchGlobeMap({
     pendingZoomTargetRef.current = null;
     const container = map.getContainer?.();
     const width = container?.clientWidth || 640;
+    const effectivePadding = focusPadding ?? FOCUS_FIT_PADDING;
+    const effectiveMaxZoom = focusMaxZoom ?? 13;
+    const reduced = durationOverride === 0 || prefersReducedMotion();
+    const effectiveDuration = durationOverride ?? (reduced ? 0 : focusDurationMs);
     const cmd = computeSceneFocusCamera({
       bbox: targetBbox,
       geojson,
       currentBearing: map.getBearing(),
       width,
-      maxZoom: 13,
-      padding: FOCUS_FIT_PADDING,
-      reducedMotion: durationOverride === 0 || prefersReducedMotion(),
+      maxZoom: effectiveMaxZoom,
+      padding: effectivePadding,
+      reducedMotion: reduced,
     });
     if (!cmd) return;
     if (cmd.kind === "flyTo" && typeof map.flyTo === "function") {
@@ -957,19 +967,19 @@ export function WorkbenchGlobeMap({
         center: cmd.center,
         zoom: cmd.zoom,
         bearing: cmd.bearing,
-        duration: durationOverride ?? cmd.duration,
+        duration: effectiveDuration ?? cmd.duration,
       });
     } else if (cmd.kind === "fitBounds") {
       map.fitBounds(cmd.bounds, {
         padding: cmd.padding,
         maxZoom: cmd.maxZoom,
         bearing: cmd.bearing,
-        duration: durationOverride ?? cmd.duration,
+        duration: effectiveDuration ?? cmd.duration,
       });
     } else {
       map.fitBounds(
         [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
-        { padding: FOCUS_FIT_PADDING, maxZoom: 13, bearing: map.getBearing(), duration: durationOverride ?? 0 },
+        { padding: effectivePadding, maxZoom: effectiveMaxZoom, bearing: map.getBearing(), duration: effectiveDuration ?? 0 },
       );
     }
     const center = map.getCenter();
@@ -983,7 +993,7 @@ export function WorkbenchGlobeMap({
         north: targetBbox.north,
       },
     });
-  }, []);
+  }, [focusDurationMs, focusMaxZoom, focusPadding]);
 
   const syncRasterImages = useCallback(
     (map: MapLibreMap, images: readonly GlobeRasterOverlay[]) => {
@@ -1763,11 +1773,12 @@ export function WorkbenchGlobeMap({
   // Focus camera when `fitBbox` or `focusBoundsRequest` updates.
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReadyRef.current) return;
+    if (!map || !styleReadyRef.current || !isVisible) return;
     const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
     if (focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox)) {
       lastFocusSeqRef.current = focusToken;
       if (validBbox(fitBbox)) lastFitSigRef.current = bboxSignature(fitBbox);
+      if (!resizeSuspended) map.resize?.();
       applyCameraFocus(map, focusBoundsRequest.bbox);
       return;
     }
@@ -1780,7 +1791,7 @@ export function WorkbenchGlobeMap({
         }
       }
     }
-  }, [fitBbox, fitResetEpoch, focusBoundsRequest, styleVersion, applyCameraFocus]);
+  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, resizeSuspended, styleVersion, applyCameraFocus]);
 
   return (
     <SharedMapLibreView

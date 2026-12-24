@@ -4477,6 +4477,13 @@ function WorkbenchMapComponent({
         loadImage={globeImageLoader}
         resizeSuspended={resizeSuspended}
         focusBoundsRequest={effectiveFocusBoundsRequest}
+        focusPadding={
+          insarMapBinding
+            ? { top: 200, bottom: 72, left: 96, right: 96 }
+            : undefined
+        }
+        focusMaxZoom={insarMapBinding ? 11 : undefined}
+        focusDurationMs={insarMapBinding ? 500 : undefined}
       />
 
 

@@ -165,7 +165,7 @@ export function InsarLogDrawer({
         <div
           ref={bodyRef}
           data-testid="insar-log-drawer-body"
-          className="shrink-0 min-h-[176px] max-h-[196px] overflow-y-auto border-t border-sp-line bg-sp-canvas px-3 pt-2 pb-4 font-mono text-xs text-sp-text-secondary space-y-0.5"
+          className="shrink-0 min-h-[196px] max-h-[244px] overflow-y-auto border-t border-sp-line bg-sp-canvas px-3 py-2 font-mono text-xs text-sp-text-secondary space-y-0.5"
         >
           {visibleLogs.length === 0 ? (
             <div data-testid="insar-log-drawer-empty" className="text-sp-text-muted">
@@ -175,7 +175,7 @@ export function InsarLogDrawer({
             </div>
           ) : (
             visibleLogs.map((entry, idx) => (
-              <div key={idx} className="whitespace-pre-wrap break-all leading-relaxed">
+              <div key={idx} className="whitespace-pre-wrap break-all leading-[19px]">
                 {entry.text}
                 {entry.utmNote && (
                   <span className="ml-2 inline-block rounded-sp-sm bg-sp-warning-bg px-1.5 py-0 font-sans text-xs text-sp-warning-text">

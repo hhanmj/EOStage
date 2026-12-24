@@ -192,6 +192,9 @@ function sourceDisplayLabel(kind: string, t: (key: any) => string): string {
       return t("panels.hyp3.manifestSourceEgms");
     case "local_isce":
       return t("panels.hyp3.manifestSourceIsce");
+    case "rust_local":
+    case "local_burst_dinsar":
+      return t("panels.hyp3.manifestSourceRustLocal");
     default:
       return kind;
   }
@@ -231,7 +234,12 @@ export function InsarMapHudAndInspector({
 
   const p98 = layer.p98AbsMmYr;
   const prov = layer.provenance;
-  const showInspector = Boolean(queryingPixel || inspectError || pixelData);
+  const isSinglePairLocal =
+    prov.sourceKind === "rust_local" ||
+    prov.sourceKind === "local_burst_dinsar" ||
+    layer.unit === "mm";
+  const showInspector =
+    !isSinglePairLocal && Boolean(queryingPixel || inspectError || pixelData);
   const seriesGeo =
     pixelData && pixelData.status === "ok" && pixelData.dates && pixelData.corrected_mm
       ? buildMintpyTimeSeriesGeometry(
@@ -274,7 +282,11 @@ export function InsarMapHudAndInspector({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-semibold uppercase tracking-wide text-sp-accent shrink-0">
-                {t("panels.hyp3.mapLayerHeading")}
+                {t(
+                  isSinglePairLocal
+                    ? "panels.hyp3.mapLayerHeadingLocal"
+                    : "panels.hyp3.mapLayerHeading",
+                )}
               </span>
               <span className="font-semibold text-sp-text truncate" title={layer.title}>
                 {layer.title}
@@ -282,15 +294,23 @@ export function InsarMapHudAndInspector({
             </div>
             {!cardCollapsed && (
               <div className="flex flex-wrap items-center gap-1 mt-1 text-xs text-sp-text-secondary">
-                <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5">
+                <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 whitespace-nowrap shrink-0">
                   {sourceDisplayLabel(prov.sourceKind, t)}
                 </span>
-                <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono">
-                  {prov.engine}
-                  {prov.engineVersion ? ` ${prov.engineVersion}` : ""} · {prov.algorithm}
+                <span
+                  className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono whitespace-nowrap truncate max-w-full"
+                  title={
+                    isSinglePairLocal
+                      ? `${prov.engine} · ${prov.algorithm}`
+                      : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`
+                  }
+                >
+                  {isSinglePairLocal
+                    ? `${prov.engine} · TOPS D-InSAR`
+                    : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`}
                 </span>
                 {prov.timeseriesBaseSha8 && (
-                  <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono">
+                  <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono whitespace-nowrap shrink-0">
                     base {prov.timeseriesBaseSha8}
                   </span>
                 )}
@@ -422,62 +442,74 @@ export function InsarMapHudAndInspector({
               </div>
             </div>
 
-            {/* Inspect Mode Selector (No native <select>) */}
-            <div className="flex items-center justify-between gap-2">
+            {/* Single-pair local D-InSAR has no multi-epoch timeseries.h5; show honest caption */}
+            {isSinglePairLocal ? (
               <div
-                role="tablist"
-                aria-label={t("panels.hyp3.mapInspectQueryBtn")}
-                className="eo-segmented-track w-full"
+                data-testid="insar-map-single-pair-caption"
+                className="text-xs text-sp-text-muted leading-snug"
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inspectMode === "query"}
-                  data-active={inspectMode === "query"}
-                  data-testid="insar-map-inspect-toggle"
-                  onClick={() =>
-                    onChangeInspectMode?.(inspectMode === "query" ? "off" : "query")
-                  }
-                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
-                >
-                  {t("panels.hyp3.mapInspectQueryBtn")}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inspectMode === "pick_reference"}
-                  data-active={inspectMode === "pick_reference"}
-                  data-testid="insar-map-pick-ref-btn"
-                  onClick={() =>
-                    onChangeInspectMode?.(
-                      inspectMode === "pick_reference" ? "query" : "pick_reference",
-                    )
-                  }
-                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
-                >
-                  {t("panels.hyp3.mapPickRefBtn")}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inspectMode === "off"}
-                  data-active={inspectMode === "off"}
-                  data-testid="insar-map-inspect-off-btn"
-                  onClick={() => onChangeInspectMode?.("off")}
-                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
-                >
-                  {t("panels.hyp3.mapInspectIdleBtn")}
-                </button>
+                {t("panels.hyp3.mapSinglePairCaption")}
               </div>
-            </div>
+            ) : (
+              <>
+                {/* Inspect Mode Selector (No native <select>) */}
+                <div className="flex items-center justify-between gap-2">
+                  <div
+                    role="tablist"
+                    aria-label={t("panels.hyp3.mapInspectQueryBtn")}
+                    className="eo-segmented-track w-full"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inspectMode === "query"}
+                      data-active={inspectMode === "query"}
+                      data-testid="insar-map-inspect-toggle"
+                      onClick={() =>
+                        onChangeInspectMode?.(inspectMode === "query" ? "off" : "query")
+                      }
+                      className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+                    >
+                      {t("panels.hyp3.mapInspectQueryBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inspectMode === "pick_reference"}
+                      data-active={inspectMode === "pick_reference"}
+                      data-testid="insar-map-pick-ref-btn"
+                      onClick={() =>
+                        onChangeInspectMode?.(
+                          inspectMode === "pick_reference" ? "query" : "pick_reference",
+                        )
+                      }
+                      className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+                    >
+                      {t("panels.hyp3.mapPickRefBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inspectMode === "off"}
+                      data-active={inspectMode === "off"}
+                      data-testid="insar-map-inspect-off-btn"
+                      onClick={() => onChangeInspectMode?.("off")}
+                      className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+                    >
+                      {t("panels.hyp3.mapInspectIdleBtn")}
+                    </button>
+                  </div>
+                </div>
 
-            {inspectMode !== "off" && (
-              <div className="text-xs text-sp-text-muted leading-snug">
-                {inspectMode === "pick_reference"
-                  ? t("panels.hyp3.mapInspectHintPickRef")
-                  : t("panels.hyp3.mapInspectHintQuery")}
-                {compareReferenceLalo ? ` · Ref: ${compareReferenceLalo}` : ""}
-              </div>
+                {inspectMode !== "off" && (
+                  <div className="text-xs text-sp-text-muted leading-snug">
+                    {inspectMode === "pick_reference"
+                      ? t("panels.hyp3.mapInspectHintPickRef")
+                      : t("panels.hyp3.mapInspectHintQuery")}
+                    {compareReferenceLalo ? ` · Ref: ${compareReferenceLalo}` : ""}
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}

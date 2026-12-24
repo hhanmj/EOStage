@@ -4537,9 +4537,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handlePushInsarToMap = useCallback(
     (layer: InsarMapOverlayLayer) => {
+      const isSinglePairLocal =
+        layer.provenance.sourceKind === "rust_local" ||
+        layer.provenance.sourceKind === "local_burst_dinsar" ||
+        layer.unit === "mm";
       insarMapGenTrackerRef.current.resetOverlay();
       setInsarMapOverlay(layer);
-      setInsarMapInspectMode("query");
+      setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
       setInsarMapPixelData(null);
       setInsarMapInspectError(null);
       setInsarMapCompareRefLalo(null);
@@ -4554,7 +4558,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       navigate("workbench");
       emitTopToast({
         tone: "success",
-        text: translate("panels.hyp3.pushToMapDoneToast", { name: layer.title }),
+        text: translate(
+          isSinglePairLocal
+            ? "panels.hyp3.pushToMapDoneToastLocal"
+            : "panels.hyp3.pushToMapDoneToast",
+          { name: layer.title },
+        ),
       });
     },
     [navigate, translate],

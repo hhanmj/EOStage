@@ -390,3 +390,79 @@ test("InSAR overlay markers keep the reference star and queried pixel visually d
   assert.deepEqual(INSAR_MARKER_LABEL_STYLE.kinds, ["insar_reference"]);
   assert.equal(INSAR_MARKER_LABEL_STYLE.field, "label");
 });
+
+test("Single-pair rust_local D-InSAR overlay shows honest displacement HUD and hides MintPy time-series actions", () => {
+  const localLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    id: "insar-los:nagqu:20261019_20261031",
+    stackId: "local_burst:nagqu",
+    title: "20261019_20261031_IW1",
+    unit: "mm",
+    p98AbsMmYr: 28.4,
+    provenance: {
+      ...SAMPLE_LAYER.provenance,
+      sourceKind: "rust_local",
+      engine: "EOStage Rust L2",
+      algorithm: "TOPS D-InSAR",
+      timeseriesBaseSha8: null,
+    },
+  };
+
+  let located = 0;
+  let removed = 0;
+  let toggled = 0;
+  let opacity = 0.85;
+
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: localLayer,
+      providerCrs: "WGS84",
+      inspectMode: "off",
+      pixelData: ZERO_PIXEL,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      onLocateLayer: () => {
+        located += 1;
+      },
+      onToggleVisibility: () => {
+        toggled += 1;
+      },
+      onChangeOpacity: (v) => {
+        opacity = v;
+      },
+      onRemoveLayer: () => {
+        removed += 1;
+      },
+    }),
+  );
+
+  try {
+    const cardText = view.getByTestId("insar-map-layer-card").textContent ?? "";
+    assert.equal(cardText.includes("rust_local"), false);
+    assert.ok(cardText.includes("本地 Rust L2") || cardText.includes("Local Rust L2"));
+    assert.ok(cardText.includes("EOStage Rust L2 · TOPS D-InSAR"));
+    assert.ok(cardText.includes("InSAR 形变图层") || cardText.includes("InSAR Displacement"));
+    assert.ok(view.queryByTestId("insar-map-single-pair-caption") !== null);
+
+    // MintPy multi-epoch controls and pixel curve inspector must stay hidden
+    assert.equal(view.queryByTestId("insar-map-inspect-toggle"), null);
+    assert.equal(view.queryByTestId("insar-map-pick-ref-btn"), null);
+    assert.equal(view.queryByTestId("insar-map-pixel-timeseries-svg"), null);
+
+    // Layer framing, visibility, opacity, and remove controls stay active
+    fireEvent.click(view.getByTestId("insar-map-locate-btn"));
+    fireEvent.click(view.getByTestId("insar-map-visibility-btn"));
+    fireEvent.change(view.getByTestId("insar-map-opacity-slider"), { target: { value: "50" } });
+    fireEvent.click(view.getByTestId("insar-map-remove-btn"));
+    assert.equal(located, 1);
+    assert.equal(toggled, 1);
+    assert.equal(opacity, 0.5);
+    assert.equal(removed, 1);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
