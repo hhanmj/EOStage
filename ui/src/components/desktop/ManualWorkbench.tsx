@@ -1942,7 +1942,7 @@ export function ManualWorkbench({
           className="shrink-0 flex flex-col gap-1.5 px-2.5 xl:px-3.5 py-2 border-b border-sp-line bg-sp-surface min-w-0"
         >
           <div className="flex items-center justify-between gap-2 min-h-[28px] min-w-0">
-          <div className="flex items-center gap-x-2 min-w-0 overflow-hidden">
+          <div className="flex items-center gap-x-2 min-w-0 flex-1 overflow-hidden">
             {activeResourceId === "atmospheric.gacos.ztd.v1" ? (
               <span className="text-[13px] font-semibold text-sp-text tracking-tight whitespace-nowrap shrink-0">
                 {L.gacos.batchPreviewHeading}
@@ -1980,7 +1980,7 @@ export function ManualWorkbench({
                 aria-hidden={!(checkedSceneIds.size > 0 || allMatchingSelected) || undefined}
                 tabIndex={checkedSceneIds.size > 0 || allMatchingSelected ? 0 : -1}
                 className={cn(
-                  "text-xs text-sp-text-secondary hover:text-sp-text underline whitespace-nowrap shrink-0 cursor-pointer transition-opacity duration-fast",
+                  "text-xs text-sp-text-secondary hover:text-sp-text hover:underline whitespace-nowrap shrink-0 cursor-pointer transition-opacity duration-fast",
                   !(checkedSceneIds.size > 0 || allMatchingSelected) &&
                     "opacity-0 pointer-events-none select-none",
                 )}
@@ -1988,22 +1988,22 @@ export function ManualWorkbench({
                 {t("mapWorkbench.results.clearChecked")}
               </button>
             )}
-            {onClearResults && scenes.length > 0 && !isSearching && (
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {activeResourceId !== "atmospheric.gacos.ztd.v1" && onClearResults && scenes.length > 0 && !isSearching && (
               <button
                 type="button"
                 data-testid="manual-clear-results-btn"
                 onClick={onClearResults}
                 aria-label={L.resultsExtra.clearResultsAria}
-                className="text-xs text-sp-text-muted hover:text-sp-text hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                className="text-xs text-sp-text-muted hover:text-sp-danger-text hover:underline whitespace-nowrap shrink-0 cursor-pointer px-1"
               >
                 {L.resultsExtra.clearBtn}
               </button>
             )}
-              </>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => collapseColumn("results")}
@@ -2107,23 +2107,10 @@ export function ManualWorkbench({
               >
                 <MessageSquarePlus className="w-3.5 h-3.5 text-sp-accent shrink-0" />
                 {summary.count > 0 ? (
-                  <span className="inline-flex items-center gap-0.5 tabular-nums">
-                    {(() => {
-                      const countToken = "__SP_COUNT__";
-                      const tpl = t("mapWorkbench.results.askAgentWithSelected", {
-                        selected: countToken as unknown as number,
-                      });
-                      const parts = tpl.split(countToken);
-                      return (
-                        <>
-                          {parts[0]}
-                          <span className="inline-block min-w-[2ch] text-center tabular-nums">
-                            {summary.count}
-                          </span>
-                          {parts[1] ?? ""}
-                        </>
-                      );
-                    })()}
+                  <span className="tabular-nums">
+                    {t("mapWorkbench.results.askAgentWithSelected", {
+                      selected: summary.count,
+                    })}
                   </span>
                 ) : (
                   <span>{t("mapWorkbench.results.askAgent")}</span>
@@ -2932,12 +2919,25 @@ export function ManualWorkbench({
             <span className="text-xs text-sp-text-secondary truncate">
               {summary.count > 0 ? (
                 <>
-                  <span className="font-semibold text-sp-text">{summary.count}</span> {t("mapWorkbench.results.sceneCount", { total: summary.count }).replace(String(summary.count), "").trim()}
+                  <span className="font-semibold text-sp-text tabular-nums">
+                    {t("panels.companionDownload.selectedScenesCompact", { count: summary.count })}
+                  </span>
                   {companionState.preciseOrbit && isSentinel1 && (
-                    <span className="text-sp-text-muted before:content-['·_']">
-                      {orbitMatch.matchedCount > 0
-                        ? t("panels.companionDownload.orbitMatched", { count: orbitMatch.matchedCount })
-                        : t("panels.companionDownload.orbitPending", { count: orbitMatch.pendingCount })}
+                    <span
+                      title={
+                        orbitMatch.pendingCount > 0
+                          ? t("panels.companionDownload.orbitPendingTooltip")
+                          : undefined
+                      }
+                      className="text-sp-text-muted ml-1.5 before:content-['·'] before:mr-1.5"
+                    >
+                      {orbitMatch.pendingCount === 0
+                        ? t("panels.companionDownload.orbitMatchedCompact")
+                        : orbitMatch.pendingCount >= summary.count
+                          ? t("panels.companionDownload.orbitPendingCompact")
+                          : t("panels.companionDownload.orbitPendingCountCompact", {
+                              count: orbitMatch.pendingCount,
+                            })}
                     </span>
                   )}
                   {isSarCompanion && companionState.dem && (

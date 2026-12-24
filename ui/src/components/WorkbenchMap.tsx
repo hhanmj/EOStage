@@ -5143,14 +5143,14 @@ function WorkbenchMapComponent({
                     toggleLegend();
                   }}
                   className={cn(
-                    "sp-dock-trigger flex h-7 shrink-0 w-full items-center justify-between gap-2 px-2.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer select-none outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                    "sp-dock-trigger flex h-7 shrink-0 w-full items-center justify-between gap-2.5 px-2.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer select-none outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
                     legendOpen && "text-sp-text font-medium",
                   )}
                 >
                   <span ref={legendTriggerLeftRef} className="flex items-center gap-1.5 min-w-0">
                     <ListTree className="w-3.5 h-3.5 shrink-0" />
                     <span className="whitespace-nowrap">{t("panels.map.legend")}</span>
-                    <span className="sp-dock-dots" aria-hidden="true">
+                    <span className="sp-dock-dots mr-1" aria-hidden="true">
                       {declutterLegendItems.map((item) => (
                         <Fragment key={`dot-${item.key}`}>{item.dot}</Fragment>
                       ))}
