@@ -2032,20 +2032,23 @@ mod tests {
         let root = unique_test_dir("extract-exe-codesign");
         let plist = sample_info_plist(EOSTAGE_MACOS_BUNDLE_ID, "0.1.4");
 
-        // Non-executable CFBundleExecutable rejected.
-        let non_exec_tar = root.join("non-exec.tar.gz");
-        write_tar_gz(&non_exec_tar, |b| {
-            append_file(b, "EOStage.app/Contents/Info.plist", plist.as_bytes());
-            append_file_with_mode(b, "EOStage.app/Contents/MacOS/EOStage", b"binary", 0o644);
-        });
-        let err_exec = extract_no_codesign(
-            &non_exec_tar,
-            &root.join("stage-non-exec"),
-            "0.1.4",
-            MAX_EXTRACTED_BUNDLE_BYTES,
-        )
-        .expect_err("non-executable CFBundleExecutable must be rejected");
-        assert_eq!(err_exec.code, ERR_MACOS_BUNDLE_INVALID);
+        // Non-executable CFBundleExecutable rejected (POSIX mode bit check is Unix-only).
+        #[cfg(unix)]
+        {
+            let non_exec_tar = root.join("non-exec.tar.gz");
+            write_tar_gz(&non_exec_tar, |b| {
+                append_file(b, "EOStage.app/Contents/Info.plist", plist.as_bytes());
+                append_file_with_mode(b, "EOStage.app/Contents/MacOS/EOStage", b"binary", 0o644);
+            });
+            let err_exec = extract_no_codesign(
+                &non_exec_tar,
+                &root.join("stage-non-exec"),
+                "0.1.4",
+                MAX_EXTRACTED_BUNDLE_BYTES,
+            )
+            .expect_err("non-executable CFBundleExecutable must be rejected");
+            assert_eq!(err_exec.code, ERR_MACOS_BUNDLE_INVALID);
+        }
 
         // Missing CFBundleExecutable rejected.
         let missing_exe_tar = root.join("missing-exe.tar.gz");
@@ -2125,21 +2128,25 @@ mod tests {
         assert!(bak.exists());
         assert!(new_dir.exists());
 
-        // Active helper.pid inside staging dir must skip deletion even with min_age = 0.
+        // Active helper.pid inside staging dir must skip deletion even with min_age = 0 (POSIX kill(pid, 0)).
         let active_stage = root.join(format!("{STAGING_DIR_PREFIX}active"));
         fs::create_dir_all(&active_stage).expect("create active stage dir");
-        fs::write(
-            active_stage.join(HELPER_PID_FILENAME),
-            format!("{}\n", std::process::id()),
-        )
-        .expect("write live helper.pid");
-        let (stage_removed, saw_live) = cleanup_stale_staging_dirs_in_dir(&root, Duration::ZERO);
-        assert_eq!(stage_removed, 0);
-        assert!(saw_live);
-        assert!(active_stage.exists());
+        #[cfg(unix)]
+        {
+            fs::write(
+                active_stage.join(HELPER_PID_FILENAME),
+                format!("{}\n", std::process::id()),
+            )
+            .expect("write live helper.pid");
+            let (stage_removed, saw_live) =
+                cleanup_stale_staging_dirs_in_dir(&root, Duration::ZERO);
+            assert_eq!(stage_removed, 0);
+            assert!(saw_live);
+            assert!(active_stage.exists());
 
-        // Stale staging dir without live PID and stale bak/new removed cleanly with min_age = 0.
-        let _ = fs::remove_file(active_stage.join(HELPER_PID_FILENAME));
+            // Stale staging dir without live PID removed cleanly with min_age = 0.
+            let _ = fs::remove_file(active_stage.join(HELPER_PID_FILENAME));
+        }
         let (stage_removed_after, saw_live_after) =
             cleanup_stale_staging_dirs_in_dir(&root, Duration::ZERO);
         assert_eq!(stage_removed_after, 1);
@@ -2154,6 +2161,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn extract_rejects_two_symlink_chain_to_existing_and_nonexistent_outside_paths() {
         let root = unique_test_dir("extract-two-symlink-chain");
@@ -2242,16 +2250,20 @@ mod tests {
             "atomic swap helper must touch BACKUP_APP right after mv"
         );
 
-        // Live helper.pid inside configured staging_parent must be preserved and reported.
-        let live_stage = configured_staging_parent.join(format!("{STAGING_DIR_PREFIX}live"));
+        // Live helper.pid inside configured staging_parent must be preserved on Unix.
         let stale_stage = configured_staging_parent.join(format!("{STAGING_DIR_PREFIX}dead"));
-        fs::create_dir_all(&live_stage).expect("create live stage");
         fs::create_dir_all(&stale_stage).expect("create stale stage");
-        fs::write(
-            live_stage.join(HELPER_PID_FILENAME),
-            format!("{}\n", std::process::id()),
-        )
-        .expect("write live helper.pid");
+        #[cfg(unix)]
+        let live_stage = {
+            let dir = configured_staging_parent.join(format!("{STAGING_DIR_PREFIX}live"));
+            fs::create_dir_all(&dir).expect("create live stage");
+            fs::write(
+                dir.join(HELPER_PID_FILENAME),
+                format!("{}\n", std::process::id()),
+            )
+            .expect("write live helper.pid");
+            dir
+        };
 
         let removed = cleanup_stale_macos_update_artifacts_in(
             Some(&configured_staging_parent),
@@ -2261,14 +2273,15 @@ mod tests {
             removed >= 1,
             "stale stage dir inside configured parent must be removed"
         );
+        #[cfg(unix)]
         assert!(live_stage.exists(), "live stage dir must not be deleted");
         assert!(!stale_stage.exists(), "stale stage dir must be deleted");
 
         // Backdated mtime on a freshly created BACKUP_APP must still be protected by Unix ctime.
-        let bak = root.join(format!("{EOSTAGE_MACOS_APP_NAME}{BACKUP_SUFFIX}"));
-        fs::create_dir_all(&bak).expect("create backup dir");
         #[cfg(unix)]
         {
+            let bak = root.join(format!("{EOSTAGE_MACOS_APP_NAME}{BACKUP_SUFFIX}"));
+            fs::create_dir_all(&bak).expect("create backup dir");
             let status = Command::new("/usr/bin/touch")
                 .args(["-mt", "202001010000"])
                 .arg(&bak)
