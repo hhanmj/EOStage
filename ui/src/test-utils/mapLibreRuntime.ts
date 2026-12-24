@@ -41,6 +41,15 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
     center: { lng: 0, lat: 0 },
     zoom: 0,
     dragPan: true,
+    dragRotate: false,
+    touchPitch: true,
+    touchRotationEnabled: true,
+    keyboardRotationEnabled: true,
+    isRotating: false,
+    isPitching: false,
+    isMoving: false,
+    asyncEase: false,
+    pendingEase: null as any,
     doubleClickZoom: true,
     pitch: 0,
     bearing: 0,
@@ -144,6 +153,10 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
     isStyleLoaded() { return styleLoaded; }
     fitBounds(bounds: unknown, options: any) {
       state.fits.push({ bounds, options });
+      state.pendingEase = null;
+      state.isRotating = false;
+      state.isPitching = false;
+      state.isMoving = false;
       state.activeCameraAnimation = true;
       state.lastAnimationCancelled = false;
       const [[west, south], [east, north]] = bounds as [[number, number], [number, number]];
@@ -151,10 +164,15 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       state.zoom = 5;
       // Match real MapLibre Camera.cameraForBounds: bearing defaults to 0 when omitted.
       state.bearing = options?.bearing ?? 0;
+      if (options?.pitch !== undefined) state.pitch = options.pitch;
       emit("move");
     }
     flyTo(options: any) {
       state.flies.push(options);
+      state.pendingEase = null;
+      state.isRotating = false;
+      state.isPitching = false;
+      state.isMoving = false;
       state.activeCameraAnimation = true;
       state.lastAnimationCancelled = false;
       if (Array.isArray(options?.center)) state.center = { lng: options.center[0], lat: options.center[1] };
@@ -164,8 +182,21 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       if (options?.zoom !== undefined) emit("zoom");
       emit("move");
     }
+    isRotating() {
+      return state.isRotating;
+    }
+    isPitching() {
+      return state.isPitching;
+    }
+    isMoving() {
+      return state.isMoving;
+    }
     stop() {
       state.stops += 1;
+      state.pendingEase = null;
+      state.isRotating = false;
+      state.isPitching = false;
+      state.isMoving = false;
       if (state.activeCameraAnimation) {
         state.activeCameraAnimation = false;
         state.lastAnimationCancelled = true;
@@ -176,8 +207,24 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       setWheelZoomRate: (rate: number) => { state.wheelZoomRates.push(rate); },
       setZoomRate: (rate: number) => { state.trackpadZoomRates.push(rate); },
     };
+    dragRotate = {
+      isEnabled: () => state.dragRotate,
+      enable: () => { state.dragRotate = true; },
+      disable: () => { state.dragRotate = false; },
+    };
+    touchPitch = {
+      isEnabled: () => state.touchPitch,
+      enable: () => { state.touchPitch = true; },
+      disable: () => { state.touchPitch = false; },
+    };
     touchZoomRotate = {
       setZoomRate: (rate?: number) => { state.touchZoomRates.push(rate); },
+      enableRotation: () => { state.touchRotationEnabled = true; },
+      disableRotation: () => { state.touchRotationEnabled = false; },
+    };
+    keyboard = {
+      enableRotation: () => { state.keyboardRotationEnabled = true; },
+      disableRotation: () => { state.keyboardRotationEnabled = false; },
     };
     dragPan = {
       isEnabled: () => state.dragPan,
@@ -196,6 +243,21 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
     getBearing() { return state.bearing; }
     easeTo(options: any) {
       state.eases.push(options);
+      if (state.asyncEase && (options?.duration ?? 0) > 0) {
+        // Mirror MapLibre Camera.easeTo: keep transient bearing/pitch until settled or stopped.
+        state.pendingEase = options;
+        state.activeCameraAnimation = true;
+        state.lastAnimationCancelled = false;
+        state.isMoving = true;
+        state.isRotating = options?.bearing !== undefined;
+        state.isPitching = options?.pitch !== undefined;
+        return;
+      }
+      state.pendingEase = null;
+      state.isMoving = false;
+      state.isRotating = false;
+      state.isPitching = false;
+      if (Array.isArray(options?.center)) state.center = { lng: options.center[0], lat: options.center[1] };
       state.zoom = options.zoom ?? state.zoom;
       state.pitch = options.pitch ?? state.pitch;
       state.bearing = options.bearing ?? state.bearing;
@@ -206,6 +268,11 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
     }
     jumpTo(options: any) {
       state.jumps.push(options);
+      state.pendingEase = null;
+      state.isMoving = false;
+      state.isRotating = false;
+      state.isPitching = false;
+      if (Array.isArray(options?.center)) state.center = { lng: options.center[0], lat: options.center[1] };
       state.pitch = options.pitch ?? state.pitch;
       state.bearing = options.bearing ?? state.bearing;
       emit("move");
@@ -238,5 +305,24 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
     NavigationControl: class {},
     AttributionControl: class {},
   } as unknown as GlobeRuntime;
-  return { runtime, state, sources, layers, handlers, emit };
+  const settleEase = () => {
+    const opts = state.pendingEase;
+    if (!opts) return;
+    state.pendingEase = null;
+    state.activeCameraAnimation = false;
+    state.isMoving = false;
+    state.isRotating = false;
+    state.isPitching = false;
+    if (Array.isArray(opts.center)) state.center = { lng: opts.center[0], lat: opts.center[1] };
+    state.zoom = opts.zoom ?? state.zoom;
+    state.pitch = opts.pitch ?? state.pitch;
+    state.bearing = opts.bearing ?? state.bearing;
+    if (opts.zoom !== undefined) emit("zoom");
+    emit("move");
+    emit("rotate");
+    emit("pitch");
+    emit("moveend");
+    if (opts.zoom !== undefined) emit("zoomend");
+  };
+  return { runtime, state, sources, layers, handlers, emit, settleEase };
 }
