@@ -149,6 +149,8 @@ export const agent: Messages["agent"] = {
     approved: "Approved",
     rejected: "Rejected",
     expired: "Expired",
+    regeneratePlan: "Regenerate plan",
+    regeneratePlanHint: "This confirmation card has expired. Regenerate the download plan in one click.",
     superseded: "Superseded (conditions updated)",
     resultCount: "Results",
     estimatedSize: "Estimated size",

@@ -179,13 +179,193 @@ fn item_size_bytes(item: &SnapshotItem) -> Option<u64> {
     None
 }
 
+fn collect_bounds_from_json(val: &Value, bounds: &mut Option<[f64; 4]>) {
+    match val {
+        Value::Array(arr) => {
+            if let (Some(lon), Some(lat)) = (
+                arr.first().and_then(Value::as_f64),
+                arr.get(1).and_then(Value::as_f64),
+            ) {
+                if lon.is_finite() && lat.is_finite() {
+                    *bounds = Some(match *bounds {
+                        Some([w, s, e, n]) => [w.min(lon), s.min(lat), e.max(lon), n.max(lat)],
+                        None => [lon, lat, lon, lat],
+                    });
+                }
+                return;
+            }
+            for item in arr {
+                collect_bounds_from_json(item, bounds);
+            }
+        }
+        Value::Object(obj) => {
+            for key in ["coordinates", "geometry", "geojson"] {
+                if let Some(sub) = obj.get(key) {
+                    collect_bounds_from_json(sub, bounds);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn map_geojson_bbox(map: &Map<String, Value>) -> Option<[f64; 4]> {
+    let mut bounds = None;
+    collect_bounds_from_json(&Value::Object(map.clone()), &mut bounds);
+    bounds.filter(|b| b[2] > b[0] && b[3] > b[1])
+}
+
+fn item_bbox(item: &SnapshotItem) -> Option<[f64; 4]> {
+    if let Some(fp) = item.footprint_geojson.as_ref() {
+        if let Some(b) = map_geojson_bbox(fp) {
+            return Some(b);
+        }
+    }
+    item.metadata
+        .get("bbox")
+        .or_else(|| item.payload.get("bbox"))
+        .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
+        .filter(|b| b.iter().all(|x| x.is_finite()) && b[2] > b[0] && b[3] > b[1])
+}
+
+fn compute_aoi_overlap_pct(item: &SnapshotItem, aoi_bbox: Option<[f64; 4]>) -> Option<f64> {
+    let aoi = aoi_bbox?;
+    let aoi_area = (aoi[2] - aoi[0]) * (aoi[3] - aoi[1]);
+    if !aoi_area.is_finite() || aoi_area <= 0.0 {
+        return None;
+    }
+    let scene = item_bbox(item)?;
+    let w = aoi[0].max(scene[0]);
+    let s = aoi[1].max(scene[1]);
+    let e = aoi[2].min(scene[2]);
+    let n = aoi[3].min(scene[3]);
+    if e <= w || n <= s {
+        return Some(0.0);
+    }
+    let inter_area = (e - w) * (n - s);
+    let pct = ((inter_area / aoi_area) * 100.0).clamp(0.0, 100.0);
+    Some((pct * 10.0).round() / 10.0)
+}
+
+struct SarOrbitalFields {
+    orbit_direction: Option<&'static str>,
+    track: Option<i64>,
+    frame: Option<i64>,
+}
+
+fn extract_sar_orbital_fields(item: &SnapshotItem) -> SarOrbitalFields {
+    let mut orbit_direction = item_meta_str(item, &["flight_direction", "orbit_direction"])
+        .and_then(normalize_flight_direction_str);
+    let mut track = item_meta_i64(
+        item,
+        &[
+            "relative_orbit",
+            "path",
+            "path_number",
+            "track_number",
+            "track",
+        ],
+    );
+    let mut frame = item_meta_i64(item, &["frame", "frame_number"]);
+
+    if orbit_direction.is_none() || track.is_none() || frame.is_none() {
+        let parsed = insar_core::parse_nisar_granule_tokens(&item.display_name)
+            .or_else(|| insar_core::parse_nisar_granule_tokens(&item.item_id));
+        if let Some(tokens) = parsed {
+            if orbit_direction.is_none() {
+                orbit_direction = match tokens.direction {
+                    'A' => Some("ASCENDING"),
+                    'D' => Some("DESCENDING"),
+                    _ => None,
+                };
+            }
+            if track.is_none() {
+                track = Some(i64::from(tokens.track));
+            }
+            if frame.is_none() {
+                frame = Some(i64::from(tokens.frame));
+            }
+        }
+    }
+
+    SarOrbitalFields {
+        orbit_direction,
+        track,
+        frame,
+    }
+}
+
+fn build_track_frame_groups(items: &[Value]) -> Option<Value> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct GroupAgg {
+        count: u64,
+        max_overlap_pct: Option<f64>,
+    }
+    let mut groups: BTreeMap<(String, Option<i64>, Option<i64>), GroupAgg> = BTreeMap::new();
+    for item in items {
+        let dir = item
+            .get("orbit_direction")
+            .or_else(|| item.get("flight_direction"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let track = item
+            .get("track")
+            .or_else(|| item.get("relative_orbit"))
+            .or_else(|| item.get("orbit"))
+            .and_then(Value::as_i64);
+        let frame = item.get("frame").and_then(Value::as_i64);
+        if dir.is_none() && track.is_none() && frame.is_none() {
+            continue;
+        }
+        let agg = groups
+            .entry((dir.unwrap_or_default(), track, frame))
+            .or_default();
+        agg.count += 1;
+        if let Some(pct) = item.get("aoi_overlap_pct").and_then(Value::as_f64) {
+            agg.max_overlap_pct = Some(match agg.max_overlap_pct {
+                Some(prev) => prev.max(pct),
+                None => pct,
+            });
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let out: Vec<Value> = groups
+        .into_iter()
+        .map(|((dir, track, frame), agg)| {
+            let mut m = Map::new();
+            if !dir.is_empty() {
+                m.insert("orbit_direction".to_owned(), Value::String(dir));
+            }
+            if let Some(t) = track {
+                m.insert("track".to_owned(), Value::from(t));
+            }
+            if let Some(f) = frame {
+                m.insert("frame".to_owned(), Value::from(f));
+            }
+            m.insert("count".to_owned(), Value::from(agg.count));
+            if let Some(pct) = agg.max_overlap_pct {
+                m.insert("aoi_overlap_pct_max".to_owned(), json!(pct));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    Some(Value::Array(out))
+}
+
 /// One scene as the Agent sees it when no `fields` are requested: scalar
 /// identity and orbital metadata only. Provider payloads, download URLs,
 /// asset manifests, raw metadata bags and dense geometry stay in the Store so
 /// a full page of 100 scenes fits comfortably inside the batch_page result
 /// budget. `selected` reflects the real stored workbench checked set for this
 /// batch, not provider metadata.
-fn batch_page_item_summary(item: &SnapshotItem, checked: &HashSet<String>) -> Value {
+fn batch_page_item_summary(
+    item: &SnapshotItem,
+    checked: &HashSet<String>,
+    batch_aoi_bbox: Option<[f64; 4]>,
+) -> Value {
     let mut map = Map::new();
     map.insert("item_id".to_owned(), Value::String(item.item_id.clone()));
     map.insert(
@@ -199,19 +379,23 @@ fn batch_page_item_summary(item: &SnapshotItem, checked: &HashSet<String>) -> Va
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
-    if let Some(dir) = item_meta_str(item, &["flight_direction", "orbit_direction"])
-        .and_then(normalize_flight_direction_str)
-    {
+    if let Some(acq) = item.acquisition_datetime.as_deref() {
+        map.insert("acquisition_time".to_owned(), Value::String(acq.to_owned()));
+    }
+    let orbital = extract_sar_orbital_fields(item);
+    if let Some(dir) = orbital.orbit_direction {
         map.insert("flight_direction".to_owned(), Value::String(dir.to_owned()));
+        map.insert("orbit_direction".to_owned(), Value::String(dir.to_owned()));
     }
-    if let Some(orbit) = item_meta_i64(
-        item,
-        &["relative_orbit", "path", "path_number", "track_number"],
-    ) {
+    if let Some(orbit) = orbital.track {
         map.insert("relative_orbit".to_owned(), Value::from(orbit));
+        map.insert("track".to_owned(), Value::from(orbit));
     }
-    if let Some(frame) = item_meta_i64(item, &["frame", "frame_number"]) {
+    if let Some(frame) = orbital.frame {
         map.insert("frame".to_owned(), Value::from(frame));
+    }
+    if let Some(pct) = compute_aoi_overlap_pct(item, batch_aoi_bbox) {
+        map.insert("aoi_overlap_pct".to_owned(), json!(pct));
     }
     for key in ["polarization", "beam_mode", "processing_level", "platform"] {
         if let Some(val) = item_meta_str(item, &[key]) {
@@ -226,7 +410,7 @@ fn batch_page_item_summary(item: &SnapshotItem, checked: &HashSet<String>) -> Va
     }
     map.insert(
         "selected".to_owned(),
-        batch_page_field_value(item, "selected", checked),
+        batch_page_field_value(item, "selected", checked, batch_aoi_bbox),
     );
     Value::Object(map)
 }
@@ -249,12 +433,18 @@ fn resolve_batch_page_field(name: &str) -> Option<&'static str> {
     match name.trim() {
         "item_id" | "id" | "scene_id" => Some("item_id"),
         "filename" | "name" | "display_name" => Some("filename"),
-        "acquisition_date" | "date" | "acquisition_datetime" | "datetime" | "acquired" => {
-            Some("acquisition_date")
-        }
-        "flight_direction" | "orbit_direction" | "direction" => Some("flight_direction"),
+        "acquisition_date"
+        | "date"
+        | "acquisition_datetime"
+        | "datetime"
+        | "acquired"
+        | "acquisition_time" => Some("acquisition_date"),
+        "flight_direction" | "direction" => Some("flight_direction"),
+        "orbit_direction" => Some("orbit_direction"),
         "orbit" | "relative_orbit" | "path" | "path_number" | "track_number" => Some("orbit"),
+        "track" => Some("track"),
         "frame" | "frame_number" => Some("frame"),
+        "aoi_overlap_pct" => Some("aoi_overlap_pct"),
         "polarization" | "pol" => Some("polarization"),
         "beam_mode" | "beam" => Some("beam_mode"),
         "processing_level" | "level" => Some("processing_level"),
@@ -310,7 +500,12 @@ fn resolve_batch_page_fields(
     Ok((Some(resolved), ignored))
 }
 
-fn batch_page_field_value(item: &SnapshotItem, key: &str, checked: &HashSet<String>) -> Value {
+fn batch_page_field_value(
+    item: &SnapshotItem,
+    key: &str,
+    checked: &HashSet<String>,
+    batch_aoi_bbox: Option<[f64; 4]>,
+) -> Value {
     match key {
         "item_id" => Value::String(item.item_id.clone()),
         "filename" => Value::String(item.display_name.clone()),
@@ -319,18 +514,20 @@ fn batch_page_field_value(item: &SnapshotItem, key: &str, checked: &HashSet<Stri
             .clone()
             .map(Value::String)
             .unwrap_or(Value::Null),
-        "flight_direction" => item_meta_str(item, &["flight_direction", "orbit_direction"])
-            .and_then(normalize_flight_direction_str)
+        "flight_direction" | "orbit_direction" => extract_sar_orbital_fields(item)
+            .orbit_direction
             .map(|dir| Value::String(dir.to_owned()))
             .unwrap_or(Value::Null),
-        "orbit" => item_meta_i64(
-            item,
-            &["relative_orbit", "path", "path_number", "track_number"],
-        )
-        .map(Value::from)
-        .unwrap_or(Value::Null),
-        "frame" => item_meta_i64(item, &["frame", "frame_number"])
+        "orbit" | "track" => extract_sar_orbital_fields(item)
+            .track
             .map(Value::from)
+            .unwrap_or(Value::Null),
+        "frame" => extract_sar_orbital_fields(item)
+            .frame
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "aoi_overlap_pct" => compute_aoi_overlap_pct(item, batch_aoi_bbox)
+            .map(|pct| json!(pct))
             .unwrap_or(Value::Null),
         "polarization" => item_meta_str(item, &["polarization"])
             .map(|v| Value::String(v.to_owned()))
@@ -387,12 +584,13 @@ fn project_batch_page_item(
     item: &SnapshotItem,
     fields: &[&'static str],
     checked: &HashSet<String>,
+    batch_aoi_bbox: Option<[f64; 4]>,
 ) -> Value {
     let mut map = Map::new();
     for key in fields {
         map.insert(
             (*key).to_owned(),
-            batch_page_field_value(item, key, checked),
+            batch_page_field_value(item, key, checked, batch_aoi_bbox),
         );
     }
     Value::Object(map)
@@ -415,13 +613,19 @@ fn finalize_batch_page_result(
     base: Map<String, Value>,
     items: Vec<Value>,
     rows: Option<Value>,
+    track_frame_groups: Option<Value>,
     requested_page_size: u64,
 ) -> Value {
     let page_item_count = items.len();
-    // Rows are never carried inside the packed base envelope: they would inflate
-    // the advertised cap without being sized against it. They are attached only
-    // as a separate, budget-checked component of the default projection.
-    let build = |kept: &[Value], include_rows: bool, truncated: bool, omitted: usize| -> Value {
+    // Rows and track_frame_groups are never carried inside the packed base
+    // envelope: they would inflate the advertised cap without being sized
+    // against it. They are attached only as separate, budget-checked components.
+    let build = |kept: &[Value],
+                 include_rows: bool,
+                 include_groups: bool,
+                 truncated: bool,
+                 omitted: usize|
+     -> Value {
         let mut obj = base.clone();
         obj.insert("returned_count".to_owned(), Value::from(kept.len()));
         obj.insert(
@@ -432,6 +636,11 @@ fn finalize_batch_page_result(
         obj.insert("truncated".to_owned(), Value::Bool(truncated));
         obj.insert("omitted_count".to_owned(), Value::from(omitted));
         obj.insert("items".to_owned(), Value::Array(kept.to_vec()));
+        if include_groups {
+            if let Some(groups) = &track_frame_groups {
+                obj.insert("track_frame_groups".to_owned(), groups.clone());
+            }
+        }
         if include_rows {
             if let Some(rows) = &rows {
                 obj.insert("rows".to_owned(), rows.clone());
@@ -456,10 +665,9 @@ fn finalize_batch_page_result(
     let fits = |value: &Value| {
         serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= BATCH_PAGE_RESULT_BUDGET_BYTES)
     };
-    // Largest fitting prefix, given whether rows are attached. `None` when even
-    // the zero-item envelope does not fit (e.g. rows alone overflow the budget).
-    let pack = |include_rows: bool| -> Option<Value> {
-        let zero = build(&[], include_rows, true, page_item_count);
+    // Largest fitting prefix, given whether rows/groups are attached.
+    let pack = |include_rows: bool, include_groups: bool| -> Option<Value> {
+        let zero = build(&[], include_rows, include_groups, true, page_item_count);
         if !fits(&zero) {
             return None;
         }
@@ -468,7 +676,13 @@ fn finalize_batch_page_result(
         let mut high = items.len();
         while low <= high {
             let mid = low + (high - low) / 2;
-            let candidate = build(&items[..mid], include_rows, true, page_item_count - mid);
+            let candidate = build(
+                &items[..mid],
+                include_rows,
+                include_groups,
+                true,
+                page_item_count - mid,
+            );
             if fits(&candidate) {
                 best = candidate;
                 low = mid + 1;
@@ -482,16 +696,32 @@ fn finalize_batch_page_result(
     };
 
     let include_rows = rows.is_some();
-    let full = build(&items, include_rows, false, 0);
-    if fits(&full) {
-        return full;
+    let include_groups = track_frame_groups.is_some();
+    let full_all = build(&items, include_rows, include_groups, false, 0);
+    if fits(&full_all) {
+        return full_all;
     }
-    if let Some(best) = pack(include_rows) {
+    if include_groups {
+        let full_no_groups = build(&items, include_rows, false, false, 0);
+        if fits(&full_no_groups) {
+            return full_no_groups;
+        }
+    }
+    if include_rows {
+        let full_groups_no_rows = build(&items, false, include_groups, false, 0);
+        if fits(&full_groups_no_rows) {
+            return full_groups_no_rows;
+        }
+        let full_none = build(&items, false, false, false, 0);
+        if fits(&full_none) {
+            return full_none;
+        }
+    }
+    if let Some(best) = pack(include_rows, false) {
         return best;
     }
-    // Rows alone overflow even with zero items: retry without them.
     if include_rows {
-        if let Some(best) = pack(false) {
+        if let Some(best) = pack(false, false) {
             return best;
         }
     }
@@ -1361,31 +1591,40 @@ impl UnifiedApplication for AgentApplication {
         // `selected` must report the real stored workbench checked set for this
         // batch, not provider metadata. The workbench holds selection only for
         // its active batch; any other batch has no checked scenes.
-        let checked = self
-            .with_task_store(|store| store.load_workbench())
-            .map_err(service_error)?
-            .map_err(|_| ErrorClass::Internal)?
-            .filter(|workbench| workbench.state.batch_id == batch_id)
-            .map(|workbench| {
-                workbench
-                    .state
-                    .checked_item_ids
-                    .into_iter()
-                    .collect::<HashSet<String>>()
+        let (checked, batch_aoi_bbox) = self
+            .with_task_store(|store| -> Result<_, insar_store::StoreError> {
+                let checked = store
+                    .load_workbench()?
+                    .filter(|workbench| workbench.state.batch_id == batch_id)
+                    .map(|workbench| {
+                        workbench
+                            .state
+                            .checked_item_ids
+                            .into_iter()
+                            .collect::<HashSet<String>>()
+                    })
+                    .unwrap_or_default();
+                let aoi_bbox = store
+                    .load_batch_header(batch_id)?
+                    .and_then(|header| header.aoi_geojson)
+                    .and_then(|g| map_geojson_bbox(&g));
+                Ok((checked, aoi_bbox))
             })
-            .unwrap_or_default();
+            .map_err(service_error)?
+            .map_err(|_| ErrorClass::Internal)?;
         let items: Vec<Value> = match &requested {
             Some(fields) => page
                 .items
                 .iter()
-                .map(|item| project_batch_page_item(item, fields, &checked))
+                .map(|item| project_batch_page_item(item, fields, &checked, batch_aoi_bbox))
                 .collect(),
             None => page
                 .items
                 .iter()
-                .map(|item| batch_page_item_summary(item, &checked))
+                .map(|item| batch_page_item_summary(item, &checked, batch_aoi_bbox))
                 .collect(),
         };
+        let track_frame_groups = build_track_frame_groups(&items);
         let mut base = Map::new();
         // Citation evidence key for a frozen batch the run actually read.
         base.insert("search_batch_id".to_owned(), json!(page.batch_id));
@@ -1409,6 +1648,7 @@ impl UnifiedApplication for AgentApplication {
             base,
             items,
             rows,
+            track_frame_groups,
             u64::from(page_size),
         ))
     }
@@ -2224,7 +2464,7 @@ mod tests {
                     "acquisition_date": "2026-01-01T00:00:00Z"})
             })
             .collect();
-        let capped = finalize_batch_page_result(base, items, None, 100);
+        let capped = finalize_batch_page_result(base, items, None, None, 100);
         assert!(
             serde_json::to_vec(&capped).unwrap().len() <= BATCH_PAGE_RESULT_BUDGET_BYTES,
             "oversized base must be capped"
@@ -2246,7 +2486,7 @@ mod tests {
                 .map(|i| json!({"item_id": format!("scene-{i}")}))
                 .collect(),
         );
-        let capped2 = finalize_batch_page_result(base2, items2, Some(rows), 100);
+        let capped2 = finalize_batch_page_result(base2, items2, Some(rows), None, 100);
         assert!(
             serde_json::to_vec(&capped2).unwrap().len() <= BATCH_PAGE_RESULT_BUDGET_BYTES,
             "huge rows must not break the cap"

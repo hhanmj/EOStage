@@ -494,20 +494,39 @@ impl UnifiedApplication for DesktopGeeAgentService {
         options: &Value,
     ) -> Result<Value, ErrorClass> {
         // Agent subset fidelity: when the user checked "按 AOI 范围裁剪" on the
-        // Agent confirm card (baked into the approved plan as
-        // options.nisar_subset), a NISAR RSLC batch must create a real AOI
-        // subset task (prepare → confirm → start, preserving frequency,
-        // polarizations, AOI bbox and the *_SUBSET.h5 output) — never degrade
-        // into a full-scene download of tens of GB.
-        if options.get("nisar_subset").and_then(Value::as_bool) == Some(true) {
+        // Agent confirm card (or the Agent proposed create_task with explicit
+        // options.nisar_subset / options.subset_mode = "aoi_subset"), a NISAR
+        // RSLC batch must create a real AOI subset task (prepare -> confirm ->
+        // start, preserving frequency, polarizations, AOI bbox and the
+        // *_SUBSET.h5 output) — never degrade into a full-scene download.
+        let explicit_subset = options.get("nisar_subset").and_then(Value::as_bool);
+        let explicit_mode = options.get("subset_mode").and_then(Value::as_str);
+        let want_subset = explicit_subset == Some(true)
+            || (explicit_subset.is_none() && explicit_mode == Some("aoi_subset"));
+        if want_subset {
             if let Some(result) =
                 self.try_create_nisar_subset_task(batch_id, revision, item_ids, options)?
             {
                 return Ok(result);
             }
         }
+        // Strip Agent-only NISAR subset keys before forwarding to
+        // UnifiedCreateTaskOptions (which uses deny_unknown_fields).
+        let mut forwarded = options.clone();
+        if let Some(obj) = forwarded.as_object_mut() {
+            for key in [
+                "nisar_subset",
+                "subset_mode",
+                "selected_frequency",
+                "selected_frequencies",
+                "selected_polarizations",
+                "aoi_bbox",
+            ] {
+                obj.remove(key);
+            }
+        }
         self.inner
-            .application_create_task(batch_id, revision, item_ids, options)
+            .application_create_task(batch_id, revision, item_ids, &forwarded)
     }
     fn application_task_action(
         &self,
@@ -1989,8 +2008,8 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     prompt.push_str(
         "## NISAR Range V2 规则\n\
          - `nisar_gcov`、`nisar_gunw`、`nisar_rslc`、`nisar_gslc` 支持 `remote_range` 按研究区局部裁剪下载；严禁声称无法裁剪。\n\
-         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并调用 `nisar_create_subset_task`。\n\
-         - 对 NISAR RSLC 景的按研究区裁剪下载：优先调用 `nisar_create_subset_task`（保留频段/极化/AOI 并产出 `*_SUBSET.h5`）；若走通用 `create_task`，确认卡上的「按 AOI 范围裁剪」勾选会随方案生效——不得在预检已给出子集体积估算后，仍以通用 `create_task` 创建数十 GB 的整景下载任务。\n\n",
+         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并按权限模式提交裁剪下载。\n\
+         - 在 `confirm_changes` 模式下创建 NISAR RSLC 按研究区裁剪下载任务时，请直接通过 `propose_plan` 提交 `create_task`，在 `input.options` 中显式填写 `nisar_subset: true`、`subset_mode: \"aoi_subset\"`、`selected_frequency`、`selected_polarizations`（及可选 `aoi_bbox`），使确认卡直接展示裁剪频段/极化与准确子集体积估算；自动批准模式下可直接调用 `nisar_create_subset_task`。\n\n",
     );
     let gee_flood_hint = if gee_active {
         " 或 `gee_cloud_analyze`"
@@ -3174,7 +3193,30 @@ impl DesktopGeeAgentService {
                 .unwrap_or(4)
                 .clamp(1, 8),
         });
-        let Some(aoi) = &batch_aoi else {
+        if let Some(obj) = input.as_object_mut() {
+            for key in [
+                "selected_frequency",
+                "selected_frequencies",
+                "selected_polarizations",
+            ] {
+                if let Some(val) = options.get(key) {
+                    obj.insert(key.to_owned(), val.clone());
+                }
+            }
+        }
+        let explicit_bbox = options
+            .get("aoi_bbox")
+            .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
+            .filter(|b| b.iter().all(|x| x.is_finite()) && b[2] > b[0] && b[3] > b[1]);
+        if let Some(bbox) = explicit_bbox {
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("bbox".to_owned(), json!(bbox));
+            }
+        } else if let Some(aoi) = &batch_aoi {
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("aoi_geojson".to_owned(), Value::Object(aoi.clone()));
+            }
+        } else {
             // A NISAR RSLC batch without a frozen AOI cannot subset at all:
             // fail loudly instead of silently degrading to a full-scene download.
             return Ok(Some(json!({
@@ -3182,9 +3224,6 @@ impl DesktopGeeAgentService {
                 "error": "NISAR_SUBSET_AOI_MISSING",
                 "message": "该 NISAR RSLC 批次缺少冻结 AOI 研究区几何，无法创建 AOI 裁剪任务；已阻止整景下载回退。请先绑定研究区后再提交。",
             })));
-        };
-        if let Some(obj) = input.as_object_mut() {
-            obj.insert("aoi_geojson".to_owned(), Value::Object(aoi.clone()));
         }
         // Once the subset gate matches, ALWAYS return its result. A refused
         // preflight/prepare/confirm is surfaced to the Agent and can never fall
@@ -3267,39 +3306,76 @@ impl DesktopGeeAgentService {
             });
         }
         let expected_workbench_revision = self.resolve_batch_workbench_revision(source_batch_id);
-        // Agent subset fidelity: the Agent confirm card has no frequency UI, so
-        // the subset intent freezes EVERY frequency group the batch advertises
-        // (frequencyA and/or frequencyB) — dual-frequency L-band split-spectrum
-        // subsetting writes both groups into the single *_SUBSET.h5, exactly
-        // like the modal's Owner-Option-A default.
-        let mut advertised_frequencies: Vec<String> = Vec::new();
-        if let Some(items) = preflight_val
-            .get("eligible_items")
+        // When the caller explicitly chose `selected_frequencies` or a single
+        // `selected_frequency`, honor that choice verbatim. Otherwise fall back
+        // to freezing EVERY frequency group the batch advertises (frequencyA
+        // and/or frequencyB), matching the modal's Owner-Option-A default.
+        let explicit_frequencies: Option<Vec<String>> = input
+            .get("selected_frequencies")
             .and_then(Value::as_array)
-        {
-            for item in items {
-                if let Some(selections) = item.get("available_selections").and_then(Value::as_array)
-                {
-                    for selection in selections {
-                        if let Some(code) = selection.get("frequency").and_then(Value::as_str) {
-                            let normalized = if code.eq_ignore_ascii_case("A")
-                                || code.eq_ignore_ascii_case("frequencyA")
-                            {
-                                "A"
-                            } else {
-                                "B"
-                            };
-                            if !advertised_frequencies
-                                .iter()
-                                .any(|value| value == normalized)
-                            {
-                                advertised_frequencies.push(normalized.to_owned());
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|code| {
+                        if code.trim().eq_ignore_ascii_case("A")
+                            || code.trim().eq_ignore_ascii_case("frequencyA")
+                        {
+                            "A".to_owned()
+                        } else {
+                            "B".to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                input
+                    .get("selected_frequency")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|code| {
+                        let norm = if code.eq_ignore_ascii_case("A")
+                            || code.eq_ignore_ascii_case("frequencyA")
+                        {
+                            "A"
+                        } else {
+                            "B"
+                        };
+                        vec![norm.to_owned()]
+                    })
+            });
+        let advertised_frequencies: Vec<String> = if let Some(explicit) = explicit_frequencies {
+            explicit
+        } else {
+            let mut found = Vec::new();
+            if let Some(items) = preflight_val
+                .get("eligible_items")
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    if let Some(selections) =
+                        item.get("available_selections").and_then(Value::as_array)
+                    {
+                        for selection in selections {
+                            if let Some(code) = selection.get("frequency").and_then(Value::as_str) {
+                                let normalized = if code.eq_ignore_ascii_case("A")
+                                    || code.eq_ignore_ascii_case("frequencyA")
+                                {
+                                    "A"
+                                } else {
+                                    "B"
+                                };
+                                if !found.iter().any(|value| value == normalized) {
+                                    found.push(normalized.to_owned());
+                                }
                             }
                         }
                     }
                 }
             }
-        }
+            found
+        };
         // The Agent has no polarization UI: when freezing multiple
         // frequencies, retain only polarizations advertised for EVERY selected
         // group (for example A=HH+HV and B=HH must plan HH, not reject HV).
@@ -15630,6 +15706,167 @@ data: [DONE]
         );
         // The original Burst sources are untouched.
         assert!(tiff_path.exists() && xml_path.exists());
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_create_task_honors_explicit_subset_mode_frequency_polarizations_and_bbox() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-explicit-subset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let batch_id = "nisar-explicit-subset-batch";
+        let item_id =
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000022-ASF";
+        let footprint = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_004_092_A_016_2005_DHDH_A_20260726T155803_20260726T155838_P05023_N_F_J_001.h5".to_owned(),
+            acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+            footprint_geojson: Some(footprint.clone()),
+            metadata: serde_json::Map::from_iter([
+                ("logical_dataset".to_owned(), json!("sar.nisar.l.rslc.provisional.v1")),
+                ("band".to_owned(), json!("L")),
+                ("processing_level".to_owned(), json!("RSLC")),
+                ("science_level".to_owned(), json!("L1")),
+                ("production_configuration".to_owned(), json!("PR")),
+                ("crid".to_owned(), json!("P05023")),
+                ("product_specification_version".to_owned(), json!("1.5.0")),
+                ("collection_profile_id".to_owned(), json!("asf.nisar.l.rslc.provisional.v1")),
+                ("quality_status".to_owned(), json!("Provisional")),
+                ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                ("frequency_b_polarization".to_owned(), json!("HH")),
+            ]),
+            payload: serde_json::Map::new(),
+            asset_access: Some(insar_core::FrozenAssetAccess {
+                reference: insar_core::StableAssetReference {
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    collection_id: "C2853145197-ASF".to_owned(),
+                    provider_product_id: "G9900000022-ASF".to_owned(),
+                    provider_product_key: item_id.to_owned(),
+                    canonical_product_key: None,
+                    asset_key: "science-rslc-hdf5".to_owned(),
+                    stable_asset_key: format!("{item_id}::ASSET::science-rslc-hdf5"),
+                },
+                descriptor: insar_core::AssetAccessDescriptor {
+                    resolver_id: "earthdata_https".to_owned(),
+                    scheme: insar_core::AssetAccessScheme::EarthdataHttps,
+                    stable_href: None,
+                    requires_credentials: false,
+                    credential_profile: None,
+                    resolver_parameters: insar_core::AssetResolverParameters {},
+                },
+                role: insar_core::AssetRole::Primary,
+                file_name: Some("G9900000022-ASF.h5".to_owned()),
+                expected_size_bytes: Some(120_000_000_000),
+                checksum_algorithm: Some("sha256".to_owned()),
+                checksum_value: Some("a".repeat(64)),
+            }),
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.nisar.earthdata-complete-hdf5.v2".to_owned(),
+                collection_profile_id: Some("asf.nisar.l.rslc.provisional.v1".to_owned()),
+            }),
+        };
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: batch_id.to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(footprint),
+                            query: serde_json::Map::new(),
+                            search_stats: None,
+                            candidates: vec![item],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: batch_id.to_owned(),
+                            checked_item_ids: vec![item_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .expect("save batch");
+            })
+            .expect("with_store");
+
+        let output_root = root.join("out");
+        let _ = std::fs::create_dir_all(&output_root);
+        let result = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "subset_mode": "aoi_subset",
+                    "selected_frequency": "A",
+                    "selected_polarizations": ["HH", "HV"],
+                    "aoi_bbox": [105.5, 38.4, 106.2, 38.9],
+                    "layout": "direct",
+                    "concurrency": 4,
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("explicit subset_mode create_task must succeed");
+        assert_eq!(result["ok"], true, "{result}");
+        let task_id = result["task_id"].as_str().expect("task_id");
+        let task_items = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id)
+                    .unwrap()
+                    .unwrap()
+                    .snapshot
+                    .candidates
+            })
+            .unwrap();
+        let envelope = task_items[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("envelope present");
+        assert_eq!(envelope["selected_frequency"], "A");
+        // Single-frequency V2 intents canonically leave `selected_frequencies`
+        // empty (defaulting to `selected_frequency`); verify frequency B was
+        // NOT silently added when the caller explicitly requested "A".
+        let freqs = envelope["selected_frequencies"]
+            .as_array()
+            .expect("selected_frequencies array");
+        assert!(
+            freqs.is_empty() || freqs == &vec![json!("A")],
+            "expected single frequency A (empty canonical or [\"A\"]), got {freqs:?}"
+        );
+        assert_eq!(envelope["selected_polarizations"], json!(["HH", "HV"]));
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);

@@ -352,7 +352,46 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
                 r.item_ids.iter().all(|id| scalar(id, 256)),
                 &format!("every item_id {SCALAR}"),
             )?;
-            require(r.options.is_object(), "options must be an object")
+            require(r.options.is_object(), "options must be an object")?;
+            if let Some(subset_mode) = r.options.get("subset_mode").and_then(Value::as_str) {
+                require(
+                    matches!(subset_mode, "aoi_subset" | "full_scene"),
+                    "options.subset_mode must be aoi_subset or full_scene",
+                )?;
+            }
+            if let Some(bbox_val) = r.options.get("aoi_bbox") {
+                let bbox = serde_json::from_value::<[f64; 4]>(bbox_val.clone())
+                    .map_err(|_| "options.aoi_bbox must be 4 finite numbers".to_owned())?;
+                require(
+                    bbox.iter().all(|v| v.is_finite()) && bbox[2] > bbox[0] && bbox[3] > bbox[1],
+                    "options.aoi_bbox must satisfy east > west and north > south",
+                )?;
+            }
+            if let Some(pols) = r.options.get("selected_polarizations") {
+                let arr = pols
+                    .as_array()
+                    .ok_or_else(|| "options.selected_polarizations must be an array".to_owned())?;
+                require(
+                    !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(|s| scalar(s, 16))),
+                    "options.selected_polarizations must contain non-empty strings",
+                )?;
+            }
+            if let Some(freqs) = r.options.get("selected_frequencies") {
+                let arr = freqs
+                    .as_array()
+                    .ok_or_else(|| "options.selected_frequencies must be an array".to_owned())?;
+                require(
+                    !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(|s| scalar(s, 16))),
+                    "options.selected_frequencies must contain non-empty strings",
+                )?;
+            }
+            if let Some(freq) = r.options.get("selected_frequency") {
+                require(
+                    freq.as_str().is_some_and(|s| scalar(s, 16)),
+                    "options.selected_frequency must be a non-empty string",
+                )?;
+            }
+            Ok(())
         }),
         "task_action" => parse::<AgentTaskActionInput>(input).and_then(|r| {
             require(scalar(&r.task_id, 128), &format!("task_id {SCALAR}"))?;
@@ -616,6 +655,21 @@ pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
                         "concurrency": {"type": "integer", "minimum": 1},
                         "include_precise_orbit": {"type": "boolean",
                             "description": "是否同时创建配套精密轨道（POEORB）下载任务。省略时按数据源策略：SLC 与 Burst 默认创建，GRD 默认不创建"},
+                        "nisar_subset": {"type": "boolean",
+                            "description": "NISAR 产品是否按 AOI 范围执行 HTTP Byte-Range V2 局部裁剪（产出 *_SUBSET.h5）。为 true 时必须避免整景下载"},
+                        "subset_mode": {"type": "string", "enum": ["aoi_subset", "full_scene"],
+                            "description": "NISAR 下载模式：aoi_subset（按研究区裁剪，推荐）或 full_scene（整景原始 HDF5 下载）"},
+                        "selected_frequency": {"type": "string", "minLength": 1, "maxLength": 16,
+                            "description": "NISAR 裁剪频段（如 A 或 B）"},
+                        "selected_frequencies": {"type": "array", "minItems": 1, "maxItems": 4,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 16},
+                            "description": "可选：同时裁剪的 NISAR 频段列表（如 [\"A\", \"B\"]）"},
+                        "selected_polarizations": {"type": "array", "minItems": 1, "maxItems": 8,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 16},
+                            "description": "NISAR 裁剪极化通道列表（如 [\"HH\", \"HV\"]）"},
+                        "aoi_bbox": {"type": "array", "minItems": 4, "maxItems": 4,
+                            "items": {"type": "number"},
+                            "description": "可选：[west, south, east, north] 裁剪外包框；省略时默认沿用批次冻结的 working_aoi"},
                     }},
             }),
         ),

@@ -147,6 +147,8 @@ export const agent = {
     approved: "已批准",
     rejected: "已拒绝",
     expired: "已失效",
+    regeneratePlan: "重新生成计划",
+    regeneratePlanHint: "该确认卡已过期失效，可一键重新生成下载计划。",
     superseded: "已作废（条件已变更）",
     resultCount: "结果数",
     estimatedSize: "预计大小",

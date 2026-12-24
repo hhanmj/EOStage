@@ -213,18 +213,37 @@ pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError>
 }
 
 /// Bake the user's confirm-card NISAR subset choice into the plan. When the
-/// approved snapshot asks for AOI subsetting (`nisar_subset: true`), every
-/// `create_task` step is marked so the desktop host routes NISAR RSLC
-/// batches to the real subset task path (prepare → confirm → start,
-/// preserving frequency, polarizations, AOI bbox and the `*_SUBSET.h5`
-/// output) instead of silently degrading into a full-scene download. This
-/// is what makes the Agent confirm card's "按 AOI 范围裁剪" checkbox
-/// actually take effect: without it, the Agent's subset estimate is real
-/// but the created task downloads tens of GB. Returns `None` when the
-/// snapshot does not ask for subsetting (no rewrite needed); composes
-/// with `rewrite_output_dir` (callers chain both rewrites).
+/// approved snapshot sets `nisar_subset` to `true` or `false`, every
+/// `create_task` step and `card_snapshot` are updated in lockstep so execution
+/// routes NISAR RSLC batches to the real subset task path (prepare -> confirm
+/// -> start, preserving frequency, polarizations, AOI bbox and the
+/// `*_SUBSET.h5` output) instead of silently degrading into a full-scene
+/// download or expiring the card due to snapshot mismatch. Also updates
+/// `subset_mode` and `estimated_bytes` when `estimated_subset_bytes` /
+/// `full_scene_bytes` are recorded on the snapshot. Returns `None` when the
+/// snapshot does not set `nisar_subset` (no rewrite needed); composes with
+/// `rewrite_output_dir` (callers chain both rewrites).
 pub fn rewrite_nisar_subset(intent: &Value, snapshot: &Value) -> Result<Option<Value>, PlanError> {
-    if snapshot.get("nisar_subset").and_then(Value::as_bool) != Some(true) {
+    let Some(want_subset) = snapshot.get("nisar_subset").and_then(Value::as_bool) else {
+        return Ok(None);
+    };
+    let already_matches = intent
+        .get("card_snapshot")
+        .and_then(|c| c.get("nisar_subset"))
+        .and_then(Value::as_bool)
+        == Some(want_subset)
+        && intent
+            .get("steps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|step| step.get("tool_id").and_then(Value::as_str) == Some("create_task"))
+            .all(|step| {
+                step.pointer("/input/options/nisar_subset")
+                    .and_then(Value::as_bool)
+                    == Some(want_subset)
+            });
+    if already_matches {
         return Ok(None);
     }
     let mut rewritten = intent.clone();
@@ -240,7 +259,18 @@ pub fn rewrite_nisar_subset(intent: &Value, snapshot: &Value) -> Result<Option<V
                 .pointer_mut("/input/options")
                 .and_then(Value::as_object_mut)
                 .ok_or(PlanError::Invalid("create_task options"))?;
-            options.insert("nisar_subset".into(), Value::Bool(true));
+            options.insert("nisar_subset".into(), Value::Bool(want_subset));
+            options.insert(
+                "subset_mode".into(),
+                Value::String(
+                    if want_subset {
+                        "aoi_subset"
+                    } else {
+                        "full_scene"
+                    }
+                    .to_owned(),
+                ),
+            );
             marked += 1;
         }
     }
@@ -248,6 +278,35 @@ pub fn rewrite_nisar_subset(intent: &Value, snapshot: &Value) -> Result<Option<V
         return Err(PlanError::Invalid(
             "the card does not describe a create_task",
         ));
+    }
+    if let Some(card) = rewritten
+        .get_mut("card_snapshot")
+        .and_then(Value::as_object_mut)
+    {
+        card.insert("nisar_subset".into(), Value::Bool(want_subset));
+        card.insert(
+            "subset_mode".into(),
+            Value::String(
+                if want_subset {
+                    "aoi_subset"
+                } else {
+                    "full_scene"
+                }
+                .to_owned(),
+            ),
+        );
+        let next_bytes = if want_subset {
+            card.get("estimated_subset_bytes")
+                .and_then(Value::as_u64)
+                .filter(|b| *b > 0)
+        } else {
+            card.get("full_scene_bytes")
+                .and_then(Value::as_u64)
+                .filter(|b| *b > 0)
+        };
+        if let Some(bytes) = next_bytes {
+            card.insert("estimated_bytes".into(), Value::from(bytes));
+        }
     }
     Ok(Some(rewritten))
 }
@@ -296,6 +355,39 @@ pub fn approve_rewritten(
     };
     store.decide_rewritten_agent_plan(&decided, &hash, &json, current_revision, now)?;
     Ok(rewritten_hash)
+}
+
+/// Normalizes a user-echoed card snapshot against the plan's frozen snapshot
+/// when the only difference is the boolean `nisar_subset` checkbox on a
+/// `create_task` confirm card. Every other field (source, range,
+/// estimated_bytes, output_dir, result_count, etc.) must still match verbatim.
+pub fn normalize_nisar_subset_echo_snapshot(intent: &Value, snapshot: &Value) -> Value {
+    let has_create_task = intent
+        .get("steps")
+        .and_then(Value::as_array)
+        .is_some_and(|steps| {
+            steps
+                .iter()
+                .any(|step| step.get("tool_id").and_then(Value::as_str) == Some("create_task"))
+        });
+    if !has_create_task || !snapshot.get("nisar_subset").is_some_and(Value::is_boolean) {
+        return snapshot.clone();
+    }
+    let Some(frozen) = intent.get("card_snapshot").and_then(Value::as_object) else {
+        return snapshot.clone();
+    };
+    let Some(mut echo) = snapshot.as_object().cloned() else {
+        return snapshot.clone();
+    };
+    match frozen.get("nisar_subset") {
+        Some(frozen_val) => {
+            echo.insert("nisar_subset".to_owned(), frozen_val.clone());
+        }
+        None => {
+            echo.remove("nisar_subset");
+        }
+    }
+    Value::Object(echo)
 }
 
 pub fn require_approved(
@@ -440,6 +532,108 @@ mod tests {
             card.get("output_dir").and_then(Value::as_str),
             Some("/data/chosen"),
             "card_snapshot.output_dir must be rewritten, not reverted"
+        );
+    }
+
+    #[test]
+    fn rewrite_nisar_subset_supports_unchecking_and_updates_estimated_bytes() {
+        let intent = json!({
+            "steps": [
+                {
+                    "tool_id": "create_task",
+                    "label_zh": "创建 NISAR 裁剪任务",
+                    "input": {
+                        "batch_id": "nisar-batch",
+                        "options": {
+                            "output_root": "/data/out",
+                            "nisar_subset": true,
+                            "subset_mode": "aoi_subset",
+                            "selected_frequency": "A",
+                            "selected_polarizations": ["HH", "HV"]
+                        }
+                    }
+                }
+            ],
+            "card_snapshot": {
+                "source": "asf.nasa.earthdata",
+                "estimated_bytes": 620_000_000_u64,
+                "estimated_subset_bytes": 620_000_000_u64,
+                "full_scene_bytes": 123_000_000_000_u64,
+                "nisar_subset": true,
+                "subset_mode": "aoi_subset",
+                "selected_frequency": "A",
+                "selected_polarizations": ["HH", "HV"]
+            }
+        });
+        assert!(
+            rewrite_nisar_subset(&intent, &json!({"nisar_subset": true}))
+                .unwrap()
+                .is_none(),
+            "matching subset state must not rewrite unnecessarily"
+        );
+        let full = rewrite_nisar_subset(&intent, &json!({"nisar_subset": false}))
+            .expect("rewrite to full_scene must succeed")
+            .expect("toggling false must produce rewritten intent");
+        assert_eq!(full["steps"][0]["input"]["options"]["nisar_subset"], false);
+        assert_eq!(
+            full["steps"][0]["input"]["options"]["subset_mode"],
+            "full_scene"
+        );
+        assert_eq!(full["card_snapshot"]["nisar_subset"], false);
+        assert_eq!(full["card_snapshot"]["subset_mode"], "full_scene");
+        assert_eq!(
+            full["card_snapshot"]["estimated_bytes"],
+            123_000_000_000_u64
+        );
+    }
+
+    #[test]
+    fn normalize_nisar_subset_echo_snapshot_only_relaxes_boolean_toggle_on_create_task() {
+        use super::normalize_nisar_subset_echo_snapshot;
+        let create_intent = json!({
+            "steps": [{"tool_id": "create_task", "input": {"options": {}}}],
+            "card_snapshot": {
+                "source": "asf.nasa.earthdata",
+                "estimated_bytes": 620_000_000_u64,
+                "output_dir": "/data/out"
+            }
+        });
+        let echoed_checked = json!({
+            "source": "asf.nasa.earthdata",
+            "estimated_bytes": 620_000_000_u64,
+            "output_dir": "/data/out",
+            "nisar_subset": true
+        });
+        assert_eq!(
+            normalize_nisar_subset_echo_snapshot(&create_intent, &echoed_checked),
+            create_intent["card_snapshot"]
+        );
+
+        let tampered = json!({
+            "source": "asf.nasa.earthdata",
+            "estimated_bytes": 1_u64,
+            "output_dir": "/data/out",
+            "nisar_subset": true
+        });
+        assert_ne!(
+            normalize_nisar_subset_echo_snapshot(&create_intent, &tampered),
+            create_intent["card_snapshot"],
+            "tampered estimated_bytes must never be erased by normalization"
+        );
+
+        let task_intent = json!({
+            "steps": [{"tool_id": "task_action", "input": {}}],
+            "card_snapshot": {"source": "asf.nasa.earthdata", "estimated_bytes": null}
+        });
+        let task_echo = json!({
+            "source": "asf.nasa.earthdata",
+            "estimated_bytes": null,
+            "nisar_subset": true
+        });
+        assert_eq!(
+            normalize_nisar_subset_echo_snapshot(&task_intent, &task_echo),
+            task_echo,
+            "non-create_task cards must not strip nisar_subset"
         );
     }
 }

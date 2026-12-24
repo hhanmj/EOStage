@@ -8133,6 +8133,20 @@ pub struct AgentCardSnapshot {
     pub source_resource_id: Option<String>,
     #[serde(default)]
     pub selected_items_preview: Vec<AgentCardSelectedItemPreview>,
+    #[serde(default)]
+    pub nisar_subset: Option<bool>,
+    #[serde(default)]
+    pub subset_mode: Option<String>,
+    #[serde(default)]
+    pub selected_frequency: Option<String>,
+    #[serde(default)]
+    pub selected_frequencies: Option<Vec<String>>,
+    #[serde(default)]
+    pub selected_polarizations: Option<Vec<String>>,
+    #[serde(default)]
+    pub full_scene_bytes: Option<u64>,
+    #[serde(default)]
+    pub estimated_subset_bytes: Option<u64>,
 }
 
 impl AgentCardSnapshot {
@@ -8163,6 +8177,21 @@ impl AgentCardSnapshot {
             value
                 .validate()
                 .map_err(|error| format!("{}.{}", value_path, error))?;
+        }
+        if let Some(value) = &self.subset_mode {
+            if !["aoi_subset", "full_scene"].contains(&value.as_str()) {
+                return Err("subset_mode must be one of the declared values".to_string());
+            }
+        }
+        if let Some(value) = &self.full_scene_bytes {
+            if *value < 0 as _ {
+                return Err("full_scene_bytes must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.estimated_subset_bytes {
+            if *value < 0 as _ {
+                return Err("estimated_subset_bytes must be >= 0".to_string());
+            }
         }
         Ok(())
     }

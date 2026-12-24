@@ -149,6 +149,8 @@ export const agent: Messages["agent"] = {
     approved: "承認済み",
     rejected: "拒否済み",
     expired: "期限切れ",
+    regeneratePlan: "計画を再生成",
+    regeneratePlanHint: "この確認カードは期限切れです。ワンクリックでダウンロード計画を再生成できます。",
     superseded: "無効（条件変更済み）",
     resultCount: "結果数",
     estimatedSize: "推定サイズ",

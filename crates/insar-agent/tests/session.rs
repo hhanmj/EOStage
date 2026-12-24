@@ -19110,3 +19110,327 @@ fn parallel_read_fanout_cached_extension_and_builtin_never_deadlocks() {
     let concluded = f.wait_for("conclusion").payload;
     assert_eq!(concluded["text"], "all parallel read batches completed");
 }
+
+#[test]
+fn pending_plan_survives_transient_model_open_failure_on_followup_send() {
+    struct FlakyModelSource {
+        replay: Arc<Replay>,
+        fail_next: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl ModelSource for FlakyModelSource {
+        fn open(&self) -> Result<OpenedModel, HostError> {
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err(HostError::ModelUnavailable);
+            }
+            Ok(OpenedModel {
+                model: Box::new(ReplayModel(Arc::clone(&self.replay), false, false)),
+                route: "chat_completions/flaky-replay".into(),
+            })
+        }
+    }
+
+    let base = fixture("plan-survives-open-err", vec![]);
+    let revision = base.revision();
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flaky_replay = Arc::clone(&base.replay);
+    flaky_replay.turns.lock().unwrap().extend([
+        tool_turn("c-park", "propose_plan", pause_plan(revision)),
+        text_turn(json!({"text": "计划已执行", "claims": []})),
+    ]);
+    let host = AgentHost::open(
+        base.root.clone(),
+        base.fake.clone(),
+        FlakyModelSource {
+            replay: Arc::clone(&flaky_replay),
+            fail_next: Arc::clone(&fail_next),
+        },
+    )
+    .unwrap();
+    let session = host.session_create(None).unwrap().session_id;
+    host.send(&session, "暂停任务", SendContext::default())
+        .unwrap();
+    let wait_kind = |kind: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let page = host.stream_poll(&session, 0).unwrap();
+            if let Some(ev) = page.events.into_iter().find(|e| e.kind == kind) {
+                return ev.payload;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {kind}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let card = wait_kind("confirm_card");
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+
+    // Simulate a transient model/auth/open failure on a clarifying follow-up turn.
+    fail_next.store(true, Ordering::Release);
+    let err = host.send(&session, "升降轨各一个轨道", SendContext::default());
+    assert!(
+        matches!(err, Err(HostError::ModelUnavailable)),
+        "expected ModelUnavailable, got {err:?}"
+    );
+
+    // Pending plan must STILL be alive and approvable (not wiped/expired!).
+    {
+        let store = base.fake.store.lock().unwrap();
+        assert_eq!(
+            store.agent_plan(&plan_id).unwrap().unwrap().status,
+            "proposed"
+        );
+    }
+    host.plan_approve(&plan_id, card["snapshot"].clone(), None)
+        .expect("pending plan must remain approvable after transient open error");
+    let concluded = wait_kind("conclusion");
+    assert_eq!(concluded["text"], "计划已执行");
+}
+
+#[test]
+fn nisar_subset_echo_on_confirm_card_approves_without_plan_expired_and_projects_subset_estimate() {
+    let f = fixture("nisar-subset-card-approve", vec![]);
+    f.fake.create_ok.store(true, Ordering::SeqCst);
+    let batch_id = "nisar-card-batch";
+    let item_asc = "PROVIDER::asf.nasa.earthdata::COLLECTION::C1::ITEM::G-ASC-1";
+    let item_desc = "PROVIDER::asf.nasa.earthdata::COLLECTION::C1::ITEM::G-DESC-1";
+    let full_fp = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 40.0], [105.0, 40.0], [105.0, 38.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let small_aoi = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.8, 38.8], [106.0, 38.8], [106.0, 39.0], [105.8, 39.0], [105.8, 38.8]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let mk_item = |id: &str, name: &str, dir: &str| insar_core::SnapshotItem {
+        item_id: id.to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        display_name: name.to_owned(),
+        acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+        footprint_geojson: Some(full_fp.clone()),
+        metadata: serde_json::Map::from_iter([
+            ("flight_direction".to_owned(), json!(dir)),
+            ("size_bytes".to_owned(), json!(120_000_000_000_u64)),
+            ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+            ("frequency_b_polarization".to_owned(), json!("HH+HV")),
+        ]),
+        payload: serde_json::Map::new(),
+        asset_access: None,
+        execution_policy: None,
+    };
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: batch_id.to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                created_at: "2026-10-01T00:00:00Z".to_owned(),
+                aoi_name: "银川测试区".to_owned(),
+                aoi_geojson: Some(small_aoi),
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![
+                    mk_item(item_asc, "NISAR_L1_PR_RSLC_001_016_A_001", "ASCENDING"),
+                    mk_item(item_desc, "NISAR_L1_PR_RSLC_001_017_D_001", "DESCENDING"),
+                ],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: batch_id.to_owned(),
+                checked_item_ids: vec![item_asc.to_owned(), item_desc.to_owned()],
+                page_index: 0,
+                page_size: 20,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+
+    // 1. Two-step create_task plan (Asc + Desc) with explicit NISAR subset options.
+    let two_step_plan = json!({"steps": [
+        {
+            "tool_id": "create_task",
+            "label_zh": "升轨裁剪任务",
+            "input": {
+                "batch_id": batch_id,
+                "revision": 0,
+                "item_ids": [item_asc],
+                "options": {
+                    "layout": "direct",
+                    "concurrency": 4,
+                    "nisar_subset": true,
+                    "subset_mode": "aoi_subset",
+                    "selected_frequency": "A",
+                    "selected_polarizations": ["HH", "HV"]
+                }
+            }
+        },
+        {
+            "tool_id": "create_task",
+            "label_zh": "降轨裁剪任务",
+            "input": {
+                "batch_id": batch_id,
+                "revision": 0,
+                "item_ids": [item_desc],
+                "options": {
+                    "layout": "direct",
+                    "concurrency": 4,
+                    "nisar_subset": true,
+                    "subset_mode": "aoi_subset",
+                    "selected_frequency": "A",
+                    "selected_polarizations": ["HH", "HV"]
+                }
+            }
+        }
+    ]});
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("c-nisar-2step", "propose_plan", two_step_plan),
+        text_turn(json!({"text": "升降轨两个裁剪任务已提交", "claims": []})),
+    ]);
+    f.host
+        .send(
+            &f.session,
+            "升降轨各一个轨道裁剪下载",
+            SendContext::default(),
+        )
+        .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    check("AgentConfirmCard", &card);
+    let snap = &card["snapshot"];
+    assert_eq!(snap["nisar_subset"], true);
+    assert_eq!(snap["subset_mode"], "aoi_subset");
+    assert_eq!(snap["selected_frequency"], "A");
+    assert_eq!(snap["selected_polarizations"], json!(["HH", "HV"]));
+    let full = snap["full_scene_bytes"].as_u64().unwrap();
+    let sub = snap["estimated_subset_bytes"].as_u64().unwrap();
+    assert_eq!(full, 120_000_000_000_u64);
+    assert!(
+        sub > 0 && sub < full / 10,
+        "subset est {sub} must be << full {full}"
+    );
+    assert_eq!(snap["estimated_bytes"].as_u64(), Some(sub));
+
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+    f.host
+        .plan_approve(&plan_id, snap.clone(), None)
+        .expect("2-step NISAR subset plan must approve cleanly");
+    f.wait_for("conclusion");
+    assert_eq!(f.plan_status(&plan_id), "approved");
+    assert_eq!(f.fake.submits.load(Ordering::SeqCst), 2);
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(events.iter().any(|e| e.kind == "progress_card"
+        && e.payload["plan_id"] == plan_id
+        && e.payload["step_index"] == 0
+        && e.payload["status"] == "done"));
+    assert!(events.iter().any(|e| e.kind == "progress_card"
+        && e.payload["plan_id"] == plan_id
+        && e.payload["step_index"] == 1
+        && e.payload["status"] == "done"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == "error" && e.payload["code"] == "plan_expired"),
+        "sequential 2-step create_task approval must NEVER emit plan_expired"
+    );
+
+    // 2. Regression for the smoking-gun mismatch: a plain create_task card WITHOUT
+    //    `nisar_subset` echoed back with `nisar_subset: true` from AgentConfirmCard
+    //    must approve and rewrite cleanly instead of expiring with plan_expired!
+    let plain_plan = json!({"steps": [{
+        "tool_id": "create_task",
+        "label_zh": "下载 NISAR 景",
+        "input": {
+            "batch_id": batch_id,
+            "revision": 0,
+            "item_ids": [item_asc],
+            "options": {"layout": "direct", "concurrency": 4}
+        }
+    }]});
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("c-nisar-toggle", "propose_plan", plain_plan),
+        text_turn(json!({"text": "已按勾选裁剪提交", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "再下一景", SendContext::default())
+        .unwrap();
+    let card2 = events_of(&f, "confirm_card", 2).pop().unwrap();
+    let plan2_id = card2["plan_id"].as_str().unwrap().to_owned();
+    assert!(
+        card2["snapshot"].get("nisar_subset").is_none(),
+        "plain plan snapshot initially omits nisar_subset"
+    );
+    let mut echoed_with_toggle = card2["snapshot"].clone();
+    echoed_with_toggle["nisar_subset"] = json!(true);
+    f.host
+        .plan_approve(&plan2_id, echoed_with_toggle, None)
+        .expect("echoing nisar_subset: true from confirm card must NOT trigger plan_expired");
+    events_of(&f, "conclusion", 2);
+    assert_eq!(f.plan_status(&plan2_id), "approved");
+    let events2 = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(events2.iter().any(|e| e.kind == "progress_card"
+        && e.payload["plan_id"] == plan2_id
+        && e.payload["step_index"] == 0
+        && e.payload["status"] == "done"));
+    assert!(
+        !events2
+            .iter()
+            .any(|e| e.kind == "error" && e.payload["code"] == "plan_expired"),
+        "echoing nisar_subset: true must never emit plan_expired"
+    );
+}
+
+#[test]
+fn nisar_subset_preflight_inherits_session_working_aoi_without_explicit_bbox() {
+    let f = fixture("nisar-preflight-session-aoi", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "nisar_subset_preflight".into(),
+        description: "nisar preflight".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    // Bind a session working AOI via `session_set_working_aoi` (equivalent to working_aoi_set).
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({
+                "source_kind": "bbox",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[105.5, 38.2], [106.4, 38.2], [106.4, 38.9], [105.5, 38.9], [105.5, 38.2]]]
+                },
+                "bbox": [105.5, 38.2, 106.4, 38.9],
+                "crs": "EPSG:4326",
+                "display_name": "银川测试区"
+            })),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("set working AOI");
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-preflight",
+            "nisar_subset_preflight",
+            json!({"source_batch_id": "batch-nisar"}),
+        ),
+        text_turn(json!({"text": "预检完成", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "预检这个 NISAR 批次", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let ext_calls = f.fake.extension_calls.lock().unwrap();
+    assert_eq!(ext_calls.len(), 1);
+    let (tool_id, received_args) = &ext_calls[0];
+    assert_eq!(tool_id, "nisar_subset_preflight");
+    assert!(
+        received_args.get("aoi_geojson").is_some() || received_args.get("bbox").is_some(),
+        "nisar_subset_preflight must receive session working_aoi instead of losing it: {received_args}"
+    );
+}

@@ -156,7 +156,7 @@ const MAX_TEXT_ATTACHMENT_INPUT_CHARS: usize = 65_536;
 /// Outbound snippet clip per text attachment so even 3-byte CJK stays safely under `privacy::MAX_STRING`.
 const MAX_TEXT_ATTACHMENT_OUTBOUND_CHARS: usize = 32_000;
 const POLL_PAGE: usize = 200;
-const PLAN_TTL: Duration = Duration::from_secs(30 * 60);
+const PLAN_TTL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Error)]
 pub enum HostError {
@@ -1713,7 +1713,7 @@ Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
 用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；scan_local_directory 的 directory 或本地导出工具的 output_dir 也可填 [local-reference:message_dir]，由主机还原成本机目录；导出时省略 output_dir 则使用默认导出目录。不要自己写出任何路径。\
 用户消息、以前各轮摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，回复中不要复述这些标记，改用「你提供的本机文件」或本地工作目录等自然中文指代。\
-propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。\
+propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。在 confirm_changes 模式下创建 NISAR AOI 裁剪下载任务时，请直接通过 propose_plan 提交 create_task，并在 options 中显式填写 nisar_subset=true、subset_mode=\"aoi_subset\"、selected_frequency、selected_polarizations（及可选 aoi_bbox），使确认卡准确显示裁剪频段/极化与子集估算体积，避免退回整景下载。\
 工具结果的 error 为 plan_refused 时，是主机按 reason 拒绝了这个计划，不是用户拒绝，也没有显示确认卡：\
 把 message_zh 里的原因如实告诉用户；按 hint_zh 以及 unknown_fields、missing_fields、expected_input 修正后可以重新提交。\
 工具结果（或已执行计划的某一步）的 error 为 tool_denied 时，是这次调用没有执行：reason 说明原因（主机检查不通过或服务拒绝），\
@@ -3079,6 +3079,128 @@ fn item_size_bytes(c: &SnapshotItem) -> Option<u64> {
         .or_else(|| c.metadata.get("assets").and_then(sum_assets))
 }
 
+fn collect_geojson_bbox(val: &Value, bounds: &mut Option<[f64; 4]>) {
+    match val {
+        Value::Array(arr) => {
+            if let (Some(lon), Some(lat)) = (
+                arr.first().and_then(Value::as_f64),
+                arr.get(1).and_then(Value::as_f64),
+            ) {
+                if lon.is_finite() && lat.is_finite() {
+                    *bounds = Some(match *bounds {
+                        Some([w, s, e, n]) => [w.min(lon), s.min(lat), e.max(lon), n.max(lat)],
+                        None => [lon, lat, lon, lat],
+                    });
+                }
+                return;
+            }
+            for item in arr {
+                collect_geojson_bbox(item, bounds);
+            }
+        }
+        Value::Object(obj) => {
+            for key in ["coordinates", "geometry", "geojson"] {
+                if let Some(sub) = obj.get(key) {
+                    collect_geojson_bbox(sub, bounds);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn geojson_map_bbox(map: &serde_json::Map<String, Value>) -> Option<[f64; 4]> {
+    let mut bounds = None;
+    collect_geojson_bbox(&Value::Object(map.clone()), &mut bounds);
+    bounds.filter(|b| b[2] > b[0] && b[3] > b[1])
+}
+
+fn intersect_bbox(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+    let w = a[0].max(b[0]);
+    let s = a[1].max(b[1]);
+    let e = a[2].min(b[2]);
+    let n = a[3].min(b[3]);
+    (e > w && n > s).then_some([w, s, e, n])
+}
+
+fn bbox_area_deg2(b: [f64; 4]) -> f64 {
+    ((b[2] - b[0]).max(0.0)) * ((b[3] - b[1]).max(0.0))
+}
+
+fn count_pol_tokens(raw: &str) -> usize {
+    raw.split(['+', ',', ' ', ';', '/'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .count()
+}
+
+fn estimate_nisar_subset_bytes(
+    items: &[SnapshotItem],
+    target_bbox: Option<[f64; 4]>,
+    selected_pols: Option<&[String]>,
+) -> Option<u64> {
+    let mut total = 0_u64;
+    let mut any = false;
+    for item in items {
+        let Some(full_bytes) = item_size_bytes(item).filter(|b| *b > 0) else {
+            continue;
+        };
+        any = true;
+        let src_bbox = item.footprint_geojson.as_ref().and_then(geojson_map_bbox);
+        let area_ratio = match (src_bbox, target_bbox) {
+            (Some(src), Some(tgt)) if bbox_area_deg2(src) > 0.0 => intersect_bbox(src, tgt)
+                .map(|eff| (bbox_area_deg2(eff) / bbox_area_deg2(src)).clamp(0.005, 1.0))
+                .unwrap_or(0.005),
+            _ => 0.35,
+        };
+        let total_avail_pols = ["frequency_a_polarization", "frequency_b_polarization"]
+            .iter()
+            .filter_map(|k| item.metadata.get(*k).and_then(Value::as_str))
+            .map(count_pol_tokens)
+            .sum::<usize>()
+            .max(
+                item.metadata
+                    .get("polarization")
+                    .and_then(Value::as_str)
+                    .map(count_pol_tokens)
+                    .unwrap_or(0),
+            )
+            .max(1);
+        let selected_pol_count = selected_pols
+            .filter(|v| !v.is_empty())
+            .map(|v| v.len())
+            .unwrap_or(total_avail_pols);
+        let band_ratio = (selected_pol_count as f64 / total_avail_pols as f64).clamp(0.15, 1.0);
+        let combined_ratio = (area_ratio * band_ratio).clamp(0.005, 0.98);
+        let est = ((full_bytes as f64) * combined_ratio).round().max(1.0) as u64;
+        total = total.saturating_add(est);
+    }
+    any.then_some(total)
+}
+
+fn extension_tool_accepts_working_aoi_bbox(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "gee_export_preflight"
+            | "gee_check_availability"
+            | "gee_cloud_analyze"
+            | "gee_chunked_download"
+            | "gee_script_inspect"
+            | "nisar_subset_preflight"
+            | "nisar_create_subset_task"
+            | "aoi_validate_boundary"
+            | "open_geodata_query"
+            | "global_disaster_search"
+    )
+}
+
+fn extension_tool_accepts_working_aoi_geojson(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "nisar_subset_preflight" | "nisar_create_subset_task"
+    )
+}
+
 fn selection_bytes(items: &[SnapshotItem]) -> Option<u64> {
     items.iter().map(item_size_bytes).sum()
 }
@@ -3222,11 +3344,71 @@ fn card_snapshot(
             {
                 return Err(HostError::Invalid);
             }
-            let sizes = selection_bytes(&selection.items);
+            let full_sizes = selection_bytes(&selection.items);
+            let options = input.get("options");
+            let explicit_subset = options
+                .and_then(|o| o.get("nisar_subset"))
+                .and_then(Value::as_bool);
+            let explicit_mode = options
+                .and_then(|o| o.get("subset_mode"))
+                .and_then(Value::as_str);
+            let want_subset = explicit_subset == Some(true)
+                || (explicit_subset.is_none() && explicit_mode == Some("aoi_subset"));
+            let explicit_full = explicit_subset == Some(false)
+                || (explicit_subset.is_none() && explicit_mode == Some("full_scene"));
+            let selected_frequency = options
+                .and_then(|o| o.get("selected_frequency"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let selected_frequencies: Option<Vec<String>> = options
+                .and_then(|o| o.get("selected_frequencies"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let selected_polarizations: Option<Vec<String>> = options
+                .and_then(|o| o.get("selected_polarizations"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let target_bbox = options
+                .and_then(|o| o.get("aoi_bbox"))
+                .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
+                .filter(|b| b.iter().all(|x| x.is_finite()) && b[2] > b[0] && b[3] > b[1])
+                .or_else(|| batch.aoi_geojson.as_ref().and_then(geojson_map_bbox));
+            let estimated_subset_bytes = want_subset
+                .then(|| {
+                    estimate_nisar_subset_bytes(
+                        &selection.items,
+                        target_bbox,
+                        selected_polarizations.as_deref(),
+                    )
+                })
+                .flatten();
+            let displayed_bytes = if want_subset {
+                estimated_subset_bytes.or(full_sizes)
+            } else {
+                full_sizes
+            };
             let queued = queued_count(store, &batch.batch_id, &items)?;
             let selected = selection.items.iter();
             let preview = selected_items_preview(&selection.items);
-            let snapshot = json!({
+            let mut snapshot = json!({
                 "source": batch.provider_id,
                 "range": {
                     "aoi_name": batch.aoi_name,
@@ -3234,7 +3416,7 @@ fn card_snapshot(
                     "time_range": time_range(&batch.query),
                     "product": format!("{} 个产品", items.len()),
                 },
-                "estimated_bytes": sizes,
+                "estimated_bytes": displayed_bytes,
                 "output_dir": input.get("options").and_then(|o| o.get("output_root")).and_then(Value::as_str),
                 "output_dir_source": output_dir_source,
                 "result_count": items.len(),
@@ -3242,6 +3424,37 @@ fn card_snapshot(
                 "orbit_directions": orbit_directions(selected),
                 "selected_items_preview": preview,
             });
+            if want_subset || explicit_full {
+                if let Some(obj) = snapshot.as_object_mut() {
+                    obj.insert("nisar_subset".into(), Value::Bool(want_subset));
+                    obj.insert(
+                        "subset_mode".into(),
+                        Value::String(
+                            if want_subset {
+                                "aoi_subset"
+                            } else {
+                                "full_scene"
+                            }
+                            .to_owned(),
+                        ),
+                    );
+                    if let Some(full) = full_sizes {
+                        obj.insert("full_scene_bytes".into(), json!(full));
+                    }
+                    if let Some(sub) = estimated_subset_bytes {
+                        obj.insert("estimated_subset_bytes".into(), json!(sub));
+                    }
+                    if let Some(freq) = selected_frequency {
+                        obj.insert("selected_frequency".into(), json!(freq));
+                    }
+                    if let Some(freqs) = selected_frequencies {
+                        obj.insert("selected_frequencies".into(), json!(freqs));
+                    }
+                    if let Some(pols) = selected_polarizations {
+                        obj.insert("selected_polarizations".into(), json!(pols));
+                    }
+                }
+            }
             Ok((snapshot, batch.provider_id.clone(), batch.query.clone()))
         }
         Some(tool @ ("task_action" | "update_download_task")) => {
@@ -7961,18 +8174,33 @@ where
             self.local.message_dir.as_deref(),
         );
         let mut ext_args = call.arguments.clone();
-        if !matches!(call.name.as_str(), "web_search" | "web_fetch")
+        if extension_tool_accepts_working_aoi_bbox(&call.name)
             && (ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null))
+            && (ext_args.get("aoi_geojson").is_none()
+                || ext_args.get("aoi_geojson") == Some(&Value::Null))
         {
             let session_aoi = self
                 .host
                 .session_working_aoi_if_initialized(&self.session_id)
                 .filter(|val| aoi::geometry(val).is_some());
             if let Some(active_aoi) = session_aoi.as_ref().or(self.local.aoi.as_ref()) {
-                let candidate = aoi::bbox(aoi::geometry(active_aoi));
-                if candidate.is_array() {
-                    if let Some(obj) = ext_args.as_object_mut() {
-                        obj.insert("bbox".into(), candidate);
+                let geom = aoi::geometry(active_aoi);
+                let geom_type = geom
+                    .and_then(|g| g.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if extension_tool_accepts_working_aoi_geojson(&call.name)
+                    && matches!(geom_type, "Polygon" | "MultiPolygon")
+                {
+                    if let (Some(geom_map), Some(obj)) = (geom, ext_args.as_object_mut()) {
+                        obj.insert("aoi_geojson".into(), Value::Object(geom_map.clone()));
+                    }
+                } else {
+                    let candidate = aoi::bbox(geom);
+                    if candidate.is_array() {
+                        if let Some(obj) = ext_args.as_object_mut() {
+                            obj.insert("bbox".into(), candidate);
+                        }
                     }
                 }
             }
@@ -8251,7 +8479,6 @@ where
                 }
             };
         }
-        let mut ext_args = call.arguments.clone();
         if let Some(obj) = ext_args.as_object_mut() {
             obj.remove("_resolved_host_input_path");
             obj.remove("_eostage_approval_plan_id");
@@ -8581,6 +8808,12 @@ where
                         "requires_user_confirmation",
                         "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接生成、覆盖或清理矢量提取任务目录及磁盘产物。",
                         "请先向用户说明待矢量化的源影像、目标类型与预计输出操作，并通过 propose_plan 提交包含该步骤的执行计划等待用户在确认卡上批准（或待用户明确切换为自动批准模式后再调用）。",
+                    ))
+                } else if call.name == "nisar_create_subset_task" {
+                    Some((
+                        "requires_user_confirmation",
+                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动 NISAR 裁剪下载任务。",
+                        "请不要重复直接调用 nisar_create_subset_task；请改用 propose_plan 提交 create_task 步骤，在 input.options 中显式传入 nisar_subset: true、subset_mode: \"aoi_subset\"、selected_frequency（如 \"A\"）、selected_polarizations（如 [\"HH\",\"HV\"]）及可选 aoi_bbox，以及 layout: \"direct\"、concurrency: 4，让用户在桌面确认卡上核对裁剪体积并批准执行。",
                     ))
                 } else {
                     Some((
@@ -12262,9 +12495,11 @@ where
         let run_epoch = self.current_session_epoch(session_id);
         // Busy check and registration are one critical section, so two
         // concurrent sends cannot both pass the check while a model opens.
-        // If the session only has a run parked on an unapproved card, supersede
-        // that parked plan immediately so the user's new turn can proceed.
-        let superseded: Vec<Parked<S>> = {
+        // If the session only has a run parked on an unapproved card, hold it
+        // aside without cancelling/expiring it yet: only supersede after
+        // `begin_run` succeeds (model open + RunWriter start), so transient
+        // model/auth/timeout errors never wipe a still-valid pending plan.
+        let superseded: Vec<(String, Live<S>)> = {
             let mut live = lock(&self.live);
             if live
                 .values()
@@ -12272,7 +12507,7 @@ where
             {
                 return Err(HostError::Busy);
             }
-            let popped = Self::take_parked_for_session_locked(&mut live, session_id);
+            let popped = Self::take_parked_for_session_defer_cancel_locked(&mut live, session_id);
             live.insert(
                 run_id.clone(),
                 Live {
@@ -12291,9 +12526,7 @@ where
             );
             popped
         };
-        for parked in superseded {
-            self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
-        }
+        let superseded_slot = Mutex::new(superseded);
         match self.begin_run(
             &run_id,
             &mut summary,
@@ -12307,8 +12540,17 @@ where
             shared_writer,
             &cancel,
             worker_done,
+            &superseded_slot,
         ) {
             Ok(state) => {
+                let remaining = std::mem::take(&mut *lock(&superseded_slot));
+                for (_, mut entry) in remaining {
+                    entry.cancel_flag.store(true, Ordering::Release);
+                    entry.cancel.cancel();
+                    if let Some(parked) = entry.parked.take() {
+                        self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
+                    }
+                }
                 let s_id = state.session_id.clone();
                 let r_id = state.run_id.clone();
                 let s_epoch = state.session_epoch;
@@ -12321,6 +12563,8 @@ where
             }
             Err(error) => {
                 lock(&self.live).remove(&run_id);
+                let remaining = std::mem::take(&mut *lock(&superseded_slot));
+                self.restore_deferred_parked(remaining);
                 drop(send_guard);
                 // Another announcement may have counted the placeholder
                 // while the model opened; say it is gone.
@@ -13015,6 +13259,7 @@ where
         shared_writer: SharedRunWriter,
         cancel: &CancellationToken,
         worker_done: Arc<(Mutex<usize>, Condvar)>,
+        superseded_slot: &Mutex<Vec<(String, Live<S>)>>,
     ) -> Result<RunState<S>, HostError> {
         let session_id = summary.session_id.clone();
         if self.is_run_stale(&session_id, run_epoch, &truncated) || cancel.is_cancelled() {
@@ -13399,6 +13644,18 @@ where
                 model: context.model.clone(),
                 attachments: persisted_attachments,
             };
+            // Finalize deferred parked plans immediately before emitting the
+            // new turn's user message event so supersession precedes the new
+            // turn in stream order while leaving pending plans intact on any
+            // earlier open/auth/transient error.
+            let superseded_now = std::mem::take(&mut *lock(superseded_slot));
+            for (_, mut entry) in superseded_now {
+                entry.cancel_flag.store(true, Ordering::Release);
+                entry.cancel.cancel();
+                if let Some(parked) = entry.parked.take() {
+                    self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
+                }
+            }
             let user_seq = match self.append_event_for_run(
                 &session_id,
                 run_epoch,
@@ -15834,6 +16091,50 @@ where
         }
     }
 
+    fn take_parked_for_session_defer_cancel_locked(
+        live: &mut HashMap<String, Live<S>>,
+        session_id: &str,
+    ) -> Vec<(String, Live<S>)> {
+        let parked_ids: Vec<String> = live
+            .iter()
+            .filter(|(_, run)| run.session_id == session_id && run.parked.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut popped = Vec::with_capacity(parked_ids.len());
+        for id in parked_ids {
+            if let Some(entry) = live.remove(&id) {
+                popped.push((id, entry));
+            }
+        }
+        popped
+    }
+
+    fn restore_deferred_parked(&self, entries: Vec<(String, Live<S>)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut live = lock(&self.live);
+        let mut cancelled = Vec::new();
+        for (id, mut entry) in entries {
+            if entry.cancel.is_cancelled()
+                || entry.truncated.load(Ordering::Acquire)
+                || self.session_gone(&entry.session_id)
+            {
+                entry.cancel_flag.store(true, Ordering::Release);
+                entry.cancel.cancel();
+                if let Some(parked) = entry.parked.take() {
+                    cancelled.push(parked);
+                }
+            } else {
+                live.insert(id, entry);
+            }
+        }
+        drop(live);
+        for parked in cancelled {
+            self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
+        }
+    }
+
     fn take_parked_for_session_locked(
         live: &mut HashMap<String, Live<S>>,
         session_id: &str,
@@ -16002,11 +16303,16 @@ where
                 } else {
                     rewritten
                 };
+                let echo_snapshot = if approved {
+                    plan::normalize_nisar_subset_echo_snapshot(&intent, &snapshot)
+                } else {
+                    snapshot.clone()
+                };
                 let approval = AgentApprovalRow {
                     approval_id: format!("approval-{plan_id}"),
                     plan_id: plan_id.to_owned(),
                     plan_hash_seen: row.plan_hash.clone(),
-                    snapshot_json: serde_json::to_string(&snapshot)?,
+                    snapshot_json: serde_json::to_string(&echo_snapshot)?,
                     decision: if approved { "approved" } else { "rejected" }.into(),
                     decided_at: at.clone(),
                     decided_via: via.into(),

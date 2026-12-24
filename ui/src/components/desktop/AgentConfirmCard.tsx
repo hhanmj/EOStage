@@ -5,7 +5,7 @@
  */
 
 import React, { useState, useId, useMemo } from "react";
-import { MapPin, Download, ChevronRight } from "lucide-react";
+import { MapPin, Download, ChevronRight, RotateCw } from "lucide-react";
 import { AgentStatusBadge, AgentStatusIcon, resolveAgentStatusPresentation } from "./agent/agentStatusPresentation";
 import { cn } from "@/lib/utils";
 import type {
@@ -211,6 +211,7 @@ export interface AgentConfirmCardProps {
   ) => void;
   onPreciseOrbitChange?: (enabled: boolean) => void;
   onReject?: (planId: string) => void;
+  onRegeneratePlan?: (item: StreamConfirmCardItem) => void;
   onViewOnMap?: () => void;
   onCancelAuto?: (runId: string, createdTaskIds: string[]) => void;
 }
@@ -231,6 +232,7 @@ export function AgentConfirmCard({
   onApprove,
   onPreciseOrbitChange,
   onReject,
+  onRegeneratePlan,
   onViewOnMap,
   onCancelAuto,
 }: AgentConfirmCardProps) {
@@ -250,12 +252,46 @@ export function AgentConfirmCard({
       : false
   );
   const isNisarProduct = useMemo(() => {
+    if (
+      typeof snapshotRecord.nisar_subset === "boolean" ||
+      asNonEmptyString(snapshotRecord.subset_mode) !== null
+    ) {
+      return true;
+    }
     const hay = `${snapshotResourceId ?? ""} ${sourceIdentifier} ${sourceLabel ?? ""} ${productIdentifier}`.toLowerCase();
     return hay.includes("nisar");
-  }, [snapshotResourceId, sourceIdentifier, sourceLabel, productIdentifier]);
-  const [includeNisarSubset, setIncludeNisarSubset] = useState<boolean>(
-    () => snapshotRecord.nisar_subset_available !== false
-  );
+  }, [snapshotRecord.nisar_subset, snapshotRecord.subset_mode, snapshotResourceId, sourceIdentifier, sourceLabel, productIdentifier]);
+  const [includeNisarSubset, setIncludeNisarSubset] = useState<boolean>(() => {
+    if (typeof snapshotRecord.nisar_subset === "boolean") {
+      return snapshotRecord.nisar_subset;
+    }
+    return snapshotRecord.nisar_subset_available !== false;
+  });
+  const nisarSubsetFreqLabel = useMemo(() => {
+    const freqs = Array.isArray(snapshotRecord.selected_frequencies)
+      ? snapshotRecord.selected_frequencies.map(asNonEmptyString).filter((s): s is string => s !== null)
+      : [];
+    if (freqs.length > 0) return freqs.join("+");
+    return asNonEmptyString(snapshotRecord.selected_frequency);
+  }, [snapshotRecord.selected_frequencies, snapshotRecord.selected_frequency]);
+  const nisarSubsetPolLabel = useMemo(() => {
+    const pols = Array.isArray(snapshotRecord.selected_polarizations)
+      ? snapshotRecord.selected_polarizations.map(asNonEmptyString).filter((s): s is string => s !== null)
+      : [];
+    return pols.length > 0 ? pols.join("+") : null;
+  }, [snapshotRecord.selected_polarizations]);
+  const nisarFullSceneBytes =
+    typeof snapshotRecord.full_scene_bytes === "number" &&
+    Number.isFinite(snapshotRecord.full_scene_bytes) &&
+    snapshotRecord.full_scene_bytes > 0
+      ? snapshotRecord.full_scene_bytes
+      : null;
+  const nisarSubsetEstBytes =
+    typeof snapshotRecord.estimated_subset_bytes === "number" &&
+    Number.isFinite(snapshotRecord.estimated_subset_bytes) &&
+    snapshotRecord.estimated_subset_bytes > 0
+      ? snapshotRecord.estimated_subset_bytes
+      : null;
 
   const handlePreciseOrbitToggle = (enabled: boolean) => {
     setIncludePreciseOrbit(enabled);
@@ -291,6 +327,16 @@ export function AgentConfirmCard({
     return out;
   }, [proj.conditionBadges, snapshotRecord, extraConditionBadges]);
   const effectiveEstimatedSizeZh = useMemo(() => {
+    if (isNisarProduct) {
+      if (includeNisarSubset && nisarSubsetEstBytes !== null) {
+        return nisarFullSceneBytes !== null && nisarFullSceneBytes > nisarSubsetEstBytes
+          ? `${formatByteSize(nisarSubsetEstBytes)}（整景约 ${formatByteSize(nisarFullSceneBytes)}）`
+          : formatByteSize(nisarSubsetEstBytes);
+      }
+      if (!includeNisarSubset && nisarFullSceneBytes !== null) {
+        return formatByteSize(nisarFullSceneBytes);
+      }
+    }
     const hasKnownSnapshotBytes =
       typeof item.snapshot?.estimated_bytes === "number" &&
       Number.isFinite(item.snapshot.estimated_bytes) &&
@@ -303,7 +349,16 @@ export function AgentConfirmCard({
         ? snapshotRecord.total_bytes
         : manifestItems.reduce((acc, m) => acc + (m.sizeBytes ?? 0), 0);
     return explicitTotal > 0 ? formatByteSize(explicitTotal) : proj.estimatedSizeZh;
-  }, [item.snapshot?.estimated_bytes, proj.estimatedSizeZh, snapshotRecord.total_bytes, manifestItems]);
+  }, [
+    isNisarProduct,
+    includeNisarSubset,
+    nisarSubsetEstBytes,
+    nisarFullSceneBytes,
+    item.snapshot?.estimated_bytes,
+    proj.estimatedSizeZh,
+    snapshotRecord.total_bytes,
+    manifestItems,
+  ]);
 
   const effectiveCreatedTaskIds = Array.from(
     new Set([
@@ -503,6 +558,23 @@ export function AgentConfirmCard({
                 />
                 <span>按 AOI 范围裁剪 (HDF5 HTTP Range)</span>
               </label>
+              {includeNisarSubset && (nisarSubsetFreqLabel || nisarSubsetPolLabel) && (
+                <div
+                  data-testid="agent-confirm-nisar-subset-params"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {nisarSubsetFreqLabel && (
+                    <span className="rounded-sp-sm bg-sp-card border border-sp-line px-2 py-0.5 text-xs font-medium text-sp-text">
+                      频段 {nisarSubsetFreqLabel}
+                    </span>
+                  )}
+                  {nisarSubsetPolLabel && (
+                    <span className="rounded-sp-sm bg-sp-card border border-sp-line px-2 py-0.5 text-xs font-medium text-sp-text">
+                      极化 {nisarSubsetPolLabel}
+                    </span>
+                  )}
+                </div>
+              )}
               <span className="text-xs text-sp-text-muted">
                 {includeNisarSubset
                   ? "支持按 AOI 自动子集提取，避免全景数十 GB 下载"
@@ -770,7 +842,9 @@ export function AgentConfirmCard({
         <span className="text-xs text-sp-text-muted">
           {isAuto
             ? t("agent.confirm.autoNote")
-            : t("agent.confirm.manualNote")}
+            : proj.state === "expired"
+              ? t("agent.confirm.regeneratePlanHint")
+              : t("agent.confirm.manualNote")}
         </span>
 
         <div className="flex items-center gap-2 ml-auto">
@@ -799,6 +873,16 @@ export function AgentConfirmCard({
                 {t("agent.cancel")}
               </button>
             )
+          ) : proj.state === "expired" && onRegeneratePlan ? (
+            <button
+              type="button"
+              data-testid="agent-confirm-regenerate-btn"
+              onClick={() => onRegeneratePlan(item)}
+              className="cds-btn-squish h-8 px-3.5 gap-1.5 flex items-center rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold shadow-card hover:opacity-90 cursor-pointer transition-opacity duration-fast ease-sp"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              <span>{t("agent.confirm.regeneratePlan")}</span>
+            </button>
           ) : (
             proj.state === "pending" && (
               <>
