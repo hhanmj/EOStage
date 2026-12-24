@@ -838,5 +838,26 @@ fn application_batch_page_exposes_nisar_track_frame_direction_overlap_and_groups
     assert_eq!(groups[1]["frame"], 17);
     assert_eq!(groups[1]["count"], 1);
     assert_eq!(groups[1]["aoi_overlap_pct_max"], 50.0);
+    assert_eq!(res["track_frame_groups_scope"], "batch");
+
+    // Multi-page: requesting page 0 with page_size=1 AND compact fields must
+    // still expose track_frame_groups aggregated across ALL 3 batch scenes.
+    let paged = read(
+        &mut port,
+        "application_batch_page",
+        json!({
+            "batch_id": "nisar-groups-batch",
+            "revision": 0,
+            "page": 0,
+            "page_size": 1,
+            "fields": ["filename"]
+        }),
+    );
+    assert_eq!(paged["items"].as_array().unwrap().len(), 1);
+    let paged_groups = paged["track_frame_groups"]
+        .as_array()
+        .expect("full-batch track_frame_groups must survive paging and fields projection");
+    assert_eq!(paged_groups.len(), 2);
+    assert_eq!(paged["track_frame_groups_scope"], "batch");
     service.shutdown().unwrap();
 }

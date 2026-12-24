@@ -166,12 +166,8 @@ fn shown_plan(
     Ok(hash)
 }
 
-/// Owner 2026-10-26: the desktop card may choose the output directory. Every
-/// `create_task` step of the plan then writes into `dir`, and the frozen card
-/// shows it with `output_dir_source = chosen_on_card`. Only a plan whose card
-/// describes a `create_task` (its first tier 2 step) can be rewritten.
-pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError> {
-    let card_step = intent
+fn first_tier2_step_is_create_task(intent: &Value) -> bool {
+    intent
         .get("steps")
         .and_then(Value::as_array)
         .into_iter()
@@ -180,8 +176,16 @@ pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError>
         .find(|id| {
             crate::permission::is_plannable_extension_side_effect_tool(id)
                 || catalog::resolve(id).is_ok_and(|tool| tool.confirmation == "plan_confirm")
-        });
-    if card_step != Some("create_task") || intent.get("card_snapshot").is_none() {
+        })
+        == Some("create_task")
+}
+
+/// Owner 2026-10-26: the desktop card may choose the output directory. Every
+/// `create_task` step of the plan then writes into `dir`, and the frozen card
+/// shows it with `output_dir_source = chosen_on_card`. Only a plan whose card
+/// describes a `create_task` (its first tier 2 step) can be rewritten.
+pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError> {
+    if !first_tier2_step_is_create_task(intent) || intent.get("card_snapshot").is_none() {
         return Err(PlanError::Invalid(
             "the card does not describe a create_task",
         ));
@@ -227,6 +231,22 @@ pub fn rewrite_nisar_subset(intent: &Value, snapshot: &Value) -> Result<Option<V
     let Some(want_subset) = snapshot.get("nisar_subset").and_then(Value::as_bool) else {
         return Ok(None);
     };
+    if !first_tier2_step_is_create_task(intent) || intent.get("card_snapshot").is_none() {
+        return Err(PlanError::Invalid(
+            "the card does not describe a create_task",
+        ));
+    }
+    if want_subset
+        && intent
+            .get("card_snapshot")
+            .and_then(|c| c.get("nisar_subset_available"))
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        return Err(PlanError::Invalid(
+            "nisar subset is not available for this batch",
+        ));
+    }
     let already_matches = intent
         .get("card_snapshot")
         .and_then(|c| c.get("nisar_subset"))
@@ -362,15 +382,9 @@ pub fn approve_rewritten(
 /// `create_task` confirm card. Every other field (source, range,
 /// estimated_bytes, output_dir, result_count, etc.) must still match verbatim.
 pub fn normalize_nisar_subset_echo_snapshot(intent: &Value, snapshot: &Value) -> Value {
-    let has_create_task = intent
-        .get("steps")
-        .and_then(Value::as_array)
-        .is_some_and(|steps| {
-            steps
-                .iter()
-                .any(|step| step.get("tool_id").and_then(Value::as_str) == Some("create_task"))
-        });
-    if !has_create_task || !snapshot.get("nisar_subset").is_some_and(Value::is_boolean) {
+    if !first_tier2_step_is_create_task(intent)
+        || !snapshot.get("nisar_subset").is_some_and(Value::is_boolean)
+    {
         return snapshot.clone();
     }
     let Some(frozen) = intent.get("card_snapshot").and_then(Value::as_object) else {
@@ -634,6 +648,61 @@ mod tests {
             normalize_nisar_subset_echo_snapshot(&task_intent, &task_echo),
             task_echo,
             "non-create_task cards must not strip nisar_subset"
+        );
+    }
+
+    #[test]
+    fn mixed_plan_guards_and_unavailable_subset_and_multistep_output_dir_work_consistently() {
+        use super::normalize_nisar_subset_echo_snapshot;
+        let mixed = json!({
+            "steps": [
+                {"tool_id": "geo_vector_prepare", "input": {"source_path": "/in.png"}},
+                {"tool_id": "create_task", "input": {"options": {"output_root": ""}}}
+            ],
+            "card_snapshot": {"source": "geo_vector", "estimated_bytes": 0, "output_dir": "/out"}
+        });
+        assert!(rewrite_nisar_subset(&mixed, &json!({"nisar_subset": true})).is_err());
+        let mixed_echo = json!({
+            "source": "geo_vector",
+            "estimated_bytes": 0,
+            "output_dir": "/out",
+            "nisar_subset": true
+        });
+        assert_eq!(
+            normalize_nisar_subset_echo_snapshot(&mixed, &mixed_echo),
+            mixed_echo,
+            "mixed plan owned by non-create_task must not relax nisar_subset"
+        );
+
+        let unavailable = json!({
+            "steps": [{"tool_id": "create_task", "input": {"options": {"output_root": "/out"}}}],
+            "card_snapshot": {
+                "source": "asf.nasa.earthdata",
+                "estimated_bytes": 1000,
+                "output_dir": "/out",
+                "nisar_subset_available": false
+            }
+        });
+        assert!(
+            rewrite_nisar_subset(&unavailable, &json!({"nisar_subset": true})).is_err(),
+            "must refuse subset rewrite when nisar_subset_available is false"
+        );
+
+        let two_step = json!({
+            "steps": [
+                {"tool_id": "create_task", "input": {"options": {"output_root": "/old"}}},
+                {"tool_id": "create_task", "input": {"options": {"output_root": "/old"}}}
+            ],
+            "card_snapshot": {"source": "asf.nasa.earthdata", "estimated_bytes": 2000, "output_dir": "/old"}
+        });
+        let rewritten = rewrite_output_dir(&two_step, "/new").expect("rewrite both steps");
+        assert_eq!(
+            rewritten["steps"][0]["input"]["options"]["output_root"],
+            "/new"
+        );
+        assert_eq!(
+            rewritten["steps"][1]["input"]["options"]["output_root"],
+            "/new"
         );
     }
 }

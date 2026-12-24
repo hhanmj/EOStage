@@ -639,6 +639,7 @@ fn finalize_batch_page_result(
         if include_groups {
             if let Some(groups) = &track_frame_groups {
                 obj.insert("track_frame_groups".to_owned(), groups.clone());
+                obj.insert("track_frame_groups_scope".to_owned(), json!("batch"));
             }
         }
         if include_rows {
@@ -1591,7 +1592,7 @@ impl UnifiedApplication for AgentApplication {
         // `selected` must report the real stored workbench checked set for this
         // batch, not provider metadata. The workbench holds selection only for
         // its active batch; any other batch has no checked scenes.
-        let (checked, batch_aoi_bbox) = self
+        let (checked, batch_aoi_bbox, full_batch_groups) = self
             .with_task_store(|store| -> Result<_, insar_store::StoreError> {
                 let checked = store
                     .load_workbench()?
@@ -1604,11 +1605,56 @@ impl UnifiedApplication for AgentApplication {
                             .collect::<HashSet<String>>()
                     })
                     .unwrap_or_default();
-                let aoi_bbox = store
-                    .load_batch_header(batch_id)?
-                    .and_then(|header| header.aoi_geojson)
-                    .and_then(|g| map_geojson_bbox(&g));
-                Ok((checked, aoi_bbox))
+                let header = store.load_batch_header(batch_id)?;
+                let aoi_bbox = header
+                    .as_ref()
+                    .and_then(|h| h.aoi_geojson.as_ref())
+                    .and_then(map_geojson_bbox);
+                let batch_groups = if header.is_some() {
+                    let mut all_summaries: Vec<Value> = Vec::new();
+                    let mut p = 0_u64;
+                    let max_pages = 25_u64;
+                    while p < max_pages {
+                        let cand_page = store.load_batch_candidate_page(batch_id, p, 100)?;
+                        if cand_page.items.is_empty() {
+                            break;
+                        }
+                        for cand in &cand_page.items {
+                            let orbital = extract_sar_orbital_fields(cand);
+                            if orbital.orbit_direction.is_none()
+                                && orbital.track.is_none()
+                                && orbital.frame.is_none()
+                            {
+                                continue;
+                            }
+                            let mut entry = Map::new();
+                            if let Some(dir) = orbital.orbit_direction {
+                                entry.insert(
+                                    "orbit_direction".to_owned(),
+                                    Value::String(dir.to_owned()),
+                                );
+                            }
+                            if let Some(t) = orbital.track {
+                                entry.insert("track".to_owned(), Value::from(t));
+                            }
+                            if let Some(f) = orbital.frame {
+                                entry.insert("frame".to_owned(), Value::from(f));
+                            }
+                            if let Some(pct) = compute_aoi_overlap_pct(cand, aoi_bbox) {
+                                entry.insert("aoi_overlap_pct".to_owned(), json!(pct));
+                            }
+                            all_summaries.push(Value::Object(entry));
+                        }
+                        if (p + 1) * 100 >= cand_page.total_count {
+                            break;
+                        }
+                        p += 1;
+                    }
+                    build_track_frame_groups(&all_summaries)
+                } else {
+                    None
+                };
+                Ok((checked, aoi_bbox, batch_groups))
             })
             .map_err(service_error)?
             .map_err(|_| ErrorClass::Internal)?;
@@ -1624,7 +1670,7 @@ impl UnifiedApplication for AgentApplication {
                 .map(|item| batch_page_item_summary(item, &checked, batch_aoi_bbox))
                 .collect(),
         };
-        let track_frame_groups = build_track_frame_groups(&items);
+        let track_frame_groups = full_batch_groups;
         let mut base = Map::new();
         // Citation evidence key for a frozen batch the run actually read.
         base.insert("search_batch_id".to_owned(), json!(page.batch_id));

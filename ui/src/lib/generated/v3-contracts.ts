@@ -1830,6 +1830,7 @@ export type AgentCardSnapshot = {
   source_resource_id?: string | null;
   selected_items_preview?: AgentCardSelectedItemPreview[];
   nisar_subset?: boolean | null;
+  nisar_subset_available?: boolean | null;
   subset_mode?: "aoi_subset" | "full_scene" | null;
   selected_frequency?: string | null;
   selected_frequencies?: string[] | null;

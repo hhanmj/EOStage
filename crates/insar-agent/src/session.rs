@@ -3127,18 +3127,97 @@ fn bbox_area_deg2(b: [f64; 4]) -> f64 {
     ((b[2] - b[0]).max(0.0)) * ((b[3] - b[1]).max(0.0))
 }
 
-fn count_pol_tokens(raw: &str) -> usize {
+fn parse_pol_tokens(raw: &str) -> Vec<String> {
     raw.split(['+', ',', ' ', ';', '/'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .count()
+        .map(|s| s.to_ascii_uppercase())
+        .collect()
+}
+
+fn normalize_nisar_freq_code(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("A") || trimmed.eq_ignore_ascii_case("frequencyA") {
+        Some("A")
+    } else if trimmed.eq_ignore_ascii_case("B") || trimmed.eq_ignore_ascii_case("frequencyB") {
+        Some("B")
+    } else {
+        None
+    }
+}
+
+fn is_supported_nisar_rslc_subset_batch(
+    batch: &insar_core::FrozenSearchBatch,
+    items: &[SnapshotItem],
+) -> bool {
+    if !matches!(
+        batch.provider_id.as_str(),
+        "asf.nasa.earthdata" | "isro.nrsc.bhoonidhi"
+    ) || items.is_empty()
+    {
+        return false;
+    }
+    let batch_logical = batch
+        .query
+        .get("logical_dataset")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    items.iter().all(|item| {
+        let logical = item
+            .metadata
+            .get("logical_dataset")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(batch_logical);
+        let lower = logical.to_ascii_lowercase();
+        lower.contains("nisar") && lower.contains("rslc")
+    })
+}
+
+fn batch_mentions_nisar(batch: &insar_core::FrozenSearchBatch, items: &[SnapshotItem]) -> bool {
+    if batch.provider_id.to_ascii_lowercase().contains("nisar")
+        || batch
+            .query
+            .get("logical_dataset")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.to_ascii_lowercase().contains("nisar"))
+    {
+        return true;
+    }
+    items.iter().any(|item| {
+        item.metadata
+            .get("logical_dataset")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.to_ascii_lowercase().contains("nisar"))
+            || item.display_name.to_ascii_uppercase().starts_with("NISAR_")
+    })
 }
 
 fn estimate_nisar_subset_bytes(
     items: &[SnapshotItem],
     target_bbox: Option<[f64; 4]>,
+    selected_frequency: Option<&str>,
+    selected_frequencies: Option<&[String]>,
     selected_pols: Option<&[String]>,
 ) -> Option<u64> {
+    let mut selected_freq_codes: Vec<&'static str> = Vec::new();
+    if let Some(freqs) = selected_frequencies {
+        for f in freqs {
+            if let Some(code) = normalize_nisar_freq_code(f) {
+                if !selected_freq_codes.contains(&code) {
+                    selected_freq_codes.push(code);
+                }
+            }
+        }
+    } else if let Some(freq) = selected_frequency {
+        if let Some(code) = normalize_nisar_freq_code(freq) {
+            selected_freq_codes.push(code);
+        }
+    }
+    let normalized_pols: Option<Vec<String>> = selected_pols
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().map(|s| s.trim().to_ascii_uppercase()).collect());
+
     let mut total = 0_u64;
     let mut any = false;
     for item in items {
@@ -3153,24 +3232,72 @@ fn estimate_nisar_subset_bytes(
                 .unwrap_or(0.005),
             _ => 0.35,
         };
-        let total_avail_pols = ["frequency_a_polarization", "frequency_b_polarization"]
-            .iter()
-            .filter_map(|k| item.metadata.get(*k).and_then(Value::as_str))
-            .map(count_pol_tokens)
-            .sum::<usize>()
-            .max(
-                item.metadata
-                    .get("polarization")
-                    .and_then(Value::as_str)
-                    .map(count_pol_tokens)
-                    .unwrap_or(0),
-            )
-            .max(1);
-        let selected_pol_count = selected_pols
-            .filter(|v| !v.is_empty())
-            .map(|v| v.len())
-            .unwrap_or(total_avail_pols);
-        let band_ratio = (selected_pol_count as f64 / total_avail_pols as f64).clamp(0.15, 1.0);
+        let mut avail_by_freq: Vec<(&'static str, Vec<String>)> = Vec::new();
+        for (code, key) in [
+            ("A", "frequency_a_polarization"),
+            ("B", "frequency_b_polarization"),
+        ] {
+            if let Some(raw) = item.metadata.get(key).and_then(Value::as_str) {
+                let toks = parse_pol_tokens(raw);
+                if !toks.is_empty() {
+                    avail_by_freq.push((code, toks));
+                }
+            }
+        }
+        let fallback_pols: Vec<String> = item
+            .metadata
+            .get("polarization")
+            .and_then(Value::as_str)
+            .map(parse_pol_tokens)
+            .unwrap_or_default();
+        let total_avail_channels = if !avail_by_freq.is_empty() {
+            avail_by_freq
+                .iter()
+                .map(|(_, toks)| toks.len())
+                .sum::<usize>()
+        } else {
+            fallback_pols.len()
+        }
+        .max(1);
+
+        let selected_channels = if !avail_by_freq.is_empty() {
+            let active_groups: Vec<&(&'static str, Vec<String>)> = if selected_freq_codes.is_empty()
+            {
+                avail_by_freq.iter().collect()
+            } else {
+                avail_by_freq
+                    .iter()
+                    .filter(|(code, _)| selected_freq_codes.contains(code))
+                    .collect()
+            };
+            if active_groups.is_empty() {
+                total_avail_channels
+            } else {
+                active_groups
+                    .iter()
+                    .map(|(_, toks)| match &normalized_pols {
+                        Some(want) => {
+                            let matched = toks.iter().filter(|p| want.contains(*p)).count();
+                            if matched > 0 {
+                                matched
+                            } else {
+                                want.len().min(toks.len())
+                            }
+                        }
+                        None => toks.len(),
+                    })
+                    .sum::<usize>()
+                    .max(1)
+            }
+        } else {
+            let freq_count = selected_freq_codes.len().max(1);
+            match &normalized_pols {
+                Some(want) => want.len().saturating_mul(freq_count).max(1),
+                None => total_avail_channels,
+            }
+        };
+
+        let band_ratio = (selected_channels as f64 / total_avail_channels as f64).clamp(0.15, 1.0);
         let combined_ratio = (area_ratio * band_ratio).clamp(0.005, 0.98);
         let est = ((full_bytes as f64) * combined_ratio).round().max(1.0) as u64;
         total = total.saturating_add(est);
@@ -3315,6 +3442,238 @@ fn approval_view(decision: &str, mode: PermissionMode, reasons: &[CardReason]) -
 /// `output_dir_source` says where a create_task's directory came from. Also
 /// returns the frozen provider id and query the card came from (its source,
 /// `source_resource_id`), read in the same Store access.
+/// Aggregates confirm-card facts across ALL `create_task` steps in one plan
+/// so multi-step plans (e.g., Asc + Desc) never hide later scenes or bytes from
+/// the confirm card or permission gate.
+fn card_snapshot_for_create_tasks(
+    store: &TaskStore,
+    steps: &[&Value],
+    first_output_dir_source: Option<&str>,
+) -> Result<(Value, String, serde_json::Map<String, Value>), HostError> {
+    let mut total_items = 0usize;
+    let mut total_queued = 0u64;
+    let mut total_full_bytes: Option<u64> = Some(0);
+    let mut total_subset_bytes: Option<u64> = Some(0);
+    let mut total_displayed_bytes: Option<u64> = Some(0);
+    let mut all_subset_supported = true;
+    let mut any_nisar_hint = false;
+    let mut all_want_subset = true;
+    let mut all_explicit_full = true;
+    let mut any_subset_flag = false;
+    let mut seen_orbits: Vec<String> = Vec::new();
+    let mut previews: Vec<Value> = Vec::new();
+    let mut first_batch: Option<insar_core::FrozenSearchBatch> = None;
+    let mut first_output_dir: Option<String> = None;
+    let mut common_freq: Option<Option<String>> = None;
+    let mut common_freqs: Option<Option<Vec<String>>> = None;
+    let mut common_pols: Option<Option<Vec<String>>> = None;
+
+    for (idx, step) in steps.iter().enumerate() {
+        let input = step.get("input").ok_or(HostError::Invalid)?;
+        let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or("");
+        let items = selected_items(input);
+        let selection = store
+            .load_batch_selection(
+                field("batch_id"),
+                &items.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>(),
+            )?
+            .ok_or(HostError::Invalid)?;
+        let batch = &selection.batch;
+        let distinct: std::collections::HashSet<&str> = items.iter().copied().collect();
+        if items.is_empty() || distinct.len() != items.len() || selection.items.len() != items.len()
+        {
+            return Err(HostError::Invalid);
+        }
+
+        let options = input.get("options");
+        let explicit_subset = options
+            .and_then(|o| o.get("nisar_subset"))
+            .and_then(Value::as_bool);
+        let explicit_mode = options
+            .and_then(|o| o.get("subset_mode"))
+            .and_then(Value::as_str);
+        let want_subset = explicit_subset == Some(true)
+            || (explicit_subset.is_none() && explicit_mode == Some("aoi_subset"));
+        let explicit_full = explicit_subset == Some(false)
+            || (explicit_subset.is_none() && explicit_mode == Some("full_scene"));
+        let supported = is_supported_nisar_rslc_subset_batch(batch, &selection.items);
+        if want_subset && !supported {
+            return Err(HostError::Invalid);
+        }
+        if !supported {
+            all_subset_supported = false;
+        }
+        if batch_mentions_nisar(batch, &selection.items) {
+            any_nisar_hint = true;
+        }
+        if want_subset || explicit_full {
+            any_subset_flag = true;
+        }
+        if !want_subset {
+            all_want_subset = false;
+        }
+        if !explicit_full {
+            all_explicit_full = false;
+        }
+
+        let selected_frequency = options
+            .and_then(|o| o.get("selected_frequency"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let selected_frequencies: Option<Vec<String>> = options
+            .and_then(|o| o.get("selected_frequencies"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+        let selected_polarizations: Option<Vec<String>> = options
+            .and_then(|o| o.get("selected_polarizations"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+        common_freq = Some(match common_freq {
+            None => selected_frequency.clone(),
+            Some(ref prev) if prev == &selected_frequency => prev.clone(),
+            Some(_) => None,
+        });
+        common_freqs = Some(match common_freqs {
+            None => selected_frequencies.clone(),
+            Some(ref prev) if prev == &selected_frequencies => prev.clone(),
+            Some(_) => None,
+        });
+        common_pols = Some(match common_pols {
+            None => selected_polarizations.clone(),
+            Some(ref prev) if prev == &selected_polarizations => prev.clone(),
+            Some(_) => None,
+        });
+
+        let target_bbox = options
+            .and_then(|o| o.get("aoi_bbox"))
+            .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
+            .filter(|b| {
+                b.iter().all(|x| x.is_finite())
+                    && b[0] >= -180.0
+                    && b[2] <= 180.0
+                    && b[1] >= -90.0
+                    && b[3] <= 90.0
+                    && b[2] > b[0]
+                    && b[3] > b[1]
+            })
+            .or_else(|| batch.aoi_geojson.as_ref().and_then(geojson_map_bbox));
+
+        let step_full = selection_bytes(&selection.items);
+        let step_subset = supported
+            .then(|| {
+                estimate_nisar_subset_bytes(
+                    &selection.items,
+                    target_bbox,
+                    selected_frequency.as_deref(),
+                    selected_frequencies.as_deref(),
+                    selected_polarizations.as_deref(),
+                )
+            })
+            .flatten();
+        let step_displayed = if want_subset {
+            step_subset.or(step_full)
+        } else {
+            step_full
+        };
+
+        total_full_bytes = match (total_full_bytes, step_full) {
+            (Some(acc), Some(v)) => Some(acc.saturating_add(v)),
+            _ => None,
+        };
+        total_subset_bytes = match (total_subset_bytes, step_subset) {
+            (Some(acc), Some(v)) => Some(acc.saturating_add(v)),
+            _ => None,
+        };
+        total_displayed_bytes = match (total_displayed_bytes, step_displayed) {
+            (Some(acc), Some(v)) => Some(acc.saturating_add(v)),
+            _ => None,
+        };
+        total_items += items.len();
+        total_queued = total_queued.saturating_add(queued_count(store, &batch.batch_id, &items)?);
+        for dir in orbit_directions(selection.items.iter()) {
+            if !seen_orbits.iter().any(|existing| existing == &dir) {
+                seen_orbits.push(dir);
+            }
+        }
+        previews.extend(selected_items_preview(&selection.items));
+        if idx == 0 {
+            first_output_dir = options
+                .and_then(|o| o.get("output_root"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            first_batch = Some(batch.clone());
+        }
+    }
+
+    let batch = first_batch.ok_or(HostError::Invalid)?;
+    let mut snapshot = json!({
+        "source": batch.provider_id,
+        "range": {
+            "aoi_name": batch.aoi_name,
+            "area_km2": aoi::area_km2(batch.aoi_geojson.as_ref()),
+            "time_range": time_range(&batch.query),
+            "product": format!("{total_items} 个产品"),
+        },
+        "estimated_bytes": total_displayed_bytes,
+        "output_dir": first_output_dir,
+        "output_dir_source": first_output_dir_source,
+        "result_count": total_items,
+        "already_queued_count": total_queued,
+        "orbit_directions": seen_orbits,
+        "selected_items_preview": previews,
+    });
+    if all_subset_supported {
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("nisar_subset_available".into(), Value::Bool(true));
+            if let Some(full) = total_full_bytes {
+                obj.insert("full_scene_bytes".into(), json!(full));
+            }
+            if let Some(sub) = total_subset_bytes {
+                obj.insert("estimated_subset_bytes".into(), json!(sub));
+            }
+            if any_subset_flag && all_want_subset {
+                obj.insert("nisar_subset".into(), Value::Bool(true));
+                obj.insert("subset_mode".into(), json!("aoi_subset"));
+            } else if any_subset_flag && all_explicit_full {
+                obj.insert("nisar_subset".into(), Value::Bool(false));
+                obj.insert("subset_mode".into(), json!("full_scene"));
+            }
+            if let Some(Some(freq)) = common_freq {
+                obj.insert("selected_frequency".into(), json!(freq));
+            }
+            if let Some(Some(freqs)) = common_freqs {
+                obj.insert("selected_frequencies".into(), json!(freqs));
+            }
+            if let Some(Some(pols)) = common_pols {
+                obj.insert("selected_polarizations".into(), json!(pols));
+            }
+        }
+    } else if any_nisar_hint {
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("nisar_subset_available".into(), Value::Bool(false));
+        }
+    }
+    Ok((snapshot, batch.provider_id, batch.query))
+}
+
 fn card_snapshot(
     store: &TaskStore,
     step: &Value,
@@ -3323,140 +3682,7 @@ fn card_snapshot(
     let input = step.get("input").ok_or(HostError::Invalid)?;
     let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or("");
     match step.get("tool_id").and_then(Value::as_str) {
-        Some("create_task") => {
-            let items = selected_items(input);
-            // #22 B slice 2: the bounded selection read (header plus the
-            // named products) replaces the full candidate array.
-            let selection = store
-                .load_batch_selection(
-                    field("batch_id"),
-                    &items.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>(),
-                )?
-                .ok_or(HostError::Invalid)?;
-            let batch = &selection.batch;
-            // Same selection rule as create_task admission: no duplicates and
-            // only products of the frozen batch, so the card never counts a
-            // selection the service would refuse.
-            let distinct: std::collections::HashSet<&str> = items.iter().copied().collect();
-            if items.is_empty()
-                || distinct.len() != items.len()
-                || selection.items.len() != items.len()
-            {
-                return Err(HostError::Invalid);
-            }
-            let full_sizes = selection_bytes(&selection.items);
-            let options = input.get("options");
-            let explicit_subset = options
-                .and_then(|o| o.get("nisar_subset"))
-                .and_then(Value::as_bool);
-            let explicit_mode = options
-                .and_then(|o| o.get("subset_mode"))
-                .and_then(Value::as_str);
-            let want_subset = explicit_subset == Some(true)
-                || (explicit_subset.is_none() && explicit_mode == Some("aoi_subset"));
-            let explicit_full = explicit_subset == Some(false)
-                || (explicit_subset.is_none() && explicit_mode == Some("full_scene"));
-            let selected_frequency = options
-                .and_then(|o| o.get("selected_frequency"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let selected_frequencies: Option<Vec<String>> = options
-                .and_then(|o| o.get("selected_frequencies"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .filter(|v| !v.is_empty());
-            let selected_polarizations: Option<Vec<String>> = options
-                .and_then(|o| o.get("selected_polarizations"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .filter(|v| !v.is_empty());
-            let target_bbox = options
-                .and_then(|o| o.get("aoi_bbox"))
-                .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
-                .filter(|b| b.iter().all(|x| x.is_finite()) && b[2] > b[0] && b[3] > b[1])
-                .or_else(|| batch.aoi_geojson.as_ref().and_then(geojson_map_bbox));
-            let estimated_subset_bytes = want_subset
-                .then(|| {
-                    estimate_nisar_subset_bytes(
-                        &selection.items,
-                        target_bbox,
-                        selected_polarizations.as_deref(),
-                    )
-                })
-                .flatten();
-            let displayed_bytes = if want_subset {
-                estimated_subset_bytes.or(full_sizes)
-            } else {
-                full_sizes
-            };
-            let queued = queued_count(store, &batch.batch_id, &items)?;
-            let selected = selection.items.iter();
-            let preview = selected_items_preview(&selection.items);
-            let mut snapshot = json!({
-                "source": batch.provider_id,
-                "range": {
-                    "aoi_name": batch.aoi_name,
-                    "area_km2": aoi::area_km2(batch.aoi_geojson.as_ref()),
-                    "time_range": time_range(&batch.query),
-                    "product": format!("{} 个产品", items.len()),
-                },
-                "estimated_bytes": displayed_bytes,
-                "output_dir": input.get("options").and_then(|o| o.get("output_root")).and_then(Value::as_str),
-                "output_dir_source": output_dir_source,
-                "result_count": items.len(),
-                "already_queued_count": queued,
-                "orbit_directions": orbit_directions(selected),
-                "selected_items_preview": preview,
-            });
-            if want_subset || explicit_full {
-                if let Some(obj) = snapshot.as_object_mut() {
-                    obj.insert("nisar_subset".into(), Value::Bool(want_subset));
-                    obj.insert(
-                        "subset_mode".into(),
-                        Value::String(
-                            if want_subset {
-                                "aoi_subset"
-                            } else {
-                                "full_scene"
-                            }
-                            .to_owned(),
-                        ),
-                    );
-                    if let Some(full) = full_sizes {
-                        obj.insert("full_scene_bytes".into(), json!(full));
-                    }
-                    if let Some(sub) = estimated_subset_bytes {
-                        obj.insert("estimated_subset_bytes".into(), json!(sub));
-                    }
-                    if let Some(freq) = selected_frequency {
-                        obj.insert("selected_frequency".into(), json!(freq));
-                    }
-                    if let Some(freqs) = selected_frequencies {
-                        obj.insert("selected_frequencies".into(), json!(freqs));
-                    }
-                    if let Some(pols) = selected_polarizations {
-                        obj.insert("selected_polarizations".into(), json!(pols));
-                    }
-                }
-            }
-            Ok((snapshot, batch.provider_id.clone(), batch.query.clone()))
-        }
+        Some("create_task") => card_snapshot_for_create_tasks(store, &[step], output_dir_source),
         Some(tool @ ("task_action" | "update_download_task")) => {
             let task = store
                 .load_task_record(field("task_id"))?
@@ -15206,10 +15432,19 @@ where
         let mut intent = json!({ "steps": &frozen });
         if let Some(index) = confirm_step {
             let tool_id = frozen[index]["tool_id"].as_str().unwrap_or("").to_owned();
-            let snapshot = match self
-                .service
-                .with_store(|store| card_snapshot(store, &frozen[index], sources[index]))
-            {
+            let snapshot = match self.service.with_store(|store| {
+                if tool_id == "create_task" {
+                    let create_steps: Vec<&Value> = frozen
+                        .iter()
+                        .filter(|step| {
+                            step.get("tool_id").and_then(Value::as_str) == Some("create_task")
+                        })
+                        .collect();
+                    card_snapshot_for_create_tasks(store, &create_steps, sources[index])
+                } else {
+                    card_snapshot(store, &frozen[index], sources[index])
+                }
+            }) {
                 Ok(Ok((mut snapshot, provider, query))) => {
                     let resource = source_resource_id(&provider, &query);
                     // The source's name for the user, from the same source

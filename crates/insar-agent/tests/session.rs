@@ -19213,6 +19213,10 @@ fn nisar_subset_echo_on_confirm_card_approves_without_plan_expired_and_projects_
         acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
         footprint_geojson: Some(full_fp.clone()),
         metadata: serde_json::Map::from_iter([
+            (
+                "logical_dataset".to_owned(),
+                json!("sar.nisar.l.rslc.provisional.v1"),
+            ),
             ("flight_direction".to_owned(), json!(dir)),
             ("size_bytes".to_owned(), json!(120_000_000_000_u64)),
             ("frequency_a_polarization".to_owned(), json!("HH+HV")),
@@ -19304,12 +19308,15 @@ fn nisar_subset_echo_on_confirm_card_approves_without_plan_expired_and_projects_
     check("AgentConfirmCard", &card);
     let snap = &card["snapshot"];
     assert_eq!(snap["nisar_subset"], true);
+    assert_eq!(snap["nisar_subset_available"], true);
     assert_eq!(snap["subset_mode"], "aoi_subset");
     assert_eq!(snap["selected_frequency"], "A");
     assert_eq!(snap["selected_polarizations"], json!(["HH", "HV"]));
+    assert_eq!(snap["result_count"], 2);
+    assert_eq!(snap["orbit_directions"], json!(["Ascending", "Descending"]));
     let full = snap["full_scene_bytes"].as_u64().unwrap();
     let sub = snap["estimated_subset_bytes"].as_u64().unwrap();
-    assert_eq!(full, 120_000_000_000_u64);
+    assert_eq!(full, 240_000_000_000_u64);
     assert!(
         sub > 0 && sub < full / 10,
         "subset est {sub} must be << full {full}"
@@ -19365,6 +19372,15 @@ fn nisar_subset_echo_on_confirm_card_approves_without_plan_expired_and_projects_
         card2["snapshot"].get("nisar_subset").is_none(),
         "plain plan snapshot initially omits nisar_subset"
     );
+    assert_eq!(
+        card2["snapshot"]["nisar_subset_available"], true,
+        "plain NISAR RSLC card must still mark subset available"
+    );
+    assert_eq!(card2["snapshot"]["full_scene_bytes"], 120_000_000_000_u64);
+    let plain_sub = card2["snapshot"]["estimated_subset_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(plain_sub > 0 && plain_sub < 120_000_000_000_u64 / 5);
     let mut echoed_with_toggle = card2["snapshot"].clone();
     echoed_with_toggle["nisar_subset"] = json!(true);
     f.host
@@ -19432,5 +19448,164 @@ fn nisar_subset_preflight_inherits_session_working_aoi_without_explicit_bbox() {
     assert!(
         received_args.get("aoi_geojson").is_some() || received_args.get("bbox").is_some(),
         "nisar_subset_preflight must receive session working_aoi instead of losing it: {received_args}"
+    );
+}
+
+#[test]
+fn create_task_rejects_invalid_nisar_subset_options_at_propose_plan() {
+    let invalid_cases = vec![
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "L"}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequencies": ["A", "INVALID"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_polarizations": ["hh"]}),
+        json!({"layout": "direct", "concurrency": 4, "aoi_bbox": [200.0, 10.0, 210.0, 20.0]}),
+        json!({"layout": "direct", "concurrency": 4, "nisar_subset": "false"}),
+        json!({"layout": "direct", "concurrency": 4, "nisar_subset": false, "subset_mode": "aoi_subset"}),
+        json!({"layout": "direct", "concurrency": 4, "nisar_subset": true, "subset_mode": "full_scene"}),
+        json!({"layout": "direct", "concurrency": 4, "unexpected_flag": true}),
+    ];
+    for options in invalid_cases {
+        let problem = insar_agent::host::input_problem(
+            "create_task",
+            &json!({
+                "batch_id": "nisar-batch",
+                "revision": 0,
+                "item_ids": ["item-1"],
+                "event_id": "evt-1",
+                "options": options,
+            }),
+        );
+        assert!(
+            problem.is_some(),
+            "invalid create_task options must be rejected: {options}"
+        );
+    }
+}
+
+#[test]
+fn nisar_card_snapshot_scales_subset_estimate_by_selected_frequency() {
+    let f = fixture("nisar-freq-estimate", vec![]);
+    let batch_id = "nisar-freq-batch";
+    let item_id = "PROVIDER::asf.nasa.earthdata::COLLECTION::C1::ITEM::G-FREQ-1";
+    let fp = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 40.0], [105.0, 40.0], [105.0, 38.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let aoi = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.5, 38.5], [106.5, 38.5], [106.5, 39.5], [105.5, 39.5], [105.5, 38.5]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: batch_id.to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                created_at: "2026-10-01T00:00:00Z".to_owned(),
+                aoi_name: "测试区".to_owned(),
+                aoi_geojson: Some(aoi),
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![insar_core::SnapshotItem {
+                    item_id: item_id.to_owned(),
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    display_name: "NISAR_L1_PR_RSLC_001_016_A_001".to_owned(),
+                    acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                    footprint_geojson: Some(fp),
+                    metadata: serde_json::Map::from_iter([
+                        (
+                            "logical_dataset".to_owned(),
+                            json!("sar.nisar.l.rslc.provisional.v1"),
+                        ),
+                        ("size_bytes".to_owned(), json!(100_000_000_000_u64)),
+                        ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                        ("frequency_b_polarization".to_owned(), json!("HH+HV")),
+                    ]),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                }],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: batch_id.to_owned(),
+                checked_item_ids: vec![item_id.to_owned()],
+                page_index: 0,
+                page_size: 20,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+
+    let single_plan = json!({"steps": [{
+        "tool_id": "create_task",
+        "label_zh": "单频裁剪",
+        "input": {
+            "batch_id": batch_id,
+            "revision": 0,
+            "item_ids": [item_id],
+            "options": {
+                "layout": "direct",
+                "concurrency": 4,
+                "nisar_subset": true,
+                "subset_mode": "aoi_subset",
+                "selected_frequency": "A",
+                "selected_polarizations": ["HH"]
+            }
+        }
+    }]});
+    let dual_plan = json!({"steps": [{
+        "tool_id": "create_task",
+        "label_zh": "双频裁剪",
+        "input": {
+            "batch_id": batch_id,
+            "revision": 0,
+            "item_ids": [item_id],
+            "options": {
+                "layout": "direct",
+                "concurrency": 4,
+                "nisar_subset": true,
+                "subset_mode": "aoi_subset",
+                "selected_frequencies": ["A", "B"],
+                "selected_polarizations": ["HH"]
+            }
+        }
+    }]});
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(tool_turn("c-single", "propose_plan", single_plan));
+    f.host
+        .send(&f.session, "单频", SendContext::default())
+        .unwrap();
+    let card1 = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let single_est = card1["snapshot"]["estimated_subset_bytes"]
+        .as_u64()
+        .unwrap();
+
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(tool_turn("c-dual", "propose_plan", dual_plan));
+    f.host
+        .send(&f.session, "双频", SendContext::default())
+        .unwrap();
+    let card2 = events_of(&f, "confirm_card", 2).pop().unwrap();
+    let dual_est = card2["snapshot"]["estimated_subset_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        dual_est > single_est && (dual_est as f64 / single_est as f64 - 2.0).abs() < 0.05,
+        "dual-freq HH estimate ({dual_est}) must be ~2x single-freq HH estimate ({single_est})"
     );
 }

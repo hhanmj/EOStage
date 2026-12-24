@@ -7729,6 +7729,14 @@
           "default": null,
           "description": "Whether this create_task card creates a NISAR AOI subset task instead of a full-scene download."
         },
+        "nisar_subset_available": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null,
+          "description": "Whether all create_task steps covered by this card support client V2 remote-range NISAR RSLC AOI subsetting."
+        },
         "subset_mode": {
           "type": [
             "string",

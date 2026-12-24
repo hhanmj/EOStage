@@ -1165,4 +1165,101 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
       unmount();
     }
   );
+
+  // 21. regenerateDisabled blocks clicking expired-card regenerate button while another run/card is active
+  await suite.test(
+    "21. expired confirm card: regenerateDisabled=true 时禁用按钮并阻止触发 onRegeneratePlan",
+    () => {
+      const confirmItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 24,
+        run_id: "run-exp-disabled",
+        plan_id: "plan-exp-disabled",
+        plan_hash: "hash-exp-disabled",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+        },
+        auto_executed: false,
+      };
+      const expiredProgress: StreamProgressCardItem = {
+        kind: "progress_card",
+        seq: 25,
+        run_id: "run-exp-disabled",
+        plan_id: "plan-exp-disabled",
+        step_index: null,
+        tool_id: null,
+        status: "expired",
+        code: "plan_expired",
+        created_task_ids: [],
+      };
+      let called = false;
+      const { getByTestId, unmount } = render(
+        <AgentConfirmCard
+          item={confirmItem}
+          subsequentProgress={expiredProgress}
+          regenerateDisabled
+          onRegeneratePlan={() => {
+            called = true;
+          }}
+        />
+      );
+      const regenBtn = getByTestId("agent-confirm-regenerate-btn") as HTMLButtonElement;
+      assert.strictEqual(regenBtn.disabled, true);
+      fireEvent.click(regenBtn);
+      assert.strictEqual(called, false);
+      unmount();
+    }
+  );
+
+  // 22. unsupported NISAR product hides subset toggle; dual-freq displays A+B
+  await suite.test(
+    "22. NISAR confirm card: nisar_subset_available=false 隐藏裁剪勾选；双频显示 A+B",
+    () => {
+      const gcovItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 26,
+        run_id: "run-nisar-gcov",
+        plan_id: "plan-nisar-gcov",
+        plan_hash: "hash-nisar-gcov",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR GCOV",
+          nisar_subset_available: false,
+        },
+        auto_executed: false,
+      };
+      const view1 = render(<AgentConfirmCard item={gcovItem} />);
+      assert.ok(view1.queryByTestId("agent-confirm-nisar-subset") === null);
+      view1.unmount();
+
+      const dualItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 27,
+        run_id: "run-nisar-dual",
+        plan_id: "plan-nisar-dual",
+        plan_hash: "hash-nisar-dual",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+          nisar_subset: true,
+          nisar_subset_available: true,
+          subset_mode: "aoi_subset",
+          selected_frequencies: ["A", "B"],
+          selected_polarizations: ["HH"],
+          estimated_subset_bytes: 1_200_000_000,
+          full_scene_bytes: 120_000_000_000,
+        },
+        auto_executed: false,
+      };
+      const view2 = render(<AgentConfirmCard item={dualItem} />);
+      const params = view2.getByTestId("agent-confirm-nisar-subset-params");
+      assert.ok(params.textContent?.includes("频段 A+B"));
+      assert.ok(params.textContent?.includes("极化 HH"));
+      view2.unmount();
+    }
+  );
 });

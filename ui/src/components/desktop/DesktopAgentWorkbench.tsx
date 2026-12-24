@@ -3359,6 +3359,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
     >
   >([]);
   const [isSteering, setIsSteering] = useState(false);
+  const regenInFlightRef = useRef(false);
+  const [regenInFlight, setRegenInFlight] = useState(false);
   const pendingSteerPayloadRef = useRef<{
     text: string;
     attachments?: ComposerAttachment[];
@@ -6317,12 +6319,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
   };
 
-  // 确认卡：已失效计划一键重新生成
+  // 确认卡：已失效计划一键重新生成（防并发/防误作废当前待决卡/防连点）
+  const regenerateBlocked =
+    Boolean(activeRunId) ||
+    Boolean(activeRunParkedForConfirm) ||
+    Boolean(activeRunParkedForQuestion) ||
+    isSteering ||
+    regenInFlight;
+
   const handleRegeneratePlan = (cardItem: StreamConfirmCardItem) => {
     if (isFixtureMode) {
       setDemoNotice(t("agent.workbench.demoNoEnqueue"));
       return;
     }
+    if (regenerateBlocked || regenInFlightRef.current) {
+      return;
+    }
+    regenInFlightRef.current = true;
+    setRegenInFlight(true);
     const nonEmpty = (val: unknown): string | null =>
       typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
     const snap = (cardItem.snapshot ?? {}) as unknown as Record<string, unknown>;
@@ -6336,7 +6350,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
         : null;
     const aoiName = rangeObj ? nonEmpty(rangeObj.aoi_name) : null;
     const wantSubset = snap.nisar_subset === true || snap.subset_mode === "aoi_subset";
-    const freq = nonEmpty(snap.selected_frequency);
+    const freqs = Array.isArray(snap.selected_frequencies)
+      ? snap.selected_frequencies.map(nonEmpty).filter((s): s is string => s !== null).join("+")
+      : "";
+    const freq = freqs || nonEmpty(snap.selected_frequency) || "";
     const pols = Array.isArray(snap.selected_polarizations)
       ? snap.selected_polarizations.map(nonEmpty).filter(Boolean).join("+")
       : "";
@@ -6353,6 +6370,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     void handleSendText(prompt, {
       clearComposerOnSuccess: false,
       clearAttachmentsOnSuccess: false,
+    }).finally(() => {
+      regenInFlightRef.current = false;
+      setRegenInFlight(false);
     });
   };
 
@@ -8017,6 +8037,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 }
                                 onReject={(planId) => handleRejectPlan(planId)}
                                 onRegeneratePlan={handleRegeneratePlan}
+                                regenerateDisabled={regenerateBlocked}
                                 onViewOnMap={() => void handleFocusScenesOnMap(confirmFocus)}
                                 onCancelAuto={(runId, createdIds) =>
                                   handleCancelAuto(item.plan_id, runId, createdIds)

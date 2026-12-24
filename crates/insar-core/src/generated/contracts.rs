@@ -8136,6 +8136,8 @@ pub struct AgentCardSnapshot {
     #[serde(default)]
     pub nisar_subset: Option<bool>,
     #[serde(default)]
+    pub nisar_subset_available: Option<bool>,
+    #[serde(default)]
     pub subset_mode: Option<String>,
     #[serde(default)]
     pub selected_frequency: Option<String>,
