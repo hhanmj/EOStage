@@ -117,6 +117,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     hideSyncedLayer: "Hide chat layer",
     showSyncedLayer: "Show chat layer",
     removeSyncedLayer: "Remove chat layer",
+    syncedToWorkbenchToast: "Synced \"{aoi}\" · {count} scenes to Map Workbench",
+    syncedAoiToWorkbenchToast: "Synced study area \"{aoi}\" to Map Workbench",
   },
   results: {
     title: "Results",

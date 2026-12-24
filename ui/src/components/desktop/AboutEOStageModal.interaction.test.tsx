@@ -72,17 +72,19 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   // 1. Expanded rail -> ? button opens About modal, update check is NOT called automatically
   const view = render(
     <I18nProvider>
-      <DesktopActivityRail
-        activeRoute="chat"
-        onNavigate={() => {}}
-        sidebarCollapsed={false}
-        onReplayOnboarding={() => {
-          replayClicks += 1;
-        }}
-        onReplayWelcome={() => {
-          welcomeClicks += 1;
-        }}
-      />
+      <div className="sp-modern">
+        <DesktopActivityRail
+          activeRoute="chat"
+          onNavigate={() => {}}
+          sidebarCollapsed={false}
+          onReplayOnboarding={() => {
+            replayClicks += 1;
+          }}
+          onReplayWelcome={() => {
+            welcomeClicks += 1;
+          }}
+        />
+      </div>
     </I18nProvider>
   );
 
@@ -95,6 +97,12 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   // Onboarding replay button immediately visible and functional (run_full_e2e_audit M0)
   const replayBtn = view.getByTestId("rail-replay-onboarding-btn");
   assert.ok(replayBtn);
+  assert.equal(replayBtn.textContent, "操作引导");
+  assert.equal(modal.className.includes("z-[1250]"), true, "About modal must inherit ModalOverlay z-[1250] inside .sp-modern");
+  assert.equal(modal.className.includes("z-50"), false, "About modal must not override ModalOverlay with z-50");
+  assert.equal(modal.className.includes("bg-black/45"), true, "About modal must inherit ModalOverlay light backdrop");
+  assert.equal(modal.className.includes("dark:bg-black/65"), true, "About modal must inherit ModalOverlay dark backdrop");
+  assert.equal(modal.className.includes("bg-black/35"), false, "About modal must not override with bg-black/35");
 
   // Explicit check update
   fireEvent.click(view.getByTestId("about-check-update-btn"));
@@ -412,7 +420,7 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
       release_notes: null,
       checked_at: "2026-12-18T10:00:00Z",
       status: "up_to_date",
-      message_zh: "当前已是最新版本。",
+      message_zh: "当前已是最新版本 v0.1.3",
     });
   });
   await waitFor(() => assert.ok(view.getByTestId("about-update-status") !== null));

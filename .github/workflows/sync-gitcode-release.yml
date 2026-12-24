@@ -170,6 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import base64
           import hashlib
           import json
           import os
@@ -223,8 +224,16 @@ jobs:
 
           win_name = f"EOStage_{version}_x64-setup.exe"
           mac_name = f"EOStage_{version}_aarch64.dmg"
+          mac_tar_name = f"EOStage_{version}_aarch64.app.tar.gz"
+          manifest_v1_name = "release-manifest.v1.json"
+          manifest_v1_sig_name = "release-manifest.v1.json.sig"
           required_names = [win_name, mac_name, "SHA256SUMS.txt"]
-          optional_names = ["latest-release.json"]
+          optional_names = [
+              "latest-release.json",
+              mac_tar_name,
+              manifest_v1_name,
+              manifest_v1_sig_name,
+          ]
 
           gh_assets_by_name = {
               asset.get("name"): asset
@@ -234,6 +243,19 @@ jobs:
           missing_required = [name for name in required_names if name not in gh_assets_by_name]
           if missing_required:
               sys.exit(f"GitHub release {tag} is missing required assets: {missing_required}")
+
+          has_v1_manifest = manifest_v1_name in gh_assets_by_name
+          has_v1_sig = manifest_v1_sig_name in gh_assets_by_name
+          if has_v1_manifest != has_v1_sig:
+              sys.exit(
+                  f"GitHub release {tag} must include both {manifest_v1_name} and "
+                  f"{manifest_v1_sig_name} together (refusing unpaired mirror sync)."
+              )
+          if target_semver >= (0, 1, 4) and not (has_v1_manifest and has_v1_sig):
+              sys.exit(
+                  f"GitHub release {tag} is >= v0.1.4 and must include both "
+                  f"{manifest_v1_name} and {manifest_v1_sig_name}."
+              )
 
           sync_names = list(required_names)
           for opt in optional_names:
@@ -284,7 +306,10 @@ jobs:
                   sys.exit(f"Duplicate filename in SHA256SUMS.txt: {fname!r}")
               expected_sums[fname] = digest
 
-          for installer_name in (win_name, mac_name):
+          checksum_names = [win_name, mac_name]
+          if mac_tar_name in local_files:
+              checksum_names.append(mac_tar_name)
+          for installer_name in checksum_names:
               expected_digest = expected_sums.get(installer_name)
               if not expected_digest:
                   sys.exit(f"SHA256SUMS.txt is missing digest for {installer_name}")
@@ -310,6 +335,58 @@ jobs:
                   ):
                       sys.exit(f"latest-release.json entry {key} does not match verified {expected_name}")
               print("Verified latest-release.json against SHA256SUMS.txt OK")
+
+          if manifest_v1_name in local_files:
+              def reject_duplicate_keys(pairs):
+                  seen = {}
+                  for k, v in pairs:
+                      if k in seen:
+                          sys.exit(f"{manifest_v1_name} contains duplicate JSON key: {k!r}")
+                      seen[k] = v
+                  return seen
+
+              v1_manifest = json.loads(
+                  local_files[manifest_v1_name].read_text(encoding="utf-8"),
+                  object_pairs_hook=reject_duplicate_keys,
+              )
+              if (
+                  v1_manifest.get("schema_version") != 1
+                  or v1_manifest.get("version") != version
+                  or v1_manifest.get("tag") != tag
+              ):
+                  sys.exit(f"{manifest_v1_name} schema_version/version/tag mismatch for {tag}")
+              v1_artifacts = v1_manifest.get("artifacts")
+              if not isinstance(v1_artifacts, dict) or not v1_artifacts:
+                  sys.exit(f"{manifest_v1_name} is missing non-empty artifacts object")
+              for plat_key, entry in v1_artifacts.items():
+                  if not isinstance(entry, dict):
+                      sys.exit(f"{manifest_v1_name} artifact {plat_key!r} is not an object")
+                  art_name = str(entry.get("filename") or "").strip()
+                  if art_name in (win_name, mac_name, mac_tar_name):
+                      if art_name not in local_files:
+                          sys.exit(
+                              f"{manifest_v1_name} references {art_name}, but it is missing from GitHub release {tag}"
+                          )
+                      expected_art_sha = str(entry.get("sha256") or "").lower()
+                      if expected_art_sha != local_sha256[art_name]:
+                          sys.exit(
+                              f"{manifest_v1_name} sha256 mismatch for {art_name}: "
+                              f"manifest={expected_art_sha}, local={local_sha256[art_name]}"
+                          )
+                      if art_name in expected_sums and expected_art_sha != expected_sums[art_name]:
+                          sys.exit(f"{manifest_v1_name} sha256 for {art_name} disagrees with SHA256SUMS.txt")
+                      if int(entry.get("size", -1)) != local_files[art_name].stat().st_size:
+                          sys.exit(f"{manifest_v1_name} size mismatch for {art_name}")
+              sig_b64 = local_files[manifest_v1_sig_name].read_text(encoding="utf-8").strip()
+              try:
+                  sig_raw = base64.b64decode(sig_b64, validate=True)
+              except Exception as exc:
+                  sys.exit(f"{manifest_v1_sig_name} is not valid base64: {exc}")
+              if len(sig_raw) != 64:
+                  sys.exit(
+                      f"{manifest_v1_sig_name} decoded to {len(sig_raw)} bytes; expected 64-byte Ed25519 signature"
+                  )
+              print(f"Verified {manifest_v1_name} and {manifest_v1_sig_name} structure/digests OK")
 
           # 3. GitCode API v5 helper (auth header fallback without leaking tokens in URLs when avoidable).
           class NoApiRedirect(urllib.request.HTTPRedirectHandler):
