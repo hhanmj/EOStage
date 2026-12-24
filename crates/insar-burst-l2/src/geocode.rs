@@ -54,6 +54,51 @@ impl GeocodeConfig {
         }
         Ok(())
     }
+
+    /// Computes padded WGS84 bounds and validates grid dimensions against `MAX_GEOCODE_PIXELS`.
+    pub(crate) fn validate_grid_bounds(
+        &self,
+        bbox_wsen: [f64; 4],
+    ) -> Result<([f64; 4], usize, usize), BurstL2Error> {
+        self.validate()?;
+        let dx = self.resolution_deg;
+        let dy = self.resolution_deg;
+        let pad_lon = 2.0 * dx;
+        let pad_lat = 2.0 * dy;
+        let west = bbox_wsen[0] - pad_lon;
+        let south = (bbox_wsen[1] - pad_lat).max(-85.0);
+        let east = bbox_wsen[2] + pad_lon;
+        let north = (bbox_wsen[3] + pad_lat).min(85.0);
+
+        if !(west.is_finite()
+            && south.is_finite()
+            && east.is_finite()
+            && north.is_finite()
+            && west < east
+            && south < north)
+        {
+            return Err(BurstL2Error::InvalidRequest(
+                "invalid WGS84 burst bounds for geocoding".to_string(),
+            ));
+        }
+
+        let geo_w = ((east - west) / dx).ceil() as usize;
+        let geo_h = ((north - south) / dy).ceil() as usize;
+        if geo_w == 0 || geo_h == 0 {
+            return Err(BurstL2Error::InvalidRequest(
+                "geocoded grid dimensions must be non-zero".to_string(),
+            ));
+        }
+        let total_geo = geo_w
+            .checked_mul(geo_h)
+            .ok_or_else(|| BurstL2Error::ArithmeticOverflow("geocoded grid size".to_string()))?;
+        if total_geo > MAX_GEOCODE_PIXELS {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "geocoded grid {geo_w}x{geo_h} ({total_geo} px) exceeds safety limit {MAX_GEOCODE_PIXELS}"
+            )));
+        }
+        Ok(([west, south, east, north], geo_w, geo_h))
+    }
 }
 
 /// Quantitative report produced by the backward WGS84 geocoding stage.
@@ -140,40 +185,10 @@ pub fn geocode_to_wgs84(
         .burst_bounds(meta.lines_per_burst, meta.samples_per_burst);
     let dx = cfg.resolution_deg;
     let dy = cfg.resolution_deg;
-    let pad_lon = 2.0 * dx;
-    let pad_lat = 2.0 * dy;
-    let west = bbox_wsen[0] - pad_lon;
-    let south = (bbox_wsen[1] - pad_lat).max(-85.0);
-    let east = bbox_wsen[2] + pad_lon;
-    let north = (bbox_wsen[3] + pad_lat).min(85.0);
-
-    if !(west.is_finite()
-        && south.is_finite()
-        && east.is_finite()
-        && north.is_finite()
-        && west < east
-        && south < north)
-    {
-        return Err(BurstL2Error::InvalidRequest(
-            "invalid WGS84 burst bounds for geocoding".to_string(),
-        ));
-    }
-
-    let geo_w = ((east - west) / dx).ceil() as usize;
-    let geo_h = ((north - south) / dy).ceil() as usize;
-    if geo_w == 0 || geo_h == 0 {
-        return Err(BurstL2Error::InvalidRequest(
-            "geocoded grid dimensions must be non-zero".to_string(),
-        ));
-    }
+    let ([west, _south, _east, north], geo_w, geo_h) = cfg.validate_grid_bounds(bbox_wsen)?;
     let total_geo = geo_w
         .checked_mul(geo_h)
         .ok_or_else(|| BurstL2Error::ArithmeticOverflow("geocoded grid size".to_string()))?;
-    if total_geo > MAX_GEOCODE_PIXELS {
-        return Err(BurstL2Error::InvalidRequest(format!(
-            "geocoded grid {geo_w}x{geo_h} ({total_geo} px) exceeds safety limit {MAX_GEOCODE_PIXELS}"
-        )));
-    }
 
     let exact_east = west + (geo_w as f64) * dx;
     let exact_south = north - (geo_h as f64) * dy;

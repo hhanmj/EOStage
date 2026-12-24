@@ -2,7 +2,11 @@ import "@/test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
+import fs from "node:fs";
+import path from "node:path";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { InsarBurstColorbar } from "./InsarBurstColorbar";
+import { InsarSyncedViewport } from "./InsarSyncedViewport";
 import {
   buildInsarOverlayMarkerGeoJson,
   INSAR_MARKER_LABEL_STYLE,
@@ -10,6 +14,7 @@ import {
   InsarMapHudAndInspector,
 } from "./InsarMapOverlay";
 import {
+  buildInsarMapOverlayFromLocalBurst,
   createInsarMapGenerationTracker,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
@@ -443,8 +448,11 @@ test("Single-pair rust_local D-InSAR overlay shows honest displacement HUD and h
     const cardText = view.getByTestId("insar-map-layer-card").textContent ?? "";
     assert.equal(cardText.includes("rust_local"), false);
     assert.ok(cardText.includes("本地 Rust L2") || cardText.includes("Local Rust L2"));
-    assert.ok(cardText.includes("EOStage Rust L2 · TOPS D-InSAR"));
+    assert.ok(cardText.includes("Rust L2 · TOPS D-InSAR"));
+    assert.equal(cardText.includes("EOStage Rust L2 · TOPS D-InSAR"), false);
     assert.ok(cardText.includes("InSAR 形变图层") || cardText.includes("InSAR Displacement"));
+    const headingSpan = view.getByTestId("insar-map-layer-card").querySelector("span.text-sp-accent");
+    assert.equal(headingSpan?.className.includes("uppercase"), false);
     assert.ok(view.queryByTestId("insar-map-single-pair-caption") !== null);
 
     // MintPy multi-epoch controls and pixel curve inspector must stay hidden
@@ -465,4 +473,135 @@ test("Single-pair rust_local D-InSAR overlay shows honest displacement HUD and h
     view.unmount();
     cleanup();
   }
+});
+
+test("Slice-2A M-1 & M-2: rust_local MintPy IPC guards, 1.0 mm/rad colorbar lower-bound parity, and missing-layer effectiveLayer SSOT", () => {
+  // 1) Colorbar & map overlay lower-bound parity with Rust (clip_mm >= 1.0, clip_rad >= 1.0).
+  for (const rawP98 of [0, 0.2]) {
+    const built = buildInsarMapOverlayFromLocalBurst({
+      projectId: "p1",
+      title: "pair",
+      workspaceDir: "/tmp/p1",
+      pngDataUrl: "data:image/png;base64,AAAA",
+      wgs84Bbox: [91.0, 33.0, 92.0, 34.0],
+      p98AbsMm: rawP98,
+    });
+    assert.ok(built !== null);
+    assert.equal(built.p98AbsMmYr, 1.0, `rawP98=${rawP98} must clamp to 1.0 mm`);
+
+    const losView = render(
+      React.createElement(InsarBurstColorbar, {
+        mode: "los_mm",
+        wavelengthM: 0.05546576,
+        losClipAbsMm: rawP98,
+      }),
+    );
+    assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("-1.0"));
+    assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("+1.0"));
+    assert.ok(losView.getByTestId("insar-burst-colorbar").textContent?.includes("P98"));
+    losView.unmount();
+    cleanup();
+
+    const unwView = render(
+      React.createElement(InsarBurstColorbar, {
+        mode: "unwrapped",
+        wavelengthM: 0.05546576,
+        losClipAbsMm: rawP98,
+      }),
+    );
+    assert.ok(unwView.getByTestId("insar-burst-colorbar").textContent?.includes("-1.0"));
+    assert.ok(unwView.getByTestId("insar-burst-colorbar").textContent?.includes("+1.0"));
+    unwView.unmount();
+    cleanup();
+  }
+
+  // 2) InsarSyncedViewport keeps <img>, Tab aria-selected, and <InsarBurstColorbar> locked to effectiveLayer when a layer disappears.
+  const makeReport = (includeLos: boolean) => ({
+    node_id: "l2_local_coreg_ifg",
+    layer: "l2_in_sar" as const,
+    status: "pass" as const,
+    stale_due_to_override: false,
+    metrics: {
+      wrapped_phase_preview_data_url: "data:image/png;base64,WPAA",
+      coherence_preview_data_url: "data:image/png;base64,COHA",
+      ...(includeLos ? { los_displacement_preview_data_url: "data:image/png;base64,LOSA" } : {}),
+      mean_coherence: 0.53,
+      los_p98_abs_mm: 20,
+      radar_wavelength_m: 0.05546576,
+    },
+    warnings: [],
+    evidence_paths: [],
+  });
+
+  const vp = render(
+    React.createElement(InsarSyncedViewport, {
+      activeNodeId: "l2_local_coreg_ifg",
+      activeRecipeId: "sop_01_local_dinsar",
+      localBurstQcReport: makeReport(true),
+      compareMode: false,
+      runs: [],
+      selectedCompareRunIds: [],
+      scenes: [],
+      pairingNetwork: null,
+      linkedStack: null,
+      jobsPanelNode: null,
+      hasResults: false,
+      resultMeta: null,
+      logs: [],
+      workspaceDir: null,
+      onOpenClassicStep: () => {},
+    }),
+  );
+  try {
+    fireEvent.click(vp.getByTestId("insar-burst-preview-los-btn"));
+    assert.equal(vp.getByTestId("insar-burst-preview-img").getAttribute("data-layer"), "los_mm");
+    assert.equal(vp.getByTestId("insar-burst-colorbar").getAttribute("data-mode"), "los_mm");
+
+    // Re-render without los_mm (e.g., Goldstein/unwrap disabled or switched to older project).
+    vp.rerender(
+      React.createElement(InsarSyncedViewport, {
+        activeNodeId: "l2_local_coreg_ifg",
+        activeRecipeId: "sop_01_local_dinsar",
+        localBurstQcReport: makeReport(false),
+        compareMode: false,
+        runs: [],
+        selectedCompareRunIds: [],
+        scenes: [],
+        pairingNetwork: null,
+        linkedStack: null,
+        jobsPanelNode: null,
+        hasResults: false,
+        resultMeta: null,
+        logs: [],
+        workspaceDir: null,
+        onOpenClassicStep: () => {},
+      }),
+    );
+    assert.equal(vp.queryByTestId("insar-burst-preview-los-btn"), null);
+    assert.equal(vp.getByTestId("insar-burst-preview-img").getAttribute("data-layer"), "phase");
+    assert.equal(vp.getByTestId("insar-burst-colorbar").getAttribute("data-mode"), "phase");
+    assert.equal(
+      vp.getByTestId("insar-burst-preview-phase-btn").getAttribute("aria-selected"),
+      "true",
+    );
+  } finally {
+    vp.unmount();
+    cleanup();
+  }
+
+  // 3) DesktopWorkbench blocks MintPy pixel-query and ref-apply IPC on rust_local overlays.
+  const desktopSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/desktop/DesktopWorkbench.tsx"),
+    "utf8",
+  );
+  assert.ok(desktopSrc.includes('setInsarMapInspectMode(isSinglePairLocal ? "off" : "query")'));
+  const queryIdx = desktopSrc.indexOf("const queryInsarMapPixel = useCallback");
+  const querySlice = desktopSrc.slice(queryIdx, queryIdx + 500);
+  assert.ok(querySlice.includes('layer.provenance.sourceKind === "rust_local"'));
+  const clickIdx = desktopSrc.indexOf("const handleInsarMapInspectClick = useCallback");
+  const clickSlice = desktopSrc.slice(clickIdx, clickIdx + 400);
+  assert.ok(clickSlice.includes('insarMapOverlay.provenance.sourceKind === "rust_local"'));
+  const applyIdx = desktopSrc.indexOf("const handleInsarMapApplyFullRef = useCallback");
+  const applySlice = desktopSrc.slice(applyIdx, applyIdx + 400);
+  assert.ok(applySlice.includes('insarMapOverlay.provenance.sourceKind === "rust_local"'));
 });

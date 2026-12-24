@@ -1808,6 +1808,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     runs: [],
   };
   let hasRun = false;
+  let capturedPreflightReq: Record<string, unknown> | null = null;
   let capturedRunReq: Record<string, unknown> | null = null;
   let injectUnsafeUrl = false;
 
@@ -1978,6 +1979,33 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
       }
       return makeInspection();
     },
+    preflightLocalBurstIfg: async (req) => {
+      capturedPreflightReq = req as unknown as Record<string, unknown>;
+      return {
+        plan: {
+          master_burst_id: "M",
+          secondary_burst_id: "S",
+          platform: "S1D",
+          subswath: "IW1",
+          polarization: "VV",
+          pass_direction: "Ascending",
+          master_lines: 1492,
+          master_samples: 21310,
+          secondary_lines: 1492,
+          secondary_samples: 21310,
+          output_height: 746,
+          output_width: 2131,
+          temporal_baseline_days: 12.0,
+          master_orbit_source: "xml_annotation",
+          secondary_orbit_source: "xml_annotation",
+          dem_source: "external_geotiff",
+          dem_coverage_estimate: 0.0672,
+          warnings: [],
+        },
+        output_dir_preview: `${manifest.root_dir}/03_Ifg_Stacks/pair`,
+        rslc_dir_preview: `${manifest.root_dir}/02_RSLC_Pool/rslc`,
+      };
+    },
     runLocalBurstIfg: async (req) => {
       capturedRunReq = req as unknown as Record<string, unknown>;
       hasRun = true;
@@ -2077,6 +2105,18 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     target: { value: "/mock/secondary/3.xml" },
   });
   fireEvent.click(view.getByTestId("insar-burst-save-inputs-btn"));
+  // [m-1] Preflight forwards all 7 Slice-2A parameters.
+  fireEvent.click(view.getByTestId("insar-burst-preflight-btn"));
+  await waitFor(() => {
+    assert.ok(capturedPreflightReq !== null);
+    assert.equal(capturedPreflightReq?.goldstein_enabled, true);
+    assert.equal(capturedPreflightReq?.goldstein_alpha_mode, "adaptive");
+    assert.equal(capturedPreflightReq?.goldstein_alpha, 0.5);
+    assert.equal(capturedPreflightReq?.unwrap_coherence_threshold, 0.25);
+    assert.equal(capturedPreflightReq?.unwrap_min_component_pixels, 64);
+    assert.equal(capturedPreflightReq?.geocode_enabled, true);
+    assert.ok(typeof capturedPreflightReq?.geocode_resolution_deg === "number");
+  });
 
   // Switch to l2_local_coreg_ifg and run.
   await waitFor(() => {

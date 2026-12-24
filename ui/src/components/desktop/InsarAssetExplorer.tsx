@@ -54,6 +54,15 @@ const BUCKET_LABEL_KEYS: Record<string, MessageKey> = {
   "04_inversion_runs": "panels.insarProject.bucketInversionRuns",
 };
 
+function middleTruncateFilename(name: string, maxLen = 24): string {
+  if (name.length <= maxLen) return name;
+  const suffixMatch = /(_3857\.png|\.wgs84\.tif|_wgs84\.tif|\.[a-zA-Z0-9]{1,5})$/.exec(name);
+  const tailLen = suffixMatch ? Math.min(Math.max(suffixMatch[1].length + 4, 8), 12) : 8;
+  const headLen = Math.max(6, maxLen - tailLen - 1);
+  if (headLen + tailLen + 1 >= name.length) return name;
+  return `${name.slice(0, headLen)}\u2026${name.slice(name.length - tailLen)}`;
+}
+
 function localizeAssetDisplay(
   item: InsarAssetNode,
   t: ReturnType<typeof useI18n>["t"],
@@ -115,7 +124,11 @@ function localizeAssetDisplay(
       const compactParent = pairMatch
         ? `${pairMatch[1]}→${pairMatch[2]} · ${pairMatch[3].toUpperCase()}`
         : parent;
-      return { title: basename, subtitle: compactParent, statusBadge: null };
+      return {
+        title: middleTruncateFilename(basename, 24),
+        subtitle: compactParent,
+        statusBadge: null,
+      };
     }
   }
 

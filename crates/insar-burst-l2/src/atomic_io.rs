@@ -45,6 +45,9 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
         ));
     }
     validate_sinc_window(req.sinc_window)?;
+    req.goldstein.validate()?;
+    req.unwrap.validate()?;
+    req.geocode.validate()?;
 
     if req.output_dir.as_os_str().is_empty() {
         return Err(BurstL2Error::InvalidRequest(
@@ -216,6 +219,9 @@ pub(crate) fn validate_inputs(req: &BurstIfgRequest) -> Result<ValidatedInputs, 
             master: format!("{m_bbox:?}"),
             secondary: format!("{s_bbox:?}"),
         });
+    }
+    if req.geocode.enabled {
+        let _ = req.geocode.validate_grid_bounds(m_bbox)?;
     }
 
     // Guard against accidental self-interferometry unless explicitly allowed.

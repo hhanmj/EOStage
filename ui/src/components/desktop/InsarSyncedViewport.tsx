@@ -218,10 +218,17 @@ export function InsarSyncedViewport({
         los_mm: losSrc,
         coherence: cohSrc,
       };
-      const hasAnyLayer = Boolean(wpSrc || filtSrc || unwSrc || losSrc || cohSrc);
-      const activeSrc = hasAnyLayer
-        ? (layerMap[burstPreviewLayer] ?? wpSrc ?? filtSrc ?? unwSrc ?? losSrc ?? cohSrc)
-        : null;
+      const layerOrder: InsarBurstColorbarMode[] = [
+        "phase",
+        "filtered",
+        "unwrapped",
+        "los_mm",
+        "coherence",
+      ];
+      const effectiveLayer: InsarBurstColorbarMode = layerMap[burstPreviewLayer]
+        ? burstPreviewLayer
+        : (layerOrder.find((id) => Boolean(layerMap[id])) ?? "phase");
+      const activeSrc = layerMap[effectiveLayer];
       const meanCoh = typeof m.mean_coherence === "number" ? m.mean_coherence : null;
       const medianCoh = typeof m.median_coherence === "number" ? m.median_coherence : null;
       const p90Coh = typeof m.p90_coherence === "number" ? m.p90_coherence : null;
@@ -252,7 +259,7 @@ export function InsarSyncedViewport({
           id: "phase",
           testId: "insar-burst-preview-phase-btn",
           labelKey: "panels.insarWorkbench.burstTabWrappedPhase",
-          available: true,
+          available: Boolean(wpSrc),
         },
         {
           id: "filtered",
@@ -276,7 +283,7 @@ export function InsarSyncedViewport({
           id: "coherence",
           testId: "insar-burst-preview-coh-btn",
           labelKey: "panels.insarWorkbench.burstTabCoherence",
-          available: true,
+          available: Boolean(cohSrc),
         },
       ];
 
@@ -300,11 +307,11 @@ export function InsarSyncedViewport({
                         type="button"
                         role="tab"
                         data-testid={tab.testId}
-                        aria-selected={burstPreviewLayer === tab.id}
+                        aria-selected={effectiveLayer === tab.id}
                         onClick={() => setBurstPreviewLayer(tab.id)}
                         className={cn(
                           "h-6 rounded-sp-sm px-2.5 cursor-pointer whitespace-nowrap",
-                          burstPreviewLayer === tab.id
+                          effectiveLayer === tab.id
                             ? "bg-sp-surface font-medium text-sp-text"
                             : "text-sp-text-secondary hover:text-sp-text",
                         )}
@@ -331,15 +338,15 @@ export function InsarSyncedViewport({
                   <img
                     src={activeSrc}
                     data-testid="insar-burst-preview-img"
-                    data-layer={burstPreviewLayer}
+                    data-layer={effectiveLayer}
                     alt={t(
-                      burstTabs.find((tab) => tab.id === burstPreviewLayer)?.labelKey ??
+                      burstTabs.find((tab) => tab.id === effectiveLayer)?.labelKey ??
                         "panels.insarWorkbench.burstTabWrappedPhase",
                     )}
                     className="w-full max-h-[380px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
                   />
                   <InsarBurstColorbar
-                    mode={burstPreviewLayer}
+                    mode={effectiveLayer}
                     wavelengthM={wavelengthM}
                     losClipAbsMm={losP98}
                   />

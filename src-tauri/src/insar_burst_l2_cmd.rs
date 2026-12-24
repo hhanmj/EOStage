@@ -278,10 +278,23 @@ fn build_burst_request(
         .as_deref()
         .unwrap_or("adaptive")
         .trim();
+    if let Some(raw_alpha) = req.goldstein_alpha {
+        if !raw_alpha.is_finite() || !(0.0..=1.0).contains(&raw_alpha) {
+            return Err(shell_err(
+                "INSAR_L2_INVALID_INPUT",
+                &format!("goldstein_alpha must be finite and in [0.0, 1.0], got {raw_alpha}."),
+            ));
+        }
+    }
     burst_req.goldstein.alpha_override = if alpha_mode.eq_ignore_ascii_case("fixed") {
-        Some(req.goldstein_alpha.unwrap_or(0.5).clamp(0.0, 1.0))
-    } else {
+        Some(req.goldstein_alpha.unwrap_or(0.5))
+    } else if alpha_mode.eq_ignore_ascii_case("adaptive") {
         None
+    } else {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            &format!("goldstein_alpha_mode must be 'adaptive' or 'fixed', got '{alpha_mode}'."),
+        ));
     };
     burst_req.unwrap.coherence_threshold = req.unwrap_coherence_threshold.unwrap_or(0.25);
     burst_req.unwrap.min_component_pixels = req.unwrap_min_component_pixels.unwrap_or(64);
@@ -565,6 +578,72 @@ mod tests {
         assert!(validate_input_file_path("master_tiff", "rel/burst.tiff").is_err());
         assert!(validate_input_file_path("master_tiff", "/tmp/../etc/passwd").is_err());
         assert!(validate_input_file_path("master_tiff", "").is_err());
+    }
+
+    #[test]
+    fn build_burst_request_fails_closed_on_invalid_goldstein_mode_and_alpha() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "eostage_l2_req_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&base).expect("create temp base");
+        let f_path = base.join("dummy.bin");
+        fs::write(&f_path, b"x").expect("write dummy");
+        let s = f_path.to_string_lossy().into_owned();
+        let base_req = LocalBurstIfgRequest {
+            project_id: None,
+            root_dir: None,
+            master_tiff: s.clone(),
+            master_xml: s.clone(),
+            secondary_tiff: s.clone(),
+            secondary_xml: s,
+            dem_path: None,
+            master_eof: None,
+            secondary_eof: None,
+            multilook_range: Some(10),
+            multilook_azimuth: Some(2),
+            write_rslc: Some(false),
+            goldstein_enabled: Some(true),
+            goldstein_alpha_mode: Some("adaptive".to_owned()),
+            goldstein_alpha: Some(0.5),
+            unwrap_coherence_threshold: Some(0.25),
+            unwrap_min_component_pixels: Some(64),
+            geocode_enabled: Some(true),
+            geocode_resolution_deg: Some(insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG),
+            overwrite: Some(true),
+            allow_zero_temporal_baseline: Some(false),
+        };
+        let out = base.join("out");
+
+        // Unknown alpha mode must fail closed.
+        let mut bad_mode = base_req.clone();
+        bad_mode.goldstein_alpha_mode = Some("magic".to_owned());
+        assert!(build_burst_request(&bad_mode, out.clone(), None, true).is_err());
+
+        // Out-of-range and NaN goldstein_alpha must fail closed (no silent clamp).
+        for bad_alpha in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let mut bad = base_req.clone();
+            bad.goldstein_alpha_mode = Some("fixed".to_owned());
+            bad.goldstein_alpha = Some(bad_alpha);
+            assert!(
+                build_burst_request(&bad, out.clone(), None, true).is_err(),
+                "expected error for goldstein_alpha={bad_alpha}"
+            );
+        }
+
+        // Valid fixed mode preserves exact alpha without clamping.
+        let mut good_fixed = base_req;
+        good_fixed.goldstein_alpha_mode = Some("fixed".to_owned());
+        good_fixed.goldstein_alpha = Some(0.35);
+        let parsed = build_burst_request(&good_fixed, out, None, true).expect("valid fixed req");
+        assert_eq!(parsed.goldstein.alpha_override, Some(0.35));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

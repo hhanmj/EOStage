@@ -49,10 +49,10 @@ export function InsarBurstColorbar({
       : 0.05546576;
   const halfCycleCm = (lamM * 50.0).toFixed(2);
   const clipMm =
-    typeof losClipAbsMm === "number" && Number.isFinite(losClipAbsMm) && losClipAbsMm > 0
-      ? losClipAbsMm
-      : 20;
-  const clipRad = (clipMm * (4.0 * Math.PI)) / (1000.0 * lamM);
+    typeof losClipAbsMm === "number" && Number.isFinite(losClipAbsMm)
+      ? Math.max(1.0, Math.abs(losClipAbsMm))
+      : 20.0;
+  const clipRad = Math.max(1.0, (clipMm * (4.0 * Math.PI)) / (1000.0 * lamM));
 
   const isCyclic = mode === "phase" || mode === "filtered";
   const isCoh = mode === "coherence";

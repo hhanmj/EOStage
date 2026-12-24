@@ -285,9 +285,9 @@ export function buildInsarMapOverlayFromLocalBurst(
   if (!(west < east && south < north)) return null;
 
   const p98 =
-    typeof params.p98AbsMm === "number" && Number.isFinite(params.p98AbsMm) && params.p98AbsMm > 0
-      ? params.p98AbsMm
-      : 20;
+    typeof params.p98AbsMm === "number" && Number.isFinite(params.p98AbsMm)
+      ? Math.max(1.0, Math.abs(params.p98AbsMm))
+      : 20.0;
 
   return {
     id: `insar-burst:${params.projectId}`,

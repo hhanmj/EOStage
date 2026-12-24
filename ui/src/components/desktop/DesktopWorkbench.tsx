@@ -4467,6 +4467,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       fitOverride?: "linear" | "linear_seasonal",
       compareRefOverride?: string | null,
     ) => {
+      if (
+        layer.provenance.sourceKind === "rust_local" ||
+        layer.provenance.sourceKind === "local_burst_dinsar" ||
+        layer.unit === "mm"
+      ) {
+        return null;
+      }
       const token = insarMapGenTrackerRef.current.beginPixelQuery();
       setInsarMapQueryingPixel(true);
       setInsarMapInspectError(null);
@@ -4572,6 +4579,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleInsarMapInspectClick = useCallback(
     async (wgsLat: number, wgsLon: number) => {
       if (!insarMapOverlay) return;
+      if (
+        insarMapOverlay.provenance.sourceKind === "rust_local" ||
+        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
+        insarMapOverlay.unit === "mm"
+      ) {
+        return;
+      }
       if (insarMapInspectMode === "pick_reference") {
         const candRef = `${wgsLat.toFixed(6)},${wgsLon.toFixed(6)}`;
         const px = await queryInsarMapPixel(
@@ -4595,6 +4609,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleInsarMapSetCompareRef = useCallback(
     (lat: number, lon: number) => {
       if (!insarMapOverlay) return;
+      if (
+        insarMapOverlay.provenance.sourceKind === "rust_local" ||
+        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
+        insarMapOverlay.unit === "mm"
+      ) {
+        return;
+      }
       const nextRef = `${lat.toFixed(6)},${lon.toFixed(6)}`;
       setInsarMapCompareRefLalo(nextRef);
       void queryInsarMapPixel(insarMapOverlay, lat, lon, insarMapFitModel, nextRef);
@@ -4622,6 +4643,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleInsarMapApplyFullRef = useCallback(
     async (lat: number, lon: number) => {
       if (!insarMapOverlay) return;
+      if (
+        insarMapOverlay.provenance.sourceKind === "rust_local" ||
+        insarMapOverlay.provenance.sourceKind === "local_burst_dinsar" ||
+        insarMapOverlay.unit === "mm"
+      ) {
+        return;
+      }
       const refToken = insarMapGenTrackerRef.current.beginRefApply();
       const snapshotLayer = insarMapOverlay;
       const refStr = `${lat.toFixed(6)},${lon.toFixed(6)}`;

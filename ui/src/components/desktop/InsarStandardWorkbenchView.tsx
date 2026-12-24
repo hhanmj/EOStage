@@ -567,6 +567,21 @@ export function InsarStandardWorkbenchView({
           multilook_range: Number(inspection.effective_params.multilook_range ?? 10),
           multilook_azimuth: Number(inspection.effective_params.multilook_azimuth ?? 2),
           write_rslc: Boolean(inspection.effective_params.write_rslc ?? true),
+          goldstein_enabled: Boolean(inspection.effective_params.goldstein_enabled ?? true),
+          goldstein_alpha_mode: String(
+            inspection.effective_params.goldstein_alpha_mode ?? "adaptive",
+          ),
+          goldstein_alpha: Number(inspection.effective_params.goldstein_alpha ?? 0.5),
+          unwrap_coherence_threshold: Number(
+            inspection.effective_params.unwrap_coherence_threshold ?? 0.25,
+          ),
+          unwrap_min_component_pixels: Number(
+            inspection.effective_params.unwrap_min_component_pixels ?? 64,
+          ),
+          geocode_enabled: Boolean(inspection.effective_params.geocode_enabled ?? true),
+          geocode_resolution_deg: Number(
+            inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
+          ),
         });
         setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
       } catch (err) {

@@ -2326,3 +2326,83 @@ fn geocode_wgs84_roundtrip_subpixel_accuracy() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn preflight_rejects_invalid_slice2a_configs_zero_side_effects() {
+    let dir = make_temp_dir("preflight_slice2a");
+    let m_dir = dir.join("m");
+    let s_dir = dir.join("s");
+    fs::create_dir_all(&m_dir).unwrap();
+    fs::create_dir_all(&s_dir).unwrap();
+    let (m_tif, m_xml) = write_synthetic_burst_files(
+        &m_dir,
+        "S1D",
+        "IW1",
+        "VV",
+        "2026-10-19T11:50:20.000000",
+        16,
+        32,
+        12,
+    );
+    let (s_tif, s_xml) = write_synthetic_burst_files(
+        &s_dir,
+        "S1D",
+        "IW1",
+        "VV",
+        "2026-10-31T11:50:20.000000",
+        16,
+        32,
+        12,
+    );
+    let out_dir = dir.join("should_not_exist");
+    let base_req = || {
+        let mut r = BurstIfgRequest::new(
+            m_tif.clone(),
+            m_xml.clone(),
+            s_tif.clone(),
+            s_xml.clone(),
+            out_dir.clone(),
+        );
+        r.multilook_range = 2;
+        r.multilook_azimuth = 2;
+        r.write_rslc = false;
+        r
+    };
+
+    // Valid baseline succeeds with zero disk side effects.
+    assert!(preflight_burst_pair(&base_req()).is_ok());
+    assert!(!out_dir.exists());
+
+    // Invalid Goldstein patch size / alpha_override.
+    let mut bad_g = base_req();
+    bad_g.goldstein.patch_size = 48;
+    assert!(preflight_burst_pair(&bad_g).is_err());
+
+    let mut bad_g_alpha = base_req();
+    bad_g_alpha.goldstein.alpha_override = Some(1.5);
+    assert!(preflight_burst_pair(&bad_g_alpha).is_err());
+
+    // Invalid unwrap coherence threshold.
+    let mut bad_u = base_req();
+    bad_u.unwrap.coherence_threshold = -0.1;
+    assert!(preflight_burst_pair(&bad_u).is_err());
+
+    // Invalid geocode resolution.
+    let mut bad_geo = base_req();
+    bad_geo.geocode.resolution_deg = 1e-6;
+    assert!(preflight_burst_pair(&bad_geo).is_err());
+
+    // Valid resolution_deg (5e-5) that exceeds MAX_GEOCODE_PIXELS over synthetic burst bounds.
+    let mut huge_geo = base_req();
+    huge_geo.geocode.enabled = true;
+    huge_geo.geocode.resolution_deg = 5e-5;
+    // Synthetic burst bounds span ~0.5 deg -> 0.5 / 5e-5 = 10_000 x 10_000 = 100M px > 64M limit.
+    let huge_res = preflight_burst_pair(&huge_geo);
+    assert!(
+        huge_res.is_err(),
+        "expected oversized geocode grid rejection, got {huge_res:?}"
+    );
+    assert!(!out_dir.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

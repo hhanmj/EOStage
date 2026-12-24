@@ -275,13 +275,18 @@ export function InsarMapHudAndInspector({
           "pointer-events-auto border border-sp-line bg-sp-surface/95 shadow-overlay backdrop-blur-md text-xs transition-all motion-reduce:transition-none",
           cardCollapsed
             ? "rounded-full px-3 py-1.5 w-auto max-w-full"
-            : "w-[360px] max-w-full rounded-sp-card p-3 space-y-2",
+            : "w-[380px] max-w-full rounded-sp-card p-3 space-y-2",
         )}
       >
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold uppercase tracking-wide text-sp-accent shrink-0">
+              <span
+                className={cn(
+                  "text-xs font-semibold tracking-wide text-sp-accent shrink-0",
+                  !isSinglePairLocal && "uppercase",
+                )}
+              >
                 {t(
                   isSinglePairLocal
                     ? "panels.hyp3.mapLayerHeadingLocal"
@@ -306,7 +311,7 @@ export function InsarMapHudAndInspector({
                   }
                 >
                   {isSinglePairLocal
-                    ? `${prov.engine} · TOPS D-InSAR`
+                    ? "Rust L2 · TOPS D-InSAR"
                     : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`}
                 </span>
                 {prov.timeseriesBaseSha8 && (
@@ -446,7 +451,8 @@ export function InsarMapHudAndInspector({
             {isSinglePairLocal ? (
               <div
                 data-testid="insar-map-single-pair-caption"
-                className="text-xs text-sp-text-muted leading-snug"
+                title={t("panels.hyp3.mapSinglePairCaption")}
+                className="text-xs text-sp-text-muted leading-snug whitespace-nowrap truncate"
               >
                 {t("panels.hyp3.mapSinglePairCaption")}
               </div>
