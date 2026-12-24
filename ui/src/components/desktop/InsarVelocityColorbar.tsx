@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
  * and positive values (red) indicate uplift / motion toward the satellite.
  */
 const RDBU_R_GRADIENT =
-  "linear-gradient(to right, #053061 0%, #2166ac 10%, #4393c3 20%, #92c5de 30%, #d1e5f0 40%, #f7f7f7 50%, #fddbc7 60%, #f4a582 70%, #d6604d 80%, #b2182b 90%, #67001f 100%)";
+  "linear-gradient(to right, #053061 0%, #2065ab 10%, #4393c3 20%, #90c4dd 30%, #d1e5f0 40%, #f7f6f6 50%, #fddbc7 60%, #f3a481 70%, #d6604d 80%, #b1182b 90%, #67001f 100%)";
 
 export interface InsarVelocityColorbarProps {
   /** Symmetric clip bound used by the worker PNG renderer (`p98_abs_mm_yr`). */
@@ -41,9 +41,9 @@ export function InsarVelocityColorbar({
     <div
       data-testid={dataTestId}
       data-vabs={String(vabs)}
-      className={cn("space-y-1 text-xs tabular-nums", className)}
+      className={cn("space-y-0.5 text-xs tabular-nums", className)}
     >
-      <div className="flex items-center justify-between gap-2 text-sp-text-muted">
+      <div className="flex items-center justify-between gap-2 text-sp-text-muted leading-tight">
         <span className="truncate">{t("panels.insarWorkbench.colorbarUnitLabel")}</span>
         {scaleTag && (
           <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0 text-xs font-medium text-sp-text-secondary shrink-0 whitespace-nowrap">
@@ -54,17 +54,17 @@ export function InsarVelocityColorbar({
 
       <div
         aria-hidden="true"
-        className="h-2.5 w-full rounded-[3px] border border-sp-line/70"
+        className="h-2 w-full rounded-[3px] border border-sp-line/70"
         style={{ background: RDBU_R_GRADIENT }}
       />
 
-      <div className="flex items-center justify-between gap-2 font-mono text-xs text-sp-text-secondary">
+      <div className="flex items-center justify-between gap-2 font-mono text-xs text-sp-text-secondary leading-tight">
         <span>-{bound}</span>
         <span>0</span>
         <span>+{bound}</span>
       </div>
 
-      <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted">
+      <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted leading-tight">
         <span className="truncate">{t("panels.insarWorkbench.colorbarSubsidence")}</span>
         <span className="truncate text-right">{t("panels.insarWorkbench.colorbarUplift")}</span>
       </div>

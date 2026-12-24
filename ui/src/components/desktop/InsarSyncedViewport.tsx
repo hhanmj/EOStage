@@ -368,7 +368,7 @@ export function InsarSyncedViewport({
     return (
       <div
         data-testid="insar-viewport-inversion"
-        className="flex-1 min-h-0 overflow-y-auto p-4 pb-6 space-y-4 bg-sp-surface"
+        className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 pb-6 space-y-3 bg-sp-surface"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-divider pb-2">
           <div className="space-y-0.5 min-w-0">
@@ -411,13 +411,13 @@ export function InsarSyncedViewport({
         {velocityPreviewSrc && (
           <div
             data-testid="insar-viewport-velocity-preview"
-            className="space-y-2 rounded-sp-sm border border-sp-line bg-sp-card p-3"
+            className="space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-card p-2.5"
           >
             <img
               src={velocityPreviewSrc}
               data-testid="insar-viewport-velocity-preview-img"
               alt={t("panels.hyp3.inversionResultTitle")}
-              className="w-full max-h-[380px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
+              className="w-full max-h-[260px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
             />
             <InsarVelocityColorbar
               vabs={effectiveStats?.p98_abs_mm_yr}

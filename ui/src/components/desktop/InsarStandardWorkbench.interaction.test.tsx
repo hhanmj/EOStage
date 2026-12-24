@@ -1705,6 +1705,14 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("0 行"));
       assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("本地 L2 引擎尚未运行"));
     });
+    // [Shot 3 fix] On l2_local_coreg_ifg Params tab, raw engine_support_state must NOT appear.
+    fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+    fireEvent.click(view.getByTestId("insar-inspector-tab-params"));
+    await waitFor(() => {
+      const paramsPanel = view.getByTestId("insar-inspector-params-panel").textContent ?? "";
+      assert.ok(paramsPanel.includes("执行引擎状态"));
+      assert.equal(paramsPanel.includes("engine_support_state"), false);
+    });
 
     // [P2 #7] Live resize below 1024px collapses Asset Explorer automatically.
     assert.ok(view.queryByTestId("insar-asset-explorer") !== null);

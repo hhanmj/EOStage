@@ -425,7 +425,7 @@ export function InsarNodeInspector({
 
   const nodeParamKeys = Array.from(
     new Set([...node.locked_params, ...Object.keys(node.default_params), ...node.affected_param_keys]),
-  );
+  ).filter((k) => !(isPlanned && k === "engine_support_state"));
 
   const renderNodeActionCta = () => {
     if (isPlanned) {
