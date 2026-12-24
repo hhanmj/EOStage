@@ -77,11 +77,16 @@ const BUILTIN_RECIPES: InsarSopRecipe[] = [
         label_key: "panels.insarPipeline.nodeLocalUnwrap",
         locked_params: [],
         default_params: {
+          unwrap_method: "mcf",
           unwrap_coherence_threshold: 0.25,
           unwrap_min_component_pixels: 64,
         },
         upstream_node_ids: ["l2_local_coreg_ifg"],
-        affected_param_keys: ["unwrap_coherence_threshold", "unwrap_min_component_pixels"],
+        affected_param_keys: [
+          "unwrap_method",
+          "unwrap_coherence_threshold",
+          "unwrap_min_component_pixels",
+        ],
       },
       {
         node_id: "l3_dinsar_geocode_qc",
@@ -1934,6 +1939,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
               }
             : n.node_id === "l2_local_unwrap"
               ? {
+                  unwrap_method: "mcf",
                   unwrapped_valid_ratio: 0.885,
                   residue_count: 19637,
                   re_wrapped_rmse_rad: 5.06e-17,
@@ -2113,6 +2119,7 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assert.equal(capturedPreflightReq?.goldstein_enabled, true);
     assert.equal(capturedPreflightReq?.goldstein_alpha_mode, "adaptive");
     assert.equal(capturedPreflightReq?.goldstein_alpha, 0.5);
+    assert.equal(capturedPreflightReq?.unwrap_method, "mcf");
     assert.equal(capturedPreflightReq?.unwrap_coherence_threshold, 0.25);
     assert.equal(capturedPreflightReq?.unwrap_min_component_pixels, 64);
     assert.equal(capturedPreflightReq?.geocode_enabled, true);
@@ -2281,11 +2288,22 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_unwrap"));
   await waitFor(() => {
     assert.equal(view.queryByTestId("insar-viewport-planned-l2"), null);
+    assert.ok(view.getByTestId("insar-qc-metric-unwrap_method").textContent?.includes("MCF"));
     assert.ok(view.getByTestId("insar-qc-metric-unwrapped_valid_ratio").textContent?.includes("88.5%"));
     assert.ok(view.getByTestId("insar-qc-metric-re_wrapped_rmse_rad") !== null);
     assert.ok(view.getByTestId("insar-qc-metric-los_min_mm").textContent?.includes("-1,853.76 mm"));
   });
+  // Switch unwrap_method via SpSelect in Params tab -> persists override cleanly.
+  fireEvent.click(view.getByTestId("insar-inspector-tab-params"));
+  const unwSel = await waitFor(() => view.getByTestId("insar-param-unwrap_method"));
+  fireEvent.click(unwSel);
+  const qgffOpt = await waitFor(() => view.getByRole("option", { name: /QGFF/i }));
+  fireEvent.click(qgffOpt);
+  await waitFor(() => {
+    assert.equal(manifest.param_overrides.unwrap_method, "quality_guided");
+  });
   fireEvent.click(view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc"));
+  fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
   await waitFor(() => {
     assert.equal(view.queryByTestId("insar-viewport-planned-l2"), null);
     assert.ok(view.getByTestId("insar-qc-metric-geocode_shape").textContent?.includes("1,119 × 3,474"));

@@ -8,14 +8,60 @@ use crate::error::BurstL2Error;
 
 const TWO_PI: f64 = 2.0 * PI;
 const QUALITY_QUANT: f64 = 1_000_000.0;
+const DEFAULT_MCF_TILE_SIZE: usize = 512;
+const DEFAULT_MCF_MAX_ITERS_PER_TILE: usize = 250_000;
 
-/// Configuration for 2D quality-guided phase unwrapping.
+fn default_mcf_tile_size() -> usize {
+    DEFAULT_MCF_TILE_SIZE
+}
+
+fn default_mcf_max_iters_per_tile() -> usize {
+    DEFAULT_MCF_MAX_ITERS_PER_TILE
+}
+
+/// Selectable 2D phase unwrapping algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnwrapMethod {
+    /// Deterministic Costantini (1998) dual-graph Minimum Cost Flow solver (default).
+    #[default]
+    Mcf,
+    /// Deterministic Quality-Guided Flood-Fill solver.
+    QualityGuided,
+}
+
+impl UnwrapMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcf => "mcf",
+            Self::QualityGuided => "quality_guided",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, BurstL2Error> {
+        match raw.trim() {
+            "mcf" => Ok(Self::Mcf),
+            "quality_guided" => Ok(Self::QualityGuided),
+            other => Err(BurstL2Error::InvalidRequest(format!(
+                "invalid unwrap_method '{other}', expected 'mcf' or 'quality_guided'"
+            ))),
+        }
+    }
+}
+
+/// Configuration for 2D phase unwrapping.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct UnwrapConfig {
     pub coherence_threshold: f64,
     pub min_component_pixels: usize,
     pub keep_secondary_components: bool,
     pub reference_pixel: Option<[usize; 2]>,
+    #[serde(default)]
+    pub method: UnwrapMethod,
+    #[serde(default = "default_mcf_tile_size")]
+    pub mcf_tile_size: usize,
+    #[serde(default = "default_mcf_max_iters_per_tile")]
+    pub mcf_max_iters_per_tile: usize,
 }
 
 impl Default for UnwrapConfig {
@@ -25,6 +71,9 @@ impl Default for UnwrapConfig {
             min_component_pixels: 64,
             keep_secondary_components: true,
             reference_pixel: None,
+            method: UnwrapMethod::Mcf,
+            mcf_tile_size: DEFAULT_MCF_TILE_SIZE,
+            mcf_max_iters_per_tile: DEFAULT_MCF_MAX_ITERS_PER_TILE,
         }
     }
 }
@@ -43,7 +92,59 @@ impl UnwrapConfig {
                 "unwrap min_component_pixels must be >= 1".to_string(),
             ));
         }
+        if self.mcf_tile_size < 64 {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "unwrap mcf_tile_size must be >= 64, got {}",
+                self.mcf_tile_size
+            )));
+        }
+        if self.mcf_max_iters_per_tile == 0 {
+            return Err(BurstL2Error::InvalidRequest(
+                "unwrap mcf_max_iters_per_tile must be >= 1".to_string(),
+            ));
+        }
         Ok(())
+    }
+}
+
+/// Dispatches 2D phase unwrapping according to `cfg.method`.
+///
+/// Returns `(product, unwrapper_name, optional_warning)`. When `UnwrapMethod::Mcf`
+/// exhausts its augmentation budget or fails closure verification, it safely
+/// falls back to `QualityGuidedUnwrapper` and returns `Some("MCF_FALLBACK_TO_QGFF")`.
+pub fn unwrap_phase_2d(
+    width: usize,
+    height: usize,
+    wrapped_phase: &[f32],
+    coherence: &[f32],
+    wavelength_m: f64,
+    cfg: &UnwrapConfig,
+) -> Result<(UnwrapProduct, &'static str, Option<String>), BurstL2Error> {
+    cfg.validate()?;
+    match cfg.method {
+        UnwrapMethod::QualityGuided => {
+            let unwrapper = QualityGuidedUnwrapper;
+            let prod =
+                unwrapper.unwrap_2d(width, height, wrapped_phase, coherence, wavelength_m, cfg)?;
+            Ok((prod, unwrapper.name(), None))
+        }
+        UnwrapMethod::Mcf => {
+            let mcf = crate::mcf::McfUnwrapper::new(crate::mcf::McfConfig::from_unwrap_config(cfg));
+            let (prod, warn) = mcf.unwrap_with_warning(
+                width,
+                height,
+                wrapped_phase,
+                coherence,
+                wavelength_m,
+                cfg,
+            )?;
+            let name = if warn.is_some() {
+                QualityGuidedUnwrapper.name()
+            } else {
+                mcf.name()
+            };
+            Ok((prod, name, warn))
+        }
     }
 }
 
@@ -51,6 +152,8 @@ impl UnwrapConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnwrapQcReport {
     pub unwrapper: String,
+    #[serde(default)]
+    pub unwrap_method: UnwrapMethod,
     pub unwrapped_valid_ratio: f64,
     pub residue_count: u64,
     pub residue_density: f64,

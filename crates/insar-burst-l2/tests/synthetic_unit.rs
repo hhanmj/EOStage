@@ -2178,6 +2178,7 @@ fn unwrap_synthetic_ramp_and_gaussian_bowl_with_hole_and_mintpy_sign() {
         min_component_pixels: 64,
         keep_secondary_components: false,
         reference_pixel: Some([10, 10]),
+        ..UnwrapConfig::default()
     };
     let prod = QualityGuidedUnwrapper
         .unwrap_2d(w, h, &wrapped, &coh, lambda, &cfg)
@@ -2942,4 +2943,184 @@ fn multi_burst_rejects_out_of_order_secondary_and_dem_no_overlap() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcf_unwrap_handles_trench_water_hole_exact_sign_and_bit_determinism() {
+    use insar_burst_l2::{
+        phase_to_los_mm, unwrap_phase_2d, wrap_principal, McfConfig, McfUnwrapper, PhaseUnwrapper,
+        UnwrapConfig, UnwrapMethod,
+    };
+    use sha2::{Digest, Sha256};
+
+    let w = 160usize;
+    let h = 160usize;
+    let total = w * h;
+    let lambda = 0.055_465_76;
+    let mut true_phase = vec![0.0f64; total];
+    let mut wrapped = vec![0.0f32; total];
+    let mut coh = vec![0.9f32; total];
+
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c;
+            let rf = r as f64;
+            let cf = c as f64;
+            // Tilted ramp + Gaussian subsidence lobe (positive phase -> negative LOS mm)
+            // + Gaussian uplift lobe (negative phase -> positive LOS mm).
+            let ramp = 0.05 * rf + 0.04 * cf;
+            let dr_sub = rf - 52.0;
+            let dc_sub = cf - 62.0;
+            let sub = 14.0 * (-(dr_sub * dr_sub + dc_sub * dc_sub) / (2.0 * 16.0 * 16.0)).exp();
+            let dr_up = rf - 118.0;
+            let dc_up = cf - 104.0;
+            let up = -9.0 * (-(dr_up * dr_up + dc_up * dc_up) / (2.0 * 15.0 * 15.0)).exp();
+            let phi = ramp + sub + up;
+            true_phase[idx] = phi;
+            wrapped[idx] = wrap_principal(phi) as f32;
+
+            // Low-coherence horizontal rupture trench across the middle (leaving coherent ends).
+            if (78..=82).contains(&r) && (18..=142).contains(&c) {
+                coh[idx] = 0.05;
+                // Deterministic pseudo-noise inside the trench creating realistic residues.
+                let hash = ((r as u64).wrapping_mul(2_654_435_761)
+                    ^ (c as u64).wrapping_mul(2_246_822_519))
+                .wrapping_mul(6_364_136_223_846_793_005);
+                let noise = ((hash >> 32) as f64 / u32::MAX as f64) * 2.0 * PI - PI;
+                wrapped[idx] = wrap_principal(noise) as f32;
+            }
+            // Circular water hole on the left side.
+            let wr = rf - 42.0;
+            let wc = cf - 122.0;
+            if wr * wr + wc * wc <= 10.0 * 10.0 {
+                coh[idx] = 0.03;
+                wrapped[idx] = f32::NAN;
+            }
+        }
+    }
+
+    let cfg = UnwrapConfig {
+        coherence_threshold: 0.25,
+        min_component_pixels: 64,
+        keep_secondary_components: true,
+        reference_pixel: Some([12, 12]),
+        method: UnwrapMethod::Mcf,
+        mcf_tile_size: 512,
+        mcf_max_iters_per_tile: 250_000,
+    };
+
+    let (prod1, name1, warn1) = unwrap_phase_2d(w, h, &wrapped, &coh, lambda, &cfg).unwrap();
+    let (prod2, name2, warn2) = unwrap_phase_2d(w, h, &wrapped, &coh, lambda, &cfg).unwrap();
+    assert_eq!(name1, "rust_costantini_mcf");
+    assert_eq!(name2, "rust_costantini_mcf");
+    assert!(warn1.is_none(), "unexpected fallback warning: {warn1:?}");
+    assert!(warn2.is_none());
+    assert!(prod1.residue_count > 50, "expected trench residues");
+    assert!(
+        prod1.re_wrapped_rmse_rad < 1e-12,
+        "re_wrapped_rmse_rad too high: {}",
+        prod1.re_wrapped_rmse_rad
+    );
+
+    // SHA-256 bit-identical determinism across independent runs.
+    let hash_f32 = |arr: &[f32]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        for &v in arr {
+            h.update(v.to_bits().to_le_bytes());
+        }
+        h.finalize().into()
+    };
+    assert_eq!(
+        hash_f32(&prod1.unwrapped_phase),
+        hash_f32(&prod2.unwrapped_phase)
+    );
+    assert_eq!(
+        hash_f32(&prod1.los_displacement_mm),
+        hash_f32(&prod2.los_displacement_mm)
+    );
+
+    // Exact cross-trench accuracy (0 rad jump) & MintPy LOS sign parity.
+    let ref_true = true_phase[12 * w + 12];
+    let mut max_err = 0.0f64;
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c;
+            if coh[idx] < 0.85 {
+                continue;
+            }
+            let u = prod1.unwrapped_phase[idx];
+            assert!(u.is_finite());
+            let err = (u as f64 - (true_phase[idx] - ref_true)).abs();
+            if err > max_err {
+                max_err = err;
+            }
+            let expected_los = phase_to_los_mm(u as f64, lambda);
+            assert!((prod1.los_displacement_mm[idx] as f64 - expected_los).abs() < 1e-4);
+        }
+    }
+    assert!(max_err < 1e-4, "max cross-trench unwrap error: {max_err}");
+
+    // Exercise multi-tile Stage 2 + Stage 3 seam merge + Stage 3b macro balancing directly.
+    let tiled_cfg = UnwrapConfig {
+        mcf_tile_size: 64,
+        ..cfg
+    };
+    let tiled = McfUnwrapper::new(McfConfig::from_unwrap_config(&tiled_cfg))
+        .unwrap_2d(w, h, &wrapped, &coh, lambda, &tiled_cfg)
+        .unwrap();
+    assert!(tiled.re_wrapped_rmse_rad < 1e-12);
+    let mut max_tiled_err = 0.0f64;
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c;
+            if coh[idx] < 0.85 {
+                continue;
+            }
+            let err = (tiled.unwrapped_phase[idx] as f64 - (true_phase[idx] - ref_true)).abs();
+            if err > max_tiled_err {
+                max_tiled_err = err;
+            }
+        }
+    }
+    assert!(
+        max_tiled_err < 1e-4,
+        "max tiled MCF unwrap error: {max_tiled_err}"
+    );
+}
+
+#[test]
+fn mcf_unwrap_falls_back_to_qgff_on_tiny_budget() {
+    use insar_burst_l2::{
+        unwrap_phase_2d, wrap_principal, UnwrapConfig, UnwrapMethod, MCF_FALLBACK_WARNING,
+    };
+
+    let w = 96usize;
+    let h = 96usize;
+    let mut wrapped = vec![0.0f32; w * h];
+    let coh = vec![0.8f32; w * h];
+    // Four exact, isolated vortex residues separated by 48 px (cannot cancel at d<=2).
+    for r in 0..h {
+        for c in 0..w {
+            let x = c as f64;
+            let y = r as f64;
+            let p = (y - 24.0).atan2(x - 24.0)
+                - (y - 24.0).atan2(x - 72.0)
+                - (y - 72.0).atan2(x - 24.0)
+                + (y - 72.0).atan2(x - 72.0);
+            wrapped[r * w + c] = wrap_principal(p) as f32;
+        }
+    }
+    let cfg = UnwrapConfig {
+        coherence_threshold: 0.25,
+        min_component_pixels: 32,
+        keep_secondary_components: true,
+        reference_pixel: Some([5, 5]),
+        method: UnwrapMethod::Mcf,
+        mcf_tile_size: 512,
+        mcf_max_iters_per_tile: 1,
+    };
+    let (prod, name, warn) = unwrap_phase_2d(w, h, &wrapped, &coh, 0.055_465_76, &cfg).unwrap();
+    assert_eq!(name, "rust_quality_guided_flood_fill");
+    assert_eq!(warn.as_deref(), Some(MCF_FALLBACK_WARNING));
+    assert!(prod.re_wrapped_rmse_rad < 1e-5);
 }

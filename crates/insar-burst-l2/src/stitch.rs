@@ -33,7 +33,7 @@ use crate::types::{
     BurstIfgQcReport, BurstIfgRequest, BurstIfgResult, BurstSelector, GeometryMode, PreflightPlan,
     SincWindow, StageProgress,
 };
-use crate::unwrap::{PhaseUnwrapper, QualityGuidedUnwrapper, UnwrapConfig, UnwrapQcReport};
+use crate::unwrap::{unwrap_phase_2d, UnwrapConfig, UnwrapMethod, UnwrapQcReport};
 use crate::xml_meta::{BurstPhysicsMeta, GeoGridPoint, GeoGridTable};
 
 /// File paths for one consecutive master/secondary burst pair inside a multi-burst stack.
@@ -796,11 +796,15 @@ pub fn run_multi_burst_dinsar(
         emit(
             "unwrap",
             0.70,
-            "Unwrapping stitched phase with quality-guided flood-fill",
+            match req.unwrap.method {
+                UnwrapMethod::Mcf => "Unwrapping stitched phase with Costantini MCF",
+                UnwrapMethod::QualityGuided => {
+                    "Unwrapping stitched phase with quality-guided flood-fill"
+                }
+            },
         );
         let t_unw = Instant::now();
-        let unwrapper = QualityGuidedUnwrapper;
-        let prod = unwrapper.unwrap_2d(
+        let (prod, unwrapper_name, warn_opt) = unwrap_phase_2d(
             out_w,
             out_h,
             phase_for_unwrap,
@@ -808,11 +812,20 @@ pub fn run_multi_burst_dinsar(
             wavelength_m,
             &req.unwrap,
         )?;
+        let effective_method = if warn_opt.is_some() {
+            UnwrapMethod::QualityGuided
+        } else {
+            req.unwrap.method
+        };
+        if let Some(w) = warn_opt {
+            warnings.push(w);
+        }
         let ref_src_l = (prod.reference_pixel[0] as f64 + 0.5) * (ml_az as f64) - 0.5;
         let ref_src_s = (prod.reference_pixel[1] as f64 + 0.5) * (ml_rg as f64) - 0.5;
         let (ref_lat, ref_lon, _, _) = stitched_meta.geogrid.interpolate(ref_src_l, ref_src_s);
         let qc = UnwrapQcReport {
-            unwrapper: unwrapper.name().to_string(),
+            unwrapper: unwrapper_name.to_string(),
+            unwrap_method: effective_method,
             unwrapped_valid_ratio: prod.unwrapped_valid_ratio,
             residue_count: prod.residue_count,
             residue_density: prod.residue_density,

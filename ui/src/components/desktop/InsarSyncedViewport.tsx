@@ -404,7 +404,9 @@ export function InsarSyncedViewport({
                     >
                       {w === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED"
                         ? t("panels.insarWorkbench.burstWarningNoDem")
-                        : w === "PARTIAL_DEM_COVERAGE"
+                        : w === "MCF_FALLBACK_TO_QGFF"
+                          ? t("panels.insarWorkbench.burstWarningMcfFallback")
+                          : w === "PARTIAL_DEM_COVERAGE"
                           ? demCoverageRatio !== null
                             ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
                                 pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,

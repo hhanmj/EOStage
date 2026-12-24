@@ -137,6 +137,7 @@ const QC_METRIC_LABEL_KEYS: Record<string, MessageKey> = {
   output_shape: "panels.insarWorkbench.qcMetricOutputShape",
   radar_wavelength_m: "panels.insarWorkbench.qcMetricRadarWavelength",
   unwrapped_valid_ratio: "panels.insarWorkbench.qcMetricUnwrappedValidRatio",
+  unwrap_method: "panels.insarWorkbench.qcMetricUnwrapMethod",
   residue_count: "panels.insarWorkbench.qcMetricResidueCount",
   residue_density: "panels.insarWorkbench.qcMetricResidueDensity",
   connected_components: "panels.insarWorkbench.qcMetricConnectedComponents",
@@ -187,6 +188,7 @@ const QC_METRIC_PHYSICAL_ORDER: readonly string[] = [
   "dem_source",
   "dem_coverage_ratio",
   // 5. Unwrapping & LOS displacement
+  "unwrap_method",
   "unwrapped_valid_ratio",
   "residue_count",
   "residue_density",
@@ -236,6 +238,9 @@ function formatQcWarningPill(
     }
     return t("panels.insarWorkbench.burstWarningPartialDemPillShort");
   }
+  if (warning === "MCF_FALLBACK_TO_QGFF") {
+    return t("panels.insarWorkbench.burstWarningMcfFallbackPill");
+  }
   return warning;
 }
 
@@ -271,6 +276,11 @@ function formatQcMetricValue(
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     })} mm`;
+  }
+  if (key === "unwrap_method" && typeof value === "string") {
+    if (value === "mcf") return t("panels.insarWorkbench.burstUnwrapMethodMcf");
+    if (value === "quality_guided") return t("panels.insarWorkbench.burstUnwrapMethodQgff");
+    return value;
   }
   if (key === "re_wrapped_rmse_rad" && typeof value === "number" && Number.isFinite(value)) {
     return `${value === 0 ? "0.0" : value.toExponential(1)} rad`;
@@ -827,6 +837,33 @@ export function InsarNodeInspector({
               {t("panels.insarWorkbench.burstWriteRslcSingleOnlyHint")}
             </p>
           )}
+        </div>
+      );
+    }
+
+    if (key === "unwrap_method") {
+      const strVal = typeof val === "string" ? val : "mcf";
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-sp-text-secondary">
+              {t("panels.insarWorkbench.burstUnwrapMethodLabel")}
+            </span>
+            {paramBadge(key)}
+          </div>
+          <SpSelect
+            data-testid={controlId}
+            value={strVal}
+            disabled={locked || isPlanned}
+            options={[
+              { value: "mcf", label: t("panels.insarWorkbench.burstUnwrapMethodMcf") },
+              {
+                value: "quality_guided",
+                label: t("panels.insarWorkbench.burstUnwrapMethodQgff"),
+              },
+            ]}
+            onChange={(v) => onUpdateParam(key, v)}
+          />
         </div>
       );
     }

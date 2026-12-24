@@ -134,6 +134,7 @@ export interface LocalBurstIfgRequest {
   goldstein_enabled?: boolean;
   goldstein_alpha_mode?: string;
   goldstein_alpha?: number;
+  unwrap_method?: string;
   unwrap_coherence_threshold?: number;
   unwrap_min_component_pixels?: number;
   geocode_enabled?: boolean;

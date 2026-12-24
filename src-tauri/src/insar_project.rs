@@ -688,11 +688,13 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                     label_key: s("panels.insarPipeline.nodeLocalUnwrap"),
                     locked_params: vec![],
                     default_params: BTreeMap::from([
+                        (s("unwrap_method"), serde_json::json!("mcf")),
                         (s("unwrap_coherence_threshold"), serde_json::json!(0.25)),
                         (s("unwrap_min_component_pixels"), serde_json::json!(64)),
                     ]),
                     upstream_node_ids: vec![s("l2_local_coreg_ifg")],
                     affected_param_keys: vec![
+                        s("unwrap_method"),
                         s("unwrap_coherence_threshold"),
                         s("unwrap_min_component_pixels"),
                     ],
@@ -1603,6 +1605,8 @@ pub(crate) struct LocalBurstRunSignature {
     pub goldstein_alpha_mode: String,
     #[serde(default = "default_goldstein_alpha")]
     pub goldstein_alpha: f64,
+    #[serde(default = "default_unwrap_method")]
+    pub unwrap_method: String,
     #[serde(default = "default_unwrap_coh")]
     pub unwrap_coherence_threshold: f64,
     #[serde(default = "default_unwrap_min_px")]
@@ -1625,6 +1629,10 @@ fn default_goldstein_mode() -> String {
 }
 fn default_goldstein_alpha() -> f64 {
     0.5
+}
+fn default_unwrap_method() -> String {
+    // Legacy signatures created before Slice-3A were unwrapped using QGFF.
+    "quality_guided".to_owned()
 }
 fn default_unwrap_coh() -> f64 {
     0.25
@@ -1708,6 +1716,10 @@ fn compute_sop01_stale_flags(
         .get("goldstein_alpha")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.5);
+    let cur_unw_method = effective_params
+        .get("unwrap_method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mcf");
     let cur_unw_coh = effective_params
         .get("unwrap_coherence_threshold")
         .and_then(|v| v.as_f64())
@@ -1771,6 +1783,7 @@ fn compute_sop01_stale_flags(
             || cur_gold_mode != sig.goldstein_alpha_mode
             || (cur_gold_mode == "fixed" && (cur_gold_alpha - sig.goldstein_alpha).abs() > 1e-6);
         let unwrap_stale = coreg_stale
+            || cur_unw_method != sig.unwrap_method
             || (cur_unw_coh - sig.unwrap_coherence_threshold).abs() > 1e-6
             || cur_unw_min != sig.unwrap_min_component_pixels;
         let geocode_stale = unwrap_stale
@@ -2202,6 +2215,8 @@ fn aggregate_stage_qc_reports(
                 "l2_local_unwrap" => {
                     if let Some(ref bqc) = latest_burst_qc {
                         if let Some(ref uqc) = bqc.report.unwrap_qc {
+                            metrics
+                                .insert(s("unwrap_method"), json_str(uqc.unwrap_method.as_str()));
                             metrics.insert(
                                 s("unwrapped_valid_ratio"),
                                 json_f64(uqc.unwrapped_valid_ratio),
@@ -2245,9 +2260,17 @@ fn aggregate_stage_qc_reports(
                                     json_str(los_url),
                                 );
                             }
+                            for w in &bqc.report.warnings {
+                                if w == insar_burst_l2::MCF_FALLBACK_WARNING {
+                                    warnings.push(w.clone());
+                                }
+                            }
                             duration_ms = bqc.report.elapsed_ms_by_stage.get("unwrap").copied();
                             evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
-                            if uqc.re_wrapped_rmse_rad > 1e-4 || uqc.unwrapped_valid_ratio < 0.50 {
+                            if uqc.re_wrapped_rmse_rad > 1e-4
+                                || uqc.unwrapped_valid_ratio < 0.50
+                                || !warnings.is_empty()
+                            {
                                 StageQcStatus::Warn
                             } else {
                                 StageQcStatus::Pass
@@ -4927,6 +4950,7 @@ mod tests {
             goldstein_enabled: true,
             goldstein_alpha_mode: "adaptive".to_owned(),
             goldstein_alpha: 0.5,
+            unwrap_method: "mcf".to_owned(),
             unwrap_coherence_threshold: 0.25,
             unwrap_min_component_pixels: 64,
             geocode_enabled: true,
@@ -5110,7 +5134,7 @@ mod tests {
                 )])),
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
-                local_burst_inputs: Some(Some(matching_inputs)),
+                local_burst_inputs: Some(Some(matching_inputs.clone())),
                 aoi_summary: None,
             },
         )
@@ -5121,6 +5145,34 @@ mod tests {
         assert!(!m5["l2_local_coreg_ifg"]);
         assert!(m5["l2_local_unwrap"]);
         assert!(m5["l3_dinsar_geocode_qc"]);
+
+        // Changing unwrap_method ONLY -> marks l2_local_unwrap & l3_dinsar_geocode_qc stale, NOT upstream.
+        let unw_method_changed = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "unwrap_method".to_owned(),
+                    serde_json::json!("quality_guided"),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(matching_inputs)),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let m5b = qmap(&unw_method_changed);
+        assert!(!m5b["l1_rslc_select"]);
+        assert!(!m5b["l1_dem_orbit"]);
+        assert!(!m5b["l2_local_coreg_ifg"]);
+        assert!(m5b["l2_local_unwrap"]);
+        assert!(m5b["l3_dinsar_geocode_qc"]);
 
         // Rounded 6-decimal UI value 0.000278 must match default 1/3600 (0.000277777...) without false stale.
         let geo_rounded = update_project_recipe(
@@ -5319,6 +5371,7 @@ mod tests {
             goldstein_enabled: true,
             goldstein_alpha_mode: "adaptive".to_owned(),
             goldstein_alpha: 0.5,
+            unwrap_method: "mcf".to_owned(),
             unwrap_coherence_threshold: 0.25,
             unwrap_min_component_pixels: 64,
             geocode_enabled: true,

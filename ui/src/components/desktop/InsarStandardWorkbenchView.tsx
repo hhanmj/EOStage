@@ -605,6 +605,7 @@ export function InsarStandardWorkbenchView({
             inspection.effective_params.goldstein_alpha_mode ?? "adaptive",
           ),
           goldstein_alpha: Number(inspection.effective_params.goldstein_alpha ?? 0.5),
+          unwrap_method: String(inspection.effective_params.unwrap_method ?? "mcf"),
           unwrap_coherence_threshold: Number(
             inspection.effective_params.unwrap_coherence_threshold ?? 0.25,
           ),
@@ -693,6 +694,7 @@ export function InsarStandardWorkbenchView({
         inspection.effective_params.goldstein_alpha_mode ?? "adaptive",
       );
       const goldsteinAlpha = Number(inspection.effective_params.goldstein_alpha ?? 0.5);
+      const unwrapMethod = String(inspection.effective_params.unwrap_method ?? "mcf");
       const unwrapCohThresh = Number(
         inspection.effective_params.unwrap_coherence_threshold ?? 0.25,
       );
@@ -738,6 +740,7 @@ export function InsarStandardWorkbenchView({
           goldstein_enabled: goldsteinEnabled,
           goldstein_alpha_mode: goldsteinAlphaMode,
           goldstein_alpha: goldsteinAlpha,
+          unwrap_method: unwrapMethod,
           unwrap_coherence_threshold: unwrapCohThresh,
           unwrap_min_component_pixels: unwrapMinPx,
           geocode_enabled: geocodeEnabled,

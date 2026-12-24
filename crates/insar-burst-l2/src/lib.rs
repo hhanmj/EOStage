@@ -12,6 +12,7 @@ pub mod geocode;
 pub mod geometry;
 pub mod goldstein;
 pub mod interferogram;
+pub mod mcf;
 pub mod orbit;
 pub mod preview;
 pub mod resample;
@@ -53,6 +54,7 @@ pub use interferogram::{
     compute_full_res_burst_ifg, compute_interferogram, read_cint16_burst_tiff, BurstFullResIfg,
     IfgKernelConfig,
 };
+pub use mcf::{McfConfig, McfUnwrapper, MCF_FALLBACK_WARNING};
 pub use orbit::{OrbitInterpolator, OrbitSample, OrbitStateVector, ORBIT_INTERP_ORDER};
 pub use preview::{
     rdbu_r_rgb, twilight_shifted_rgb, viridis_rgb, write_coherence_preview,
@@ -72,8 +74,8 @@ pub use types::{
     PreflightPlan, RslcMeta, SincWindow, StageProgress,
 };
 pub use unwrap::{
-    phase_to_los_mm, wrap_principal, PhaseUnwrapper, QualityGuidedUnwrapper, UnwrapConfig,
-    UnwrapProduct, UnwrapQcReport,
+    phase_to_los_mm, unwrap_phase_2d, wrap_principal, PhaseUnwrapper, QualityGuidedUnwrapper,
+    UnwrapConfig, UnwrapMethod, UnwrapProduct, UnwrapQcReport,
 };
 pub use xml_meta::{
     parse_burst_xml_file, parse_burst_xml_str, parse_esa_pod_eof_file, parse_esa_pod_eof_full_file,
@@ -259,16 +261,18 @@ pub fn run_single_burst_dinsar(
     };
     let phase_for_unwrap = filtered_phase.as_deref().unwrap_or(&ifg.wrapped_phase);
 
-    // 5c. Optional pure-Rust 2D quality-guided phase unwrapping -> LOS displacement (mm).
+    // 5c. Optional pure-Rust 2D phase unwrapping (MCF default / QGFF selectable) -> LOS (mm).
     let (unwrap_prod, unwrap_qc) = if req.run_unwrap {
         emit(
             "unwrap",
             0.70,
-            "Unwrapping phase with quality-guided flood-fill",
+            match req.unwrap.method {
+                UnwrapMethod::Mcf => "Unwrapping phase with Costantini MCF",
+                UnwrapMethod::QualityGuided => "Unwrapping phase with quality-guided flood-fill",
+            },
         );
         let t_unw = Instant::now();
-        let unwrapper = QualityGuidedUnwrapper;
-        let prod = unwrapper.unwrap_2d(
+        let (prod, unwrapper_name, warn_opt) = unwrap_phase_2d(
             ifg.width,
             ifg.height,
             phase_for_unwrap,
@@ -276,12 +280,21 @@ pub fn run_single_burst_dinsar(
             wavelength_m,
             &req.unwrap,
         )?;
+        let effective_method = if warn_opt.is_some() {
+            UnwrapMethod::QualityGuided
+        } else {
+            req.unwrap.method
+        };
+        if let Some(w) = warn_opt {
+            warnings.push(w);
+        }
         let ref_src_l =
             (prod.reference_pixel[0] as f64 + 0.5) * (req.multilook_azimuth as f64) - 0.5;
         let ref_src_s = (prod.reference_pixel[1] as f64 + 0.5) * (req.multilook_range as f64) - 0.5;
         let (ref_lat, ref_lon, _, _) = master_meta.geogrid.interpolate(ref_src_l, ref_src_s);
         let qc = UnwrapQcReport {
-            unwrapper: unwrapper.name().to_string(),
+            unwrapper: unwrapper_name.to_string(),
+            unwrap_method: effective_method,
             unwrapped_valid_ratio: prod.unwrapped_valid_ratio,
             residue_count: prod.residue_count,
             residue_density: prod.residue_density,

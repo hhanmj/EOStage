@@ -52,6 +52,8 @@ pub struct LocalBurstIfgRequest {
     #[serde(default)]
     pub goldstein_alpha: Option<f64>,
     #[serde(default)]
+    pub unwrap_method: Option<String>,
+    #[serde(default)]
     pub unwrap_coherence_threshold: Option<f64>,
     #[serde(default)]
     pub unwrap_min_component_pixels: Option<usize>,
@@ -314,6 +316,9 @@ fn build_burst_request(
             &format!("goldstein_alpha_mode must be 'adaptive' or 'fixed', got '{alpha_mode}'."),
         ));
     };
+    let raw_unw_method = req.unwrap_method.as_deref().unwrap_or("mcf").trim();
+    burst_req.unwrap.method = insar_burst_l2::UnwrapMethod::parse(raw_unw_method)
+        .map_err(|e| shell_err("INSAR_L2_INVALID_INPUT", &e.to_string()))?;
     burst_req.unwrap.coherence_threshold = req.unwrap_coherence_threshold.unwrap_or(0.25);
     burst_req.unwrap.min_component_pixels = req.unwrap_min_component_pixels.unwrap_or(64);
     burst_req.geocode.enabled = req.geocode_enabled.unwrap_or(true);
@@ -628,6 +633,7 @@ pub fn run_local_burst_ifg(
             "adaptive".to_owned()
         },
         goldstein_alpha: burst_req.goldstein.alpha_override.unwrap_or(0.5),
+        unwrap_method: burst_req.unwrap.method.as_str().to_owned(),
         unwrap_coherence_threshold: burst_req.unwrap.coherence_threshold,
         unwrap_min_component_pixels: burst_req.unwrap.min_component_pixels,
         geocode_enabled: burst_req.geocode.enabled,
@@ -748,6 +754,7 @@ mod tests {
             goldstein_enabled: Some(true),
             goldstein_alpha_mode: Some("adaptive".to_owned()),
             goldstein_alpha: Some(0.5),
+            unwrap_method: Some("mcf".to_owned()),
             unwrap_coherence_threshold: Some(0.25),
             unwrap_min_component_pixels: Some(64),
             geocode_enabled: Some(true),
@@ -763,6 +770,11 @@ mod tests {
         let mut bad_mode = base_req.clone();
         bad_mode.goldstein_alpha_mode = Some("magic".to_owned());
         assert!(build_burst_request(&bad_mode, out.clone(), None, true).is_err());
+
+        // Unknown unwrap method must fail closed.
+        let mut bad_unw = base_req.clone();
+        bad_unw.unwrap_method = Some("magic_unwrap".to_owned());
+        assert!(build_burst_request(&bad_unw, out.clone(), None, true).is_err());
 
         // Out-of-range and NaN goldstein_alpha must fail closed (no silent clamp).
         for bad_alpha in [-0.01, 1.01, f64::NAN, f64::INFINITY] {

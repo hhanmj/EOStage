@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use insar_burst_l2::{
     run_multi_burst_dinsar, run_single_burst_dinsar, BurstIfgRequest, BurstPairPaths, EsdConfig,
-    MultiBurstIfgRequest,
+    MultiBurstIfgRequest, UnwrapConfig, UnwrapMethod,
 };
 
 fn main() -> ExitCode {
@@ -38,6 +38,7 @@ fn run() -> Result<(), String> {
     let mut overwrite = false;
     let mut allow_zero_temporal = false;
     let mut esd_enabled = true;
+    let mut unwrap_method = UnwrapMethod::default();
     let mut extra_pairs: Vec<BurstPairPaths> = Vec::new();
 
     let mut i = 0usize;
@@ -72,6 +73,9 @@ fn run() -> Result<(), String> {
             "--overwrite" => overwrite = true,
             "--allow-zero-temporal" => allow_zero_temporal = true,
             "--no-esd" => esd_enabled = false,
+            "--unwrap-method" => {
+                unwrap_method = UnwrapMethod::parse(&next(&mut i)?).map_err(|e| e.to_string())?;
+            }
             "--extra-pair" => {
                 let raw = next(&mut i)?;
                 let parts: Vec<&str> = raw.split(',').collect();
@@ -118,6 +122,10 @@ fn run() -> Result<(), String> {
         req.multilook_azimuth = ml_az;
         req.overwrite = overwrite;
         req.allow_zero_temporal_baseline = allow_zero_temporal;
+        req.unwrap = UnwrapConfig {
+            method: unwrap_method,
+            ..UnwrapConfig::default()
+        };
         run_single_burst_dinsar(&req, Some(&progress)).map_err(|e| e.to_string())?
     } else {
         let mut pairs = Vec::with_capacity(1 + extra_pairs.len());
@@ -148,7 +156,10 @@ fn run() -> Result<(), String> {
             write_rslc: false,
             include_preview_legend: true,
             goldstein: insar_burst_l2::GoldsteinConfig::default(),
-            unwrap: insar_burst_l2::UnwrapConfig::default(),
+            unwrap: UnwrapConfig {
+                method: unwrap_method,
+                ..UnwrapConfig::default()
+            },
             geocode: insar_burst_l2::GeocodeConfig::default(),
             run_unwrap: true,
             esd: EsdConfig {
@@ -169,7 +180,7 @@ fn print_usage() {
         "Usage: burst_ifg_cli --master-tiff <PATH> --master-xml <PATH> \\\n  \
          --secondary-tiff <PATH> --secondary-xml <PATH> --out-dir <PATH> \\\n  \
          [--dem <PATH>] [--master-eof <PATH>] [--secondary-eof <PATH>] [--rslc-dir <PATH>] \\\n  \
-         [--multilook-range N] [--multilook-azimuth N] [--extra-pair m_tif,m_xml,s_tif,s_xml] \\\n  \
-         [--no-esd] [--overwrite] [--allow-zero-temporal]"
+         [--multilook-range N] [--multilook-azimuth N] [--unwrap-method mcf|quality_guided] \\\n  \
+         [--extra-pair m_tif,m_xml,s_tif,s_xml] [--no-esd] [--overwrite] [--allow-zero-temporal]"
     );
 }
