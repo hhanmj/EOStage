@@ -3456,9 +3456,9 @@ test("AOI fill is strictly hollow (0) and scene footprints render strictly above
       0,
       `${label}: active edit aoi-fill layer must be hollow (fill-opacity 0)`,
     );
+    assert.ok(idx("globe-scene-fill") < idx("globe-aoi-fill"), `${label}: transparent scene-fill < aoi-fill`);
     assert.ok(idx("globe-aoi-fill") < idx("globe-aoi-fill-outline"), `${label}: aoi-fill < aoi-outline`);
-    assert.ok(idx("globe-aoi-fill-outline") < idx("globe-scene-fill"), `${label}: aoi-outline < scene-fill`);
-    assert.ok(idx("globe-scene-fill") < idx("globe-hovered-halo"), `${label}: scene-fill < hovered-halo`);
+    assert.ok(idx("globe-aoi-fill-outline") < idx("globe-hovered-halo"), `${label}: aoi-outline < hovered-halo`);
     assert.ok(idx("globe-hovered-halo") < idx("globe-scene-fill-outline"), `${label}: hovered-halo < scene-outline`);
     assert.ok(idx("globe-scene-fill-outline") < idx("globe-selected-fill"), `${label}: scene-outline < selected-fill`);
     assert.ok(idx("globe-selected-fill") < idx("globe-selected-halo"), `${label}: selected-fill < selected-halo`);

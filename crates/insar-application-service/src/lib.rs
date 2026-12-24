@@ -6212,13 +6212,21 @@ impl ApplicationService {
         let active = self
             .active_operation_aoi()?
             .ok_or_else(|| invalid_request("a current persisted AOI is required for a DEM task"))?;
-        if active.geometry != request.aoi_geojson || active.display_name != request.aoi_name {
+        let authoritative = validated_authoritative_polygonal_geojson(&active.geometry)
+            .ok_or_else(|| invalid_request("persisted DEM AOI geometry is invalid"))?;
+        if active.display_name != request.aoi_name {
             return Err(invalid_request(
                 "DEM AOI geometry or display identity is stale relative to Store authority",
             ));
         }
-        let authoritative = validated_authoritative_polygonal_geojson(&active.geometry)
-            .ok_or_else(|| invalid_request("persisted DEM AOI geometry is invalid"))?;
+        if active.geometry != request.aoi_geojson {
+            let requested = validated_authoritative_polygonal_geojson(&request.aoi_geojson);
+            if requested.as_ref().map(|geom| &geom.geojson) != Some(&authoritative.geojson) {
+                return Err(invalid_request(
+                    "DEM AOI geometry or display identity is stale relative to Store authority",
+                ));
+            }
+        }
         // Authority has already passed full AOI topology and geographic bounds
         // validation. A span <= 180 degrees cannot wrap: every source edge fits
         // in the same canonical longitude domain. Derive only the acquisition

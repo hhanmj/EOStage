@@ -733,9 +733,14 @@ function syncLocalPmTilesLayer(
 }
 
 function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
-  // External vectors sit above the raster group and below the AOI.
+  // Keep the transparent scene click/hit fill below raster quicklook previews,
+  // external vectors, and the hollow AOI outline so preview tiles render above
+  // `globe-scene-fill` while visible scene outlines remain above the AOI.
   const anchor = layers.externalVectors?.map(vector => `globe-external-vector:${vector.id}`)
     .find(id => map.getLayer(id)) ?? (map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined);
+  if (map.getLayer("globe-scene-fill") && anchor) {
+    map.moveLayer("globe-scene-fill", anchor);
+  }
   for (const image of layers.images) {
     const id = rasterSourceId(image);
     if (map.getLayer(id)) map.moveLayer(id, anchor);
@@ -745,14 +750,14 @@ function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
 function ensureAoiOnTop(map: MapLibreMap): void {
   // Authoritative bottom -> top Z-order across 2D, 3D, and Agent split maps:
   //   1. Basemap tiles
-  //   2. Raster overlays & external vectors (anchored before "globe-aoi-fill")
-  //   3. Hollow AOI outline ("globe-aoi-fill" [opacity 0], "globe-aoi-fill-outline")
-  //   4. Retrieved data footprints & hover/selected overlays
-  //   5. Active AOI draw/edit handles (AOI_* layers)
+  //   2. Transparent scene click-target fill ("globe-scene-fill")
+  //   3. Raster overlays / quicklook previews & external vectors (anchored before "globe-aoi-fill")
+  //   4. Hollow AOI outline ("globe-aoi-fill" [opacity 0], "globe-aoi-fill-outline")
+  //   5. Visible retrieved data footprint outlines & hover/selected overlays
+  //   6. Active AOI draw/edit handles (AOI_* layers)
   const topOrder = [
     "globe-aoi-fill",
     "globe-aoi-fill-outline",
-    "globe-scene-fill",
     "globe-hovered-halo",
     "globe-scene-fill-outline",
     "globe-selected-fill",
