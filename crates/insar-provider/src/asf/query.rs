@@ -517,9 +517,19 @@ pub(crate) fn catalogue_spatial_plan(
     })
 }
 
+/// Prepares the canonical AOI once for a catalogue search so per-scene
+/// filtering reuses the precomputed bounding boxes and R-tree index.
+#[allow(dead_code)]
+pub(crate) fn prepare_exact_catalogue_aoi(
+    aoi: &MultiPolygon<f64>,
+) -> Option<crate::catalog::spatial::PreparedCatalogueAoi> {
+    crate::catalog::spatial::PreparedCatalogueAoi::new(aoi)
+}
+
 /// Applies the canonical AOI to a mapped provider footprint after a conservative
 /// CMR transport plan. Both catalogue routes use this single longitude-aware
 /// implementation so an approximate transport cannot admit a false positive.
+/// Prefer [`prepare_exact_catalogue_aoi`] when filtering multiple scenes.
 pub(crate) fn footprint_intersects_exact_catalogue_aoi(
     footprint_geojson: &Map<String, Value>,
     aoi: &MultiPolygon<f64>,

@@ -10,20 +10,106 @@ use insar_core::{
     validated_authoritative_polygonal_geojson, validated_polygonal_geojson, wrapped_aoi_envelope,
     BBox,
 };
+use rayon::prelude::*;
+use rstar::{RTree, RTreeObject, AABB};
 use serde_json::{json, Map, Value};
+
+/// Minimum number of candidate scenes before switching exact AOI filtering to Rayon.
+const PARALLEL_FOOTPRINT_THRESHOLD: usize = 128;
+
+/// Minimum boundary segment count before building a per-polygon segment R-tree.
+const EDGE_RTREE_MIN_SEGMENTS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct AoiPolyEnvelope {
+    index: usize,
+    envelope: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for AoiPolyEnvelope {
+    type Envelope = AABB<[f64; 2]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        self.envelope
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IndexedLine {
+    line: Line<f64>,
+    envelope: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for IndexedLine {
+    type Envelope = AABB<[f64; 2]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        self.envelope
+    }
+}
 
 #[derive(Clone, Debug)]
 struct PreparedCatalogueAoiPolygon {
     polygon: Polygon<f64>,
     single: MultiPolygon<f64>,
     rect: Option<Rect<f64>>,
+    edge_rtree: Option<RTree<IndexedLine>>,
+}
+
+impl PreparedCatalogueAoiPolygon {
+    fn from_polygon(polygon: Polygon<f64>) -> Self {
+        let rect = polygon.bounding_rect();
+        let single = MultiPolygon(vec![polygon.clone()]);
+        let segment_count = polygon.exterior().0.len().saturating_sub(1)
+            + polygon
+                .interiors()
+                .iter()
+                .map(|ring| ring.0.len().saturating_sub(1))
+                .sum::<usize>();
+        let edge_rtree = if segment_count >= EDGE_RTREE_MIN_SEGMENTS {
+            let mut entries = Vec::with_capacity(segment_count);
+            for line in polygon
+                .exterior()
+                .lines()
+                .chain(polygon.interiors().iter().flat_map(|ring| ring.lines()))
+            {
+                let envelope = AABB::from_corners(
+                    [line.start.x.min(line.end.x), line.start.y.min(line.end.y)],
+                    [line.start.x.max(line.end.x), line.start.y.max(line.end.y)],
+                );
+                entries.push(IndexedLine { line, envelope });
+            }
+            Some(RTree::bulk_load(entries))
+        } else {
+            None
+        };
+        Self {
+            polygon,
+            single,
+            rect,
+            edge_rtree,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PreparedCatalogueAoi {
     polygons: Vec<PreparedCatalogueAoiPolygon>,
+    overall_rect: Option<Rect<f64>>,
+    polygon_rtree: Option<RTree<AoiPolyEnvelope>>,
     display_west: f64,
     display_east: f64,
+}
+
+fn rect_strictly_overlaps(a: &Rect<f64>, b: &Rect<f64>) -> bool {
+    !(b.max().x <= a.min().x
+        || b.min().x >= a.max().x
+        || b.max().y <= a.min().y
+        || b.min().y >= a.max().y)
+}
+
+fn rect_to_aabb(rect: &Rect<f64>) -> AABB<[f64; 2]> {
+    AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y])
 }
 
 impl PreparedCatalogueAoi {
@@ -69,28 +155,78 @@ impl PreparedCatalogueAoi {
                 (aoi.clone(), rect.min().x, rect.max().x)
             };
 
-        let polygons = aligned_aoi
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let polygons: Vec<PreparedCatalogueAoiPolygon> = aligned_aoi
             .0
             .into_iter()
             .map(|polygon| {
-                let rect = polygon.bounding_rect();
-                let single = MultiPolygon(vec![polygon.clone()]);
-                PreparedCatalogueAoiPolygon {
-                    polygon,
-                    single,
-                    rect,
+                let prepared = PreparedCatalogueAoiPolygon::from_polygon(polygon);
+                if let Some(rect) = prepared.rect {
+                    min_x = min_x.min(rect.min().x);
+                    min_y = min_y.min(rect.min().y);
+                    max_x = max_x.max(rect.max().x);
+                    max_y = max_y.max(rect.max().y);
                 }
+                prepared
             })
             .collect();
 
+        let overall_rect =
+            (min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+                .then(|| Rect::new(Coord { x: min_x, y: min_y }, Coord { x: max_x, y: max_y }));
+
+        let polygon_rtree = if polygons.len() >= 2 {
+            let entries: Vec<AoiPolyEnvelope> = polygons
+                .iter()
+                .enumerate()
+                .filter_map(|(index, poly)| {
+                    poly.rect.map(|rect| AoiPolyEnvelope {
+                        index,
+                        envelope: rect_to_aabb(&rect),
+                    })
+                })
+                .collect();
+            Some(RTree::bulk_load(entries))
+        } else {
+            None
+        };
+
         Some(Self {
             polygons,
+            overall_rect,
+            polygon_rtree,
             display_west,
             display_east,
         })
     }
 
+    /// Evaluates `intersects_footprint` across a slice of optional footprints,
+    /// using Rayon when `footprints.len() >= PARALLEL_FOOTPRINT_THRESHOLD` and
+    /// preserving the exact input ordering.
+    pub fn intersects_footprints_batch(
+        &self,
+        footprints: &[Option<&Map<String, Value>>],
+    ) -> Vec<bool> {
+        if footprints.len() >= PARALLEL_FOOTPRINT_THRESHOLD {
+            footprints
+                .par_iter()
+                .map(|fp| fp.is_some_and(|footprint| self.intersects_footprint(footprint)))
+                .collect()
+        } else {
+            footprints
+                .iter()
+                .map(|fp| fp.is_some_and(|footprint| self.intersects_footprint(footprint)))
+                .collect()
+        }
+    }
+
     pub fn intersects_footprint(&self, footprint_geojson: &Map<String, Value>) -> bool {
+        let Some(overall_rect) = self.overall_rect else {
+            return false;
+        };
         let Some(footprint) = validated_polygonal_geojson(footprint_geojson) else {
             return false;
         };
@@ -101,10 +237,37 @@ impl PreparedCatalogueAoi {
         ) else {
             return false;
         };
-        for aoi_poly in &self.polygons {
-            for fp_poly in aligned_footprint.as_slice() {
-                if polygon_pair_has_positive_overlap(aoi_poly, fp_poly) == Some(true) {
-                    return true;
+        for fp_poly in aligned_footprint.as_slice() {
+            let Some(fp_rect) = fp_poly.bounding_rect() else {
+                continue;
+            };
+            // O(1) overall AABB pre-rejection before touching any sub-polygon.
+            if !rect_strictly_overlaps(&overall_rect, &fp_rect) {
+                continue;
+            }
+            if let Some(rtree) = self.polygon_rtree.as_ref() {
+                let fp_aabb = rect_to_aabb(&fp_rect);
+                for entry in rtree.locate_in_envelope_intersecting(&fp_aabb) {
+                    let aoi_poly = &self.polygons[entry.index];
+                    if let Some(aoi_rect) = aoi_poly.rect {
+                        if !rect_strictly_overlaps(&aoi_rect, &fp_rect) {
+                            continue;
+                        }
+                    }
+                    if polygon_pair_has_positive_overlap(aoi_poly, fp_poly) == Some(true) {
+                        return true;
+                    }
+                }
+            } else {
+                for aoi_poly in &self.polygons {
+                    if let Some(aoi_rect) = aoi_poly.rect {
+                        if !rect_strictly_overlaps(&aoi_rect, &fp_rect) {
+                            continue;
+                        }
+                    }
+                    if polygon_pair_has_positive_overlap(aoi_poly, fp_poly) == Some(true) {
+                        return true;
+                    }
                 }
             }
         }
@@ -274,8 +437,20 @@ fn polygon_pair_has_positive_overlap(
     // 2. Both polygons are validated OGC simple polygons (positive area, no spikes), so every
     //    boundary vertex lies in the closure of its polygon's open interior. If any AOI vertex
     //    lies strictly inside `fp_poly` (`CoordPos::Inside`), open-interior overlap is > 0.
-    for ring in std::iter::once(aoi_poly.polygon.exterior()).chain(aoi_poly.polygon.interiors()) {
-        for &coord in &ring.0 {
+    //    When the AOI polygon has a segment R-tree, gather candidate edges once (O(log V + k)):
+    //    every vertex strictly inside `fp_rect` is `line.start` of an incident edge whose bbox
+    //    intersects `fp_rect`, so both vertex-in-footprint and boundary-crossing checks reuse
+    //    the same spatially pruned edge slice.
+    let fp_aabb = rect_to_aabb(&fp_rect);
+    let rtree_lines: Option<Vec<Line<f64>>> = aoi_poly.edge_rtree.as_ref().map(|rtree| {
+        rtree
+            .locate_in_envelope_intersecting(&fp_aabb)
+            .map(|entry| entry.line)
+            .collect()
+    });
+    if let Some(ref lines) = rtree_lines {
+        for line in lines {
+            let coord = line.start;
             if coord.x > fp_rect.min().x
                 && coord.x < fp_rect.max().x
                 && coord.y > fp_rect.min().y
@@ -283,6 +458,20 @@ fn polygon_pair_has_positive_overlap(
                 && fp_poly.coordinate_position(&coord) == CoordPos::Inside
             {
                 return Some(true);
+            }
+        }
+    } else {
+        for ring in std::iter::once(aoi_poly.polygon.exterior()).chain(aoi_poly.polygon.interiors())
+        {
+            for &coord in &ring.0 {
+                if coord.x > fp_rect.min().x
+                    && coord.x < fp_rect.max().x
+                    && coord.y > fp_rect.min().y
+                    && coord.y < fp_rect.max().y
+                    && fp_poly.coordinate_position(&coord) == CoordPos::Inside
+                {
+                    return Some(true);
+                }
             }
         }
     }
@@ -311,13 +500,19 @@ fn polygon_pair_has_positive_overlap(
         .collect();
     let mut candidate_aoi_lines: Vec<Line<f64>> = Vec::new();
     let mut boundaries_intersect = false;
-    for line in aoi_poly.polygon.exterior().lines().chain(
-        aoi_poly
-            .polygon
-            .interiors()
-            .iter()
-            .flat_map(|ring| ring.lines()),
-    ) {
+    let source_lines: Box<dyn Iterator<Item = Line<f64>> + '_> = match rtree_lines {
+        Some(lines) => Box::new(lines.into_iter()),
+        None => Box::new(
+            aoi_poly.polygon.exterior().lines().chain(
+                aoi_poly
+                    .polygon
+                    .interiors()
+                    .iter()
+                    .flat_map(|ring| ring.lines()),
+            ),
+        ),
+    };
+    for line in source_lines {
         let lx_min = line.start.x.min(line.end.x);
         let lx_max = line.start.x.max(line.end.x);
         let ly_min = line.start.y.min(line.end.y);
@@ -1085,5 +1280,117 @@ mod tests {
         assert!(!prepared_east.intersects_linestrings(&fault_disjoint_lat));
         assert!(!prepared_west.intersects_linestrings(&fault_disjoint_lat));
         assert!(!prepared_crossing.intersects_linestrings(&fault_disjoint_lat));
+    }
+
+    #[test]
+    fn benchmark_5000_vertex_multipolygon_aoi_by_2000_scenes_preserves_order_and_antimeridian() {
+        // 50 disjoint circular polygons × 100 vertices each = 5,000 boundary vertices.
+        let canonical = MultiPolygon(
+            (0..50_usize)
+                .map(|g| {
+                    let cx = 80.0 + ((g % 10) as f64) * 3.0;
+                    let cy = 22.0 + ((g / 10) as f64) * 3.0;
+                    let n = 100_usize;
+                    let mut coords = Vec::with_capacity(n + 1);
+                    for i in 0..n {
+                        let theta = (i as f64) * std::f64::consts::TAU / (n as f64);
+                        coords.push(Coord {
+                            x: cx + 0.45 * theta.cos(),
+                            y: cy + 0.45 * theta.sin(),
+                        });
+                    }
+                    coords.push(coords[0]);
+                    Polygon::new(geo::LineString::new(coords), Vec::new())
+                })
+                .collect(),
+        );
+        let prepared =
+            PreparedCatalogueAoi::new(&canonical).expect("prepared 5000-vertex MultiPolygon AOI");
+
+        let owned_scenes: Vec<Map<String, Value>> = (0..2_000_usize)
+            .map(|i| {
+                // Mix: ~60% strictly outside overall AABB, ~20% in gap between components,
+                // ~10% edge-straddling, ~10% directly inside a component.
+                let (lon, lat) = match i % 10 {
+                    0..=5 => (50.0 + ((i % 20) as f64), 10.0 + ((i % 10) as f64) * 0.5),
+                    6 | 7 => (
+                        81.5 + ((i % 9) as f64) * 3.0,
+                        23.5 + (((i / 9) % 4) as f64) * 3.0,
+                    ),
+                    8 => {
+                        let g = i % 50;
+                        let cx = 80.0 + ((g % 10) as f64) * 3.0;
+                        let cy = 22.0 + ((g / 10) as f64) * 3.0;
+                        (cx + 0.40, cy - 0.1)
+                    }
+                    _ => {
+                        let g = i % 50;
+                        let cx = 80.0 + ((g % 10) as f64) * 3.0;
+                        let cy = 22.0 + ((g / 10) as f64) * 3.0;
+                        (cx - 0.1, cy - 0.1)
+                    }
+                };
+                json!({
+                    "type": "Polygon",
+                    "coordinates": [[[lon, lat], [lon + 0.2, lat], [lon + 0.2, lat + 0.2], [lon, lat + 0.2], [lon, lat]]]
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            })
+            .collect();
+        let refs: Vec<Option<&Map<String, Value>>> = owned_scenes.iter().map(Some).collect();
+
+        let seq_started = std::time::Instant::now();
+        let seq_mask: Vec<bool> = refs
+            .iter()
+            .map(|fp| fp.is_some_and(|m| prepared.intersects_footprint(m)))
+            .collect();
+        let seq_elapsed = seq_started.elapsed();
+
+        let par_started = std::time::Instant::now();
+        let par_mask = prepared.intersects_footprints_batch(&refs);
+        let par_elapsed = par_started.elapsed();
+
+        assert_eq!(
+            par_mask, seq_mask,
+            "parallel batch mask must match sequential order exactly"
+        );
+        let hits = par_mask.iter().filter(|&&b| b).count();
+        assert_eq!(
+            hits, 400,
+            "expected 200 edge-straddling + 200 interior hits"
+        );
+        eprintln!(
+            "W1-D AOI benchmark (5,000 verts × 2,000 scenes): seq={:?}, par={:?}, hits={}",
+            seq_elapsed, par_elapsed, hits
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            par_elapsed.as_secs_f64() * 1000.0 < 8.0,
+            "release 5,000-vertex × 2,000-scene filter must be < 8ms, got {:?}",
+            par_elapsed
+        );
+
+        // Antimeridian footprint exactness check.
+        let cross_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[179.5, -18.0], [-179.5, -18.0], [-179.5, -17.0], [179.5, -17.0], [179.5, -18.0]]]
+        });
+        let cross_prepared = PreparedCatalogueAoi::from_geojson(cross_aoi.as_object().unwrap())
+            .expect("antimeridian AOI");
+        let cross_hit = json!({
+            "type": "Polygon",
+            "coordinates": [[[179.8, -17.8], [-179.8, -17.8], [-179.8, -17.2], [179.8, -17.2], [179.8, -17.8]]]
+        });
+        let cross_miss = json!({
+            "type": "Polygon",
+            "coordinates": [[[178.0, -17.8], [178.5, -17.8], [178.5, -17.2], [178.0, -17.2], [178.0, -17.8]]]
+        });
+        let cross_batch = cross_prepared.intersects_footprints_batch(&[
+            Some(cross_hit.as_object().unwrap()),
+            Some(cross_miss.as_object().unwrap()),
+        ]);
+        assert_eq!(cross_batch, vec![true, false]);
     }
 }
