@@ -3185,16 +3185,14 @@ impl Drop for ForceMacosDmgFallbackGuard {
 fn signed_manifest_enforcement_enabled(
     trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
 ) -> bool {
-    if crate::app_update_trust::has_active_trusted_keys(trusted_keys) {
-        return true;
-    }
+    let has_active = crate::app_update_trust::has_active_trusted_keys(trusted_keys);
     #[cfg(test)]
     {
-        REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
+        has_active || REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
     }
     #[cfg(not(test))]
     {
-        false
+        has_active
     }
 }
 
@@ -13730,12 +13728,12 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             "published_at": "2026-12-30T10:00:00Z",
             "assets": {
                 "windows_x64": {
-                    "name": format!("EOStage_0.1.5_x64-setup.exe"),
+                    "name": "EOStage_0.1.5_x64-setup.exe",
                     "size": 123456,
                     "sha256": valid_sha,
                 },
                 "macos_aarch64": {
-                    "name": format!("EOStage_0.1.5_aarch64.dmg"),
+                    "name": "EOStage_0.1.5_aarch64.dmg",
                     "size": 123456,
                     "sha256": valid_sha,
                 },
