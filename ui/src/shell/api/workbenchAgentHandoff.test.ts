@@ -3,9 +3,13 @@ import test from "node:test";
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
 import {
   clearScopedWorkbenchHandoffForSession,
+  computeBboxFromPolygonGeometry,
+  computeBboxUnionForSync,
   computeManualWorkbenchHandoffAvailability,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
+  inferSearchParamsFromSyncedScenes,
+  normalizeReverseSyncPolygonGeometry,
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentComposerTotalSceneCount,
@@ -222,4 +226,148 @@ test("reverse sync from draft handoff exports draft scenes and resourceId", () =
   assert.equal(resolved.syncedScenes.length, 2);
   assert.deepEqual(resolved.targetAoi, HEFEI_BBOX);
   assert.equal(resolved.targetLabel, "合肥市");
+  assert.equal(resolved.resolvedBatchTotalCount, 30);
+  assert.equal(resolved.resolvedBatchRevision, 0);
+  assert.equal(resolved.resolvedRowStates.size, 0);
+});
+
+test("reverse sync exports batch totalCount, revision, and rowStates from active session batch", () => {
+  const rowStates = new Map([
+    [
+      "scene-1",
+      {
+        item_id: "scene-1",
+        task_id: "task-1",
+        task_status: "running" as const,
+        item_status: "downloading" as const,
+        actions: ["pause" as const],
+      },
+    ],
+  ]);
+  const resolved = resolveAgentReverseSyncFromWorkspace({
+    sessionId: "sess-linzhi",
+    sessionWorkspace: {
+      workingAoi: { west: 93.1, south: 28.5, east: 96.4, north: 30.8, crs: "EPSG:4326" },
+      workingGeometry: {
+        type: "Polygon",
+        coordinates: [[[93.1, 28.5], [96.4, 28.5], [96.4, 30.8], [93.1, 30.8], [93.1, 28.5]]],
+      },
+      aoiLabel: "西藏自治区林芝市",
+      resourceId: "science.nisar.l.rslc.provisional.v1",
+      batchId: "batch-linzhi-1",
+      batches: [
+        {
+          batchId: "batch-linzhi-1",
+          resourceId: "science.nisar.l.rslc.provisional.v1",
+          revision: 4,
+          scenes: [makeScene(1), makeScene(2)],
+          rowStates,
+          totalCount: 18,
+        },
+      ],
+    },
+    draftWorkspace: { workingAoi: null, workingGeometry: null, aoiLabel: "" },
+    targetResourceId: "science.nisar.l.rslc.provisional.v1",
+    targetBatchId: "batch-linzhi-1",
+  });
+  assert.equal(resolved.resolvedBatchId, "batch-linzhi-1");
+  assert.equal(resolved.resolvedBatchRevision, 4);
+  assert.equal(resolved.resolvedBatchTotalCount, 18);
+  assert.equal(resolved.resolvedRowStates.get("scene-1")?.task_id, "task-1");
+  assert.equal(resolved.targetLabel, "西藏自治区林芝市");
+});
+
+test("normalizeReverseSyncPolygonGeometry unwraps Feature/FeatureCollection and falls back to bbox", () => {
+  const poly = {
+    type: "Polygon",
+    coordinates: [[[93, 28], [96, 28], [96, 30], [93, 30], [93, 28]]],
+  };
+  assert.deepEqual(normalizeReverseSyncPolygonGeometry(poly, null), poly);
+  assert.deepEqual(
+    normalizeReverseSyncPolygonGeometry({ type: "Feature", properties: {}, geometry: poly }, null),
+    poly
+  );
+  assert.deepEqual(
+    normalizeReverseSyncPolygonGeometry(
+      { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: poly }] },
+      null
+    ),
+    poly
+  );
+  const fromBbox = normalizeReverseSyncPolygonGeometry(null, {
+    west: 93,
+    south: 28,
+    east: 96,
+    north: 30,
+    crs: "EPSG:4326",
+  });
+  assert.equal(fromBbox?.type, "Polygon");
+  assert.equal((fromBbox?.coordinates as number[][][])[0].length, 5);
+  assert.equal(normalizeReverseSyncPolygonGeometry(null, null), null);
+});
+
+test("computeBboxUnionForSync combines AOI and valid scene bboxes cleanly", () => {
+  const union = computeBboxUnionForSync(
+    { west: 93.5, south: 28.5, east: 95.5, north: 30.0, crs: "EPSG:4326" },
+    [
+      { ...makeScene(1), footprint_bbox: { west: 92.8, south: 28.0, east: 94.9, north: 30.6, crs: "EPSG:4326" } },
+      { ...makeScene(2), footprint_bbox: null },
+    ]
+  );
+  assert.deepEqual(union, { west: 92.8, south: 28.0, east: 95.5, north: 30.6, crs: "EPSG:4326" });
+  assert.equal(computeBboxUnionForSync(null, []), null);
+});
+
+test("inferSearchParamsFromSyncedScenes extracts NISAR level and acquisition date window", () => {
+  const inferred = inferSearchParamsFromSyncedScenes("science.nisar.l.rslc.provisional.v1", [
+    { ...makeScene(1), product_type: "NISAR_L1_RSLC", acquisition_datetime: "2026-03-14T11:22:33Z" },
+    { ...makeScene(2), product_type: "RSLC", acquisition_datetime: "2026-01-05T08:00:00Z" },
+    { ...makeScene(3), product_type: "L1_RSLC", acquisition_datetime: "2026-04-20T09:15:00Z" },
+  ]);
+  assert.equal(inferred.nisarProductLevel, "RSLC");
+  assert.equal(inferred.productType, "RSLC");
+  assert.equal(inferred.startDate, "2026-01-05");
+  assert.equal(inferred.endDate, "2026-04-20");
+
+  const mixed = inferSearchParamsFromSyncedScenes("science.nisar.l.rslc.validated.v1", [
+    { ...makeScene(1), product_type: "RSLC", acquisition_datetime: "2026-01-05T00:00:00Z" },
+    { ...makeScene(2), product_type: "GCOV", acquisition_datetime: "2026-01-08T00:00:00Z" },
+  ]);
+  assert.equal(mixed.nisarProductLevel, null);
+  assert.equal(mixed.productType, null);
+  assert.equal(mixed.startDate, "2026-01-05");
+  assert.equal(mixed.endDate, "2026-01-08");
+});
+
+test("reverse sync from draft preserves draft sourceBatchId and computeBboxFromPolygonGeometry unwraps Feature/FeatureCollection", () => {
+  const draftScenes = [makeScene(1)];
+  const resolved = resolveAgentReverseSyncFromWorkspace({
+    sessionId: null,
+    sessionWorkspace: null,
+    draftWorkspace: {
+      workingAoi: null,
+      workingGeometry: {
+        type: "Feature",
+        properties: { name: "林芝市" },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[93.1, 28.5], [96.4, 28.5], [96.4, 30.8], [93.1, 30.8], [93.1, 28.5]]],
+        },
+      },
+      aoiLabel: "林芝市",
+      scenes: draftScenes,
+      batchTotalCount: 1,
+      resourceId: "science.sentinel-1.standard.v1",
+      sourceBatchId: "batch-draft-s1-77",
+    },
+  });
+  assert.equal(resolved.resolvedBatchId, "batch-draft-s1-77");
+  assert.deepEqual(computeBboxFromPolygonGeometry(resolved.targetGeo), {
+    west: 93.1,
+    south: 28.5,
+    east: 96.4,
+    north: 30.8,
+    crs: "EPSG:4326",
+  });
+  assert.equal(computeBboxFromPolygonGeometry(null), null);
 });

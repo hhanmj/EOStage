@@ -554,6 +554,7 @@ function syncExtraVectorLayers(
     } else {
       map.addSource(sourceId, { type: "geojson", data: data as never });
     }
+    const effectiveFillOpacity = layer.fillOpacity > 0 ? layer.fillOpacity * opacity : 0;
     if (!map.getLayer(fillId)) {
       map.addLayer(
         {
@@ -562,13 +563,14 @@ function syncExtraVectorLayers(
           source: sourceId,
           paint: {
             "fill-color": layer.fillColor,
-            "fill-opacity": layer.fillOpacity * opacity,
+            "fill-opacity": effectiveFillOpacity,
           },
         },
         anchor,
       );
     } else {
-      map.setPaintProperty(fillId, "fill-opacity", layer.fillOpacity * opacity);
+      map.setPaintProperty(fillId, "fill-color", layer.fillColor);
+      map.setPaintProperty(fillId, "fill-opacity", effectiveFillOpacity);
     }
     if (!map.getLayer(lineId)) {
       map.addLayer(
@@ -586,6 +588,8 @@ function syncExtraVectorLayers(
         anchor,
       );
     } else {
+      map.setPaintProperty(lineId, "line-color", layer.strokeColor);
+      map.setPaintProperty(lineId, "line-width", layer.lineWidth ?? 2);
       map.setPaintProperty(lineId, "line-opacity", opacity);
     }
   }
