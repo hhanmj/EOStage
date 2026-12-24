@@ -3684,3 +3684,148 @@ test("[P1-2] continuous 3D rotation updates compass needle via ref with zero ext
   }
   assert.equal(renderCount, settledRenders, "continuous 3D rotation must cause 0 extra WorkbenchMap renders");
 });
+
+test("hidden-to-visible sync transition resizes real-canvas map BEFORE fitBounds and defers while 0x0 so Linzhi focus is never dropped", async () => {
+  const globe = fakeRuntime();
+  const callOrder: string[] = [];
+  const origResize = globe.state.canvas;
+  let canvasWidth = 0;
+  let canvasHeight = 0;
+  Object.defineProperty(origResize, "width", { get: () => canvasWidth, configurable: true });
+  Object.defineProperty(origResize, "height", { get: () => canvasHeight, configurable: true });
+  Object.defineProperty(origResize, "clientWidth", { get: () => canvasWidth, configurable: true });
+  Object.defineProperty(origResize, "clientHeight", { get: () => canvasHeight, configurable: true });
+
+  const linzhiBbox: Bbox = { west: 92.15, south: 26.86, east: 98.89, north: 30.67, crs: "EPSG:4326" };
+  const ring: number[][] = [];
+  for (let i = 0; i < 2195; i += 1) {
+    const theta = (2 * Math.PI * i) / 2195;
+    ring.push([
+      95.52 + 3.37 * Math.cos(theta),
+      28.765 + 1.905 * Math.sin(theta),
+    ]);
+  }
+  ring.push([ring[0][0], ring[0][1]]);
+  const linzhiPoly = { type: "Polygon", coordinates: [ring] };
+
+  let containerW = 0;
+  let containerH = 0;
+  const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    get() { return containerW; },
+    configurable: true,
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    get() { return containerH; },
+    configurable: true,
+  });
+
+  try {
+    const view = render(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={false}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+      />
+    );
+    await waitFor(() => assert.ok(globe.state.map, "hidden map must mount"));
+    await act(async () => {});
+
+    // Instrument resize & fitBounds order on the real-canvas fake map.
+    const rawResize = globe.state.map.resize.bind(globe.state.map);
+    globe.state.map.resize = () => {
+      callOrder.push(`resize:${containerW}x${containerH}`);
+      canvasWidth = containerW;
+      canvasHeight = containerH;
+      rawResize();
+      globe.emit("resize");
+    };
+    const rawFitBounds = globe.state.map.fitBounds.bind(globe.state.map);
+    globe.state.map.fitBounds = (bounds: any, opts: any) => {
+      callOrder.push(`fit:${canvasWidth}x${canvasHeight}`);
+      return rawFitBounds(bounds, opts);
+    };
+
+    // Case 1: Become visible while layout is STILL 0x0 -> MUST defer without burning focus token!
+    const fitsBeforeVisible = globe.state.fits.length;
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={true}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+        focusBoundsRequest={{ bbox: linzhiBbox, nonce: 42 }}
+      />
+    );
+    await act(async () => {});
+    assert.equal(globe.state.fits.length, fitsBeforeVisible, "must NOT fire fitBounds while real canvas is still 0x0");
+
+    // Case 2: Layout settles to 1200x800 and map emits resize -> deferred Linzhi focus executes!
+    act(() => {
+      containerW = 1200;
+      containerH = 800;
+      globe.state.map.resize();
+    });
+    await waitFor(() => {
+      assert.ok(globe.state.fits.length > fitsBeforeVisible, "deferred Linzhi fitBounds must fire after resize to 1200x800");
+    });
+    assert.deepEqual(
+      globe.state.fits.at(-1)?.bounds,
+      [[linzhiBbox.west, linzhiBbox.south], [linzhiBbox.east, linzhiBbox.north]]
+    );
+    assert.equal(globe.state.fits.at(-1)?.options?.bearing, 0, "2D fit must stay north-up");
+    assert.equal(globe.state.fits.at(-1)?.options?.pitch, 0, "2D fit must keep pitch=0");
+    assert.ok(
+      callOrder[0]?.startsWith("resize:1200x800"),
+      `resize must run before fitBounds, got: ${callOrder.join(" -> ")}`
+    );
+    assert.ok(
+      callOrder.some((entry) => entry === "fit:1200x800"),
+      `fitBounds must compute against 1200x800 canvas, got: ${callOrder.join(" -> ")}`
+    );
+
+    // Case 3: Stale 400x300 hidden canvas transitioning straight to visible 1200x800 resizes synchronously BEFORE fitBounds!
+    callOrder.length = 0;
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={false}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+      />
+    );
+    await act(async () => {});
+    canvasWidth = 400;
+    canvasHeight = 300;
+    containerW = 1200;
+    containerH = 800;
+    const newBbox: Bbox = { west: 93.0, south: 27.5, east: 97.5, north: 30.2, crs: "EPSG:4326" };
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={true}
+        currentBbox={newBbox}
+        aoiGeometry={linzhiPoly}
+        focusBoundsRequest={{ bbox: newBbox, nonce: 99 }}
+      />
+    );
+    await waitFor(() => {
+      assert.deepEqual(globe.state.fits.at(-1)?.bounds, [[newBbox.west, newBbox.south], [newBbox.east, newBbox.north]]);
+    });
+    assert.equal(callOrder[0], "resize:1200x800", `expected synchronous resize before fitBounds, got: ${callOrder.join(" -> ")}`);
+    assert.equal(callOrder[1], "fit:1200x800", `expected fitBounds on resized 1200x800 canvas, got: ${callOrder.join(" -> ")}`);
+  } finally {
+    if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+    if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+  }
+});

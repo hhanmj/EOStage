@@ -9,7 +9,9 @@ import {
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
   inferSearchParamsFromSyncedScenes,
+  isNisarSceneRow,
   normalizeReverseSyncPolygonGeometry,
+  normalizeReverseSyncResourceId,
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentComposerTotalSceneCount,
@@ -370,4 +372,80 @@ test("reverse sync from draft preserves draft sourceBatchId and computeBboxFromP
     crs: "EPSG:4326",
   });
   assert.equal(computeBboxFromPolygonGeometry(null), null);
+});
+
+test("normalizeReverseSyncResourceId maps NISAR L/S variants, legacy aliases, and provider tokens to canonical workbench IDs", () => {
+  // L-band variants -> unified registered L-band ID
+  for (const raw of [
+    "science.nisar.l.rslc.provisional.v1",
+    "science.nisar.l.rslc.validated.v1",
+    "science.nisar.l.rslc.v1",
+    "sar.nisar.l.rslc.provisional.v1",
+    "sar.nisar.l.rslc.validated.v1",
+    "science.nisar.l.gcov.validated.v1",
+    "science.nisar.l.gslc.v1",
+    "science.nisar.l.gunw.provisional.v1",
+    "science.nisar.l.sme2.provisional.v1",
+  ]) {
+    assert.equal(
+      normalizeReverseSyncResourceId(raw),
+      "science.nisar.l.rslc.provisional.v1",
+      `expected ${raw} to normalize to registered NISAR L-band ID`
+    );
+  }
+
+  // S-band variants -> registered S-band ID
+  for (const raw of [
+    "science.nisar.s.ssar.rslc.v1",
+    "science.nisar.s.ssar.gslc.v1",
+    "science.nisar.s.rslc.provisional.v1",
+    "sar.nisar.s.ssar.rslc.v1",
+    "sar.nisar.s.rslc.provisional.v1",
+  ]) {
+    assert.equal(
+      normalizeReverseSyncResourceId(raw),
+      "science.nisar.s.ssar.rslc.v1",
+      `expected ${raw} to normalize to registered NISAR S-band ID`
+    );
+  }
+
+  // Companion DEM / orbit resources must NOT be collapsed into SAR search sources
+  assert.equal(normalizeReverseSyncResourceId("dem.nisar-dem.v1"), "dem.nisar-dem.v1");
+  assert.equal(normalizeReverseSyncResourceId("orbit.nisar.oe.v1"), "orbit.nisar.oe.v1");
+
+  // Legacy aliases
+  assert.equal(normalizeReverseSyncResourceId("sar.sentinel1.slc.v1"), "science.sentinel-1.standard.v1");
+  assert.equal(normalizeReverseSyncResourceId("optical.copernicus.s2.sr.v1"), "science.sentinel-2.l2a.v1");
+  assert.equal(normalizeReverseSyncResourceId("optical.sentinel2.l1c.v1"), "science.sentinel-2.l1c.v1");
+  assert.equal(normalizeReverseSyncResourceId("optical.landsat.c2-l2.v1"), "science.landsat.c2-l2.v1");
+  assert.equal(normalizeReverseSyncResourceId("science.hls.l30.v1"), "science.hls.l30.v2");
+  assert.equal(normalizeReverseSyncResourceId("science.hls.s30.v1"), "science.hls.s30.v2");
+  assert.equal(normalizeReverseSyncResourceId("dem.copernicus.glo30.v1"), "dem.cop30.v1");
+  assert.equal(normalizeReverseSyncResourceId("dem.copernicus.glo90.v1"), "dem.cop90.v1");
+
+  // Raw provider-only token or null falls back to scene inspection
+  const nisarLScene = makeScene(1, {
+    scene_id: "NISAR_L1_PR_RSLC_001_LINZHI",
+    platform: "NISAR",
+    native_metadata: { logical_dataset: "sar.nisar.l.rslc.provisional.v1" },
+  });
+  const nisarSScene = makeScene(2, {
+    scene_id: "NISAR_S1_PR_RSLC_001_DELHI",
+    platform: "NISAR-S",
+    native_metadata: { logical_dataset: "sar.nisar.s.ssar.rslc.v1" },
+  });
+  const s1Scene = makeScene(3, {
+    scene_id: "S1A_IW_SLC__1SDV_20260101T000000_20260101T000027_000001",
+    platform: "Sentinel-1A",
+  });
+  assert.equal(normalizeReverseSyncResourceId("asf.catalog", [nisarLScene]), "science.nisar.l.rslc.provisional.v1");
+  assert.equal(normalizeReverseSyncResourceId(null, [nisarLScene]), "science.nisar.l.rslc.provisional.v1");
+  assert.equal(normalizeReverseSyncResourceId("bhoonidhi", [nisarSScene]), "science.nisar.s.ssar.rslc.v1");
+  assert.equal(normalizeReverseSyncResourceId("asf.catalog", [s1Scene]), "science.sentinel-1.standard.v1");
+  assert.equal(normalizeReverseSyncResourceId(null, []), null);
+
+  assert.equal(isNisarSceneRow(nisarLScene), true);
+  assert.equal(isNisarSceneRow(nisarSScene), true);
+  assert.equal(isNisarSceneRow(s1Scene), false);
+  assert.equal(isNisarSceneRow(null), false);
 });

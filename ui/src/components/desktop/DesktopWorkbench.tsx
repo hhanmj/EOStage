@@ -46,6 +46,7 @@ import {
 } from "@/lib/waybackClient";
 
 import { DesktopActivityRail, SHELL_FONT_SIZES, MIN_SHELL_FONT_SIZE, MAX_SHELL_FONT_SIZE, DEFAULT_SHELL_FONT_SIZE } from "./DesktopActivityRail";
+import { notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
 import {
   SEARCH_FILTER_SCHEMA_CATALOG,
   initialSearchFilterDraft,
@@ -187,6 +188,7 @@ import {
   dismissScopedWorkbenchHandoff,
   inferSearchParamsFromSyncedScenes,
   normalizeReverseSyncPolygonGeometry,
+  normalizeReverseSyncResourceId,
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentReverseSyncFromWorkspace,
@@ -1740,14 +1742,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [activeResourceId]);
   useEffect(() => {
     if (availableSources.length === 0) return;
-    const exists =
-      availableSources.some((s) => s.resource_id === activeResourceId) ||
-      Boolean(CATALOG_METADATA_REGISTRY[activeResourceId]) ||
-      Boolean(DEM_RESOURCE_ID_TO_CODE[activeResourceId]);
-    if (!exists) {
-      setActiveResourceId("science.sentinel-1.standard.v1");
-      setSensor("science.sentinel-1.standard.v1");
+    const isRegistered = (id: string) =>
+      availableSources.some((s) => s.resource_id === id) ||
+      Boolean(CATALOG_METADATA_REGISTRY[id]) ||
+      Boolean(DEM_RESOURCE_ID_TO_CODE[id]);
+    if (isRegistered(activeResourceId)) return;
+    const normalized = normalizeReverseSyncResourceId(activeResourceId, []);
+    const fallbackId =
+      normalized && (isRegistered(normalized) || isNisarLogicalResourceId(normalized))
+        ? normalized
+        : "science.sentinel-1.standard.v1";
+    if (fallbackId === activeResourceId) return;
+    activeResourceIdRef.current = fallbackId;
+    setActiveResourceId(fallbackId);
+    setSensor(fallbackId);
+    if (fallbackId === "science.sentinel-1.standard.v1") {
       setProductType("SLC");
+      setScientificMode("sar");
+    } else if (isNisarLogicalResourceId(fallbackId)) {
       setScientificMode("sar");
     }
   }, [availableSources, activeResourceId]);
@@ -13452,10 +13464,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       // 1. Switch dataset & scientific mode BEFORE loading scenes so results bind to the right source.
       //    Always reset spatially-coupled filters and unpinned overlays even on same-datasource sync.
       const prevResourceId = activeResourceIdRef.current;
-      const nextResourceId =
-        resolvedResourceId && resolvedResourceId.trim()
-          ? resolvedResourceId.trim()
-          : prevResourceId;
+      const normalizedResolvedResourceId = normalizeReverseSyncResourceId(
+        resolvedResourceId,
+        syncedScenes
+      );
+      const nextResourceId = normalizedResolvedResourceId ?? prevResourceId;
       clearUnpinnedGeeMapLayers();
       setGeodataRasterOverlay(null);
       lastCompletedGeodataSearchRef.current = null;
@@ -13734,6 +13747,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
 
       navigate("workbench");
+      notifyMapResizeSettledNextFrame();
       emitTopToast({
         tone: "success",
         text:

@@ -544,8 +544,191 @@ const NISAR_PRODUCT_LEVEL_TOKENS = new Set([
   "GCOV",
   "GUNW",
   "GOFF",
+  "RIFG",
+  "RUNW",
+  "ROFF",
   "SME2",
 ]);
+
+const WORKBENCH_LEGACY_RESOURCE_ALIASES: Readonly<Record<string, string>> = {
+  "sar.sentinel1.slc.v1": "science.sentinel-1.standard.v1",
+  "optical.copernicus.s2.sr.v1": "science.sentinel-2.l2a.v1",
+  "optical.sentinel2.l2a.v1": "science.sentinel-2.l2a.v1",
+  "optical.sentinel2.l1c.v1": "science.sentinel-2.l1c.v1",
+  "optical.landsat.c2-l2.v1": "science.landsat.c2-l2.v1",
+  "science.hls.l30.v1": "science.hls.l30.v2",
+  "science.hls.s30.v1": "science.hls.s30.v2",
+  "science.alos.palsar.l1.0-1.5.v1": "science.alos.palsar.v1",
+  "dem.copernicus.glo30.v1": "dem.cop30.v1",
+  "dem.copernicus.glo90.v1": "dem.cop90.v1",
+};
+
+const RAW_PROVIDER_ONLY_TOKENS = new Set([
+  "asf.catalog",
+  "asf.nasa.earthdata",
+  "bhoonidhi",
+  "isro.nrsc.bhoonidhi",
+  "mpc.stac",
+  "planetary-computer",
+  "usgs.eros.m2m",
+  "cdse.copernicus",
+  "google.earth-engine",
+]);
+
+function normalizeNisarResourceTokenToWorkbenchId(raw: string): string | null {
+  const lower = raw.trim().toLowerCase();
+  if (!lower.startsWith("science.nisar.") && !lower.startsWith("sar.nisar.")) {
+    return null;
+  }
+  if (lower.includes(".s.") || lower.includes(".ssar.")) {
+    return "science.nisar.s.ssar.rslc.v1";
+  }
+  return "science.nisar.l.rslc.provisional.v1";
+}
+
+function sceneMetadataString(scene: SceneRow, key: string): string {
+  const meta = scene.native_metadata as Record<string, unknown> | null | undefined;
+  if (meta && typeof meta === "object" && typeof meta[key] === "string") {
+    return (meta[key] as string).trim();
+  }
+  const props =
+    meta && typeof meta === "object" && meta.properties && typeof meta.properties === "object"
+      ? (meta.properties as Record<string, unknown>)
+      : null;
+  if (props && typeof props[key] === "string") {
+    return (props[key] as string).trim();
+  }
+  return "";
+}
+
+/**
+ * Returns true when a SceneRow represents a NASA/ISRO NISAR product (L-band or S-band),
+ * regardless of whether the owning workbench resource ID has settled yet.
+ */
+export function isNisarSceneRow(scene: SceneRow | null | undefined): boolean {
+  if (!scene) return false;
+  const sarDataset =
+    typeof scene.sar_product?.dataset === "string"
+      ? scene.sar_product.dataset.trim().toLowerCase()
+      : "";
+  if (sarDataset.startsWith("sar.nisar.") || sarDataset.startsWith("science.nisar.")) {
+    return true;
+  }
+  const logical = sceneMetadataString(scene, "logical_dataset").toLowerCase();
+  if (logical.startsWith("sar.nisar.") || logical.startsWith("science.nisar.")) {
+    return true;
+  }
+  const dataset = sceneMetadataString(scene, "dataset").toLowerCase();
+  if (dataset.startsWith("sar.nisar.") || dataset.startsWith("science.nisar.")) {
+    return true;
+  }
+  const rawDataset =
+    typeof (scene as unknown as Record<string, unknown>).dataset === "string"
+      ? String((scene as unknown as Record<string, unknown>).dataset).trim().toLowerCase()
+      : "";
+  if (rawDataset.startsWith("sar.nisar.") || rawDataset.startsWith("science.nisar.")) {
+    return true;
+  }
+  const collectionShortName = (
+    sceneMetadataString(scene, "collection_short_name") ||
+    sceneMetadataString(scene, "short_name")
+  ).toUpperCase();
+  if (collectionShortName.startsWith("NISAR_") || collectionShortName.includes("NISAR")) {
+    return true;
+  }
+  const platform = (scene.platform || "").trim().toUpperCase();
+  if (platform.includes("NISAR")) return true;
+  const idUpper = [scene.scene_id || "", scene.file_name || "", scene.product_key || ""]
+    .join(" ")
+    .toUpperCase();
+  return /\bNISAR_[LS]\d?_/.test(idUpper) || /\bNISAR_S_/.test(idUpper);
+}
+
+function inferWorkbenchResourceIdFromScenes(scenes: readonly SceneRow[]): string | null {
+  for (const s of scenes) {
+    const sarDataset =
+      typeof s.sar_product?.dataset === "string" ? s.sar_product.dataset.trim() : "";
+    const logicalDataset = sceneMetadataString(s, "logical_dataset") || sceneMetadataString(s, "dataset");
+    const explicitNisar =
+      normalizeNisarResourceTokenToWorkbenchId(sarDataset) ??
+      normalizeNisarResourceTokenToWorkbenchId(logicalDataset);
+    if (explicitNisar) return explicitNisar;
+
+    const combinedUpper = [
+      s.scene_id || "",
+      s.product_key || "",
+      s.file_name || "",
+      s.platform || "",
+      logicalDataset,
+      sceneMetadataString(s, "collection_short_name"),
+      sceneMetadataString(s, "short_name"),
+    ]
+      .join(" ")
+      .toUpperCase();
+    if (combinedUpper.includes("NISAR_S_") || (combinedUpper.includes("NISAR") && combinedUpper.includes("SSAR"))) {
+      return "science.nisar.s.ssar.rslc.v1";
+    }
+    if (isNisarSceneRow(s)) {
+      return "science.nisar.l.rslc.provisional.v1";
+    }
+    if (combinedUpper.includes("SENTINEL-2-L1C") || /\bS2[ABC]_MSIL1C_/.test(combinedUpper)) {
+      return "science.sentinel-2.l1c.v1";
+    }
+    if (combinedUpper.includes("SENTINEL-2-L2A") || /\bS2[ABC]_MSIL2A_/.test(combinedUpper)) {
+      return "science.sentinel-2.l2a.v1";
+    }
+    if (combinedUpper.includes("LANDSAT-C2-L2") || /\bL[CETM]0[45789]_L2/.test(combinedUpper)) {
+      return "science.landsat.c2-l2.v1";
+    }
+    if (combinedUpper.includes("ALOS2") || combinedUpper.includes("PALSAR-2")) {
+      return "science.alos-2.palsar-2.scansar-l1.1.v1";
+    }
+    if (combinedUpper.includes("ALPSRP") || combinedUpper.includes("ALOS PALSAR")) {
+      return "science.alos.palsar.v1";
+    }
+    if (combinedUpper.includes("OPERA_L2_RTC")) {
+      return "science.opera.rtc-s1.v1";
+    }
+    if (combinedUpper.includes("OPERA_L")) {
+      return "science.opera.disp-s1.v1";
+    }
+    if (combinedUpper.includes("S1-GUNW")) {
+      return "science.aria.s1-gunw.v1";
+    }
+    if (combinedUpper.includes("MPC_S1_RTC") || combinedUpper.includes("SENTINEL-1-RTC")) {
+      return "science.mpc.sentinel-1-rtc.v1";
+    }
+    if (/\bS1_.*_BURST\b/.test(combinedUpper) || combinedUpper.includes("SLC-BURST")) {
+      return "science.sentinel-1.slc-burst.v1";
+    }
+    if (/\bS1[ABCD]_(IW|EW|SM)_/.test(combinedUpper) || combinedUpper.includes("SENTINEL-1")) {
+      return "science.sentinel-1.standard.v1";
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes an Agent-emitted resource ID (e.g. `science.nisar.l.rslc.validated.v1`,
+ * `science.nisar.l.rslc.v1`, `sar.nisar.l.rslc.provisional.v1`, `sar.nisar.s.ssar.rslc.v1`,
+ * legacy aliases, or raw provider-only tokens) to the Map Workbench's canonical registered
+ * resource ID so syncing never triggers an unregistered-ID fallback to Sentinel-1.
+ */
+export function normalizeReverseSyncResourceId(
+  resourceId: string | null | undefined,
+  scenes: readonly SceneRow[] = []
+): string | null {
+  const trimmed = typeof resourceId === "string" ? resourceId.trim() : "";
+  const lower = trimmed.toLowerCase();
+  if (trimmed && !RAW_PROVIDER_ONLY_TOKENS.has(lower)) {
+    const nisarCanonical = normalizeNisarResourceTokenToWorkbenchId(trimmed);
+    if (nisarCanonical) return nisarCanonical;
+    const alias = WORKBENCH_LEGACY_RESOURCE_ALIASES[lower];
+    if (alias) return alias;
+    return trimmed;
+  }
+  return inferWorkbenchResourceIdFromScenes(scenes);
+}
 
 function extractNisarLevelFromProductType(raw: string | null | undefined): string | null {
   if (!raw) return null;

@@ -961,6 +961,9 @@ export function WorkbenchGlobeMap({
   const activePmTilesSigRef = useRef("");
   const lastFitSigRef = useRef("");
   const lastFocusSeqRef = useRef(-1);
+  const prevVisibleRef = useRef(isVisible);
+  const pendingResizeFocusRef = useRef(false);
+  const [resizeFocusTick, setResizeFocusTick] = useState(0);
   const pendingZoomTargetRef = useRef<number | null>(null);
   const pendingDblClickFocusTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
   const cleanupListenersRef = useRef<(() => void) | null>(null);
@@ -1675,10 +1678,16 @@ export function WorkbenchGlobeMap({
         }
       };
 
+      const onMapResize = () => {
+        if (!pendingResizeFocusRef.current) return;
+        pendingResizeFocusRef.current = false;
+        setResizeFocusTick((tick) => tick + 1);
+      };
       map.on("move", onMoveOrZoom as never);
       map.on("zoom", onMoveOrZoom as never);
       map.on("rotate", onMoveOrZoom as never);
       map.on("pitch", onMoveOrZoom as never);
+      map.on("resize", onMapResize as never);
       map.on("zoomend", resetButtonZoom);
       map.on("moveend", resetButtonZoom);
       map.on("zoomstart", resetButtonZoom);
@@ -1712,6 +1721,7 @@ export function WorkbenchGlobeMap({
         map.off?.("zoom", onMoveOrZoom as never);
         map.off?.("rotate", onMoveOrZoom as never);
         map.off?.("pitch", onMoveOrZoom as never);
+        map.off?.("resize", onMapResize as never);
         map.off?.("zoomend", resetButtonZoom);
         map.off?.("moveend", resetButtonZoom);
         map.off?.("zoomstart", resetButtonZoom);
@@ -1922,24 +1932,67 @@ export function WorkbenchGlobeMap({
   // hidden mounted views like ManualWorkbench do not consume a focus token at width=0).
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReadyRef.current || !isVisible) return;
+    if (!isVisible) {
+      prevVisibleRef.current = false;
+      return;
+    }
+    if (!map || !styleReadyRef.current) return;
+    const becameVisible = !prevVisibleRef.current;
     const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
-    if (focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox)) {
+    const hasPendingFocus = Boolean(
+      focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox),
+    );
+    const fitSig = validBbox(fitBbox) ? bboxSignature(fitBbox) : "";
+    const hasPendingFit = Boolean(
+      fitSig && fitSig !== lastFitSigRef.current && !(drawActiveRef.current && drawModeRef.current === "edit"),
+    );
+    if (!hasPendingFocus && !hasPendingFit) {
+      prevVisibleRef.current = true;
+      return;
+    }
+
+    // Ensure a map pre-mounted inside a hidden container (`display: none`) is resized to its
+    // real viewport BEFORE computing `fitBounds` — otherwise MapLibre uses stale 400x300 or
+    // 0x0 dimensions and either fits at the wrong zoom or silently drops the fit.
+    const container = map.getContainer?.();
+    const rect = container?.getBoundingClientRect?.();
+    const rectW = Math.round(container?.clientWidth || rect?.width || 0);
+    const rectH = Math.round(container?.clientHeight || rect?.height || 0);
+    const canvas = map.getCanvas?.() as
+      | (HTMLCanvasElement & { width?: number; height?: number; clientWidth?: number; clientHeight?: number })
+      | undefined;
+    const hasRealCanvas = typeof canvas?.width === "number";
+    const padW = FOCUS_FIT_PADDING.left + FOCUS_FIT_PADDING.right;
+    const padH = FOCUS_FIT_PADDING.top + FOCUS_FIT_PADDING.bottom;
+    if (hasRealCanvas && (rectW <= padW || rectH <= padH)) {
+      pendingResizeFocusRef.current = true;
+      return;
+    }
+    if (rectW > 0 && rectH > 0 && typeof map.resize === "function") {
+      const canvasCssW = parseFloat(canvas?.style?.width || "") || canvas?.clientWidth || 0;
+      const canvasCssH = parseFloat(canvas?.style?.height || "") || canvas?.clientHeight || 0;
+      if (
+        becameVisible ||
+        (hasRealCanvas && (canvasCssW === 0 || canvasCssH === 0 || Math.abs(canvasCssW - rectW) > 2 || Math.abs(canvasCssH - rectH) > 2))
+      ) {
+        pendingResizeFocusRef.current = false;
+        map.resize();
+      }
+    }
+    prevVisibleRef.current = true;
+    pendingResizeFocusRef.current = false;
+
+    if (hasPendingFocus && focusBoundsRequest) {
       lastFocusSeqRef.current = focusToken;
       if (validBbox(fitBbox)) lastFitSigRef.current = bboxSignature(fitBbox);
       applyCameraFocus(map, focusBoundsRequest.bbox);
       return;
     }
-    if (validBbox(fitBbox)) {
-      const sig = bboxSignature(fitBbox);
-      if (sig !== lastFitSigRef.current) {
-        lastFitSigRef.current = sig;
-        if (!(drawActiveRef.current && drawModeRef.current === "edit")) {
-          applyCameraFocus(map, fitBbox);
-        }
-      }
+    if (hasPendingFit && validBbox(fitBbox)) {
+      lastFitSigRef.current = fitSig;
+      applyCameraFocus(map, fitBbox);
     }
-  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, applyCameraFocus]);
+  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, resizeFocusTick, applyCameraFocus]);
 
   return (
     <SharedMapLibreView

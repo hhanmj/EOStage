@@ -1383,3 +1383,313 @@ test("Codex P2: AOI-only sync suppresses stale SourceView auto-rehydration acros
     "Stale Honghe batch must NOT rehydrate after Downloads -> Workbench round-trip"
   );
 });
+
+function buildLargePolygon(bbox: Bbox, vertices: number): Record<string, unknown> {
+  const cx = (bbox.west + bbox.east) / 2;
+  const cy = (bbox.south + bbox.north) / 2;
+  const rx = (bbox.east - bbox.west) / 2;
+  const ry = (bbox.north - bbox.south) / 2;
+  const ring: number[][] = [];
+  for (let i = 0; i < vertices - 1; i += 1) {
+    const theta = (2 * Math.PI * i) / (vertices - 1);
+    ring.push([
+      Number((cx + rx * Math.cos(theta)).toFixed(6)),
+      Number((cy + ry * Math.sin(theta)).toFixed(6)),
+    ]);
+  }
+  ring.push([ring[0][0], ring[0][1]]);
+  return { type: "Polygon", coordinates: [ring] };
+}
+
+for (const variant of [
+  {
+    name: "NISAR L-band variant science.nisar.l.rslc.v1 (2196-vertex Linzhi polygon)",
+    agentResourceId: "science.nisar.l.rslc.v1",
+    expectedResourceId: "science.nisar.l.rslc.provisional.v1",
+    expectedLabelFragment: "NISAR L",
+    sceneDataset: "sar.nisar.l.rslc.provisional.v1",
+    sceneIdPrefix: "NISAR_L1_PR_RSLC_LINZHI",
+    platform: "NISAR",
+  },
+  {
+    name: "NISAR L-band backend ID sar.nisar.l.rslc.provisional.v1 (2196-vertex Linzhi polygon)",
+    agentResourceId: "sar.nisar.l.rslc.provisional.v1",
+    expectedResourceId: "science.nisar.l.rslc.provisional.v1",
+    expectedLabelFragment: "NISAR L",
+    sceneDataset: "sar.nisar.l.rslc.provisional.v1",
+    sceneIdPrefix: "NISAR_L1_PR_RSLC_VAL",
+    platform: "NISAR",
+  },
+  {
+    name: "NISAR S-band backend ID sar.nisar.s.ssar.rslc.v1",
+    agentResourceId: "sar.nisar.s.ssar.rslc.v1",
+    expectedResourceId: "science.nisar.s.ssar.rslc.v1",
+    expectedLabelFragment: "NISAR S",
+    sceneDataset: "sar.nisar.s.ssar.rslc.v1",
+    sceneIdPrefix: "NISAR_S1_PR_RSLC_DELHI",
+    platform: "NISAR-S",
+  },
+]) {
+  test(`Reverse sync with ${variant.name} stays on NISAR with zero Sentinel-1 or POEORB contamination`, async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+    setCurrentLocale("zh-CN");
+    clearAgentSessionWorkspaceCache();
+    const persistedAois: Array<{ display_name: string; source_kind: string; geometry: any }> = [];
+    const linzhi2196 = buildLargePolygon(LINZHI_BBOX, 2196);
+    const variantScenes: SceneRow[] = [0, 1].map((idx) => ({
+      scene_id: `${variant.sceneIdPrefix}_${idx}`,
+      product_key: `${variant.sceneIdPrefix}_${idx}.h5`,
+      provider: "asf",
+      platform: variant.platform,
+      product_type: "RSLC",
+      acquisition_datetime: `2026-02-0${idx + 1}T11:30:00Z`,
+      relative_orbit: 42,
+      frame: 10 + idx,
+      orbit_direction: "ASCENDING",
+      file_name: `${variant.sceneIdPrefix}_${idx}.h5`,
+      file_size_remote: 18_000_000_000,
+      download_url: `https://datapool.asf.alaska.edu/NISAR/${variant.sceneIdPrefix}_${idx}.h5`,
+      footprint_bbox: { west: 93.3 + idx * 0.2, south: 28.7, east: 95.3 + idx * 0.2, north: 30.2, crs: "EPSG:4326" },
+      footprint_geojson: {
+        type: "Polygon",
+        coordinates: [[[93.3 + idx * 0.2, 28.7], [95.3 + idx * 0.2, 28.7], [95.3 + idx * 0.2, 30.2], [93.3 + idx * 0.2, 30.2], [93.3 + idx * 0.2, 28.7]]],
+      },
+      native_metadata: { logical_dataset: variant.sceneDataset },
+    }));
+
+    const s1Source: SourceDescriptor = {
+      resource_id: "science.sentinel-1.standard.v1",
+      group_id: "sentinel-1",
+      display_name_zh: "Sentinel-1 SAR",
+      family: "sar",
+      search_mode: "sar",
+      filter_schema_id: null,
+      filter_schema_revision: null,
+      result_cap: 300,
+      accounts: ["earthdata"],
+      network_default: "direct",
+      availability: "available",
+      availability_reason_zh: null,
+    };
+    const nisarLSource: SourceDescriptor = {
+      ...s1Source,
+      resource_id: "science.nisar.l.rslc.provisional.v1",
+      group_id: "nisar",
+      display_name_zh: "NISAR L 波段 SAR",
+    };
+    const nisarSSource: SourceDescriptor = {
+      ...s1Source,
+      resource_id: "science.nisar.s.ssar.rslc.v1",
+      group_id: "nisar",
+      display_name_zh: "NISAR S 波段 SAR",
+      accounts: ["bhoonidhi"],
+    };
+
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      agent: createAgentBridgeForSync(),
+      application: {
+        ...base.application,
+        getWorkingAoi: async () => ({
+          state: "working",
+          source_kind: "administrative_boundary",
+          geometry: HONGHE_POLYGON,
+          bbox: [HONGHE_BBOX.west, HONGHE_BBOX.south, HONGHE_BBOX.east, HONGHE_BBOX.north],
+          crs: "EPSG:4326",
+          display_name: "云南省 / 红河哈尼族彝族自治州 / 红河县",
+        }),
+        setWorkingAoi: async (req: any) => {
+          persistedAois.push({
+            display_name: req.display_name,
+            source_kind: req.source_kind,
+            geometry: req.geometry,
+          });
+          return {
+            state: "working",
+            source_kind: req.source_kind,
+            geometry: req.geometry,
+            bbox: req.bbox,
+            crs: req.crs,
+            display_name: req.display_name,
+          };
+        },
+        unified: {
+          ...base.application.unified,
+          listSources: async () => [s1Source, nisarLSource, nisarSSource],
+          sourceViews: async () => [],
+          batchPage: async (requestedBatchId, requestedRevision, page, pageSize) => ({
+            batch_id: requestedBatchId,
+            revision: requestedRevision,
+            page,
+            page_size: pageSize,
+            total_count: variantScenes.length,
+            items: [],
+            rows: [],
+          }),
+        },
+      },
+    });
+
+    await setAgentSessionWorkspaceState("sess-linzhi-nisar", {
+      workingAoi: LINZHI_BBOX,
+      workingGeometry: linzhi2196,
+      aoiLabel: "西藏自治区林芝市",
+      resourceId: variant.agentResourceId,
+      batchId: `batch-${variant.expectedResourceId}`,
+      scenes: variantScenes,
+      batchTotalCount: variantScenes.length,
+      batches: [
+        {
+          batchId: `batch-${variant.expectedResourceId}`,
+          resourceId: variant.agentResourceId,
+          revision: 1,
+          scenes: variantScenes,
+          rowStates: new Map(),
+          totalCount: variantScenes.length,
+          updatedAtMs: Date.now(),
+        },
+      ],
+    });
+
+    window.location.hash = "#/agent";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>
+    );
+
+    fireEvent.click(await waitFor(() => view.getByText(/检索林芝可用 NISAR 数据/)));
+    await waitFor(() => {
+      const pill = view.queryByTestId("agent-context-batch-pill");
+      if (pill) fireEvent.click(pill);
+      assert.ok(view.queryByTestId("btn-sync-agent-to-workbench") !== null);
+    });
+    fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
+
+    // Wait for Workbench to mount, settle availableSources validation effect, and render synced scenes.
+    await waitFor(() => {
+      const wb = view.getByTestId("manual-workbench");
+      assert.ok((wb.textContent || "").includes(`${variant.sceneIdPrefix}_0`));
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const wb = view.getByTestId("manual-workbench");
+    const wbText = wb.textContent || "";
+    const sourceSelect = wb.querySelector(
+      `select:has(option[value="${variant.expectedResourceId}"])`
+    ) as HTMLSelectElement | null;
+    assert.ok(sourceSelect !== null, `Expected dataset selector with ${variant.expectedResourceId}`);
+    assert.equal(
+      sourceSelect.value,
+      variant.expectedResourceId,
+      `activeResourceId must normalize ${variant.agentResourceId} -> ${variant.expectedResourceId} and NEVER fall back to Sentinel-1`
+    );
+
+    // Breadcrumb / topbar must show NISAR, never Sentinel-1
+    const breadcrumb = view.queryByTestId("desktop-titlebar-context")?.textContent || "";
+    assert.equal(
+      breadcrumb.includes("Sentinel-1"),
+      false,
+      `Titlebar breadcrumb must NOT show Sentinel-1, got: ${breadcrumb}`
+    );
+    assert.ok(
+      breadcrumb.includes(variant.expectedLabelFragment) || wbText.includes(variant.expectedLabelFragment),
+      `Expected ${variant.expectedLabelFragment} in breadcrumb or workbench`
+    );
+
+    // Zero POEORB orbit badges on scene cards and zero POEORB footer button
+    assert.equal(
+      wbText.includes("POEORB"),
+      false,
+      `Synced NISAR workbench must contain ZERO POEORB references, got snippet: ${wbText.slice(0, 600)}`
+    );
+    assert.equal(
+      wbText.includes("尚未发布"),
+      false,
+      "Synced NISAR scene cards must NOT show Sentinel-1 orbit pending badge"
+    );
+    assert.equal(
+      wbText.includes("精密轨道"),
+      false,
+      "Synced NISAR footer must NOT show 配套：精密轨道"
+    );
+    assert.ok(
+      persistedAois.some((a) => a.geometry?.type === "Polygon" && a.display_name === "西藏自治区林芝市"),
+      "2196-vertex Linzhi polygon AOI must persist on reverse sync"
+    );
+  });
+}
+
+test("ManualWorkbench suppresses Sentinel-1 POEORB badges/footer when NISAR scenes render even under transient Sentinel-1 resourceId", async () => {
+  const { ManualWorkbench } = await import("../ManualWorkbench");
+  const view = render(
+    <I18nProvider>
+      <ManualWorkbench
+        isVisible={true}
+        scientificMode="sar"
+        onScientificModeChange={() => {}}
+        onResetParams={() => {}}
+        availableSources={[
+          {
+            resource_id: "science.sentinel-1.standard.v1",
+            display_name_zh: "Sentinel-1",
+            display_name_en: "Sentinel-1",
+            family: "sar",
+            search_capable: true,
+            download_capable: true,
+            default_provider: "asf",
+            providers: ["asf"],
+          } as unknown as SourceDescriptor,
+        ]}
+        activeResourceId="science.sentinel-1.standard.v1"
+        onSelectSource={() => {}}
+        productType="SLC"
+        onProductTypeChange={() => {}}
+        workingAoi={LINZHI_BBOX}
+        workingGeometry={LINZHI_POLYGON}
+        aoiLabel="西藏自治区林芝市"
+        onReplaceAoi={async () => {}}
+        onImportVectorSuccess={() => {}}
+        startDate="2026-01-01"
+        endDate="2026-02-20"
+        onStartDateChange={() => {}}
+        onEndDateChange={() => {}}
+        orbitDirection="all"
+        onOrbitDirectionChange={() => {}}
+        relativeOrbit=""
+        onRelativeOrbitChange={() => {}}
+        frame=""
+        onFrameChange={() => {}}
+        searching={false}
+        onTriggerSearch={() => {}}
+        scenes={LINZHI_NISAR_SCENES}
+        selectedSceneId={null}
+        onSelectScene={() => {}}
+        checkedSceneIds={new Set([LINZHI_NISAR_SCENES[0].scene_id])}
+        onToggleCheckScene={() => {}}
+        onToggleCheckAll={() => {}}
+        onDownloadChecked={() => {}}
+        downloadBusy={false}
+        drawMode="rect"
+        drawActive={false}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        mapLayerKey="cartoLight"
+        onLayerChange={() => {}}
+      />
+    </I18nProvider>
+  );
+
+  await waitFor(() => {
+    assert.ok((view.getByTestId("manual-workbench").textContent || "").includes("NISAR_L1_PR_RSLC_001_LINZHI"));
+  });
+  const text = view.getByTestId("manual-workbench").textContent || "";
+  assert.equal(text.includes("POEORB"), false, "NISAR scenes must NEVER render POEORB badges even under transient S1 resourceId");
+  assert.equal(text.includes("尚未发布"), false, "NISAR scenes must NEVER render orbit pending status");
+  assert.equal(text.includes("精密轨道"), false, "NISAR scenes footer must NEVER show 配套：精密轨道");
+});
