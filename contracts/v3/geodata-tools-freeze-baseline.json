@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "max_lines": 53175,
+  "max_lines": 53195,
   "max_pub_fns": 183,
   "frozen_dataset_keys": [
     "alos_palsar_mosaic",
@@ -55,7 +55,10 @@
     "gee_map_tiles",
     "gee_probe_pixel",
     "gee_quota_status",
+    "gee_recipe_execute",
+    "gee_recipe_plan",
     "gee_recommend_datasets",
+    "gee_reproduce_script",
     "gee_restyle_layer",
     "gee_script_env_status",
     "gee_script_execute",
