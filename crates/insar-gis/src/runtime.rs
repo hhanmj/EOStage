@@ -82,6 +82,11 @@ impl ProjContextGuard {
     pub(crate) fn raw(&self) -> ProjContext {
         self.context
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(context: ProjContext, destroy: ProjContextDestroy) -> Self {
+        Self { context, destroy }
+    }
 }
 
 impl Drop for ProjContextGuard {

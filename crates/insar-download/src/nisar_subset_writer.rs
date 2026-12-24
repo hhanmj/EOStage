@@ -9046,6 +9046,85 @@ fn write_candidate(
     Ok(())
 }
 
+/// Bounded rendezvous producer/consumer pipeline that overlaps CPU band
+/// reconstruction with single-threaded HDF5 `write_slice` calls while keeping
+/// all libhdf5 calls strictly on the caller thread and bounding peak memory
+/// strictly to two bands (one active producer plus one active consumer).
+fn run_bounded_band_pipeline<T, P, W>(
+    rows: usize,
+    band_rows: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    produce_band: P,
+    mut write_band: W,
+) -> Result<(), NisarSubsetWriteError>
+where
+    T: Send,
+    P: Fn(usize, usize) -> Result<T, NisarSubsetWriteError> + Send + Sync,
+    W: FnMut(usize, usize, T) -> Result<(), NisarSubsetWriteError>,
+{
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows <= band_rows {
+        if cancelled() {
+            return Err(NisarSubsetWriteError::Cancelled);
+        }
+        let band = produce_band(0, rows)?;
+        return write_band(0, rows, band);
+    }
+
+    let (tx, rx) =
+        std::sync::mpsc::sync_channel::<Result<(usize, usize, T), NisarSubsetWriteError>>(0);
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(move || {
+            for output_start in (0..rows).step_by(band_rows) {
+                if cancelled() {
+                    let _ = tx.send(Err(NisarSubsetWriteError::Cancelled));
+                    return;
+                }
+                let output_end = output_start.saturating_add(band_rows).min(rows);
+                match produce_band(output_start, output_end) {
+                    Ok(band) => {
+                        if tx.send(Ok((output_start, output_end, band))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            }
+        });
+
+        let mut write_result: Result<(), NisarSubsetWriteError> = Ok(());
+        for item in rx {
+            if cancelled() {
+                write_result = Err(NisarSubsetWriteError::Cancelled);
+                break;
+            }
+            match item {
+                Ok((output_start, output_end, band)) => {
+                    if let Err(err) = write_band(output_start, output_end, band) {
+                        write_result = Err(err);
+                        break;
+                    }
+                }
+                Err(err) => {
+                    write_result = Err(err);
+                    break;
+                }
+            }
+        }
+        // Dropping `rx` (already moved into the loop) unblocks the producer if
+        // we exited early on error or cancellation.
+        let producer_join = producer.join();
+        write_result?;
+        producer_join.map_err(|_| NisarSubsetWriteError::Persistence)?;
+        Ok(())
+    })
+}
+
 fn write_science_window_streaming(
     dataset: &Dataset,
     material: &DerivedWindowMaterial,
@@ -9057,29 +9136,31 @@ fn write_science_window_streaming(
     let cols = usize::try_from(material.window.expected_shape[1])
         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
     let band_rows = stream_band_rows(cols, std::mem::size_of::<CFloat32>())?;
-    for output_start in (0..rows).step_by(band_rows) {
-        if cancelled() {
-            return Err(NisarSubsetWriteError::Cancelled);
-        }
-        let output_end = output_start.saturating_add(band_rows).min(rows);
-        let line_start = material
-            .window
-            .line_start
-            .checked_add(output_start as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        let line_end = material
-            .window
-            .line_start
-            .checked_add(output_end as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        let values = reconstruct_science_band(material, blocks, line_start, line_end)?;
-        let view = ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
-            .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        dataset
-            .write_slice(view, (output_start..output_end, 0..cols))
-            .map_err(|_| NisarSubsetWriteError::Persistence)?;
-    }
-    Ok(())
+    run_bounded_band_pipeline(
+        rows,
+        band_rows,
+        cancelled,
+        |output_start, output_end| {
+            let line_start = material
+                .window
+                .line_start
+                .checked_add(output_start as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            let line_end = material
+                .window
+                .line_start
+                .checked_add(output_end as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            reconstruct_science_band(material, blocks, line_start, line_end)
+        },
+        |output_start, output_end, values| {
+            let view = ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
+                .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            dataset
+                .write_slice(view, (output_start..output_end, 0..cols))
+                .map_err(|_| NisarSubsetWriteError::Persistence)
+        },
+    )
 }
 
 fn write_mask_window_streaming(
@@ -9095,29 +9176,31 @@ fn write_mask_window_streaming(
     let source_path = source_mask_path_for_window(&material.window);
     let datatype = mask_datatype_for_band(material, &source_path, blocks)?;
     let band_rows = stream_band_rows(cols, datatype.element_size())?;
-    for output_start in (0..rows).step_by(band_rows) {
-        if cancelled() {
-            return Err(NisarSubsetWriteError::Cancelled);
-        }
-        let output_end = output_start.saturating_add(band_rows).min(rows);
-        let line_start = material
-            .window
-            .line_start
-            .checked_add(output_start as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        let line_end = material
-            .window
-            .line_start
-            .checked_add(output_end as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        match reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)? {
+    run_bounded_band_pipeline(
+        rows,
+        band_rows,
+        cancelled,
+        |output_start, output_end| {
+            let line_start = material
+                .window
+                .line_start
+                .checked_add(output_start as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            let line_end = material
+                .window
+                .line_start
+                .checked_add(output_end as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)
+        },
+        |output_start, output_end, decoded| match decoded {
             DecodedMaskValues::U8(values) => {
                 let view =
                     ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
                         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
                 dataset
                     .write_slice(view, (output_start..output_end, 0..cols))
-                    .map_err(|_| NisarSubsetWriteError::Persistence)?;
+                    .map_err(|_| NisarSubsetWriteError::Persistence)
             }
             DecodedMaskValues::U16(values) => {
                 let view =
@@ -9125,11 +9208,10 @@ fn write_mask_window_streaming(
                         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
                 dataset
                     .write_slice(view, (output_start..output_end, 0..cols))
-                    .map_err(|_| NisarSubsetWriteError::Persistence)?;
+                    .map_err(|_| NisarSubsetWriteError::Persistence)
             }
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 fn create_source_groups(
