@@ -2254,13 +2254,17 @@ impl ProductionDownloadWorker {
                 remote_source,
                 science_anchor.as_ref(),
             );
+        let shared_direct_range_url =
+            subset_transfer.shared_direct_range_url_for(asset.effective_url());
         let science_executor =
             match crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
                 subset_transfer,
                 Arc::clone(&asset),
             ) {
                 Ok(executor) => {
-                    let executor = executor.with_body_activity(body_activity);
+                    let executor = executor
+                        .with_body_activity(body_activity)
+                        .with_shared_direct_range_url(shared_direct_range_url);
                     let executor = match &bhoonidhi_bearer_hook {
                         Some(hook) => executor.with_bearer_auth_hook(Arc::clone(hook)),
                         None => executor,
@@ -2364,7 +2368,8 @@ impl ProductionDownloadWorker {
         ) {
             Ok(writer) => writer
                 .with_writer_recovery_anchor_v2(writer_anchor)
-                .with_output_slots_v2(Arc::clone(&self.nisar_writer_output_slots)),
+                .with_output_slots_v2(Arc::clone(&self.nisar_writer_output_slots))
+                .with_fresh_science_entry_identity_v2(true),
             Err(error) => {
                 return nisar_v2_writer_failure(
                     &work,
@@ -7682,7 +7687,14 @@ fn nisar_science_parallel_range_workers(provider_id: &str) -> usize {
     if provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
         1
     } else {
-        4
+        let configured = usize::from(
+            crate::transfer_engine_prefs::active_transfer_engine_prefs().per_file_segments,
+        );
+        match configured {
+            0..=2 => 4,
+            3..=6 => 6,
+            _ => configured.clamp(4, 8),
+        }
     }
 }
 
@@ -10454,6 +10466,22 @@ mod tests {
     }
 
     #[test]
+    fn nisar_science_parallel_range_workers_enforces_bhoonidhi_one_and_asf_range() {
+        assert_eq!(
+            super::nisar_science_parallel_range_workers(
+                insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+            ),
+            1
+        );
+        let asf_workers =
+            super::nisar_science_parallel_range_workers(insar_provider::catalog::NISAR_PROVIDER_ID);
+        assert!(
+            (4..=8).contains(&asf_workers),
+            "expected ASF science workers in 4..=8, got {asf_workers}"
+        );
+    }
+
+    #[test]
     fn nisar_subset_transfer_selects_bhoonidhi_route_without_altering_earthdata() {
         let direct = ProviderNetworkPolicy::direct();
         let system = ProviderNetworkPolicy::system();
@@ -11341,7 +11369,7 @@ mod tests {
         assert!(bhoonidhi_workers >= 1);
         assert!(bhoonidhi_workers <= crate::BHOONIDHI_MAX_CONCURRENT_DOWNLOADS);
         assert_eq!(bhoonidhi_workers, 1);
-        assert_eq!(super::nisar_science_parallel_range_workers("asf.nisar"), 4);
+        assert_eq!(super::nisar_science_parallel_range_workers("asf.nisar"), 6);
     }
 
     #[test]

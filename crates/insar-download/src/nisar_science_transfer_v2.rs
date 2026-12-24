@@ -2150,6 +2150,24 @@ pub(crate) fn revalidate_complete_science_for_writer_v2(
     authority: &dyn NisarSubsetScienceAuthorityV2,
     control: &WorkerControl,
 ) -> Result<RevalidatedCompleteScienceForWriterV2, NisarSubsetScienceTransferErrorV2> {
+    revalidate_complete_science_for_writer_v2_with_check(
+        work,
+        completed,
+        reported,
+        authority,
+        control,
+        WriterMaterialCheckV2::FinalDigest,
+    )
+}
+
+pub(crate) fn revalidate_complete_science_for_writer_v2_with_check(
+    work: &DownloadWork,
+    completed: &NisarSubsetPlanningCompleteV2,
+    reported: &NisarSubsetScienceTransferResultV2,
+    authority: &dyn NisarSubsetScienceAuthorityV2,
+    control: &WorkerControl,
+    entry_check: WriterMaterialCheckV2,
+) -> Result<RevalidatedCompleteScienceForWriterV2, NisarSubsetScienceTransferErrorV2> {
     #[cfg(test)]
     let _hash_site = completed_material_hash_ledger::enter("writer_science_revalidation");
     let (plan, _) = authority
@@ -2193,19 +2211,35 @@ pub(crate) fn revalidate_complete_science_for_writer_v2(
         &execution_binding_sha256,
         &part_identity_sha256,
     )?;
-    validate_recovery_checkpoint_with_budget(
-        &checkpoint,
-        work,
-        &plan,
-        &workspace_canonical_path,
-        &workspace_identity,
-        &lineage_key_sha256,
-        &execution_binding_sha256,
-        &part_identity_sha256,
-        &mut part,
-        &budget,
-        &worker_digest_stop(control),
-    )?;
+    match entry_check {
+        WriterMaterialCheckV2::Identity => {
+            checkpoint.validate_with_budget(
+                work,
+                &plan,
+                &workspace_canonical_path,
+                &workspace_identity,
+                &lineage_key_sha256,
+                &execution_binding_sha256,
+                &part_identity_sha256,
+                &budget,
+            )?;
+        }
+        WriterMaterialCheckV2::FinalDigest => {
+            validate_recovery_checkpoint_with_budget(
+                &checkpoint,
+                work,
+                &plan,
+                &workspace_canonical_path,
+                &workspace_identity,
+                &lineage_key_sha256,
+                &execution_binding_sha256,
+                &part_identity_sha256,
+                &mut part,
+                &budget,
+                &worker_digest_stop(control),
+            )?;
+        }
+    }
     reconcile_checkpoint_anchor(
         authority.checkpoint_anchor(),
         &lineage_key_sha256,
@@ -2263,11 +2297,283 @@ struct NisarSubsetScienceFetchFailureV2 {
     http_status: Option<u16>,
     /// The transport cause when no usable response was received.
     transport_cause: Option<&'static str>,
+    /// Optional Retry-After duration parsed from a 429/503 response.
+    retry_after: Option<std::time::Duration>,
 }
 
-pub(crate) const NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2: u64 = 512 * 1024;
+pub(crate) const NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2: u64 = 2 * 1024 * 1024;
 pub(crate) const NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2: u64 = 32 * 1024 * 1024;
 pub(crate) const NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2: u64 = 48 * 1024 * 1024;
+
+const SCIENCE_PARALLEL_MAX_WORKERS_V2: usize = 12;
+const SCIENCE_BATCH_COMMIT_MAX_UNITS_V2: usize = 8;
+const SCIENCE_BATCH_COMMIT_MAX_BYTES_V2: u64 = 32 * 1024 * 1024;
+const SCIENCE_BATCH_COMMIT_MAX_INTERVAL_V2: std::time::Duration = std::time::Duration::from_secs(2);
+const SCIENCE_STREAM_MIN_IN_FLIGHT_BYTES_V2: usize = 128 * 1024 * 1024;
+const SCIENCE_STREAM_PER_WORKER_BYTES_V2: usize = 16 * 1024 * 1024;
+
+/// Structured runtime metrics for NISAR V2 science transfers (Item 187 / Item 174 Slice 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NisarScienceTransferMetricsSnapshotV2 {
+    pub(crate) direct_url_hits: u64,
+    pub(crate) resign_count: u64,
+    pub(crate) redirect_hops: u64,
+    pub(crate) coalesced_clusters: u64,
+    pub(crate) total_work_units: u64,
+    pub(crate) sqlite_cas_commits: u64,
+    pub(crate) max_in_flight_workers: usize,
+    pub(crate) aimd_backoffs: u64,
+}
+
+#[derive(Default)]
+struct NisarScienceTransferMetricsV2 {
+    coalesced_clusters: std::sync::atomic::AtomicU64,
+    total_work_units: std::sync::atomic::AtomicU64,
+    sqlite_cas_commits: std::sync::atomic::AtomicU64,
+    max_in_flight_workers: std::sync::atomic::AtomicUsize,
+    aimd_backoffs: std::sync::atomic::AtomicU64,
+}
+
+impl NisarScienceTransferMetricsV2 {
+    fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.coalesced_clusters.store(0, Ordering::Relaxed);
+        self.total_work_units.store(0, Ordering::Relaxed);
+        self.sqlite_cas_commits.store(0, Ordering::Relaxed);
+        self.max_in_flight_workers.store(0, Ordering::Relaxed);
+        self.aimd_backoffs.store(0, Ordering::Relaxed);
+    }
+
+    fn record_max_in_flight(&self, active: usize) {
+        use std::sync::atomic::Ordering;
+        let mut prev = self.max_in_flight_workers.load(Ordering::Relaxed);
+        while active > prev {
+            match self.max_in_flight_workers.compare_exchange_weak(
+                prev,
+                active,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn snapshot(
+        &self,
+        direct_url: Option<&crate::http_transfer::SharedDirectRangeUrl>,
+    ) -> NisarScienceTransferMetricsSnapshotV2 {
+        use std::sync::atomic::Ordering;
+        NisarScienceTransferMetricsSnapshotV2 {
+            direct_url_hits: direct_url.map_or(0, |d| d.direct_url_hits()),
+            resign_count: direct_url.map_or(0, |d| d.resign_count()),
+            redirect_hops: direct_url.map_or(0, |d| d.redirect_hops()),
+            coalesced_clusters: self.coalesced_clusters.load(Ordering::Relaxed),
+            total_work_units: self.total_work_units.load(Ordering::Relaxed),
+            sqlite_cas_commits: self.sqlite_cas_commits.load(Ordering::Relaxed),
+            max_in_flight_workers: self.max_in_flight_workers.load(Ordering::Relaxed),
+            aimd_backoffs: self.aimd_backoffs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct ScienceWorkUnit {
+    order: usize,
+    slices: Vec<(usize, NisarSubsetPhysicalRangeV2)>,
+    start: u64,
+    end_exclusive: u64,
+    planned_bytes_sum: u64,
+    gap_bytes: u64,
+    fetch_range: NisarSubsetPhysicalRangeV2,
+}
+
+impl ScienceWorkUnit {
+    fn span_bytes(&self) -> u64 {
+        self.end_exclusive.saturating_sub(self.start)
+    }
+
+    fn is_coalesced(&self) -> bool {
+        self.slices.len() >= 2
+    }
+}
+
+struct ReadyScienceUnit {
+    unit: ScienceWorkUnit,
+    written_slices: Vec<(usize, NisarSubsetPhysicalRangeV2, String)>,
+    request_count: u64,
+    observed_response_body_bytes: u64,
+    failed_requests: u64,
+    failed_observed_bytes: u64,
+}
+
+struct StreamingUnitOutcome {
+    unit: ScienceWorkUnit,
+    result: Result<NisarSubsetScienceFetchSuccessV2, NisarSubsetScienceFetchFailureV2>,
+    failed_requests: u64,
+    failed_observed_bytes: u64,
+    attempts: u32,
+}
+
+struct StreamingQueueSharedState {
+    queue: std::sync::Mutex<std::collections::VecDeque<ScienceWorkUnit>>,
+    stop_flag: std::sync::atomic::AtomicBool,
+    active_worker_limit: std::sync::atomic::AtomicUsize,
+    in_flight_workers: std::sync::atomic::AtomicUsize,
+    automatic_retries: std::sync::atomic::AtomicU32,
+    remaining_req_slots: std::sync::atomic::AtomicU64,
+    remaining_extra_response_bytes: std::sync::atomic::AtomicU64,
+    backoff_until_ms: std::sync::atomic::AtomicU64,
+    progress_bytes: std::sync::atomic::AtomicU64,
+    in_flight_bytes: std::sync::Mutex<usize>,
+    in_flight_bytes_cv: std::sync::Condvar,
+    worker_permit_lock: std::sync::Mutex<()>,
+    worker_permit_cv: std::sync::Condvar,
+    epoch_start: std::time::Instant,
+    max_in_flight_bytes: usize,
+}
+
+impl StreamingQueueSharedState {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch_start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn extend_backoff(&self, delay: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let target = self
+            .now_ms()
+            .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+        let mut prev = self.backoff_until_ms.load(Ordering::Relaxed);
+        while target > prev {
+            match self.backoff_until_ms.compare_exchange_weak(
+                prev,
+                target,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn acquire_in_flight_bytes(&self, bytes: usize, control: &WorkerControl) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut current = self
+            .in_flight_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *current > 0 && current.saturating_add(bytes) > self.max_in_flight_bytes {
+            if self.stop_flag.load(Ordering::Acquire)
+                || control.is_cancelled()
+                || control.is_paused()
+            {
+                return false;
+            }
+            let (guard, _) = self
+                .in_flight_bytes_cv
+                .wait_timeout(current, std::time::Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner());
+            current = guard;
+        }
+        *current = current.saturating_add(bytes);
+        true
+    }
+
+    fn release_in_flight_bytes(&self, bytes: usize) {
+        let mut current = self
+            .in_flight_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *current = current.saturating_sub(bytes);
+        self.in_flight_bytes_cv.notify_all();
+    }
+
+    fn acquire_worker_permit(
+        &self,
+        control: &WorkerControl,
+        metrics: &NisarScienceTransferMetricsV2,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.stop_flag.load(Ordering::Acquire)
+                || control.is_cancelled()
+                || control.is_paused()
+            {
+                return false;
+            }
+            let limit = self.active_worker_limit.load(Ordering::Acquire).max(1);
+            let current = self.in_flight_workers.load(Ordering::Acquire);
+            if current < limit {
+                if self
+                    .in_flight_workers
+                    .compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    metrics.record_max_in_flight(current + 1);
+                    return true;
+                }
+                continue;
+            }
+            let guard = self
+                .worker_permit_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = self
+                .worker_permit_cv
+                .wait_timeout(guard, std::time::Duration::from_millis(15))
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release_worker_permit(&self) {
+        use std::sync::atomic::Ordering;
+        self.in_flight_workers.fetch_sub(1, Ordering::AcqRel);
+        self.worker_permit_cv.notify_all();
+    }
+
+    fn aimd_halve_workers(&self, metrics: &NisarScienceTransferMetricsV2) {
+        use std::sync::atomic::Ordering;
+        let mut prev = self.active_worker_limit.load(Ordering::Acquire);
+        loop {
+            let next = if prev <= 1 { 1 } else { (prev / 2).max(2) };
+            if next >= prev {
+                break;
+            }
+            match self.active_worker_limit.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    metrics.aimd_backoffs.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn signal_stop(&self) {
+        use std::sync::atomic::Ordering;
+        self.stop_flag.store(true, Ordering::Release);
+        self.in_flight_bytes_cv.notify_all();
+        self.worker_permit_cv.notify_all();
+    }
+}
+
+struct WorkerPermitGuard<'a>(&'a StreamingQueueSharedState);
+impl Drop for WorkerPermitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release_worker_permit();
+    }
+}
 
 /// Bounded automatic retry of one science Range after a transient failure
 /// (design 2026-10-17 §3): the first attempt plus two automatic retries per
@@ -2427,6 +2733,8 @@ pub(crate) struct NisarSubsetScienceRangeExecutorV2 {
     parallel_range_workers: usize,
     science_coalesce_max_span_bytes: u64,
     no_byte_stall_timeout: std::time::Duration,
+    shared_direct_range_url: Option<std::sync::Arc<crate::http_transfer::SharedDirectRangeUrl>>,
+    metrics: std::sync::Arc<NisarScienceTransferMetricsV2>,
     /// The failure that ended the last execution, recorded together with the
     /// exact error it describes immediately before that error is returned.
     last_failure: std::sync::Mutex<
@@ -2469,15 +2777,32 @@ impl NisarSubsetScienceRangeExecutorV2 {
             parallel_range_workers: if cfg!(test) { 1 } else { 4 },
             science_coalesce_max_span_bytes: 0,
             no_byte_stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
+            shared_direct_range_url: None,
+            metrics: std::sync::Arc::new(NisarScienceTransferMetricsV2::default()),
             last_failure: std::sync::Mutex::new(None),
         })
     }
 
-    /// Sets the maximum bounded worker threads (`1..=4`) used to fetch independent Range V2 slices concurrently.
-    #[allow(dead_code)]
+    /// Sets the maximum bounded worker threads (`1..=12`) used to fetch science work units concurrently.
     pub(crate) fn with_parallel_range_workers(mut self, workers: usize) -> Self {
-        self.parallel_range_workers = workers.clamp(1, 4);
+        self.parallel_range_workers = workers.clamp(1, SCIENCE_PARALLEL_MAX_WORKERS_V2);
         self
+    }
+
+    /// Shares a generation-versioned presigned direct Range URL cache (e.g.
+    /// warmed by Stage 1 metadata bootstrap) across all science workers.
+    pub(crate) fn with_shared_direct_range_url(
+        mut self,
+        shared: std::sync::Arc<crate::http_transfer::SharedDirectRangeUrl>,
+    ) -> Self {
+        self.shared_direct_range_url = Some(shared);
+        self
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn metrics_snapshot(&self) -> NisarScienceTransferMetricsSnapshotV2 {
+        self.metrics
+            .snapshot(self.shared_direct_range_url.as_deref())
     }
 
     /// Coalesces consecutive uncompleted contiguous or small-gap science ranges
@@ -2702,6 +3027,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
         auth_refresh: Option<&mut ScienceAssetRefresh<'_>>,
     ) -> Result<NisarSubsetScienceTransferResultV2, NisarSubsetScienceTransferErrorV2> {
         self.clear_failure();
+        self.metrics.reset();
         let result = self.execute_attempts(
             work,
             completed,
@@ -2819,12 +3145,123 @@ impl NisarSubsetScienceRangeExecutorV2 {
         let effective_parallel_workers = if has_after_commit_hook {
             1
         } else {
-            self.parallel_range_workers.clamp(1, 4)
+            self.parallel_range_workers
+                .clamp(1, SCIENCE_PARALLEL_MAX_WORKERS_V2)
         };
-        let mut prefetched_slices: std::collections::HashMap<
-            usize,
-            NisarSubsetScienceFetchSuccessV2,
-        > = std::collections::HashMap::new();
+        if effective_parallel_workers > 1 {
+            let completed_indices: std::collections::BTreeSet<usize> = checkpoint
+                .completed_ranges
+                .iter()
+                .map(|c| usize::from(c.index))
+                .collect();
+            let remaining_req_slots = budget
+                .max_science_request_count()
+                .min(
+                    budget
+                        .max_request_count()
+                        .saturating_sub(checkpoint.committed_planning_request_count),
+                )
+                .saturating_sub(checkpoint.reserved_science_request_count);
+            let mut remaining_planned_bytes = 0_u64;
+            for (cand_idx, cand) in checkpoint.planned_ranges.iter().enumerate() {
+                if !completed_indices.contains(&cand_idx) {
+                    if let Ok(len) = cand.len() {
+                        remaining_planned_bytes = remaining_planned_bytes.saturating_add(len);
+                    }
+                }
+            }
+            let remaining_response_budget_bytes = budget
+                .max_response_body_bytes()
+                .saturating_sub(checkpoint.committed_planning_response_body_bytes)
+                .saturating_sub(checkpoint.reserved_science_response_body_bytes);
+            let extra_gap_slack =
+                remaining_response_budget_bytes.saturating_sub(remaining_planned_bytes);
+            let work_units = build_science_work_units(
+                &checkpoint.planned_ranges,
+                &completed_indices,
+                self.science_coalesce_max_span_bytes,
+                NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+                remaining_req_slots,
+                extra_gap_slack,
+            )?;
+            let coalesced_clusters = work_units.iter().filter(|u| u.is_coalesced()).count() as u64;
+            self.metrics
+                .coalesced_clusters
+                .store(coalesced_clusters, std::sync::atomic::Ordering::Relaxed);
+            self.metrics.total_work_units.store(
+                work_units.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if work_units.len() > 1 {
+                let total_unit_span_bytes = work_units
+                    .iter()
+                    .try_fold(0_u64, |acc, unit| acc.checked_add(unit.span_bytes()))
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                let remaining_extra_response_bytes =
+                    remaining_response_budget_bytes.saturating_sub(total_unit_span_bytes);
+                let queue_result = self.execute_streaming_work_queue(
+                    work,
+                    completed,
+                    &plan,
+                    authority,
+                    &current_asset,
+                    anchor,
+                    &lineage_key_sha256,
+                    workspace,
+                    &workspace_canonical_path,
+                    &workspace_identity,
+                    &execution_binding_sha256,
+                    &part_identity_sha256,
+                    &budget,
+                    &mut checkpoint,
+                    &mut part,
+                    work_units,
+                    effective_parallel_workers,
+                    remaining_req_slots,
+                    remaining_extra_response_bytes,
+                    range_count,
+                    control,
+                    transfer_progress,
+                );
+                queue_result?;
+                if checkpoint.state != NisarSubsetScienceCheckpointStateV2::Complete {
+                    return Err(NisarSubsetScienceTransferErrorV2::ScienceTransferIncomplete);
+                }
+                transfer_progress(NisarScienceTransferProgressV2::TransferComplete);
+                drop(part);
+                #[cfg(test)]
+                if let Some(hook) = &self.before_final_revalidation_hook {
+                    hook();
+                }
+                let (current, _) = authority
+                    .revalidate(work, completed, control)
+                    .map_err(|error| map_planning_error(error, control))?;
+                if current != plan {
+                    return Err(NisarSubsetScienceTransferErrorV2::AuthorityMismatch);
+                }
+                authority
+                    .remote_source()
+                    .validate(work, completed, &current)?;
+                validate_asset_binding(&current_asset, &current, authority.remote_source())?;
+                let persisted_checkpoint = workspace
+                    .load_science_checkpoint_v2()
+                    .map_err(map_workspace_error)?
+                    .ok_or(NisarSubsetScienceTransferErrorV2::RecoveryInvalid)
+                    .and_then(|canonical| parse_checkpoint_canonical_json(&canonical))?;
+                if persisted_checkpoint != checkpoint {
+                    return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+                }
+                reconcile_checkpoint_anchor(anchor, &lineage_key_sha256, &checkpoint)?;
+                let (mut part, reopened_identity) = workspace
+                    .open_science_part_v2(plan.source_size())
+                    .map_err(map_workspace_error)?;
+                if reopened_identity != part_identity_sha256 {
+                    return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+                }
+                self.verify_completed_material_for_execution(&mut part, &checkpoint, &stop)?;
+                return Ok(result_from_checkpoint(&checkpoint, &budget));
+            }
+        }
 
         for index in 0..checkpoint.planned_ranges.len() {
             if checkpoint
@@ -2834,10 +3271,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
             {
                 continue;
             }
-            if !has_after_commit_hook
-                && self.science_coalesce_max_span_bytes > 0
-                && !prefetched_slices.contains_key(&index)
-            {
+            if !has_after_commit_hook && self.science_coalesce_max_span_bytes > 0 {
                 stop_if_requested(
                     control,
                     anchor,
@@ -2858,8 +3292,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     let already_handled = checkpoint
                         .completed_ranges
                         .iter()
-                        .any(|c| usize::from(c.index) == cand_idx)
-                        || prefetched_slices.contains_key(&cand_idx);
+                        .any(|c| usize::from(c.index) == cand_idx);
                     if !already_handled {
                         if let Ok(len) = cand.len() {
                             remaining_planned_bytes = remaining_planned_bytes.saturating_add(len);
@@ -2872,12 +3305,11 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     .saturating_sub(checkpoint.reserved_science_response_body_bytes);
                 let extra_gap_slack =
                     remaining_response_budget_bytes.saturating_sub(remaining_planned_bytes);
-                let mut already_handled = checkpoint
+                let already_handled = checkpoint
                     .completed_ranges
                     .iter()
                     .map(|completed| usize::from(completed.index))
                     .collect::<std::collections::BTreeSet<_>>();
-                already_handled.extend(prefetched_slices.keys().copied());
                 if let Some(cluster) = select_science_coalesced_cluster_v2(
                     &checkpoint.planned_ranges,
                     &already_handled,
@@ -2953,6 +3385,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                     });
                                 }
                             };
+                        self.metrics
+                            .sqlite_cas_commits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         persist_anchored_transition(
                             anchor,
                             &lineage_key_sha256,
@@ -2985,6 +3420,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             Err(failure) => {
                                 drop(verified_part);
                                 let error = failure.error;
+                                self.metrics
+                                    .sqlite_cas_commits
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 persist_anchored_transition(
                                     anchor,
                                     &lineage_key_sha256,
@@ -3034,6 +3472,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         }
                     };
                     let mut reopened_part = reopened_for_write;
+                    self.metrics
+                        .sqlite_cas_commits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     persist_anchored_transition(
                         anchor,
                         &lineage_key_sha256,
@@ -3096,6 +3537,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     part = reopened_part;
                     let leader_index = u16::try_from(cluster[0].0)
                         .map_err(|_| NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?;
+                    self.metrics
+                        .sqlite_cas_commits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     persist_anchored_transition(
                         anchor,
                         &lineage_key_sha256,
@@ -3175,172 +3619,6 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     continue;
                 }
             }
-            if effective_parallel_workers > 1 && !prefetched_slices.contains_key(&index) {
-                stop_if_requested(
-                    control,
-                    anchor,
-                    &lineage_key_sha256,
-                    workspace,
-                    &mut checkpoint,
-                )?;
-                let mut batch_indices = Vec::new();
-                let mut batch_bytes_needed = checkpoint
-                    .reserved_science_response_body_bytes
-                    .saturating_add(checkpoint.committed_planning_response_body_bytes);
-                let remaining_req_slots = budget
-                    .max_science_request_count()
-                    .min(
-                        budget
-                            .max_request_count()
-                            .saturating_sub(checkpoint.committed_planning_request_count),
-                    )
-                    .saturating_sub(checkpoint.reserved_science_request_count);
-                for candidate_idx in index..checkpoint.planned_ranges.len() {
-                    if batch_indices.len() >= effective_parallel_workers {
-                        break;
-                    }
-                    if checkpoint
-                        .completed_ranges
-                        .iter()
-                        .any(|c| usize::from(c.index) == candidate_idx)
-                        || prefetched_slices.contains_key(&candidate_idx)
-                    {
-                        continue;
-                    }
-                    if let Some(planned_range) = checkpoint.planned_ranges.get(candidate_idx) {
-                        if let Ok(len) = planned_range.len() {
-                            let next_reqs = (batch_indices.len() as u64 + 1)
-                                .saturating_mul(MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT);
-                            let next_bytes = batch_bytes_needed.saturating_add(len);
-                            if next_reqs <= remaining_req_slots
-                                && next_bytes <= budget.max_response_body_bytes()
-                            {
-                                batch_bytes_needed = next_bytes;
-                                batch_indices.push((candidate_idx, planned_range.clone()));
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if batch_indices.len() > 1 {
-                    let batch_precheck_ok = authority
-                        .revalidate_before_range(work, completed, &plan, control)
-                        .is_ok()
-                        && authority
-                            .remote_source()
-                            .validate(work, completed, &plan)
-                            .is_ok()
-                        && validate_asset_binding(&current_asset, &plan, authority.remote_source())
-                            .is_ok();
-                    if batch_precheck_ok {
-                        let asset_snapshot = std::sync::Arc::clone(&current_asset);
-                        let plan_ref = &plan;
-                        let remote_source_ref = authority.remote_source();
-                        let batch_results: Vec<(
-                            usize,
-                            Result<
-                                NisarSubsetScienceFetchSuccessV2,
-                                NisarSubsetScienceFetchFailureV2,
-                            >,
-                        )> = {
-                            let progress_bytes = std::sync::atomic::AtomicU64::new(0);
-                            let done_workers = std::sync::atomic::AtomicUsize::new(0);
-                            let total_workers = batch_indices.len();
-                            let out = std::thread::scope(|scope| {
-                                let handles: Vec<_> = batch_indices
-                                    .iter()
-                                    .map(|(slice_idx, slice_range)| {
-                                        let slice_idx = *slice_idx;
-                                        let asset_ref = &asset_snapshot;
-                                        let progress_ref = &progress_bytes;
-                                        let done_ref = &done_workers;
-                                        scope.spawn(move || {
-                                            let res = self.fetch_exact_range_core(
-                                                asset_ref,
-                                                None,
-                                                NisarSubsetExactRangeFetchContextV2 {
-                                                    plan: plan_ref,
-                                                    remote_source: remote_source_ref,
-                                                    range: slice_range,
-                                                    control,
-                                                    reserved_request_count:
-                                                        MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT,
-                                                },
-                                                &mut |evt| {
-                                                    if let NisarScienceTransferProgressV2::Bytes(
-                                                        delta,
-                                                    ) = evt
-                                                    {
-                                                        progress_ref.fetch_add(
-                                                            delta,
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                            done_ref
-                                                .fetch_add(1, std::sync::atomic::Ordering::Release);
-                                            (slice_idx, res)
-                                        })
-                                    })
-                                    .collect();
-                                let mut emitted = 0_u64;
-                                let mut last_progress_at = std::time::Instant::now();
-                                let mut last_stalled_emit_at = std::time::Instant::now();
-                                while done_workers.load(std::sync::atomic::Ordering::Acquire)
-                                    < total_workers
-                                {
-                                    let current =
-                                        progress_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                                    if current > emitted {
-                                        transfer_progress(NisarScienceTransferProgressV2::Bytes(
-                                            current - emitted,
-                                        ));
-                                        emitted = current;
-                                        last_progress_at = std::time::Instant::now();
-                                        last_stalled_emit_at = last_progress_at;
-                                    } else if last_progress_at.elapsed()
-                                        >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
-                                        && last_stalled_emit_at.elapsed()
-                                            >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
-                                    {
-                                        transfer_progress(NisarScienceTransferProgressV2::Stalled);
-                                        last_stalled_emit_at = std::time::Instant::now();
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_millis(15));
-                                }
-                                let final_bytes =
-                                    progress_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                                if final_bytes > emitted {
-                                    transfer_progress(NisarScienceTransferProgressV2::Bytes(
-                                        final_bytes - emitted,
-                                    ));
-                                }
-                                handles
-                                    .into_iter()
-                                    .map(|h| h.join().expect("NISAR Range V2 worker panicked"))
-                                    .collect()
-                            });
-                            out
-                        };
-                        if control.is_cancelled() || control.is_paused() {
-                            stop_if_requested(
-                                control,
-                                anchor,
-                                &lineage_key_sha256,
-                                workspace,
-                                &mut checkpoint,
-                            )?;
-                        }
-                        for (slice_idx, res) in batch_results {
-                            if let Ok(success) = res {
-                                prefetched_slices.insert(slice_idx, success);
-                            }
-                        }
-                    }
-                }
-            }
 
             // Design 2026-10-17 §3: a transient failure is settled durably first,
             // then this Range is retried with every per-attempt check (Store
@@ -3392,6 +3670,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         });
                     }
                 };
+                self.metrics
+                    .sqlite_cas_commits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 persist_anchored_transition(
                     anchor,
                     &lineage_key_sha256,
@@ -3401,9 +3682,6 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         begin_science_attempt(checkpoint, index, &planned, reserved_request_count)
                     },
                 )?;
-                if let Some(prefetched) = prefetched_slices.remove(&index) {
-                    break (prefetched, planned, expected);
-                }
                 match self.fetch_exact_range(
                     &mut current_asset,
                     NisarSubsetExactRangeFetchContextV2 {
@@ -3419,6 +3697,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     Ok(success) => break (success, planned, expected),
                     Err(failure) => {
                         let error = failure.error;
+                        self.metrics
+                            .sqlite_cas_commits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         persist_anchored_transition(
                             anchor,
                             &lineage_key_sha256,
@@ -3467,6 +3748,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     }
                 }
             };
+            self.metrics
+                .sqlite_cas_commits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             persist_anchored_transition(
                 anchor,
                 &lineage_key_sha256,
@@ -3501,6 +3785,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
             {
                 return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
             }
+            self.metrics
+                .sqlite_cas_commits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             persist_anchored_transition(
                 anchor,
                 &lineage_key_sha256,
@@ -3601,6 +3888,755 @@ impl NisarSubsetScienceRangeExecutorV2 {
         Ok(result_from_checkpoint(&checkpoint, &budget))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn execute_streaming_work_queue(
+        &self,
+        work: &DownloadWork,
+        completed: &NisarSubsetPlanningCompleteV2,
+        plan: &NisarSubsetPhysicalExecutionPlanV2,
+        authority: &dyn NisarSubsetScienceAuthorityV2,
+        current_asset: &std::sync::Arc<ResolvedAsset>,
+        anchor: &dyn NisarSubsetScienceCheckpointAnchorV2,
+        lineage_key_sha256: &str,
+        workspace: &Hdf5RangeWorkspaceV1,
+        workspace_canonical_path: &str,
+        workspace_identity: &str,
+        execution_binding_sha256: &str,
+        part_identity_sha256: &str,
+        budget: &NisarValidatedScienceBudgetV2,
+        checkpoint: &mut NisarSubsetScienceCheckpointV2,
+        part: &mut File,
+        work_units: Vec<ScienceWorkUnit>,
+        max_workers: usize,
+        remaining_req_slots: u64,
+        remaining_extra_response_bytes: u64,
+        range_count: usize,
+        control: &WorkerControl,
+        transfer_progress: &mut dyn FnMut(NisarScienceTransferProgressV2),
+    ) -> Result<(), NisarSubsetScienceTransferErrorV2> {
+        use std::sync::atomic::Ordering;
+
+        authority
+            .revalidate_before_range(work, completed, plan, control)
+            .map_err(|error| map_planning_error(error, control))?;
+        authority.remote_source().validate(work, completed, plan)?;
+        validate_asset_binding(current_asset, plan, authority.remote_source())?;
+
+        let total_units = work_units.len();
+        let worker_count = max_workers.min(total_units).max(1);
+        let channel_cap = (worker_count * 2).clamp(8, 32);
+        let max_in_flight_bytes = worker_count
+            .saturating_mul(SCIENCE_STREAM_PER_WORKER_BYTES_V2)
+            .max(SCIENCE_STREAM_MIN_IN_FLIGHT_BYTES_V2);
+
+        let shared = StreamingQueueSharedState {
+            queue: std::sync::Mutex::new(work_units.into_iter().collect()),
+            stop_flag: std::sync::atomic::AtomicBool::new(false),
+            active_worker_limit: std::sync::atomic::AtomicUsize::new(worker_count),
+            in_flight_workers: std::sync::atomic::AtomicUsize::new(0),
+            automatic_retries: std::sync::atomic::AtomicU32::new(0),
+            remaining_req_slots: std::sync::atomic::AtomicU64::new(remaining_req_slots),
+            remaining_extra_response_bytes: std::sync::atomic::AtomicU64::new(
+                remaining_extra_response_bytes,
+            ),
+            backoff_until_ms: std::sync::atomic::AtomicU64::new(0),
+            progress_bytes: std::sync::atomic::AtomicU64::new(0),
+            in_flight_bytes: std::sync::Mutex::new(0),
+            in_flight_bytes_cv: std::sync::Condvar::new(),
+            worker_permit_lock: std::sync::Mutex::new(()),
+            worker_permit_cv: std::sync::Condvar::new(),
+            epoch_start: std::time::Instant::now(),
+            max_in_flight_bytes,
+        };
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StreamingUnitOutcome>(channel_cap);
+        let mut ready_units: std::collections::BTreeMap<usize, ReadyScienceUnit> =
+            std::collections::BTreeMap::new();
+        let mut pending_batch: Vec<ReadyScienceUnit> = Vec::new();
+        let mut pending_batch_bytes = 0_u64;
+        let mut next_commit_order = 0_usize;
+        let mut last_commit_at = std::time::Instant::now();
+        let mut emitted_bytes = 0_u64;
+        let mut last_progress_at = std::time::Instant::now();
+        let mut last_stalled_emit_at = std::time::Instant::now();
+        let mut terminal_error: Option<NisarSubsetScienceTransferErrorV2> = None;
+
+        let asset_snapshot = std::sync::Arc::clone(current_asset);
+        let remote_source_ref = authority.remote_source();
+        let metrics_ref = &self.metrics;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let shared_ref = &shared;
+                let asset_ref = &asset_snapshot;
+                scope.spawn(move || loop {
+                    if shared_ref.stop_flag.load(Ordering::Acquire)
+                        || control.is_cancelled()
+                        || control.is_paused()
+                    {
+                        break;
+                    }
+                    if !shared_ref.acquire_worker_permit(control, metrics_ref) {
+                        break;
+                    }
+                    let _permit = WorkerPermitGuard(shared_ref);
+                    let unit = {
+                        let mut guard = shared_ref.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pop_front()
+                    };
+                    let Some(unit) = unit else {
+                        break;
+                    };
+                    let unit_span = unit.span_bytes();
+                    let unit_span_usize =
+                        usize::try_from(unit_span).unwrap_or(SCIENCE_STREAM_MIN_IN_FLIGHT_BYTES_V2);
+                    if !shared_ref.acquire_in_flight_bytes(unit_span_usize, control) {
+                        break;
+                    }
+                    let mut attempts = 0_u32;
+                    let mut failed_requests = 0_u64;
+                    let mut failed_observed_bytes = 0_u64;
+                    let final_result = loop {
+                        // Honor any shared 429/503 Retry-After backoff window interruptibly.
+                        let target_ms = shared_ref.backoff_until_ms.load(Ordering::Acquire);
+                        let now_ms = shared_ref.now_ms();
+                        if target_ms > now_ms {
+                            let wait = std::time::Duration::from_millis(target_ms - now_ms);
+                            if (self.retry_wait)(wait, control)
+                                || shared_ref.stop_flag.load(Ordering::Acquire)
+                            {
+                                break Err(NisarSubsetScienceFetchFailureV2 {
+                                    error: stop_error(control),
+                                    request_count: 0,
+                                    observed_response_body_bytes: 0,
+                                    http_status: None,
+                                    transport_cause: None,
+                                    retry_after: None,
+                                });
+                            }
+                        }
+                        if shared_ref.stop_flag.load(Ordering::Acquire)
+                            || control.is_cancelled()
+                            || control.is_paused()
+                        {
+                            break Err(NisarSubsetScienceFetchFailureV2 {
+                                error: stop_error(control),
+                                request_count: 0,
+                                observed_response_body_bytes: 0,
+                                http_status: None,
+                                transport_cause: None,
+                                retry_after: None,
+                            });
+                        }
+                        attempts += 1;
+                        let reserved_slots = loop {
+                            let slots = reserve_atomic_slots(
+                                &shared_ref.remaining_req_slots,
+                                MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT,
+                            );
+                            if slots > 0 {
+                                break slots;
+                            }
+                            if shared_ref.stop_flag.load(Ordering::Acquire)
+                                || control.is_cancelled()
+                                || control.is_paused()
+                            {
+                                break 0;
+                            }
+                            // Wait briefly if sibling workers temporarily hold unused slots.
+                            if shared_ref.in_flight_workers.load(Ordering::Acquire) > 1 {
+                                let guard = shared_ref
+                                    .worker_permit_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let _ = shared_ref
+                                    .worker_permit_cv
+                                    .wait_timeout(guard, std::time::Duration::from_millis(10))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            break 0;
+                        };
+                        if reserved_slots == 0 {
+                            if shared_ref.stop_flag.load(Ordering::Acquire)
+                                || control.is_cancelled()
+                                || control.is_paused()
+                            {
+                                break Err(NisarSubsetScienceFetchFailureV2 {
+                                    error: stop_error(control),
+                                    request_count: 0,
+                                    observed_response_body_bytes: 0,
+                                    http_status: None,
+                                    transport_cause: None,
+                                    retry_after: None,
+                                });
+                            }
+                            break Err(NisarSubsetScienceFetchFailureV2 {
+                                error: NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded,
+                                request_count: 0,
+                                observed_response_body_bytes: 0,
+                                http_status: None,
+                                transport_cause: None,
+                                retry_after: None,
+                            });
+                        }
+                        if attempts > 1
+                            && !reserve_atomic_bytes(
+                                &shared_ref.remaining_extra_response_bytes,
+                                unit_span,
+                            )
+                        {
+                            shared_ref
+                                .remaining_req_slots
+                                .fetch_add(reserved_slots, Ordering::AcqRel);
+                            shared_ref.worker_permit_cv.notify_all();
+                            break Err(NisarSubsetScienceFetchFailureV2 {
+                                error: NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded,
+                                request_count: 0,
+                                observed_response_body_bytes: 0,
+                                http_status: None,
+                                transport_cause: None,
+                                retry_after: None,
+                            });
+                        }
+                        let res = self.fetch_exact_range_core(
+                            asset_ref,
+                            None,
+                            NisarSubsetExactRangeFetchContextV2 {
+                                plan,
+                                remote_source: remote_source_ref,
+                                range: &unit.fetch_range,
+                                control,
+                                reserved_request_count: reserved_slots,
+                            },
+                            &mut |evt| {
+                                if let NisarScienceTransferProgressV2::Bytes(delta) = evt {
+                                    shared_ref
+                                        .progress_bytes
+                                        .fetch_add(delta, Ordering::Relaxed);
+                                }
+                            },
+                        );
+                        match res {
+                            Ok(success) => {
+                                let unused = reserved_slots.saturating_sub(success.request_count);
+                                if unused > 0 {
+                                    shared_ref
+                                        .remaining_req_slots
+                                        .fetch_add(unused, Ordering::AcqRel);
+                                    shared_ref.worker_permit_cv.notify_all();
+                                }
+                                break Ok(success);
+                            }
+                            Err(failure) => {
+                                let unused = reserved_slots.saturating_sub(failure.request_count);
+                                if unused > 0 {
+                                    shared_ref
+                                        .remaining_req_slots
+                                        .fetch_add(unused, Ordering::AcqRel);
+                                    shared_ref.worker_permit_cv.notify_all();
+                                }
+                                if matches!(
+                                    failure.error,
+                                    NisarSubsetScienceTransferErrorV2::Paused
+                                        | NisarSubsetScienceTransferErrorV2::Cancelled
+                                ) {
+                                    break Err(failure);
+                                }
+                                if matches!(failure.http_status, Some(429) | Some(503)) {
+                                    shared_ref.aimd_halve_workers(metrics_ref);
+                                }
+                                let can_retry = failure.is_transient()
+                                    && attempts < SCIENCE_RANGE_MAX_ATTEMPTS
+                                    && try_claim_auto_retry(&shared_ref.automatic_retries);
+                                if !can_retry {
+                                    break Err(failure);
+                                }
+                                failed_requests =
+                                    failed_requests.saturating_add(failure.request_count);
+                                failed_observed_bytes = failed_observed_bytes
+                                    .saturating_add(failure.observed_response_body_bytes);
+                                let wait = failure.retry_after.unwrap_or_else(|| {
+                                    (self.retry_backoff)(attempts, failure.http_status)
+                                });
+                                if matches!(failure.http_status, Some(429) | Some(503)) {
+                                    shared_ref.extend_backoff(wait);
+                                }
+                                if (self.retry_wait)(wait, control)
+                                    || shared_ref.stop_flag.load(Ordering::Acquire)
+                                {
+                                    break Err(NisarSubsetScienceFetchFailureV2 {
+                                        error: stop_error(control),
+                                        request_count: 0,
+                                        observed_response_body_bytes: 0,
+                                        http_status: failure.http_status,
+                                        transport_cause: failure.transport_cause,
+                                        retry_after: failure.retry_after,
+                                    });
+                                }
+                            }
+                        }
+                    };
+                    let failed_before_send = final_result.is_err();
+                    if tx
+                        .send(StreamingUnitOutcome {
+                            unit,
+                            result: final_result,
+                            failed_requests,
+                            failed_observed_bytes,
+                            attempts,
+                        })
+                        .is_err()
+                    {
+                        shared_ref.release_in_flight_bytes(unit_span_usize);
+                        break;
+                    }
+                    if failed_before_send {
+                        shared_ref.signal_stop();
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+
+            let mut received_count = 0_usize;
+            while received_count < total_units {
+                let current_bytes = shared.progress_bytes.load(Ordering::Relaxed);
+                if current_bytes > emitted_bytes {
+                    transfer_progress(NisarScienceTransferProgressV2::Bytes(
+                        current_bytes - emitted_bytes,
+                    ));
+                    emitted_bytes = current_bytes;
+                    last_progress_at = std::time::Instant::now();
+                    last_stalled_emit_at = last_progress_at;
+                } else if last_progress_at.elapsed()
+                    >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
+                    && last_stalled_emit_at.elapsed()
+                        >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
+                {
+                    transfer_progress(NisarScienceTransferProgressV2::Stalled);
+                    last_stalled_emit_at = std::time::Instant::now();
+                }
+                if control.is_cancelled() || control.is_paused() {
+                    shared.signal_stop();
+                    terminal_error = Some(stop_error(control));
+                    break;
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                    Ok(outcome) => {
+                        received_count += 1;
+                        let unit_span = outcome.unit.span_bytes();
+                        let unit_span_usize = usize::try_from(unit_span)
+                            .unwrap_or(SCIENCE_STREAM_MIN_IN_FLIGHT_BYTES_V2);
+                        match outcome.result {
+                            Ok(success) => {
+                                if success.body.len() as u64 != unit_span {
+                                    shared.release_in_flight_bytes(unit_span_usize);
+                                    shared.signal_stop();
+                                    terminal_error = Some(
+                                        NisarSubsetScienceTransferErrorV2::ScienceTransferIncomplete,
+                                    );
+                                    break;
+                                }
+                                let mut written_slices =
+                                    Vec::with_capacity(outcome.unit.slices.len());
+                                let mut write_err = None;
+                                for (slice_idx, slice_range) in &outcome.unit.slices {
+                                    let rel_start = match usize::try_from(
+                                        slice_range.start() - outcome.unit.start,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            write_err = Some(
+                                                NisarSubsetScienceTransferErrorV2::RecoveryInvalid,
+                                            );
+                                            break;
+                                        }
+                                    };
+                                    let rel_end = match usize::try_from(
+                                        slice_range.end_exclusive() - outcome.unit.start,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            write_err = Some(
+                                                NisarSubsetScienceTransferErrorV2::RecoveryInvalid,
+                                            );
+                                            break;
+                                        }
+                                    };
+                                    let slice_bytes = &success.body[rel_start..rel_end];
+                                    let response_sha256 = sha256(slice_bytes);
+                                    if part
+                                        .seek(SeekFrom::Start(slice_range.start()))
+                                        .and_then(|_| part.write_all(slice_bytes))
+                                        .is_err()
+                                    {
+                                        write_err =
+                                            Some(NisarSubsetScienceTransferErrorV2::Persistence);
+                                        break;
+                                    }
+                                    written_slices.push((
+                                        *slice_idx,
+                                        slice_range.clone(),
+                                        response_sha256,
+                                    ));
+                                }
+                                drop(success.body);
+                                shared.release_in_flight_bytes(unit_span_usize);
+                                if let Some(err) = write_err {
+                                    shared.signal_stop();
+                                    terminal_error = Some(err);
+                                    break;
+                                }
+                                let order = outcome.unit.order;
+                                ready_units.insert(
+                                    order,
+                                    ReadyScienceUnit {
+                                        unit: outcome.unit,
+                                        written_slices,
+                                        request_count: success.request_count,
+                                        observed_response_body_bytes: success
+                                            .observed_response_body_bytes,
+                                        failed_requests: outcome.failed_requests,
+                                        failed_observed_bytes: outcome.failed_observed_bytes,
+                                    },
+                                );
+                                while let Some(ready) = ready_units.remove(&next_commit_order) {
+                                    pending_batch_bytes =
+                                        pending_batch_bytes.saturating_add(ready.unit.span_bytes());
+                                    pending_batch.push(ready);
+                                    next_commit_order += 1;
+                                }
+                                let should_flush = pending_batch.len()
+                                    >= SCIENCE_BATCH_COMMIT_MAX_UNITS_V2
+                                    || pending_batch_bytes >= SCIENCE_BATCH_COMMIT_MAX_BYTES_V2
+                                    || last_commit_at.elapsed()
+                                        >= SCIENCE_BATCH_COMMIT_MAX_INTERVAL_V2;
+                                if should_flush && !pending_batch.is_empty() {
+                                    if let Err(err) = self.flush_science_batch_commit(
+                                        work,
+                                        plan,
+                                        anchor,
+                                        lineage_key_sha256,
+                                        workspace,
+                                        workspace_canonical_path,
+                                        workspace_identity,
+                                        execution_binding_sha256,
+                                        part_identity_sha256,
+                                        budget,
+                                        checkpoint,
+                                        part,
+                                        &mut pending_batch,
+                                        false,
+                                        transfer_progress,
+                                    ) {
+                                        shared.signal_stop();
+                                        terminal_error = Some(err);
+                                        break;
+                                    }
+                                    pending_batch_bytes = 0;
+                                    last_commit_at = std::time::Instant::now();
+                                }
+                            }
+                            Err(failure) => {
+                                shared.release_in_flight_bytes(unit_span_usize);
+                                shared.signal_stop();
+                                let error = failure.error;
+                                if !matches!(
+                                    error,
+                                    NisarSubsetScienceTransferErrorV2::Paused
+                                        | NisarSubsetScienceTransferErrorV2::Cancelled
+                                ) {
+                                    let first_slice_idx =
+                                        outcome.unit.slices.first().map_or(0, |(idx, _)| *idx);
+                                    let diagnostic = NisarScienceFailureDiagnosticV2 {
+                                        range_index: first_slice_idx,
+                                        range_count,
+                                        attempts: outcome.attempts,
+                                        automatic_retries: shared
+                                            .automatic_retries
+                                            .load(Ordering::Relaxed),
+                                        http_status: failure.http_status,
+                                        transport_cause: failure.transport_cause,
+                                        transient: failure.is_transient(),
+                                        auth_refresh_failure: matches!(
+                                            error,
+                                            NisarSubsetScienceTransferErrorV2::AuthRefreshFailed
+                                                | NisarSubsetScienceTransferErrorV2::AuthRefreshTransient
+                                        ),
+                                        budget_stopped: false,
+                                    };
+                                    terminal_error = Some(self.end_with_failure(error, diagnostic));
+                                } else {
+                                    terminal_error = Some(error);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !pending_batch.is_empty()
+                            && last_commit_at.elapsed() >= SCIENCE_BATCH_COMMIT_MAX_INTERVAL_V2
+                        {
+                            if let Err(err) = self.flush_science_batch_commit(
+                                work,
+                                plan,
+                                anchor,
+                                lineage_key_sha256,
+                                workspace,
+                                workspace_canonical_path,
+                                workspace_identity,
+                                execution_binding_sha256,
+                                part_identity_sha256,
+                                budget,
+                                checkpoint,
+                                part,
+                                &mut pending_batch,
+                                false,
+                                transfer_progress,
+                            ) {
+                                shared.signal_stop();
+                                terminal_error = Some(err);
+                                break;
+                            }
+                            pending_batch_bytes = 0;
+                            last_commit_at = std::time::Instant::now();
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if received_count < total_units {
+                            terminal_error =
+                                Some(if control.is_cancelled() || control.is_paused() {
+                                    stop_error(control)
+                                } else {
+                                    NisarSubsetScienceTransferErrorV2::ScienceTransferIncomplete
+                                });
+                        }
+                        break;
+                    }
+                }
+            }
+            // Drop receiver immediately before waiting for scoped workers to join so
+            // any worker blocked on `tx.send(...)` wakes up and exits without deadlock.
+            shared.signal_stop();
+            drop(rx);
+        });
+
+        let final_bytes = shared.progress_bytes.load(Ordering::Relaxed);
+        if final_bytes > emitted_bytes {
+            transfer_progress(NisarScienceTransferProgressV2::Bytes(
+                final_bytes - emitted_bytes,
+            ));
+        }
+        // Flush any remaining contiguous ready units cleanly so completed bytes are durable.
+        while let Some(ready) = ready_units.remove(&next_commit_order) {
+            pending_batch.push(ready);
+            next_commit_order += 1;
+        }
+        if !pending_batch.is_empty() {
+            let is_stop = terminal_error.is_some();
+            if let Err(flush_err) = self.flush_science_batch_commit(
+                work,
+                plan,
+                anchor,
+                lineage_key_sha256,
+                workspace,
+                workspace_canonical_path,
+                workspace_identity,
+                execution_binding_sha256,
+                part_identity_sha256,
+                budget,
+                checkpoint,
+                part,
+                &mut pending_batch,
+                !is_stop,
+                transfer_progress,
+            ) {
+                return Err(terminal_error.unwrap_or(flush_err));
+            }
+        }
+        if let Some(error) = terminal_error {
+            if matches!(
+                error,
+                NisarSubsetScienceTransferErrorV2::Paused
+                    | NisarSubsetScienceTransferErrorV2::Cancelled
+            ) {
+                self.metrics
+                    .sqlite_cas_commits
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = persist_anchored_transition(
+                    anchor,
+                    lineage_key_sha256,
+                    workspace,
+                    checkpoint,
+                    |checkpoint| {
+                        checkpoint.state = NisarSubsetScienceCheckpointStateV2::Interrupted;
+                        Ok(())
+                    },
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_science_batch_commit(
+        &self,
+        work: &DownloadWork,
+        plan: &NisarSubsetPhysicalExecutionPlanV2,
+        anchor: &dyn NisarSubsetScienceCheckpointAnchorV2,
+        lineage_key_sha256: &str,
+        workspace: &Hdf5RangeWorkspaceV1,
+        workspace_canonical_path: &str,
+        workspace_identity: &str,
+        execution_binding_sha256: &str,
+        part_identity_sha256: &str,
+        budget: &NisarValidatedScienceBudgetV2,
+        checkpoint: &mut NisarSubsetScienceCheckpointV2,
+        part: &mut File,
+        pending_batch: &mut Vec<ReadyScienceUnit>,
+        validate_full: bool,
+        transfer_progress: &mut dyn FnMut(NisarScienceTransferProgressV2),
+    ) -> Result<(), NisarSubsetScienceTransferErrorV2> {
+        if pending_batch.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(pending_batch);
+        part.sync_data()
+            .map_err(|_| NisarSubsetScienceTransferErrorV2::Persistence)?;
+
+        let mut verified_batch = Vec::with_capacity(batch.len());
+        for ready in batch {
+            let mut verified_slices = Vec::with_capacity(ready.written_slices.len());
+            for (slice_idx, slice_range, response_sha256) in ready.written_slices {
+                let allocated_range_evidence = science_allocated_range_evidence_v2(
+                    part,
+                    slice_range.start(),
+                    slice_range.end_exclusive(),
+                )
+                .map_err(map_allocation_error)?;
+                if !allocated_range_evidence
+                    .covers_exactly(slice_range.start(), slice_range.end_exclusive())
+                {
+                    return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+                }
+                verified_slices.push((
+                    slice_idx,
+                    slice_range,
+                    response_sha256,
+                    allocated_range_evidence,
+                ));
+            }
+            verified_batch.push((
+                ready.unit,
+                verified_slices,
+                ready.request_count,
+                ready.observed_response_body_bytes,
+                ready.failed_requests,
+                ready.failed_observed_bytes,
+            ));
+        }
+
+        self.metrics
+            .sqlite_cas_commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        persist_anchored_transition(anchor, lineage_key_sha256, workspace, checkpoint, |cp| {
+            for (
+                unit,
+                verified_slices,
+                request_count,
+                observed_bytes,
+                failed_requests,
+                failed_observed_bytes,
+            ) in verified_batch
+            {
+                let leader_index = u16::try_from(unit.slices[0].0)
+                    .map_err(|_| NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?;
+                let follower_count = unit.slices.len().saturating_sub(1) as u64;
+                for (pos, (slice_idx, slice_range, response_sha256, allocated_range_evidence)) in
+                    verified_slices.into_iter().enumerate()
+                {
+                    cp.completed_ranges.push(CompletedScienceRangeV2 {
+                        index: u16::try_from(slice_idx)
+                            .map_err(|_| NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?,
+                        start: slice_range.start(),
+                        end_exclusive: slice_range.end_exclusive(),
+                        request_count: if pos == 0 { request_count } else { 0 },
+                        coalesced_with_range_index: (pos > 0).then_some(leader_index),
+                        response_sha256,
+                        allocated_range_evidence,
+                    });
+                }
+                let reserved_req_delta = request_count
+                    .checked_add(failed_requests)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                let reserved_bytes_delta = observed_bytes
+                    .checked_add(failed_observed_bytes)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.reserved_science_request_count = cp
+                    .reserved_science_request_count
+                    .checked_add(reserved_req_delta)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.issued_science_request_count = cp
+                    .issued_science_request_count
+                    .checked_add(reserved_req_delta)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.committed_science_request_count = cp
+                    .committed_science_request_count
+                    .checked_add(request_count)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.failed_science_request_count = cp
+                    .failed_science_request_count
+                    .checked_add(failed_requests)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.reserved_science_response_body_bytes = cp
+                    .reserved_science_response_body_bytes
+                    .checked_add(reserved_bytes_delta)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.observed_science_response_body_bytes = cp
+                    .observed_science_response_body_bytes
+                    .checked_add(reserved_bytes_delta)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.committed_science_response_body_bytes = cp
+                    .committed_science_response_body_bytes
+                    .checked_add(unit.planned_bytes_sum)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.coalesced_gap_response_body_bytes = cp
+                    .coalesced_gap_response_body_bytes
+                    .checked_add(unit.gap_bytes)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                cp.coalesced_follower_range_count = cp
+                    .coalesced_follower_range_count
+                    .checked_add(follower_count)
+                    .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+            }
+            cp.state = if cp.completed_ranges.len() == cp.planned_ranges.len() {
+                NisarSubsetScienceCheckpointStateV2::Complete
+            } else {
+                NisarSubsetScienceCheckpointStateV2::InProgress
+            };
+            Ok(())
+        })?;
+        if validate_full || checkpoint.state == NisarSubsetScienceCheckpointStateV2::Complete {
+            checkpoint.validate_with_budget(
+                work,
+                plan,
+                workspace_canonical_path,
+                workspace_identity,
+                lineage_key_sha256,
+                execution_binding_sha256,
+                part_identity_sha256,
+                budget,
+            )?;
+        }
+        transfer_progress(NisarScienceTransferProgressV2::Committed(
+            checkpoint.committed_science_response_body_bytes,
+        ));
+        Ok(())
+    }
+
     fn fetch_exact_range(
         &self,
         current_asset: &mut std::sync::Arc<ResolvedAsset>,
@@ -3647,8 +4683,24 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     observed_response_body_bytes,
                     http_status,
                     transport_cause,
+                    retry_after: None,
                 })
             };
+        let failure_with_retry_after = |error,
+                                        request_count,
+                                        observed_response_body_bytes,
+                                        http_status,
+                                        transport_cause,
+                                        retry_after| {
+            Err(NisarSubsetScienceFetchFailureV2 {
+                error,
+                request_count,
+                observed_response_body_bytes,
+                http_status,
+                transport_cause,
+                retry_after,
+            })
+        };
         let failure = |error, request_count, observed_response_body_bytes| {
             failure_with(
                 error,
@@ -3690,7 +4742,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
         };
         let outcome = self
             .http
-            .send_resolved_exact_range_once_with_request_gate_and_bearer(
+            .send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
                 initial_asset.as_ref(),
                 start,
                 end_exclusive,
@@ -3698,6 +4750,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 proactive_bearer.as_ref().map(|(token, _)| token),
                 &stopped,
                 &reserve_request,
+                self.shared_direct_range_url.as_deref(),
             );
         let (mut response, mut request_count) = match outcome {
             ExactRangeSendOutcome::Response {
@@ -3711,12 +4764,13 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 request_count,
                 diagnostic,
             } => {
-                return failure_with(
+                return failure_with_retry_after(
                     NisarSubsetScienceTransferErrorV2::Transport,
                     request_count,
                     0,
                     diagnostic.http_status,
                     Some(diagnostic.cause.as_str()),
+                    diagnostic.retry_after,
                 );
             }
             ExactRangeSendOutcome::ProtocolRejected { request_count }
@@ -3771,7 +4825,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 drop(response);
                 let retry = self
                     .http
-                    .send_resolved_exact_range_once_with_request_gate_and_bearer(
+                    .send_resolved_exact_range_once_with_request_gate_bearer_and_direct_url(
                         initial_asset.as_ref(),
                         start,
                         end_exclusive,
@@ -3779,6 +4833,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         Some(&refreshed_token),
                         &stopped,
                         &reserve_request,
+                        self.shared_direct_range_url.as_deref(),
                     );
                 let (retry_response, retry_count) = match retry {
                     ExactRangeSendOutcome::Response {
@@ -3798,12 +4853,13 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         request_count: retry_count,
                         diagnostic,
                     } => {
-                        return failure_with(
+                        return failure_with_retry_after(
                             NisarSubsetScienceTransferErrorV2::Transport,
                             request_count.saturating_add(retry_count),
                             0,
                             diagnostic.http_status,
                             Some(diagnostic.cause.as_str()),
+                            diagnostic.retry_after,
                         );
                     }
                     ExactRangeSendOutcome::ProtocolRejected {
@@ -4240,6 +5296,132 @@ pub(crate) fn select_science_coalesced_cluster_v2(
         cluster.push((candidate_idx, cand.clone()));
     }
     (cluster.len() >= 2).then_some(cluster)
+}
+
+fn build_science_work_units(
+    planned_ranges: &[NisarSubsetPhysicalRangeV2],
+    already_handled_indices: &std::collections::BTreeSet<usize>,
+    max_span_bytes: u64,
+    max_gap_bytes: u64,
+    mut remaining_req_slots: u64,
+    mut extra_gap_slack: u64,
+) -> Result<Vec<ScienceWorkUnit>, NisarSubsetScienceTransferErrorV2> {
+    let mut units = Vec::new();
+    let mut index = 0_usize;
+    while index < planned_ranges.len() {
+        if already_handled_indices.contains(&index) {
+            index += 1;
+            continue;
+        }
+        let slices = if max_span_bytes > 0 {
+            if let Some(cluster) = select_science_coalesced_cluster_v2(
+                planned_ranges,
+                already_handled_indices,
+                index,
+                max_span_bytes,
+                max_gap_bytes,
+                remaining_req_slots,
+                extra_gap_slack,
+            ) {
+                cluster
+            } else {
+                vec![(index, planned_ranges[index].clone())]
+            }
+        } else {
+            vec![(index, planned_ranges[index].clone())]
+        };
+        let start = slices[0].1.start();
+        let end_exclusive = slices[slices.len() - 1].1.end_exclusive();
+        let span = end_exclusive
+            .checked_sub(start)
+            .ok_or(NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?;
+        let planned_bytes_sum = slices.iter().try_fold(0_u64, |acc, (_, range)| {
+            range
+                .len()
+                .ok()
+                .and_then(|len| acc.checked_add(len))
+                .ok_or(NisarSubsetScienceTransferErrorV2::AuthorityMismatch)
+        })?;
+        let gap_bytes = span
+            .checked_sub(planned_bytes_sum)
+            .ok_or(NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?;
+        let fetch_range = if slices.len() >= 2 {
+            NisarSubsetPhysicalRangeV2::for_cluster_prefetch(
+                start,
+                end_exclusive,
+                slices[0].1.logical_owners().to_vec(),
+            )
+        } else {
+            slices[0].1.clone()
+        };
+        extra_gap_slack = extra_gap_slack.saturating_sub(gap_bytes);
+        remaining_req_slots =
+            remaining_req_slots.saturating_sub(MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT);
+        let consumed = slices.len();
+        units.push(ScienceWorkUnit {
+            order: units.len(),
+            slices,
+            start,
+            end_exclusive,
+            planned_bytes_sum,
+            gap_bytes,
+            fetch_range,
+        });
+        index += consumed;
+    }
+    Ok(units)
+}
+
+fn reserve_atomic_slots(remaining: &std::sync::atomic::AtomicU64, wanted: u64) -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut current = remaining.load(Ordering::Acquire);
+    while current > 0 {
+        let take = current.min(wanted);
+        match remaining.compare_exchange_weak(
+            current,
+            current - take,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return take,
+            Err(actual) => current = actual,
+        }
+    }
+    0
+}
+
+fn reserve_atomic_bytes(remaining: &std::sync::atomic::AtomicU64, needed: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut current = remaining.load(Ordering::Acquire);
+    while current >= needed {
+        match remaining.compare_exchange_weak(
+            current,
+            current - needed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
+fn try_claim_auto_retry(counter: &std::sync::atomic::AtomicU32) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut current = counter.load(Ordering::Acquire);
+    while current < SCIENCE_EXECUTION_MAX_AUTOMATIC_RETRIES {
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
 }
 
 fn reserve_budget(
@@ -5896,5 +7078,156 @@ mod tests {
         )
         .expect("cluster up to index 1");
         assert_eq!(bounded.len(), 2);
+    }
+
+    #[test]
+    fn build_science_work_units_coalesces_2mib_gaps_and_preserves_resume_boundaries() {
+        let mib = 1024_u64 * 1024;
+        let chunk_len = 1_200_000_u64;
+        let mut planned = Vec::new();
+        let mut cursor = 1_000_000_000_u64;
+        // 80 rows x 3 chunks = 240 ranges; within each row two 1.2 MiB gaps
+        // (coalesced under 2 MiB, split under legacy 512 KiB), between rows 12 MiB gap.
+        for _row in 0..80_u64 {
+            for col in 0..3_u64 {
+                planned.push(NisarSubsetPhysicalRangeV2::for_cluster_prefetch(
+                    cursor,
+                    cursor + chunk_len,
+                    Vec::new(),
+                ));
+                cursor += chunk_len;
+                cursor += if col < 2 { 1_200_000 } else { 12 * mib };
+            }
+        }
+        assert_eq!(planned.len(), 240);
+        let empty = std::collections::BTreeSet::new();
+        let legacy_units = build_science_work_units(
+            &planned,
+            &empty,
+            NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+            512 * 1024,
+            10_000,
+            512 * mib,
+        )
+        .unwrap();
+        let new_units = build_science_work_units(
+            &planned,
+            &empty,
+            NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+            NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+            10_000,
+            512 * mib,
+        )
+        .unwrap();
+        assert_eq!(legacy_units.len(), 240);
+        assert_eq!(new_units.len(), 80);
+        assert_eq!(new_units.iter().filter(|u| u.is_coalesced()).count(), 80);
+        let covered: Vec<usize> = new_units
+            .iter()
+            .flat_map(|u| u.slices.iter().map(|(idx, _)| *idx))
+            .collect();
+        assert_eq!(covered, (0..240).collect::<Vec<_>>());
+        // Simulate batch commits: 80 units committed at 8 units/batch = 10 SQLite CAS commits
+        // vs 240 * 3 = 720 commits serially!
+        let batch_commits = new_units.len().div_ceil(SCIENCE_BATCH_COMMIT_MAX_UNITS_V2);
+        assert_eq!(batch_commits, 10);
+
+        // Simulate crash/cancel resume with first 30 ranges already committed.
+        let resumed_completed: std::collections::BTreeSet<usize> = (0..30).collect();
+        let resumed_units = build_science_work_units(
+            &planned,
+            &resumed_completed,
+            NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+            NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+            10_000,
+            512 * mib,
+        )
+        .unwrap();
+        let resumed_covered: Vec<usize> = resumed_units
+            .iter()
+            .flat_map(|u| u.slices.iter().map(|(idx, _)| *idx))
+            .collect();
+        assert_eq!(resumed_covered, (30..240).collect::<Vec<_>>());
+
+        // Tight extra_gap_slack prevents coalescing past budget.
+        let slack_limited = build_science_work_units(
+            &planned,
+            &empty,
+            NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+            NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+            10_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(slack_limited.len(), 240);
+        assert_eq!(slack_limited.iter().map(|u| u.gap_bytes).sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn streaming_queue_aimd_halving_and_bounds_never_deadlock() {
+        let metrics = NisarScienceTransferMetricsV2::default();
+        let make_state = |workers: usize| StreamingQueueSharedState {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            stop_flag: std::sync::atomic::AtomicBool::new(false),
+            active_worker_limit: std::sync::atomic::AtomicUsize::new(workers),
+            in_flight_workers: std::sync::atomic::AtomicUsize::new(0),
+            automatic_retries: std::sync::atomic::AtomicU32::new(0),
+            remaining_req_slots: std::sync::atomic::AtomicU64::new(100),
+            remaining_extra_response_bytes: std::sync::atomic::AtomicU64::new(1000),
+            backoff_until_ms: std::sync::atomic::AtomicU64::new(0),
+            progress_bytes: std::sync::atomic::AtomicU64::new(0),
+            in_flight_bytes: std::sync::Mutex::new(0),
+            in_flight_bytes_cv: std::sync::Condvar::new(),
+            worker_permit_lock: std::sync::Mutex::new(()),
+            worker_permit_cv: std::sync::Condvar::new(),
+            epoch_start: std::time::Instant::now(),
+            max_in_flight_bytes: 1024,
+        };
+
+        let asf = make_state(8);
+        asf.aimd_halve_workers(&metrics);
+        assert_eq!(
+            asf.active_worker_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            4
+        );
+        asf.aimd_halve_workers(&metrics);
+        assert_eq!(
+            asf.active_worker_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        asf.aimd_halve_workers(&metrics);
+        assert_eq!(
+            asf.active_worker_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        assert_eq!(
+            metrics
+                .aimd_backoffs
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+
+        let bhoonidhi = make_state(1);
+        bhoonidhi.aimd_halve_workers(&metrics);
+        assert_eq!(
+            bhoonidhi
+                .active_worker_limit
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+
+        // Verify cancel/stop unblocks a waiter on bounded in_flight_bytes immediately.
+        let control = WorkerControl::default();
+        assert!(asf.acquire_in_flight_bytes(900, &control));
+        let stop_result = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| asf.acquire_in_flight_bytes(500, &control));
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            asf.signal_stop();
+            waiter.join().unwrap()
+        });
+        assert!(!stop_result);
     }
 }
