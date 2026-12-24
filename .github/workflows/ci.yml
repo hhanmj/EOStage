@@ -140,6 +140,11 @@ jobs:
           python3 -m unittest scripts/tests/test_run_evals.py
           python3 scripts/run_evals.py --mode replay --validate-only
 
+      - name: Check geodata_tools.rs incremental freeze gate and error prescriptions
+        run: |
+          python3 scripts/check_geodata_tools_freeze.py
+          python3 -m unittest scripts/tests/test_check_geodata_tools_freeze.py
+
       - name: Set up Node
         if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-node@v4

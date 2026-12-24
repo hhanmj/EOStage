@@ -1,6 +1,83 @@
 {
  "schema_version": 1,
  "catalog_id": "eostage.agent-tools.v1",
+ "orthogonal_primitives": {
+  "spatial_context": {
+   "description": "Workspace and AOI geometry resolution, CRS coordinate transforms, and map canvas synchronization.",
+   "effect": [
+    "read",
+    "write"
+   ],
+   "resource": [
+    "local",
+    "network"
+   ]
+  },
+  "catalog_discover": {
+   "description": "Cross-source satellite, geodata, cloud catalog, and disaster event discovery with availability checks.",
+   "effect": [
+    "read"
+   ],
+   "resource": [
+    "local",
+    "network"
+   ]
+  },
+  "geo_inspect": {
+   "description": "Read-only inspection probes for local rasters, vectors, scripts, toolchains, and service readiness.",
+   "effect": [
+    "read"
+   ],
+   "resource": [
+    "local",
+    "network"
+   ]
+  },
+  "geo_compute": {
+   "description": "Controlled local or cloud geospatial compute execution with numeric health checks and lineage output.",
+   "effect": [
+    "write"
+   ],
+   "resource": [
+    "local",
+    "network",
+    "heavy"
+   ]
+  },
+  "transfer_job": {
+   "description": "Download, subset, chunked export, and background transfer job lifecycle management.",
+   "effect": [
+    "read",
+    "write"
+   ],
+   "resource": [
+    "local",
+    "network",
+    "heavy"
+   ]
+  },
+  "workspace_fs": {
+   "description": "Dual-zone workspace filesystem scanning, skill reading, and table, document, or vector export.",
+   "effect": [
+    "read",
+    "write"
+   ],
+   "resource": [
+    "local"
+   ]
+  },
+  "subagent_verify": {
+   "description": "Plan orchestration, goal checklists, user clarification, bounded web lookup, and verification.",
+   "effect": [
+    "read",
+    "write"
+   ],
+   "resource": [
+    "local",
+    "network"
+   ]
+  }
+ },
  "tools": [
   {
    "tool_id": "service_readiness",
@@ -36,6 +113,15 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -82,6 +168,15 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -130,6 +225,15 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "spatial_context",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -176,6 +280,17 @@
     "unknown": "stop"
    },
    "page_limit": 100,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Reads the frozen local workbench snapshot only; does not execute a fresh upstream query."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -225,6 +340,15 @@
     "unknown": "stop"
    },
    "page_limit": 100,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -271,6 +395,15 @@
     "unknown": "stop"
    },
    "page_limit": 100,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -315,6 +448,17 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Reports configured/unavailable categories only; does not verify live upstream token validity."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -362,6 +506,15 @@
     "auth": "login"
    },
    "page_limit": null,
+   "manifest_effect": "write",
+   "resource": "local",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -411,6 +564,15 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -455,6 +617,17 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Reports session category only; expired upstream tokens may still fail until re-authenticated."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -501,6 +674,15 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -547,6 +729,17 @@
     "unknown": "stop"
    },
    "page_limit": 100,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Large pages are capped and truncated with metadata; iterate with pagination or export the full batch."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -596,6 +789,17 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Zero mapped results can reflect upstream errors or strict filters rather than true archive absence."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -642,6 +846,19 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "network",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "SAR queries should avoid mixing ascending/descending passes or incompatible polarizations (e.g. VV+VH vs HH).",
+    "Optical cloud_cover_lte reflects scene-level metadata and does not guarantee cloud-free pixels over a small AOI.",
+    "DEM products differ in vertical datum (ellipsoid vs geoid) and surface vs bare-earth representation."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [
@@ -705,6 +922,17 @@
     "invalid": "fix_input"
    },
    "page_limit": null,
+   "manifest_effect": "write",
+   "resource": "network",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Requires an exact frozen search batch selection; SAR SLC/Burst companion orbit availability may lag acquisition."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [
@@ -762,6 +990,15 @@
     "auth": "login"
    },
    "page_limit": null,
+   "manifest_effect": "write",
+   "resource": "local",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -807,6 +1044,17 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "network",
+   "primitive_group": "spatial_context",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Multiple regions share names; verify hierarchy level and parent region before binding."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -850,6 +1098,18 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Local files only; does not stream remote HTTP/COG URLs.",
+    "DEM height values may reference ellipsoid (e.g. WGS84) or geoid (e.g. EGM2008) depending on source product."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -899,6 +1159,17 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "spatial_context",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Supports WGS84/CGCS2000 auditable PROJ transforms only; does not convert web-map GCJ-02 or BD-09 offsets."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -945,6 +1216,17 @@
     "unknown": "stop"
    },
    "page_limit": null,
+   "manifest_effect": "write",
+   "resource": "network",
+   "primitive_group": "spatial_context",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Administrative bindings require an exact admin_code from admin_boundary_search; polygons must stay in WGS84."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -988,6 +1270,17 @@
     "unsupported": "unsupported",
     "unknown": "stop"
    },
+   "manifest_effect": "read",
+   "resource": "local",
+   "primitive_group": "workspace_fs",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Read-only filename and metadata audit; does not verify internal raster band integrity or checksums."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1037,6 +1330,17 @@
     "unsupported": "unsupported",
     "unknown": "stop"
    },
+   "manifest_effect": "write",
+   "resource": "local",
+   "primitive_group": "workspace_fs",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Creates unique filenames and never overwrites existing files in place."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -1084,6 +1388,17 @@
     "unsupported": "unsupported",
     "unknown": "stop"
    },
+   "manifest_effect": "write",
+   "resource": "local",
+   "primitive_group": "workspace_fs",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Creates unique filenames and never overwrites existing files in place."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -1131,6 +1446,17 @@
     "unsupported": "unsupported",
     "unknown": "stop"
    },
+   "manifest_effect": "write",
+   "resource": "local",
+   "primitive_group": "workspace_fs",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "known_limitations": [
+    "Exports WGS84 vector bundles only; non-WGS84 inputs must be reprojected first."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -1150,6 +1476,15 @@
  "runtime_tools": [
   {
    "tool_id": "propose_plan",
+   "primitive_group": "subagent_verify",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1169,6 +1504,15 @@
   },
   {
    "tool_id": "ask_user_question",
+   "primitive_group": "subagent_verify",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1183,6 +1527,15 @@
   },
   {
    "tool_id": "map_workspace_action",
+   "primitive_group": "spatial_context",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1197,6 +1550,15 @@
   },
   {
    "tool_id": "goal_manifest",
+   "primitive_group": "subagent_verify",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1214,6 +1576,17 @@
   },
   {
    "tool_id": "gee_catalog_search",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Catalog metadata discovery only; dataset availability and scale vary by region and date."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1231,6 +1604,17 @@
   },
   {
    "tool_id": "gee_dataset_advisor",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_skill"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Advisory selection guidance only; verify live collection coverage and scale before export."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1248,6 +1632,17 @@
   },
   {
    "tool_id": "gee_export_preflight",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Estimated export byte sizes may trigger chunk splitting under upstream request limits."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1261,6 +1656,17 @@
   },
   {
    "tool_id": "gee_check_availability",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Archive scene counts do not guarantee pixel-level clear-sky observations under cloud masks."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1274,6 +1680,18 @@
   },
   {
    "tool_id": "gee_cloud_analyze",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "merge_into_geo_compute"
+   },
+   "effect": "write",
+   "resource": "network",
+   "known_limitations": [
+    "Cloud optical products require explicit cloud masking and scale factor handling before aggregation.",
+    "Large AOIs may hit upstream memory limits without geometry simplification or chunked tiling."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -1292,6 +1710,17 @@
   },
   {
    "tool_id": "gee_chunked_download",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "Chunked exports must preserve nodata masks to avoid zero-filling invalid pixels in downstream stats."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -1309,6 +1738,17 @@
   },
   {
    "tool_id": "gee_script_inspect",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_skill"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Static audit only; never executes arbitrary local Python scripts."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1323,6 +1763,17 @@
   },
   {
    "tool_id": "gee_quota_status",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Reflects current account/project visibility only; cannot modify upstream billing or quota limits."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1337,6 +1788,15 @@
   },
   {
    "tool_id": "toolset_activate",
+   "primitive_group": "subagent_verify",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1351,6 +1811,17 @@
   },
   {
    "tool_id": "gis_toolchains_status",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Detects installed environments only; does not validate runtime package compatibility."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1368,6 +1839,17 @@
   },
   {
    "tool_id": "gis_local_process",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "Local filesystem inputs only; output CRS and nodata semantics must be checked before downstream analysis."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1387,6 +1869,17 @@
   },
   {
    "tool_id": "gis_external_execute",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "Writes are confined to controlled output directories; subprocesses run without guaranteed domain validation."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1406,6 +1899,17 @@
   },
   {
    "tool_id": "geo_vector_prepare",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_skill"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "Requires local georeferenced rasters with valid CRS and transform metadata."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1425,6 +1929,17 @@
   },
   {
    "tool_id": "geo_vector_inspect_tile",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_skill"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Inspects tiles from an existing geo_vector_prepare job only."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1439,6 +1954,17 @@
   },
   {
    "tool_id": "geo_vector_vectorize",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_skill"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "Requires a matching geo_vector_prepare revision; verify topology and area units after vectorization."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -1456,6 +1982,15 @@
   },
   {
    "tool_id": "skill_read",
+   "primitive_group": "workspace_fs",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -1470,6 +2005,17 @@
   },
   {
    "tool_id": "nisar_subset_preflight",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "L/S-band NISAR subset sizing depends on requested frequency/polarization groups and valid HDF5 bounds."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1487,6 +2033,17 @@
   },
   {
    "tool_id": "nisar_create_subset_task",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "AOI subsets must preserve geolocation/processing metadata subtrees and synchronized frequency inventories."
+   ],
    "capability_boundaries": {
     "execution_mode": "async_job",
     "requires_credentials": [],
@@ -1504,6 +2061,17 @@
   },
   {
    "tool_id": "global_disaster_search",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Event feeds vary in latency and completeness; empty results may reflect feed lag rather than absence."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1521,6 +2089,17 @@
   },
   {
    "tool_id": "aoi_validate_boundary",
+   "primitive_group": "spatial_context",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Cross-checked boundaries with excessive centroid drift or area mismatch fall back to bounded checks."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1538,6 +2117,19 @@
   },
   {
    "tool_id": "open_geodata_query",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "frozen_alias",
+    "phase2": "deprecated",
+    "phase3": "demote_to_plugin"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Frozen against new hardcoded dataset keys; route new sources via external STAC/MCP or geo_compute.",
+    "Mixed open sources differ in vertical datum (ellipsoid vs geoid), CRS, units, and update cadence.",
+    "Static read effect applies only to allowlisted search/preview calls; download, output_path, and local compute sub-modes (such as whitebox_run or duckdb_sql) carry write/heavy side effects gated by open_geodata_query_has_side_effect until split into transfer_job and geo_compute."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1555,6 +2147,17 @@
   },
   {
    "tool_id": "web_search",
+   "primitive_group": "subagent_verify",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Returns untrusted external snippets only; never cite snippets as verified catalog or task facts."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
@@ -1573,6 +2176,17 @@
   },
   {
    "tool_id": "web_fetch",
+   "primitive_group": "subagent_verify",
+   "lifecycle": {
+    "phase1": "alias_kept",
+    "phase2": "deprecated",
+    "phase3": "remove"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Public http/https only via SSRF guard; treats fetched content as untrusted external input."
+   ],
    "capability_boundaries": {
     "execution_mode": "sync_read",
     "requires_credentials": [],
