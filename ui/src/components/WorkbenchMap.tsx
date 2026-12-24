@@ -4431,7 +4431,9 @@ function WorkbenchMapComponent({
           geojson: { type: "FeatureCollection", features },
           strokeColor: "#8b5cf6",
           fillColor: "#8b5cf6",
-          fillOpacity: 0.06,
+          // Hollow stroked outlines only: overlapping SAR footprints must never
+          // alpha-stack into opaque solid purple blocks over the basemap.
+          fillOpacity: 0,
           lineWidth: 1.8,
           dashArray: [4, 3],
           opacity: agentOpacity,

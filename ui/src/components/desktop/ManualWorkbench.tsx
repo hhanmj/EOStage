@@ -375,6 +375,8 @@ export interface ManualWorkbenchProps {
   syncedAgentLayers?: readonly SyncedAgentMapLayer[];
   onToggleSyncedAgentLayer?: (layerId: string) => void;
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
+  /** Explicit one-shot fitBounds request keyed by nonce (e.g., Agent → Workbench sync). */
+  focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
   /** Unified layer-store workspace id; agent conversations pass their own bucket for strict isolation. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Clears the DEM / geodata raster overlay from the unified layer manager. */
@@ -546,6 +548,7 @@ export function ManualWorkbench({
   syncedAgentLayers = [],
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
+  focusBoundsRequest = null,
   mapWorkspaceId = "manual",
   onClearGeodataOverlay,
   onSendToAgent,
@@ -657,6 +660,14 @@ export function ManualWorkbench({
     bbox: Bbox;
     nonce: number;
   } | null>(null);
+  React.useEffect(() => {
+    if (!focusBoundsRequest) return;
+    sceneFocusNonceRef.current = Math.max(sceneFocusNonceRef.current + 1, focusBoundsRequest.nonce);
+    setSceneFocusBoundsRequest({
+      bbox: focusBoundsRequest.bbox,
+      nonce: sceneFocusNonceRef.current,
+    });
+  }, [focusBoundsRequest]);
   const handleFocusScene = useCallback((scene: SceneRow) => {
     const bbox = resolveSceneFocusBbox(scene);
     if (!bbox) return;

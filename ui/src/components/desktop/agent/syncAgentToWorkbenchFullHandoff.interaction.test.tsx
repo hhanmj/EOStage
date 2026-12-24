@@ -1,0 +1,635 @@
+import "../../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
+import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "@/lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
+import {
+  clearAgentSessionWorkspaceCache,
+  setAgentSessionWorkspaceState,
+} from "@/shell/api/agentSessionWorkspace";
+import { resetGeeLayerStoreForTest } from "@/lib/geeCloudSuiteClient";
+import { resetMapLayerStoreForTest } from "@/lib/mapLayerStore";
+import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "@/i18n";
+import type { Bbox, SceneRow } from "@/lib/bridge";
+import type { SourceDescriptor, SourceView } from "@/shell/api/types";
+import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
+import type { AgentChannelView } from "@/lib/generated/v3-contracts";
+
+if (typeof window !== "undefined") {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  if (typeof window.requestAnimationFrame === "undefined") {
+    window.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 16) as any;
+  }
+  if (typeof window.cancelAnimationFrame === "undefined") {
+    window.cancelAnimationFrame = (id) => clearTimeout(id as any);
+  }
+}
+
+const scopedSource = (url: string) =>
+  `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+
+const hooks = registerHooks({
+  load(url, context, nextLoad) {
+    if (
+      url.endsWith("/DesktopWorkbench.tsx") ||
+      url.endsWith("/DesktopAgentWorkbench.tsx") ||
+      url.endsWith("/WorkbenchMap.tsx")
+    ) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: transformSync(scopedSource(url), {
+          loader: url.endsWith(".ts") ? "ts" : "tsx",
+          format: "esm",
+          jsx: "automatic",
+        }).code,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { DesktopWorkbench } = await import("../DesktopWorkbench");
+const { WorkbenchMap } = await import("../../WorkbenchMap");
+hooks.deregister();
+
+const HONGHE_BBOX: Bbox = { west: 102.0, south: 23.0, east: 102.8, north: 23.6, crs: "EPSG:4326" };
+const HONGHE_POLYGON = {
+  type: "Polygon",
+  coordinates: [[[102.0, 23.0], [102.8, 23.0], [102.8, 23.6], [102.0, 23.6], [102.0, 23.0]]],
+};
+
+const LINZHI_BBOX: Bbox = { west: 93.1, south: 28.5, east: 96.4, north: 30.8, crs: "EPSG:4326" };
+const LINZHI_POLYGON = {
+  type: "Polygon",
+  coordinates: [[[93.1, 28.5], [96.4, 28.5], [96.4, 30.8], [93.1, 30.8], [93.1, 28.5]]],
+};
+
+function makeNisarScene(idx: number, direction: "ASCENDING" | "DESCENDING", day: string): SceneRow {
+  const id = `NISAR_L1_PR_RSLC_00${idx}_LINZHI_${day.replace(/-/g, "")}`;
+  const west = 93.2 + idx * 0.15;
+  const south = 28.6 + (idx % 2) * 0.2;
+  const east = west + 1.8;
+  const north = south + 1.5;
+  return {
+    scene_id: id,
+    product_key: id,
+    granule_name: id,
+    display_name: id,
+    product_type: "RSLC",
+    orbit_direction: direction,
+    relative_orbit: 100 + (idx % 2),
+    frame: 50 + (idx % 2),
+    path: 100 + (idx % 2),
+    polarization: "HH+HV",
+    acquisition_datetime: `${day}T11:22:33Z`,
+    provider: "asf",
+    platform: "NISAR",
+    beam_mode: "LSAR",
+    size_bytes: 12_000_000_000,
+    footprint_bbox: { west, south, east, north, crs: "EPSG:4326" },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[west, south], [east, south], [east, north], [west, north], [west, south]]],
+    },
+  } as SceneRow;
+}
+
+const HONGHE_STORE_ITEMS = [1, 2].map((idx) => ({
+  item_id: `S1A_HONGHE_OLD_${idx}`,
+  provider_id: "asf",
+  display_name: `S1A_IW_SLC__1SDV_HONGHE_OLD_${idx}`,
+  acquisition_datetime: `2025-11-0${idx}T11:00:00Z`,
+  footprint_geojson: HONGHE_POLYGON,
+  metadata: {
+    logical_dataset: "sar.sentinel-1",
+    product_kind: "sar_scene",
+    properties: {
+      product_type: "SLC",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 62,
+      polarization: "VV+VH",
+      beam_mode: "IW",
+    },
+    assets: [{ asset_key: "archive", size_bytes: 4_000_000_000 }],
+  },
+  payload: {},
+  asset_access: { expected_size_bytes: 4_000_000_000 },
+  execution_policy: null,
+}));
+
+const LINZHI_NISAR_SCENES: SceneRow[] = [
+  makeNisarScene(1, "ASCENDING", "2026-01-12"),
+  makeNisarScene(2, "ASCENDING", "2026-01-24"),
+  makeNisarScene(3, "DESCENDING", "2026-02-05"),
+  makeNisarScene(4, "DESCENDING", "2026-02-17"),
+];
+
+const defaultChannel: AgentChannelView = {
+  id: "main",
+  protocol: "chat_completions",
+  base_url: "https://example.invalid/v1",
+  model: "test-model",
+  reasoning_mode: "default",
+  models: [
+    {
+      id: "test-model",
+      name: "Test Model",
+      context_window: 128000,
+      input_types: ["text"],
+      reasoning_levels: [],
+    },
+  ],
+  key_ready: true,
+  is_default: true,
+};
+
+function createAgentBridgeForSync(): DesktopAgentBridge {
+  const session = {
+    session_id: "sess-linzhi-nisar",
+    title: "检索林芝可用 NISAR 数据",
+    created_at: "2026-12-20T05:00:00Z",
+    updated_at: "2026-12-20T05:10:00Z",
+    run_ids: ["run-1"],
+  };
+  const events = [
+    {
+      seq: 1,
+      ts: "2026-12-20T05:00:01Z",
+      kind: "message",
+      payload: {
+        run_id: "run-1",
+        role: "user",
+        text: "检索林芝可用的 NISAR L 波段 RSLC 数据",
+        context: null,
+      },
+    },
+    {
+      seq: 2,
+      ts: "2026-12-20T05:00:10Z",
+      kind: "message",
+      payload: {
+        run_id: "run-1",
+        role: "assistant",
+        text: "已检索到林芝市 4 景 NISAR L-Band RSLC 数据。",
+        context: null,
+      },
+    },
+  ];
+  return {
+    channelsGet: async () => [defaultChannel],
+    channelsModels: async () => ["test-model"],
+    channelsProbeDraft: async () => ({
+      result: { ok: true, code: null, status: null, model_count: 1 },
+      models: ["test-model"],
+    }),
+    channelsSave: async () => [defaultChannel],
+    channelsTest: async () => ({ ok: true, code: null, status: null, model_count: 1 }),
+    channelsTestDraft: async () => ({ ok: true, code: null, status: null, model_count: 1 }),
+    channelsSetDefault: async () => [defaultChannel],
+    channelsDelete: async () => [defaultChannel],
+    sessionsList: async () => [session],
+    sessionsCreate: async () => session,
+    sessionsDelete: async () => {},
+    sessionsRename: async (sid: string, title: string) => ({ ...session, session_id: sid, title }),
+    sessionsSetPinned: async () => session,
+    sessionsSetArchived: async () => session,
+    sessionsMove: async () => session,
+    sessionsExport: async () => ({ format: "markdown", content: "", filename: "export.md" }),
+    sessionsExportTo: async () => "/tmp/export.md",
+    workspacesList: async () => [],
+    workspacesCreate: async (name: string) => ({ workspace_id: "ws-1", name, folder: null }),
+    workspacesUpdate: async (workspaceId: string) => ({ workspace_id: workspaceId, name: "ws", folder: null }),
+    workspacesDelete: async () => {},
+    sessionTruncate: async (_sid: string, beforeSeq: number) => ({
+      session,
+      cursor: Math.max(0, beforeSeq - 1),
+      aoi_restored: false,
+    }),
+    send: async () => "run-1",
+    runCancel: async () => true,
+    stopAll: async () => ({
+      requested_at: "2026-12-20T05:00:00Z",
+      cancelled_runs: [],
+      cancelled_tasks: [],
+      errors: [],
+    }),
+    streamPoll: async (_sid: string, cursor: number) => ({
+      events: events.filter((e) => e.seq > cursor),
+      cursor: events.length,
+    }),
+    planApprove: async () => {},
+    planReject: async () => {},
+    runsList: async () => [],
+    runsOpen: async () => ({
+      run_id: "run-1",
+      session_id: "sess-linzhi-nisar",
+      status: "completed",
+      started_at: "2026-12-20T05:00:00Z",
+      ended_at: "2026-12-20T05:00:12Z",
+      steps: [],
+    }),
+    sessionWork: async () => [],
+    permissionModeGet: async () => ({ effective: "auto_approve" }),
+    permissionModeSet: async () => ({ effective: "auto_approve" }),
+    answerQuestion: async () => ({ ok: true, question_id: "q-1" }),
+    skillsList: async () => [],
+    pluginsList: async () => [],
+    mcpList: async () => [],
+  } as unknown as DesktopAgentBridge;
+}
+
+function createFakeGlobeRuntime() {
+  const sources = new Map<string, any>();
+  const layers = new Map<string, any>();
+  const paintHistory: Array<{ layerId: string; prop: string; value: unknown }> = [];
+  const addedLayers: any[] = [];
+  const listeners = new Map<string, Set<(...args: any[]) => void>>();
+
+  const fakeMap: any = {
+    on(event: string, ...args: any[]) {
+      const fn = args[args.length - 1];
+      if (typeof fn === "function") {
+        let set = listeners.get(event);
+        if (!set) {
+          set = new Set();
+          listeners.set(event, set);
+        }
+        set.add(fn);
+        if (event === "load" || event === "style.load") {
+          setTimeout(() => fn({}), 0);
+        }
+      }
+      return fakeMap;
+    },
+    off() {
+      return fakeMap;
+    },
+    remove() {},
+    resize() {},
+    isStyleLoaded: () => true,
+    getProjection: () => ({ type: "mercator" }),
+    setProjection() {},
+    getTerrain: () => null,
+    setTerrain() {},
+    setStyle() {},
+    getStyle: () => ({ layers: Array.from(layers.values()), sources: {} }),
+    getSource: (id: string) => sources.get(id),
+    addSource(id: string, src: any) {
+      sources.set(id, {
+        ...src,
+        setData(next: any) {
+          src.data = next;
+        },
+      });
+    },
+    removeSource: (id: string) => sources.delete(id),
+    getLayer: (id: string) => layers.get(id),
+    addLayer(layer: any) {
+      addedLayers.push(layer);
+      layers.set(layer.id, { ...layer, paint: { ...(layer.paint ?? {}) }, layout: { ...(layer.layout ?? {}) } });
+    },
+    removeLayer: (id: string) => layers.delete(id),
+    setPaintProperty(layerId: string, prop: string, value: unknown) {
+      paintHistory.push({ layerId, prop, value });
+      const l = layers.get(layerId);
+      if (l) {
+        l.paint = { ...(l.paint ?? {}), [prop]: value };
+      }
+    },
+    setLayoutProperty(layerId: string, prop: string, value: unknown) {
+      const l = layers.get(layerId);
+      if (l) {
+        l.layout = { ...(l.layout ?? {}), [prop]: value };
+      }
+    },
+    setFeatureState() {},
+    removeFeatureState() {},
+    fitBounds() {},
+    jumpTo() {},
+    flyTo() {},
+    easeTo() {},
+    getBounds: () => ({
+      getWest: () => 90,
+      getSouth: () => 25,
+      getEast: () => 105,
+      getNorth: () => 35,
+    }),
+    getCenter: () => ({ lng: 95, lat: 29 }),
+    getZoom: () => 6,
+    getPitch: () => 0,
+    getBearing: () => 0,
+    setPadding() {},
+    getCanvas: () => ({ style: {}, width: 800, height: 600 }),
+    getCanvasContainer: () => document.createElement("div"),
+    queryRenderedFeatures: () => [],
+    addProtocol() {},
+    removeProtocol() {},
+  };
+
+  return {
+    sources,
+    layers,
+    addedLayers,
+    paintHistory,
+    runtime: {
+      Map: class {
+        constructor() {
+          return fakeMap;
+        }
+      },
+      NavigationControl: class {},
+      addProtocol() {},
+      removeProtocol() {},
+    } as any,
+  };
+}
+
+test.afterEach(() => {
+  cleanup();
+  clearTestDesktopShellBridge();
+  clearAgentSessionWorkspaceCache();
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  window.localStorage.clear();
+  window.location.hash = "";
+  setCurrentLocale("zh-CN");
+});
+
+test("Full Agent → Map Workbench handoff syncs AOI, datasource, dates, and scene list with zero duplicate purple ghost pill", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  clearAgentSessionWorkspaceCache();
+  const persistedAois: Array<{ display_name: string; source_kind: string; geometry: any }> = [];
+
+  const s1Source: SourceDescriptor = {
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1 SAR",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 300,
+    accounts: ["earthdata"],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const nisarSource: SourceDescriptor = {
+    ...s1Source,
+    resource_id: "science.nisar.l.rslc.provisional.v1",
+    group_id: "nisar",
+    display_name_zh: "NISAR L 波段 SAR",
+  };
+  const staleHongheView: SourceView = {
+    resource_id: "science.sentinel-1.standard.v1",
+    batch_id: "batch-honghe-stale",
+    revision: 1,
+    item_count: HONGHE_STORE_ITEMS.length,
+    searched_at: "2026-12-01T00:00:00Z",
+    pending_request_id: null,
+    last_error: null,
+  };
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: createAgentBridgeForSync(),
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        state: "working",
+        source_kind: "administrative_boundary",
+        geometry: HONGHE_POLYGON,
+        bbox: [HONGHE_BBOX.west, HONGHE_BBOX.south, HONGHE_BBOX.east, HONGHE_BBOX.north],
+        crs: "EPSG:4326",
+        display_name: "云南省 / 红河哈尼族彝族自治州 / 红河县",
+      }),
+      setWorkingAoi: async (req: any) => {
+        persistedAois.push({
+          display_name: req.display_name,
+          source_kind: req.source_kind,
+          geometry: req.geometry,
+        });
+        return {
+          state: "working",
+          source_kind: req.source_kind,
+          geometry: req.geometry,
+          bbox: req.bbox,
+          crs: req.crs,
+          display_name: req.display_name,
+        };
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [s1Source, nisarSource],
+        sourceViews: async () => [staleHongheView],
+        batchPage: async (requestedBatchId, requestedRevision, page, pageSize) => {
+          if (requestedBatchId === "batch-honghe-stale") {
+            return {
+              batch_id: "batch-honghe-stale",
+              revision: requestedRevision,
+              page,
+              page_size: pageSize,
+              total_count: HONGHE_STORE_ITEMS.length,
+              items: HONGHE_STORE_ITEMS,
+              rows: [],
+            };
+          }
+          return {
+            batch_id: requestedBatchId,
+            revision: requestedRevision,
+            page,
+            page_size: pageSize,
+            total_count: LINZHI_NISAR_SCENES.length,
+            items: [],
+            rows: [],
+          };
+        },
+      },
+    },
+  });
+
+  // Seed Agent session with Linzhi polygon AOI + NISAR L-Band RSLC + 4 scenes
+  await setAgentSessionWorkspaceState("sess-linzhi-nisar", {
+    workingAoi: LINZHI_BBOX,
+    workingGeometry: LINZHI_POLYGON,
+    aoiLabel: "西藏自治区林芝市",
+    resourceId: "science.nisar.l.rslc.provisional.v1",
+    batchId: "batch-linzhi-nisar",
+    scenes: LINZHI_NISAR_SCENES,
+    batchTotalCount: LINZHI_NISAR_SCENES.length,
+    batches: [
+      {
+        batchId: "batch-linzhi-nisar",
+        resourceId: "science.nisar.l.rslc.provisional.v1",
+        revision: 2,
+        scenes: LINZHI_NISAR_SCENES,
+        rowStates: new Map(),
+        totalCount: LINZHI_NISAR_SCENES.length,
+        updatedAtMs: Date.now(),
+      },
+    ],
+  });
+
+  window.location.hash = "#/agent";
+  const view = render(
+    <I18nProvider>
+      <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+    </I18nProvider>
+  );
+
+  // Open the seeded Linzhi NISAR session in Agent workbench
+  const sessionItem = await waitFor(() =>
+    view.getByText(/检索林芝可用 NISAR 数据/)
+  );
+  fireEvent.click(sessionItem);
+
+  // Open result panel / map so the sync button is visible
+  await waitFor(() => {
+    const pill = view.queryByTestId("agent-context-batch-pill");
+    if (pill) fireEvent.click(pill);
+    assert.ok(view.queryByTestId("btn-sync-agent-to-workbench") !== null);
+  });
+
+  // Trigger 「同步到地图工作台」
+  fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
+
+  // Wait for Manual Workbench to become active with Linzhi AOI + NISAR scenes
+  await waitFor(() => {
+    const wb = view.getByTestId("manual-workbench");
+    const text = wb.textContent || "";
+    assert.ok(text.includes("西藏自治区林芝市"), `AOI label should sync to Linzhi, got slice: ${text.slice(0, 400)}`);
+    assert.equal(text.includes("红河县"), false, "Stale Honghe AOI must not remain in Manual Workbench");
+    assert.ok(text.includes("NISAR_L1_PR_RSLC_001_LINZHI"), "Synced NISAR scene 1 must appear in results list");
+    assert.ok(text.includes("NISAR_L1_PR_RSLC_004_LINZHI"), "Synced NISAR scene 4 must appear in results list");
+    assert.equal(text.includes("S1A_IW_SLC__1SDV_HONGHE_OLD_1"), false, "Stale Honghe scenes must be replaced");
+  });
+
+  // Verify NO duplicate purple ghost provenance pill is rendered over adopted scenes
+  assert.ok(
+    view.queryByTestId("workbench-layer-provenance-bar") === null,
+    "Adopted scenes must not render duplicate 来自对话 ghost provenance bar"
+  );
+
+  // Verify persisted AOI backend call received real polygon + Linzhi label
+  await waitFor(() => {
+    assert.ok(
+      persistedAois.some((a) => a.display_name === "西藏自治区林芝市" && a.geometry?.type === "Polygon"),
+      "setWorkingAoi should persist the synced Linzhi polygon AOI"
+    );
+  });
+
+  // Verify dataset selector switched to NISAR L-Band SAR and date inputs synced
+  const wb = view.getByTestId("manual-workbench");
+  const sourceSelect = wb.querySelector(
+    'select:has(option[value="science.nisar.l.rslc.provisional.v1"])'
+  ) as HTMLSelectElement | null;
+  assert.ok(sourceSelect !== null, "Expected dataset selector in Manual Workbench");
+  assert.equal(sourceSelect.value, "science.nisar.l.rslc.provisional.v1", "Dataset selector must sync to NISAR L-Band");
+
+  const dateInputs = Array.from(wb.querySelectorAll('input[type="date"]')) as HTMLInputElement[];
+  assert.ok(
+    dateInputs.some((i) => i.value === "2026-01-12"),
+    `Start date input should sync to 2026-01-12, found: ${dateInputs.map((i) => i.value).join(", ")}`
+  );
+  assert.ok(
+    dateInputs.some((i) => i.value === "2026-02-17"),
+    `End date input should sync to 2026-02-17, found: ${dateInputs.map((i) => i.value).join(", ")}`
+  );
+
+  // Verify checking a synced scene works immediately
+  const checkBtn = Array.from(wb.querySelectorAll("button")).find((el) => {
+    const label = el.getAttribute("aria-label") || el.getAttribute("title") || "";
+    return label === "勾选此项" || label === "勾选" || label === "选择";
+  }) as HTMLButtonElement | undefined;
+  assert.ok(checkBtn !== undefined, "Expected selectable row check button for synced NISAR scene");
+  fireEvent.click(checkBtn);
+  await waitFor(() => {
+    const nextLabel = checkBtn.getAttribute("aria-label") || checkBtn.getAttribute("title") || "";
+    assert.ok(
+      nextLabel.includes("取消"),
+      `Synced scene check button should flip to uncheck label, got: ${nextLabel}`
+    );
+  });
+
+  // Verify grouping controls (平铺 / 同幅 / 同轨) exist and work immediately on synced scenes
+  const trackBtn = view.getByTestId("grouping-mode-track");
+  fireEvent.click(trackBtn);
+  await waitFor(() => {
+    assert.equal(trackBtn.getAttribute("aria-pressed"), "true");
+    assert.ok((wb.textContent || "").includes("轨道") || (wb.textContent || "").includes("Track"));
+  });
+
+  const frameBtn = view.getByTestId("grouping-mode-frame");
+  fireEvent.click(frameBtn);
+  await waitFor(() => {
+    assert.equal(frameBtn.getAttribute("aria-pressed"), "true");
+  });
+
+  const flatBtn = view.getByTestId("grouping-mode-flat");
+  fireEvent.click(flatBtn);
+  await waitFor(() => {
+    assert.equal(flatBtn.getAttribute("aria-pressed"), "true");
+    assert.ok((wb.textContent || "").includes("NISAR_L1_PR_RSLC_004_LINZHI"));
+  });
+});
+
+test("Fallback extraFootprintLayers renders strictly hollow outlines (fill-opacity: 0) with zero solid purple fill", async () => {
+  const fake = createFakeGlobeRuntime();
+  render(
+    <I18nProvider>
+      <div style={{ width: 900, height: 600 }}>
+        <WorkbenchMap
+          isVisible={true}
+          bbox={LINZHI_BBOX}
+          aoiBbox={LINZHI_BBOX}
+          aoiGeometry={LINZHI_POLYGON}
+          aoiName="西藏自治区林芝市"
+          scenes={[]}
+          globeRuntimeLoader={async () => fake.runtime}
+          extraFootprintLayers={[
+            {
+              id: "sess-fallback::batch-1",
+              sessionId: "sess-fallback",
+              sessionTitle: "林芝检索",
+              batchId: "batch-1",
+              resourceId: "science.nisar.l.rslc.provisional.v1",
+              sourceLabel: "NISAR L 波段 SAR",
+              aoiBbox: LINZHI_BBOX,
+              aoiGeometry: LINZHI_POLYGON,
+              aoiLabel: "西藏自治区林芝市",
+              scenes: LINZHI_NISAR_SCENES,
+              visible: true,
+              syncedAtMs: Date.now(),
+            },
+          ]}
+        />
+      </div>
+    </I18nProvider>
+  );
+
+  await waitFor(() => {
+    const fillLayer = fake.layers.get("globe-extra-synced-agent-sess-fallback::batch-1-fill");
+    const lineLayer = fake.layers.get("globe-extra-synced-agent-sess-fallback::batch-1-line");
+    assert.ok(fillLayer, "Expected fallback extra fill layer to be synced");
+    assert.ok(lineLayer, "Expected fallback extra line layer to be synced");
+    assert.equal(
+      fillLayer.paint["fill-opacity"],
+      0,
+      "Fallback synced-agent layer MUST have fill-opacity 0 (no solid purple fill stacking)"
+    );
+    assert.ok(lineLayer.paint["line-opacity"] > 0, "Fallback synced-agent outline must remain visible");
+  });
+});
