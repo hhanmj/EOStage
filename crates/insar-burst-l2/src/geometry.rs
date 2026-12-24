@@ -500,6 +500,22 @@ impl TwoStageGeometryLut {
         line: f64,
         sample: f64,
         h_geogrid: f64,
+        dem_sampler: F,
+    ) -> Result<(PixelGeometry, bool), BurstL2Error>
+    where
+        F: FnMut(f64, f64) -> Result<Option<f64>, BurstL2Error>,
+    {
+        self.solve_pixel_with_dem_init(line, sample, h_geogrid, h_geogrid, dem_sampler)
+    }
+
+    /// Warm-started variant accepting a neighbor's converged `h_init` to cut fixed-point
+    /// iterations down to 1–2 while preserving `h_fallback` when the DEM has no coverage.
+    pub fn solve_pixel_with_dem_init<F>(
+        &self,
+        line: f64,
+        sample: f64,
+        h_init: f64,
+        h_fallback: f64,
         mut dem_sampler: F,
     ) -> Result<(PixelGeometry, bool), BurstL2Error>
     where
@@ -507,7 +523,7 @@ impl TwoStageGeometryLut {
     {
         let h_min_clamp = self.heights[0].min(DEM_HEIGHT_CLAMP_MIN_M);
         let h_max_clamp = self.heights[2].max(DEM_HEIGHT_CLAMP_MAX_M);
-        let mut h = h_geogrid.clamp(h_min_clamp, h_max_clamp);
+        let mut h = h_init.clamp(h_min_clamp, h_max_clamp);
         let mut used_dem = false;
         let mut alpha = DEM_INITIAL_DAMPING;
         let mut prev_step = f64::INFINITY;
@@ -517,7 +533,7 @@ impl TwoStageGeometryLut {
                 used_dem = true;
                 hd.clamp(h_min_clamp, h_max_clamp)
             } else {
-                h_geogrid.clamp(h_min_clamp, h_max_clamp)
+                h_fallback.clamp(h_min_clamp, h_max_clamp)
             };
             let raw_step = (h_target - h).abs();
             if raw_step > prev_step {

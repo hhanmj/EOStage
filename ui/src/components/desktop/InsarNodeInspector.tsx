@@ -154,6 +154,11 @@ const QC_METRIC_LABEL_KEYS: Record<string, MessageKey> = {
   geocoded_wgs84_bbox: "panels.insarWorkbench.qcMetricGeocodedBbox",
   geocode_valid_pixel_ratio: "panels.insarWorkbench.qcMetricGeocodeValidRatio",
   dem_fallback_ratio: "panels.insarWorkbench.qcMetricDemFallbackRatio",
+  burst_count: "panels.insarWorkbench.qcMetricBurstCount",
+  esd_applied: "panels.insarWorkbench.qcMetricEsdApplied",
+  esd_azimuth_offset_px: "panels.insarWorkbench.qcMetricEsdAzimuthOffset",
+  esd_coherence: "panels.insarWorkbench.qcMetricEsdCoherence",
+  esd_overlap_pixels: "panels.insarWorkbench.qcMetricEsdOverlapPixels",
 };
 
 function middleTruncateId(raw: string, head = 6, tail = 6): string {
@@ -201,6 +206,12 @@ const QC_METRIC_PHYSICAL_ORDER: readonly string[] = [
   "geocoded_wgs84_bbox",
   "geocode_valid_pixel_ratio",
   "dem_fallback_ratio",
+  // 7. Multi-burst stitching & ESD
+  "burst_count",
+  "esd_applied",
+  "esd_azimuth_offset_px",
+  "esd_coherence",
+  "esd_overlap_pixels",
 ];
 
 function getMetricOrderIndex(key: string): number {
@@ -260,6 +271,24 @@ function formatQcMetricValue(
   }
   if (key === "re_wrapped_rmse_rad" && typeof value === "number" && Number.isFinite(value)) {
     return `${value === 0 ? "0.0" : value.toExponential(1)} rad`;
+  }
+  if (key === "esd_applied" && typeof value === "boolean") {
+    return value
+      ? t("panels.insarWorkbench.qcEsdAppliedYes")
+      : t("panels.insarWorkbench.qcEsdAppliedNo");
+  }
+  if (key === "esd_azimuth_offset_px" && typeof value === "number" && Number.isFinite(value)) {
+    return `${value.toFixed(5)} px`;
+  }
+  if (key === "esd_coherence" && typeof value === "number" && Number.isFinite(value)) {
+    return value.toFixed(3);
+  }
+  if (
+    (key === "burst_count" || key === "esd_overlap_pixels") &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return value.toLocaleString();
   }
   if (key === "residue_density" && typeof value === "number" && Number.isFinite(value)) {
     return `${(value * 100).toFixed(2)}%`;
@@ -440,15 +469,21 @@ export function InsarNodeInspector({
     setBurstDraft(localBurstInputs ?? {});
   }, [projectId, localBurstInputs]);
 
-  const setBurstField = (key: keyof LocalBurstPairInputs, value: string) => {
+  type BurstStringPathKey =
+    | "master_tiff"
+    | "master_xml"
+    | "secondary_tiff"
+    | "secondary_xml"
+    | "dem_path"
+    | "master_eof"
+    | "secondary_eof";
+
+  const setBurstField = (key: BurstStringPathKey, value: string) => {
     const next: LocalBurstPairInputs = { ...burstDraft, [key]: value.trim() ? value : null };
     setBurstDraft(next);
   };
 
-  const browseBurstFile = async (
-    key: keyof LocalBurstPairInputs,
-    extensions: string[],
-  ) => {
+  const browseBurstFile = async (key: BurstStringPathKey, extensions: string[]) => {
     if (!isTauriDesktopHost()) return;
     const picked = await pickLocalBurstFilePath(extensions);
     if (picked) {
@@ -949,7 +984,7 @@ export function InsarNodeInspector({
           burstDraft.secondary_xml?.trim(),
       );
       const renderBurstPathRow = (
-        field: keyof LocalBurstPairInputs,
+        field: BurstStringPathKey,
         labelKey: MessageKey,
         exts: string[],
       ) => (
@@ -1003,6 +1038,71 @@ export function InsarNodeInspector({
               "secondary_xml",
               "panels.insarWorkbench.burstSecondaryXmlLabel",
               ["xml"],
+            )}
+            {(burstDraft.extra_burst_pairs ?? []).map((pair, idx) => (
+              <div
+                key={`extra-burst-${idx}`}
+                data-testid={`insar-burst-extra-pair-${idx}`}
+                className="rounded-sp-sm border border-sp-line bg-sp-card p-2 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-sp-text-secondary">
+                    {t("panels.insarWorkbench.burstExtraPairTitle", { n: String(idx + 2) })}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={`insar-burst-remove-extra-${idx}`}
+                    onClick={() => {
+                      const nextPairs = (burstDraft.extra_burst_pairs ?? []).filter(
+                        (_, i) => i !== idx,
+                      );
+                      setBurstDraft({ ...burstDraft, extra_burst_pairs: nextPairs });
+                    }}
+                    className="text-xs text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
+                  >
+                    {t("panels.insarWorkbench.burstRemoveExtraPairBtn")}
+                  </button>
+                </div>
+                {(
+                  [
+                    ["master_tiff", "panels.insarWorkbench.burstMasterTiffLabel"],
+                    ["master_xml", "panels.insarWorkbench.burstMasterXmlLabel"],
+                    ["secondary_tiff", "panels.insarWorkbench.burstSecondaryTiffLabel"],
+                    ["secondary_xml", "panels.insarWorkbench.burstSecondaryXmlLabel"],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <input
+                    key={k}
+                    type="text"
+                    placeholder={t(lbl)}
+                    aria-label={t(lbl)}
+                    data-testid={`insar-burst-extra-${idx}-${k}`}
+                    value={pair[k]}
+                    onChange={(e) => {
+                      const nextPairs = (burstDraft.extra_burst_pairs ?? []).slice();
+                      nextPairs[idx] = { ...pair, [k]: e.target.value };
+                      setBurstDraft({ ...burstDraft, extra_burst_pairs: nextPairs });
+                    }}
+                    className="eo-settings-input h-7 w-full font-mono text-xs"
+                  />
+                ))}
+              </div>
+            ))}
+            {(burstDraft.extra_burst_pairs?.length ?? 0) < 8 && (
+              <button
+                type="button"
+                data-testid="insar-burst-add-extra-btn"
+                onClick={() => {
+                  const nextPairs = [
+                    ...(burstDraft.extra_burst_pairs ?? []),
+                    { master_tiff: "", master_xml: "", secondary_tiff: "", secondary_xml: "" },
+                  ];
+                  setBurstDraft({ ...burstDraft, extra_burst_pairs: nextPairs });
+                }}
+                className="eo-settings-btn-secondary h-7 w-full justify-center px-2 text-xs"
+              >
+                {t("panels.insarWorkbench.burstAddExtraPairBtn")}
+              </button>
             )}
             <div className="flex items-center gap-2 pt-1">
               {onUpdateLocalBurstInputs && (
@@ -1091,8 +1191,26 @@ export function InsarNodeInspector({
       }
 
       if (node.node_id === "l2_local_coreg_ifg") {
+        const hasExtra = (burstDraft.extra_burst_pairs?.length ?? 0) > 0;
         return (
           <div className="space-y-2">
+            {hasExtra && (
+              <label
+                title={t("panels.insarWorkbench.burstEsdEnabledHint")}
+                className="flex items-center gap-2 text-xs text-sp-text-secondary cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="insar-burst-esd-toggle"
+                  checked={burstDraft.esd_enabled ?? true}
+                  onChange={(e) =>
+                    setBurstDraft({ ...burstDraft, esd_enabled: e.target.checked })
+                  }
+                  className="h-3.5 w-3.5 accent-sp-accent-fill"
+                />
+                <span>{t("panels.insarWorkbench.burstEsdEnabledLabel")}</span>
+              </label>
+            )}
             {onRunLocalBurst && (
               <button
                 type="button"

@@ -281,7 +281,15 @@ pub fn parse_burst_xml_file(
 ) -> Result<BurstPhysicsMeta, BurstL2Error> {
     let root = parse_xml_file(xml_path)?;
     let inferred = infer_burst_id_from_paths(xml_path, tiff_path);
-    parse_burst_xml_element(&root, selector, inferred.as_ref())
+    let numeric_stem_idx = if inferred.is_none()
+        && selector.is_none_or(|s| {
+            s.relative_burst_id.is_none() && s.burst_index.is_none() && s.azimuth_time.is_none()
+        }) {
+        infer_numeric_burst_index(xml_path, tiff_path)
+    } else {
+        None
+    };
+    parse_burst_xml_element_inner(&root, selector, inferred.as_ref(), numeric_stem_idx)
 }
 
 /// Parses an ASF burst XML document (or standalone ESA `<product>`) from a string.
@@ -291,7 +299,21 @@ pub fn parse_burst_xml_str(
     inferred_id: Option<&ParsedBurstId>,
 ) -> Result<BurstPhysicsMeta, BurstL2Error> {
     let root = parse_xml_str(xml, "burst_xml")?;
-    parse_burst_xml_element(&root, selector, inferred_id)
+    parse_burst_xml_element_inner(&root, selector, inferred_id, None)
+}
+
+fn infer_numeric_burst_index(xml_path: &Path, tiff_path: Option<&Path>) -> Option<usize> {
+    for p in [tiff_path, Some(xml_path)].into_iter().flatten() {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            let trimmed = stem.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(idx) = trimmed.parse::<usize>() {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn infer_burst_id_from_paths(xml_path: &Path, tiff_path: Option<&Path>) -> Option<ParsedBurstId> {
@@ -316,10 +338,11 @@ fn infer_burst_id_from_paths(xml_path: &Path, tiff_path: Option<&Path>) -> Optio
     None
 }
 
-fn parse_burst_xml_element(
+fn parse_burst_xml_element_inner(
     root: &XmlElement,
     selector: Option<&BurstSelector>,
     inferred_id: Option<&ParsedBurstId>,
+    numeric_stem_idx: Option<usize>,
 ) -> Result<BurstPhysicsMeta, BurstL2Error> {
     let target_subswath = selector
         .and_then(|s| s.subswath)
@@ -401,6 +424,7 @@ fn parse_burst_xml_element(
         target_idx,
         target_time,
         has_explicit_selector,
+        numeric_stem_idx,
     )?;
     let burst_start_time = UtcTimestamp::parse(&req_text(burst_el, "azimuthTime")?)?;
     let rel_burst_id = opt_text(burst_el, "burstId").and_then(|s| s.parse::<u32>().ok());
@@ -748,6 +772,7 @@ fn select_burst<'a>(
     target_idx: Option<usize>,
     target_time: Option<UtcTimestamp>,
     has_explicit_selector: bool,
+    numeric_stem_idx: Option<usize>,
 ) -> Result<(usize, &'a XmlElement), BurstL2Error> {
     if let Some(want_rid) = target_rel_id {
         if let Some((i, b)) = bursts.iter().enumerate().find(|(_, el)| {
@@ -798,6 +823,17 @@ fn select_burst<'a>(
     }
     if !has_explicit_selector && bursts.len() == 1 {
         return Ok((0, bursts[0]));
+    }
+    if !has_explicit_selector && bursts.len() > 1 {
+        if let Some(stem_idx) = numeric_stem_idx {
+            if let Some(b) = bursts.get(stem_idx) {
+                return Ok((stem_idx, *b));
+            }
+            return Err(BurstL2Error::XmlParse(format!(
+                "inferred numeric burst stem index {stem_idx} out of range (count={})",
+                bursts.len()
+            )));
+        }
     }
     Err(BurstL2Error::XmlParse(format!(
         "XML contains {} bursts and no selector matched (rel_id={target_rel_id:?}, idx={target_idx:?}, time={target_time:?})",

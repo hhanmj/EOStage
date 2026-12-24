@@ -165,8 +165,9 @@ impl PhaseUnwrapper for QualityGuidedUnwrapper {
             }
         }
 
-        // 2. 2x2 closed-loop residue detection.
+        // 2. 2x2 closed-loop residue detection + 3x3 cluster mask.
         let mut residue_adj = vec![false; total];
+        let mut residue_cell = vec![false; total];
         let mut residue_count = 0u64;
         let mut valid_2x2_cells = 0u64;
         if width >= 2 && height >= 2 {
@@ -190,6 +191,7 @@ impl PhaseUnwrapper for QualityGuidedUnwrapper {
                         + wrap_principal((p00 as f64) - (p10 as f64));
                     if loop_sum.abs() > PI {
                         residue_count += 1;
+                        residue_cell[i00] = true;
                         residue_adj[i00] = true;
                         residue_adj[i01] = true;
                         residue_adj[i10] = true;
@@ -203,6 +205,35 @@ impl PhaseUnwrapper for QualityGuidedUnwrapper {
         } else {
             0.0
         };
+
+        // Sever spurious noisy bridges across open water / steep layover by masking out
+        // pixels inside dense 3x3 residue clusters with low-to-moderate coherence.
+        let cluster_coh_cap = (cfg.coherence_threshold + 0.15).min(0.45);
+        for r in 0..height {
+            let r0 = r.saturating_sub(1);
+            let r1 = (r + 1).min(height.saturating_sub(1));
+            for c in 0..width {
+                let idx = r * width + c;
+                if !mask[idx] || (coherence[idx] as f64) >= cluster_coh_cap {
+                    continue;
+                }
+                let c0 = c.saturating_sub(1);
+                let c1 = (c + 1).min(width.saturating_sub(1));
+                let mut local_res_3x3 = 0u8;
+                'count: for rr in r0..=r1 {
+                    let row_off = rr * width;
+                    for cc in c0..=c1 {
+                        if residue_cell[row_off + cc] {
+                            local_res_3x3 = local_res_3x3.saturating_add(1);
+                            if local_res_3x3 >= 2 {
+                                mask[idx] = false;
+                                break 'count;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 3. Composite quality map: coherence * exp(-PDV / 1.5) * residue-neighbor penalty.
         let mut dx_wrap = vec![f32::NAN; total];
@@ -279,7 +310,7 @@ impl PhaseUnwrapper for QualityGuidedUnwrapper {
                     0.0
                 };
                 let pdv = (var_x + var_y).sqrt();
-                let res_pen = if residue_adj[idx] { 0.25 } else { 1.0 };
+                let res_pen = if residue_adj[idx] { 0.05 } else { 1.0 };
                 let coh_val = (coherence[idx] as f64).clamp(0.0, 1.0);
                 quality[idx] = (coh_val * (-pdv / 1.5).exp() * res_pen).clamp(0.0, 1.0) as f32;
             }
@@ -431,10 +462,13 @@ impl PhaseUnwrapper for QualityGuidedUnwrapper {
                  heap: &mut BinaryHeap<(u32, Reverse<usize>, usize)>| {
                     let r = u / width;
                     let c = u % width;
+                    let qu = (quality[u].clamp(0.0, 1.0) as f64 * QUALITY_QUANT) as u32;
                     let mut try_push = |v: usize| {
                         if !visited[v] && conn_comp[v] as usize == cid {
                             let qv = (quality[v].clamp(0.0, 1.0) as f64 * QUALITY_QUANT) as u32;
-                            heap.push((qv, Reverse(v), u));
+                            // Bottleneck edge quality prevents leaking across weak noisy bridges.
+                            let q_edge = qu.min(qv);
+                            heap.push((q_edge, Reverse(v), u));
                         }
                     };
                     if r > 0 {

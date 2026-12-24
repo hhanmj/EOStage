@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use insar_s1_safe::types::{PassDirection, Platform, Polarization, Subswath, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::esd::EsdQcReport;
 use crate::geocode::{GeocodeConfig, GeocodeQcReport};
 use crate::goldstein::GoldsteinConfig;
 use crate::unwrap::{UnwrapConfig, UnwrapQcReport};
@@ -200,6 +201,8 @@ pub struct BurstIfgQcReport {
     pub unwrap_qc: Option<UnwrapQcReport>,
     #[serde(default)]
     pub geocode_qc: Option<GeocodeQcReport>,
+    #[serde(default)]
+    pub esd_qc: Option<EsdQcReport>,
     pub elapsed_ms_by_stage: BTreeMap<String, u64>,
     pub total_elapsed_ms: u64,
     pub artifacts: Vec<ArtifactEntry>,

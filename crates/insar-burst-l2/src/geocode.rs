@@ -190,6 +190,11 @@ pub fn geocode_to_wgs84(
         .checked_mul(geo_h)
         .ok_or_else(|| BurstL2Error::ArithmeticOverflow("geocoded grid size".to_string()))?;
 
+    let subgrid = match dem {
+        Some(d) => d.extract_subgrid(bbox_wsen, 0.05)?,
+        None => None,
+    };
+
     let exact_east = west + (geo_w as f64) * dx;
     let exact_south = north - (geo_h as f64) * dy;
     let mean_height_m = 0.5 * (h_range[0] + h_range[1]);
@@ -224,12 +229,18 @@ pub fn geocode_to_wgs84(
 
             for col in 0..geo_w {
                 let lon = west + ((col as f64) + 0.5) * dx;
-                let (h_m, used_fallback) = match dem {
-                    Some(d) => match d.sample_bilinear(lat, lon) {
+                let (h_m, used_fallback) = if let Some(ref sg) = subgrid {
+                    match sg.sample_bilinear(lat, lon) {
+                        Some(h) if h.is_finite() => (h, false),
+                        _ => (mean_height_m, true),
+                    }
+                } else if let Some(d) = dem {
+                    match d.sample_bilinear(lat, lon) {
                         Ok(Some(h)) if h.is_finite() => (h, false),
                         _ => (mean_height_m, true),
-                    },
-                    None => (mean_height_m, true),
+                    }
+                } else {
+                    (mean_height_m, true)
                 };
                 let x_ecef = llh_to_ecef(lat, lon, h_m);
                 let Ok((line_full, sample_full, _r_m)) =

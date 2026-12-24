@@ -582,6 +582,14 @@ export function InsarStandardWorkbenchView({
           geocode_resolution_deg: Number(
             inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
           ),
+          extra_burst_pairs: (inputs.extra_burst_pairs ?? []).filter(
+            (p) =>
+              p.master_tiff.trim() &&
+              p.master_xml.trim() &&
+              p.secondary_tiff.trim() &&
+              p.secondary_xml.trim(),
+          ),
+          esd_enabled: inputs.esd_enabled ?? true,
         });
         setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
       } catch (err) {
@@ -658,6 +666,14 @@ export function InsarStandardWorkbenchView({
           unwrap_min_component_pixels: unwrapMinPx,
           geocode_enabled: geocodeEnabled,
           geocode_resolution_deg: geocodeResDeg,
+          extra_burst_pairs: (inputs.extra_burst_pairs ?? []).filter(
+            (p) =>
+              p.master_tiff.trim() &&
+              p.master_xml.trim() &&
+              p.secondary_tiff.trim() &&
+              p.secondary_xml.trim(),
+          ),
+          esd_enabled: inputs.esd_enabled ?? true,
           overwrite: true,
         });
         const doneLine = `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`;

@@ -2,7 +2,10 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use insar_burst_l2::{run_single_burst_dinsar, BurstIfgRequest};
+use insar_burst_l2::{
+    run_multi_burst_dinsar, run_single_burst_dinsar, BurstIfgRequest, BurstPairPaths, EsdConfig,
+    MultiBurstIfgRequest,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -34,6 +37,8 @@ fn run() -> Result<(), String> {
     let mut ml_az: usize = 2;
     let mut overwrite = false;
     let mut allow_zero_temporal = false;
+    let mut esd_enabled = true;
+    let mut extra_pairs: Vec<BurstPairPaths> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -66,35 +71,93 @@ fn run() -> Result<(), String> {
             }
             "--overwrite" => overwrite = true,
             "--allow-zero-temporal" => allow_zero_temporal = true,
+            "--no-esd" => esd_enabled = false,
+            "--extra-pair" => {
+                let raw = next(&mut i)?;
+                let parts: Vec<&str> = raw.split(',').collect();
+                if parts.len() != 4 {
+                    return Err(
+                        "--extra-pair expects master_tiff,master_xml,secondary_tiff,secondary_xml"
+                            .to_string(),
+                    );
+                }
+                extra_pairs.push(BurstPairPaths {
+                    master_tiff: PathBuf::from(parts[0]),
+                    master_xml: PathBuf::from(parts[1]),
+                    secondary_tiff: PathBuf::from(parts[2]),
+                    secondary_xml: PathBuf::from(parts[3]),
+                    master_burst_selector: None,
+                    secondary_burst_selector: None,
+                });
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
     }
 
-    let mut req = BurstIfgRequest::new(
-        master_tiff.ok_or("missing --master-tiff")?,
-        master_xml.ok_or("missing --master-xml")?,
-        secondary_tiff.ok_or("missing --secondary-tiff")?,
-        secondary_xml.ok_or("missing --secondary-xml")?,
-        out_dir.ok_or("missing --out-dir")?,
-    );
-    req.dem_path = dem_path;
-    req.master_eof = master_eof;
-    req.secondary_eof = secondary_eof;
-    if let Some(dir) = rslc_dir {
-        req.rslc_output_dir = Some(dir);
-        req.write_rslc = true;
-    }
-    req.multilook_range = ml_rg;
-    req.multilook_azimuth = ml_az;
-    req.overwrite = overwrite;
-    req.allow_zero_temporal_baseline = allow_zero_temporal;
+    let m_tif = master_tiff.ok_or("missing --master-tiff")?;
+    let m_xml = master_xml.ok_or("missing --master-xml")?;
+    let s_tif = secondary_tiff.ok_or("missing --secondary-tiff")?;
+    let s_xml = secondary_xml.ok_or("missing --secondary-xml")?;
+    let out = out_dir.ok_or("missing --out-dir")?;
 
-    let res = run_single_burst_dinsar(
-        &req,
-        Some(&|p| eprintln!("[{:>5.1}%] {}: {}", p.fraction * 100.0, p.stage, p.message)),
-    )
-    .map_err(|e| e.to_string())?;
+    let progress = |p: insar_burst_l2::StageProgress| {
+        eprintln!("[{:>5.1}%] {}: {}", p.fraction * 100.0, p.stage, p.message);
+    };
+
+    let res = if extra_pairs.is_empty() {
+        let mut req = BurstIfgRequest::new(m_tif, m_xml, s_tif, s_xml, out);
+        req.dem_path = dem_path;
+        req.master_eof = master_eof;
+        req.secondary_eof = secondary_eof;
+        if let Some(dir) = rslc_dir {
+            req.rslc_output_dir = Some(dir);
+            req.write_rslc = true;
+        }
+        req.multilook_range = ml_rg;
+        req.multilook_azimuth = ml_az;
+        req.overwrite = overwrite;
+        req.allow_zero_temporal_baseline = allow_zero_temporal;
+        run_single_burst_dinsar(&req, Some(&progress)).map_err(|e| e.to_string())?
+    } else {
+        let mut pairs = Vec::with_capacity(1 + extra_pairs.len());
+        pairs.push(BurstPairPaths {
+            master_tiff: m_tif,
+            master_xml: m_xml,
+            secondary_tiff: s_tif,
+            secondary_xml: s_xml,
+            master_burst_selector: None,
+            secondary_burst_selector: None,
+        });
+        pairs.extend(extra_pairs);
+        let req = MultiBurstIfgRequest {
+            pairs,
+            master_eof,
+            secondary_eof,
+            dem_path,
+            output_dir: out,
+            rslc_output_dir: rslc_dir,
+            multilook_range: ml_rg,
+            multilook_azimuth: ml_az,
+            coherence_window_range: None,
+            coherence_window_azimuth: None,
+            geometry_mode: insar_burst_l2::GeometryMode::default(),
+            sinc_window: insar_burst_l2::SincWindow::default(),
+            allow_zero_temporal_baseline: allow_zero_temporal,
+            overwrite,
+            write_rslc: false,
+            include_preview_legend: true,
+            goldstein: insar_burst_l2::GoldsteinConfig::default(),
+            unwrap: insar_burst_l2::UnwrapConfig::default(),
+            geocode: insar_burst_l2::GeocodeConfig::default(),
+            run_unwrap: true,
+            esd: EsdConfig {
+                enabled: esd_enabled,
+                ..EsdConfig::default()
+            },
+        };
+        run_multi_burst_dinsar(&req, Some(&progress)).map_err(|e| e.to_string())?
+    };
 
     let summary = serde_json::to_string_pretty(&res.qc_report).map_err(|e| e.to_string())?;
     println!("{summary}");
@@ -106,6 +169,7 @@ fn print_usage() {
         "Usage: burst_ifg_cli --master-tiff <PATH> --master-xml <PATH> \\\n  \
          --secondary-tiff <PATH> --secondary-xml <PATH> --out-dir <PATH> \\\n  \
          [--dem <PATH>] [--master-eof <PATH>] [--secondary-eof <PATH>] [--rslc-dir <PATH>] \\\n  \
-         [--multilook-range N] [--multilook-azimuth N] [--overwrite] [--allow-zero-temporal]"
+         [--multilook-range N] [--multilook-azimuth N] [--extra-pair m_tif,m_xml,s_tif,s_xml] \\\n  \
+         [--no-esd] [--overwrite] [--allow-zero-temporal]"
     );
 }

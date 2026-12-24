@@ -247,6 +247,14 @@ pub struct InsarProjectRunEntry {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurstPairInputPaths {
+    pub master_tiff: String,
+    pub master_xml: String,
+    pub secondary_tiff: String,
+    pub secondary_xml: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalBurstPairInputs {
     #[serde(default)]
     pub master_tiff: Option<String>,
@@ -262,6 +270,10 @@ pub struct LocalBurstPairInputs {
     pub master_eof: Option<String>,
     #[serde(default)]
     pub secondary_eof: Option<String>,
+    #[serde(default)]
+    pub extra_burst_pairs: Vec<BurstPairInputPaths>,
+    #[serde(default = "default_true_sig")]
+    pub esd_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1599,6 +1611,10 @@ pub(crate) struct LocalBurstRunSignature {
     pub geocode_enabled: bool,
     #[serde(default = "default_geocode_res")]
     pub geocode_resolution_deg: f64,
+    #[serde(default)]
+    pub extra_burst_pairs: Vec<BurstPairInputPaths>,
+    #[serde(default = "default_true_sig")]
+    pub esd_enabled: bool,
 }
 
 fn default_true_sig() -> bool {
@@ -1717,13 +1733,18 @@ fn compute_sop01_stale_flags(
     let cur_dem = normalize_opt_str(inputs.and_then(|i| i.dem_path.as_deref()));
     let cur_meof = normalize_opt_str(inputs.and_then(|i| i.master_eof.as_deref()));
     let cur_seof = normalize_opt_str(inputs.and_then(|i| i.secondary_eof.as_deref()));
+    let cur_extra = inputs
+        .map(|i| i.extra_burst_pairs.as_slice())
+        .unwrap_or(&[]);
+    let cur_esd_en = inputs.map(|i| i.esd_enabled).unwrap_or(true);
 
     if let Some(ref sig) = bqc.signature {
         let rslc_stale = inputs.is_some()
             && ((cur_mt.is_some() && cur_mt.as_deref() != Some(sig.master_tiff.trim()))
                 || (cur_mx.is_some() && cur_mx.as_deref() != Some(sig.master_xml.trim()))
                 || (cur_st.is_some() && cur_st.as_deref() != Some(sig.secondary_tiff.trim()))
-                || (cur_sx.is_some() && cur_sx.as_deref() != Some(sig.secondary_xml.trim())));
+                || (cur_sx.is_some() && cur_sx.as_deref() != Some(sig.secondary_xml.trim()))
+                || cur_extra != sig.extra_burst_pairs.as_slice());
         let dem_orbit_stale = rslc_stale
             || (inputs.is_some()
                 && (cur_dem != normalize_opt_str(sig.dem_path.as_deref())
@@ -1734,6 +1755,7 @@ fn compute_sop01_stale_flags(
             || cur_ml_rg != sig.multilook_range
             || cur_ml_az != sig.multilook_azimuth
             || cur_write_rslc != sig.write_rslc
+            || (!cur_extra.is_empty() && cur_esd_en != sig.esd_enabled)
             || cur_gold_en != sig.goldstein_enabled
             || cur_gold_mode != sig.goldstein_alpha_mode
             || (cur_gold_mode == "fixed" && (cur_gold_alpha - sig.goldstein_alpha).abs() > 1e-6);
@@ -2132,6 +2154,19 @@ fn aggregate_stage_qc_reports(
                             metrics.insert(
                                 s("geocoded_wgs84_bbox"),
                                 serde_json::json!(gqc.wgs84_bbox),
+                            );
+                        }
+                        if let Some(ref eqc) = bqc.report.esd_qc {
+                            metrics.insert(s("burst_count"), serde_json::json!(eqc.burst_count));
+                            metrics.insert(s("esd_applied"), serde_json::json!(eqc.esd_applied));
+                            metrics.insert(
+                                s("esd_azimuth_offset_px"),
+                                json_f64(eqc.esd_azimuth_offset_px),
+                            );
+                            metrics.insert(s("esd_coherence"), json_f64(eqc.esd_coherence));
+                            metrics.insert(
+                                s("esd_overlap_pixels"),
+                                serde_json::json!(eqc.esd_overlap_pixels),
                             );
                         }
                         for w in &bqc.report.warnings {
@@ -3012,6 +3047,43 @@ pub fn update_project_recipe(
                         "local_burst_inputs.secondary_eof",
                         inp.secondary_eof.as_deref(),
                     )?,
+                    extra_burst_pairs: {
+                        let mut out = Vec::with_capacity(inp.extra_burst_pairs.len().min(8));
+                        for (idx, p) in inp.extra_burst_pairs.iter().take(8).enumerate() {
+                            let mt = validate_optional_path_str(
+                                &format!("local_burst_inputs.extra_burst_pairs[{idx}].master_tiff"),
+                                Some(p.master_tiff.as_str()),
+                            )?
+                            .unwrap_or_default();
+                            let mx = validate_optional_path_str(
+                                &format!("local_burst_inputs.extra_burst_pairs[{idx}].master_xml"),
+                                Some(p.master_xml.as_str()),
+                            )?
+                            .unwrap_or_default();
+                            let st = validate_optional_path_str(
+                                &format!(
+                                    "local_burst_inputs.extra_burst_pairs[{idx}].secondary_tiff"
+                                ),
+                                Some(p.secondary_tiff.as_str()),
+                            )?
+                            .unwrap_or_default();
+                            let sx = validate_optional_path_str(
+                                &format!(
+                                    "local_burst_inputs.extra_burst_pairs[{idx}].secondary_xml"
+                                ),
+                                Some(p.secondary_xml.as_str()),
+                            )?
+                            .unwrap_or_default();
+                            out.push(BurstPairInputPaths {
+                                master_tiff: mt,
+                                master_xml: mx,
+                                secondary_tiff: st,
+                                secondary_xml: sx,
+                            });
+                        }
+                        out
+                    },
+                    esd_enabled: inp.esd_enabled,
                 }),
             };
         }
@@ -4830,6 +4902,8 @@ mod tests {
             unwrap_min_component_pixels: 64,
             geocode_enabled: true,
             geocode_resolution_deg: insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG,
+            extra_burst_pairs: Vec::new(),
+            esd_enabled: true,
         };
         fs::write(
             pair_dir.join(L2_RUN_SIGNATURE_FILENAME),
@@ -4846,6 +4920,8 @@ mod tests {
             dem_path: None,
             master_eof: None,
             secondary_eof: None,
+            extra_burst_pairs: Vec::new(),
+            esd_enabled: true,
         };
         let fresh = update_project_recipe(
             &state,

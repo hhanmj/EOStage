@@ -2406,3 +2406,271 @@ fn preflight_rejects_invalid_slice2a_configs_zero_side_effects() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn esd_synthetic_dual_burst_offset_recovery() {
+    let dt_az = 1.0 / 486.486_310_299_552_94;
+    let fs_rg = 64_345_238.125_714_28;
+    let tau_0 = 5.331_378e-3;
+    let k_s = 3_950.0; // realistic IW steering Doppler rate (Hz/s)
+    let samples = 64usize;
+    let lines_per_burst = 1500usize;
+    let overlap_rows = 18usize;
+    let line_shift = (lines_per_burst - overlap_rows) as f64;
+    let k_line_start = lines_per_burst - overlap_rows;
+    let eta_c = 0.5 * ((lines_per_burst - 1) as f64) * dt_az;
+
+    let ramp_k = TopsRampParams::from_polynomials(
+        k_s,
+        eta_c,
+        dt_az,
+        tau_0,
+        fs_rg,
+        samples,
+        tau_0,
+        vec![-2_320.0, 2.5e5],
+        tau_0,
+        vec![15.0, -4.0e3],
+    )
+    .unwrap();
+    let ramp_next = TopsRampParams::from_polynomials(
+        k_s,
+        eta_c,
+        dt_az,
+        tau_0,
+        fs_rg,
+        samples,
+        tau_0,
+        vec![-2_320.0, 2.5e5],
+        tau_0,
+        vec![12.0, -3.5e3],
+    )
+    .unwrap();
+
+    // Inject exact +0.008 px azimuth shift and verify ESD recovers within < 0.0005 px.
+    let true_shift_px = 0.008_f64;
+    let true_dt_s = true_shift_px * dt_az;
+    let total = overlap_rows * samples;
+    let mut ifg_k = Vec::with_capacity(total);
+    let mut ifg_next = Vec::with_capacity(total);
+    let mut coh = vec![0.88_f64; total];
+    let mut seed: u64 = 0x5EED_E5D1;
+    let mut next_rand = || -> f64 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+    };
+
+    for r in 0..overlap_rows {
+        let lk = (k_line_start + r) as f64;
+        let ln = lk - line_shift;
+        for s in 0..samples {
+            let fk = insar_burst_l2::instantaneous_doppler_hz(&ramp_k, lk, s);
+            let fn_hz = insar_burst_l2::instantaneous_doppler_hz(&ramp_next, ln, s);
+            let base_phase = 0.7 * (r as f64 * 0.08 + s as f64 * 0.03);
+            let noise = 0.02 * next_rand();
+            let pk = base_phase + 2.0 * std::f64::consts::PI * fk * true_dt_s + noise;
+            let pn = base_phase + 2.0 * std::f64::consts::PI * fn_hz * true_dt_s - noise;
+            ifg_k.push(num_complex::Complex64::new(pk.cos(), pk.sin()));
+            ifg_next.push(num_complex::Complex64::new(pn.cos(), pn.sin()));
+        }
+    }
+    // Lower coherence on a few pixels to verify weighting ignores them cleanly.
+    coh[0] = 0.2;
+    coh[1] = 0.1;
+
+    let est = insar_burst_l2::estimate_esd_from_complex_overlap(
+        samples,
+        overlap_rows,
+        k_line_start,
+        line_shift,
+        &ramp_k,
+        &ramp_next,
+        &ifg_k,
+        &ifg_next,
+        &coh,
+        0.50,
+    )
+    .expect("ESD estimate");
+    let err_px = (est.delta_l_px - true_shift_px).abs();
+    assert!(
+        err_px < 0.0005,
+        "ESD shift error {err_px:.6} px (got {:.6}, want {true_shift_px:.6})",
+        est.delta_l_px
+    );
+
+    // Post-compensation residual overlap phase jump must be < 0.02 rad.
+    let resid_dt = (true_shift_px - est.delta_l_px) * dt_az;
+    let max_jump = (2.0 * std::f64::consts::PI * est.mean_delta_f_dc_hz * resid_dt).abs();
+    assert!(
+        max_jump < 0.02,
+        "post-ESD phase jump {max_jump:.5} rad >= 0.02"
+    );
+}
+
+#[test]
+fn multi_burst_midline_stitch_zero_black_seam() {
+    let samples = 16usize;
+    let b_lines = 12usize;
+    let shift = 8usize; // 4-line overlap [8..12) -> midline cut at row 10
+    let make_burst = |val: f32, hole_rows: &[usize]| -> (Vec<Complex32>, Vec<f32>, Vec<f32>) {
+        let mut ifg = vec![Complex32::new(val, 0.0); b_lines * samples];
+        let mut mp = vec![1.0f32; b_lines * samples];
+        let mut sp = vec![1.0f32; b_lines * samples];
+        for &hr in hole_rows {
+            for s in 0..samples {
+                ifg[hr * samples + s] = Complex32::new(f32::NAN, f32::NAN);
+                mp[hr * samples + s] = 0.0;
+                sp[hr * samples + s] = 0.0;
+            }
+        }
+        (ifg, mp, sp)
+    };
+    // Stagger valid samples: burst 0 misses row 9, burst 1 misses local row 2 (global row 10).
+    let (ifg0, mp0, sp0) = make_burst(1.0, &[9]);
+    let (ifg1, mp1, sp1) = make_burst(2.0, &[2]);
+    let stitched = insar_burst_l2::stitch_midline_seam(
+        samples,
+        &[0, shift],
+        &[b_lines, b_lines],
+        &[&ifg0, &ifg1],
+        &[&mp0, &mp1],
+        &[&sp0, &sp1],
+    )
+    .expect("stitch");
+    assert_eq!(stitched.lines, 20);
+    // Every row in the overlap must be finite with ZERO NaN black seam!
+    for gr in 0..stitched.lines {
+        for s in 0..samples {
+            let z = stitched.ifg_complex[gr * samples + s];
+            assert!(
+                z.re.is_finite() && z.im.is_finite(),
+                "unexpected NaN seam at global row={gr}, sample={s}"
+            );
+        }
+    }
+    // Row 8 uses burst 0 (1.0); row 9 falls back to burst 1 (2.0); row 10 falls back to burst 0 (1.0); row 11 uses burst 1 (2.0).
+    assert_eq!(stitched.ifg_complex[8 * samples].re, 1.0);
+    assert_eq!(stitched.ifg_complex[9 * samples].re, 2.0);
+    assert_eq!(stitched.ifg_complex[10 * samples].re, 1.0);
+    assert_eq!(stitched.ifg_complex[11 * samples].re, 2.0);
+}
+
+#[test]
+fn dem_subgrid_lockfree_matches_geotiff_exact() {
+    let w = 40usize;
+    let h = 32usize;
+    let mut vals = Vec::with_capacity(w * h);
+    for r in 0..h {
+        for c in 0..w {
+            vals.push(3200.0 + (r as f32) * 4.5 + (c as f32) * 2.25);
+        }
+    }
+    vals[5 * w + 7] = -9999.0; // NoData hole
+    let bytes = build_synthetic_dem_tiff(
+        w,
+        h,
+        DemSpec {
+            tiled: true,
+            deflate: true,
+            sample_fmt: 3,
+            bps: 32,
+            predictor: 3,
+            epsg: 4326,
+            lon0: 91.0,
+            lat0: 34.0,
+            step: 0.001,
+            nodata: Some("-9999"),
+        },
+        &vals,
+        &[],
+    );
+    let dem = GeoTiffDem::from_bytes(bytes).expect("parse DEM");
+    let bbox = dem.bbox_wgs84();
+    let subgrid = dem
+        .extract_subgrid(bbox, 0.05)
+        .expect("extract subgrid")
+        .expect("overlapping subgrid");
+    let mut max_err = 0.0f64;
+    for il in 0..=20 {
+        let lat = bbox[1] + (bbox[3] - bbox[1]) * (il as f64 / 20.0);
+        for is in 0..=20 {
+            let lon = bbox[0] + (bbox[2] - bbox[0]) * (is as f64 / 20.0);
+            let a = dem.sample_bilinear(lat, lon).expect("full sample");
+            let b = subgrid.sample_bilinear(lat, lon);
+            assert_eq!(
+                a.is_some(),
+                b.is_some(),
+                "validity mismatch at ({lat}, {lon})"
+            );
+            if let (Some(va), Some(vb)) = (a, b) {
+                max_err = max_err.max((va - vb).abs());
+            }
+        }
+    }
+    assert!(
+        max_err < 1e-5,
+        "subgrid vs GeoTiffDem max_err={max_err:.3e}"
+    );
+}
+
+#[test]
+fn xml_custom_folder_numeric_stem_selector() {
+    let dir = make_temp_dir("my_custom_burst");
+    let tiff_path = dir.join("7.tiff");
+    let xml_path = dir.join("7.xml");
+    write_dummy_cint16_tiff(&tiff_path, 32, 16);
+
+    let t0 = UtcTimestamp::parse("2026-10-19T11:50:20.000000").unwrap();
+    let mut bursts_xml = String::new();
+    for bi in 0..9usize {
+        let bt = t0.add_seconds(bi as f64 * 2.758).unwrap();
+        let fv = vec!["0"; 16].join(" ");
+        let lv = vec!["31"; 16].join(" ");
+        bursts_xml.push_str(&format!(
+            "<burst><azimuthTime>{}</azimuthTime><burstId>{}</burstId><firstValidSample>{fv}</firstValidSample><lastValidSample>{lv}</lastValidSample></burst>",
+            bt.format_iso_micros(),
+            305200 + bi
+        ));
+    }
+    let mut orb_xml = String::new();
+    for i in 0..12isize {
+        let t = t0.add_seconds(i as f64 * 5.0 - 10.0).unwrap();
+        orb_xml.push_str(&format!(
+            "<orbit><time>{}</time><position><x>168800</x><y>6243100</y><z>3318600</z></position><velocity><x>1570</x><y>-3530</y><z>6540</z></velocity></orbit>",
+            t.format_iso_micros()
+        ));
+    }
+    let mut gg_xml = String::new();
+    for il in 0..=9usize {
+        for is in [0usize, 31] {
+            gg_xml.push_str(&format!(
+                "<geolocationGridPoint><azimuthTime>{}</azimuthTime><slantRangeTime>0.0053</slantRangeTime><line>{}</line><pixel>{is}</pixel><latitude>{:.4}</latitude><longitude>{:.4}</longitude><height>4000</height><incidenceAngle>34.0</incidenceAngle></geolocationGridPoint>",
+                t0.add_seconds(il as f64 * 2.758).unwrap().format_iso_micros(),
+                il * 16,
+                33.4 + il as f64 * 0.15,
+                91.1 + (is as f64 / 31.0) * 0.8
+            ));
+        }
+    }
+    let xml = format!(
+        "<product><adsHeader><missionId>S1D</missionId><swath>IW1</swath><polarisation>VV</polarisation><absoluteOrbitNumber>12345</absoluteOrbitNumber></adsHeader><generalAnnotation><productInformation><pass>Ascending</pass><rangeSamplingRate>64345238.1257</rangeSamplingRate><radarFrequency>5405000454.334</radarFrequency><azimuthSteeringRate>1.590368</azimuthSteeringRate></productInformation><orbitList>{orb_xml}</orbitList><azimuthFmRateList><azimuthFmRate><azimuthTime>{}</azimuthTime><t0>0.0053</t0><azimuthFmRatePolynomial>-2320.0 0.0</azimuthFmRatePolynomial></azimuthFmRate></azimuthFmRateList></generalAnnotation><imageAnnotation><imageInformation><slantRangeTime>0.0053</slantRangeTime><azimuthTimeInterval>0.002055556</azimuthTimeInterval></imageInformation></imageAnnotation><dopplerCentroid><dcEstimateList><dcEstimate><azimuthTime>{}</azimuthTime><t0>0.0053</t0><dataDcPolynomial>0.0</dataDcPolynomial><geometryDcPolynomial>0.0</geometryDcPolynomial></dcEstimate></dcEstimateList></dopplerCentroid><swathTiming><linesPerBurst>16</linesPerBurst><samplesPerBurst>32</samplesPerBurst><burstList>{bursts_xml}</burstList></swathTiming><geolocationGrid><geolocationGridPointList>{gg_xml}</geolocationGridPointList></geolocationGrid></product>",
+        t0.format_iso_micros(),
+        t0.format_iso_micros()
+    );
+    fs::write(&xml_path, xml).unwrap();
+
+    // No BurstSelector, custom folder name without S1_..._BURST -> infers burst index 7 from 7.tiff!
+    let meta = insar_burst_l2::parse_burst_xml_file(&xml_path, Some(&tiff_path), None)
+        .expect("numeric stem burst 7 selection");
+    assert_eq!(meta.burst_index, 7);
+    assert_eq!(meta.relative_burst_id, Some(305207));
+
+    // Out-of-range numeric stem must fail closed.
+    let bad_tiff = dir.join("12.tiff");
+    let bad_xml = dir.join("12.xml");
+    fs::copy(&tiff_path, &bad_tiff).unwrap();
+    fs::copy(&xml_path, &bad_xml).unwrap();
+    assert!(insar_burst_l2::parse_burst_xml_file(&bad_xml, Some(&bad_tiff), None).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

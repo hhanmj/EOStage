@@ -7,8 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use insar_burst_l2::{
-    parse_burst_xml_file, preflight_burst_pair, run_single_burst_dinsar, BurstIfgQcReport,
-    BurstIfgRequest, PreflightPlan,
+    parse_burst_xml_file, preflight_burst_pair, preflight_multi_burst_pair, run_multi_burst_dinsar,
+    run_single_burst_dinsar, BurstIfgQcReport, BurstIfgRequest, BurstPairPaths, EsdConfig,
+    MultiBurstIfgRequest, PreflightPlan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +17,8 @@ use crate::error::ShellError;
 use crate::hyp3::shell_err;
 use crate::insar_mintpy::encode_safe_png_data_url;
 use crate::insar_project::{
-    resolve_canonical_project_root, InsarProjectRuntimeState, LocalBurstRunSignature,
-    L2_RUN_SIGNATURE_FILENAME,
+    resolve_canonical_project_root, BurstPairInputPaths, InsarProjectRuntimeState,
+    LocalBurstRunSignature, L2_RUN_SIGNATURE_FILENAME,
 };
 
 pub const L2_BURST_PROGRESS_EVENT: &str = "insar:l2-burst-progress";
@@ -62,6 +63,10 @@ pub struct LocalBurstIfgRequest {
     pub overwrite: Option<bool>,
     #[serde(default)]
     pub allow_zero_temporal_baseline: Option<bool>,
+    #[serde(default)]
+    pub extra_burst_pairs: Vec<BurstPairInputPaths>,
+    #[serde(default)]
+    pub esd_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -360,8 +365,13 @@ pub fn preflight_local_burst_ifg(
     };
 
     let burst_req = build_burst_request(req, out_dir, rslc_dir, true)?;
-    let plan = preflight_burst_pair(&burst_req)
-        .map_err(|e| shell_err("INSAR_L2_PREFLIGHT_FAILED", &e.to_string()))?;
+    let plan = if req.extra_burst_pairs.is_empty() {
+        preflight_burst_pair(&burst_req)
+    } else {
+        let multi = build_multi_burst_request(&burst_req, req)?;
+        preflight_multi_burst_pair(&multi)
+    }
+    .map_err(|e| shell_err("INSAR_L2_PREFLIGHT_FAILED", &e.to_string()))?;
 
     Ok(LocalBurstPreflightResponse {
         plan,
@@ -413,8 +423,75 @@ fn write_run_signature_atomic(
     Ok(())
 }
 
-/// Runs single-burst pure-Rust TOPS D-InSAR strictly inside the project's
-/// canonical `03_Ifg_Stacks/` and `02_RSLC_Pool/` directories.
+fn build_multi_burst_request(
+    primary: &BurstIfgRequest,
+    req: &LocalBurstIfgRequest,
+) -> Result<MultiBurstIfgRequest, ShellError> {
+    let mut pairs = Vec::with_capacity(1 + req.extra_burst_pairs.len());
+    pairs.push(BurstPairPaths {
+        master_tiff: primary.master_tiff.clone(),
+        master_xml: primary.master_xml.clone(),
+        secondary_tiff: primary.secondary_tiff.clone(),
+        secondary_xml: primary.secondary_xml.clone(),
+        master_burst_selector: None,
+        secondary_burst_selector: None,
+    });
+    for (idx, p) in req.extra_burst_pairs.iter().take(8).enumerate() {
+        let mt = validate_input_file_path(
+            &format!("extra_burst_pairs[{idx}].master_tiff"),
+            &p.master_tiff,
+        )?;
+        let mx = validate_input_file_path(
+            &format!("extra_burst_pairs[{idx}].master_xml"),
+            &p.master_xml,
+        )?;
+        let st = validate_input_file_path(
+            &format!("extra_burst_pairs[{idx}].secondary_tiff"),
+            &p.secondary_tiff,
+        )?;
+        let sx = validate_input_file_path(
+            &format!("extra_burst_pairs[{idx}].secondary_xml"),
+            &p.secondary_xml,
+        )?;
+        pairs.push(BurstPairPaths {
+            master_tiff: mt,
+            master_xml: mx,
+            secondary_tiff: st,
+            secondary_xml: sx,
+            master_burst_selector: None,
+            secondary_burst_selector: None,
+        });
+    }
+    Ok(MultiBurstIfgRequest {
+        pairs,
+        master_eof: primary.master_eof.clone(),
+        secondary_eof: primary.secondary_eof.clone(),
+        dem_path: primary.dem_path.clone(),
+        output_dir: primary.output_dir.clone(),
+        rslc_output_dir: primary.rslc_output_dir.clone(),
+        multilook_range: primary.multilook_range,
+        multilook_azimuth: primary.multilook_azimuth,
+        coherence_window_range: primary.coherence_window_range,
+        coherence_window_azimuth: primary.coherence_window_azimuth,
+        geometry_mode: primary.geometry_mode,
+        sinc_window: primary.sinc_window,
+        allow_zero_temporal_baseline: primary.allow_zero_temporal_baseline,
+        overwrite: primary.overwrite,
+        write_rslc: false,
+        include_preview_legend: false,
+        goldstein: primary.goldstein,
+        unwrap: primary.unwrap,
+        geocode: primary.geocode,
+        run_unwrap: primary.run_unwrap,
+        esd: EsdConfig {
+            enabled: req.esd_enabled.unwrap_or(true),
+            ..EsdConfig::default()
+        },
+    })
+}
+
+/// Runs single-burst or consecutive multi-burst pure-Rust TOPS D-InSAR strictly inside the
+/// project's canonical `03_Ifg_Stacks/` and `02_RSLC_Pool/` directories.
 pub fn run_local_burst_ifg(
     app: &tauri::AppHandle,
     project_state: &InsarProjectRuntimeState,
@@ -466,8 +543,13 @@ pub fn run_local_burst_ifg(
         );
     };
 
-    let result = run_single_burst_dinsar(&burst_req, Some(&progress_cb))
-        .map_err(|e| shell_err("INSAR_L2_RUN_FAILED", &e.to_string()))?;
+    let result = if req.extra_burst_pairs.is_empty() {
+        run_single_burst_dinsar(&burst_req, Some(&progress_cb))
+    } else {
+        let multi = build_multi_burst_request(&burst_req, req)?;
+        run_multi_burst_dinsar(&multi, Some(&progress_cb))
+    }
+    .map_err(|e| shell_err("INSAR_L2_RUN_FAILED", &e.to_string()))?;
 
     let sig = LocalBurstRunSignature {
         master_tiff: req.master_tiff.trim().to_owned(),
@@ -506,6 +588,8 @@ pub fn run_local_burst_ifg(
         unwrap_min_component_pixels: burst_req.unwrap.min_component_pixels,
         geocode_enabled: burst_req.geocode.enabled,
         geocode_resolution_deg: burst_req.geocode.resolution_deg,
+        extra_burst_pairs: req.extra_burst_pairs.clone(),
+        esd_enabled: req.esd_enabled.unwrap_or(true),
     };
     write_run_signature_atomic(&result.output_dir, &canon_root, &sig)?;
 
@@ -617,6 +701,8 @@ mod tests {
             geocode_resolution_deg: Some(insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG),
             overwrite: Some(true),
             allow_zero_temporal_baseline: Some(false),
+            extra_burst_pairs: Vec::new(),
+            esd_enabled: Some(true),
         };
         let out = base.join("out");
 

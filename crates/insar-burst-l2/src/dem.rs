@@ -13,6 +13,8 @@ const MAX_IFD_ENTRIES: usize = 1024;
 const MAX_TAG_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum allowed compressed or decompressed byte size for a single DEM strip or tile (32 MiB).
 pub const MAX_DEM_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum allowed memory footprint for a pre-loaded lock-free `DemSubgrid` (128 MiB).
+pub const MAX_DEM_SUBGRID_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ByteOrder {
@@ -240,6 +242,93 @@ impl DemBacking {
     }
 }
 
+/// Lock-free immutable elevation subgrid pre-loaded for a burst WGS84 bounding box.
+///
+/// Guarantees zero mutex contention and zero heap allocation inside `sample_bilinear`,
+/// while preserving exact numerical parity with `GeoTiffDem::sample_bilinear`.
+pub struct DemSubgrid {
+    width: usize,
+    height: usize,
+    row_offset: usize,
+    col_offset: usize,
+    full_width: usize,
+    full_height: usize,
+    geotransform: GeoTransform,
+    data: Vec<f32>,
+}
+
+impl DemSubgrid {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Samples WGS84 elevation at `(lat_deg, lon_deg)` using bilinear interpolation.
+    /// Returns `None` for out-of-bounds or NoData pixels with zero locking.
+    #[inline]
+    pub fn sample_bilinear(&self, lat_deg: f64, lon_deg: f64) -> Option<f64> {
+        let (col, row) = self.geotransform.geo_to_pixel_center(lon_deg, lat_deg);
+        if col < -0.5
+            || row < -0.5
+            || col > (self.full_width as f64) - 0.5
+            || row > (self.full_height as f64) - 0.5
+        {
+            return None;
+        }
+        let col_c = col.clamp(0.0, (self.full_width.saturating_sub(1)) as f64);
+        let row_c = row.clamp(0.0, (self.full_height.saturating_sub(1)) as f64);
+        let c0 = col_c.floor() as usize;
+        let r0 = row_c.floor() as usize;
+        let c1 = (c0 + 1).min(self.full_width - 1);
+        let r1 = (r0 + 1).min(self.full_height - 1);
+        let fx = col_c - c0 as f64;
+        let fy = row_c - r0 as f64;
+
+        let v00 = self.read_local(r0, c0);
+        let v01 = self.read_local(r0, c1);
+        let v10 = self.read_local(r1, c0);
+        let v11 = self.read_local(r1, c1);
+
+        if let (Some(a), Some(b), Some(c), Some(d)) = (v00, v01, v10, v11) {
+            let w00 = (1.0 - fy) * (1.0 - fx);
+            let w01 = (1.0 - fy) * fx;
+            let w10 = fy * (1.0 - fx);
+            let w11 = fy * fx;
+            return Some(w00 * a + w01 * b + w10 * c + w11 * d);
+        }
+
+        let candidates = [
+            (v00, fx * fx + fy * fy),
+            (v01, (1.0 - fx) * (1.0 - fx) + fy * fy),
+            (v10, fx * fx + (1.0 - fy) * (1.0 - fy)),
+            (v11, (1.0 - fx) * (1.0 - fx) + (1.0 - fy) * (1.0 - fy)),
+        ];
+        candidates
+            .into_iter()
+            .filter_map(|(v, dist)| v.map(|val| (val, dist)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(val, _)| val)
+    }
+
+    #[inline]
+    fn read_local(&self, full_row: usize, full_col: usize) -> Option<f64> {
+        let lr = full_row.checked_sub(self.row_offset)?;
+        let lc = full_col.checked_sub(self.col_offset)?;
+        if lr >= self.height || lc >= self.width {
+            return None;
+        }
+        let val = self.data[lr * self.width + lc] as f64;
+        if val.is_finite() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
 /// Pure-Rust read-only WGS84 GeoTIFF DEM reader supporting Strip & Tile,
 /// Int16 / Float32 / Float64, Uncompressed & Deflate, and Predictor 1 / 2 / 3.
 pub struct GeoTiffDem {
@@ -376,6 +465,159 @@ impl GeoTiffDem {
             .filter_map(|(v, dist)| v.map(|val| (val, dist)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(val, _)| val))
+    }
+
+    /// Pre-loads a lock-free `DemSubgrid` covering `bbox_wsen` (`[west, south, east, north]`)
+    /// expanded by `margin_deg`. Returns `Ok(None)` if the DEM does not overlap or the subgrid
+    /// would exceed `MAX_DEM_SUBGRID_BYTES` (128 MiB), allowing safe fallback to `GeoTiffDem`.
+    pub fn extract_subgrid(
+        &self,
+        bbox_wsen: [f64; 4],
+        margin_deg: f64,
+    ) -> Result<Option<DemSubgrid>, BurstL2Error> {
+        let [west, south, east, north] = bbox_wsen;
+        if !west.is_finite()
+            || !south.is_finite()
+            || !east.is_finite()
+            || !north.is_finite()
+            || !margin_deg.is_finite()
+            || margin_deg < 0.0
+        {
+            return Ok(None);
+        }
+        let w = west - margin_deg;
+        let e = east + margin_deg;
+        let s = (south - margin_deg).max(-90.0);
+        let n = (north + margin_deg).min(90.0);
+
+        let corners = [(w, s), (w, n), (e, s), (e, n)];
+        let mut min_col = f64::INFINITY;
+        let mut max_col = f64::NEG_INFINITY;
+        let mut min_row = f64::INFINITY;
+        let mut max_row = f64::NEG_INFINITY;
+        for &(lon, lat) in &corners {
+            let (col, row) = self.geotransform.geo_to_pixel_center(lon, lat);
+            min_col = min_col.min(col);
+            max_col = max_col.max(col);
+            min_row = min_row.min(row);
+            max_row = max_row.max(row);
+        }
+        if max_col < -0.5
+            || max_row < -0.5
+            || min_col > (self.width as f64) - 0.5
+            || min_row > (self.height as f64) - 0.5
+        {
+            return Ok(None);
+        }
+
+        // Guard band of 2 pixels guarantees bilinear stencil stays inside subgrid.
+        let col_offset = (min_col.floor() - 2.0).max(0.0) as usize;
+        let row_offset = (min_row.floor() - 2.0).max(0.0) as usize;
+        let col_end = (max_col.ceil() + 3.0).clamp(0.0, self.width as f64) as usize;
+        let row_end = (max_row.ceil() + 3.0).clamp(0.0, self.height as f64) as usize;
+        if col_end <= col_offset || row_end <= row_offset {
+            return Ok(None);
+        }
+
+        let sub_w = col_end - col_offset;
+        let sub_h = row_end - row_offset;
+        let Some(pixels) = sub_w.checked_mul(sub_h) else {
+            return Ok(None);
+        };
+        let Some(bytes) = pixels.checked_mul(4) else {
+            return Ok(None);
+        };
+        if bytes > MAX_DEM_SUBGRID_BYTES {
+            return Ok(None);
+        }
+
+        let mut data = vec![f32::NAN; pixels];
+        let nodata = self.nodata;
+        let normalize = |raw: f32| -> f32 {
+            let v = raw as f64;
+            if !v.is_finite() {
+                return f32::NAN;
+            }
+            if let Some(nd) = nodata {
+                if nd.is_finite() && (v - nd).abs() <= 1e-6 * nd.abs().max(1.0) {
+                    return f32::NAN;
+                }
+            }
+            raw
+        };
+
+        match self.layout {
+            BlockLayout::Strips { rows_per_strip } => {
+                let first_s = row_offset / rows_per_strip;
+                let last_s = (row_end - 1) / rows_per_strip;
+                for bi in first_s..=last_s {
+                    let block = self.get_or_decode_block(bi)?;
+                    let b_r0 = bi * rows_per_strip;
+                    let b_h = rows_per_strip.min(self.height.saturating_sub(b_r0));
+                    let r_start = row_offset.max(b_r0);
+                    let r_end = row_end.min(b_r0 + b_h);
+                    for fr in r_start..r_end {
+                        let lr = fr - b_r0;
+                        let dst_row = (fr - row_offset) * sub_w;
+                        let src_row = lr * self.width;
+                        for fc in col_offset..col_end {
+                            if let Some(&val) = block.get(src_row + fc) {
+                                data[dst_row + (fc - col_offset)] = normalize(val);
+                            }
+                        }
+                    }
+                }
+            }
+            BlockLayout::Tiles {
+                tile_width,
+                tile_height,
+                tiles_across,
+            } => {
+                let tr0 = row_offset / tile_height;
+                let tr1 = (row_end - 1) / tile_height;
+                let tc0 = col_offset / tile_width;
+                let tc1 = (col_end - 1) / tile_width;
+                for tr in tr0..=tr1 {
+                    let b_r0 = tr * tile_height;
+                    let r_start = row_offset.max(b_r0);
+                    let r_end = row_end.min(b_r0 + tile_height);
+                    for tc in tc0..=tc1 {
+                        let b_c0 = tc * tile_width;
+                        let c_start = col_offset.max(b_c0);
+                        let c_end = col_end.min(b_c0 + tile_width);
+                        let bi = tr
+                            .checked_mul(tiles_across)
+                            .and_then(|v| v.checked_add(tc))
+                            .ok_or_else(|| {
+                                BurstL2Error::DemDecode("tile index overflow".to_string())
+                            })?;
+                        let block = self.get_or_decode_block(bi)?;
+                        for fr in r_start..r_end {
+                            let lr = fr - b_r0;
+                            let dst_row = (fr - row_offset) * sub_w;
+                            let src_row = lr * tile_width;
+                            for fc in c_start..c_end {
+                                let lc = fc - b_c0;
+                                if let Some(&val) = block.get(src_row + lc) {
+                                    data[dst_row + (fc - col_offset)] = normalize(val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Some(DemSubgrid {
+            width: sub_w,
+            height: sub_h,
+            row_offset,
+            col_offset,
+            full_width: self.width,
+            full_height: self.height,
+            geotransform: self.geotransform,
+            data,
+        }))
     }
 
     /// Estimates fraction of valid DEM coverage over a burst geolocation grid.

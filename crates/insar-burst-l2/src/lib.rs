@@ -6,6 +6,7 @@
 pub mod atomic_io;
 pub mod dem;
 pub mod error;
+pub mod esd;
 pub mod fft2d;
 pub mod geocode;
 pub mod geometry;
@@ -14,6 +15,7 @@ pub mod interferogram;
 pub mod orbit;
 pub mod preview;
 pub mod resample;
+pub mod stitch;
 pub mod tiff_out;
 pub mod tops_ramp;
 pub mod types;
@@ -28,8 +30,14 @@ use std::time::Instant;
 use insar_s1_safe::tiff_io::{MeasurementTiffSpec, MeasurementTiffWriter};
 
 pub use atomic_io::preflight_burst_pair;
-pub use dem::{GeoTiffDem, MAX_DEM_BLOCK_BYTES};
+pub use dem::{DemSubgrid, GeoTiffDem, MAX_DEM_BLOCK_BYTES, MAX_DEM_SUBGRID_BYTES};
 pub use error::BurstL2Error;
+pub use esd::{
+    accumulate_overlap_esd, detect_burst_overlap, estimate_esd_from_complex_overlap,
+    finalize_esd_estimate, instantaneous_doppler_hz, BurstOverlapWindow, EsdConfig, EsdEstimate,
+    EsdQcReport, ESD_CONVERGENCE_PX, ESD_MAX_ITERS, ESD_MAX_ITER_SHIFT_PX, ESD_MAX_TOTAL_SHIFT_PX,
+    ESD_MIN_COHERENCE, ESD_MIN_PIXELS, ESD_MIN_WEIGHTED_COH,
+};
 pub use fft2d::{fft_1d_inplace, fft_2d_inplace};
 pub use geocode::{
     geocode_to_wgs84, sample_phase_unit_bilinear, sample_scalar_bilinear, write_geocoded_geotiffs,
@@ -41,7 +49,10 @@ pub use geometry::{
     solve_pixel_exact, BaselineSummary, PixelGeometry, TwoStageGeometryLut, C_LIGHT,
 };
 pub use goldstein::{apply_goldstein_filter, GoldsteinConfig, GoldsteinProduct};
-pub use interferogram::{compute_interferogram, read_cint16_burst_tiff, IfgKernelConfig};
+pub use interferogram::{
+    compute_full_res_burst_ifg, compute_interferogram, read_cint16_burst_tiff, BurstFullResIfg,
+    IfgKernelConfig,
+};
 pub use orbit::{OrbitInterpolator, OrbitSample, OrbitStateVector, ORBIT_INTERP_ORDER};
 pub use preview::{
     rdbu_r_rgb, twilight_shifted_rgb, viridis_rgb, write_coherence_preview,
@@ -50,6 +61,10 @@ pub use preview::{
     write_wrapped_phase_preview_with_legend,
 };
 pub use resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
+pub use stitch::{
+    preflight_multi_burst_pair, run_multi_burst_dinsar, stitch_midline_seam, BurstPairPaths,
+    MultiBurstIfgRequest, StitchedFullResIfg,
+};
 pub use tiff_out::{write_float32_geotiff, write_wgs84_float32_geotiff, GeoGcp};
 pub use tops_ramp::TopsRampParams;
 pub use types::{
@@ -199,6 +214,7 @@ pub fn run_single_burst_dinsar(
             geometry_mode: req.geometry_mode,
             sinc_window: req.sinc_window,
             capture_rslc,
+            azimuth_offset_correction_px: 0.0,
         },
     )?;
     stage_ms.insert(
@@ -630,6 +646,7 @@ pub fn run_single_burst_dinsar(
         goldstein_mean_alpha,
         unwrap_qc,
         geocode_qc,
+        esd_qc: None,
         elapsed_ms_by_stage: stage_ms,
         total_elapsed_ms: t_total.elapsed().as_millis() as u64,
         artifacts,

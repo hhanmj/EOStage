@@ -99,6 +99,13 @@ export interface InsarProjectRunEntry {
   timeseries_base_sha256?: string | null;
 }
 
+export interface BurstPairInputPaths {
+  master_tiff: string;
+  master_xml: string;
+  secondary_tiff: string;
+  secondary_xml: string;
+}
+
 export interface LocalBurstPairInputs {
   master_tiff?: string | null;
   master_xml?: string | null;
@@ -107,6 +114,8 @@ export interface LocalBurstPairInputs {
   dem_path?: string | null;
   master_eof?: string | null;
   secondary_eof?: string | null;
+  extra_burst_pairs?: BurstPairInputPaths[];
+  esd_enabled?: boolean;
 }
 
 export interface LocalBurstIfgRequest {
@@ -131,6 +140,8 @@ export interface LocalBurstIfgRequest {
   geocode_resolution_deg?: number;
   overwrite?: boolean;
   allow_zero_temporal_baseline?: boolean;
+  extra_burst_pairs?: BurstPairInputPaths[];
+  esd_enabled?: boolean;
 }
 
 export interface LocalBurstPreflightPlan {
@@ -174,6 +185,16 @@ export interface LocalBurstUnwrapQcReport {
   los_max_mm: number;
   los_mean_mm: number;
   los_p98_abs_mm: number;
+}
+
+export interface LocalBurstEsdQcReport {
+  burst_count: number;
+  esd_applied: boolean;
+  esd_azimuth_offset_px: number;
+  esd_coherence: number;
+  esd_overlap_pixels: number;
+  esd_iterations: number;
+  warnings?: string[];
 }
 
 export interface LocalBurstGeocodeQcReport {
@@ -220,6 +241,7 @@ export interface LocalBurstIfgQcReport {
   goldstein_mean_alpha?: number;
   unwrap_qc?: LocalBurstUnwrapQcReport | null;
   geocode_qc?: LocalBurstGeocodeQcReport | null;
+  esd_qc?: LocalBurstEsdQcReport | null;
   total_elapsed_ms: number;
 }
 
