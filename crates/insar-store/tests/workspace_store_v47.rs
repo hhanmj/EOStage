@@ -843,3 +843,235 @@ fn legacy_experiment_import_handles_case_colliding_project_slugs_without_fk_fail
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].uri, "file:///data/scene.tif");
 }
+
+#[test]
+fn manifest_sync_generates_collision_free_mount_ids_for_similar_and_long_aliases() {
+    let dir = TempDir::new("manifest-mount-id-collision");
+    let ws_root = dir.path().join("repo");
+    fs::create_dir_all(&ws_root).unwrap();
+
+    let long_prefix = "a".repeat(48);
+    let long_a = format!("{long_prefix}_alpha");
+    let long_b = format!("{long_prefix}_bravo");
+    let manifest = WorkspaceManifest {
+        schema_version: WORKSPACE_MANIFEST_SCHEMA_VERSION,
+        workspace: WorkspaceManifestSection {
+            id: "ws-alias-collision".to_owned(),
+            name: "Alias Collision".to_owned(),
+            default_target: "local".to_owned(),
+        },
+        spatial: None,
+        paths: WorkspaceManifestPaths::default(),
+        mounts: vec![
+            WorkspaceManifestMount {
+                alias: "raw".to_owned(),
+                uri: "file:///mnt/archive/raw".to_owned(),
+                access: DataMountAccessMode::ReadOnlyMount,
+                media_hint: None,
+                note: None,
+            },
+            WorkspaceManifestMount {
+                alias: "_raw".to_owned(),
+                uri: "file:///mnt/archive/underscore_raw".to_owned(),
+                access: DataMountAccessMode::ReadOnlyMount,
+                media_hint: None,
+                note: None,
+            },
+            WorkspaceManifestMount {
+                alias: long_a.clone(),
+                uri: "file:///mnt/archive/long_a".to_owned(),
+                access: DataMountAccessMode::ReadOnlyMount,
+                media_hint: None,
+                note: None,
+            },
+            WorkspaceManifestMount {
+                alias: long_b.clone(),
+                uri: "file:///mnt/archive/long_b".to_owned(),
+                access: DataMountAccessMode::ReadOnlyMount,
+                media_hint: None,
+                note: None,
+            },
+        ],
+        compute_local: Some(WorkspaceManifestLocalCompute::default()),
+    };
+    write_workspace_manifest_atomic(&ws_root, &manifest).unwrap();
+
+    let db_path = dir.path().join("store.sqlite3");
+    let mut store = TaskStore::open(&db_path).unwrap();
+    store
+        .create_workspace(&CreateWorkspaceRequest {
+            workspace_id: "ws-alias-collision".to_owned(),
+            name: "Initial".to_owned(),
+            slug: "alias-collision".to_owned(),
+            root_dir: Some(ws_root.to_string_lossy().into_owned()),
+            scratch_root: ws_root.join("scratch").to_string_lossy().into_owned(),
+            default_target_id: None,
+            timestamp: "2026-11-18T00:00:00Z".to_owned(),
+        })
+        .unwrap();
+
+    assert!(store
+        .sync_workspace_manifest_from_disk("ws-alias-collision", "2026-11-18T00:01:00Z")
+        .unwrap());
+    let mounts = store.list_workspace_mounts("ws-alias-collision").unwrap();
+    assert_eq!(mounts.len(), 4);
+    let ids: std::collections::HashSet<_> = mounts.iter().map(|m| m.mount_id.as_str()).collect();
+    assert_eq!(ids.len(), 4);
+    assert!(mounts.iter().any(|m| m.alias == "raw"));
+    assert!(mounts.iter().any(|m| m.alias == "_raw"));
+    assert!(mounts.iter().any(|m| m.alias == long_a));
+    assert!(mounts.iter().any(|m| m.alias == long_b));
+}
+
+#[test]
+fn write_workspace_manifest_preserves_custom_paths_and_compute_local() {
+    let dir = TempDir::new("manifest-preserve-settings");
+    let ws_root = dir.path().join("repo");
+    fs::create_dir_all(&ws_root).unwrap();
+
+    let custom_paths = WorkspaceManifestPaths {
+        scripts_dir: "workflows/py".to_owned(),
+        scratch_dir: "work/tmp".to_owned(),
+        outputs_dir: "work/results".to_owned(),
+        lineage_log: ".eostage/custom-lineage.jsonl".to_owned(),
+    };
+    let custom_compute = WorkspaceManifestLocalCompute {
+        conda_env: Some("insar-py312".to_owned()),
+        network_policy: "allow_localhost".to_owned(),
+        timeout_sec: 1800,
+    };
+    let initial = WorkspaceManifest {
+        schema_version: WORKSPACE_MANIFEST_SCHEMA_VERSION,
+        workspace: WorkspaceManifestSection {
+            id: "ws-preserve".to_owned(),
+            name: "Preserve Settings".to_owned(),
+            default_target: "local".to_owned(),
+        },
+        spatial: Some(WorkspaceManifestSpatial {
+            aoi_name: "Initial Basin".to_owned(),
+            bbox: Some([110.0, 30.0, 111.0, 31.0]),
+            aoi_geojson_rel: Some(".eostage/custom-aoi.geojson".to_owned()),
+            time_range: Some(WorkspaceManifestTimeRange {
+                start: "2024-01-01".to_owned(),
+                end: "2024-12-31".to_owned(),
+            }),
+        }),
+        paths: custom_paths.clone(),
+        mounts: vec![WorkspaceManifestMount {
+            alias: "dem".to_owned(),
+            uri: "s3://dem-bucket/cop30/".to_owned(),
+            access: DataMountAccessMode::ReadOnlyMount,
+            media_hint: Some("cog_raster".to_owned()),
+            note: None,
+        }],
+        compute_local: Some(custom_compute.clone()),
+    };
+    write_workspace_manifest_atomic(&ws_root, &initial).unwrap();
+
+    let db_path = dir.path().join("store.sqlite3");
+    let mut store = TaskStore::open(&db_path).unwrap();
+    store
+        .create_workspace(&CreateWorkspaceRequest {
+            workspace_id: "ws-preserve".to_owned(),
+            name: "Before Sync".to_owned(),
+            slug: "ws-preserve".to_owned(),
+            root_dir: Some(ws_root.to_string_lossy().into_owned()),
+            scratch_root: ws_root.join("scratch").to_string_lossy().into_owned(),
+            default_target_id: None,
+            timestamp: "2026-11-18T00:00:00Z".to_owned(),
+        })
+        .unwrap();
+
+    assert!(store
+        .sync_workspace_manifest_from_disk("ws-preserve", "2026-11-18T00:01:00Z")
+        .unwrap());
+    let mut sp = store
+        .get_workspace_spatial_context("ws-preserve")
+        .unwrap()
+        .unwrap();
+    sp.aoi_name = "Updated Basin".to_owned();
+    sp.updated_at = "2026-11-18T00:02:00Z".to_owned();
+    store.save_workspace_spatial_context(&sp).unwrap();
+
+    store
+        .write_workspace_manifest_for_workspace("ws-preserve", "2026-11-18T00:03:00Z")
+        .unwrap();
+    let (rewritten, _) = read_workspace_manifest(&ws_root).unwrap().unwrap();
+    assert_eq!(rewritten.paths, custom_paths);
+    assert_eq!(rewritten.compute_local, Some(custom_compute));
+    let sp_after = rewritten.spatial.unwrap();
+    assert_eq!(sp_after.aoi_name, "Updated Basin");
+    assert_eq!(
+        sp_after.aoi_geojson_rel.as_deref(),
+        Some(".eostage/custom-aoi.geojson")
+    );
+}
+
+#[test]
+fn manifest_sync_on_default_workspace_mirrors_spatial_to_legacy_context() {
+    let dir = TempDir::new("manifest-sync-default-mirror");
+    let ws_root = dir.path().join("default-repo");
+    fs::create_dir_all(&ws_root).unwrap();
+
+    let db_path = dir.path().join("store.sqlite3");
+    let store = TaskStore::open(&db_path).unwrap();
+    let legacy_ctx = sample_legacy_workspace_context("Original Region", "2026-10-01T12:00:00Z");
+    drop(store);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO workspace_context(slot, context_json) VALUES (1, ?1)
+             ON CONFLICT(slot) DO UPDATE SET context_json = excluded.context_json",
+            [&legacy_ctx],
+        )
+        .unwrap();
+    }
+
+    let mut store = TaskStore::open_existing(&db_path).unwrap();
+    store
+        .update_workspace(&insar_store::UpdateWorkspaceRequest {
+            workspace_id: DEFAULT_WORKSPACE_ID.to_owned(),
+            name: None,
+            slug: None,
+            root_dir: Some(Some(ws_root.to_string_lossy().into_owned())),
+            scratch_root: None,
+            default_target_id: None,
+            manifest_sha256: None,
+            updated_at: "2026-11-18T00:00:00Z".to_owned(),
+        })
+        .unwrap();
+
+    let manifest = WorkspaceManifest {
+        schema_version: WORKSPACE_MANIFEST_SCHEMA_VERSION,
+        workspace: WorkspaceManifestSection {
+            id: DEFAULT_WORKSPACE_ID.to_owned(),
+            name: "Default Workspace".to_owned(),
+            default_target: "local".to_owned(),
+        },
+        spatial: Some(WorkspaceManifestSpatial {
+            aoi_name: "Manifest Mirrored Region".to_owned(),
+            bbox: Some([112.9, 39.75, 113.85, 40.35]),
+            aoi_geojson_rel: None,
+            time_range: None,
+        }),
+        paths: WorkspaceManifestPaths::default(),
+        mounts: Vec::new(),
+        compute_local: Some(WorkspaceManifestLocalCompute::default()),
+    };
+    write_workspace_manifest_atomic(&ws_root, &manifest).unwrap();
+
+    assert!(store
+        .sync_workspace_manifest_from_disk(DEFAULT_WORKSPACE_ID, "2026-11-18T00:10:00Z")
+        .unwrap());
+    let mirrored = store.load_workspace_context().unwrap().unwrap();
+    assert_eq!(
+        mirrored.region_name.as_deref(),
+        Some("Manifest Mirrored Region")
+    );
+    assert_eq!(mirrored.updated_at, "2026-11-18T00:10:00Z");
+    assert_eq!(mirrored.regions[0].region_name, "Manifest Mirrored Region");
+    assert_eq!(
+        mirrored.projects[0].regions[0].region_name,
+        "Manifest Mirrored Region"
+    );
+}

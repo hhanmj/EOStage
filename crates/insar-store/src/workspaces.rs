@@ -1332,7 +1332,21 @@ impl TaskStore {
             .root_dir
             .as_deref()
             .ok_or_else(|| StoreError::invalid("workspace has no root_dir configured"))?;
-        let manifest = self.export_workspace_manifest(workspace_id)?;
+        let mut manifest = self.export_workspace_manifest(workspace_id)?;
+        // Preserve manifest-only settings from an existing file on disk so
+        // rewriting metadata/mounts/spatial from SQLite never resets user
+        // customized [paths], [compute.local], or aoi_geojson_rel.
+        if let Some((existing, _)) = read_workspace_manifest(Path::new(root_dir))? {
+            manifest.paths = existing.paths;
+            manifest.compute_local = existing.compute_local;
+            if let (Some(ref mut next_sp), Some(existing_sp)) =
+                (&mut manifest.spatial, existing.spatial)
+            {
+                if next_sp.aoi_geojson_rel.is_none() {
+                    next_sp.aoi_geojson_rel = existing_sp.aoi_geojson_rel;
+                }
+            }
+        }
         let sha = write_workspace_manifest_atomic(Path::new(root_dir), &manifest)?;
         self.update_workspace(&UpdateWorkspaceRequest {
             workspace_id: workspace_id.to_owned(),
@@ -1389,12 +1403,11 @@ impl TaskStore {
              WHERE workspace_id = ?1 AND access_mode = 'read_only_mount'",
             [workspace_id],
         )?;
+        let ws_hash = &sha256_hex_of_str(workspace_id)[..12];
         for mount in &manifest.mounts {
-            let mount_id = format!(
-                "mount-{}-{}",
-                sanitize_identifier(workspace_id),
-                sanitize_alias(&mount.alias)
-            );
+            let alias_prefix: String = sanitize_alias(&mount.alias).chars().take(32).collect();
+            let alias_hash = &sha256_hex_of_str(&mount.alias.to_ascii_lowercase())[..12];
+            let mount_id = format!("mnt-{ws_hash}-{alias_prefix}-{alias_hash}");
             tx.execute(
                 "INSERT INTO workspace_data_mounts (
                      mount_id, workspace_id, alias, uri, access_mode, media_hint, note, created_at, updated_at
@@ -1448,6 +1461,16 @@ impl TaskStore {
                     updated_at,
                 ],
             )?;
+            if ws.is_default && table_exists(&tx, "workspace_context")? {
+                let synced_ctx = tx.query_row(
+                    "SELECT workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
+                            time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
+                     FROM workspace_spatial_contexts WHERE workspace_id = ?1",
+                    [workspace_id],
+                    map_spatial_context_row,
+                )?;
+                mirror_default_spatial_to_legacy_context_tx(&tx, &synced_ctx)?;
+            }
         }
         tx.commit()?;
         Ok(true)
@@ -1907,6 +1930,8 @@ fn replace_manifest_file_atomic(tmp: &Path, target: &Path) -> Result<(), std::io
                 if let Ok(meta) = fs::metadata(target) {
                     let mut perms = meta.permissions();
                     if perms.readonly() {
+                        // Windows FILE_ATTRIBUTE_READONLY has no Unix world-writable bit semantics.
+                        #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = fs::set_permissions(target, perms);
                     }
