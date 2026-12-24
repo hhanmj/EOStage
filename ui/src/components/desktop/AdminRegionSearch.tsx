@@ -689,65 +689,60 @@ export function AdminRegionSearch({
               scheduleSearch(event.currentTarget.value, true);
             }}
             className={cn(
-              "h-9 w-full truncate rounded-[8px] border border-sp-line bg-sp-card pl-7 text-xs leading-normal text-sp-text placeholder:text-sp-text-muted outline-none focus:border-sp-accent focus:ring-1 focus:ring-sp-accent",
-              showSearchingSpinner || (hasInlineUndo !== hasInlineClear)
-                ? "pr-7"
-                : hasInlineUndo && hasInlineClear
-                  ? "pr-[52px]"
-                  : "pr-2.5",
+              "h-9 w-full truncate rounded-[8px] border border-sp-line bg-sp-card pl-7 text-xs leading-normal placeholder:text-sp-text-muted outline-none focus:border-sp-accent focus:ring-1 focus:ring-sp-accent",
+              draft === null && workingAoi && aoiLabel
+                ? "text-transparent caret-transparent"
+                : "text-sp-text",
+              showSearchingSpinner || hasInlineClear ? "pr-7" : "pr-2.5",
             )}
           />
+          {draft === null && workingAoi && aoiLabel && (
+            <span
+              aria-hidden="true"
+              data-testid="aoi-display-label"
+              className={cn(
+                "pointer-events-none absolute top-1/2 -translate-y-1/2 left-7 truncate text-xs leading-normal text-sp-text",
+                showSearchingSpinner || hasInlineClear ? "right-7" : "right-2.5",
+              )}
+            >
+              {aoiLabel}
+            </span>
+          )}
           {showSearchingSpinner ? (
             <Loader2 aria-label={t("mapWorkbench.admin.searching")} className="absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 animate-spin text-sp-accent" />
-          ) : (hasInlineUndo || hasInlineClear) ? (
-            <div className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex items-center gap-0.5">
-              {hasInlineUndo && (
-                <button
-                  type="button"
-                  data-testid="aoi-undo-replace-btn"
-                  title={`${t("mapWorkbench.admin.replaced")} · ${t("mapWorkbench.admin.undo")}`}
-                  aria-label={t("mapWorkbench.admin.undo")}
-                  onClick={() => void restore()}
-                  className="rounded p-1 text-sp-text-muted hover:bg-sp-hover hover:text-sp-accent cursor-pointer transition-colors"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                </button>
-              )}
-              {hasInlineClear && (
-                <button
-                  type="button"
-                  data-testid="aoi-search-clear"
-                  title={t("mapWorkbench.admin.clearSpatialExtentAria")}
-                  aria-label={t("mapWorkbench.admin.clearSpatialExtentAria")}
-                  onClick={() => {
-                    const clearVersion = ++applyVersionRef.current;
-                    dismissError();
-                    const clearEpoch = errorEpochRef.current;
-                    setDraft(null);
-                    setCandidates([]);
-                    setNotice(null);
-                    setUndo(null);
-                    setHistoryOpen(false);
-                    setBookmarksOpen(false);
-                    onPreviewGeometry(null);
-                    if (workingAoi !== null) {
-                      void onReplaceAoi(null, "", null).catch((reason) => {
-                        if (
-                          mounted.current &&
-                          applyVersionRef.current === clearVersion &&
-                          errorEpochRef.current === clearEpoch
-                        ) {
-                          setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
-                        }
-                      });
+          ) : hasInlineClear ? (
+            <button
+              type="button"
+              data-testid="aoi-search-clear"
+              title={t("mapWorkbench.admin.clearSpatialExtentAria")}
+              aria-label={t("mapWorkbench.admin.clearSpatialExtentAria")}
+              onClick={() => {
+                const clearVersion = ++applyVersionRef.current;
+                dismissError();
+                const clearEpoch = errorEpochRef.current;
+                setDraft(null);
+                setCandidates([]);
+                setNotice(null);
+                setUndo(null);
+                setHistoryOpen(false);
+                setBookmarksOpen(false);
+                onPreviewGeometry(null);
+                if (workingAoi !== null) {
+                  void onReplaceAoi(null, "", null).catch((reason) => {
+                    if (
+                      mounted.current &&
+                      applyVersionRef.current === clearVersion &&
+                      errorEpochRef.current === clearEpoch
+                    ) {
+                      setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
                     }
-                  }}
-                  className="rounded p-1 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
+                  });
+                }
+              }}
+              className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           ) : null}
         </div>
 
@@ -811,6 +806,29 @@ export function AdminRegionSearch({
           <Bookmark className="h-3.5 w-3.5" />
         </button>
       </div>
+      {draft === null && (hasInlineUndo || (workingAoi && areaText)) && (
+        <div
+          data-testid="aoi-meta-row"
+          className="mt-1 flex items-center justify-between gap-2 px-0.5 text-xs leading-tight text-sp-text-muted"
+        >
+          <span className="truncate tabular-nums">
+            {workingAoi && areaText ? areaText : ""}
+          </span>
+          {hasInlineUndo && (
+            <button
+              type="button"
+              data-testid="aoi-undo-replace-btn"
+              title={`${t("mapWorkbench.admin.replaced")} · ${t("mapWorkbench.admin.undo")}`}
+              aria-label={t("mapWorkbench.admin.undo")}
+              onClick={() => void restore()}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-accent cursor-pointer transition-colors"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>{t("mapWorkbench.admin.undo")}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {error && mergeBasket.length === 0 && (
         <div

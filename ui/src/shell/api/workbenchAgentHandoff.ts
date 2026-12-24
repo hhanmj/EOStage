@@ -7,6 +7,7 @@
  */
 
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
+import type { RowTaskState } from "./types.ts";
 
 export interface WorkbenchHandoffSnapshot {
   id: string;
@@ -342,6 +343,7 @@ export interface AgentDraftWorkspaceLike {
   scenes?: SceneRow[];
   batchTotalCount?: number;
   resourceId?: string | null;
+  sourceBatchId?: string | null;
 }
 
 /** Resolves reverse sync ("同步到地图工作台") from the active session or draft. */
@@ -354,11 +356,15 @@ export function resolveAgentReverseSyncFromWorkspace(input: {
     resourceId: string | null;
     batchId: string | null;
     scenes?: SceneRow[];
+    rowStates?: Map<string, RowTaskState>;
+    batchTotalCount?: number;
     batches?: Array<{
       batchId: string;
       resourceId: string | null;
       revision: number;
       scenes: SceneRow[];
+      rowStates?: Map<string, RowTaskState>;
+      totalCount?: number;
     }>;
   } | null;
   draftWorkspace: AgentDraftWorkspaceLike;
@@ -373,9 +379,14 @@ export function resolveAgentReverseSyncFromWorkspace(input: {
     resourceId: string | null;
     revision: number;
     scenes: SceneRow[];
+    rowStates?: Map<string, RowTaskState>;
+    totalCount?: number;
   } | null;
   resolvedResourceId: string | null;
   resolvedBatchId: string | null;
+  resolvedBatchRevision: number;
+  resolvedBatchTotalCount: number;
+  resolvedRowStates: Map<string, RowTaskState>;
   syncedScenes: SceneRow[];
 } {
   const { sessionId: sid, sessionWorkspace: ws, draftWorkspace: draft, targetResourceId, targetBatchId } = input;
@@ -393,10 +404,25 @@ export function resolveAgentReverseSyncFromWorkspace(input: {
   const resolvedBatchId =
     targetBatchId ??
     resolvedBatchEntry?.batchId ??
-    ws?.batchId ??
+    (sid ? ws?.batchId : draft.sourceBatchId?.trim() || null) ??
     null;
   const syncedScenes =
     resolvedBatchEntry?.scenes ?? (sid ? (ws?.scenes ?? []) : (draft.scenes ?? []));
+  const rawTotal =
+    resolvedBatchEntry?.totalCount ??
+    (sid ? ws?.batchTotalCount : draft.batchTotalCount) ??
+    syncedScenes.length;
+  const resolvedBatchTotalCount =
+    typeof rawTotal === "number" && Number.isFinite(rawTotal) && rawTotal >= syncedScenes.length
+      ? Math.floor(rawTotal)
+      : syncedScenes.length;
+  const resolvedBatchRevision =
+    typeof resolvedBatchEntry?.revision === "number" && Number.isFinite(resolvedBatchEntry.revision)
+      ? resolvedBatchEntry.revision
+      : 0;
+  const resolvedRowStates = new Map<string, RowTaskState>(
+    resolvedBatchEntry?.rowStates ?? (sid ? ws?.rowStates : undefined) ?? []
+  );
   return {
     targetAoi,
     targetGeo,
@@ -404,6 +430,187 @@ export function resolveAgentReverseSyncFromWorkspace(input: {
     resolvedBatchEntry,
     resolvedResourceId,
     resolvedBatchId,
+    resolvedBatchRevision,
+    resolvedBatchTotalCount,
+    resolvedRowStates,
     syncedScenes,
+  };
+}
+
+/**
+ * Unwraps Feature/FeatureCollection payloads to a Polygon/MultiPolygon suitable
+ * for authoritative `setWorkingAoi` persistence, falling back to a rectangular
+ * Polygon derived from `bbox`.
+ */
+export function normalizeReverseSyncPolygonGeometry(
+  geometry: Record<string, unknown> | null | undefined,
+  bbox: Bbox | null | undefined
+): Record<string, unknown> | null {
+  const unwrap = (raw: unknown): Record<string, unknown> | null => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (obj.type === "Polygon" || obj.type === "MultiPolygon") {
+      return cloneGeometry(obj);
+    }
+    if (obj.type === "Feature") {
+      return unwrap(obj.geometry);
+    }
+    if (obj.type === "FeatureCollection" && Array.isArray(obj.features) && obj.features.length > 0) {
+      return unwrap((obj.features[0] as Record<string, unknown> | undefined)?.geometry ?? obj.features[0]);
+    }
+    return null;
+  };
+  const unwrapped = unwrap(geometry);
+  if (unwrapped) return unwrapped;
+  const validBbox = cloneBbox(bbox);
+  if (!validBbox || validBbox.east <= validBbox.west || validBbox.north <= validBbox.south) {
+    return null;
+  }
+  return {
+    type: "Polygon",
+    coordinates: [[
+      [validBbox.west, validBbox.south],
+      [validBbox.east, validBbox.south],
+      [validBbox.east, validBbox.north],
+      [validBbox.west, validBbox.north],
+      [validBbox.west, validBbox.south],
+    ]],
+  };
+}
+
+/** Computes an EPSG:4326 bounding box directly from Polygon/MultiPolygon coordinate rings. */
+export function computeBboxFromPolygonGeometry(
+  geometry: Record<string, unknown> | null | undefined
+): Bbox | null {
+  const unwrapped = normalizeReverseSyncPolygonGeometry(geometry, null);
+  if (!unwrapped) return null;
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
+  const visit = (node: unknown) => {
+    if (!Array.isArray(node)) return;
+    if (
+      node.length >= 2 &&
+      typeof node[0] === "number" &&
+      typeof node[1] === "number" &&
+      Number.isFinite(node[0]) &&
+      Number.isFinite(node[1])
+    ) {
+      const lng = node[0];
+      const lat = node[1];
+      if (lng < west) west = lng;
+      if (lat < south) south = lat;
+      if (lng > east) east = lng;
+      if (lat > north) north = lat;
+      return;
+    }
+    for (const child of node) visit(child);
+  };
+  visit(unwrapped.coordinates);
+  if (![west, south, east, north].every(Number.isFinite)) return null;
+  if (east <= west || north <= south) return null;
+  return { west, south, east, north, crs: "EPSG:4326" };
+}
+
+/** Computes a valid EPSG:4326 union bbox covering the synced AOI and scene extents. */
+export function computeBboxUnionForSync(
+  aoi: Bbox | null | undefined,
+  scenes: readonly SceneRow[]
+): Bbox | null {
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
+  const include = (candidate: Bbox | null | undefined) => {
+    const b = cloneBbox(candidate);
+    if (!b || b.east < b.west || b.north < b.south) return;
+    if (b.west < west) west = b.west;
+    if (b.south < south) south = b.south;
+    if (b.east > east) east = b.east;
+    if (b.north > north) north = b.north;
+  };
+  include(aoi);
+  for (const scene of scenes) {
+    include(scene.footprint_bbox);
+  }
+  if (![west, south, east, north].every(Number.isFinite)) return null;
+  return { west, south, east, north, crs: "EPSG:4326" };
+}
+
+const NISAR_PRODUCT_LEVEL_TOKENS = new Set([
+  "RSLC",
+  "GSLC",
+  "GCOV",
+  "GUNW",
+  "GOFF",
+  "SME2",
+]);
+
+function extractNisarLevelFromProductType(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const upper = raw.trim().toUpperCase();
+  if (NISAR_PRODUCT_LEVEL_TOKENS.has(upper)) return upper;
+  for (const token of NISAR_PRODUCT_LEVEL_TOKENS) {
+    if (
+      upper.endsWith(`_${token}`) ||
+      upper.endsWith(`-${token}`) ||
+      upper.includes(`_${token}_`)
+    ) {
+      return token;
+    }
+  }
+  return null;
+}
+
+/** Infers consistent search parameters (product level/type and date span) from synced scenes. */
+export function inferSearchParamsFromSyncedScenes(
+  resourceId: string | null | undefined,
+  scenes: readonly SceneRow[]
+): {
+  productType: string | null;
+  nisarProductLevel: string | null;
+  startDate: string | null;
+  endDate: string | null;
+} {
+  if (!scenes.length) {
+    return { productType: null, nisarProductLevel: null, startDate: null, endDate: null };
+  }
+  const isNisar =
+    typeof resourceId === "string" && resourceId.startsWith("science.nisar.");
+  let minDate: string | null = null;
+  let maxDate: string | null = null;
+  const rawProductTypes = new Set<string>();
+  const nisarLevels = new Set<string>();
+
+  for (const scene of scenes) {
+    const dt = typeof scene.acquisition_datetime === "string" ? scene.acquisition_datetime.trim() : "";
+    const isoDayMatch = dt.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (isoDayMatch) {
+      const day = isoDayMatch[1];
+      if (!minDate || day < minDate) minDate = day;
+      if (!maxDate || day > maxDate) maxDate = day;
+    }
+    const pt = typeof scene.product_type === "string" ? scene.product_type.trim() : "";
+    if (pt) {
+      rawProductTypes.add(pt);
+      if (isNisar) {
+        const lvl = extractNisarLevelFromProductType(pt);
+        if (lvl) nisarLevels.add(lvl);
+      }
+    }
+  }
+
+  const nisarProductLevel =
+    isNisar && nisarLevels.size === 1 ? Array.from(nisarLevels)[0] : null;
+  const productType =
+    nisarProductLevel ??
+    (rawProductTypes.size === 1 ? Array.from(rawProductTypes)[0] : null);
+
+  return {
+    productType,
+    nisarProductLevel,
+    startDate: minDate,
+    endDate: maxDate,
   };
 }

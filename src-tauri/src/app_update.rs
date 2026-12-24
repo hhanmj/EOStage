@@ -3081,7 +3081,9 @@ fn is_valid_strict_asset_name(name: &str, host_os: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     match host_os {
-        "macos" => lower.ends_with(".dmg") || lower.ends_with(".pkg"),
+        "macos" => {
+            lower.ends_with(".dmg") || lower.ends_with(".pkg") || lower.ends_with(".app.tar.gz")
+        }
         "windows" => lower.ends_with(".exe") || lower.ends_with(".msi"),
         _ => false,
     }
@@ -3135,11 +3137,322 @@ fn expected_official_asset_name(version: &str, host_os: &str, host_arch: &str) -
     }
 }
 
+fn expected_macos_app_tar_asset_name(
+    version: &str,
+    host_os: &str,
+    host_arch: &str,
+) -> Option<String> {
+    let norm = normalize_version_str(version);
+    if norm.is_empty() || parse_version(&norm).is_none() {
+        return None;
+    }
+    match (host_os, host_arch) {
+        ("macos", "aarch64") => Some(format!("EOStage_{norm}_aarch64.app.tar.gz")),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosBundleUpdateMode {
+    AtomicTarGz,
+    DmgFallback,
+}
+
+thread_local! {
+    static FORCE_MACOS_DMG_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static REQUIRE_SIGNED_MANIFEST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "macos")]
+struct ForceMacosDmgFallbackGuard(bool);
+
+#[cfg(target_os = "macos")]
+impl ForceMacosDmgFallbackGuard {
+    fn acquire() -> Self {
+        let prev = FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ForceMacosDmgFallbackGuard {
+    fn drop(&mut self) {
+        FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.set(self.0));
+    }
+}
+
+fn allow_unsigned_legacy_fallback(allow_test_loopback: bool) -> bool {
+    #[cfg(test)]
+    {
+        allow_test_loopback && !REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
+    }
+    #[cfg(not(test))]
+    {
+        let _ = allow_test_loopback;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_verified_release_cache() {
+    if let Ok(mut guard) = verified_release_cache().lock() {
+        guard.record = None;
+    }
+}
+
+fn detect_macos_bundle_update_mode(bundle_override: Option<&Path>) -> MacosBundleUpdateMode {
+    if bundle_override.is_none() && FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.get()) {
+        return MacosBundleUpdateMode::DmgFallback;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let candidate = bundle_override
+            .map(Path::to_path_buf)
+            .or_else(crate::macos_self_update::detect_current_app_bundle);
+        if let Some(bundle) = candidate {
+            if crate::macos_self_update::preflight_check_bundle_path(&bundle).is_ok() {
+                return MacosBundleUpdateMode::AtomicTarGz;
+            }
+        }
+        MacosBundleUpdateMode::DmgFallback
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bundle_override;
+        MacosBundleUpdateMode::DmgFallback
+    }
+}
+
+fn install_strategy_for_asset(host_os: &str, asset_name: &str) -> String {
+    if host_os == "macos" && asset_name.to_ascii_lowercase().ends_with(".app.tar.gz") {
+        "macos_app_tar_gz".to_owned()
+    } else {
+        current_os_install_strategy(host_os)
+    }
+}
+
 fn current_os_install_strategy(host_os: &str) -> String {
     match host_os {
         "macos" => "macos_installer".to_owned(),
         "windows" => "windows_installer".to_owned(),
         _ => default_install_strategy(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_verified_manifest_asset(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    current_version: &str,
+    expected_tag: &str,
+    host_os: &str,
+    host_arch: &str,
+    macos_mode: MacosBundleUpdateMode,
+    endpoints: Option<&ReleaseDiscoveryEndpoints>,
+    fallback_download_url: Option<&str>,
+    source_is_gitcode: bool,
+    allow_test_loopback: bool,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> Result<
+    Option<(SelectedInstallerAsset, Option<String>)>,
+    crate::app_update_trust::UpdateTrustError,
+> {
+    use crate::app_update_trust as trust;
+
+    let manifest = trust::verify_release_manifest_with_keys(
+        manifest_bytes,
+        sig_text,
+        current_version,
+        trusted_keys,
+    )?;
+    trust::verify_manifest_matches_tag(&manifest, expected_tag)?;
+
+    let (selected_entry, expected_filename, expected_kind) = match (host_os, host_arch) {
+        ("windows", "x86_64") => (
+            trust::select_manifest_artifact(&manifest, trust::PLATFORM_WINDOWS_X86_64_NSIS),
+            expected_official_asset_name(&manifest.tag, host_os, host_arch),
+            trust::INSTALL_KIND_WINDOWS_NSIS,
+        ),
+        ("macos", "aarch64") => {
+            let tar_candidate = if macos_mode == MacosBundleUpdateMode::AtomicTarGz {
+                trust::select_manifest_artifact(&manifest, trust::PLATFORM_DARWIN_AARCH64_APP_TAR)
+                    .map(|art| {
+                        (
+                            Some(art),
+                            expected_macos_app_tar_asset_name(&manifest.tag, host_os, host_arch),
+                            trust::INSTALL_KIND_MACOS_APP_TAR_GZ,
+                        )
+                    })
+            } else {
+                None
+            };
+            tar_candidate.unwrap_or_else(|| {
+                (
+                    trust::select_manifest_artifact(&manifest, trust::PLATFORM_DARWIN_AARCH64_DMG),
+                    expected_official_asset_name(&manifest.tag, host_os, host_arch),
+                    trust::INSTALL_KIND_MACOS_DMG,
+                )
+            })
+        }
+        _ => return Ok(None),
+    };
+
+    let (Some(artifact), Some(expected_name)) = (selected_entry, expected_filename) else {
+        return Ok(None);
+    };
+    if artifact.filename != expected_name
+        || artifact.install_kind != expected_kind
+        || !is_valid_strict_asset_name(&artifact.filename, host_os)
+    {
+        return Err(trust::UpdateTrustError::new(
+            trust::ERR_UPDATE_MANIFEST_INVALID,
+            format!(
+                "Signed manifest artifact mismatch for {host_os}/{host_arch}: got filename='{}' install_kind='{}', expected '{expected_name}' / '{expected_kind}'.",
+                artifact.filename, artifact.install_kind
+            ),
+        ));
+    }
+
+    let gitcode_dl = endpoints.and_then(|eps| {
+        build_official_mirror_download_url(
+            &eps.gitcode_download_base_url,
+            expected_tag,
+            &artifact.filename,
+            allow_test_loopback,
+        )
+    });
+    let github_dl = endpoints.and_then(|eps| {
+        build_official_mirror_download_url(
+            &eps.github_download_base_url,
+            expected_tag,
+            &artifact.filename,
+            allow_test_loopback,
+        )
+    });
+    let fallback_dl = fallback_download_url.and_then(|raw| {
+        validate_url_against_allowlist(raw, UrlAllowlistKind::InstallerInitial, allow_test_loopback)
+            .ok()
+            .map(|v| v.canonical_url)
+    });
+
+    let Some(primary_dl) = gitcode_dl
+        .clone()
+        .or_else(|| github_dl.clone())
+        .or_else(|| fallback_dl.clone())
+    else {
+        return Ok(None);
+    };
+
+    let (gitcode_download_url, github_download_url) = if gitcode_dl.is_some() || github_dl.is_some()
+    {
+        (gitcode_dl, github_dl)
+    } else if source_is_gitcode {
+        (fallback_dl, None)
+    } else {
+        (None, fallback_dl)
+    };
+
+    let published_at = Some(manifest.published_at.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let install_strategy = install_strategy_for_asset(host_os, &artifact.filename);
+
+    Ok(Some((
+        SelectedInstallerAsset {
+            asset_name: artifact.filename.clone(),
+            download_url: primary_dl,
+            gitcode_download_url,
+            github_download_url,
+            sha256: Some(artifact.sha256.trim().to_ascii_lowercase()),
+            size_bytes: Some(artifact.size),
+            install_strategy,
+        },
+        published_at,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fetch_and_verify_signed_manifest_pair(
+    application: &AgentApplication,
+    manifest_url: &str,
+    sig_url: &str,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<Option<(Vec<u8>, String)>, DirectFetchError> {
+    use crate::app_update_trust as trust;
+
+    let manifest_res = fetch_metadata_bytes_with_proxy_fallback(
+        application,
+        manifest_url,
+        UrlAllowlistKind::ReleaseCheck,
+        UrlAllowlistKind::ReleaseMetadataRedirect,
+        Some("application/json"),
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+    )?;
+    let sig_res = fetch_metadata_bytes_with_proxy_fallback(
+        application,
+        sig_url,
+        UrlAllowlistKind::ReleaseCheck,
+        UrlAllowlistKind::ReleaseMetadataRedirect,
+        None,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+    )?;
+
+    match (manifest_res, sig_res) {
+        (MetadataFetchResult::NotFound, MetadataFetchResult::NotFound) => Ok(None),
+        (MetadataFetchResult::Body(manifest_bytes), MetadataFetchResult::Body(sig_bytes)) => {
+            if manifest_bytes.len() > trust::MAX_RELEASE_MANIFEST_BYTES {
+                return Err(DirectFetchError::Terminal(format!(
+                    "{}: Signed release manifest exceeds maximum allowed size.",
+                    trust::ERR_UPDATE_MANIFEST_INVALID
+                )));
+            }
+            if sig_bytes.len() > trust::MAX_RELEASE_SIGNATURE_BYTES {
+                return Err(DirectFetchError::Terminal(format!(
+                    "{}: Release manifest signature exceeds maximum allowed size.",
+                    trust::ERR_UPDATE_SIGNATURE_INVALID
+                )));
+            }
+            let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
+                DirectFetchError::Terminal(format!(
+                    "{}: Release manifest signature is not valid UTF-8.",
+                    trust::ERR_UPDATE_SIGNATURE_INVALID
+                ))
+            })?;
+            Ok(Some((manifest_bytes, sig_text)))
+        }
+        (MetadataFetchResult::Body(_), MetadataFetchResult::NotFound) => {
+            Err(DirectFetchError::Terminal(format!(
+                "{}: Release provides release-manifest.v1.json without .sig signature.",
+                trust::ERR_UPDATE_SIGNATURE_INVALID
+            )))
+        }
+        (MetadataFetchResult::NotFound, MetadataFetchResult::Body(_)) => {
+            Err(DirectFetchError::Terminal(format!(
+                "{}: Release provides release-manifest.v1.json.sig without manifest payload.",
+                trust::ERR_UPDATE_SIGNATURE_INVALID
+            )))
+        }
+        (other_m, other_s) => {
+            let tag = match (other_m, other_s) {
+                (MetadataFetchResult::HttpError(c), _) => format!("MANIFEST_HTTP_{c}"),
+                (_, MetadataFetchResult::HttpError(c)) => format!("SIG_HTTP_{c}"),
+                _ => "SIGNED_MANIFEST_FETCH_INVALID".to_owned(),
+            };
+            Err(DirectFetchError::RetryableTransport(tag))
+        }
     }
 }
 
@@ -3798,7 +4111,10 @@ fn check_latest_release_via_github_web(
                 install_strategy: default_install_strategy(),
                 checked_at: checked_at.to_owned(),
                 status: "up_to_date".to_owned(),
-                message_zh: format!("当前已是最新版本（{}）。", current_version),
+                message_zh: format!(
+                    "当前已是最新版本 v{}",
+                    current_version.trim_start_matches(['v', 'V'])
+                ),
             },
             None,
         ));
@@ -3806,12 +4122,65 @@ fn check_latest_release_via_github_web(
 
     let host_os = current_host_os_tag();
     let host_arch = std::env::consts::ARCH;
-    let expected_asset = expected_official_asset_name(&latest_tag, host_os, host_arch);
+    let macos_mode = detect_macos_bundle_update_mode(None);
 
     let mut selected_asset: Option<SelectedInstallerAsset> = None;
     let mut published_at: Option<String> = None;
 
-    if let Some(asset_name) = expected_asset {
+    // Prefer Ed25519-signed release-manifest.v1.json + .sig (v0.1.4+ releases).
+    // Fail closed if either file is malformed, mismatched, downgraded, or missing its pair.
+    let signed_manifest_url = format!(
+        "{}/{}/{}",
+        endpoints.github_download_base_url.trim_end_matches('/'),
+        latest_tag,
+        crate::app_update_trust::RELEASE_MANIFEST_FILENAME
+    );
+    let signed_sig_url = format!(
+        "{}/{}/{}",
+        endpoints.github_download_base_url.trim_end_matches('/'),
+        latest_tag,
+        crate::app_update_trust::RELEASE_MANIFEST_SIG_FILENAME
+    );
+    if let Some((manifest_bytes, sig_text)) = try_fetch_and_verify_signed_manifest_pair(
+        application,
+        &signed_manifest_url,
+        &signed_sig_url,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+    )? {
+        match select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_text,
+            current_version,
+            &latest_tag,
+            host_os,
+            host_arch,
+            macos_mode,
+            Some(endpoints),
+            None,
+            false,
+            allow_test_loopback,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        ) {
+            Ok(Some((asset, pub_at))) => {
+                selected_asset = Some(asset);
+                published_at = pub_at;
+            }
+            Ok(None) => {}
+            Err(trust_err) => {
+                return Err(DirectFetchError::Terminal(trust_err.to_string()));
+            }
+        }
+    } else if !allow_unsigned_legacy_fallback(allow_test_loopback) {
+        return Err(DirectFetchError::Terminal(format!(
+            "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
+            crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+        )));
+    } else if let Some(asset_name) = expected_official_asset_name(&latest_tag, host_os, host_arch) {
+        // Test-only legacy pre-Ed25519 fixture path (disabled unconditionally in production builds).
         let sums_url = format!(
             "{}/{}/SHA256SUMS.txt",
             endpoints.github_download_base_url.trim_end_matches('/'),
@@ -4029,6 +4398,9 @@ fn check_latest_release_multi_channel(
                     None,
                 );
             }
+            Err(err) if crate::app_update_trust::is_trust_chain_terminal_error(err.message()) => {
+                return (make_offline(err.into_message()), None);
+            }
             Err(_) => {}
         }
     }
@@ -4051,6 +4423,7 @@ fn check_latest_release_multi_channel(
         );
         if res.message_zh.contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
             || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || crate::app_update_trust::is_trust_chain_terminal_error(&res.message_zh)
         {
             return (res, None);
         }
@@ -4320,11 +4693,104 @@ fn check_latest_release_json_endpoint_inner(
 
     let mut sha256_from_sums: Option<String> = None;
     let mut manifest_size_hint: Option<u64> = None;
+    let mut signed_selected_asset: Option<SelectedInstallerAsset> = None;
     let mut manifest_conflict = source_is_gitcode
         && payload["assets"]
             .as_array()
             .is_some_and(|assets| assets.iter().any(|a| a["name"] == "latest-release.json"));
-    if has_update {
+
+    let signed_manifest_url = find_asset_download_url_by_name(
+        &payload,
+        crate::app_update_trust::RELEASE_MANIFEST_FILENAME,
+        allow_test_loopback,
+    );
+    let signed_sig_url = find_asset_download_url_by_name(
+        &payload,
+        crate::app_update_trust::RELEASE_MANIFEST_SIG_FILENAME,
+        allow_test_loopback,
+    );
+    let has_signed_manifest_assets = signed_manifest_url.is_some() || signed_sig_url.is_some();
+
+    if has_update && has_signed_manifest_assets {
+        let (Some(m_url), Some(s_url)) = (signed_manifest_url, signed_sig_url) else {
+            return (
+                make_offline(format!(
+                    "{}: Release lists only one of release-manifest.v1.json and .sig.",
+                    crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+                )),
+                None,
+            );
+        };
+        let macos_mode = detect_macos_bundle_update_mode(None);
+        match try_fetch_and_verify_signed_manifest_pair(
+            application,
+            &m_url,
+            &s_url,
+            deadline,
+            allow_test_loopback,
+            allow_loopback_proxy_in_test,
+            system_proxy_lookup,
+            user_cancelled,
+        ) {
+            Ok(Some((manifest_bytes, sig_text))) => {
+                let target_hint_name =
+                    if host_os == "macos" && macos_mode == MacosBundleUpdateMode::AtomicTarGz {
+                        expected_macos_app_tar_asset_name(latest_tag, host_os, host_arch)
+                    } else {
+                        expected_official_asset_name(latest_tag, host_os, host_arch)
+                    };
+                let fallback_dl = target_hint_name.as_deref().and_then(|name| {
+                    find_asset_download_url_by_name(&payload, name, allow_test_loopback)
+                });
+                match select_verified_manifest_asset(
+                    &manifest_bytes,
+                    &sig_text,
+                    current_version,
+                    latest_tag,
+                    host_os,
+                    host_arch,
+                    macos_mode,
+                    endpoints,
+                    fallback_dl.as_deref(),
+                    source_is_gitcode,
+                    allow_test_loopback,
+                    crate::app_update_trust::TRUSTED_ED25519_KEYS,
+                ) {
+                    Ok(Some((asset, pub_at))) => {
+                        if published_at.is_none() {
+                            published_at = pub_at;
+                        }
+                        signed_selected_asset = Some(asset);
+                    }
+                    Ok(None) => {}
+                    Err(trust_err) => {
+                        return (make_offline(trust_err.to_string()), None);
+                    }
+                }
+            }
+            Ok(None) => {
+                return (
+                    make_offline(format!(
+                        "{}: Listed signed manifest files could not be retrieved.",
+                        crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+                    )),
+                    None,
+                );
+            }
+            Err(fetch_err) => {
+                return (make_offline(fetch_err.into_message()), None);
+            }
+        }
+    } else if has_update && !allow_unsigned_legacy_fallback(allow_test_loopback) {
+        return (
+            make_offline(format!(
+                "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
+                crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+            )),
+            None,
+        );
+    } else if has_update {
+        // Test-only legacy pre-Ed25519 fixture path (disabled unconditionally in production builds).
         if let Some(expected_asset) = expected_official_asset_name(latest_tag, host_os, host_arch) {
             if let Some(sums_url) =
                 find_asset_download_url_by_name(&payload, "SHA256SUMS.txt", allow_test_loopback)
@@ -4399,21 +4865,22 @@ fn check_latest_release_json_endpoint_inner(
         }
     }
 
-    let mut selected_asset =
-        if manifest_conflict || (source_is_gitcode && sha256_from_sums.is_none()) {
-            None
-        } else {
-            select_installer_asset_for_platform(
-                &payload,
-                full_body,
-                latest_tag,
-                host_os,
-                host_arch,
-                allow_test_loopback,
-                sha256_from_sums,
-                source_is_gitcode,
-            )
-        };
+    let mut selected_asset = if has_signed_manifest_assets {
+        signed_selected_asset
+    } else if manifest_conflict || (source_is_gitcode && sha256_from_sums.is_none()) {
+        None
+    } else {
+        select_installer_asset_for_platform(
+            &payload,
+            full_body,
+            latest_tag,
+            host_os,
+            host_arch,
+            allow_test_loopback,
+            sha256_from_sums,
+            source_is_gitcode,
+        )
+    };
 
     if let Some(ref mut asset) = selected_asset {
         if asset.size_bytes.is_none() {
@@ -4487,7 +4954,10 @@ fn check_latest_release_json_endpoint_inner(
                 latest_tag, current_version
             )
         } else {
-            format!("当前已是最新版本（{}）。", current_version)
+            format!(
+                "当前已是最新版本 v{}",
+                current_version.trim_start_matches(['v', 'V'])
+            )
         },
     };
     (result, verified_record)
@@ -5966,6 +6436,19 @@ fn validate_installer_binary_structure(
         validate_dmg_udif_structure(f, file_len)
     } else if lower.ends_with(".pkg") {
         validate_pkg_xar_structure(f, file_len)
+    } else if lower.ends_with(".app.tar.gz") {
+        if file_len < 18 {
+            return Err("INSTALLER_CORRUPT_HEADER: macOS 更新归档文件过小".to_owned());
+        }
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("读取归档头部失败: {e}"))?;
+        let mut magic = [0u8; 2];
+        f.read_exact(&mut magic)
+            .map_err(|e| format!("读取归档魔数失败: {e}"))?;
+        if magic != [0x1f, 0x8b] {
+            return Err("INSTALLER_CORRUPT_HEADER: 非有效 gzip (.app.tar.gz) 归档".to_owned());
+        }
+        Ok(())
     } else {
         Err("INSTALLER_UNSUPPORTED_EXTENSION: 不支持的安装包格式".to_owned())
     }
@@ -5976,11 +6459,47 @@ extern "C" {
     fn fchdir(fd: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
+#[cfg(target_os = "macos")]
+fn ensure_private_macos_staging_parent(app_data_dir: &Path) -> Result<PathBuf, String> {
+    ensure_not_symlink(app_data_dir)?;
+    let root = app_data_dir.join("macos-update-staging");
+    match fs::symlink_metadata(&root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    "UPDATE_MACOS_SWAP_SPAWN_FAILED: 私有更新暂存根目录不是普通目录".to_owned(),
+                );
+            }
+            #[cfg(unix)]
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("收紧私有更新暂存根目录权限失败: {e}"))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&root)
+                .map_err(|e| format!("创建私有更新暂存根目录失败: {e}"))?;
+        }
+        Err(err) => {
+            return Err(format!("检查私有更新暂存根目录失败: {err}"));
+        }
+    }
+    Ok(root)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_os_installer(
     path: &Path,
     asset_name: &str,
     #[cfg(unix)] stage_dir_fd: &File,
     #[cfg(unix)] expected_stage_dev_ino: (u64, u64),
+    #[cfg(target_os = "macos")] verified_archive_file: Option<&mut File>,
+    #[cfg(target_os = "macos")] macos_staging_parent: Option<&Path>,
 ) -> Result<bool, String> {
     if std::env::var("EOSTAGE_DISABLE_INSTALLER_LAUNCH")
         .ok()
@@ -5992,6 +6511,46 @@ fn spawn_os_installer(
     let lower = asset_name.to_ascii_lowercase();
     #[cfg(target_os = "macos")]
     {
+        if lower.ends_with(".app.tar.gz") {
+            let dir_meta = stage_dir_fd
+                .metadata()
+                .map_err(|e| format!("校验发布暂存目录句柄失败: {e}"))?;
+            if !dir_meta.is_dir()
+                || (dir_meta.dev(), dir_meta.ino()) != expected_stage_dev_ino
+                || (dir_meta.permissions().mode() & 0o222) != 0
+            {
+                return Err(
+                    "UPDATE_POST_PUBLISH_MISMATCH: 启动前暂存目录句柄节点或权限异常".to_owned(),
+                );
+            }
+            let current_app =
+                crate::macos_self_update::detect_current_app_bundle().ok_or_else(|| {
+                    "UPDATE_MACOS_READONLY_BUNDLE: 当前未从 EOStage.app 运行，请改用 .dmg 安装包"
+                        .to_owned()
+                })?;
+            let expected_version = asset_name
+                .strip_prefix("EOStage_")
+                .and_then(|rest| rest.split('_').next())
+                .unwrap_or("");
+            let staging_parent = macos_staging_parent.ok_or_else(|| {
+                "UPDATE_MACOS_SWAP_SPAWN_FAILED: 缺少私有更新暂存根目录".to_owned()
+            })?;
+            let _ = crate::macos_self_update::cleanup_stale_staging_dirs_in_dir(
+                staging_parent,
+                crate::macos_self_update::STALE_ARTIFACT_MIN_AGE,
+            );
+            let archive_file = verified_archive_file.ok_or_else(|| {
+                "UPDATE_POST_PUBLISH_MISMATCH: 缺少已校验的归档文件句柄".to_owned()
+            })?;
+            let _outcome = crate::macos_self_update::stage_and_launch_macos_self_update_from_file(
+                archive_file,
+                &current_app,
+                expected_version,
+                staging_parent,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
             let dir_meta = stage_dir_fd
                 .metadata()
@@ -6546,9 +7105,12 @@ fn build_install_outcome_meta(
     launched: bool,
     asset_name: &str,
 ) -> (bool, String) {
-    let should_exit = launched && install_strategy == "windows_installer";
+    let should_exit =
+        launched && matches!(install_strategy, "windows_installer" | "macos_app_tar_gz");
     let message_zh = if launched && install_strategy == "windows_installer" {
         format!("新版安装包校验通过并已启动安装程序，应用将自动退出以便完成更新：{asset_name}")
+    } else if launched && install_strategy == "macos_app_tar_gz" {
+        format!("新版应用归档校验通过，正在原地替换并自动重启：{asset_name}")
     } else if launched && install_strategy == "macos_installer" {
         "已打开安装包，请拖入「应用程序」替换并重新启动".to_owned()
     } else if launched {
@@ -6611,6 +7173,43 @@ fn download_and_apply_app_update_with_source_and_controls(
     attempt_id: Option<String>,
     user_cancelled: Option<Arc<AtomicBool>>,
     on_progress: Option<AppUpdateProgressCallback>,
+) -> Result<AppUpdateInstallResult, String> {
+    download_and_apply_app_update_with_source_and_controls_inner(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        metadata_source,
+        in_flight_flag,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        max_bytes,
+        system_proxy_lookup,
+        stall_timeout,
+        attempt_id,
+        user_cancelled,
+        on_progress,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_apply_app_update_with_source_and_controls_inner(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    metadata_source: MetadataDiscoverySource<'_>,
+    in_flight_flag: &AtomicBool,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    max_bytes: u64,
+    system_proxy_lookup: &SystemProxyLookup,
+    stall_timeout: Duration,
+    attempt_id: Option<String>,
+    user_cancelled: Option<Arc<AtomicBool>>,
+    on_progress: Option<AppUpdateProgressCallback>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] allow_macos_dmg_fallback: bool,
 ) -> Result<AppUpdateInstallResult, String> {
     // Redline #1: Validate EVERY caller field strictly BEFORE touching filesystem or network.
     if parse_version(&request.version).is_none() {
@@ -6946,6 +7545,9 @@ fn download_and_apply_app_update_with_source_and_controls(
                                         | "application/x-msdos-program"
                                         | "application/zip"
                                         | "application/x-zip-compressed"
+                                        | "application/gzip"
+                                        | "application/x-gzip"
+                                        | "application/x-tar"
                                         | "application/octet"
                                 )
                             {
@@ -7451,7 +8053,8 @@ fn download_and_apply_app_update_with_source_and_controls(
         (dir_fd, (fd_meta.dev(), fd_meta.ino()))
     };
 
-    let locked_published = match verify_published_file_identity(
+    #[allow(unused_mut)]
+    let mut locked_published = match verify_published_file_identity(
         &final_path,
         staged.written,
         &expected_sha256,
@@ -7477,11 +8080,7 @@ fn download_and_apply_app_update_with_source_and_controls(
         }
     };
 
-    let install_strategy = match current_host_os_tag() {
-        "macos" => "macos_installer".to_owned(),
-        "windows" => "windows_installer".to_owned(),
-        _ => "open_release_page".to_owned(),
-    };
+    let install_strategy = install_strategy_for_asset(current_host_os_tag(), &asset_name);
     let should_launch = request.launch_after_download.unwrap_or(true);
     let launched = if should_launch {
         check_user_cancelled(user_cancel_ref.map(Arc::as_ref))
@@ -7499,9 +8098,26 @@ fn download_and_apply_app_update_with_source_and_controls(
             None,
             None,
         );
-        // Release the verified read handle before spawning the OS installer so Windows
-        // CreateProcessW / Defender AV scans do not collide with our open file handle.
+        #[cfg(target_os = "macos")]
+        let is_macos_tar = asset_name.to_ascii_lowercase().ends_with(".app.tar.gz");
+        #[cfg(target_os = "macos")]
+        let macos_staging_parent = if is_macos_tar {
+            Some(ensure_private_macos_staging_parent(app_data_dir)?)
+        } else {
+            None
+        };
+        // Release the verified read handle before spawning non-tar OS installers so Windows
+        // CreateProcessW / Defender AV scans never collide with an open file handle.
+        // For macOS .app.tar.gz, pass the verified handle straight into the extractor to avoid TOCTOU.
+        #[cfg(not(target_os = "macos"))]
         drop(locked_published);
+        #[cfg(target_os = "macos")]
+        let mut macos_archive_handle = if is_macos_tar {
+            Some(locked_published)
+        } else {
+            drop(locked_published);
+            None
+        };
         let res = spawn_os_installer(
             &final_path,
             &asset_name,
@@ -7509,7 +8125,48 @@ fn download_and_apply_app_update_with_source_and_controls(
             &stage_dir_fd,
             #[cfg(unix)]
             stage_dev_ino,
+            #[cfg(target_os = "macos")]
+            macos_archive_handle.as_mut(),
+            #[cfg(target_os = "macos")]
+            macos_staging_parent.as_deref(),
         );
+        #[cfg(target_os = "macos")]
+        if let Err(ref err_msg) = res {
+            if err_msg.starts_with(crate::macos_self_update::ERR_MACOS_READONLY_BUNDLE)
+                && is_macos_tar
+            {
+                clear_verified_release_cache();
+                if allow_macos_dmg_fallback {
+                    drop(macos_archive_handle);
+                    drop(stage_dir_fd);
+                    drop(_updates_unlock_guard);
+                    drop(_flight_guard);
+                    let _fallback_guard = ForceMacosDmgFallbackGuard::acquire();
+                    let mut dmg_request = request.clone();
+                    dmg_request.asset_name = None;
+                    dmg_request.expected_sha256 = None;
+                    return download_and_apply_app_update_with_source_and_controls_inner(
+                        application,
+                        app_data_dir,
+                        current_version,
+                        &dmg_request,
+                        metadata_source,
+                        in_flight_flag,
+                        allow_test_loopback,
+                        allow_loopback_proxy_in_test,
+                        max_bytes,
+                        system_proxy_lookup,
+                        stall_timeout,
+                        attempt_id,
+                        user_cancelled,
+                        on_progress,
+                        false,
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        drop(macos_archive_handle);
         #[cfg(unix)]
         if res.is_ok() {
             let post_dir_meta = stage_dir_fd
@@ -12209,7 +12866,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let addr = listener.local_addr().expect("cancel mock addr");
         let base = format!("http{}127.0.0.1:{}", "://", addr.port());
         let handle = std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..10 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -12234,7 +12891,10 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                         sums_body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                } else if path == "/gh/download/v0.2.0/latest-release.json" {
+                } else if path == "/gh/download/v0.2.0/release-manifest.v1.json"
+                    || path == "/gh/download/v0.2.0/release-manifest.v1.json.sig"
+                    || path == "/gh/download/v0.2.0/latest-release.json"
+                {
                     let resp =
                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
@@ -12422,6 +13082,218 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     }
 
     #[test]
+    fn install_strategy_and_outcome_meta_handle_macos_app_tar_gz() {
+        assert_eq!(
+            install_strategy_for_asset("macos", "EOStage_0.1.4_aarch64.app.tar.gz"),
+            "macos_app_tar_gz"
+        );
+        assert_eq!(
+            install_strategy_for_asset("macos", "EOStage_0.1.4_aarch64.dmg"),
+            "macos_installer"
+        );
+        assert_eq!(
+            install_strategy_for_asset("windows", "EOStage_0.1.4_x64-setup.exe"),
+            "windows_installer"
+        );
+
+        let (should_exit, msg) = build_install_outcome_meta(
+            "macos_app_tar_gz",
+            true,
+            "EOStage_0.1.4_aarch64.app.tar.gz",
+        );
+        assert!(
+            should_exit,
+            "macOS atomic tar.gz swap must trigger exit for relaunch"
+        );
+        assert!(msg.contains("原地替换"));
+    }
+
+    #[test]
+    fn signed_manifest_asset_selection_supports_macos_tar_and_dmg_fallback() {
+        use crate::app_update_trust as trust;
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::collections::BTreeMap;
+
+        let seed = [0x5Au8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("valid test seed");
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes.copy_from_slice(kp.public_key().as_ref());
+        let keys = [trust::TrustedUpdateKey {
+            key_id: trust::KEY_ID_PRIMARY,
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            trust::PLATFORM_WINDOWS_X86_64_NSIS.to_owned(),
+            trust::ReleaseArtifactV1 {
+                filename: "EOStage_0.1.4_x64-setup.exe".to_owned(),
+                sha256: "a".repeat(64),
+                size: 1000,
+                install_kind: trust::INSTALL_KIND_WINDOWS_NSIS.to_owned(),
+            },
+        );
+        artifacts.insert(
+            trust::PLATFORM_DARWIN_AARCH64_APP_TAR.to_owned(),
+            trust::ReleaseArtifactV1 {
+                filename: "EOStage_0.1.4_aarch64.app.tar.gz".to_owned(),
+                sha256: "b".repeat(64),
+                size: 2000,
+                install_kind: trust::INSTALL_KIND_MACOS_APP_TAR_GZ.to_owned(),
+            },
+        );
+        artifacts.insert(
+            trust::PLATFORM_DARWIN_AARCH64_DMG.to_owned(),
+            trust::ReleaseArtifactV1 {
+                filename: "EOStage_0.1.4_aarch64.dmg".to_owned(),
+                sha256: "c".repeat(64),
+                size: 3000,
+                install_kind: trust::INSTALL_KIND_MACOS_DMG.to_owned(),
+            },
+        );
+        let manifest = trust::ReleaseManifestV1 {
+            schema_version: 1,
+            key_id: trust::KEY_ID_PRIMARY.to_owned(),
+            version: "0.1.4".to_owned(),
+            tag: "v0.1.4".to_owned(),
+            published_at: "2026-12-25T10:00:00Z".to_owned(),
+            min_supported_version: Some("0.1.0".to_owned()),
+            notes_summary_zh: None,
+            artifacts,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(kp.sign(&manifest_bytes));
+        let endpoints = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: String::new(),
+            github_download_base_url: "https://github.com/hhanmj/EOStage/releases/download"
+                .to_owned(),
+            gitcode_api_latest_url: String::new(),
+            gitcode_download_base_url: "https://gitcode.com/hhanmj/EOStage/releases/download"
+                .to_owned(),
+            github_api_latest_url: String::new(),
+        };
+
+        // macOS writable bundle -> selects .app.tar.gz with macos_app_tar_gz strategy.
+        let (mac_tar, pub_at) = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.4",
+            "macos",
+            "aarch64",
+            MacosBundleUpdateMode::AtomicTarGz,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect("verified macos tar manifest")
+        .expect("macos tar asset selected");
+        assert_eq!(mac_tar.asset_name, "EOStage_0.1.4_aarch64.app.tar.gz");
+        assert_eq!(mac_tar.install_strategy, "macos_app_tar_gz");
+        assert_eq!(mac_tar.sha256.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(mac_tar.size_bytes, Some(2000));
+        assert_eq!(pub_at.as_deref(), Some("2026-12-25T10:00:00Z"));
+
+        // macOS read-only/DMG/translocated bundle -> gracefully falls back to .dmg.
+        let (mac_dmg, _) = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.4",
+            "macos",
+            "aarch64",
+            MacosBundleUpdateMode::DmgFallback,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect("verified macos dmg fallback manifest")
+        .expect("macos dmg asset selected");
+        assert_eq!(mac_dmg.asset_name, "EOStage_0.1.4_aarch64.dmg");
+        assert_eq!(mac_dmg.install_strategy, "macos_installer");
+        assert_eq!(mac_dmg.sha256.as_deref(), Some("c".repeat(64).as_str()));
+
+        // Windows -> selects .exe with windows_installer strategy.
+        let (win_exe, _) = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.4",
+            "windows",
+            "x86_64",
+            MacosBundleUpdateMode::DmgFallback,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect("verified windows manifest")
+        .expect("windows asset selected");
+        assert_eq!(win_exe.asset_name, "EOStage_0.1.4_x64-setup.exe");
+        assert_eq!(win_exe.install_strategy, "windows_installer");
+
+        // Tag mismatch fails closed.
+        let tag_err = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.5",
+            "macos",
+            "aarch64",
+            MacosBundleUpdateMode::AtomicTarGz,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect_err("tag mismatch must fail closed");
+        assert_eq!(tag_err.code, trust::ERR_UPDATE_MANIFEST_INVALID);
+
+        // Read-only bundle paths always resolve to DmgFallback.
+        let vol_bundle = Path::new("/Volumes").join("EOStage").join("EOStage.app");
+        assert_eq!(
+            detect_macos_bundle_update_mode(Some(&vol_bundle)),
+            MacosBundleUpdateMode::DmgFallback
+        );
+        assert_eq!(
+            detect_macos_bundle_update_mode(Some(Path::new(
+                "/private/var/folders/xx/yy/T/AppTranslocation/abc/d/EOStage.app"
+            ))),
+            MacosBundleUpdateMode::DmgFallback
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = TestTempDir::new("upd-macos-writable-mode");
+            let app = tmp.path().join("EOStage.app");
+            let macos_dir = app.join("Contents").join("MacOS");
+            fs::create_dir_all(&macos_dir).expect("create fake app dir");
+            fs::write(
+                app.join("Contents").join("Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.eostage.desktop</string>
+<key>CFBundleShortVersionString</key><string>0.1.3</string>
+<key>CFBundleExecutable</key><string>EOStage</string>
+</dict></plist>"#,
+            )
+            .expect("write plist");
+            assert_eq!(
+                detect_macos_bundle_update_mode(Some(&app)),
+                MacosBundleUpdateMode::AtomicTarGz
+            );
+        }
+    }
+
+    #[test]
     fn tun_fake_ip_allows_ipv6_ula_and_ipv4_benchmark_while_blocking_private_ssrf() {
         assert!(is_tun_fake_ip("198.18.0.1".parse().unwrap()));
         assert!(is_tun_fake_ip("198.19.255.254".parse().unwrap()));
@@ -12540,6 +13412,203 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 "untrusted host -> {non_allowlist_ip} got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn multi_channel_fails_closed_when_signed_manifest_sig_stripped_or_invalid() {
+        let tmp = TestTempDir::new("upd-signed-fail-closed");
+        let app = test_application(tmp.path());
+        let valid_sha = "d".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.2.0", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Case 1: release-manifest.v1.json present, .sig stripped (404) -> MUST fail closed
+        // and MUST NOT fall back to unsigned SHA256SUMS.txt or Channel 2/3.
+        let (base_stripped, server_stripped) =
+            spawn_multi_route_http_server(6, move |path, base| {
+                if path == "/gh/latest" {
+                    (
+                        "302 Found".to_owned(),
+                        vec![(
+                            "Location".to_owned(),
+                            format!("{base}/hhanmj/EOStage/releases/tag/v0.2.0"),
+                        )],
+                        Vec::new(),
+                    )
+                } else if path == "/gh/download/v0.2.0/release-manifest.v1.json" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        b"{}".to_vec(),
+                    )
+                } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        sums_body.clone().into_bytes(),
+                    )
+                } else {
+                    ("404 Not Found".to_owned(), vec![], Vec::new())
+                }
+            });
+        let eps = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_stripped}/gh/latest"),
+            github_download_base_url: format!("{base_stripped}/gh/download"),
+            gitcode_api_latest_url: format!("{base_stripped}/gc/latest"),
+            gitcode_download_base_url: format!("{base_stripped}/gc/download"),
+            github_api_latest_url: format!("{base_stripped}/gh/api"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (res, rec) = check_latest_release_multi_channel(
+            &app,
+            "0.1.3",
+            &eps,
+            deadline,
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        assert!(
+            rec.is_none(),
+            "stripped .sig must never produce verified record"
+        );
+        assert_eq!(res.status, "offline_error");
+        assert!(
+            res.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_stripped.trim_start_matches("http://"));
+        let _ = server_stripped.join();
+
+        // Case 2: Both manifest and .sig present with invalid signature -> MUST fail closed.
+        let (base_bad, server_bad) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.2.0"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.2.0/release-manifest.v1.json" {
+                let body = r#"{"schema_version":1,"key_id":"eostage-release-2026-primary","version":"0.2.0","tag":"v0.2.0","published_at":"2026-12-25T10:00:00Z","artifacts":{}}"#;
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body.as_bytes().to_vec(),
+                )
+            } else if path == "/gh/download/v0.2.0/release-manifest.v1.json.sig" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    b"AAAA\n".to_vec(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps_bad = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_bad}/gh/latest"),
+            github_download_base_url: format!("{base_bad}/gh/download"),
+            gitcode_api_latest_url: format!("{base_bad}/gc/latest"),
+            gitcode_download_base_url: format!("{base_bad}/gc/download"),
+            github_api_latest_url: format!("{base_bad}/gh/api"),
+        };
+        let (res_bad, rec_bad) = check_latest_release_multi_channel(
+            &app,
+            "0.1.3",
+            &eps_bad,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        assert!(rec_bad.is_none());
+        assert_eq!(res_bad.status, "offline_error");
+        assert!(
+            res_bad.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res_bad.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_bad.trim_start_matches("http://"));
+        let _ = server_bad.join();
+    }
+
+    #[test]
+    fn unsigned_release_missing_both_manifest_and_sig_fails_closed_when_required() {
+        struct RequireSignedGuard(bool);
+        impl Drop for RequireSignedGuard {
+            fn drop(&mut self) {
+                REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.set(self.0));
+            }
+        }
+        let prev = REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.replace(true));
+        let _guard = RequireSignedGuard(prev);
+
+        let tmp = TestTempDir::new("upd-unsigned-both-missing");
+        let app = test_application(tmp.path());
+        let valid_sha = "e".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.2.0", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Channel 1 serves valid SHA256SUMS.txt but returns 404 for both manifest & .sig.
+        let (base, server) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.2.0"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_body.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base}/gh/latest"),
+            github_download_base_url: format!("{base}/gh/download"),
+            gitcode_api_latest_url: format!("{base}/gc/latest"),
+            gitcode_download_base_url: format!("{base}/gc/download"),
+            github_api_latest_url: format!("{base}/gh/api"),
+        };
+        let (res, rec) = check_latest_release_multi_channel(
+            &app,
+            "0.1.3",
+            &eps,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        assert!(
+            rec.is_none(),
+            "unsigned release must never produce verified record"
+        );
+        assert_eq!(res.status, "offline_error");
+        assert!(
+            res.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+        let _ = server.join();
     }
 
     #[test]

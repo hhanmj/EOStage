@@ -495,10 +495,10 @@ fn inspect_raster_file(
     let mut preview_data_url: Option<String> = None;
 
     if request.render_preview {
-        if size_bytes > MAX_RASTER_PREVIEW_BYTES || !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
+        if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
             map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
         } else if let Some(err) = &inspect_err {
-            map_preview_reason = Some(friendly_raster_preview_reason(err, size_bytes, ext));
+            map_preview_reason = Some(friendly_raster_preview_reason(err, 0, ext));
         } else if inspect_err.is_none() && (crs.is_none() || !has_bounds) {
             map_preview_reason = Some(
                 "该栅格缺少地理坐标系或地理范围，无法叠加到地图（仍可拖入对话区交给 AI 处理）"
@@ -524,18 +524,15 @@ fn inspect_raster_file(
                     }
                 }
                 Err(err) => {
-                    map_preview_reason = Some(friendly_raster_preview_reason(
-                        &err.to_string(),
-                        size_bytes,
-                        ext,
-                    ));
+                    map_preview_reason =
+                        Some(friendly_raster_preview_reason(&err.to_string(), 0, ext));
                 }
             }
         }
-    } else if size_bytes > MAX_RASTER_PREVIEW_BYTES || !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
+    } else if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
         map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
     } else if let Some(err) = &inspect_err {
-        map_preview_reason = Some(friendly_raster_preview_reason(err, size_bytes, ext));
+        map_preview_reason = Some(friendly_raster_preview_reason(err, 0, ext));
     } else if crs.is_none() || !has_bounds {
         map_preview_reason = Some(
             "该栅格缺少地理坐标系或地理范围，无法叠加到地图（仍可拖入对话区交给 AI 处理）"

@@ -117,6 +117,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     hideSyncedLayer: "このチャットレイヤーを非表示",
     showSyncedLayer: "このチャットレイヤーを表示",
     removeSyncedLayer: "このチャットレイヤーを削除",
+    syncedToWorkbenchToast: "「{aoi}」· {count} シーンを地図ワークベンチに同期しました",
+    syncedAoiToWorkbenchToast: "研究領域「{aoi}」を地図ワークベンチに同期しました",
   },
   results: {
     title: "結果",

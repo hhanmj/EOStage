@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::assemble::{assemble_safe_product, AssembleOptions};
@@ -251,54 +252,88 @@ pub fn reconstruct_local_s1_burst_safe(
     let mut failed_groups = internal.planning_errors;
     let options = AssembleOptions::default();
 
-    for group in internal.groups {
-        let summary = group.summary;
-        // Both overwrite modes decide on the EXACT deterministic target name
-        // (`<prefix><manifest CRC-16>.SAFE`), never on the advisory pre-scan
-        // candidate list: the CRC is only known once the manifest exists, so a
-        // same-prefix/different-CRC sibling `.SAFE` must not make an
-        // `overwrite_existing = false` run skip assembling the real target.
-        let outcome = if request.overwrite_existing {
-            assemble_with_safe_overwrite(&group.topology, &internal.output_dir, &options)
-        } else {
-            match assemble_safe_product(&group.topology, &internal.output_dir, &options) {
-                Ok(report) => Ok(SafeOverwriteOutcome {
-                    report,
-                    overwritten_existing: false,
-                }),
-                Err(S1SafeError::OutputAlreadyExists { path }) => {
-                    skipped_existing.push(SkippedSafeEntry {
-                        group_key: summary.group_key,
-                        safe_name: Path::new(&path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&summary.planned_safe_name)
-                            .to_string(),
-                        existing_safe_dir: path,
-                        reason:
-                            "target .SAFE directory already exists and overwrite_existing is false"
+    enum GroupExecutionOutcome {
+        Created(ReconstructedSafeDeliverable),
+        Skipped(SkippedSafeEntry),
+        Failed(FailedSafeGroupEntry),
+    }
+
+    let output_dir = &internal.output_dir;
+    let overwrite_existing = request.overwrite_existing;
+    let outcomes: Vec<GroupExecutionOutcome> = internal
+        .groups
+        .into_par_iter()
+        .map(|group| {
+            let summary = group.summary;
+            // Both overwrite modes decide on the EXACT deterministic target name
+            // (`<prefix><manifest CRC-16>.SAFE`), never on the advisory pre-scan
+            // candidate list: the CRC is only known once the manifest exists, so a
+            // same-prefix/different-CRC sibling `.SAFE` must not make an
+            // `overwrite_existing = false` run skip assembling the real target.
+            let outcome = if overwrite_existing {
+                assemble_with_safe_overwrite(&group.topology, output_dir, &options)
+            } else {
+                match assemble_safe_product(&group.topology, output_dir, &options) {
+                    Ok(report) => Ok(SafeOverwriteOutcome {
+                        report,
+                        overwritten_existing: false,
+                    }),
+                    Err(S1SafeError::OutputAlreadyExists { path }) => {
+                        return GroupExecutionOutcome::Skipped(SkippedSafeEntry {
+                            group_key: summary.group_key,
+                            safe_name: Path::new(&path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&summary.planned_safe_name)
                                 .to_string(),
-                    });
-                    continue;
+                            existing_safe_dir: path,
+                            reason:
+                                "target .SAFE directory already exists and overwrite_existing is false"
+                                    .to_string(),
+                        });
+                    }
+                    Err(err) => Err(err.to_string()),
                 }
-                Err(err) => Err(err.to_string()),
-            }
-        };
-        match outcome {
-            Ok(outcome) => {
-                created_safe_dirs.push(reconstructed_deliverable(&summary, &outcome));
-            }
-            Err(err) => {
-                failed_groups.push(FailedSafeGroupEntry {
+            };
+            match outcome {
+                Ok(outcome) => {
+                    GroupExecutionOutcome::Created(reconstructed_deliverable(&summary, &outcome))
+                }
+                Err(err) => GroupExecutionOutcome::Failed(FailedSafeGroupEntry {
                     group_key: summary.group_key,
                     platform: summary.platform,
                     mission_data_take_id: summary.mission_data_take_id,
                     burst_count: summary.burst_count,
                     error: err,
-                });
+                }),
             }
+        })
+        .collect();
+
+    for outcome in outcomes {
+        match outcome {
+            GroupExecutionOutcome::Created(item) => created_safe_dirs.push(item),
+            GroupExecutionOutcome::Skipped(item) => skipped_existing.push(item),
+            GroupExecutionOutcome::Failed(item) => failed_groups.push(item),
         }
     }
+
+    // Keep report ordering 100% deterministic regardless of Rayon completion order.
+    created_safe_dirs.sort_by(|a, b| {
+        a.group_key
+            .cmp(&b.group_key)
+            .then_with(|| a.safe_name.cmp(&b.safe_name))
+    });
+    skipped_existing.sort_by(|a, b| {
+        a.group_key
+            .cmp(&b.group_key)
+            .then_with(|| a.safe_name.cmp(&b.safe_name))
+    });
+    failed_groups.sort_by(|a, b| {
+        a.group_key
+            .cmp(&b.group_key)
+            .then_with(|| a.mission_data_take_id.cmp(&b.mission_data_take_id))
+    });
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(LocalBurstSafeReconstructReport {
