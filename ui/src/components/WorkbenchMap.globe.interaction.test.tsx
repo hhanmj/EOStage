@@ -572,18 +572,18 @@ test("3D terrain source activates by default and toggles off from the layer swit
   assert.ok(view.getByTestId("map-layers-popover").className.includes("max-h-"));
 });
 
-test("3D tilt and compass controls animate pitch and reset bearing", async () => {
+test("3D tilt and compass controls animate pitch, auto-hide at north-up flat view, and reset north", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
   await act(async () => {});
   const tilt = view.getByTestId("camera-dock-tilt");
-  const compass = view.getByTestId("camera-dock-compass");
+  // Hidden at north-up flat view (bearing=0, pitch=0) for zero visual clutter
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
   assert.ok(view.getByTestId("globe-camera-dock").className.includes("right-3"));
   assert.ok(view.getByTestId("globe-camera-dock").className.includes("bottom-16"));
   assert.equal(view.getByTestId("map-toolbar").contains(tilt), false);
-  assert.equal(view.getByTestId("map-toolbar").contains(compass), false);
   assert.ok(view.getByTestId("tilt-perspective-icon"));
   assert.equal(tilt.textContent, "");
   assert.equal(tilt.getAttribute("aria-label"), "倾斜视图");
@@ -592,12 +592,27 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   assert.deepEqual(globe.state.eases.at(-1), { pitch: 55, duration: 380 });
   assert.equal(tilt.getAttribute("aria-pressed"), "true");
   assert.equal(tilt.getAttribute("aria-label"), "垂直俯视");
+  // Tilting in 3D reveals the compass button
+  assert.ok(view.getByTestId("camera-dock-compass"));
   fireEvent.click(tilt);
   assert.deepEqual(globe.state.eases.at(-1), { pitch: 0, duration: 380 });
+  // Returning flat & north-up hides the compass again
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
+  // Small noise <= 0.5 deg stays hidden
+  act(() => {
+    globe.state.bearing = 0.4;
+    globe.handlers.get("rotate")?.();
+  });
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
+  // Rotating past 0.5 deg reveals compass with live -bearing needle rotation
   act(() => {
     globe.state.bearing = 37;
     globe.handlers.get("rotate")?.();
   });
+  const compass = view.getByTestId("camera-dock-compass");
+  assert.equal(view.getByTestId("map-toolbar").contains(compass), false);
+  assert.equal(compass.getAttribute("aria-label"), "回正北方向");
+  assert.equal(compass.getAttribute("title"), "回正北方向");
   assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-37deg)");
   assert.deepEqual([...compass.querySelectorAll("path")].map((path) => path.getAttribute("fill")), ["#ef4444", "#94a3b8"]);
   assert.deepEqual([...compass.querySelectorAll("path")].map((path) => (path as SVGPathElement).style.fill), ["rgb(239, 68, 68)", "rgb(148, 163, 184)"]);
@@ -611,14 +626,22 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   assert.equal(compass.className.includes("hover:bg-sp-hover"), false);
   assert.equal(compass.className.includes("bg-transparent"), false);
   assert.ok(compass.parentElement?.className.includes("bg-sp-surface"));
+  // Live subsequent heading updates rotate the needle directly via ref
+  act(() => {
+    globe.state.bearing = -22;
+    globe.handlers.get("rotate")?.();
+  });
+  assert.equal(compass.querySelector("svg")?.style.transform, "rotate(22deg)");
   fireEvent.mouseEnter(compass);
   fireEvent.mouseDown(compass);
   compass.focus();
   fireEvent.click(compass);
   fireEvent.mouseUp(compass);
-  assert.ok(compass.className.includes("bg-sp-surface"));
-  assert.equal(compass.className.includes("bg-transparent"), false);
-  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 380 });
+  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 250 });
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+  // Settled back at north-up flat view -> compass auto-hides
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
 });
 
 
@@ -3377,5 +3400,123 @@ test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppresse
   } finally {
     resetGeeLayerStoreForTest();
     cleanup();
+  }
+});
+
+test("3D->2D toggle auto-resets bearing/pitch to 0, honors reduced-motion, locks 2D rotation, and shares SSOT on Agent Split Map", async () => {
+  const originalMatchMedia = window.matchMedia;
+  const runScenario = async (label: string, isAgent: boolean, reducedMotion: boolean) => {
+    window.matchMedia = ((query: string) => ({
+      matches: reducedMotion && query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return false; },
+    })) as typeof window.matchMedia;
+
+    const globe = fakeRuntime();
+    const view = render(
+      isAgent ? (
+        <div style={{ width: 900, height: 600 }}>
+          <WorkbenchMap
+            declutter
+            chrome="panel"
+            verticalTopRightControls
+            fitScope="aoi-and-results"
+            mapWorkspaceId="agent"
+            bbox={bbox}
+            aoiBbox={bbox}
+            aoiName="Agent AOI"
+            scenes={scenes}
+            layerKey="osm"
+            tiandituToken=""
+            drawMode="rect"
+            drawActive={false}
+            onLayerChange={() => {}}
+            onDrawModeChange={() => {}}
+            onDrawActiveChange={() => {}}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globe.runtime}
+            globeImageLoader={fakeImageLoader}
+            globeToggleEnabled
+          />
+        </div>
+      ) : (
+        <Harness globe={globe} chrome="panel" declutter />
+      ),
+    );
+
+    const scope = within(view.container);
+    await waitFor(() => assert.ok(globe.state.map, `${label}: map must mount`));
+    await waitFor(() => assert.ok(globe.state.fits.length > 0, `${label}: initial fitBounds must run`));
+    await act(async () => {});
+
+    // 2D mode starts strictly north-up with rotation/pitch gestures disabled
+    assert.equal(globe.state.dragRotate, false, `${label}: 2D dragRotate must stay disabled`);
+    assert.equal(globe.state.touchPitch, false, `${label}: 2D touchPitch must be disabled`);
+    assert.equal(globe.state.touchRotationEnabled, false, `${label}: 2D touch rotation must be disabled`);
+    assert.equal(globe.state.keyboardRotationEnabled, false, `${label}: 2D keyboard rotation must be disabled`);
+    assert.equal(scope.queryByTestId("camera-dock-compass"), null, `${label}: compass hidden in 2D`);
+
+    // Switch 2D -> 3D: rotation/pitch enabled, compass still hidden at bearing=0, pitch=0
+    fireEvent.click(scope.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => assert.equal(scope.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+    await act(async () => {});
+    assert.equal(globe.state.touchPitch, true, `${label}: 3D touchPitch must be enabled`);
+    assert.equal(globe.state.touchRotationEnabled, true, `${label}: 3D touch rotation must be enabled`);
+    assert.equal(globe.state.keyboardRotationEnabled, true, `${label}: 3D keyboard rotation must be enabled`);
+    assert.equal(scope.queryByTestId("camera-dock-compass"), null, `${label}: compass hidden at 3D north-up flat`);
+
+    // Rotate and tilt in 3D: compass appears and needle matches -bearing
+    act(() => {
+      globe.state.isRotating = true;
+      globe.state.map.jumpTo({ bearing: 48, pitch: 52 });
+    });
+    const centerBefore = { ...globe.state.center };
+    const zoomBefore = globe.state.zoom;
+    const compass = scope.getByTestId("camera-dock-compass");
+    assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-48deg)");
+
+    // Zooming in 3D MUST preserve bearing (never auto-reset north on zoom)
+    fireEvent.click(scope.getByTestId("map-tool-btn-zoom-in"));
+    assert.equal(globe.state.bearing, 48, `${label}: 3D zoom must preserve bearing`);
+    const zoomAfterZoomIn = globe.state.zoom;
+    assert.ok(zoomAfterZoomIn > zoomBefore);
+
+    // Switch 3D -> 2D while still rotating/tilted: cancels inertia, resets bearing+pitch to 0, keeps center & zoom
+    const stopsBefore = globe.state.stops;
+    fireEvent.click(scope.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => assert.equal(scope.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+    await act(async () => {});
+    assert.ok(globe.state.stops > stopsBefore, `${label}: 3D->2D must cancel settling rotation inertia`);
+    assert.deepEqual(globe.state.eases.at(-1), {
+      bearing: 0,
+      pitch: 0,
+      duration: reducedMotion ? 0 : 250,
+    });
+    assert.equal(globe.state.bearing, 0, `${label}: 2D bearing must reset to 0`);
+    assert.equal(globe.state.pitch, 0, `${label}: 2D pitch must reset to 0`);
+    assert.equal(globe.state.zoom, zoomAfterZoomIn, `${label}: 3D->2D must preserve zoom`);
+    assert.deepEqual(globe.state.center, centerBefore, `${label}: 3D->2D must preserve center`);
+    assert.equal(globe.state.dragRotate, false, `${label}: 2D dragRotate remains disabled after switch`);
+    assert.equal(globe.state.touchPitch, false, `${label}: 2D touchPitch disabled after switch`);
+    assert.equal(globe.state.touchRotationEnabled, false, `${label}: 2D touch rotation disabled after switch`);
+    assert.equal(scope.queryByTestId("camera-dock-compass"), null, `${label}: compass hidden in 2D`);
+    view.unmount();
+  };
+
+  try {
+    await runScenario("MapWorkbench (animated)", false, false);
+    await runScenario("MapWorkbench (reduced-motion)", false, true);
+    await runScenario("AgentSplitMap (animated)", true, false);
+    await runScenario("AgentSplitMap (reduced-motion)", true, true);
+  } finally {
+    window.matchMedia = originalMatchMedia;
   }
 });

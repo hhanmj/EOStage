@@ -26,6 +26,7 @@ import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
 import {
   computeSceneFocusCamera,
+  NORTH_RESET_DURATION_MS,
   safeMapPointerLonLat,
 } from "@/lib/spatial/maplibreGuardrails";
 import {
@@ -1400,10 +1401,11 @@ export function WorkbenchGlobeMap({
           });
         },
         resetNorth: () => {
+          map.stop?.();
           map.easeTo({
             bearing: 0,
             pitch: 0,
-            duration: prefersReducedMotion() ? 0 : 380,
+            duration: prefersReducedMotion() ? 0 : NORTH_RESET_DURATION_MS,
           });
         },
         centerAt: (lng: number, lat: number) => {
@@ -1618,6 +1620,14 @@ export function WorkbenchGlobeMap({
       };
       const onWindowPointerMove = (e: MouseEvent) => {
         if (!orbitStart) return;
+        if (projectionRef.current !== "globe") {
+          const restoreDrag = orbitStart.dragWasEnabled;
+          orbitStart = null;
+          if (restoreDrag && !drawActiveRef.current) {
+            map.dragPan?.enable?.(GLOBE_DRAG_PAN_OPTIONS);
+          }
+          return;
+        }
         const dx = e.clientX - orbitStart.x;
         const dy = e.clientY - orbitStart.y;
         map.jumpTo({

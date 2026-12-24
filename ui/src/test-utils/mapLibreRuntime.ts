@@ -41,6 +41,11 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
     center: { lng: 0, lat: 0 },
     zoom: 0,
     dragPan: true,
+    dragRotate: false,
+    touchPitch: true,
+    touchRotationEnabled: true,
+    keyboardRotationEnabled: true,
+    isRotating: false,
     doubleClickZoom: true,
     pitch: 0,
     bearing: 0,
@@ -164,8 +169,12 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       if (options?.zoom !== undefined) emit("zoom");
       emit("move");
     }
+    isRotating() {
+      return state.isRotating;
+    }
     stop() {
       state.stops += 1;
+      state.isRotating = false;
       if (state.activeCameraAnimation) {
         state.activeCameraAnimation = false;
         state.lastAnimationCancelled = true;
@@ -176,8 +185,24 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       setWheelZoomRate: (rate: number) => { state.wheelZoomRates.push(rate); },
       setZoomRate: (rate: number) => { state.trackpadZoomRates.push(rate); },
     };
+    dragRotate = {
+      isEnabled: () => state.dragRotate,
+      enable: () => { state.dragRotate = true; },
+      disable: () => { state.dragRotate = false; },
+    };
+    touchPitch = {
+      isEnabled: () => state.touchPitch,
+      enable: () => { state.touchPitch = true; },
+      disable: () => { state.touchPitch = false; },
+    };
     touchZoomRotate = {
       setZoomRate: (rate?: number) => { state.touchZoomRates.push(rate); },
+      enableRotation: () => { state.touchRotationEnabled = true; },
+      disableRotation: () => { state.touchRotationEnabled = false; },
+    };
+    keyboard = {
+      enableRotation: () => { state.keyboardRotationEnabled = true; },
+      disableRotation: () => { state.keyboardRotationEnabled = false; },
     };
     dragPan = {
       isEnabled: () => state.dragPan,

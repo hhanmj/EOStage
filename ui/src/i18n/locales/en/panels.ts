@@ -11,6 +11,7 @@ export const panels: Messages["panels"] = {
     globeUnavailable: "The 3D globe could not be initialized. Switch back to the 2D map.",
     toggle3dView: "Tilt view",
     topDownView: "Top-down view",
+    resetNorth: "Reset north",
     resetNorthPitch: "Reset north and pitch",
     terrain3d: "3D terrain",
     providerTokenReady: "App credentials ready; can be overridden in Settings",

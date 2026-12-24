@@ -138,6 +138,7 @@ import {
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { shouldShow3dCompass } from "@/lib/spatial/maplibreGuardrails";
 import { useIsSceneHovered, type SceneHoverStore } from "@/lib/sceneHoverStore";
 
 function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
@@ -2581,6 +2582,46 @@ function WorkbenchMapComponent({
   );
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const globeModeRef = useRef(globeMode);
+  globeModeRef.current = globeMode;
+  const compassNeedleRef = useRef<SVGSVGElement | null>(null);
+  const lastBearingRef = useRef(0);
+  const lastPitchRef = useRef(0);
+  const [show3dCompass, setShow3dCompass] = useState(false);
+  const handleGlobeStatusChange = useCallback((status: GlobeMapStatus | null) => {
+    if (!status) {
+      lastBearingRef.current = 0;
+      lastPitchRef.current = 0;
+      setShow3dCompass(false);
+      setGlobeStatus(null);
+      return;
+    }
+    lastBearingRef.current = status.bearing;
+    lastPitchRef.current = status.pitch;
+    if (compassNeedleRef.current) {
+      compassNeedleRef.current.style.transform = `rotate(${-status.bearing}deg)`;
+    }
+    const nextShow = shouldShow3dCompass({
+      globeMode: globeModeRef.current,
+      bearing: status.bearing,
+      pitch: status.pitch,
+    });
+    setShow3dCompass((prev) => (prev === nextShow ? prev : nextShow));
+    setGlobeStatus(status);
+  }, []);
+  useEffect(() => {
+    const nextShow = shouldShow3dCompass({
+      globeMode,
+      bearing: lastBearingRef.current,
+      pitch: lastPitchRef.current,
+    });
+    setShow3dCompass((prev) => (prev === nextShow ? prev : nextShow));
+  }, [globeMode]);
+  useEffect(() => {
+    if (show3dCompass && compassNeedleRef.current) {
+      compassNeedleRef.current.style.transform = `rotate(${-lastBearingRef.current}deg)`;
+    }
+  }, [show3dCompass]);
   const fallbackGlobeStatus = useMemo<GlobeMapStatus>(() => {
     const centerLng = (displayFitBbox.west + displayFitBbox.east) / 2;
     const centerLat = (displayFitBbox.south + displayFitBbox.north) / 2;
@@ -4714,7 +4755,7 @@ function WorkbenchMapComponent({
           scheduleAoiTooltip({ anchor: point });
         }}
         onZoomControlsChange={setGlobeZoomControls}
-        onStatusChange={setGlobeStatus}
+        onStatusChange={handleGlobeStatusChange}
         onContextMenuChange={setMapContextMenu}
         onPreviewTileEvent={(sourceId, kind) => {
           if (!previewTileLayer || sourceId !== rasterSourceId({
@@ -5274,22 +5315,30 @@ function WorkbenchMapComponent({
 
       {globeMode && (
         <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-16 z-[530] flex flex-col items-center gap-2">
-          <div className="flex items-center justify-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
-            <button
-              type="button"
-              data-testid="camera-dock-compass"
-              title={t("panels.map.resetNorthPitch")}
-              aria-label={t("panels.map.resetNorthPitch")}
-              onClick={() => globeZoomControls?.resetNorth()}
-              className="flex h-8 w-8 select-none items-center justify-center rounded-full bg-sp-surface text-sp-text-secondary transition-colors hover:bg-sp-surface-muted hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus:bg-sp-surface focus-visible:bg-sp-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent/40 cursor-pointer"
-            >
-              <svg viewBox="0 0 24 24" className="pointer-events-none h-[18px] w-[18px]" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
-                <path d="M12 2.75 15.25 12 12 10.25 8.75 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
-                <path d="M12 21.25 8.75 12 12 13.75 15.25 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
-                <circle cx="12" cy="12" r="1.4" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
-              </svg>
-            </button>
-          </div>
+          {show3dCompass && (
+            <div className="flex items-center justify-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+              <button
+                type="button"
+                data-testid="camera-dock-compass"
+                title={t("panels.map.resetNorth")}
+                aria-label={t("panels.map.resetNorth")}
+                onClick={() => globeZoomControls?.resetNorth()}
+                className="flex h-8 w-8 select-none items-center justify-center rounded-full bg-sp-surface text-sp-text-secondary transition-colors hover:bg-sp-surface-muted hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus:bg-sp-surface focus-visible:bg-sp-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent/40 cursor-pointer"
+              >
+                <svg
+                  ref={compassNeedleRef}
+                  viewBox="0 0 24 24"
+                  className="pointer-events-none h-[18px] w-[18px]"
+                  style={{ transform: `rotate(${-lastBearingRef.current}deg)` }}
+                  aria-hidden="true"
+                >
+                  <path d="M12 2.75 15.25 12 12 10.25 8.75 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
+                  <path d="M12 21.25 8.75 12 12 13.75 15.25 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
+                  <circle cx="12" cy="12" r="1.4" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
+                </svg>
+              </button>
+            </div>
+          )}
           <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
             <button
               type="button"

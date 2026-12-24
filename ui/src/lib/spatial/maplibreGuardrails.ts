@@ -7,8 +7,38 @@ import { computeBboxSpanDeg, computeSphericalCentroid } from "./maplibreGeometry
 export const GLOBE_TERRAIN_MIN_ZOOM = 9;
 /** Smoothly reset camera pitch to nadir below this zoom when viewing the 3D globe. */
 export const LOW_ZOOM_PITCH_RESET_THRESHOLD = 9;
+/** Default ease duration (ms) when resetting bearing/pitch back to North-up flat view. */
+export const NORTH_RESET_DURATION_MS = 250;
+/** Show the 3D compass reset button only when rotated or tilted past this threshold (deg). */
+export const COMPASS_VISIBILITY_THRESHOLD_DEG = 0.5;
 /** AOIs spanning more than this angle (deg) use spherical centroid `flyTo` instead of flat `fitBounds`. */
 export const SPHERICAL_FLYTO_SPAN_DEG = 90;
+
+function absNormalizedAngleDeg(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  let next = deg % 360;
+  if (next > 180) next -= 360;
+  if (next < -180) next += 360;
+  return Math.abs(next);
+}
+
+/**
+ * Returns true when the 3D compass reset button should be visible
+ * (strictly in 3D globe mode and rotated or tilted past the threshold).
+ */
+export function shouldShow3dCompass(opts: {
+  globeMode: boolean;
+  bearing: number;
+  pitch: number;
+  thresholdDeg?: number;
+}): boolean {
+  if (!opts.globeMode) return false;
+  const threshold = opts.thresholdDeg ?? COMPASS_VISIBILITY_THRESHOLD_DEG;
+  return (
+    absNormalizedAngleDeg(opts.bearing) > threshold
+    || (Number.isFinite(opts.pitch) && Math.abs(opts.pitch) > threshold)
+  );
+}
 
 export function shouldEnableTerrain(opts: {
   projection: MapLibreProjectionType;
@@ -37,16 +67,24 @@ export type MapLibreGuardrailTarget = {
   getZoom: () => number;
   getPitch: () => number;
   getBearing: () => number;
+  isRotating?: () => boolean;
+  stop?: () => unknown;
   setProjection?: (projection: { type: MapLibreProjectionType }) => void;
   setTerrain?: (terrain: { source: string; exaggeration: number } | null) => void;
   easeTo?: (options: { pitch?: number; bearing?: number; duration?: number }) => void;
   setLayoutProperty?: (layerId: string, name: "visibility", value: "visible" | "none") => unknown;
   getLayer?: (layerId: string) => unknown;
+  dragRotate?: { disable?: () => void };
+  touchPitch?: { enable?: () => void; disable?: () => void };
+  touchZoomRotate?: { enableRotation?: () => void; disableRotation?: () => void };
+  keyboard?: { enableRotation?: () => void; disableRotation?: () => void };
 };
 
 /**
  * Applies EOStage's MapLibre 2D/3D guardrails on a single map instance:
  * - seamless `mercator` <-> `globe` switching via `setProjection`
+ * - keeps 2D rotation/pitch gestures disabled for north-up AOI drawing
+ * - cancels inertia and smoothly resets both `bearing: 0` and `pitch: 0` on 3D -> 2D
  * - auto-disable 3D terrain when `zoom < minTerrainZoom` in globe mode (or in mercator)
  * - smooth pitch reset when entering low-zoom globe (always preserving `bearing`!)
  */
@@ -54,6 +92,7 @@ export function applyProjectionGuardrails(
   map: MapLibreGuardrailTarget,
   opts: {
     projection: MapLibreProjectionType;
+    previousProjection?: MapLibreProjectionType;
     terrainRequested: boolean;
     terrainSourceId: string;
     hillshadeLayerId?: string;
@@ -65,8 +104,21 @@ export function applyProjectionGuardrails(
   if (opts.switchProjection && typeof map.setProjection === "function") {
     map.setProjection({ type: opts.projection });
   }
+  if (opts.switchProjection) {
+    map.dragRotate?.disable?.();
+    if (opts.projection === "mercator") {
+      map.touchPitch?.disable?.();
+      map.touchZoomRotate?.disableRotation?.();
+      map.keyboard?.disableRotation?.();
+    } else {
+      map.touchPitch?.enable?.();
+      map.touchZoomRotate?.enableRotation?.();
+      map.keyboard?.enableRotation?.();
+    }
+  }
   const zoom = map.getZoom();
   const pitch = map.getPitch();
+  const bearing = map.getBearing();
   const terrainActive = shouldEnableTerrain({
     projection: opts.projection,
     terrainRequested: opts.terrainRequested,
@@ -85,13 +137,27 @@ export function applyProjectionGuardrails(
       terrainActive ? "visible" : "none",
     );
   }
-  const pitchReset =
-    shouldResetPitchForLowZoomGlobe({
-      projection: opts.projection,
-      zoom,
-      pitch,
-    })
-    || (opts.projection === "mercator" && Number.isFinite(pitch) && pitch > 1);
+  if (opts.projection === "mercator") {
+    const leavingGlobe = opts.switchProjection === true && opts.previousProjection === "globe";
+    const hasNonZeroBearing = absNormalizedAngleDeg(bearing) > 0.001;
+    const hasNonZeroPitch = Number.isFinite(pitch) && Math.abs(pitch) > 0.001;
+    const hasPitchPastLegacyThreshold = Number.isFinite(pitch) && pitch > 1;
+    const isRotatingInertia = Boolean(map.isRotating?.());
+    if (hasNonZeroBearing || hasNonZeroPitch || (leavingGlobe && isRotatingInertia)) {
+      map.stop?.();
+      map.easeTo?.({
+        bearing: 0,
+        pitch: 0,
+        duration: opts.reducedMotion ? 0 : NORTH_RESET_DURATION_MS,
+      });
+    }
+    return { terrainActive, pitchReset: hasPitchPastLegacyThreshold };
+  }
+  const pitchReset = shouldResetPitchForLowZoomGlobe({
+    projection: opts.projection,
+    zoom,
+    pitch,
+  });
   if (pitchReset && typeof map.easeTo === "function") {
     map.easeTo({
       pitch: 0,

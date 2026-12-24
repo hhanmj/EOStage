@@ -16,11 +16,14 @@ import {
 } from "./maplibreGeometry.ts";
 import {
   applyProjectionGuardrails,
+  COMPASS_VISIBILITY_THRESHOLD_DEG,
   computeSceneFocusCamera,
   GLOBE_TERRAIN_MIN_ZOOM,
+  NORTH_RESET_DURATION_MS,
   safeMapPointerLonLat,
   shouldEnableTerrain,
   shouldResetPitchForLowZoomGlobe,
+  shouldShow3dCompass,
 } from "./maplibreGuardrails.ts";
 import {
   computeScissorRect,
@@ -572,4 +575,110 @@ test("MapLibreSwipeController isolates WebGL2 VAO, supports XYZ tiles in 2D/3D, 
   assert.ok(drawCalls >= 1, "3D globe tile swipe must draw projected grid triangles");
 
   controller.dispose();
+});
+
+test("3D->2D guardrails cancel inertia, reset bearing+pitch to 0, respect reducedMotion, and lock 2D rotation handlers", () => {
+  const mkMap = (opts: { zoom?: number; pitch?: number; bearing?: number; rotating?: boolean }) => {
+    const log = { stops: 0, eases: [] as any[], dragRotate: true, touchPitch: true, touchRot: true, keyRot: true };
+    const map = {
+      getZoom: () => opts.zoom ?? 6,
+      getPitch: () => opts.pitch ?? 0,
+      getBearing: () => opts.bearing ?? 0,
+      isRotating: () => Boolean(opts.rotating),
+      stop: () => { log.stops += 1; },
+      setProjection: () => {},
+      setTerrain: () => {},
+      easeTo: (e: any) => { log.eases.push(e); },
+      dragRotate: { disable: () => { log.dragRotate = false; } },
+      touchPitch: { disable: () => { log.touchPitch = false; }, enable: () => { log.touchPitch = true; } },
+      touchZoomRotate: { disableRotation: () => { log.touchRot = false; }, enableRotation: () => { log.touchRot = true; } },
+      keyboard: { disableRotation: () => { log.keyRot = false; }, enableRotation: () => { log.keyRot = true; } },
+    };
+    return { map, log };
+  };
+
+  // Rotated + tilted 3D -> 2D resets both bearing and pitch to 0 with NORTH_RESET_DURATION_MS
+  const rotated = mkMap({ zoom: 8, pitch: 45, bearing: -37.5 });
+  const r1 = applyProjectionGuardrails(rotated.map, {
+    projection: "mercator",
+    previousProjection: "globe",
+    terrainRequested: true,
+    terrainSourceId: "globe-terrain",
+    switchProjection: true,
+    reducedMotion: false,
+  });
+  assert.deepEqual(r1, { terrainActive: false, pitchReset: true });
+  assert.equal(rotated.log.stops, 1);
+  assert.deepEqual(rotated.log.eases, [{ bearing: 0, pitch: 0, duration: NORTH_RESET_DURATION_MS }]);
+  assert.equal(rotated.log.dragRotate, false);
+  assert.equal(rotated.log.touchPitch, false);
+  assert.equal(rotated.log.touchRot, false);
+  assert.equal(rotated.log.keyRot, false);
+
+  // Bearing-only (pitch 0) and small pitch (0.8 deg) still reset on 3D -> 2D, and reducedMotion sets duration: 0
+  const bearingOnly = mkMap({ zoom: 8, pitch: 0, bearing: 14.2 });
+  applyProjectionGuardrails(bearingOnly.map, {
+    projection: "mercator",
+    previousProjection: "globe",
+    terrainRequested: false,
+    terrainSourceId: "globe-terrain",
+    switchProjection: true,
+    reducedMotion: true,
+  });
+  assert.equal(bearingOnly.log.stops, 1);
+  assert.deepEqual(bearingOnly.log.eases, [{ bearing: 0, pitch: 0, duration: 0 }]);
+
+  // Active 3D rotation inertia crossing 0 deg still gets stopped and pinned to 0 on 3D -> 2D
+  const inertia = mkMap({ zoom: 8, pitch: 0, bearing: 0, rotating: true });
+  applyProjectionGuardrails(inertia.map, {
+    projection: "mercator",
+    previousProjection: "globe",
+    terrainRequested: false,
+    terrainSourceId: "globe-terrain",
+    switchProjection: true,
+  });
+  assert.equal(inertia.log.stops, 1);
+  assert.deepEqual(inertia.log.eases, [{ bearing: 0, pitch: 0, duration: NORTH_RESET_DURATION_MS }]);
+
+  // Already flat north-up 2D or 3D -> 2D with no rotation must NOT interrupt active camera fits
+  const clean = mkMap({ zoom: 8, pitch: 0, bearing: 0, rotating: false });
+  applyProjectionGuardrails(clean.map, {
+    projection: "mercator",
+    previousProjection: "globe",
+    terrainRequested: false,
+    terrainSourceId: "globe-terrain",
+    switchProjection: true,
+  });
+  assert.equal(clean.log.stops, 0);
+  assert.equal(clean.log.eases.length, 0);
+
+  // Switching back to 3D globe re-enables touchPitch, touch rotation, and keyboard rotation, keeping dragRotate disabled
+  const backTo3d = mkMap({ zoom: 11, pitch: 0, bearing: 22 });
+  backTo3d.log.touchPitch = false;
+  backTo3d.log.touchRot = false;
+  backTo3d.log.keyRot = false;
+  applyProjectionGuardrails(backTo3d.map, {
+    projection: "globe",
+    previousProjection: "mercator",
+    terrainRequested: true,
+    terrainSourceId: "globe-terrain",
+    switchProjection: true,
+  });
+  assert.equal(backTo3d.log.dragRotate, false);
+  assert.equal(backTo3d.log.touchPitch, true);
+  assert.equal(backTo3d.log.touchRot, true);
+  assert.equal(backTo3d.log.keyRot, true);
+  assert.equal(backTo3d.log.eases.length, 0, "2D->3D at zoom 11 must preserve bearing and pitch");
+});
+
+test("shouldShow3dCompass obeys 3D-only mode and >0.5 deg threshold with wraparound normalization", () => {
+  assert.equal(COMPASS_VISIBILITY_THRESHOLD_DEG, 0.5);
+  assert.equal(shouldShow3dCompass({ globeMode: false, bearing: 45, pitch: 60 }), false);
+  assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 0, pitch: 0 }), false);
+  assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 0.5, pitch: 0.5 }), false);
+  assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 359.8, pitch: 0 }), false);
+  assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 0.6, pitch: 0 }), true);
+  assert.equal(shouldShow3dCompass({ globeMode: true, bearing: -1.2, pitch: 0 }), true);
+  assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 0, pitch: 0.6 }), true);
+  assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 358, pitch: 0 }), true);
 });

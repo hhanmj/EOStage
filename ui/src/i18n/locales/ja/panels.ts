@@ -11,6 +11,7 @@ export const panels: Messages["panels"] = {
     globeUnavailable: "3D 地球を初期化できませんでした。2D マップに戻してください。",
     toggle3dView: "傾斜ビュー",
     topDownView: "真上から見る",
+    resetNorth: "北向きにリセット",
     resetNorthPitch: "北向と俯角をリセット",
     terrain3d: "3D 地形",
     providerTokenReady: "アプリの認証情報は準備済みです。設定で上書きできます",
