@@ -16418,7 +16418,7 @@ data: [DONE]
         let sband_res = svc.application_create_task(
             "bhoonidhi-rslc-batch",
             0,
-            &[sband_id.to_owned()],
+            std::slice::from_ref(&sband_id),
             &json!({"nisar_subset": true, "layout": "direct", "concurrency": 4}),
         );
         assert!(

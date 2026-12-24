@@ -609,11 +609,77 @@ fn batch_page_overflow_hint(requested_page_size: u64, returned: usize, omitted: 
 /// the serialized JSON valid. The cut is never silent: `truncated`, the exact
 /// `returned_count`/`omitted_count`, `requested_page_size`, `page_item_count`
 /// and an actionable `hint` are always present.
+/// Compact `track_frame_groups` summary paired with coverage metadata so
+/// callers can tell whether every scene in the frozen batch was scanned.
+struct TrackFrameGroupsSummary {
+    groups: Value,
+    scanned_count: u64,
+    truncated: bool,
+}
+
+const TRACK_FRAME_GROUP_SCAN_MAX_PAGES: u64 = 25;
+const TRACK_FRAME_GROUP_SCAN_PAGE_SIZE: u64 = 100;
+
+fn scan_batch_track_frame_groups(
+    store: &mut insar_store::TaskStore,
+    batch_id: &str,
+    aoi_bbox: Option<[f64; 4]>,
+    max_pages: u64,
+    page_size: u64,
+) -> Result<Option<TrackFrameGroupsSummary>, insar_store::StoreError> {
+    let mut all_summaries: Vec<Value> = Vec::new();
+    let mut scanned_count = 0_u64;
+    let mut total_count = 0_u64;
+    let mut p = 0_u64;
+    while p < max_pages {
+        let cand_page = store.load_batch_candidate_page(batch_id, p, page_size)?;
+        total_count = cand_page.total_count;
+        if cand_page.items.is_empty() {
+            break;
+        }
+        scanned_count = scanned_count.saturating_add(cand_page.items.len() as u64);
+        for cand in &cand_page.items {
+            let orbital = extract_sar_orbital_fields(cand);
+            if orbital.orbit_direction.is_none()
+                && orbital.track.is_none()
+                && orbital.frame.is_none()
+            {
+                continue;
+            }
+            let mut entry = Map::new();
+            if let Some(dir) = orbital.orbit_direction {
+                entry.insert("orbit_direction".to_owned(), Value::String(dir.to_owned()));
+            }
+            if let Some(t) = orbital.track {
+                entry.insert("track".to_owned(), Value::from(t));
+            }
+            if let Some(f) = orbital.frame {
+                entry.insert("frame".to_owned(), Value::from(f));
+            }
+            if let Some(pct) = compute_aoi_overlap_pct(cand, aoi_bbox) {
+                entry.insert("aoi_overlap_pct".to_owned(), json!(pct));
+            }
+            all_summaries.push(Value::Object(entry));
+        }
+        if scanned_count >= total_count {
+            break;
+        }
+        p += 1;
+    }
+    Ok(
+        build_track_frame_groups(&all_summaries).map(|groups| TrackFrameGroupsSummary {
+            groups,
+            scanned_count,
+            truncated: scanned_count < total_count,
+        }),
+    )
+}
+
 fn finalize_batch_page_result(
     base: Map<String, Value>,
     items: Vec<Value>,
     rows: Option<Value>,
-    track_frame_groups: Option<Value>,
+    track_frame_groups: Option<TrackFrameGroupsSummary>,
     requested_page_size: u64,
 ) -> Value {
     let page_item_count = items.len();
@@ -637,9 +703,21 @@ fn finalize_batch_page_result(
         obj.insert("omitted_count".to_owned(), Value::from(omitted));
         obj.insert("items".to_owned(), Value::Array(kept.to_vec()));
         if include_groups {
-            if let Some(groups) = &track_frame_groups {
-                obj.insert("track_frame_groups".to_owned(), groups.clone());
-                obj.insert("track_frame_groups_scope".to_owned(), json!("batch"));
+            if let Some(summary) = &track_frame_groups {
+                obj.insert("track_frame_groups".to_owned(), summary.groups.clone());
+                let scope = if summary.truncated {
+                    "partial_batch"
+                } else {
+                    "batch"
+                };
+                obj.insert("track_frame_groups_scope".to_owned(), json!(scope));
+                if summary.truncated {
+                    obj.insert("track_frame_groups_truncated".to_owned(), json!(true));
+                    obj.insert(
+                        "track_frame_groups_scanned_count".to_owned(),
+                        json!(summary.scanned_count),
+                    );
+                }
             }
         }
         if include_rows {
@@ -1611,46 +1689,13 @@ impl UnifiedApplication for AgentApplication {
                     .and_then(|h| h.aoi_geojson.as_ref())
                     .and_then(map_geojson_bbox);
                 let batch_groups = if header.is_some() {
-                    let mut all_summaries: Vec<Value> = Vec::new();
-                    let mut p = 0_u64;
-                    let max_pages = 25_u64;
-                    while p < max_pages {
-                        let cand_page = store.load_batch_candidate_page(batch_id, p, 100)?;
-                        if cand_page.items.is_empty() {
-                            break;
-                        }
-                        for cand in &cand_page.items {
-                            let orbital = extract_sar_orbital_fields(cand);
-                            if orbital.orbit_direction.is_none()
-                                && orbital.track.is_none()
-                                && orbital.frame.is_none()
-                            {
-                                continue;
-                            }
-                            let mut entry = Map::new();
-                            if let Some(dir) = orbital.orbit_direction {
-                                entry.insert(
-                                    "orbit_direction".to_owned(),
-                                    Value::String(dir.to_owned()),
-                                );
-                            }
-                            if let Some(t) = orbital.track {
-                                entry.insert("track".to_owned(), Value::from(t));
-                            }
-                            if let Some(f) = orbital.frame {
-                                entry.insert("frame".to_owned(), Value::from(f));
-                            }
-                            if let Some(pct) = compute_aoi_overlap_pct(cand, aoi_bbox) {
-                                entry.insert("aoi_overlap_pct".to_owned(), json!(pct));
-                            }
-                            all_summaries.push(Value::Object(entry));
-                        }
-                        if (p + 1) * 100 >= cand_page.total_count {
-                            break;
-                        }
-                        p += 1;
-                    }
-                    build_track_frame_groups(&all_summaries)
+                    scan_batch_track_frame_groups(
+                        store,
+                        batch_id,
+                        aoi_bbox,
+                        TRACK_FRAME_GROUP_SCAN_MAX_PAGES,
+                        TRACK_FRAME_GROUP_SCAN_PAGE_SIZE,
+                    )?
                 } else {
                     None
                 };
@@ -2660,5 +2705,107 @@ mod tests {
             assert_eq!(err.code(), code);
             assert_eq!(service_error(err), expected);
         }
+    }
+
+    #[test]
+    fn track_frame_groups_distinguishes_complete_vs_capped_batch_scope() {
+        let groups = json!([{
+            "orbit_direction": "ASCENDING",
+            "track": 92,
+            "frame": 16,
+            "count": 2,
+        }]);
+        let complete = finalize_batch_page_result(
+            Map::new(),
+            vec![],
+            None,
+            Some(TrackFrameGroupsSummary {
+                groups: groups.clone(),
+                scanned_count: 3,
+                truncated: false,
+            }),
+            20,
+        );
+        assert_eq!(complete["track_frame_groups_scope"], "batch");
+        assert!(complete.get("track_frame_groups_truncated").is_none());
+        assert!(complete.get("track_frame_groups_scanned_count").is_none());
+
+        let capped = finalize_batch_page_result(
+            Map::new(),
+            vec![],
+            None,
+            Some(TrackFrameGroupsSummary {
+                groups,
+                scanned_count: 2500,
+                truncated: true,
+            }),
+            20,
+        );
+        assert_eq!(capped["track_frame_groups_scope"], "partial_batch");
+        assert_eq!(capped["track_frame_groups_truncated"], json!(true));
+        assert_eq!(capped["track_frame_groups_scanned_count"], json!(2500));
+
+        // Verify scan_batch_track_frame_groups marks truncated=true when page cap stops early.
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_tfg_cap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = insar_store::TaskStore::open(dir.join("store.sqlite")).unwrap();
+        let candidates: Vec<insar_core::SnapshotItem> = (0..3)
+            .map(|idx| insar_core::SnapshotItem {
+                item_id: format!("ITEM-{idx}"),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: format!(
+                    "NISAR_L1_PR_RSLC_00{}_092_A_016_4005_DHDH_A_20260726T155803_20260726T155838_P05023_N_F_J_001",
+                    idx + 1
+                ),
+                acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                footprint_geojson: None,
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            })
+            .collect();
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "cap-batch".to_owned(),
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "test".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates,
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "cap-batch".to_owned(),
+                    checked_item_ids: vec![],
+                    page_index: 0,
+                    page_size: 10,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .unwrap();
+        let partial = scan_batch_track_frame_groups(&mut store, "cap-batch", None, 1, 2)
+            .unwrap()
+            .unwrap();
+        assert!(partial.truncated);
+        assert_eq!(partial.scanned_count, 2);
+        let full = scan_batch_track_frame_groups(&mut store, "cap-batch", None, 5, 2)
+            .unwrap()
+            .unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.scanned_count, 3);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
