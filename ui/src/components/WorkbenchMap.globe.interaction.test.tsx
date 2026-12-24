@@ -614,10 +614,37 @@ test("3D tilt and compass controls animate pitch, auto-hide at north-up flat vie
   assert.equal(compass.getAttribute("aria-label"), "回正北方向");
   assert.equal(compass.getAttribute("title"), "回正北方向");
   assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-37deg)");
-  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => path.getAttribute("fill")), ["#ef4444", "#94a3b8"]);
-  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => (path as SVGPathElement).style.fill), ["rgb(239, 68, 68)", "rgb(148, 163, 184)"]);
-  assert.equal(compass.querySelector("circle")?.getAttribute("fill"), "#0f172a");
-  assert.equal((compass.querySelector("circle") as SVGCircleElement).style.fill, "rgb(15, 23, 42)");
+  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => path.getAttribute("fill")), ["var(--sp-compass-north)", "var(--sp-compass-south)"]);
+  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => (path as SVGPathElement).style.fill), ["var(--sp-compass-north)", "var(--sp-compass-south)"]);
+  assert.equal(compass.querySelector("circle")?.getAttribute("fill"), "var(--sp-compass-pivot)");
+  assert.equal((compass.querySelector("circle") as SVGCircleElement).style.fill, "var(--sp-compass-pivot)");
+  // Verify dual-theme CSS tokens meet WCAG 1.4.11 (>= 3:1) in both Light (#ffffff) and Dark (#181818 / #232323)
+  const cssPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../index.css");
+  const cssText = fs.readFileSync(cssPath, "utf8");
+  const hexLuminance = (hex: string) => {
+    const rgb = [1, 3, 5].map((i) => {
+      const c = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * rgb[0]! + 0.7152 * rgb[1]! + 0.0722 * rgb[2]!;
+  };
+  const contrast = (a: string, b: string) => {
+    const [hi, lo] = [hexLuminance(a), hexLuminance(b)].sort((x, y) => y - x);
+    return (hi! + 0.05) / (lo! + 0.05);
+  };
+  assert.match(cssText, /--sp-compass-north:\s*#dc2626/);
+  assert.match(cssText, /--sp-compass-south:\s*#64748b/);
+  assert.match(cssText, /--sp-compass-pivot:\s*#0f172a/);
+  assert.match(cssText, /--sp-compass-north:\s*#ef4444/);
+  assert.match(cssText, /--sp-compass-south:\s*#94a3b8/);
+  assert.match(cssText, /--sp-compass-pivot:\s*#e2e8f0/);
+  for (const fg of ["#dc2626", "#64748b", "#0f172a"]) {
+    assert.ok(contrast(fg, "#ffffff") >= 3, `Light contrast of ${fg} on #ffffff must be >= 3:1`);
+  }
+  for (const fg of ["#ef4444", "#94a3b8", "#e2e8f0"]) {
+    assert.ok(contrast(fg, "#181818") >= 3, `Dark contrast of ${fg} on #181818 must be >= 3:1`);
+    assert.ok(contrast(fg, "#232323") >= 3, `Dark contrast of ${fg} on #232323 must be >= 3:1`);
+  }
   assert.ok(compass.className.includes("bg-sp-surface"));
   assert.ok(compass.className.includes("hover:bg-sp-surface-muted"));
   assert.ok(compass.className.includes("active:bg-sp-surface"));
@@ -3519,4 +3546,141 @@ test("3D->2D toggle auto-resets bearing/pitch to 0, honors reduced-motion, locks
   } finally {
     window.matchMedia = originalMatchMedia;
   }
+});
+
+test("[P1-1] 250ms async 3D->2D reset survives camera focus, zoom, drag-pan interruption, and immediate 2D drawActive", async () => {
+  const globe = fakeRuntime();
+  globe.state.asyncEase = true;
+  const view = render(<Harness globe={globe} chrome="panel" declutter />);
+  await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial fit must run"));
+  await act(async () => {});
+
+  // Enter 3D globe and rotate/tilt
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await act(async () => {});
+  act(() => {
+    globe.state.map.jumpTo({ bearing: 48, pitch: 52 });
+  });
+
+  // Switch 3D -> 2D: asyncEase keeps transient bearing=48, pitch=52 while 250ms ease is in flight
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+  await act(async () => {});
+  assert.equal(globe.state.bearing, 48, "precondition: async 250ms ease is still in flight");
+  assert.equal(globe.state.pitch, 52, "precondition: async 250ms ease is still in flight");
+  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 250 });
+
+  // Race A: camera focus during the 250ms window must force bearing=0, pitch=0
+  view.rerender(<Harness globe={globe} chrome="panel" declutter currentBbox={{ west: 112, south: 31, east: 114, north: 33 }} />);
+  await waitFor(() => assert.deepEqual(globe.state.fits.at(-1)?.bounds, [[112, 31], [114, 33]]));
+  assert.equal(globe.state.fits.at(-1)?.options?.bearing, 0, "2D fitBounds during reset must lock bearing=0");
+  assert.equal(globe.state.fits.at(-1)?.options?.pitch, 0, "2D fitBounds during reset must lock pitch=0");
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+
+  // Race B: toolbar zoom during in-flight 3D->2D reset carries bearing=0, pitch=0
+  act(() => {
+    globe.state.bearing = 29;
+    globe.state.pitch = 31;
+  });
+  fireEvent.click(view.getByTestId("map-tool-btn-zoom-in"));
+  assert.equal(globe.state.eases.at(-1)?.bearing, 0, "2D stepZoom must include bearing=0 when skewed");
+  assert.equal(globe.state.eases.at(-1)?.pitch, 0, "2D stepZoom must include pitch=0 when skewed");
+  act(() => globe.settleEase());
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+
+  // Race C: canvas drag-pan interrupts reset mid-way -> moveend fallback finishes reset to bearing=0, pitch=0
+  act(() => {
+    globe.state.map.stop();
+    globe.state.bearing = 21;
+    globe.state.pitch = 23;
+    globe.emit("moveend");
+  });
+  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 250 });
+  act(() => globe.settleEase());
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+
+  // Race D: starting 2D AOI draw while residual skew remains snaps synchronously via jumpTo({ bearing: 0, pitch: 0 })
+  act(() => {
+    globe.state.bearing = 19;
+    globe.state.pitch = 17;
+  });
+  const jumpsBefore = globe.state.jumps.length;
+  fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
+  await waitFor(() => assert.ok(globe.state.jumps.length > jumpsBefore));
+  assert.deepEqual(globe.state.jumps.at(-1), { bearing: 0, pitch: 0 });
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+});
+
+test("[P1-2] continuous 3D rotation updates compass needle via ref with zero extra WorkbenchMap React renders", async () => {
+  const globe = fakeRuntime();
+  let renderCount = 0;
+  function ProfiledHarness() {
+    const [selected, setSelected] = useState<string | null>(sceneKey);
+    const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
+    const [drawActive, setDrawActive] = useState(false);
+    return (
+      <div style={{ width: 1000, height: 600 }}>
+        <React.Profiler id="workbench-map" onRender={() => { renderCount += 1; }}>
+          <WorkbenchMap
+            bbox={bbox}
+            aoiBbox={bbox}
+            aoiGeometry={aoi as any}
+            aoiName="Test AOI"
+            scenes={scenes}
+            selectedSceneId={selected}
+            onSceneSelect={setSelected}
+            chrome="panel"
+            declutter
+            layerKey="cartoLight"
+            tiandituToken=""
+            onLayerChange={() => {}}
+            drawMode={drawMode}
+            drawActive={drawActive}
+            onDrawModeChange={setDrawMode}
+            onDrawActiveChange={setDrawActive}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globe.runtime}
+            globeImageLoader={fakeImageLoader}
+            globeToggleEnabled
+          />
+        </React.Profiler>
+      </div>
+    );
+  }
+
+  const view = render(<ProfiledHarness />);
+  await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await act(async () => {});
+
+  // First rotation past 0.5 deg reveals compass (1 expected mount render).
+  act(() => {
+    globe.state.bearing = 37;
+    globe.emit("rotate");
+  });
+  const compass = view.getByTestId("camera-dock-compass");
+  assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-37deg)");
+  await act(async () => {});
+  const settledRenders = renderCount;
+
+  // Subsequent pure bearing rotations must trigger ZERO extra React renders while needle updates every frame.
+  for (const heading of [15, -22, -85, 134.5, 42]) {
+    act(() => {
+      globe.state.bearing = heading;
+      globe.emit("move");
+      globe.emit("rotate");
+    });
+    assert.equal(compass.querySelector("svg")?.style.transform, `rotate(${-heading}deg)`);
+  }
+  assert.equal(renderCount, settledRenders, "continuous 3D rotation must cause 0 extra WorkbenchMap renders");
 });

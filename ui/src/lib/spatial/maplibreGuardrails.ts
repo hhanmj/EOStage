@@ -14,12 +14,47 @@ export const COMPASS_VISIBILITY_THRESHOLD_DEG = 0.5;
 /** AOIs spanning more than this angle (deg) use spherical centroid `flyTo` instead of flat `fitBounds`. */
 export const SPHERICAL_FLYTO_SPAN_DEG = 90;
 
-function absNormalizedAngleDeg(deg: number): number {
+export function absNormalizedAngleDeg(deg: number): number {
   if (!Number.isFinite(deg)) return 0;
   let next = deg % 360;
   if (next > 180) next -= 360;
   if (next < -180) next += 360;
   return Math.abs(next);
+}
+
+export function resetMapNorth(
+  map: {
+    stop?: () => unknown;
+    easeTo?: (options: { bearing?: number; pitch?: number; duration?: number }) => void;
+  },
+  reducedMotion?: boolean,
+): void {
+  const prefersReduced = reducedMotion ?? Boolean(
+    typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  map.stop?.();
+  map.easeTo?.({
+    bearing: 0,
+    pitch: 0,
+    duration: prefersReduced ? 0 : NORTH_RESET_DURATION_MS,
+  });
+}
+
+export function snapMercatorNorthIfSkewed(map: {
+  getBearing: () => number;
+  getPitch: () => number;
+  stop?: () => unknown;
+  jumpTo?: (options: { bearing?: number; pitch?: number }) => void;
+}): boolean {
+  const skewed =
+    absNormalizedAngleDeg(map.getBearing()) > 0.01
+    || (Number.isFinite(map.getPitch()) && Math.abs(map.getPitch()) > 0.01);
+  if (!skewed) return false;
+  map.stop?.();
+  map.jumpTo?.({ bearing: 0, pitch: 0 });
+  return true;
 }
 
 /**
@@ -68,7 +103,10 @@ export type MapLibreGuardrailTarget = {
   getPitch: () => number;
   getBearing: () => number;
   isRotating?: () => boolean;
+  isPitching?: () => boolean;
+  isMoving?: () => boolean;
   stop?: () => unknown;
+  jumpTo?: (options: { pitch?: number; bearing?: number }) => void;
   setProjection?: (projection: { type: MapLibreProjectionType }) => void;
   setTerrain?: (terrain: { source: string; exaggeration: number } | null) => void;
   easeTo?: (options: { pitch?: number; bearing?: number; duration?: number }) => void;
@@ -142,14 +180,11 @@ export function applyProjectionGuardrails(
     const hasNonZeroBearing = absNormalizedAngleDeg(bearing) > 0.001;
     const hasNonZeroPitch = Number.isFinite(pitch) && Math.abs(pitch) > 0.001;
     const hasPitchPastLegacyThreshold = Number.isFinite(pitch) && pitch > 1;
-    const isRotatingInertia = Boolean(map.isRotating?.());
-    if (hasNonZeroBearing || hasNonZeroPitch || (leavingGlobe && isRotatingInertia)) {
-      map.stop?.();
-      map.easeTo?.({
-        bearing: 0,
-        pitch: 0,
-        duration: opts.reducedMotion ? 0 : NORTH_RESET_DURATION_MS,
-      });
+    const isInFlightInertia = Boolean(
+      map.isRotating?.() || map.isPitching?.() || map.isMoving?.(),
+    );
+    if (hasNonZeroBearing || hasNonZeroPitch || (leavingGlobe && isInFlightInertia)) {
+      resetMapNorth(map, opts.reducedMotion);
     }
     return { terrainActive, pitchReset: hasPitchPastLegacyThreshold };
   }

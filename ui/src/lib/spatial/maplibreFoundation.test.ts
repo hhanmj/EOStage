@@ -24,6 +24,7 @@ import {
   shouldEnableTerrain,
   shouldResetPitchForLowZoomGlobe,
   shouldShow3dCompass,
+  snapMercatorNorthIfSkewed,
 } from "./maplibreGuardrails.ts";
 import {
   computeScissorRect,
@@ -681,4 +682,55 @@ test("shouldShow3dCompass obeys 3D-only mode and >0.5 deg threshold with wraparo
   assert.equal(shouldShow3dCompass({ globeMode: true, bearing: -1.2, pitch: 0 }), true);
   assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 0, pitch: 0.6 }), true);
   assert.equal(shouldShow3dCompass({ globeMode: true, bearing: 358, pitch: 0 }), true);
+});
+
+test("3D->2D guardrails also stop isPitching and isMoving inertia, and snapMercatorNorthIfSkewed snaps synchronously", () => {
+  for (const kind of ["pitching", "moving"] as const) {
+    let stops = 0;
+    const eases: any[] = [];
+    const map = {
+      getZoom: () => 8,
+      getPitch: () => 0,
+      getBearing: () => 0,
+      isRotating: () => false,
+      isPitching: () => kind === "pitching",
+      isMoving: () => kind === "moving",
+      stop: () => { stops += 1; },
+      easeTo: (e: any) => { eases.push(e); },
+    };
+    applyProjectionGuardrails(map, {
+      projection: "mercator",
+      previousProjection: "globe",
+      terrainRequested: false,
+      terrainSourceId: "globe-terrain",
+      switchProjection: true,
+    });
+    assert.equal(stops, 1, `leavingGlobe must stop ${kind} inertia`);
+    assert.deepEqual(eases, [{ bearing: 0, pitch: 0, duration: NORTH_RESET_DURATION_MS }]);
+  }
+
+  let snaps = 0;
+  let stops = 0;
+  const skewed = {
+    getBearing: () => 18,
+    getPitch: () => 22,
+    stop: () => { stops += 1; },
+    jumpTo: (e: any) => {
+      assert.deepEqual(e, { bearing: 0, pitch: 0 });
+      snaps += 1;
+    },
+  };
+  assert.equal(snapMercatorNorthIfSkewed(skewed), true);
+  assert.equal(stops, 1);
+  assert.equal(snaps, 1);
+
+  const flat = {
+    getBearing: () => 0,
+    getPitch: () => 0,
+    stop: () => { stops += 1; },
+    jumpTo: () => { snaps += 1; },
+  };
+  assert.equal(snapMercatorNorthIfSkewed(flat), false);
+  assert.equal(stops, 1);
+  assert.equal(snaps, 1);
 });

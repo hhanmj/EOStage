@@ -19,6 +19,7 @@ import {
   GLOBE_ZOOM_CONFIG,
 } from "@/lib/spatial/globeCamera";
 import {
+  absNormalizedAngleDeg,
   applyProjectionGuardrails,
   computeSceneFocusCamera,
 } from "@/lib/spatial/maplibreGuardrails";
@@ -241,6 +242,17 @@ export function SharedMapLibreView({
           map.on("zoomend", () => {
             if (disposed || !styleReadyRef.current) return;
             syncGuardrails(map, false);
+          });
+
+          map.on("moveend", () => {
+            if (disposed || !styleReadyRef.current) return;
+            if (projectionRef.current !== "mercator") return;
+            if (
+              absNormalizedAngleDeg(map.getBearing()) > 0.001
+              || Math.abs(map.getPitch()) > 0.001
+            ) {
+              syncGuardrails(map, false);
+            }
           });
 
           onMapReadyRef.current?.(map);

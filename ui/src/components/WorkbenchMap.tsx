@@ -137,9 +137,35 @@ import {
 } from "./desktop/GeeLayerStackAndSwipe";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
+import { GlobeCompassButton } from "./map/GlobeCompassButton";
 import { buildGlobeLayers, rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { shouldShow3dCompass } from "@/lib/spatial/maplibreGuardrails";
 import { useIsSceneHovered, type SceneHoverStore } from "@/lib/sceneHoverStore";
+
+function isPointerCoordEqual(
+  a: [number, number] | null | undefined,
+  b: [number, number] | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a === undefined || b === undefined) return false;
+  return a[0].toFixed(4) === b[0].toFixed(4) && a[1].toFixed(4) === b[1].toFixed(4);
+}
+
+function isGlobeStatusUiEqual(prev: GlobeMapStatus | null, next: GlobeMapStatus): boolean {
+  if (!prev) return false;
+  if ((prev.pitch > 5) !== (next.pitch > 5)) return false;
+  if (Math.round(prev.zoom) !== Math.round(next.zoom)) return false;
+  if (prev.center[0].toFixed(4) !== next.center[0].toFixed(4)) return false;
+  if (prev.center[1].toFixed(4) !== next.center[1].toFixed(4)) return false;
+  if (!isPointerCoordEqual(prev.pointer, next.pointer)) return false;
+  const prevRes = typeof prev.resolution === "number" && Number.isFinite(prev.resolution) ? prev.resolution : -1;
+  const nextRes = typeof next.resolution === "number" && Number.isFinite(next.resolution) ? next.resolution : -1;
+  if (prevRes !== nextRes) {
+    const denom = Math.max(Math.abs(prevRes), Math.abs(nextRes), 1e-6);
+    if (Math.abs(prevRes - nextRes) / denom >= 0.005) return false;
+  }
+  return true;
+}
 
 function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
   if (!geometry || typeof geometry !== "object") return false;
@@ -2582,18 +2608,26 @@ function WorkbenchMapComponent({
   );
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const globeStatusRef = useRef<GlobeMapStatus | null>(null);
   const globeModeRef = useRef(globeMode);
   globeModeRef.current = globeMode;
   const compassNeedleRef = useRef<SVGSVGElement | null>(null);
   const lastBearingRef = useRef(0);
   const lastPitchRef = useRef(0);
+  const show3dCompassRef = useRef(false);
   const [show3dCompass, setShow3dCompass] = useState(false);
   const handleGlobeStatusChange = useCallback((status: GlobeMapStatus | null) => {
     if (!status) {
       lastBearingRef.current = 0;
       lastPitchRef.current = 0;
-      setShow3dCompass(false);
-      setGlobeStatus(null);
+      if (show3dCompassRef.current) {
+        show3dCompassRef.current = false;
+        setShow3dCompass(false);
+      }
+      if (globeStatusRef.current !== null) {
+        globeStatusRef.current = null;
+        setGlobeStatus(null);
+      }
       return;
     }
     lastBearingRef.current = status.bearing;
@@ -2606,8 +2640,14 @@ function WorkbenchMapComponent({
       bearing: status.bearing,
       pitch: status.pitch,
     });
-    setShow3dCompass((prev) => (prev === nextShow ? prev : nextShow));
-    setGlobeStatus(status);
+    if (show3dCompassRef.current !== nextShow) {
+      show3dCompassRef.current = nextShow;
+      setShow3dCompass(nextShow);
+    }
+    if (!isGlobeStatusUiEqual(globeStatusRef.current, status)) {
+      globeStatusRef.current = status;
+      setGlobeStatus(status);
+    }
   }, []);
   useEffect(() => {
     const nextShow = shouldShow3dCompass({
@@ -2615,7 +2655,10 @@ function WorkbenchMapComponent({
       bearing: lastBearingRef.current,
       pitch: lastPitchRef.current,
     });
-    setShow3dCompass((prev) => (prev === nextShow ? prev : nextShow));
+    if (show3dCompassRef.current !== nextShow) {
+      show3dCompassRef.current = nextShow;
+      setShow3dCompass(nextShow);
+    }
   }, [globeMode]);
   useEffect(() => {
     if (show3dCompass && compassNeedleRef.current) {
@@ -5316,28 +5359,12 @@ function WorkbenchMapComponent({
       {globeMode && (
         <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-16 z-[530] flex flex-col items-center gap-2">
           {show3dCompass && (
-            <div className="flex items-center justify-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
-              <button
-                type="button"
-                data-testid="camera-dock-compass"
-                title={t("panels.map.resetNorth")}
-                aria-label={t("panels.map.resetNorth")}
-                onClick={() => globeZoomControls?.resetNorth()}
-                className="flex h-8 w-8 select-none items-center justify-center rounded-full bg-sp-surface text-sp-text-secondary transition-colors hover:bg-sp-surface-muted hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus:bg-sp-surface focus-visible:bg-sp-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent/40 cursor-pointer"
-              >
-                <svg
-                  ref={compassNeedleRef}
-                  viewBox="0 0 24 24"
-                  className="pointer-events-none h-[18px] w-[18px]"
-                  style={{ transform: `rotate(${-lastBearingRef.current}deg)` }}
-                  aria-hidden="true"
-                >
-                  <path d="M12 2.75 15.25 12 12 10.25 8.75 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
-                  <path d="M12 21.25 8.75 12 12 13.75 15.25 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
-                  <circle cx="12" cy="12" r="1.4" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
-                </svg>
-              </button>
-            </div>
+            <GlobeCompassButton
+              needleRef={compassNeedleRef}
+              initialBearing={lastBearingRef.current}
+              onResetNorth={() => globeZoomControls?.resetNorth()}
+              testId="camera-dock-compass"
+            />
           )}
           <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
             <button

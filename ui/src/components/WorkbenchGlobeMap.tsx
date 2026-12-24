@@ -25,9 +25,11 @@ import { GLOBE_ZOOM_CONFIG } from "@/lib/spatial/globeCamera";
 import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
 import {
+  absNormalizedAngleDeg,
   computeSceneFocusCamera,
-  NORTH_RESET_DURATION_MS,
+  resetMapNorth,
   safeMapPointerLonLat,
+  snapMercatorNorthIfSkewed,
 } from "@/lib/spatial/maplibreGuardrails";
 import {
   AoiDrawStateMachine,
@@ -1006,34 +1008,45 @@ export function WorkbenchGlobeMap({
     pendingZoomTargetRef.current = null;
     const container = map.getContainer?.();
     const width = container?.clientWidth || 640;
+    const isMercator = projectionRef.current === "mercator";
     const cmd = computeSceneFocusCamera({
       bbox: targetBbox,
       geojson,
-      currentBearing: map.getBearing(),
+      currentBearing: isMercator ? 0 : map.getBearing(),
       width,
       maxZoom: 13,
       padding: FOCUS_FIT_PADDING,
       reducedMotion: durationOverride === 0 || prefersReducedMotion(),
     });
     if (!cmd) return;
+    const targetBearing = isMercator ? 0 : cmd.bearing;
+    const mercatorPitch = isMercator ? { pitch: 0 } : {};
     if (cmd.kind === "flyTo" && typeof map.flyTo === "function") {
       map.flyTo({
         center: cmd.center,
         zoom: cmd.zoom,
-        bearing: cmd.bearing,
+        bearing: targetBearing,
+        ...mercatorPitch,
         duration: durationOverride ?? cmd.duration,
       });
     } else if (cmd.kind === "fitBounds") {
       map.fitBounds(cmd.bounds, {
         padding: cmd.padding,
         maxZoom: cmd.maxZoom,
-        bearing: cmd.bearing,
+        bearing: targetBearing,
+        ...mercatorPitch,
         duration: durationOverride ?? cmd.duration,
       });
     } else {
       map.fitBounds(
         [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
-        { padding: FOCUS_FIT_PADDING, maxZoom: 13, bearing: map.getBearing(), duration: durationOverride ?? 0 },
+        {
+          padding: FOCUS_FIT_PADDING,
+          maxZoom: 13,
+          bearing: isMercator ? 0 : map.getBearing(),
+          ...mercatorPitch,
+          duration: durationOverride ?? 0,
+        },
       );
     }
     const center = map.getCenter();
@@ -1376,6 +1389,13 @@ export function WorkbenchGlobeMap({
         },
       });
 
+      const mercatorFlatGuard = () => (
+        projectionRef.current === "mercator"
+        && (absNormalizedAngleDeg(map.getBearing()) > 0.001 || Math.abs(map.getPitch()) > 0.001)
+          ? { bearing: 0, pitch: 0 }
+          : {}
+      );
+
       const stepZoom = (direction: 1 | -1) => {
         const step = projectionRef.current === "globe" ? GLOBE_ZOOM_CONFIG.buttonStep : 1;
         const base = pendingZoomTargetRef.current ?? map.getZoom();
@@ -1386,7 +1406,7 @@ export function WorkbenchGlobeMap({
         // easeTo can synchronously end the previous animation. Record the
         // new target after that cancellation, only for animated steps.
         const duration = prefersReducedMotion() ? 0 : GLOBE_ZOOM_CONFIG.buttonDurationMs;
-        map.easeTo({ zoom: nextZoom, duration });
+        map.easeTo({ zoom: nextZoom, ...mercatorFlatGuard(), duration });
         pendingZoomTargetRef.current = duration ? nextZoom : null;
       };
 
@@ -1401,22 +1421,29 @@ export function WorkbenchGlobeMap({
           });
         },
         resetNorth: () => {
-          map.stop?.();
-          map.easeTo({
-            bearing: 0,
-            pitch: 0,
-            duration: prefersReducedMotion() ? 0 : NORTH_RESET_DURATION_MS,
-          });
+          resetMapNorth(map, prefersReducedMotion());
         },
         centerAt: (lng: number, lat: number) => {
           map.easeTo({
             center: [lng, lat],
+            ...mercatorFlatGuard(),
             duration: prefersReducedMotion() ? 0 : 380,
           });
         },
       });
 
-      const onMoveOrZoom = () => emitStatus(map);
+      // Skip duplicate emitStatus work when jumpTo/easeTo fires move+rotate+pitch
+      // synchronously with identical camera state.
+      let lastEmittedSig = "";
+      const onMoveOrZoom = () => {
+        const c = map.getCenter();
+        const p = pointerRef.current;
+        const pSig = p === undefined ? "u" : p === null ? "n" : `${p[0].toFixed(5)},${p[1].toFixed(5)}`;
+        const sig = `${c.lng.toFixed(5)},${c.lat.toFixed(5)}|${map.getZoom().toFixed(4)}|${map.getBearing().toFixed(3)}|${map.getPitch().toFixed(3)}|${pSig}`;
+        if (sig === lastEmittedSig) return;
+        lastEmittedSig = sig;
+        emitStatus(map);
+      };
       const onMouseMove = (event: { point: { x: number; y: number } }) => {
         const coord = safeMapPointerLonLat({
           map: map as never,
@@ -1826,6 +1853,9 @@ export function WorkbenchGlobeMap({
     const nextMode = drawActive && drawMode === "edit" && !editSynced
       ? "idle"
       : drawModeToInteraction(drawMode, drawActive);
+    if (drawActive && projectionRef.current === "mercator" && mapRef.current) {
+      snapMercatorNorthIfSkewed(mapRef.current);
+    }
     controller.setMode(nextMode);
     controller.setLegacyPointMode(drawActive && drawMode === "point");
     if (mapRef.current && styleReadyRef.current) {
