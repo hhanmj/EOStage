@@ -291,7 +291,7 @@ export function InsarMapHudAndInspector({
               </div>
             ) : (
               <div className="flex items-center gap-1.5 min-w-0">
-                <span className="text-xs font-semibold tracking-wide text-sp-accent shrink-0 uppercase">
+                <span className="text-xs font-semibold tracking-wide text-sp-accent shrink-0">
                   {t("panels.hyp3.mapLayerHeading")}
                 </span>
                 <span className="font-semibold text-sp-text truncate" title={layer.title}>

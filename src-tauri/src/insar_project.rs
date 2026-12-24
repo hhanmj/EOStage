@@ -1712,16 +1712,20 @@ fn compute_sop02_stale_flags(
     };
     let inputs = manifest.local_sbas_inputs.as_ref();
     let pool_stale = if let Some(inp) = inputs {
-        let cur_dem = normalize_opt_str(inp.dem_path.as_deref());
-        let sig_dem = normalize_opt_str(sig.dem_path.as_deref());
-        cur_dem != sig_dem
-            || inp.epochs.len() != sig.epochs.len()
-            || inp.epochs.iter().zip(sig.epochs.iter()).any(|(a, b)| {
-                a.tiff_path.trim() != b.tiff_path.trim()
-                    || a.xml_path.trim() != b.xml_path.trim()
-                    || normalize_opt_str(a.eof_path.as_deref())
-                        != normalize_opt_str(b.eof_path.as_deref())
-            })
+        if inp.epochs.is_empty() {
+            false
+        } else {
+            let cur_dem = normalize_opt_str(inp.dem_path.as_deref());
+            let sig_dem = normalize_opt_str(sig.dem_path.as_deref());
+            cur_dem != sig_dem
+                || inp.epochs.len() != sig.epochs.len()
+                || inp.epochs.iter().zip(sig.epochs.iter()).any(|(a, b)| {
+                    a.tiff_path.trim() != b.tiff_path.trim()
+                        || a.xml_path.trim() != b.xml_path.trim()
+                        || normalize_opt_str(a.eof_path.as_deref())
+                            != normalize_opt_str(b.eof_path.as_deref())
+                })
+        }
     } else {
         false
     };
@@ -2810,11 +2814,20 @@ fn aggregate_stage_qc_reports(
                     evidence_paths.push(marker_path.to_string_lossy().into_owned());
                     duration_ms = Some(marker.duration_ms);
                     let marker_matches = marker.fingerprint == expected_fp;
+                    let step_has_param_override = node
+                        .affected_param_keys
+                        .iter()
+                        .any(|k| manifest.param_overrides.contains_key(k));
+                    let run_confirms_marker = !step_has_param_override
+                        && run_stage_rec.is_some_and(|r| {
+                            (r.status == "completed" || r.status == "skipped_disabled")
+                                && r.fingerprint == marker.fingerprint
+                        });
                     let outputs_ok = is_disabled_step
                         || ws_pair
                             .as_ref()
                             .is_some_and(|(_, md)| stage_expected_outputs_exist(md, step));
-                    if !marker_matches || any_upstream_stale {
+                    if (!marker_matches && !run_confirms_marker) || any_upstream_stale {
                         stale_due_to_override = true;
                         any_upstream_stale = true;
                         warnings.push(
@@ -2825,7 +2838,10 @@ fn aggregate_stage_qc_reports(
                     } else if let Some(err_msg) = failed_here_error {
                         blocking_error = Some(err_msg);
                         StageQcStatus::Block
-                    } else if is_disabled_step {
+                    } else if is_disabled_step
+                        || (run_confirms_marker
+                            && run_stage_rec.is_some_and(|r| r.status == "skipped_disabled"))
+                    {
                         StageQcStatus::Skipped
                     } else if is_running_here {
                         StageQcStatus::Running
@@ -6280,5 +6296,179 @@ mod tests {
                 "expected {nid} stale after DEM change"
             );
         }
+    }
+
+    #[test]
+    fn sop02_l3_completed_run_status_shows_pass_not_pending_and_fresh_post_process() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let ws = _tmp.path().join("sbas_ws");
+        let mintpy_dir = ws.join("mintpy");
+        let meta_dir = mintpy_dir.join(EOSTAGE_META_DIR);
+        let stages_dir = meta_dir.join(STAGES_SUBDIR);
+        fs::create_dir_all(&stages_dir).unwrap();
+        fs::create_dir_all(mintpy_dir.join("inputs")).unwrap();
+        fs::write(mintpy_dir.join("inputs").join("ifgramStack.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("inputs").join("geometryGeo.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("maskConnComp.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("timeseries.h5"), b"h5").unwrap();
+        fs::write(meta_dir.join("no_timeseries_source.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("timeseries_base.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join(".eostage_pipeline_tropo"), b"no").unwrap();
+        fs::write(mintpy_dir.join("temporalCoherence.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("velocity.h5"), b"h5").unwrap();
+
+        let mut stages_json = Vec::new();
+        for step in MINTPY_STAGE_ORDER {
+            let fp = format!("custom_cfg_fp_{step}");
+            fs::write(
+                stages_dir.join(format!("{step}.done.json")),
+                serde_json::json!({
+                    "schema_version": 2,
+                    "step": step,
+                    "fingerprint": fp,
+                    "prev_fingerprint": "root",
+                    "duration_ms": 12345,
+                    "completed_at": "2026-12-24T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let status_str = if *step == "correct_unwrap_error" {
+                "skipped_disabled"
+            } else {
+                "completed"
+            };
+            stages_json.push(serde_json::json!({
+                "step": step,
+                "status": status_str,
+                "fingerprint": fp,
+                "duration_ms": 12345,
+                "skipped_cached": false,
+                "finished_at": "2026-12-24T00:01:00Z"
+            }));
+        }
+        fs::write(
+            meta_dir.join(RUN_STATUS_FILENAME),
+            serde_json::json!({
+                "run_id": "run_sbas_l3",
+                "workspace_dir": ws.to_string_lossy(),
+                "mintpy_dir": mintpy_dir.to_string_lossy(),
+                "state": "completed",
+                "current_step": null,
+                "stages": stages_json,
+                "cfg_path": mintpy_dir.join("smallbaselineApp.cfg").to_string_lossy(),
+                "timeseries_base_path": null,
+                "timeseries_base_sha256": null,
+                "peak_memory_bytes": null,
+                "error": null,
+                "logs_tail": [],
+                "updated_at": "2026-12-24T00:01:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            meta_dir.join(MODE_QUALITY_FILENAME),
+            serde_json::json!({
+                "schema_version": 2,
+                "contract_version": 2,
+                "status": "PASS",
+                "base_mode": "no",
+                "corrected_mode": "no",
+                "mode": "no",
+                "verdict_id": "v1",
+                "metrics": {},
+                "reasons": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "xiongba-sbas-12ep".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let load = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "load_data")
+            .unwrap();
+        assert_eq!(load.status, StageQcStatus::Pass);
+        assert!(!load.stale_due_to_override);
+        let inv = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "invert_network")
+            .unwrap();
+        assert_eq!(inv.status, StageQcStatus::Pass);
+        assert!(!inv.stale_due_to_override);
+        let post = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "post_process")
+            .unwrap();
+        assert!(!post.stale_due_to_override);
+        assert!(post.warnings.is_empty());
+
+        // Overriding tropo_method in manifest MUST still invalidate correct_troposphere & post_process.
+        let stale = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: Some(BTreeMap::from([(
+                    "tropo_method".to_owned(),
+                    json_str("height_correlation"),
+                )])),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            stale
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "correct_troposphere")
+                .unwrap()
+                .stale_due_to_override
+        );
+        assert!(
+            stale
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "post_process")
+                .unwrap()
+                .stale_due_to_override
+        );
     }
 }

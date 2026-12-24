@@ -34,17 +34,18 @@ export function InsarLogDrawer({
   }, [defaultFilterMode, selectedStageKey]);
 
   const taggedEntries = useMemo(() => {
-    const hasTagged = logsByStep && logsByStep.length > 0;
+    const nonEmptyTail = logs.filter((line) => typeof line === "string" && line.length > 0);
+    const hasTagged = Boolean(logsByStep && logsByStep.length > 0);
     // A partial streaming snapshot must never shadow the full backend logs.
     const allModePrefersTail =
-      filterMode === "all" && logs.length > (logsByStep?.length ?? 0);
-    if (hasTagged && !allModePrefersTail) {
+      filterMode === "all" && nonEmptyTail.length > (logsByStep?.length ?? 0);
+    if (hasTagged && !allModePrefersTail && logsByStep) {
       return logsByStep.map((item) => ({
         step: item.step,
         ...sanitizePipelineLogLine(item.line, workspaceDir),
       }));
     }
-    return logs.map((line) => {
+    return nonEmptyTail.map((line) => {
       const match = /^\[([a-z_]+)\]/.exec(line);
       return {
         step: match ? normalizePipelineLogStage(match[1]) : null,
@@ -77,11 +78,8 @@ export function InsarLogDrawer({
     if (!expanded) return;
     const el = bodyRef.current;
     if (!el) return;
-    if (typeof el.scrollTo === "function") {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    } else {
-      el.scrollTop = el.scrollHeight;
-    }
+    // Instant jump avoids WKWebView blank paint frames during smooth-scroll on flex children.
+    el.scrollTop = el.scrollHeight;
   }, [expanded, visibleLogs.length]);
 
   return (
@@ -171,7 +169,7 @@ export function InsarLogDrawer({
         <div
           ref={bodyRef}
           data-testid="insar-log-drawer-body"
-          className="shrink-0 min-h-[196px] max-h-[244px] overflow-y-auto border-t border-sp-line bg-sp-canvas px-3 py-2 font-mono text-xs text-sp-text-secondary space-y-0.5"
+          className="h-[208px] shrink-0 overflow-y-auto overflow-x-hidden border-t border-sp-line bg-sp-canvas px-3 py-2 font-mono text-xs text-sp-text-secondary space-y-0.5"
         >
           {visibleLogs.length === 0 ? (
             <div data-testid="insar-log-drawer-empty" className="text-sp-text-muted">

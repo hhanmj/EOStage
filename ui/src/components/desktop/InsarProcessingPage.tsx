@@ -1976,7 +1976,9 @@ export function InsarProcessingPage({
           onRequestPushToMap={
             onPushToMap
               ? () => {
-                  workbenchControllerRef.current?.pushOverviewToMap();
+                  workbenchControllerRef.current?.pushOverviewToMap(
+                    activeProjectRef.current?.manifest.name ?? null,
+                  );
                 }
               : undefined
           }

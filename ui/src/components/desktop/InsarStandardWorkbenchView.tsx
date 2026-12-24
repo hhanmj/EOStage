@@ -1069,10 +1069,39 @@ export function InsarStandardWorkbenchView({
       inspection?.manifest.linked_mintpy_workspace_dir?.trim(),
   );
 
+  const sbasStackQc = useMemo(() => {
+    if (!isSop02Local || !inspection) return null;
+    return inspection.qc_reports.find((r) => r.node_id === "l2_local_ifg_stack") ?? null;
+  }, [inspection, isSop02Local]);
+  const sbasStackPairCount =
+    typeof sbasStackQc?.metrics?.pair_count === "number" ? sbasStackQc.metrics.pair_count : 0;
+  const sbasStackReady = Boolean(
+    sbasStackQc &&
+      (sbasStackQc.status === "pass" || sbasStackQc.status === "warn" || sbasStackQc.status === "cached") &&
+      !sbasStackQc.stale_due_to_override &&
+      sbasStackPairCount > 0,
+  );
+  const canRunSop02L3Mintpy = Boolean(
+    isSop02Local &&
+      inspection &&
+      mintpyReady &&
+      hasBoundSource &&
+      pipelineState !== "running",
+  );
+  const prefersSop02MintpyRun = Boolean(
+    isSop02Local &&
+      activeNode?.layer === "L3" &&
+      sbasStackReady &&
+      canRunSop02L3Mintpy,
+  );
+
   const canRunCurrentPipeline = isSop01Local
     ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
     : isSop02Local
-      ? Boolean(inspection) && hasBoundSbasInputs && !activeSbasRunning
+      ? Boolean(inspection) &&
+        !activeSbasRunning &&
+        pipelineState !== "running" &&
+        (prefersSop02MintpyRun || hasBoundSbasInputs || (sbasStackReady && canRunSop02L3Mintpy))
       : Boolean(inspection) &&
         inspection?.recipe.engine_support_state === "executable" &&
         mintpyReady &&
@@ -1205,9 +1234,19 @@ export function InsarStandardWorkbenchView({
             void handleRunLocalBurst(inspection.manifest.local_burst_inputs);
             return;
           }
-          if (isSop02Local && inspection.manifest.local_sbas_inputs) {
-            void handleRunLocalSbas(inspection.manifest.local_sbas_inputs);
-            return;
+          if (isSop02Local) {
+            if ((prefersSop02MintpyRun || (sbasStackReady && !hasBoundSbasInputs)) && onRequestRunPipeline) {
+              onRequestRunPipeline(
+                inspection.effective_params,
+                inspection.manifest.linked_mintpy_workspace_dir ?? null,
+                inspection.manifest.linked_manifest_id ?? null,
+              );
+              return;
+            }
+            if (inspection.manifest.local_sbas_inputs) {
+              void handleRunLocalSbas(inspection.manifest.local_sbas_inputs);
+              return;
+            }
           }
           if (!onRequestRunPipeline) return;
           onRequestRunPipeline(
@@ -1374,19 +1413,25 @@ export function InsarStandardWorkbenchView({
             logs={
               isSop01Local
                 ? activeBurstLogs
-                : isSop02Local && activeSbasLogs.length > 0
+                : isSop02Local && activeNode?.layer !== "L3" && activeSbasLogs.length > 0
                   ? activeSbasLogs
-                  : isPlannedEngine
-                    ? []
-                    : logsTail
+                  : isSop02Local && logsTail.length === 0 && activeSbasLogs.length > 0
+                    ? activeSbasLogs
+                    : isPlannedEngine
+                      ? []
+                      : logsTail
             }
             logsByStep={isSop01Local ? [] : isPlannedEngine ? [] : logsByStep}
             logEmptyLabel={
-              isPlannedEngine ||
-              (isSop01Local && activeBurstLogs.length === 0) ||
-              (isSop02Local && activeSbasLogs.length === 0 && logsTail.length === 0)
+              isPlannedEngine || (isSop01Local && activeBurstLogs.length === 0)
                 ? t("panels.insarWorkbench.plannedLogEmpty")
-                : undefined
+                : isSop02Local && activeSbasLogs.length === 0 && logsTail.length === 0
+                  ? sbasStackReady
+                    ? t("panels.insarWorkbench.sbasCompletedLogSummary", {
+                        pairs: String(sbasStackPairCount),
+                      })
+                    : t("panels.insarWorkbench.sbasIdleLogEmpty")
+                  : undefined
             }
             workspaceDir={isPlannedEngine ? null : workspaceDir}
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}

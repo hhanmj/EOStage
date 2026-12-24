@@ -94,9 +94,11 @@ export function InsarWorkbenchTopbar({
     label: t(recipe.label_key as MessageKey),
   }));
 
+  const isLocalRustExecutableRecipe =
+    activeRecipeId === "sop_01_local_dinsar" || activeRecipeId === "sop_02_local_sbas";
   const isPlanned =
     activeRecipeEngineState === "planned_l2" ||
-    (activeL2Engine === "rust_local" && activeRecipeId !== "sop_01_local_dinsar");
+    (activeL2Engine === "rust_local" && !isLocalRustExecutableRecipe);
 
   return (
     <header
@@ -228,6 +230,39 @@ export function InsarWorkbenchTopbar({
           >
             <span className="h-2 w-2 rounded-full bg-sp-success-text shrink-0" aria-hidden="true" />
             <span>{t("panels.insarWorkbench.envRustLocalReady")}</span>
+          </div>
+        ) : activeRecipeId === "sop_02_local_sbas" &&
+          activeL2Engine === "rust_local" &&
+          !isPlanned ? (
+          <div
+            data-testid="insar-env-sbas-ready-pill"
+            className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-card/60 px-1.5 shrink-0"
+          >
+            <span
+              data-testid="insar-env-rust-ready-pill"
+              className="inline-flex h-5 items-center gap-1.5 rounded-[4px] bg-sp-success-bg/70 px-1.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
+            >
+              <span className="h-2 w-2 rounded-full bg-sp-success-text shrink-0" aria-hidden="true" />
+              <span>{t("panels.insarWorkbench.envRustLocalReady")}</span>
+            </span>
+            <button
+              type="button"
+              data-testid="insar-env-mintpy-btn"
+              onClick={onOpenRuntimeSettings}
+              disabled={!onOpenRuntimeSettings}
+              title={`${mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")} · ${mintpyLabel}`}
+              aria-label={mintpyReady ? t("panels.insarWorkbench.envMintpyReady") : t("panels.insarWorkbench.envMintpyMissing")}
+              className="inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover disabled:cursor-default whitespace-nowrap"
+            >
+              <span
+                className={cn(
+                  "h-2 w-2 rounded-full shrink-0",
+                  mintpyReady ? "bg-sp-success-text" : "bg-sp-text-muted/60",
+                )}
+                aria-hidden="true"
+              />
+              <span>MintPy</span>
+            </button>
           </div>
         ) : (
         <div

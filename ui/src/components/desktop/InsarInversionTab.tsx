@@ -172,7 +172,7 @@ export interface InsarInversionWorkbenchController {
   ) => Promise<void>;
   cancelPipeline: (overrideWorkspaceDir?: string | null) => Promise<void>;
   hydrateWorkspace: (workspaceDir: string | null) => Promise<void>;
-  pushOverviewToMap: () => void;
+  pushOverviewToMap: (preferredTitle?: string | null) => void;
   importLocalDir: () => Promise<void>;
   verifyStack: (stackId: string) => Promise<void>;
   prepareWorkspace: (stackId: string) => Promise<void>;
@@ -1494,14 +1494,19 @@ export function InsarInversionTab({
           setPipelineStatus(null);
         }
       },
-      pushOverviewToMap: () => {
+      pushOverviewToMap: (preferredTitle?: string | null) => {
         if (!onPushToMap || !overviewData) return;
+        const rawStackName = activeStack?.name?.trim() || null;
+        const cleanTitle =
+          preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
+            ? preferredTitle.trim()
+            : rawStackName || preferredTitle?.trim() || null;
         const overlay = buildInsarMapOverlayFromResult({
           overview: overviewData,
           workspaceDir: activePipelineWs,
           condaEnvPath: effectiveCondaPrefix,
           stackId: activeStack?.stack_id ?? null,
-          stackName: activeStack?.name ?? null,
+          stackName: cleanTitle,
           sourceKind: activeStack?.source_kind ?? "hyp3",
           pipelineStatus,
           deramp: corrDeramp,

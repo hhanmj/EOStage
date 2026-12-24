@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -252,6 +252,21 @@ function formatQcWarningPill(
   if (warning === "MCF_FALLBACK_TO_QGFF") {
     return t("panels.insarWorkbench.burstWarningMcfFallbackPill");
   }
+  if (warning === "Post-processing QC verdict is stale due to upstream parameter override") {
+    return t("panels.insarWorkbench.qcWarnPostProcessStale");
+  }
+  if (
+    warning ===
+    "Stage cache invalidated by current recipe parameter overrides or changed inputs"
+  ) {
+    return t("panels.insarWorkbench.qcWarnStageCacheInvalidated");
+  }
+  if (warning === "Stack requires spatial clip/align before inversion") {
+    return t("panels.insarWorkbench.qcWarnClipAlignRequired");
+  }
+  if (warning === "One or more pairs lack conncomp layers; keep unwrap_error_method=no") {
+    return t("panels.insarWorkbench.qcWarnConncompMissing");
+  }
   return warning;
 }
 
@@ -496,6 +511,9 @@ export function InsarNodeInspector({
   const [sbasDraft, setSbasDraft] = useState<LocalSbasStackInputs>(
     localSbasInputs ?? { epochs: [], dem_path: null },
   );
+  const sbasDraftRef = useRef<LocalSbasStackInputs>(
+    localSbasInputs ?? { epochs: [], dem_path: null },
+  );
 
   useEffect(() => {
     setWorkspaceDraft(linkedWorkspaceDir ?? "");
@@ -506,7 +524,9 @@ export function InsarNodeInspector({
   }, [projectId, localBurstInputs]);
 
   useEffect(() => {
-    setSbasDraft(localSbasInputs ?? { epochs: [], dem_path: null });
+    const next = localSbasInputs ?? { epochs: [], dem_path: null };
+    sbasDraftRef.current = next;
+    setSbasDraft(next);
   }, [projectId, localSbasInputs]);
 
   type BurstStringPathKey =
@@ -963,7 +983,11 @@ export function InsarNodeInspector({
     if (
       key === "goldstein_alpha" ||
       key === "unwrap_coherence_threshold" ||
-      key === "unwrap_min_component_pixels"
+      key === "unwrap_min_component_pixels" ||
+      key === "coherence_threshold" ||
+      key === "max_temporal_baseline_days" ||
+      key === "max_perp_baseline_m" ||
+      key === "k_nearest"
     ) {
       const meta =
         key === "goldstein_alpha"
@@ -984,14 +1008,50 @@ export function InsarNodeInspector({
                 step: 0.05,
                 isInt: false,
               }
-            : {
-                label: "panels.insarWorkbench.burstUnwrapMinPxLabel" as MessageKey,
-                def: 64,
-                min: 1,
-                max: 10000,
-                step: 16,
-                isInt: true,
-              };
+            : key === "coherence_threshold"
+              ? {
+                  label: "panels.insarWorkbench.sbasCoherenceThresholdLabel" as MessageKey,
+                  def: 0.25,
+                  min: 0,
+                  max: 0.95,
+                  step: 0.05,
+                  isInt: false,
+                }
+              : key === "max_temporal_baseline_days"
+                ? {
+                    label: "panels.insarWorkbench.sbasMaxTemporalLabel" as MessageKey,
+                    def: 60,
+                    min: 6,
+                    max: 730,
+                    step: 6,
+                    isInt: false,
+                  }
+                : key === "max_perp_baseline_m"
+                  ? {
+                      label: "panels.insarWorkbench.sbasMaxPerpLabel" as MessageKey,
+                      def: 200,
+                      min: 10,
+                      max: 2000,
+                      step: 10,
+                      isInt: false,
+                    }
+                  : key === "k_nearest"
+                    ? {
+                        label: "panels.insarWorkbench.sbasKNearestLabel" as MessageKey,
+                        def: 3,
+                        min: 1,
+                        max: 20,
+                        step: 1,
+                        isInt: true,
+                      }
+                    : {
+                        label: "panels.insarWorkbench.burstUnwrapMinPxLabel" as MessageKey,
+                        def: 64,
+                        min: 1,
+                        max: 10000,
+                        step: 16,
+                        isInt: true,
+                      };
       const numVal = typeof val === "number" && Number.isFinite(val) ? val : meta.def;
       return (
         <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
@@ -1373,8 +1433,13 @@ export function InsarNodeInspector({
       );
       const canRunSbas = validEpochs.length >= 2;
       const persistSbas = (next: LocalSbasStackInputs) => {
+        sbasDraftRef.current = next;
         setSbasDraft(next);
         onUpdateLocalSbasInputs?.(next);
+      };
+      const updateSbasDraftLocal = (next: LocalSbasStackInputs) => {
+        sbasDraftRef.current = next;
+        setSbasDraft(next);
       };
       if (node.node_id === "l1_rslc_pool") {
         return (
@@ -1438,14 +1503,21 @@ export function InsarNodeInspector({
                       value={ep[field] ?? ""}
                       placeholder={placeholder}
                       onChange={(e) => {
-                        const nextEpochs = sbasDraft.epochs.slice();
+                        const nextEpochs = sbasDraftRef.current.epochs.slice();
                         nextEpochs[idx] = {
                           ...nextEpochs[idx],
                           [field]: field === "eof_path" ? e.target.value || null : e.target.value,
                         };
-                        setSbasDraft({ ...sbasDraft, epochs: nextEpochs });
+                        updateSbasDraftLocal({ ...sbasDraftRef.current, epochs: nextEpochs });
                       }}
-                      onBlur={() => onUpdateLocalSbasInputs?.(sbasDraft)}
+                      onBlur={(e) => {
+                        const nextEpochs = sbasDraftRef.current.epochs.slice();
+                        nextEpochs[idx] = {
+                          ...nextEpochs[idx],
+                          [field]: field === "eof_path" ? e.target.value || null : e.target.value,
+                        };
+                        persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                      }}
                       className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
                     />
                     <button
@@ -1477,9 +1549,17 @@ export function InsarNodeInspector({
                   data-testid="insar-sbas-dem-input"
                   value={sbasDraft.dem_path ?? ""}
                   onChange={(e) =>
-                    setSbasDraft({ ...sbasDraft, dem_path: e.target.value || null })
+                    updateSbasDraftLocal({
+                      ...sbasDraftRef.current,
+                      dem_path: e.target.value || null,
+                    })
                   }
-                  onBlur={() => onUpdateLocalSbasInputs?.(sbasDraft)}
+                  onBlur={(e) =>
+                    persistSbas({
+                      ...sbasDraftRef.current,
+                      dem_path: e.target.value || null,
+                    })
+                  }
                   className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
                 />
                 <button
@@ -1502,7 +1582,7 @@ export function InsarNodeInspector({
                 type="button"
                 data-testid="insar-sbas-preflight-btn"
                 disabled={!canRunSbas || localSbasPreflightBusy}
-                onClick={() => void onPreflightLocalSbas?.(sbasDraft)}
+                onClick={() => void onPreflightLocalSbas?.(sbasDraftRef.current)}
                 className="eo-settings-btn-secondary h-8 flex-1 text-xs disabled:opacity-50"
               >
                 {t("panels.insarWorkbench.sbasPreflightBtn")}
@@ -1539,7 +1619,7 @@ export function InsarNodeInspector({
                 type="button"
                 data-testid="insar-sbas-preflight-inline-btn"
                 disabled={!canRunSbas || localSbasPreflightBusy}
-                onClick={() => void onPreflightLocalSbas?.(sbasDraft)}
+                onClick={() => void onPreflightLocalSbas?.(sbasDraftRef.current)}
                 className="eo-settings-btn-secondary h-8 px-3 text-xs disabled:opacity-50"
               >
                 {t("panels.insarWorkbench.sbasPreflightBtn")}
@@ -1548,8 +1628,8 @@ export function InsarNodeInspector({
                 type="button"
                 data-testid="insar-sbas-run-btn"
                 disabled={!canRunSbas || localSbasRunning}
-                onClick={() => void onRunLocalSbas?.(sbasDraft)}
-                className="eo-settings-btn-primary h-8 flex-1 text-xs disabled:opacity-50"
+                onClick={() => void onRunLocalSbas?.(sbasDraftRef.current)}
+                className="eo-settings-btn-secondary h-8 flex-1 text-xs disabled:opacity-50"
               >
                 {localSbasRunning
                   ? t("panels.insarWorkbench.sbasRunningLabel")
@@ -1948,15 +2028,22 @@ export function InsarNodeInspector({
                   {t("panels.insarWorkbench.qcWarningsTitle")}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {qcReport.warnings.map((w, i) => (
+                {qcReport.warnings.map((w, i) => {
+                  const localized = formatQcWarningPill(
+                    w,
+                    qcReport.metrics.dem_coverage_ratio,
+                    t,
+                  );
+                  return (
                     <span
                       key={i}
-                      title={w}
+                      title={localized}
                       className="inline-flex items-center rounded-sp-sm bg-sp-warning-bg px-2 py-0.5 text-xs font-medium text-sp-warning-text"
                     >
-                      {formatQcWarningPill(w, qcReport.metrics.dem_coverage_ratio, t)}
+                      {localized}
                     </span>
-                  ))}
+                  );
+                })}
                 </div>
               </div>
             )}

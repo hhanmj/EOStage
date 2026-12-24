@@ -605,3 +605,11 @@ test("Slice-2A M-1 & M-2: rust_local MintPy IPC guards, 1.0 mm/rad colorbar lowe
   const applySlice = desktopSrc.slice(applyIdx, applyIdx + 400);
   assert.ok(applySlice.includes('insarMapOverlay.provenance.sourceKind === "rust_local"'));
 });
+
+test("MintPy velocity map HUD heading preserves exact InSAR casing without uppercase transform", () => {
+  const src = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/desktop/InsarMapOverlay.tsx"),
+    "utf8",
+  );
+  assert.ok(!src.includes("shrink-0 uppercase"), "mapLayerHeading must not force INSAR uppercase");
+});

@@ -668,7 +668,7 @@ test("Standard Workbench loads project, displays 4-tier assets, and shows honest
       assert.ok(view.getByTestId("insar-asset-bucket-count-03_ifg_stacks").textContent === "1");
       assert.ok(view.getByTestId("insar-asset-bucket-count-04_inversion_runs").textContent === "2");
       assert.ok(
-        view.getByTestId("insar-asset-empty-02_rslc_pool").textContent?.includes("待本地 L2 引擎接入"),
+        view.getByTestId("insar-asset-empty-02_rslc_pool").textContent?.includes("暂无 RSLC 缓存"),
       );
     });
 
@@ -1635,9 +1635,10 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       active_recipe_id: activeRecipeId,
       active_l2_engine: activeEngine,
     };
-    const isSop01 = activeRecipeId === "sop_01_local_dinsar";
+    const isLocalExec =
+      activeRecipeId === "sop_01_local_dinsar" || activeRecipeId === "sop_02_local_sbas";
     const isPlanned =
-      !isSop01 &&
+      !isLocalExec &&
       (activeEngine === "rust_local" || recipe.engine_support_state === "planned_l2");
     return {
       manifest,
@@ -1653,7 +1654,7 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       qc_reports: recipe.nodes.map((node) => ({
         node_id: node.node_id,
         layer: node.layer,
-        status: isPlanned ? "planned" : isSop01 ? "pending" : "pass",
+        status: isPlanned ? "planned" : isLocalExec ? "pending" : "pass",
         stale_due_to_override: false,
         metrics: node.node_id === "post_process" ? { verdict_id: longVerdictId } : {},
         warnings: [],
@@ -1803,21 +1804,16 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       assert.ok(dd?.textContent?.includes("…"));
     });
 
-    // [P1 #5] Switching to SOP-02 (Planned L2) hides stale MintPy quality card, velocity preview, and stale logs.
+    // [P1 #5] Switching to SOP-02 (executable local SBAS) shows the epoch editor & clean idle SBAS log state.
     fireEvent.click(view.getByTestId("insar-sop-select"));
     fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-02/ })));
-    await waitFor(() => {
-      assert.ok(view.getByTestId("insar-viewport-planned-l2") !== null);
-      assert.equal(view.queryByTestId("insar-mode-quality-card"), null);
-      assert.equal(view.queryByTestId("insar-viewport-velocity-preview-img"), null);
-      assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("0 行"));
-      assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("本地 L2 引擎尚未运行"));
-    });
-    // [Shot 3 fix] On SOP-02 (PlannedL2) Params tab, raw engine_support_state must NOT appear.
+    fireEvent.click(await waitFor(() => view.getByTestId("insar-pipeline-node-l1_rslc_pool")));
     fireEvent.click(view.getByTestId("insar-inspector-tab-params"));
     await waitFor(() => {
+      assert.ok(view.getByTestId("insar-sbas-epoch-form") !== null);
+      assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("0 行"));
+      assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("本地 SBAS 栈尚未运行"));
       const paramsPanel = view.getByTestId("insar-inspector-params-panel").textContent ?? "";
-      assert.ok(paramsPanel.includes("执行引擎状态"));
       assert.equal(paramsPanel.includes("engine_support_state"), false);
     });
 
@@ -2888,4 +2884,48 @@ test("SOP-02 local SBAS workbench renders executable nodes, epoch editor, baseli
   assert.ok(stale.has("l1_rslc_pool"));
   assert.ok(stale.has("l1_baseline_plan"));
   assert.ok(stale.has("l2_local_ifg_stack"));
+
+  // Topbar must mark SOP-02 executable with Rust local + MintPy readiness (never Earthdata/planned).
+  const enginePill = view.getByTestId("insar-l2-engine-pill");
+  assert.equal(enginePill.getAttribute("data-planned"), "false");
+  assert.ok(view.getByTestId("insar-env-sbas-ready-pill"));
+  assert.ok(view.getByTestId("insar-env-rust-ready-pill"));
+  assert.equal(view.queryByTestId("insar-env-earthdata-btn"), null);
+  const overallQc = view.getByTestId("insar-pipeline-overall-qc");
+  assert.notEqual(overallQc.getAttribute("data-status"), "planned");
+  const quickRunBtn = view.getByTestId("insar-pipeline-quick-run-btn") as HTMLButtonElement;
+  assert.equal(quickRunBtn.disabled, false);
+
+  // Switch to l2_local_ifg_stack: secondary Run Stack button + localized editable numeric params (zero raw snake_case).
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_ifg_stack"));
+  await waitFor(() => {
+    const sbasRunBtn = view.getByTestId("insar-sbas-run-btn");
+    assert.ok(sbasRunBtn.className.includes("eo-settings-btn-secondary"));
+    assert.ok(!sbasRunBtn.className.includes("eo-settings-btn-primary"));
+    const inspectorText = view.getByTestId("insar-node-inspector").textContent ?? "";
+    for (const rawKey of [
+      "coherence_threshold",
+      "max_temporal_baseline_days",
+      "max_perp_baseline_m",
+      "k_nearest",
+    ]) {
+      assert.ok(
+        !inspectorText.includes(rawKey),
+        `expected localized label instead of raw key ${rawKey}`,
+      );
+    }
+    assert.equal(
+      (view.getByTestId("insar-param-max_temporal_baseline_days") as HTMLInputElement).type,
+      "number",
+    );
+    assert.equal(
+      (view.getByTestId("insar-param-max_perp_baseline_m") as HTMLInputElement).type,
+      "number",
+    );
+    assert.equal((view.getByTestId("insar-param-k_nearest") as HTMLInputElement).type, "number");
+    assert.equal(
+      (view.getByTestId("insar-param-coherence_threshold") as HTMLInputElement).type,
+      "number",
+    );
+  });
 });

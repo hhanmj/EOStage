@@ -99,3 +99,17 @@ test("stage filter without step markers stays text-scoped", async () => {
     assert.ok(!bodyText.includes("plain streaming line about coherence"));
   });
 });
+
+test("expanded log drawer renders 200 lines visibly with fixed scroll container height", async () => {
+  const logs = Array.from({ length: 200 }, (_, i) => `[invert_network] line ${i + 1} completed`);
+  const view = renderDrawer({ logs, selectedStageKey: "post_process" });
+
+  fireEvent.click(view.getByTestId("insar-log-drawer-toggle-btn"));
+  await waitFor(() => {
+    const body = view.getByTestId("insar-log-drawer-body");
+    assert.ok(body.className.includes("h-[208px]"));
+    assert.ok(body.className.includes("overflow-y-auto"));
+    assert.ok((body.textContent ?? "").includes("[invert_network] line 1 completed"));
+    assert.ok((body.textContent ?? "").includes("[invert_network] line 200 completed"));
+  });
+});

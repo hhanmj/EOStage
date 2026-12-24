@@ -719,7 +719,10 @@ export function InsarSyncedViewport({
               src={velocityPreviewSrc}
               data-testid="insar-viewport-velocity-preview-img"
               alt={t("panels.hyp3.inversionResultTitle")}
-              className="w-full max-h-[260px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
+              className={cn(
+                "w-full object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas",
+                logDrawerExpanded ? "max-h-[195px]" : "max-h-[260px]",
+              )}
             />
             <InsarVelocityColorbar
               vabs={effectiveStats?.p98_abs_mm_yr}
