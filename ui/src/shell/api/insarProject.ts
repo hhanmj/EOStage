@@ -99,6 +99,109 @@ export interface InsarProjectRunEntry {
   timeseries_base_sha256?: string | null;
 }
 
+export interface LocalBurstPairInputs {
+  master_tiff?: string | null;
+  master_xml?: string | null;
+  secondary_tiff?: string | null;
+  secondary_xml?: string | null;
+  dem_path?: string | null;
+  master_eof?: string | null;
+  secondary_eof?: string | null;
+}
+
+export interface LocalBurstIfgRequest {
+  project_id?: string | null;
+  root_dir?: string | null;
+  master_tiff: string;
+  master_xml: string;
+  secondary_tiff: string;
+  secondary_xml: string;
+  dem_path?: string | null;
+  master_eof?: string | null;
+  secondary_eof?: string | null;
+  multilook_range?: number;
+  multilook_azimuth?: number;
+  write_rslc?: boolean;
+  overwrite?: boolean;
+  allow_zero_temporal_baseline?: boolean;
+}
+
+export interface LocalBurstPreflightPlan {
+  master_burst_id: string;
+  secondary_burst_id: string;
+  platform: string;
+  subswath: string;
+  polarization: string;
+  pass_direction: string;
+  master_lines: number;
+  master_samples: number;
+  secondary_lines: number;
+  secondary_samples: number;
+  output_height: number;
+  output_width: number;
+  temporal_baseline_days: number;
+  master_orbit_source: string;
+  secondary_orbit_source: string;
+  dem_source: string;
+  dem_coverage_estimate: number;
+  warnings: string[];
+}
+
+export interface LocalBurstPreflightResponse {
+  plan: LocalBurstPreflightPlan;
+  output_dir_preview?: string | null;
+  rslc_dir_preview?: string | null;
+}
+
+export interface LocalBurstIfgQcReport {
+  schema_version: number;
+  master_burst_id: string;
+  secondary_burst_id: string;
+  platform: string;
+  subswath: string;
+  polarization: string;
+  pass_direction: string;
+  master_date: string;
+  secondary_date: string;
+  radar_wavelength_m: number;
+  multilook: [number, number];
+  coherence_window: [number, number];
+  output_shape: [number, number];
+  footprint_wgs84_bbox: [number, number, number, number];
+  temporal_baseline_days: number;
+  perp_baseline_m: number;
+  parallel_baseline_m: number;
+  master_orbit_source: string;
+  secondary_orbit_source: string;
+  dem_source: string;
+  dem_coverage_ratio: number;
+  mean_range_offset_px: number;
+  mean_azimuth_offset_px: number;
+  coreg_lut_max_residual_px: number;
+  warnings: string[];
+  valid_pixel_ratio: number;
+  mean_coherence: number;
+  median_coherence: number;
+  p90_coherence: number;
+  total_elapsed_ms: number;
+}
+
+export interface LocalBurstIfgRunResponse {
+  output_dir: string;
+  rslc_dir?: string | null;
+  qc_report: LocalBurstIfgQcReport;
+  wrapped_phase_preview_data_url?: string | null;
+  coherence_preview_data_url?: string | null;
+}
+
+export interface LocalBurstProgressEvent {
+  project_id: string;
+  stage: string;
+  message: string;
+  progress_pct: number;
+  elapsed_ms: number;
+}
+
 export interface InsarProjectManifest {
   schema_version: number;
   project_id: string;
@@ -110,6 +213,7 @@ export interface InsarProjectManifest {
   active_l2_engine: InsarL2EngineKind;
   linked_manifest_id?: string | null;
   linked_mintpy_workspace_dir?: string | null;
+  local_burst_inputs?: LocalBurstPairInputs | null;
   aoi_summary?: InsarProjectAoiSummary | null;
   param_overrides: Record<string, unknown>;
   runs: InsarProjectRunEntry[];
@@ -195,6 +299,7 @@ export interface InsarProjectUpdateRecipeRequest {
   param_overrides?: Record<string, unknown>;
   linked_manifest_id?: string | null;
   linked_mintpy_workspace_dir?: string | null;
+  local_burst_inputs?: LocalBurstPairInputs | null;
   aoi_summary?: InsarProjectAoiSummary | null;
 }
 
@@ -290,6 +395,12 @@ export interface InsarProjectTestAdapter {
   updateRecipe?: (request: InsarProjectUpdateRecipeRequest) => Promise<InsarProjectInspection>;
   recordRun?: (request: InsarProjectRecordRunRequest) => Promise<InsarProjectManifest>;
   openDir?: (request: InsarProjectOpenDirRequest) => Promise<InsarProjectOpenDirResult>;
+  preflightLocalBurstIfg?: (
+    request: LocalBurstIfgRequest,
+  ) => Promise<LocalBurstPreflightResponse>;
+  runLocalBurstIfg?: (
+    request: LocalBurstIfgRequest,
+  ) => Promise<LocalBurstIfgRunResponse>;
 }
 
 let projectTestAdapter: InsarProjectTestAdapter | null = null;
@@ -363,4 +474,51 @@ export async function openInsarProjectDir(
     return projectTestAdapter.openDir(request);
   }
   return invoke<InsarProjectOpenDirResult>("insar_project_open_dir", { request });
+}
+
+export async function insarPreflightLocalBurstIfg(
+  request: LocalBurstIfgRequest,
+): Promise<LocalBurstPreflightResponse> {
+  if (projectTestAdapter?.preflightLocalBurstIfg) {
+    return projectTestAdapter.preflightLocalBurstIfg(request);
+  }
+  return invoke<LocalBurstPreflightResponse>("insar_preflight_local_burst_ifg", { request });
+}
+
+export async function insarRunLocalBurstIfg(
+  request: LocalBurstIfgRequest,
+): Promise<LocalBurstIfgRunResponse> {
+  if (projectTestAdapter?.runLocalBurstIfg) {
+    return projectTestAdapter.runLocalBurstIfg(request);
+  }
+  return invoke<LocalBurstIfgRunResponse>("insar_run_local_burst_ifg", { request });
+}
+
+export async function pickLocalBurstFilePath(
+  extensions: string[],
+): Promise<string | null> {
+  try {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "SAR", extensions }],
+    });
+    return typeof picked === "string" && picked.trim() ? picked : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeLocalBurstProgress(
+  handler: (event: LocalBurstProgressEvent) => void,
+): Promise<() => void> {
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<LocalBurstProgressEvent>("insar:l2-burst-progress", (evt) => {
+      if (evt.payload) handler(evt.payload);
+    });
+  } catch {
+    return () => undefined;
+  }
 }

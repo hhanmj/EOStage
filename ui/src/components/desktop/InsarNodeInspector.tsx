@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { isTauriDesktopHost } from "@/lib/bridge";
 import { SpSelect } from "@/components/ui/SpSelect";
 import {
   formatPipelineDuration,
@@ -17,12 +18,15 @@ import {
 } from "@/lib/insarPipelineFormatting";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
-import type {
-  InsarL2EngineKind,
-  InsarSopNode,
-  InsarSopRecipe,
-  StageQcReport,
-  StageQcStatus,
+import {
+  pickLocalBurstFilePath,
+  type InsarL2EngineKind,
+  type InsarSopNode,
+  type InsarSopRecipe,
+  type LocalBurstPairInputs,
+  type LocalBurstPreflightResponse,
+  type StageQcReport,
+  type StageQcStatus,
 } from "@/shell/api/insarProject";
 
 type InspectorTab = "params" | "inputs" | "qc";
@@ -51,6 +55,14 @@ export interface InsarNodeInspectorProps {
   onImportLocalDir?: () => void;
   onVerifyBoundStack?: () => void;
   onPrepareBoundWorkspace?: () => void;
+  localBurstInputs?: LocalBurstPairInputs | null;
+  onUpdateLocalBurstInputs?: (inputs: LocalBurstPairInputs) => void;
+  onPreflightLocalBurst?: (inputs: LocalBurstPairInputs) => Promise<void> | void;
+  localBurstPreflightResult?: LocalBurstPreflightResponse | null;
+  localBurstPreflightError?: string | null;
+  localBurstPreflightBusy?: boolean;
+  onRunLocalBurst?: (inputs: LocalBurstPairInputs) => Promise<void> | void;
+  localBurstRunning?: boolean;
 }
 
 function qcToneClass(status: StageQcStatus, isStale: boolean): string {
@@ -165,15 +177,46 @@ export function InsarNodeInspector({
   onImportLocalDir,
   onVerifyBoundStack,
   onPrepareBoundWorkspace,
+  localBurstInputs = null,
+  onUpdateLocalBurstInputs,
+  onPreflightLocalBurst,
+  localBurstPreflightResult = null,
+  localBurstPreflightError = null,
+  localBurstPreflightBusy = false,
+  onRunLocalBurst,
+  localBurstRunning = false,
 }: InsarNodeInspectorProps) {
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<InspectorTab>("params");
   const [workspaceDraft, setWorkspaceDraft] = useState<string>(linkedWorkspaceDir ?? "");
   const [copiedVerdictId, setCopiedVerdictId] = useState(false);
+  const [burstDraft, setBurstDraft] = useState<LocalBurstPairInputs>(localBurstInputs ?? {});
 
   useEffect(() => {
     setWorkspaceDraft(linkedWorkspaceDir ?? "");
   }, [linkedWorkspaceDir]);
+
+  useEffect(() => {
+    setBurstDraft(localBurstInputs ?? {});
+  }, [localBurstInputs]);
+
+  const setBurstField = (key: keyof LocalBurstPairInputs, value: string) => {
+    const next: LocalBurstPairInputs = { ...burstDraft, [key]: value.trim() ? value : null };
+    setBurstDraft(next);
+  };
+
+  const browseBurstFile = async (
+    key: keyof LocalBurstPairInputs,
+    extensions: string[],
+  ) => {
+    if (!isTauriDesktopHost()) return;
+    const picked = await pickLocalBurstFilePath(extensions);
+    if (picked) {
+      const next: LocalBurstPairInputs = { ...burstDraft, [key]: picked };
+      setBurstDraft(next);
+      onUpdateLocalBurstInputs?.(next);
+    }
+  };
 
   const handleCopyVerdictId = (rawId: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -194,9 +237,19 @@ export function InsarNodeInspector({
     );
   }
 
+  const isSop01 = recipe.recipe_id === "sop_01_local_dinsar";
+  const selectedEngineOption = recipe.allowed_l2_engines.find(
+    (o) => o.engine === (activeL2Engine ?? recipe.default_l2_engine),
+  );
+  const isPlannedRecipe =
+    selectedEngineOption?.support_state === "planned_l2" ||
+    recipe.engine_support_state === "planned_l2" ||
+    (activeL2Engine === "rust_local" && !isSop01);
+  const status: StageQcStatus = qcReport?.status ?? (isPlannedRecipe ? "planned" : "pending");
   const isPlanned =
-    activeL2Engine === "rust_local" || recipe.engine_support_state === "planned_l2";
-  const status: StageQcStatus = qcReport?.status ?? (isPlanned ? "planned" : "pending");
+    isPlannedRecipe ||
+    status === "planned" ||
+    node.default_params.engine_support_state === "planned_l2";
 
   const isParamModified = (key: string): boolean =>
     Object.prototype.hasOwnProperty.call(paramOverrides, key);
@@ -412,6 +465,66 @@ export function InsarNodeInspector({
       );
     }
 
+    if (key === "multilook_range" || key === "multilook_azimuth") {
+      const defaultVal = key === "multilook_range" ? 10 : 2;
+      const numVal = typeof val === "number" && Number.isFinite(val) ? val : defaultVal;
+      return (
+        <div key={key} className="space-y-1.5 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={controlId} className="text-xs font-medium text-sp-text-secondary">
+              {key === "multilook_range"
+                ? t("panels.insarWorkbench.burstMultilookRangeLabel")
+                : t("panels.insarWorkbench.burstMultilookAzimuthLabel")}
+            </label>
+            {paramBadge(key)}
+          </div>
+          <input
+            id={controlId}
+            type="number"
+            data-testid={controlId}
+            min={1}
+            max={64}
+            step={1}
+            disabled={locked || isPlanned}
+            value={numVal}
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 64) {
+                onUpdateParam(key, parsed);
+              }
+            }}
+            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums"
+          />
+        </div>
+      );
+    }
+
+    if (key === "write_rslc") {
+      const checked = Boolean(val);
+      return (
+        <div key={key} className="space-y-1 py-2 border-b border-sp-divider/60">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor={controlId}
+              className="flex items-center gap-2 text-xs text-sp-text cursor-pointer min-w-0"
+            >
+              <input
+                id={controlId}
+                type="checkbox"
+                data-testid={controlId}
+                disabled={locked || isPlanned}
+                checked={checked}
+                onChange={(e) => onUpdateParam(key, e.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--sp-accent-fill)]"
+              />
+              <span className="truncate">{t("panels.insarWorkbench.burstWriteRslcLabel")}</span>
+            </label>
+            {paramBadge(key)}
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div key={key} className="flex items-center justify-between gap-2 py-2 border-b border-sp-divider/60 text-xs">
         <span className="font-mono text-sp-text-secondary truncate">{key}</span>
@@ -447,6 +560,176 @@ export function InsarNodeInspector({
           </p>
         </div>
       );
+    }
+
+    if (isSop01) {
+      const hasRequiredBurst = Boolean(
+        burstDraft.master_tiff?.trim() &&
+          burstDraft.master_xml?.trim() &&
+          burstDraft.secondary_tiff?.trim() &&
+          burstDraft.secondary_xml?.trim(),
+      );
+      const renderBurstPathRow = (
+        field: keyof LocalBurstPairInputs,
+        labelKey: MessageKey,
+        exts: string[],
+      ) => (
+        <div key={field} className="space-y-1">
+          <label
+            htmlFor={`insar-burst-input-${field}`}
+            className="block text-xs font-medium text-sp-text-secondary"
+          >
+            {t(labelKey)}
+          </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              id={`insar-burst-input-${field}`}
+              type="text"
+              data-testid={`insar-burst-input-${field}`}
+              value={burstDraft[field] ?? ""}
+              onChange={(e) => setBurstField(field, e.target.value)}
+              className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+            />
+            <button
+              type="button"
+              data-testid={`insar-burst-browse-${field}`}
+              onClick={() => void browseBurstFile(field, exts)}
+              className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+            >
+              {t("panels.insarWorkbench.burstBrowseFileBtn")}
+            </button>
+          </div>
+        </div>
+      );
+
+      if (node.node_id === "l1_rslc_select") {
+        return (
+          <div data-testid="insar-burst-pair-form" className="space-y-2.5">
+            {renderBurstPathRow(
+              "master_tiff",
+              "panels.insarWorkbench.burstMasterTiffLabel",
+              ["tiff", "tif"],
+            )}
+            {renderBurstPathRow(
+              "master_xml",
+              "panels.insarWorkbench.burstMasterXmlLabel",
+              ["xml"],
+            )}
+            {renderBurstPathRow(
+              "secondary_tiff",
+              "panels.insarWorkbench.burstSecondaryTiffLabel",
+              ["tiff", "tif"],
+            )}
+            {renderBurstPathRow(
+              "secondary_xml",
+              "panels.insarWorkbench.burstSecondaryXmlLabel",
+              ["xml"],
+            )}
+            <div className="flex items-center gap-2 pt-1">
+              {onUpdateLocalBurstInputs && (
+                <button
+                  type="button"
+                  data-testid="insar-burst-save-inputs-btn"
+                  onClick={() => onUpdateLocalBurstInputs(burstDraft)}
+                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+                >
+                  {t("panels.insarWorkbench.burstSaveInputsBtn")}
+                </button>
+              )}
+              {onPreflightLocalBurst && (
+                <button
+                  type="button"
+                  data-testid="insar-burst-preflight-btn"
+                  disabled={!hasRequiredBurst || localBurstPreflightBusy}
+                  onClick={() => void onPreflightLocalBurst(burstDraft)}
+                  className="eo-settings-btn-primary h-7 px-2.5 text-xs disabled:opacity-45"
+                >
+                  {localBurstPreflightBusy
+                    ? t("panels.insarWorkbench.burstPreflightRunning")
+                    : t("panels.insarWorkbench.burstPreflightBtn")}
+                </button>
+              )}
+            </div>
+            {localBurstPreflightResult && (
+              <p
+                data-testid="insar-burst-preflight-ok"
+                className="rounded-sp-sm bg-sp-success-bg px-2.5 py-1.5 text-xs text-sp-success-text"
+              >
+                {t("panels.insarWorkbench.burstPreflightOk", {
+                  subswath: localBurstPreflightResult.plan.subswath,
+                  pol: localBurstPreflightResult.plan.polarization,
+                  h: String(localBurstPreflightResult.plan.output_height),
+                  w: String(localBurstPreflightResult.plan.output_width),
+                  days: localBurstPreflightResult.plan.temporal_baseline_days.toFixed(1),
+                })}
+              </p>
+            )}
+            {localBurstPreflightError && (
+              <p
+                data-testid="insar-burst-preflight-error"
+                className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
+              >
+                {localBurstPreflightError}
+              </p>
+            )}
+          </div>
+        );
+      }
+
+      if (node.node_id === "l1_dem_orbit") {
+        return (
+          <div data-testid="insar-burst-dem-orbit-form" className="space-y-2.5">
+            {renderBurstPathRow(
+              "dem_path",
+              "panels.insarWorkbench.burstDemPathLabel",
+              ["tif", "tiff"],
+            )}
+            {renderBurstPathRow(
+              "master_eof",
+              "panels.insarWorkbench.burstMasterEofLabel",
+              ["EOF", "eof", "xml"],
+            )}
+            {renderBurstPathRow(
+              "secondary_eof",
+              "panels.insarWorkbench.burstSecondaryEofLabel",
+              ["EOF", "eof", "xml"],
+            )}
+            <p className="text-xs text-sp-text-muted leading-relaxed">
+              {t("panels.insarWorkbench.burstFallbackHint")}
+            </p>
+            {onUpdateLocalBurstInputs && (
+              <button
+                type="button"
+                data-testid="insar-burst-save-dem-btn"
+                onClick={() => onUpdateLocalBurstInputs(burstDraft)}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+              >
+                {t("panels.insarWorkbench.burstSaveInputsBtn")}
+              </button>
+            )}
+          </div>
+        );
+      }
+
+      if (node.node_id === "l2_local_coreg_ifg") {
+        return (
+          <div className="space-y-2">
+            {onRunLocalBurst && (
+              <button
+                type="button"
+                data-testid="insar-burst-run-btn"
+                disabled={!hasRequiredBurst || localBurstRunning}
+                onClick={() => void onRunLocalBurst(burstDraft)}
+                className="eo-settings-btn-primary h-8 w-full justify-center px-3 text-xs disabled:opacity-45"
+              >
+                {localBurstRunning
+                  ? t("panels.insarWorkbench.burstRunningBtn")
+                  : t("panels.insarWorkbench.burstRunBtn")}
+              </button>
+            )}
+          </div>
+        );
+      }
     }
 
     if (node.node_id === "l1_scene_pairing") {

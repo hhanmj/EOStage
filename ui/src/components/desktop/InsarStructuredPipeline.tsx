@@ -25,6 +25,11 @@ const NODE_SHORT_LABEL_KEYS: Record<string, MessageKey> = {
   l2_hyp3_cloud_jobs: "panels.insarPipeline.shortHyp3Jobs",
   l1_external_import: "panels.insarPipeline.shortExternalImport",
   l2_stack_prepare: "panels.hyp3.pipelineShortWorkspacePrepare",
+  l1_rslc_select: "panels.insarWorkbench.burstShortRslcSelect",
+  l1_dem_orbit: "panels.insarWorkbench.burstShortDemOrbit",
+  l2_local_coreg_ifg: "panels.insarWorkbench.burstShortCoregIfg",
+  l2_local_unwrap: "panels.insarWorkbench.burstShortUnwrap",
+  l3_dinsar_geocode_qc: "panels.insarWorkbench.burstShortGeocodeQc",
   load_data: "panels.hyp3.pipelineShortLoadData",
   modify_network: "panels.hyp3.pipelineShortModifyNetwork",
   reference_point: "panels.hyp3.pipelineShortReferencePoint",
@@ -129,7 +134,8 @@ export function InsarStructuredPipeline({
   }
 
   const isPlannedEngine =
-    activeL2Engine === "rust_local" || recipe.engine_support_state === "planned_l2";
+    recipe.engine_support_state === "planned_l2" ||
+    (activeL2Engine === "rust_local" && recipe.recipe_id !== "sop_01_local_dinsar");
   const hasStaleNodes = staleNodeIds.size > 0;
   const blockedCount = qcReports.filter((r) => r.status === "block").length;
   const warnCount = qcReports.filter((r) => r.status === "warn").length;

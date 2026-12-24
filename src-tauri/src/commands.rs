@@ -7798,6 +7798,47 @@ pub async fn insar_project_open_dir(
 }
 
 #[tauri::command]
+pub async fn insar_preflight_local_burst_ifg(
+    window: tauri::WebviewWindow,
+    request: crate::insar_burst_l2_cmd::LocalBurstIfgRequest,
+) -> Result<crate::insar_burst_l2_cmd::LocalBurstPreflightResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_burst_l2_cmd::preflight_local_burst_ifg(
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn insar_run_local_burst_ifg(
+    window: tauri::WebviewWindow,
+    request: crate::insar_burst_l2_cmd::LocalBurstIfgRequest,
+) -> Result<crate::insar_burst_l2_cmd::LocalBurstIfgRunResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        crate::insar_burst_l2_cmd::run_local_burst_ifg(
+            &app,
+            &app.state::<crate::insar_project::InsarProjectRuntimeState>(),
+            &data_dir,
+            &request,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_experiment_project_export(
     window: tauri::WebviewWindow,
     export_dir: Option<String>,
@@ -12824,6 +12865,34 @@ pub fn dispatch_macos_cdp_command(
             let arg_req: crate::insar_project::InsarProjectOpenDirRequest =
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(insar_project_open_dir(window.clone(), arg_req)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_preflight_local_burst_ifg" => {
+            let arg_req: crate::insar_burst_l2_cmd::LocalBurstIfgRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_preflight_local_burst_ifg(
+                window.clone(),
+                arg_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_run_local_burst_ifg" => {
+            let arg_req: crate::insar_burst_l2_cmd::LocalBurstIfgRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(insar_run_local_burst_ifg(window.clone(), arg_req))
+            {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

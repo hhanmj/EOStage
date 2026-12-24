@@ -18,6 +18,7 @@ pub mod geodata_tools;
 mod hyp3;
 mod hyp3_agent;
 mod ifg_manifest;
+mod insar_burst_l2_cmd;
 mod insar_burst_safe;
 mod insar_mintpy;
 mod insar_project;
@@ -2837,6 +2838,8 @@ fn run_desktop_with_application_service(
             commands::insar_project_update_recipe,
             commands::insar_project_record_run,
             commands::insar_project_open_dir,
+            commands::insar_preflight_local_burst_ifg,
+            commands::insar_run_local_burst_ifg,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::desktop_last_download_dir_get,

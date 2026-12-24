@@ -26,6 +26,7 @@ flate2 = "1.1"
 insar-agent = { path = "../crates/insar-agent" }
 insar-agent-model = { path = "../crates/insar-agent-model" }
 insar-application-service = { path = "../crates/insar-application-service" }
+insar-burst-l2 = { path = "../crates/insar-burst-l2" }
 insar-core = { path = "../crates/insar-core" }
 insar-download = { path = "../crates/insar-download" }
 insar-gis = { path = "../crates/insar-gis" }

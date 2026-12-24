@@ -1,0 +1,410 @@
+//! Tauri command orchestration for local pure-Rust Sentinel-1 single-burst
+//! TOPS D-InSAR interferometry (`crates/insar-burst-l2`).
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
+
+use insar_burst_l2::{
+    parse_burst_xml_file, preflight_burst_pair, run_single_burst_dinsar, BurstIfgQcReport,
+    BurstIfgRequest, PreflightPlan,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::ShellError;
+use crate::hyp3::shell_err;
+use crate::insar_mintpy::encode_safe_png_data_url;
+use crate::insar_project::{resolve_canonical_project_root, InsarProjectRuntimeState};
+
+pub const L2_BURST_PROGRESS_EVENT: &str = "insar:l2-burst-progress";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LocalBurstIfgRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    pub master_tiff: String,
+    pub master_xml: String,
+    pub secondary_tiff: String,
+    pub secondary_xml: String,
+    #[serde(default)]
+    pub dem_path: Option<String>,
+    #[serde(default)]
+    pub master_eof: Option<String>,
+    #[serde(default)]
+    pub secondary_eof: Option<String>,
+    #[serde(default)]
+    pub multilook_range: Option<usize>,
+    #[serde(default)]
+    pub multilook_azimuth: Option<usize>,
+    #[serde(default)]
+    pub write_rslc: Option<bool>,
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+    #[serde(default)]
+    pub allow_zero_temporal_baseline: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalBurstPreflightResponse {
+    pub plan: PreflightPlan,
+    pub output_dir_preview: Option<String>,
+    pub rslc_dir_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalBurstIfgRunResponse {
+    pub output_dir: String,
+    pub rslc_dir: Option<String>,
+    pub qc_report: BurstIfgQcReport,
+    pub wrapped_phase_preview_data_url: Option<String>,
+    pub coherence_preview_data_url: Option<String>,
+}
+
+fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf, ShellError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            &format!("{label} must be a non-empty path without control characters."),
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            &format!("{label} must be an absolute path."),
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            &format!("{label} must not contain parent traversal segments (`..`)."),
+        ));
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|_| {
+        shell_err(
+            "INSAR_L2_INPUT_NOT_FOUND",
+            &format!("{label} does not exist on disk."),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            &format!("{label} must be a regular non-symlink file."),
+        ));
+    }
+    Ok(path)
+}
+
+fn validate_optional_input_file(
+    label: &str,
+    raw: Option<&str>,
+) -> Result<Option<PathBuf>, ShellError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    validate_input_file_path(label, val).map(Some)
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "burst".to_owned()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn derive_output_slugs(
+    master_xml: &Path,
+    master_tiff: &Path,
+    secondary_xml: &Path,
+    secondary_tiff: &Path,
+) -> Result<(String, String), ShellError> {
+    let m_meta = parse_burst_xml_file(master_xml, Some(master_tiff), None).map_err(|e| {
+        shell_err(
+            "INSAR_L2_XML_PARSE_FAILED",
+            &format!("Master burst metadata error: {e}"),
+        )
+    })?;
+    let s_meta = parse_burst_xml_file(secondary_xml, Some(secondary_tiff), None).map_err(|e| {
+        shell_err(
+            "INSAR_L2_XML_PARSE_FAILED",
+            &format!("Secondary burst metadata error: {e}"),
+        )
+    })?;
+    let rel_id = m_meta
+        .relative_burst_id
+        .map(|id| format!("{id:06}"))
+        .unwrap_or_else(|| format!("b{:02}", m_meta.burst_index));
+    let pair_slug = sanitize_slug(&format!(
+        "{}_{}_{}_{}_{}",
+        m_meta.acquisition_date_compact(),
+        s_meta.acquisition_date_compact(),
+        m_meta.subswath.as_str(),
+        rel_id,
+        m_meta.polarization.as_str(),
+    ));
+    let rslc_slug = sanitize_slug(&format!(
+        "{}_{}_orb{}",
+        rel_id,
+        s_meta.acquisition_date_compact(),
+        s_meta.absolute_orbit,
+    ));
+    Ok((pair_slug, rslc_slug))
+}
+
+fn resolve_contained_output_dir(
+    canon_root: &Path,
+    bucket_name: &str,
+    slug: &str,
+    create_bucket: bool,
+) -> Result<PathBuf, ShellError> {
+    let bucket = canon_root.join(bucket_name);
+    if let Ok(meta) = fs::symlink_metadata(&bucket) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(shell_err(
+                "INSAR_L2_UNSAFE_PATH",
+                &format!("Project bucket `{bucket_name}` must not be a symlink or file."),
+            ));
+        }
+    } else if create_bucket {
+        fs::create_dir_all(&bucket).map_err(|e| {
+            shell_err(
+                "INSAR_L2_IO_ERROR",
+                &format!("Failed to create `{bucket_name}` directory: {e}"),
+            )
+        })?;
+    }
+    let safe_slug = sanitize_slug(slug);
+    let target = bucket.join(&safe_slug);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(shell_err(
+                "INSAR_L2_UNSAFE_PATH",
+                &format!("Output path `{safe_slug}` must not be a symlink."),
+            ));
+        }
+    }
+    // Verify canonical containment when bucket already exists on disk.
+    if bucket.exists() {
+        let canon_bucket = fs::canonicalize(&bucket).map_err(|e| {
+            shell_err(
+                "INSAR_L2_UNSAFE_PATH",
+                &format!("Failed to canonicalize `{bucket_name}`: {e}"),
+            )
+        })?;
+        if !canon_bucket.starts_with(canon_root) {
+            return Err(shell_err(
+                "INSAR_L2_UNSAFE_PATH",
+                &format!("Bucket `{bucket_name}` escapes canonical project root."),
+            ));
+        }
+        return Ok(canon_bucket.join(safe_slug));
+    }
+    Ok(target)
+}
+
+fn build_burst_request(
+    req: &LocalBurstIfgRequest,
+    out_dir: PathBuf,
+    rslc_dir: Option<PathBuf>,
+    default_overwrite: bool,
+) -> Result<BurstIfgRequest, ShellError> {
+    let master_tiff = validate_input_file_path("master_tiff", &req.master_tiff)?;
+    let master_xml = validate_input_file_path("master_xml", &req.master_xml)?;
+    let secondary_tiff = validate_input_file_path("secondary_tiff", &req.secondary_tiff)?;
+    let secondary_xml = validate_input_file_path("secondary_xml", &req.secondary_xml)?;
+    let dem_path = validate_optional_input_file("dem_path", req.dem_path.as_deref())?;
+    let master_eof = validate_optional_input_file("master_eof", req.master_eof.as_deref())?;
+    let secondary_eof =
+        validate_optional_input_file("secondary_eof", req.secondary_eof.as_deref())?;
+
+    let mut burst_req = BurstIfgRequest::new(
+        master_tiff,
+        master_xml,
+        secondary_tiff,
+        secondary_xml,
+        out_dir,
+    );
+    burst_req.dem_path = dem_path;
+    burst_req.master_eof = master_eof;
+    burst_req.secondary_eof = secondary_eof;
+    burst_req.multilook_range = req.multilook_range.unwrap_or(10);
+    burst_req.multilook_azimuth = req.multilook_azimuth.unwrap_or(2);
+    let write_rslc = req.write_rslc.unwrap_or(true) && rslc_dir.is_some();
+    burst_req.write_rslc = write_rslc;
+    burst_req.rslc_output_dir = if write_rslc { rslc_dir } else { None };
+    burst_req.overwrite = req.overwrite.unwrap_or(default_overwrite);
+    burst_req.allow_zero_temporal_baseline = req.allow_zero_temporal_baseline.unwrap_or(false);
+    Ok(burst_req)
+}
+
+/// Performs read-only preflight validation of a local Sentinel-1 burst pair.
+pub fn preflight_local_burst_ifg(
+    project_state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &LocalBurstIfgRequest,
+) -> Result<LocalBurstPreflightResponse, ShellError> {
+    let master_tiff = validate_input_file_path("master_tiff", &req.master_tiff)?;
+    let master_xml = validate_input_file_path("master_xml", &req.master_xml)?;
+    let secondary_tiff = validate_input_file_path("secondary_tiff", &req.secondary_tiff)?;
+    let secondary_xml = validate_input_file_path("secondary_xml", &req.secondary_xml)?;
+
+    let (pair_slug, rslc_slug) =
+        derive_output_slugs(&master_xml, &master_tiff, &secondary_xml, &secondary_tiff)?;
+
+    let has_project = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || req
+            .root_dir
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+    let (out_dir, rslc_dir, out_preview, rslc_preview) = if has_project {
+        let (_pid, canon_root) = resolve_canonical_project_root(
+            project_state,
+            data_dir,
+            req.project_id.as_deref(),
+            req.root_dir.as_deref(),
+        )?;
+        let out = resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &pair_slug, false)?;
+        let rslc = if req.write_rslc.unwrap_or(true) {
+            Some(resolve_contained_output_dir(
+                &canon_root,
+                "02_RSLC_Pool",
+                &rslc_slug,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let out_s = Some(out.to_string_lossy().into_owned());
+        let rslc_s = rslc.as_ref().map(|p| p.to_string_lossy().into_owned());
+        (out, rslc, out_s, rslc_s)
+    } else {
+        // Read-only preflight without a project uses a non-existent synthetic path.
+        let virtual_out = std::env::temp_dir().join(format!("eostage_preflight_{pair_slug}"));
+        (virtual_out, None, None, None)
+    };
+
+    let burst_req = build_burst_request(req, out_dir, rslc_dir, true)?;
+    let plan = preflight_burst_pair(&burst_req)
+        .map_err(|e| shell_err("INSAR_L2_PREFLIGHT_FAILED", &e.to_string()))?;
+
+    Ok(LocalBurstPreflightResponse {
+        plan,
+        output_dir_preview: out_preview,
+        rslc_dir_preview: rslc_preview,
+    })
+}
+
+/// Runs single-burst pure-Rust TOPS D-InSAR strictly inside the project's
+/// canonical `03_Ifg_Stacks/` and `02_RSLC_Pool/` directories.
+pub fn run_local_burst_ifg(
+    app: &tauri::AppHandle,
+    project_state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    req: &LocalBurstIfgRequest,
+) -> Result<LocalBurstIfgRunResponse, ShellError> {
+    let master_tiff = validate_input_file_path("master_tiff", &req.master_tiff)?;
+    let master_xml = validate_input_file_path("master_xml", &req.master_xml)?;
+    let secondary_tiff = validate_input_file_path("secondary_tiff", &req.secondary_tiff)?;
+    let secondary_xml = validate_input_file_path("secondary_xml", &req.secondary_xml)?;
+
+    let (project_id, canon_root) = resolve_canonical_project_root(
+        project_state,
+        data_dir,
+        req.project_id.as_deref(),
+        req.root_dir.as_deref(),
+    )?;
+    let (pair_slug, rslc_slug) =
+        derive_output_slugs(&master_xml, &master_tiff, &secondary_xml, &secondary_tiff)?;
+
+    let out_dir = resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &pair_slug, true)?;
+    let want_rslc = req.write_rslc.unwrap_or(true);
+    let rslc_dir = if want_rslc {
+        Some(resolve_contained_output_dir(
+            &canon_root,
+            "02_RSLC_Pool",
+            &rslc_slug,
+            true,
+        )?)
+    } else {
+        None
+    };
+
+    let burst_req = build_burst_request(req, out_dir.clone(), rslc_dir.clone(), true)?;
+    let started = Instant::now();
+    let app_clone = app.clone();
+    let pid_clone = project_id.clone();
+    let progress_cb = move |p: insar_burst_l2::StageProgress| {
+        crate::emit_host_event(
+            &app_clone,
+            L2_BURST_PROGRESS_EVENT,
+            serde_json::json!({
+                "project_id": pid_clone,
+                "stage": p.stage,
+                "message": p.message,
+                "progress_pct": (p.fraction * 100.0).clamp(0.0, 100.0),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }),
+        );
+    };
+
+    let result = run_single_burst_dinsar(&burst_req, Some(&progress_cb))
+        .map_err(|e| shell_err("INSAR_L2_RUN_FAILED", &e.to_string()))?;
+
+    let wrapped_phase_preview_data_url =
+        encode_safe_png_data_url(&result.wrapped_phase_preview_png, Some(&canon_root));
+    let coherence_preview_data_url =
+        encode_safe_png_data_url(&result.coherence_preview_png, Some(&canon_root));
+
+    Ok(LocalBurstIfgRunResponse {
+        output_dir: result.output_dir.to_string_lossy().into_owned(),
+        rslc_dir: result
+            .rslc_tif
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().into_owned()),
+        qc_report: result.qc_report,
+        wrapped_phase_preview_data_url,
+        coherence_preview_data_url,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_slug_strips_traversal_and_special_chars() {
+        assert_eq!(sanitize_slug("../../etc/passwd"), "etc_passwd");
+        assert_eq!(
+            sanitize_slug("20261019_20261031_IW1_305203_VV"),
+            "20261019_20261031_IW1_305203_VV"
+        );
+        assert_eq!(sanitize_slug("///"), "burst");
+    }
+
+    #[test]
+    fn validate_input_file_path_rejects_relative_and_traversal() {
+        assert!(validate_input_file_path("master_tiff", "rel/burst.tiff").is_err());
+        assert!(validate_input_file_path("master_tiff", "/tmp/../etc/passwd").is_err());
+        assert!(validate_input_file_path("master_tiff", "").is_err());
+    }
+}

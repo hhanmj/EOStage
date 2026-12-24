@@ -246,6 +246,24 @@ pub struct InsarProjectRunEntry {
     pub timeseries_base_sha256: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBurstPairInputs {
+    #[serde(default)]
+    pub master_tiff: Option<String>,
+    #[serde(default)]
+    pub master_xml: Option<String>,
+    #[serde(default)]
+    pub secondary_tiff: Option<String>,
+    #[serde(default)]
+    pub secondary_xml: Option<String>,
+    #[serde(default)]
+    pub dem_path: Option<String>,
+    #[serde(default)]
+    pub master_eof: Option<String>,
+    #[serde(default)]
+    pub secondary_eof: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InsarProjectManifest {
     pub schema_version: u32,
@@ -260,6 +278,8 @@ pub struct InsarProjectManifest {
     pub linked_manifest_id: Option<String>,
     #[serde(default)]
     pub linked_mintpy_workspace_dir: Option<String>,
+    #[serde(default)]
+    pub local_burst_inputs: Option<LocalBurstPairInputs>,
     #[serde(default)]
     pub aoi_summary: Option<InsarProjectAoiSummary>,
     #[serde(default)]
@@ -384,6 +404,8 @@ pub struct InsarProjectUpdateRecipeRequest {
     pub linked_manifest_id: Option<Option<String>>,
     #[serde(default)]
     pub linked_mintpy_workspace_dir: Option<Option<String>>,
+    #[serde(default)]
+    pub local_burst_inputs: Option<Option<LocalBurstPairInputs>>,
     #[serde(default)]
     pub aoi_summary: Option<Option<InsarProjectAoiSummary>>,
 }
@@ -596,10 +618,10 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
             label_key: s("panels.insarSop.sop01Label"),
             description_key: s("panels.insarSop.sop01Desc"),
             default_l2_engine: InsarL2EngineKind::RustLocal,
-            engine_support_state: InsarEngineSupportState::PlannedL2,
+            engine_support_state: InsarEngineSupportState::Executable,
             allowed_l2_engines: vec![InsarSopEngineOption {
                 engine: InsarL2EngineKind::RustLocal,
-                support_state: InsarEngineSupportState::PlannedL2,
+                support_state: InsarEngineSupportState::Executable,
                 label_key: s("panels.insarSop.engineRustLocal"),
             }],
             nodes: vec![
@@ -628,13 +650,18 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                     layer: InsarSopLayer::L2,
                     order: 30,
                     label_key: s("panels.insarPipeline.nodeLocalCoregIfg"),
-                    locked_params: vec![s("engine_support_state")],
-                    default_params: BTreeMap::from([(
-                        s("engine_support_state"),
-                        json_str("planned_l2"),
-                    )]),
+                    locked_params: vec![],
+                    default_params: BTreeMap::from([
+                        (s("multilook_range"), serde_json::json!(10)),
+                        (s("multilook_azimuth"), serde_json::json!(2)),
+                        (s("write_rslc"), json_bool(true)),
+                    ]),
                     upstream_node_ids: vec![s("l1_dem_orbit")],
-                    affected_param_keys: vec![],
+                    affected_param_keys: vec![
+                        s("multilook_range"),
+                        s("multilook_azimuth"),
+                        s("write_rslc"),
+                    ],
                 },
                 InsarSopNode {
                     node_id: s("l2_local_unwrap"),
@@ -654,8 +681,11 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
                     layer: InsarSopLayer::L3,
                     order: 50,
                     label_key: s("panels.insarPipeline.nodeDinsarGeocodeQc"),
-                    locked_params: vec![],
-                    default_params: BTreeMap::new(),
+                    locked_params: vec![s("engine_support_state")],
+                    default_params: BTreeMap::from([(
+                        s("engine_support_state"),
+                        json_str("planned_l2"),
+                    )]),
                     upstream_node_ids: vec![s("l2_local_unwrap")],
                     affected_param_keys: vec![],
                 },
@@ -1526,14 +1556,116 @@ fn params_from_effective_map(
     }
 }
 
+struct LoadedBurstIfgQc {
+    qc_path: PathBuf,
+    report: insar_burst_l2::BurstIfgQcReport,
+    wrapped_phase_preview_data_url: Option<String>,
+    coherence_preview_data_url: Option<String>,
+}
+
+const MAX_BURST_QC_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BURST_QC_SCAN_DIRS: usize = 256;
+
+fn find_latest_burst_ifg_qc(canon_root: &Path) -> Option<LoadedBurstIfgQc> {
+    let stacks_dir = canon_root.join("03_Ifg_Stacks");
+    let stacks_meta = fs::symlink_metadata(&stacks_dir).ok()?;
+    if stacks_meta.file_type().is_symlink() || !stacks_meta.is_dir() {
+        return None;
+    }
+    let read_dir = fs::read_dir(&stacks_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten().take(MAX_BURST_QC_SCAN_DIRS) {
+        let dir_path = entry.path();
+        let Ok(d_meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if d_meta.file_type().is_symlink() || !d_meta.is_dir() {
+            continue;
+        }
+        let qc_path = dir_path.join("burst_ifg_qc.json");
+        let Ok(q_meta) = fs::symlink_metadata(&qc_path) else {
+            continue;
+        };
+        if q_meta.file_type().is_symlink() || !q_meta.is_file() {
+            continue;
+        }
+        if q_meta.len() == 0 || q_meta.len() > MAX_BURST_QC_JSON_BYTES {
+            continue;
+        }
+        let Ok(canon_qc) = fs::canonicalize(&qc_path) else {
+            continue;
+        };
+        if !canon_qc.starts_with(canon_root) {
+            continue;
+        }
+        let mtime = q_meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((mtime, dir_path, canon_qc));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+    for (_, pair_dir, qc_path) in candidates {
+        let Ok(text) = fs::read_to_string(&qc_path) else {
+            continue;
+        };
+        let Ok(report) = serde_json::from_str::<insar_burst_l2::BurstIfgQcReport>(&text) else {
+            continue;
+        };
+        let wp_url = encode_safe_png_data_url(
+            &pair_dir.join("wrapped_phase_preview.png"),
+            Some(canon_root),
+        );
+        let coh_url =
+            encode_safe_png_data_url(&pair_dir.join("coherence_preview.png"), Some(canon_root));
+        return Some(LoadedBurstIfgQc {
+            qc_path,
+            report,
+            wrapped_phase_preview_data_url: wp_url,
+            coherence_preview_data_url: coh_url,
+        });
+    }
+    None
+}
+
+/// Resolves and canonicalizes a registered project root directory safely.
+pub(crate) fn resolve_canonical_project_root(
+    state: &InsarProjectRuntimeState,
+    data_dir: &Path,
+    project_id: Option<&str>,
+    root_dir: Option<&str>,
+) -> Result<(String, PathBuf), ShellError> {
+    let _guard = state
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = resolve_target_root_unlocked(data_dir, project_id, root_dir)?;
+    let manifest = load_manifest_from_root(&root)?;
+    let canon_root = fs::canonicalize(&root).map_err(|e| {
+        shell_err(
+            "INSAR_PROJECT_UNSAFE_PATH",
+            &format!("Failed to canonicalize project root: {e}"),
+        )
+    })?;
+    Ok((manifest.project_id, canon_root))
+}
+
 fn aggregate_stage_qc_reports(
     manifest: &InsarProjectManifest,
     recipe: &InsarSopRecipe,
     effective_params: &BTreeMap<String, serde_json::Value>,
     linked_stack: Option<&IfgStackSummary>,
 ) -> Vec<StageQcReport> {
-    let is_planned_engine = manifest.active_l2_engine == InsarL2EngineKind::RustLocal
-        || recipe.engine_support_state == InsarEngineSupportState::PlannedL2;
+    let is_sop01_local = manifest.active_recipe_id == InsarSopRecipeId::Sop01LocalDinsar;
+    let is_planned_engine = !is_sop01_local
+        && (manifest.active_l2_engine == InsarL2EngineKind::RustLocal
+            || recipe.engine_support_state == InsarEngineSupportState::PlannedL2);
+    let latest_burst_qc = if is_sop01_local {
+        fs::canonicalize(&manifest.root_dir)
+            .ok()
+            .and_then(|canon| find_latest_burst_ifg_qc(&canon))
+    } else {
+        None
+    };
 
     let ws_pair = manifest
         .linked_mintpy_workspace_dir
@@ -1576,17 +1708,172 @@ fn aggregate_stage_qc_reports(
         let mut duration_ms = None;
         let mut fingerprint = None;
 
-        if is_planned_engine
+        let is_node_planned = (is_planned_engine
             && (node.node_id.starts_with("l2_local_")
                 || node.node_id.starts_with("l3_dinsar_")
                 || node.node_id.starts_with("l3_ipgs_")
                 || node.node_id == "l3_post_qc"
-                || manifest.active_l2_engine == InsarL2EngineKind::RustLocal)
-        {
+                || manifest.active_l2_engine == InsarL2EngineKind::RustLocal))
+            || (is_sop01_local
+                && matches!(
+                    node.node_id.as_str(),
+                    "l2_local_unwrap" | "l3_dinsar_geocode_qc"
+                ));
+
+        if is_node_planned {
             reports.push(StageQcReport {
                 node_id: node.node_id.clone(),
                 layer: node.layer,
                 status: StageQcStatus::Planned,
+                stale_due_to_override: false,
+                metrics,
+                warnings,
+                blocking_error,
+                evidence_paths,
+                duration_ms,
+                fingerprint,
+            });
+            continue;
+        }
+
+        if is_sop01_local {
+            let status = match node.node_id.as_str() {
+                "l1_rslc_select" => {
+                    let bound_ok = manifest.local_burst_inputs.as_ref().is_some_and(|inp| {
+                        [
+                            inp.master_tiff.as_deref(),
+                            inp.master_xml.as_deref(),
+                            inp.secondary_tiff.as_deref(),
+                            inp.secondary_xml.as_deref(),
+                        ]
+                        .iter()
+                        .all(|p| p.map(str::trim).is_some_and(|s| !s.is_empty()))
+                    });
+                    if let Some(ref bqc) = latest_burst_qc {
+                        metrics.insert(s("master_burst_id"), json_str(&bqc.report.master_burst_id));
+                        metrics.insert(
+                            s("secondary_burst_id"),
+                            json_str(&bqc.report.secondary_burst_id),
+                        );
+                        metrics.insert(s("subswath"), json_str(&bqc.report.subswath));
+                        metrics.insert(s("polarization"), json_str(&bqc.report.polarization));
+                        metrics.insert(s("master_date"), json_str(&bqc.report.master_date));
+                        metrics.insert(s("secondary_date"), json_str(&bqc.report.secondary_date));
+                        evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
+                        StageQcStatus::Pass
+                    } else if bound_ok {
+                        StageQcStatus::Pass
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                "l1_dem_orbit" => {
+                    if let Some(ref bqc) = latest_burst_qc {
+                        metrics.insert(s("dem_source"), json_str(&bqc.report.dem_source));
+                        metrics.insert(
+                            s("dem_coverage_ratio"),
+                            json_f64(bqc.report.dem_coverage_ratio),
+                        );
+                        metrics.insert(
+                            s("master_orbit_source"),
+                            json_str(&bqc.report.master_orbit_source),
+                        );
+                        metrics.insert(
+                            s("secondary_orbit_source"),
+                            json_str(&bqc.report.secondary_orbit_source),
+                        );
+                        metrics.insert(s("perp_baseline_m"), json_f64(bqc.report.perp_baseline_m));
+                        metrics.insert(
+                            s("temporal_baseline_days"),
+                            json_f64(bqc.report.temporal_baseline_days),
+                        );
+                        for w in &bqc.report.warnings {
+                            warnings.push(w.clone());
+                        }
+                        evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
+                        if warnings.iter().any(|w| {
+                            w == "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED"
+                                || w == "PARTIAL_DEM_COVERAGE"
+                        }) {
+                            StageQcStatus::Warn
+                        } else {
+                            StageQcStatus::Pass
+                        }
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                "l2_local_coreg_ifg" => {
+                    if let Some(ref bqc) = latest_burst_qc {
+                        metrics.insert(s("mean_coherence"), json_f64(bqc.report.mean_coherence));
+                        metrics
+                            .insert(s("median_coherence"), json_f64(bqc.report.median_coherence));
+                        metrics.insert(s("p90_coherence"), json_f64(bqc.report.p90_coherence));
+                        metrics.insert(
+                            s("valid_pixel_ratio"),
+                            json_f64(bqc.report.valid_pixel_ratio),
+                        );
+                        metrics.insert(s("perp_baseline_m"), json_f64(bqc.report.perp_baseline_m));
+                        metrics.insert(
+                            s("temporal_baseline_days"),
+                            json_f64(bqc.report.temporal_baseline_days),
+                        );
+                        metrics.insert(
+                            s("parallel_baseline_m"),
+                            json_f64(bqc.report.parallel_baseline_m),
+                        );
+                        metrics.insert(s("dem_source"), json_str(&bqc.report.dem_source));
+                        metrics.insert(
+                            s("dem_coverage_ratio"),
+                            json_f64(bqc.report.dem_coverage_ratio),
+                        );
+                        metrics.insert(
+                            s("mean_range_offset_px"),
+                            json_f64(bqc.report.mean_range_offset_px),
+                        );
+                        metrics.insert(
+                            s("mean_azimuth_offset_px"),
+                            json_f64(bqc.report.mean_azimuth_offset_px),
+                        );
+                        metrics.insert(
+                            s("coreg_lut_max_residual_px"),
+                            json_f64(bqc.report.coreg_lut_max_residual_px),
+                        );
+                        metrics.insert(s("multilook"), serde_json::json!(bqc.report.multilook));
+                        metrics.insert(
+                            s("output_shape"),
+                            serde_json::json!(bqc.report.output_shape),
+                        );
+                        metrics.insert(
+                            s("radar_wavelength_m"),
+                            json_f64(bqc.report.radar_wavelength_m),
+                        );
+                        if let Some(ref wp_url) = bqc.wrapped_phase_preview_data_url {
+                            metrics.insert(s("wrapped_phase_preview_data_url"), json_str(wp_url));
+                        }
+                        if let Some(ref coh_url) = bqc.coherence_preview_data_url {
+                            metrics.insert(s("coherence_preview_data_url"), json_str(coh_url));
+                        }
+                        for w in &bqc.report.warnings {
+                            warnings.push(w.clone());
+                        }
+                        evidence_paths.push(bqc.qc_path.to_string_lossy().into_owned());
+                        duration_ms = Some(bqc.report.total_elapsed_ms);
+                        if !warnings.is_empty() || bqc.report.mean_coherence < 0.35 {
+                            StageQcStatus::Warn
+                        } else {
+                            StageQcStatus::Pass
+                        }
+                    } else {
+                        StageQcStatus::Pending
+                    }
+                }
+                _ => StageQcStatus::Pending,
+            };
+            reports.push(StageQcReport {
+                node_id: node.node_id.clone(),
+                layer: node.layer,
+                status,
                 stale_due_to_override: false,
                 metrics,
                 warnings,
@@ -2199,6 +2486,7 @@ pub fn create_project(
         active_l2_engine,
         linked_manifest_id,
         linked_mintpy_workspace_dir,
+        local_burst_inputs: None,
         aoi_summary: req.aoi_summary.clone(),
         param_overrides: BTreeMap::new(),
         runs: Vec::new(),
@@ -2308,6 +2596,41 @@ pub fn update_project_recipe(
         if let Some(ref maybe_ws) = req.linked_mintpy_workspace_dir {
             manifest.linked_mintpy_workspace_dir =
                 validate_optional_abs_dir("linked_mintpy_workspace_dir", maybe_ws.as_deref())?;
+        }
+        if let Some(ref maybe_burst) = req.local_burst_inputs {
+            manifest.local_burst_inputs = match maybe_burst {
+                None => None,
+                Some(inp) => Some(LocalBurstPairInputs {
+                    master_tiff: validate_optional_path_str(
+                        "local_burst_inputs.master_tiff",
+                        inp.master_tiff.as_deref(),
+                    )?,
+                    master_xml: validate_optional_path_str(
+                        "local_burst_inputs.master_xml",
+                        inp.master_xml.as_deref(),
+                    )?,
+                    secondary_tiff: validate_optional_path_str(
+                        "local_burst_inputs.secondary_tiff",
+                        inp.secondary_tiff.as_deref(),
+                    )?,
+                    secondary_xml: validate_optional_path_str(
+                        "local_burst_inputs.secondary_xml",
+                        inp.secondary_xml.as_deref(),
+                    )?,
+                    dem_path: validate_optional_path_str(
+                        "local_burst_inputs.dem_path",
+                        inp.dem_path.as_deref(),
+                    )?,
+                    master_eof: validate_optional_path_str(
+                        "local_burst_inputs.master_eof",
+                        inp.master_eof.as_deref(),
+                    )?,
+                    secondary_eof: validate_optional_path_str(
+                        "local_burst_inputs.secondary_eof",
+                        inp.secondary_eof.as_deref(),
+                    )?,
+                }),
+            };
         }
         if let Some(ref maybe_aoi) = req.aoi_summary {
             manifest.aoi_summary = maybe_aoi.clone();
@@ -2745,9 +3068,44 @@ mod tests {
         assert_eq!(sop1.default_l2_engine, InsarL2EngineKind::RustLocal);
         assert_eq!(
             sop1.engine_support_state,
-            InsarEngineSupportState::PlannedL2
+            InsarEngineSupportState::Executable
         );
         assert_eq!(sop1.nodes.len(), 5);
+        let sop1_unwrap = sop1
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "l2_local_unwrap")
+            .unwrap();
+        assert_eq!(
+            sop1_unwrap.default_params.get("engine_support_state"),
+            Some(&json_str("planned_l2"))
+        );
+        let sop1_geocode = sop1
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "l3_dinsar_geocode_qc")
+            .unwrap();
+        assert_eq!(
+            sop1_geocode.default_params.get("engine_support_state"),
+            Some(&json_str("planned_l2"))
+        );
+        let sop1_coreg = sop1
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "l2_local_coreg_ifg")
+            .unwrap();
+        assert_eq!(
+            sop1_coreg.default_params.get("multilook_range"),
+            Some(&serde_json::json!(10))
+        );
+        assert_eq!(
+            sop1_coreg.default_params.get("multilook_azimuth"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(
+            sop1_coreg.default_params.get("write_rslc"),
+            Some(&json_bool(true))
+        );
 
         let sop2 = recipes
             .iter()
@@ -3127,10 +3485,16 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(insp
+        let qc_map: BTreeMap<_, _> = insp
             .qc_reports
             .iter()
-            .all(|r| r.status == StageQcStatus::Planned));
+            .map(|r| (r.node_id.as_str(), r.status))
+            .collect();
+        assert_eq!(qc_map["l1_rslc_select"], StageQcStatus::Pending);
+        assert_eq!(qc_map["l1_dem_orbit"], StageQcStatus::Pending);
+        assert_eq!(qc_map["l2_local_coreg_ifg"], StageQcStatus::Pending);
+        assert_eq!(qc_map["l2_local_unwrap"], StageQcStatus::Planned);
+        assert_eq!(qc_map["l3_dinsar_geocode_qc"], StageQcStatus::Planned);
 
         let updated = record_project_run(
             &state,
@@ -3643,6 +4007,7 @@ mod tests {
                 param_overrides: None,
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -3664,6 +4029,7 @@ mod tests {
                 param_overrides: None,
                 linked_manifest_id: None,
                 linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
                 aoi_summary: None,
             },
         )
@@ -3823,5 +4189,182 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved.runs[0].metrics.pair_count, Some(3));
+    }
+
+    #[test]
+    fn sop01_aggregates_burst_ifg_qc_and_safe_png_previews_with_honest_planned_downstream() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Tibet Burst".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        // Before binding inputs or running: 3 executable nodes Pending, 2 downstream Planned.
+        let insp_empty = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let map0: BTreeMap<_, _> = insp_empty
+            .qc_reports
+            .iter()
+            .map(|r| (r.node_id.as_str(), r.status))
+            .collect();
+        assert_eq!(map0["l1_rslc_select"], StageQcStatus::Pending);
+        assert_eq!(map0["l1_dem_orbit"], StageQcStatus::Pending);
+        assert_eq!(map0["l2_local_coreg_ifg"], StageQcStatus::Pending);
+        assert_eq!(map0["l2_local_unwrap"], StageQcStatus::Planned);
+        assert_eq!(map0["l3_dinsar_geocode_qc"], StageQcStatus::Planned);
+
+        // Seed a valid burst_ifg_qc.json + minimal PNG previews inside 03_Ifg_Stacks/.
+        let pair_dir = proj_root
+            .join("03_Ifg_Stacks")
+            .join("20261019_20261031_IW1_305203_VV");
+        fs::create_dir_all(&pair_dir).unwrap();
+        let minimal_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(pair_dir.join("wrapped_phase_preview.png"), minimal_png).unwrap();
+        fs::write(pair_dir.join("coherence_preview.png"), minimal_png).unwrap();
+        let qc = serde_json::json!({
+            "schema_version": 1,
+            "master_burst_id": "M_305203",
+            "secondary_burst_id": "S_305203",
+            "platform": "S1D",
+            "subswath": "IW1",
+            "polarization": "VV",
+            "pass_direction": "Ascending",
+            "master_date": "20261019",
+            "secondary_date": "20261031",
+            "radar_wavelength_m": 0.05546576,
+            "multilook": [10, 2],
+            "coherence_window": [10, 2],
+            "output_shape": [746, 2131],
+            "footprint_wgs84_bbox": [91.1, 33.4, 92.1, 33.8],
+            "temporal_baseline_days": 12.0,
+            "perp_baseline_m": -31.47,
+            "parallel_baseline_m": -1.72,
+            "master_orbit_source": "xml_annotation",
+            "secondary_orbit_source": "xml_annotation",
+            "dem_source": "external_geotiff",
+            "dem_coverage_ratio": 0.0672,
+            "mean_range_offset_px": 0.74,
+            "mean_azimuth_offset_px": 0.07,
+            "coreg_lut_max_residual_px": 3.7e-7,
+            "warnings": ["PARTIAL_DEM_COVERAGE"],
+            "valid_pixel_ratio": 0.9182,
+            "mean_coherence": 0.5301,
+            "median_coherence": 0.5514,
+            "p90_coherence": 0.7838,
+            "elapsed_ms_by_stage": {},
+            "total_elapsed_ms": 7777,
+            "artifacts": []
+        });
+        fs::write(pair_dir.join("burst_ifg_qc.json"), qc.to_string()).unwrap();
+
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let qc_map: BTreeMap<_, _> = insp
+            .qc_reports
+            .iter()
+            .map(|r| (r.node_id.as_str(), r))
+            .collect();
+        assert_eq!(qc_map["l1_rslc_select"].status, StageQcStatus::Pass);
+        assert_eq!(qc_map["l1_dem_orbit"].status, StageQcStatus::Warn);
+        assert_eq!(qc_map["l2_local_coreg_ifg"].status, StageQcStatus::Warn);
+        assert_eq!(qc_map["l2_local_unwrap"].status, StageQcStatus::Planned);
+        assert_eq!(
+            qc_map["l3_dinsar_geocode_qc"].status,
+            StageQcStatus::Planned
+        );
+        assert_eq!(qc_map["l2_local_coreg_ifg"].duration_ms, Some(7777));
+        let wp_url = qc_map["l2_local_coreg_ifg"]
+            .metrics
+            .get("wrapped_phase_preview_data_url")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(wp_url.starts_with("data:image/png;base64,"));
+        let coh_url = qc_map["l2_local_coreg_ifg"]
+            .metrics
+            .get("coherence_preview_data_url")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(coh_url.starts_with("data:image/png;base64,"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sop01_burst_qc_scanner_rejects_symlinked_qc_json() {
+        use std::os::unix::fs::symlink;
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Symlink QC".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let outside = _tmp.path().join("outside_qc.json");
+        fs::write(&outside, b"{}").unwrap();
+        let pair_dir = proj_root.join("03_Ifg_Stacks").join("sym_pair");
+        fs::create_dir_all(&pair_dir).unwrap();
+        symlink(&outside, pair_dir.join("burst_ifg_qc.json")).unwrap();
+
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let coreg = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_coreg_ifg")
+            .unwrap();
+        assert_eq!(coreg.status, StageQcStatus::Pending);
     }
 }

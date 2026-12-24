@@ -3,6 +3,7 @@ import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { SpSelect, type SpSelectOption } from "@/components/ui/SpSelect";
 import type {
+  InsarEngineSupportState,
   InsarL2EngineKind,
   InsarProjectIndexEntry,
   InsarSopRecipe,
@@ -24,6 +25,7 @@ export interface InsarWorkbenchTopbarProps {
   activeRecipeId: InsarSopRecipeId | null;
   onSelectRecipe: (recipeId: InsarSopRecipeId) => void;
   activeL2Engine: InsarL2EngineKind | null;
+  activeRecipeEngineState?: InsarEngineSupportState | null;
   viewMode: InsarWorkbenchViewMode;
   onChangeViewMode: (mode: InsarWorkbenchViewMode) => void;
   earthdataReady: boolean;
@@ -58,6 +60,7 @@ export function InsarWorkbenchTopbar({
   activeRecipeId,
   onSelectRecipe,
   activeL2Engine,
+  activeRecipeEngineState = null,
   viewMode,
   onChangeViewMode,
   earthdataReady,
@@ -89,7 +92,9 @@ export function InsarWorkbenchTopbar({
     label: t(recipe.label_key as MessageKey),
   }));
 
-  const isPlanned = activeL2Engine === "rust_local";
+  const isPlanned =
+    activeRecipeEngineState === "planned_l2" ||
+    (activeL2Engine === "rust_local" && activeRecipeId !== "sop_01_local_dinsar");
 
   return (
     <header
@@ -152,6 +157,15 @@ export function InsarWorkbenchTopbar({
           <span
             data-testid="insar-l2-engine-pill"
             data-planned={isPlanned ? "true" : "false"}
+            aria-label={
+              activeL2Engine === "rust_local"
+                ? t(
+                    isPlanned
+                      ? "panels.insarWorkbench.burstEnginePlannedAria"
+                      : "panels.insarWorkbench.burstEngineExecutableAria",
+                  )
+                : t(l2EngineLabelKey(activeL2Engine))
+            }
             className={cn(
               "hidden md:inline-flex h-6 items-center rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0",
               isPlanned

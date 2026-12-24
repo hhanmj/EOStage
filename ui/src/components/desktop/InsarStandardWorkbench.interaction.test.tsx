@@ -27,11 +27,11 @@ const BUILTIN_RECIPES: InsarSopRecipe[] = [
     label_key: "panels.insarSop.sop01Label",
     description_key: "panels.insarSop.sop01Desc",
     default_l2_engine: "rust_local",
-    engine_support_state: "planned_l2",
+    engine_support_state: "executable",
     allowed_l2_engines: [
       {
         engine: "rust_local",
-        support_state: "planned_l2",
+        support_state: "executable",
         label_key: "panels.insarSop.engineRustLocal",
       },
     ],
@@ -47,13 +47,47 @@ const BUILTIN_RECIPES: InsarSopRecipe[] = [
         affected_param_keys: [],
       },
       {
+        node_id: "l1_dem_orbit",
+        layer: "L1",
+        order: 20,
+        label_key: "panels.insarPipeline.nodeDemOrbit",
+        locked_params: [],
+        default_params: {},
+        upstream_node_ids: ["l1_rslc_select"],
+        affected_param_keys: [],
+      },
+      {
         node_id: "l2_local_coreg_ifg",
         layer: "L2",
         order: 30,
         label_key: "panels.insarPipeline.nodeLocalCoregIfg",
+        locked_params: [],
+        default_params: {
+          multilook_range: 10,
+          multilook_azimuth: 2,
+          write_rslc: true,
+        },
+        upstream_node_ids: ["l1_dem_orbit"],
+        affected_param_keys: ["multilook_range", "multilook_azimuth", "write_rslc"],
+      },
+      {
+        node_id: "l2_local_unwrap",
+        layer: "L2",
+        order: 40,
+        label_key: "panels.insarPipeline.nodeLocalUnwrap",
         locked_params: ["engine_support_state"],
         default_params: { engine_support_state: "planned_l2" },
-        upstream_node_ids: ["l1_rslc_select"],
+        upstream_node_ids: ["l2_local_coreg_ifg"],
+        affected_param_keys: [],
+      },
+      {
+        node_id: "l3_dinsar_geocode_qc",
+        layer: "L3",
+        order: 50,
+        label_key: "panels.insarPipeline.nodeDinsarGeocodeQc",
+        locked_params: ["engine_support_state"],
+        default_params: { engine_support_state: "planned_l2" },
+        upstream_node_ids: ["l2_local_unwrap"],
         affected_param_keys: [],
       },
     ],
@@ -318,12 +352,19 @@ function createInMemoryProjectAdapter() {
     }
     Object.assign(effectiveParams, manifest.param_overrides);
 
+    const isSop01 = manifest.active_recipe_id === "sop_01_local_dinsar";
     const isPlanned =
-      manifest.active_l2_engine === "rust_local" ||
-      recipe.engine_support_state === "planned_l2";
+      !isSop01 &&
+      (manifest.active_l2_engine === "rust_local" ||
+        recipe.engine_support_state === "planned_l2");
     const qcReports: StageQcReport[] = recipe.nodes.map((node) => {
+      const isNodePlanned =
+        isPlanned ||
+        (isSop01 &&
+          (node.node_id === "l2_local_unwrap" || node.node_id === "l3_dinsar_geocode_qc"));
       const hasOverrideMismatch =
-        !isPlanned &&
+        !isNodePlanned &&
+        !isSop01 &&
         node.affected_param_keys.some(
           (k) =>
             Object.prototype.hasOwnProperty.call(manifest.param_overrides, k) &&
@@ -332,9 +373,11 @@ function createInMemoryProjectAdapter() {
       return {
         node_id: node.node_id,
         layer: node.layer,
-        status: isPlanned
+        status: isNodePlanned
           ? "planned"
-          : node.node_id === "load_data"
+          : isSop01
+            ? "pending"
+            : node.node_id === "load_data"
             ? "cached"
             : node.node_id === "modify_network"
               ? "cached"
@@ -650,7 +693,7 @@ test("Switching SOP to SOP-01 or L2 engine to rust_local shows honest Planned st
     );
   });
 
-  // Switch recipe to SOP-01 Local DInSAR
+  // Switch recipe to SOP-01 Local DInSAR: 3 executable nodes + 2 dashed planned downstream nodes.
   fireEvent.click(view.getByTestId("insar-sop-select"));
   const sop1Option = await waitFor(() =>
     view.getByRole("option", { name: /SOP-01/ }),
@@ -658,7 +701,19 @@ test("Switching SOP to SOP-01 or L2 engine to rust_local shows honest Planned st
   fireEvent.click(sop1Option);
   await waitFor(() => {
     assert.equal(
+      view.getByTestId("insar-l2-engine-pill").getAttribute("data-planned"),
+      "false",
+    );
+    assert.equal(
       view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg").getAttribute("data-status"),
+      "pending",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l2_local_unwrap").getAttribute("data-status"),
+      "planned",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc").getAttribute("data-status"),
       "planned",
     );
     assert.equal(
@@ -1530,7 +1585,10 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       active_recipe_id: activeRecipeId,
       active_l2_engine: activeEngine,
     };
-    const isPlanned = activeEngine === "rust_local" || recipe.engine_support_state === "planned_l2";
+    const isSop01 = activeRecipeId === "sop_01_local_dinsar";
+    const isPlanned =
+      !isSop01 &&
+      (activeEngine === "rust_local" || recipe.engine_support_state === "planned_l2");
     return {
       manifest,
       recipe,
@@ -1545,7 +1603,14 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       qc_reports: recipe.nodes.map((node) => ({
         node_id: node.node_id,
         layer: node.layer,
-        status: isPlanned ? "planned" : "pass",
+        status:
+          isPlanned ||
+          (isSop01 &&
+            (node.node_id === "l2_local_unwrap" || node.node_id === "l3_dinsar_geocode_qc"))
+            ? "planned"
+            : isSop01
+              ? "pending"
+              : "pass",
         stale_due_to_override: false,
         metrics: node.node_id === "post_process" ? { verdict_id: longVerdictId } : {},
         warnings: [],
@@ -1695,9 +1760,9 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       assert.ok(dd?.textContent?.includes("…"));
     });
 
-    // [P1 #5] Switching to SOP-01 (Planned L2) hides stale MintPy quality card, velocity preview, and stale logs.
+    // [P1 #5] Switching to SOP-02 (Planned L2) hides stale MintPy quality card, velocity preview, and stale logs.
     fireEvent.click(view.getByTestId("insar-sop-select"));
-    fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-01/ })));
+    fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-02/ })));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-viewport-planned-l2") !== null);
       assert.equal(view.queryByTestId("insar-mode-quality-card"), null);
@@ -1705,8 +1770,10 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
       assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("0 行"));
       assert.ok(view.getByTestId("insar-log-drawer").textContent?.includes("本地 L2 引擎尚未运行"));
     });
-    // [Shot 3 fix] On l2_local_coreg_ifg Params tab, raw engine_support_state must NOT appear.
-    fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+    // [Shot 3 fix] On SOP-01 l2_local_unwrap (PlannedL2) Params tab, raw engine_support_state must NOT appear.
+    fireEvent.click(view.getByTestId("insar-sop-select"));
+    fireEvent.click(await waitFor(() => view.getByRole("option", { name: /SOP-01/ })));
+    fireEvent.click(await waitFor(() => view.getByTestId("insar-pipeline-node-l2_local_unwrap")));
     fireEvent.click(view.getByTestId("insar-inspector-tab-params"));
     await waitFor(() => {
       const paramsPanel = view.getByTestId("insar-inspector-params-panel").textContent ?? "";
@@ -1724,4 +1791,245 @@ test("Desktop audit fixes: fallback SOP list on zero projects, QC dedup + veloci
   } finally {
     Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
   }
+});
+
+test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previews, and rejects non-PNG URLs", async () => {
+  setCurrentLocale("zh-CN");
+  const SAFE_PHASE_PNG =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const SAFE_COH_PNG =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+  const sop1Recipe = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  let manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_burst_01",
+    name: "Plateau Burst",
+    root_dir: "/tmp/plateau-burst",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T00:00:00Z",
+    active_recipe_id: "sop_01_local_dinsar",
+    active_l2_engine: "rust_local",
+    local_burst_inputs: null,
+    param_overrides: {},
+    runs: [],
+  };
+  let hasRun = false;
+  let capturedRunReq: Record<string, unknown> | null = null;
+  let injectUnsafeUrl = false;
+
+  const makeInspection = (): InsarProjectInspection => ({
+    manifest,
+    recipe: sop1Recipe,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-23T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop1Recipe.nodes.map((n): StageQcReport => {
+      if (n.node_id === "l2_local_unwrap" || n.node_id === "l3_dinsar_geocode_qc") {
+        return {
+          node_id: n.node_id,
+          layer: n.layer,
+          status: "planned",
+          stale_due_to_override: false,
+          metrics: {},
+          warnings: [],
+          evidence_paths: [],
+        };
+      }
+      if (!hasRun) {
+        return {
+          node_id: n.node_id,
+          layer: n.layer,
+          status: "pending",
+          stale_due_to_override: false,
+          metrics: {},
+          warnings: [],
+          evidence_paths: [],
+        };
+      }
+      return {
+        node_id: n.node_id,
+        layer: n.layer,
+        status: n.node_id === "l1_rslc_select" ? "pass" : "warn",
+        stale_due_to_override: false,
+        metrics:
+          n.node_id === "l2_local_coreg_ifg"
+            ? {
+                mean_coherence: 0.5301,
+                median_coherence: 0.5514,
+                p90_coherence: 0.7838,
+                perp_baseline_m: -31.47,
+                temporal_baseline_days: 12.0,
+                valid_pixel_ratio: 0.9182,
+                wrapped_phase_preview_data_url: injectUnsafeUrl
+                  ? "https://evil.example/phase.png"
+                  : SAFE_PHASE_PNG,
+                coherence_preview_data_url: injectUnsafeUrl
+                  ? "file:///tmp/evil.png"
+                  : SAFE_COH_PNG,
+              }
+            : {},
+        warnings: n.node_id === "l2_local_coreg_ifg" ? ["PARTIAL_DEM_COVERAGE"] : [],
+        evidence_paths: [],
+      };
+    }),
+    effective_params: {
+      multilook_range: 10,
+      multilook_azimuth: 2,
+      write_rslc: true,
+      ...manifest.param_overrides,
+    },
+  });
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async () => manifest,
+    inspectProject: async () => makeInspection(),
+    updateRecipe: async (req) => {
+      if (req.local_burst_inputs !== undefined) {
+        manifest = { ...manifest, local_burst_inputs: req.local_burst_inputs };
+      }
+      if (req.param_overrides !== undefined) {
+        manifest = { ...manifest, param_overrides: req.param_overrides };
+      }
+      return makeInspection();
+    },
+    runLocalBurstIfg: async (req) => {
+      capturedRunReq = req as unknown as Record<string, unknown>;
+      hasRun = true;
+      return {
+        output_dir: `${manifest.root_dir}/03_Ifg_Stacks/pair`,
+        rslc_dir: `${manifest.root_dir}/02_RSLC_Pool/rslc`,
+        qc_report: {
+          schema_version: 1,
+          master_burst_id: "M",
+          secondary_burst_id: "S",
+          platform: "S1D",
+          subswath: "IW1",
+          polarization: "VV",
+          pass_direction: "Ascending",
+          master_date: "20261019",
+          secondary_date: "20261031",
+          radar_wavelength_m: 0.05546576,
+          multilook: [10, 2],
+          coherence_window: [10, 2],
+          output_shape: [746, 2131],
+          footprint_wgs84_bbox: [91.1, 33.4, 92.1, 33.8],
+          temporal_baseline_days: 12.0,
+          perp_baseline_m: -31.47,
+          parallel_baseline_m: -1.72,
+          master_orbit_source: "xml_annotation",
+          secondary_orbit_source: "xml_annotation",
+          dem_source: "external_geotiff",
+          dem_coverage_ratio: 0.0672,
+          mean_range_offset_px: 0.74,
+          mean_azimuth_offset_px: 0.07,
+          coreg_lut_max_residual_px: 3.7e-7,
+          warnings: ["PARTIAL_DEM_COVERAGE"],
+          valid_pixel_ratio: 0.9182,
+          mean_coherence: 0.5301,
+          median_coherence: 0.5514,
+          p90_coherence: 0.7838,
+          total_elapsed_ms: 7777,
+        },
+        wrapped_phase_preview_data_url: SAFE_PHASE_PNG,
+        coherence_preview_data_url: SAFE_COH_PNG,
+      };
+    },
+  });
+
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      initialViewMode: "workbench",
+    }),
+  );
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-l2-engine-pill").getAttribute("data-planned"), "false");
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l1_rslc_select").getAttribute("data-status"),
+      "pending",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l1_dem_orbit").getAttribute("data-status"),
+      "pending",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg").getAttribute("data-status"),
+      "pending",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l2_local_unwrap").getAttribute("data-status"),
+      "planned",
+    );
+    assert.equal(
+      view.getByTestId("insar-pipeline-node-l3_dinsar_geocode_qc").getAttribute("data-status"),
+      "planned",
+    );
+  });
+
+  // Bind burst files on l1_rslc_select and save.
+  fireEvent.change(view.getByTestId("insar-burst-input-master_tiff"), {
+    target: { value: "/mock/master/3.tiff" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-master_xml"), {
+    target: { value: "/mock/master/3.xml" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-secondary_tiff"), {
+    target: { value: "/mock/secondary/3.tiff" },
+  });
+  fireEvent.change(view.getByTestId("insar-burst-input-secondary_xml"), {
+    target: { value: "/mock/secondary/3.xml" },
+  });
+  fireEvent.click(view.getByTestId("insar-burst-save-inputs-btn"));
+
+  // Switch to l2_local_coreg_ifg and run.
+  await waitFor(() => {
+    assert.equal(view.getByTestId("insar-pipeline-quick-run-btn").hasAttribute("disabled"), false);
+  });
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+  fireEvent.click(await waitFor(() => view.getByTestId("insar-burst-run-btn")));
+
+  await waitFor(() => {
+    assert.ok(capturedRunReq !== null);
+    assert.equal(capturedRunReq?.multilook_range, 10);
+    assert.equal(capturedRunReq?.multilook_azimuth, 2);
+    assert.equal(capturedRunReq?.write_rslc, true);
+    assert.equal(capturedRunReq?.master_tiff, "/mock/master/3.tiff");
+    assert.equal(view.getByTestId("insar-burst-metric-mean-coh").textContent, "0.530");
+    assert.equal(
+      view.getByTestId("insar-burst-preview-img").getAttribute("src"),
+      SAFE_PHASE_PNG,
+    );
+  });
+
+  // Segmented toggle switches to coherence preview PNG.
+  fireEvent.click(view.getByTestId("insar-burst-preview-coh-btn"));
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("insar-burst-preview-img").getAttribute("src"),
+      SAFE_COH_PNG,
+    );
+  });
+
+  // Verify non-data:image/png;base64 URLs are strictly rejected.
+  injectUnsafeUrl = true;
+  fireEvent.click(view.getByTestId("insar-burst-run-btn"));
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("insar-burst-preview-img"), null);
+  });
 });

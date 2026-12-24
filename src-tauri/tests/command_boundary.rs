@@ -305,3 +305,23 @@ fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity(
     assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
     assert!(hooks.contains("!macroend"));
 }
+
+#[test]
+fn local_burst_l2_commands_are_typed_async_registered_and_spawn_blocking() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    for command in [
+        "insar_preflight_local_burst_ifg",
+        "insar_run_local_burst_ifg",
+    ] {
+        let function_start = commands
+            .find(&format!("pub async fn {command}"))
+            .unwrap_or_else(|| panic!("{command} is async"));
+        let body = &commands[function_start..];
+        let next_command = body.find("#[tauri::command]").unwrap_or(body.len());
+        let body = &body[..next_command];
+        assert!(body.contains("validate_application_window(&window)?"));
+        assert!(body.contains("tauri::async_runtime::spawn_blocking("));
+        assert!(shell.contains(&format!("commands::{command}")));
+    }
+}

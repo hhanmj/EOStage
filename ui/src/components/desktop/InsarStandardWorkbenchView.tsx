@@ -8,10 +8,13 @@ import {
   computePipelineNodeStaleSet,
   createInsarProject,
   hasInsarProjectTestAdapterForTests,
+  insarPreflightLocalBurstIfg,
+  insarRunLocalBurstIfg,
   inspectInsarProject,
   listInsarProjects,
   openInsarProject,
   openInsarProjectDir,
+  subscribeLocalBurstProgress,
   updateInsarProjectRecipe,
   type InsarAssetNode,
   type InsarL2EngineKind,
@@ -19,6 +22,8 @@ import {
   type InsarProjectIndexEntry,
   type InsarProjectInspection,
   type InsarSopRecipeId,
+  type LocalBurstPairInputs,
+  type LocalBurstPreflightResponse,
 } from "@/shell/api/insarProject";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
@@ -158,6 +163,12 @@ export function InsarStandardWorkbenchView({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [createProjectError, setCreateProjectError] = useState<string | null>(null);
+  const [burstPreflightBusy, setBurstPreflightBusy] = useState(false);
+  const [burstPreflightResult, setBurstPreflightResult] =
+    useState<LocalBurstPreflightResponse | null>(null);
+  const [burstPreflightError, setBurstPreflightError] = useState<string | null>(null);
+  const [burstRunning, setBurstRunning] = useState(false);
+  const [burstLogs, setBurstLogs] = useState<string[]>([]);
   const lastHydratedKeyRef = useRef<string | null>(null);
 
   const canCallProjectApi = isTauriDesktopHost() || hasInsarProjectTestAdapterForTests();
@@ -451,6 +462,134 @@ export function InsarStandardWorkbenchView({
     });
   }, []);
 
+  // Listen for live progress events from local pure-Rust single-burst D-InSAR runs.
+  useEffect(() => {
+    if (!isTauriDesktopHost()) return;
+    let unlisten: (() => void) | undefined;
+    void subscribeLocalBurstProgress((p) => {
+      const line = `[${p.progress_pct.toFixed(0)}%] ${p.stage}: ${p.message}`;
+      setBurstLogs((prev) => [...prev.slice(-199), line]);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const handleUpdateLocalBurstInputs = useCallback(
+    async (inputs: LocalBurstPairInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          local_burst_inputs: inputs,
+        });
+        applyInspection(next);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, t],
+  );
+
+  const handlePreflightLocalBurst = useCallback(
+    async (inputs: LocalBurstPairInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      if (
+        !inputs.master_tiff?.trim() ||
+        !inputs.master_xml?.trim() ||
+        !inputs.secondary_tiff?.trim() ||
+        !inputs.secondary_xml?.trim()
+      ) {
+        return;
+      }
+      setBurstPreflightBusy(true);
+      setBurstPreflightError(null);
+      setBurstPreflightResult(null);
+      try {
+        const resp = await insarPreflightLocalBurstIfg({
+          project_id: inspection.manifest.project_id,
+          master_tiff: inputs.master_tiff.trim(),
+          master_xml: inputs.master_xml.trim(),
+          secondary_tiff: inputs.secondary_tiff.trim(),
+          secondary_xml: inputs.secondary_xml.trim(),
+          dem_path: inputs.dem_path?.trim() || null,
+          master_eof: inputs.master_eof?.trim() || null,
+          secondary_eof: inputs.secondary_eof?.trim() || null,
+          multilook_range: Number(inspection.effective_params.multilook_range ?? 10),
+          multilook_azimuth: Number(inspection.effective_params.multilook_azimuth ?? 2),
+          write_rslc: Boolean(inspection.effective_params.write_rslc ?? true),
+        });
+        setBurstPreflightResult(resp);
+      } catch (err) {
+        setBurstPreflightError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBurstPreflightBusy(false);
+      }
+    },
+    [canCallProjectApi, inspection],
+  );
+
+  const handleRunLocalBurst = useCallback(
+    async (inputs: LocalBurstPairInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      if (
+        !inputs.master_tiff?.trim() ||
+        !inputs.master_xml?.trim() ||
+        !inputs.secondary_tiff?.trim() ||
+        !inputs.secondary_xml?.trim()
+      ) {
+        return;
+      }
+      setBurstRunning(true);
+      setBurstPreflightError(null);
+      setBurstLogs(["[0%] start: Starting local single-burst D-InSAR"]);
+      try {
+        // Persist inputs first so reloading project keeps them bound.
+        await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          local_burst_inputs: inputs,
+        });
+        const runResp = await insarRunLocalBurstIfg({
+          project_id: inspection.manifest.project_id,
+          master_tiff: inputs.master_tiff.trim(),
+          master_xml: inputs.master_xml.trim(),
+          secondary_tiff: inputs.secondary_tiff.trim(),
+          secondary_xml: inputs.secondary_xml.trim(),
+          dem_path: inputs.dem_path?.trim() || null,
+          master_eof: inputs.master_eof?.trim() || null,
+          secondary_eof: inputs.secondary_eof?.trim() || null,
+          multilook_range: Number(inspection.effective_params.multilook_range ?? 10),
+          multilook_azimuth: Number(inspection.effective_params.multilook_azimuth ?? 2),
+          write_rslc: Boolean(inspection.effective_params.write_rslc ?? true),
+          overwrite: true,
+        });
+        setBurstLogs((prev) => [
+          ...prev,
+          `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`,
+        ]);
+        const refreshed = await inspectInsarProject({
+          project_id: inspection.manifest.project_id,
+        });
+        applyInspection(refreshed);
+        setSelectedNodeId("l2_local_coreg_ifg");
+        setMobilePane("viewport");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setBurstPreflightError(msg);
+        setBurstLogs((prev) => [...prev, `[error] ${msg}`]);
+        emitTopToast({ tone: "danger", text: msg });
+      } finally {
+        setBurstRunning(false);
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection],
+  );
+
   const handleOpenDir = useCallback(
     (targetPath: string) => {
       if (!canCallProjectApi || !inspection) return;
@@ -512,27 +651,46 @@ export function InsarStandardWorkbenchView({
     }
   }, [handleSelectL2Engine, handleSelectRecipe, inspection]);
 
+  const isSop01Local = inspection?.manifest.active_recipe_id === "sop_01_local_dinsar";
+  const hasBoundBurstInputs = Boolean(
+    inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
+      inspection?.manifest.local_burst_inputs?.master_xml?.trim() &&
+      inspection?.manifest.local_burst_inputs?.secondary_tiff?.trim() &&
+      inspection?.manifest.local_burst_inputs?.secondary_xml?.trim(),
+  );
+
   const hasBoundSource = Boolean(
     inspection?.manifest.linked_manifest_id?.trim() ||
       inspection?.manifest.linked_mintpy_workspace_dir?.trim(),
   );
 
-  const canRunCurrentPipeline =
-    Boolean(inspection) &&
-    inspection?.manifest.active_l2_engine !== "rust_local" &&
-    inspection?.recipe.engine_support_state === "executable" &&
-    mintpyReady &&
-    hasBoundSource &&
-    pipelineState !== "running";
+  const canRunCurrentPipeline = isSop01Local
+    ? Boolean(inspection) && hasBoundBurstInputs && !burstRunning
+    : Boolean(inspection) &&
+      inspection?.manifest.active_l2_engine !== "rust_local" &&
+      inspection?.recipe.engine_support_state === "executable" &&
+      mintpyReady &&
+      hasBoundSource &&
+      pipelineState !== "running";
 
+  const selectedEngineOption = activeRecipe?.allowed_l2_engines.find(
+    (o) => o.engine === (inspection?.manifest.active_l2_engine ?? activeRecipe.default_l2_engine),
+  );
   const isPlannedEngine = Boolean(
-    inspection?.manifest.active_l2_engine === "rust_local" ||
-      activeRecipe?.engine_support_state === "planned_l2",
+    !isSop01Local &&
+      (selectedEngineOption?.support_state === "planned_l2" ||
+        inspection?.manifest.active_l2_engine === "rust_local" ||
+        activeRecipe?.engine_support_state === "planned_l2"),
   );
 
   const isCurrentNodePlanned = Boolean(
     activeNode && (isPlannedEngine || activeQcReport?.status === "planned"),
   );
+
+  const localBurstCoregQc = useMemo(() => {
+    if (!isSop01Local || !inspection) return null;
+    return inspection.qc_reports.find((r) => r.node_id === "l2_local_coreg_ifg") ?? null;
+  }, [inspection, isSop01Local]);
 
   const totalOverridesCount = Object.keys(inspection?.manifest.param_overrides ?? {}).length;
 
@@ -556,6 +714,9 @@ export function InsarStandardWorkbenchView({
         activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
         onSelectRecipe={(id) => void handleSelectRecipe(id)}
         activeL2Engine={inspection?.manifest.active_l2_engine ?? null}
+        activeRecipeEngineState={
+          selectedEngineOption?.support_state ?? activeRecipe?.engine_support_state ?? null
+        }
         viewMode="workbench"
         onChangeViewMode={(mode) => {
           if (mode === "classic_steps") onSwitchToClassicStep();
@@ -579,9 +740,14 @@ export function InsarStandardWorkbenchView({
         staleNodeIds={staleNodeIds}
         selectedNodeId={activeNode?.node_id ?? null}
         onSelectNode={(nid) => setSelectedNodeId(nid)}
-        runningPipeline={pipelineState === "running"}
+        runningPipeline={isSop01Local ? burstRunning : pipelineState === "running"}
         onRunPipeline={() => {
-          if (!inspection || !onRequestRunPipeline) return;
+          if (!inspection) return;
+          if (isSop01Local && inspection.manifest.local_burst_inputs) {
+            void handleRunLocalBurst(inspection.manifest.local_burst_inputs);
+            return;
+          }
+          if (!onRequestRunPipeline) return;
           onRequestRunPipeline(
             inspection.effective_params,
             inspection.manifest.linked_mintpy_workspace_dir ?? null,
@@ -691,6 +857,14 @@ export function InsarStandardWorkbenchView({
                 ? () => onRequestPrepareWorkspace(linkedStack.stack_id)
                 : undefined
             }
+            localBurstInputs={inspection?.manifest.local_burst_inputs ?? null}
+            onUpdateLocalBurstInputs={(inp) => void handleUpdateLocalBurstInputs(inp)}
+            onPreflightLocalBurst={handlePreflightLocalBurst}
+            localBurstPreflightResult={burstPreflightResult}
+            localBurstPreflightError={burstPreflightError}
+            localBurstPreflightBusy={burstPreflightBusy}
+            onRunLocalBurst={handleRunLocalBurst}
+            localBurstRunning={burstRunning}
           />
         </div>
 
@@ -702,6 +876,8 @@ export function InsarStandardWorkbenchView({
         >
           <InsarSyncedViewport
             activeNodeId={activeNode?.node_id ?? null}
+            activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
+            localBurstQcReport={localBurstCoregQc}
             isPlannedNode={isCurrentNodePlanned}
             onSwitchToHyp3Cloud={handleSwitchToHyp3Cloud}
             compareMode={compareMode}
@@ -717,10 +893,12 @@ export function InsarStandardWorkbenchView({
             resultMeta={resultMeta}
             overviewPreviewDataUrl={overviewPreviewDataUrl}
             overviewStats={overviewStats}
-            logs={isPlannedEngine ? [] : logsTail}
-            logsByStep={isPlannedEngine ? [] : logsByStep}
+            logs={isSop01Local ? burstLogs : isPlannedEngine ? [] : logsTail}
+            logsByStep={isSop01Local ? [] : isPlannedEngine ? [] : logsByStep}
             logEmptyLabel={
-              isPlannedEngine ? t("panels.insarWorkbench.plannedLogEmpty") : undefined
+              isPlannedEngine || (isSop01Local && burstLogs.length === 0)
+                ? t("panels.insarWorkbench.plannedLogEmpty")
+                : undefined
             }
             workspaceDir={isPlannedEngine ? null : workspaceDir}
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}

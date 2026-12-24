@@ -19,7 +19,11 @@ import type { Hyp3TrackedJob } from "@/shell/api/hyp3";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
-import type { InsarProjectRunEntry } from "@/shell/api/insarProject";
+import type {
+  InsarProjectRunEntry,
+  InsarSopRecipeId,
+  StageQcReport,
+} from "@/shell/api/insarProject";
 
 const STACK_LAYER_LABEL_KEYS: Record<StackLayerKey, MessageKey> = {
   unw_phase: "panels.hyp3.stackLayerUnwPhase",
@@ -48,6 +52,8 @@ export interface InsarViewportVelocityStats {
 
 export interface InsarSyncedViewportProps {
   activeNodeId: string | null;
+  activeRecipeId?: InsarSopRecipeId | null;
+  localBurstQcReport?: StageQcReport | null;
   isPlannedNode?: boolean;
   onSwitchToHyp3Cloud?: () => void;
   compareMode: boolean;
@@ -81,6 +87,8 @@ export interface InsarSyncedViewportProps {
  */
 export function InsarSyncedViewport({
   activeNodeId,
+  activeRecipeId = null,
+  localBurstQcReport = null,
   isPlannedNode = false,
   onSwitchToHyp3Cloud,
   compareMode,
@@ -106,6 +114,7 @@ export function InsarSyncedViewport({
 }: InsarSyncedViewportProps) {
   const { t } = useI18n();
   const [l1View, setL1View] = useState<"map" | "baseline">("map");
+  const [burstPreviewLayer, setBurstPreviewLayer] = useState<"phase" | "coherence">("phase");
 
   const effectiveWorkspace = linkedWorkspaceDir?.trim() || workspaceDir?.trim() || null;
   const latestRunWithPreview = [...runs]
@@ -168,6 +177,165 @@ export function InsarSyncedViewport({
           className="flex-1 min-h-0 flex flex-col overflow-hidden"
         >
           {jobsPanelNode}
+        </div>
+      );
+    }
+
+    if (activeRecipeId === "sop_01_local_dinsar") {
+      const m = localBurstQcReport?.metrics ?? {};
+      const wpRaw =
+        typeof m.wrapped_phase_preview_data_url === "string"
+          ? m.wrapped_phase_preview_data_url
+          : null;
+      const cohRaw =
+        typeof m.coherence_preview_data_url === "string"
+          ? m.coherence_preview_data_url
+          : null;
+      const wpSrc = isSafePngDataUrl(wpRaw) ? wpRaw!.trim() : null;
+      const cohSrc = isSafePngDataUrl(cohRaw) ? cohRaw!.trim() : null;
+      const hasBurstResult = Boolean(wpSrc || cohSrc || typeof m.mean_coherence === "number");
+      const activeSrc =
+        burstPreviewLayer === "coherence" ? (cohSrc ?? wpSrc) : (wpSrc ?? cohSrc);
+      const meanCoh = typeof m.mean_coherence === "number" ? m.mean_coherence : null;
+      const medianCoh = typeof m.median_coherence === "number" ? m.median_coherence : null;
+      const p90Coh = typeof m.p90_coherence === "number" ? m.p90_coherence : null;
+      const bperp = typeof m.perp_baseline_m === "number" ? m.perp_baseline_m : null;
+      const btemp = typeof m.temporal_baseline_days === "number" ? m.temporal_baseline_days : null;
+      const validRatio = typeof m.valid_pixel_ratio === "number" ? m.valid_pixel_ratio : null;
+      const warnings = localBurstQcReport?.warnings ?? [];
+
+      return (
+        <div
+          data-testid="insar-viewport-local-burst"
+          className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 pb-6 space-y-3 bg-sp-surface"
+        >
+          {hasBurstResult ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-divider pb-2">
+                <div
+                  role="tablist"
+                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="insar-burst-preview-phase-btn"
+                    aria-selected={burstPreviewLayer === "phase"}
+                    onClick={() => setBurstPreviewLayer("phase")}
+                    className={cn(
+                      "h-6 rounded-sp-sm px-2.5 cursor-pointer",
+                      burstPreviewLayer === "phase"
+                        ? "bg-sp-surface font-medium text-sp-text"
+                        : "text-sp-text-secondary hover:text-sp-text",
+                    )}
+                  >
+                    {t("panels.insarWorkbench.burstTabWrappedPhase")}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="insar-burst-preview-coh-btn"
+                    aria-selected={burstPreviewLayer === "coherence"}
+                    onClick={() => setBurstPreviewLayer("coherence")}
+                    className={cn(
+                      "h-6 rounded-sp-sm px-2.5 cursor-pointer",
+                      burstPreviewLayer === "coherence"
+                        ? "bg-sp-surface font-medium text-sp-text"
+                        : "text-sp-text-secondary hover:text-sp-text",
+                    )}
+                  >
+                    {t("panels.insarWorkbench.burstTabCoherence")}
+                  </button>
+                </div>
+              </div>
+
+              {activeSrc && (
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                  <img
+                    src={activeSrc}
+                    data-testid="insar-burst-preview-img"
+                    data-layer={burstPreviewLayer}
+                    alt={
+                      burstPreviewLayer === "coherence"
+                        ? t("panels.insarWorkbench.burstTabCoherence")
+                        : t("panels.insarWorkbench.burstTabWrappedPhase")
+                    }
+                    className="w-full max-h-[380px] object-contain rounded-sp-sm border border-sp-divider bg-sp-canvas"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                  <div className="text-sp-text-muted">
+                    {t("panels.insarWorkbench.burstMetricMeanCoh")}
+                  </div>
+                  <div
+                    data-testid="insar-burst-metric-mean-coh"
+                    className="font-mono font-semibold text-sp-text mt-0.5"
+                  >
+                    {formatStatNum(meanCoh, 3)}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                  <div className="text-sp-text-muted">
+                    {t("panels.insarWorkbench.burstMetricMedianP90Coh")}
+                  </div>
+                  <div className="font-mono font-semibold text-sp-text mt-0.5">
+                    {formatStatNum(medianCoh, 3)} / {formatStatNum(p90Coh, 3)}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                  <div className="text-sp-text-muted">
+                    {t("panels.insarWorkbench.burstMetricBaselines")}
+                  </div>
+                  <div className="font-mono font-semibold text-sp-text mt-0.5">
+                    {formatStatNum(bperp, 1)} m / {formatStatNum(btemp, 1)} d
+                  </div>
+                </div>
+                <div className="rounded-sp-sm bg-sp-card px-2.5 py-2 border border-sp-divider">
+                  <div className="text-sp-text-muted">
+                    {t("panels.insarWorkbench.burstMetricValidRatio")}
+                  </div>
+                  <div className="font-mono font-semibold text-sp-text mt-0.5">
+                    {validRatio !== null ? `${(validRatio * 100).toFixed(1)}%` : "—"}
+                  </div>
+                </div>
+              </div>
+
+              {warnings.length > 0 && (
+                <div className="space-y-1.5" data-testid="insar-burst-warnings">
+                  {warnings.map((w) => (
+                    <p
+                      key={w}
+                      className="rounded-sp-sm bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+                    >
+                      {w === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED"
+                        ? t("panels.insarWorkbench.burstWarningNoDem")
+                        : w === "PARTIAL_DEM_COVERAGE"
+                          ? t("panels.insarWorkbench.burstWarningPartialDem")
+                          : w}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <div
+              data-testid="insar-burst-ready-empty"
+              className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 p-8 text-center"
+            >
+              <div className="flex h-10 w-10 items-center justify-center rounded-sp-md border border-sp-line bg-sp-card text-sp-text-secondary">
+                <Layers className="h-5 w-5" strokeWidth={1.5} />
+              </div>
+              <h3 className="text-sm font-semibold text-sp-text">
+                {t("panels.insarWorkbench.burstReadyTitle")}
+              </h3>
+              <p className="text-xs text-sp-text-muted max-w-md leading-relaxed">
+                {t("panels.insarWorkbench.burstReadyHint")}
+              </p>
+            </div>
+          )}
         </div>
       );
     }
