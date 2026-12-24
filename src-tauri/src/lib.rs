@@ -3,6 +3,7 @@
 mod agent;
 mod app_info;
 mod app_update;
+pub mod app_update_trust;
 mod application;
 mod cli_console;
 mod commands;
@@ -23,6 +24,7 @@ mod local_gis_drop;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
+pub mod macos_self_update;
 pub mod mcp_client;
 mod oauth_login;
 pub mod pmtiles_writer;
@@ -1781,6 +1783,17 @@ impl Drop for MarkWarmupReadyOnDrop {
 }
 
 pub fn run() -> tauri::Result<()> {
+    let store_path = insar_application_service::resolve_existing_store_path();
+    #[cfg(target_os = "macos")]
+    {
+        let staging_parent = store_path
+            .parent()
+            .map(|dir| dir.join("macos-update-staging"));
+        let _ = macos_self_update::cleanup_stale_macos_update_artifacts_in(
+            staging_parent.as_deref(),
+            macos_self_update::STALE_ARTIFACT_MIN_AGE,
+        );
+    }
     let initial_native_gis = insar_gis::LazyNativeGisEngine::unavailable();
     let initial_observations = application::native_gis_capability_observations(&initial_native_gis);
     let warmup = StartupRuntimeWarmup::pending();
@@ -1790,7 +1803,7 @@ pub fn run() -> tauri::Result<()> {
             // Upgrading users keep their Store, credentials vault, settings,
             // custom skills and connectors under a legacy brand folder;
             // resolution must still find that data instead of starting empty.
-            insar_application_service::resolve_existing_store_path(),
+            store_path,
             initial_observations,
             initial_native_gis,
             warmup.clone(),

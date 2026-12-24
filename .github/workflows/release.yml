@@ -343,18 +343,32 @@ jobs:
             hdiutil detach "$MOUNT_DIR" -force
           }
 
+          TAR_NAME="EOStage_${VERSION}_aarch64.app.tar.gz"
+          TAR_PATH="dist-macos/${TAR_NAME}"
+          COPYFILE_DISABLE=1 tar -czf "$TAR_PATH" -C "$BUNDLE_DIR" "EOStage.app"
+          if ! tar -tzf "$TAR_PATH" | grep -qx "EOStage.app/Contents/Info.plist"; then
+            echo "Archive $TAR_PATH is missing EOStage.app/Contents/Info.plist" >&2
+            exit 1
+          fi
+          if tar -tzf "$TAR_PATH" | grep -q '/\._'; then
+            echo "Archive $TAR_PATH unexpectedly contains AppleDouble metadata files" >&2
+            exit 1
+          fi
+
           (
             cd dist-macos
-            shasum -a 256 "$DMG_NAME" > SHA256SUMS-macos.txt
+            shasum -a 256 "$TAR_NAME" "$DMG_NAME" > SHA256SUMS-macos.txt
             shasum -a 256 -c SHA256SUMS-macos.txt
           )
 
           {
             echo "EOSTAGE_MACOS_DMG=${DMG_PATH}"
+            echo "EOSTAGE_MACOS_APP_TAR_GZ=${TAR_PATH}"
             echo "EOSTAGE_MACOS_SHA256=dist-macos/SHA256SUMS-macos.txt"
           } >> "$GITHUB_ENV"
 
           echo "Installer: $DMG_PATH"
+          echo "Self-update archive: $TAR_PATH"
           cat dist-macos/SHA256SUMS-macos.txt
 
       - name: Upload macOS installer artifacts
@@ -363,6 +377,7 @@ jobs:
           name: eostage-macos-installer
           path: |
             ${{ env.EOSTAGE_MACOS_DMG }}
+            ${{ env.EOSTAGE_MACOS_APP_TAR_GZ }}
             ${{ env.EOSTAGE_MACOS_SHA256 }}
           if-no-files-found: error
           retention-days: 7
@@ -436,29 +451,40 @@ jobs:
 
           win_name = f"EOStage_{version}_x64-setup.exe"
           mac_name = f"EOStage_{version}_aarch64.dmg"
+          mac_tar_name = f"EOStage_{version}_aarch64.app.tar.gz"
 
           win_src = find_single(Path("raw-artifacts/windows"), win_name)
           win_sum_src = find_single(Path("raw-artifacts/windows"), "SHA256SUMS.txt")
           mac_src = find_single(Path("raw-artifacts/macos"), mac_name)
+          mac_tar_src = find_single(Path("raw-artifacts/macos"), mac_tar_name)
           mac_sum_src = find_single(Path("raw-artifacts/macos"), "SHA256SUMS-macos.txt")
 
           bundle_dir = Path("release-bundle")
           bundle_dir.mkdir(parents=True, exist_ok=True)
           win_dst = bundle_dir / win_name
           mac_dst = bundle_dir / mac_name
+          mac_tar_dst = bundle_dir / mac_tar_name
           shutil.copy2(win_src, win_dst)
           shutil.copy2(mac_src, mac_dst)
+          shutil.copy2(mac_tar_src, mac_tar_dst)
 
-          def verify_single_checksum_file(src_path: Path, expected_file: str, tmp_name: str) -> None:
+          def verify_checksum_file(src_path: Path, expected_files: list[str], tmp_name: str) -> None:
               raw = src_path.read_bytes()
               if raw.startswith(b"\xef\xbb\xbf"):
                   sys.exit(f"{src_path} must not contain UTF-8 BOM")
               if b"\r" in raw:
                   sys.exit(f"{src_path} must use LF line endings only")
               text = raw.decode("utf-8")
-              pattern = rf"^[0-9a-f]{{64}}  {re.escape(expected_file)}\n$"
-              if not re.fullmatch(pattern, text):
-                  sys.exit(f"Unexpected checksum format in {src_path}: {text!r}")
+              entries = [line for line in text.splitlines() if line.strip()]
+              if len(entries) != len(expected_files) or not text.endswith("\n"):
+                  sys.exit(f"Unexpected checksum entry count in {src_path}: {text!r}")
+              seen = []
+              for line in entries:
+                  if not re.fullmatch(r"[0-9a-f]{64}  [^\r\n]+", line):
+                      sys.exit(f"Unexpected checksum line in {src_path}: {line!r}")
+                  seen.append(line.split("  ", 1)[1])
+              if sorted(seen) != sorted(expected_files):
+                  sys.exit(f"Checksum file {src_path} filenames {seen!r} != expected {expected_files!r}")
               tmp_path = bundle_dir / tmp_name
               tmp_path.write_bytes(raw)
               try:
@@ -470,11 +496,11 @@ jobs:
               finally:
                   tmp_path.unlink(missing_ok=True)
 
-          verify_single_checksum_file(win_sum_src, win_name, "SHA256SUMS-windows.txt")
-          verify_single_checksum_file(mac_sum_src, mac_name, "SHA256SUMS-macos.txt")
+          verify_checksum_file(win_sum_src, [win_name], "SHA256SUMS-windows.txt")
+          verify_checksum_file(mac_sum_src, [mac_tar_name, mac_name], "SHA256SUMS-macos.txt")
 
           proc = subprocess.run(
-              ["sha256sum", mac_name, win_name],
+              ["sha256sum", mac_tar_name, mac_name, win_name],
               cwd=bundle_dir,
               check=True,
               capture_output=True,
@@ -482,13 +508,13 @@ jobs:
               encoding="utf-8",
           )
           raw_lines = [line for line in proc.stdout.splitlines() if line.strip()]
-          if len(raw_lines) != 2:
-              sys.exit(f"Expected 2 combined checksum lines, got {len(raw_lines)}")
+          if len(raw_lines) != 3:
+              sys.exit(f"Expected 3 combined checksum lines, got {len(raw_lines)}")
           for line in raw_lines:
               if not re.fullmatch(r"[0-9a-f]{64}  [^\r\n]+", line):
                   sys.exit(f"Unexpected sha256sum output line: {line!r}")
           lines = sorted(raw_lines, key=lambda line: line.split("  ", 1)[1])
-          expected_names = sorted([mac_name, win_name])
+          expected_names = sorted([mac_tar_name, mac_name, win_name])
           for line, expected_name in zip(lines, expected_names):
               if not re.fullmatch(rf"[0-9a-f]{{64}}  {re.escape(expected_name)}", line):
                   sys.exit(f"Unexpected combined checksum line {line!r} for {expected_name!r}")
@@ -559,8 +585,10 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_fh:
               env_fh.write(f"EOSTAGE_VERSION={version}\n")
               env_fh.write(f"EOSTAGE_TARGET_TAG={target_tag}\n")
+              env_fh.write(f"EOSTAGE_PUBLISHED_AT={published_at}\n")
               env_fh.write(f"EOSTAGE_WIN_EXE={win_dst.as_posix()}\n")
               env_fh.write(f"EOSTAGE_MAC_DMG={mac_dst.as_posix()}\n")
+              env_fh.write(f"EOSTAGE_MAC_APP_TAR_GZ={mac_tar_dst.as_posix()}\n")
               env_fh.write(f"EOSTAGE_COMBINED_SHA256={combined_path.as_posix()}\n")
               env_fh.write(f"EOSTAGE_LATEST_MANIFEST={manifest_path.as_posix()}\n")
 
@@ -570,6 +598,103 @@ jobs:
           print(manifest_bytes.decode("utf-8"), end="")
           PY
 
+      - name: Generate and sign release-manifest.v1.json
+        shell: bash
+        env:
+          EOSTAGE_UPDATE_ED25519_PRIVATE_KEY: ${{ secrets.EOSTAGE_UPDATE_ED25519_PRIVATE_KEY }}
+          EOSTAGE_UPDATE_ED25519_KEY_ID: ${{ secrets.EOSTAGE_UPDATE_ED25519_KEY_ID }}
+          CREATE_DRAFT_RELEASE: ${{ inputs.create_draft_release }}
+        run: |
+          set -euo pipefail
+          KEY_ID="${EOSTAGE_UPDATE_ED25519_KEY_ID:-eostage-release-2026-primary}"
+          TAG_FOR_MANIFEST="${EOSTAGE_TARGET_TAG:-v${EOSTAGE_VERSION}}"
+          V1_MANIFEST="release-bundle/release-manifest.v1.json"
+          V1_SIG="release-bundle/release-manifest.v1.json.sig"
+
+          if [ -z "${EOSTAGE_UPDATE_ED25519_PRIVATE_KEY:-}" ]; then
+            if [ "${CREATE_DRAFT_RELEASE:-false}" = "true" ]; then
+              echo "ERROR: EOSTAGE_UPDATE_ED25519_PRIVATE_KEY secret is required when create_draft_release=true." >&2
+              exit 1
+            fi
+            echo "Notice: EOSTAGE_UPDATE_ED25519_PRIVATE_KEY secret is not configured; skipping release-manifest.v1.json and .sig generation so no unpaired manifest is produced."
+            echo "EOSTAGE_RELEASE_MANIFEST_V1=" >> "$GITHUB_ENV"
+            echo "EOSTAGE_RELEASE_MANIFEST_SIG=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          python3 scripts/sign_release_manifest.py build \
+            --version "$EOSTAGE_VERSION" \
+            --tag "$TAG_FOR_MANIFEST" \
+            --published-at "$EOSTAGE_PUBLISHED_AT" \
+            --key-id "$KEY_ID" \
+            --win-exe "$EOSTAGE_WIN_EXE" \
+            --macos-app-tar-gz "$EOSTAGE_MAC_APP_TAR_GZ" \
+            --macos-dmg "$EOSTAGE_MAC_DMG" \
+            --output "$V1_MANIFEST"
+
+          python3 scripts/sign_release_manifest.py sign \
+            --manifest "$V1_MANIFEST" \
+            --output "$V1_SIG" \
+            --private-key-env EOSTAGE_UPDATE_ED25519_PRIVATE_KEY
+
+          python3 scripts/sign_release_manifest.py verify \
+            --manifest "$V1_MANIFEST" \
+            --signature "$V1_SIG" \
+            --derive-from-private-key-env EOSTAGE_UPDATE_ED25519_PRIVATE_KEY
+
+          if [ "${CREATE_DRAFT_RELEASE:-false}" = "true" ]; then
+            python3 - "$KEY_ID" "$V1_MANIFEST" "$V1_SIG" <<'PY'
+          import base64
+          import re
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import sign_release_manifest as srm
+
+          key_id, manifest_path, sig_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+          trust_rs = Path("src-tauri/src/app_update_trust.rs").read_text(encoding="utf-8")
+          key_consts = dict(re.findall(r'pub const (KEY_ID_[A-Z_]+):\s*&str\s*=\s*"([^"]+)";', trust_rs))
+
+          block_match = re.search(r"pub const TRUSTED_ED25519_KEYS:.*?=\s*&\[(.*?)\];", trust_rs, re.S)
+          if not block_match:
+              sys.exit("Could not locate TRUSTED_ED25519_KEYS in src-tauri/src/app_update_trust.rs")
+
+          matched_pub = None
+          for entry in re.finditer(r"TrustedUpdateKey\s*\{(.*?)\}", block_match.group(1), re.S):
+              body = entry.group(1)
+              id_match = re.search(r'key_id:\s*("([^"]+)"|(KEY_ID_[A-Z_]+))', body)
+              active_match = re.search(r"active:\s*(true|false)", body)
+              bytes_match = re.search(r"public_key_bytes:\s*\[([^\]]+)\]", body)
+              if not id_match or not active_match or not bytes_match:
+                  continue
+              resolved_id = id_match.group(2) or key_consts.get(id_match.group(3), "")
+              if resolved_id != key_id:
+                  continue
+              if active_match.group(1) != "true":
+                  sys.exit(f"TRUSTED_ED25519_KEYS slot '{key_id}' is not active (active: false).")
+              raw_spec = bytes_match.group(1).strip()
+              if raw_spec.startswith("0u8;"):
+                  sys.exit(f"TRUSTED_ED25519_KEYS slot '{key_id}' still contains an all-zero placeholder key.")
+              nums = [int(tok.strip().removesuffix("u8"), 0) for tok in raw_spec.split(",") if tok.strip()]
+              if len(nums) != 32 or all(b == 0 for b in nums):
+                  sys.exit(f"TRUSTED_ED25519_KEYS slot '{key_id}' does not contain a valid active 32-byte key.")
+              matched_pub = bytes(nums)
+              break
+
+          if matched_pub is None:
+              sys.exit(f"key_id '{key_id}' is not present as an active entry in TRUSTED_ED25519_KEYS.")
+
+          sig_bytes = base64.b64decode(sig_path.read_text(encoding="utf-8").strip())
+          if not srm.ed25519_verify(matched_pub, manifest_path.read_bytes(), sig_bytes):
+              sys.exit(f"Generated signature does not verify against embedded public key for '{key_id}'.")
+          print(f"Verified .sig against active embedded TRUSTED_ED25519_KEYS slot '{key_id}'.")
+          PY
+          fi
+
+          echo "EOSTAGE_RELEASE_MANIFEST_V1=${V1_MANIFEST}" >> "$GITHUB_ENV"
+          echo "EOSTAGE_RELEASE_MANIFEST_SIG=${V1_SIG}" >> "$GITHUB_ENV"
+
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@v4
         with:
@@ -577,8 +702,20 @@ jobs:
           path: |
             ${{ env.EOSTAGE_WIN_EXE }}
             ${{ env.EOSTAGE_MAC_DMG }}
+            ${{ env.EOSTAGE_MAC_APP_TAR_GZ }}
             ${{ env.EOSTAGE_COMBINED_SHA256 }}
             ${{ env.EOSTAGE_LATEST_MANIFEST }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload signed release manifest pair artifact
+        if: env.EOSTAGE_RELEASE_MANIFEST_V1 != '' && env.EOSTAGE_RELEASE_MANIFEST_SIG != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-release-manifest-v1-signed
+          path: |
+            ${{ env.EOSTAGE_RELEASE_MANIFEST_V1 }}
+            ${{ env.EOSTAGE_RELEASE_MANIFEST_SIG }}
           if-no-files-found: error
           retention-days: 7
 
@@ -697,17 +834,27 @@ jobs:
 
           VIEW_ERR_FILE="$(mktemp)"
           trap 'rm -f "$VIEW_ERR_FILE"' EXIT
+          if [ -z "${EOSTAGE_RELEASE_MANIFEST_V1:-}" ] || [ -z "${EOSTAGE_RELEASE_MANIFEST_SIG:-}" ] || [ ! -f "$EOSTAGE_RELEASE_MANIFEST_V1" ] || [ ! -f "$EOSTAGE_RELEASE_MANIFEST_SIG" ]; then
+            echo "Refusing draft release: both release-manifest.v1.json and release-manifest.v1.json.sig are required." >&2
+            exit 1
+          fi
+          RELEASE_ASSETS=(
+            "$WIN_EXE"
+            "$MAC_DMG"
+            "$EOSTAGE_MAC_APP_TAR_GZ"
+            "$COMBINED_SHA256"
+            "$LATEST_MANIFEST"
+            "$EOSTAGE_RELEASE_MANIFEST_V1"
+            "$EOSTAGE_RELEASE_MANIFEST_SIG"
+          )
+
           if IS_DRAFT="$(gh release view "$TARGET_TAG" --json isDraft --jq '.isDraft' 2>"$VIEW_ERR_FILE")"; then
             if [ "$IS_DRAFT" != "true" ]; then
               echo "Refusing to modify existing published (non-draft) release: $TARGET_TAG" >&2
               exit 1
             fi
             echo "Updating existing draft release: $TARGET_TAG"
-            gh release upload "$TARGET_TAG" --clobber \
-              "$WIN_EXE" \
-              "$MAC_DMG" \
-              "$COMBINED_SHA256" \
-              "$LATEST_MANIFEST"
+            gh release upload "$TARGET_TAG" --clobber "${RELEASE_ASSETS[@]}"
             gh release edit "$TARGET_TAG" \
               --draft \
               --title "EOStage v${EXPECTED_VERSION}" \
@@ -729,11 +876,7 @@ jobs:
               CREATE_ARGS+=(--prerelease)
             fi
             echo "Creating new draft release: $TARGET_TAG"
-            gh release create "${CREATE_ARGS[@]}" \
-              "$WIN_EXE" \
-              "$MAC_DMG" \
-              "$COMBINED_SHA256" \
-              "$LATEST_MANIFEST"
+            gh release create "${CREATE_ARGS[@]}" "${RELEASE_ASSETS[@]}"
           fi
 
           FINAL_IS_DRAFT="$(gh release view "$TARGET_TAG" --json isDraft --jq '.isDraft')"

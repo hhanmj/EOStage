@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Keyboard,
   Loader2,
   MessageSquare,
   QrCode,
@@ -199,7 +200,6 @@ export function AboutEOStageModal({
       aria-modal={true}
       aria-label={t("shell.about.modalAria")}
       data-testid="about-eostage-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/35"
     >
       <div
         className="flex max-h-[86vh] w-full max-w-lg flex-col rounded-card border border-sp-line bg-sp-card shadow-modal overflow-hidden text-sp-text"
@@ -431,7 +431,7 @@ export function AboutEOStageModal({
               <div className="rounded-sp-md border border-sp-line bg-sp-surface divide-y divide-sp-divider">
                 {onReplayOnboarding && (
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                    <div className="flex items-center gap-2 text-xs text-sp-text">
+                    <div className="flex items-center gap-2 text-xs font-medium text-sp-text">
                       <RotateCcw className="h-3.5 w-3.5 text-sp-text-secondary" />
                       <span>{t("shell.about.guidedTourLabel")}</span>
                     </div>
@@ -472,7 +472,10 @@ export function AboutEOStageModal({
                     onClick={() => setShortcutsOpen((prev) => !prev)}
                     className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
                   >
-                    <span>{t("shell.about.shortcutsTitle")}</span>
+                    <span className="flex items-center gap-2">
+                      <Keyboard className="h-3.5 w-3.5 text-sp-text-secondary" />
+                      <span>{t("shell.about.shortcutsTitle")}</span>
+                    </span>
                     {shortcutsOpen ? (
                       <ChevronUp className="h-3.5 w-3.5 text-sp-text-muted" />
                     ) : (

@@ -519,7 +519,7 @@ export function createBrowserFixtureDesktopShellBridge(
         install_strategy: "open_release_page",
         checked_at: new Date().toISOString(),
         status: "up_to_date",
-        message_zh: "当前已是最新版本（0.1.3）。",
+        message_zh: "当前已是最新版本 v0.1.3",
       }),
       downloadAndApplyAppUpdate: async () => {
         throw new Error("Browser Fixture does not support installer downloads");
