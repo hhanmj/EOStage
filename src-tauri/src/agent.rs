@@ -10961,7 +10961,7 @@ data: [DONE]
         }
 
         let original_script =
-            "# 光学/雷达融合\nb8 = 0.62\nb4 = 0.14\ndenom = b8 + b4\nndvi = (b8 - b4)/denom\nRESULT = {'ndvi': round(ndvi, 4), 'aoi': AOI}\n";
+            "# 光学/雷达融合\n# export: /tmp/gee_out\nb8 = 0.62\nb4 = 0.14\ndenom = b8 + b4\nndvi = (b8 - b4)/denom\nRESULT = {'ndvi': round(ndvi, 4), 'aoi': AOI}\n";
         let inspect_out = svc
             .application_call_extension_tool(
                 "gee_script_inspect",
@@ -10978,8 +10978,14 @@ data: [DONE]
         // Simulate AGENT-REG-002 session.rs:5829-5835 outbound_text scrubbing on ext_args["script"]
         let scrubbed_preview = insar_agent::history::outbound_text(original_script);
         assert!(
-            scrubbed_preview.contains("[local-reference]"),
-            "outbound_text should scrub slash-containing comment/formula: {scrubbed_preview}"
+            scrubbed_preview.contains("[local-reference]")
+                && !scrubbed_preview.contains("/tmp/gee_out"),
+            "outbound_text should scrub local path while keeping prose/formula slashes: {scrubbed_preview}"
+        );
+        assert!(
+            scrubbed_preview.contains("# 光学/雷达融合")
+                && scrubbed_preview.contains("(b8 - b4)/denom"),
+            "outbound_text must preserve prose comment and arithmetic slash: {scrubbed_preview}"
         );
 
         // Local desktop IPC `gee_script_preview` returns the exact uncorrupted script for human review

@@ -382,6 +382,7 @@ fn is_opening_symmetric_quote(chars: &[(usize, char)], quote_idx: usize) -> bool
     }
     let before = chars[quote_idx - 1].1;
     before.is_whitespace()
+        || (before.is_alphanumeric() && !before.is_ascii())
         || matches!(
             before,
             ':' | '：'
@@ -398,10 +399,6 @@ fn is_opening_symmetric_quote(chars: &[(usize, char)], quote_idx: usize) -> bool
                 | '【'
                 | '「'
                 | '『'
-                | '到'
-                | '在'
-                | '至'
-                | '入'
         )
 }
 
@@ -422,10 +419,22 @@ fn is_unix_candidate(chars: &[(usize, char)], k: usize, masked_ranges: &[(usize,
     if next == '/' || next.is_whitespace() || !next.is_alphabetic() {
         return false;
     }
+    let closing_quote = k.checked_sub(1).and_then(|prev_idx| {
+        let prev = chars[prev_idx].1;
+        let &(_, close) = QUOTES.iter().find(|(open, _)| *open == prev)?;
+        if matches!(prev, '"' | '\'') && !is_opening_symmetric_quote(chars, prev_idx) {
+            return None;
+        }
+        Some(close)
+    });
     let mut seg_end = k + 1;
     while seg_end < chars.len() {
         let c = chars[seg_end].1;
-        if c.is_whitespace()
+        if let Some(close) = closing_quote {
+            if c == close || matches!(c, '/' | '\\' | '<' | '>' | '|' | '\n' | '\r') {
+                break;
+            }
+        } else if c.is_whitespace()
             || matches!(
                 c,
                 '/' | '\\'
@@ -520,9 +529,11 @@ fn is_unix_candidate(chars: &[(usize, char)], k: usize, masked_ranges: &[(usize,
     }
 
     if has_second_slash {
-        first_seg
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
+        first_seg.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '+')
+                || (closing_quote.is_some() && c == ' ')
+        })
     } else {
         next.is_ascii_alphabetic() && root_segment
     }
@@ -1013,6 +1024,26 @@ mod tests {
                 "It's saved to '/tmp/out'".to_owned(),
                 "/tmp/out".to_owned(),
                 format!("It's saved to '{PLACEHOLDER}'"),
+            ),
+            (
+                "保存到 \"/Backup Disk/nisar/out\"".to_owned(),
+                "/Backup Disk/nisar/out".to_owned(),
+                format!("保存到 \"{PLACEHOLDER}\""),
+            ),
+            (
+                "保存到 “/Backup Disk/nisar/out”".to_owned(),
+                "/Backup Disk/nisar/out".to_owned(),
+                format!("保存到 “{PLACEHOLDER}”"),
+            ),
+            (
+                "输出目录为\"/tmp/out\"".to_owned(),
+                "/tmp/out".to_owned(),
+                format!("输出目录为\"{PLACEHOLDER}\""),
+            ),
+            (
+                format!("按 \"轨道\"/Frame/Burst分组，输出目录为\"{space_dir}\""),
+                space_dir.clone(),
+                format!("按 \"轨道\"/Frame/Burst分组，输出目录为\"{PLACEHOLDER}\""),
             ),
         ] {
             let (found, replaced) = extract(&text).unwrap_or_else(|| panic!("expected path in: {text}"));
