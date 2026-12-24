@@ -316,7 +316,7 @@ export function AoiDrawMap({
         {
           color: "#06b6d4",
           fillColor: "#06b6d4",
-          fillOpacity: previewOverlay?.url ? 0 : 0.14,
+          fillOpacity: 0,
         },
       );
       syncOverlayGeoJson(
@@ -326,7 +326,7 @@ export function AoiDrawMap({
         {
           color: "#2563eb",
           fillColor: "#2563eb",
-          fillOpacity: previewOverlay?.url ? 0 : 0.08,
+          fillOpacity: 0,
           dashArray: [3, 2],
         },
       );

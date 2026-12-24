@@ -281,7 +281,7 @@ export const agent = {
     viewMapAndListSplit: "在地图与清单同屏查看",
     taskSubviewAria: "任务面板子视图",
     missingAccountsTitle: "待补充数据服务账号",
-    missingAccountsBody: "未配置 {accounts} 账号，补充后可开启对应数据源下载与精轨配准",
+    missingAccountsBody: "未配置 {accounts} 账号，补充后可开启对应数据源的检索与下载",
     accountListSep: "、",
     dontNotifyAgain: "不再提示",
     addAccountsBtn: "补充账号",

@@ -605,7 +605,7 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "fill",
       source: AOI_SOURCE_ID,
       filter: ["==", ["get", "kind"], "aoi-fill"],
-      paint: { "fill-color": "#0d9488", "fill-opacity": 0.14 },
+      paint: { "fill-color": "#0d9488", "fill-opacity": 0 },
     });
   }
   if (!map.getLayer(AOI_LINE_LAYER_ID)) {

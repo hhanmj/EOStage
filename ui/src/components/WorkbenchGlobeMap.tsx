@@ -198,7 +198,7 @@ function syncCollection(
   sourceId: string,
   layerId: string,
   data: FeatureCollection,
-  style: { fill: string; fillOpacity: number; line: string; width: number },
+  style: { fill: string; fillOpacity: number; line: string; width: number; lineOpacity?: number },
   visible = true,
 ) {
   const existing = map.getSource(sourceId);
@@ -208,6 +208,7 @@ function syncCollection(
     map.addSource(sourceId, { type: "geojson", data: data as never });
   }
   const outlineId = `${layerId}-outline`;
+  const effectiveLineOpacity = visible ? (style.lineOpacity ?? 1) : 0;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
@@ -226,11 +227,15 @@ function syncCollection(
       type: "line",
       source: sourceId,
       layout: { visibility: visible ? "visible" : "none" },
-      paint: { "line-color": style.line, "line-width": style.width },
+      paint: {
+        "line-color": style.line,
+        "line-width": style.width,
+        "line-opacity": effectiveLineOpacity,
+      },
     });
   } else {
     map.setLayoutProperty(outlineId, "visibility", visible ? "visible" : "none");
-    map.setPaintProperty(outlineId, "line-opacity", visible ? 1 : 0);
+    map.setPaintProperty(outlineId, "line-opacity", effectiveLineOpacity);
   }
 }
 
@@ -735,9 +740,21 @@ function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
 }
 
 function ensureAoiOnTop(map: MapLibreMap): void {
+  // Authoritative bottom -> top Z-order across 2D, 3D, and Agent split maps:
+  //   1. Basemap tiles
+  //   2. Raster overlays & external vectors (anchored before "globe-aoi-fill")
+  //   3. Hollow AOI outline ("globe-aoi-fill" [opacity 0], "globe-aoi-fill-outline")
+  //   4. Retrieved data footprints & hover/selected overlays
+  //   5. Active AOI draw/edit handles (AOI_* layers)
   const topOrder = [
     "globe-aoi-fill",
     "globe-aoi-fill-outline",
+    "globe-scene-fill",
+    "globe-hovered-halo",
+    "globe-scene-fill-outline",
+    "globe-selected-fill",
+    "globe-selected-halo",
+    "globe-selected-fill-outline",
     AOI_FILL_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
@@ -904,7 +921,11 @@ export function WorkbenchGlobeMap({
     const cur = layersRef.current;
     const scenesVisible = cur.scenesVisible ?? true;
     const scenesOpacity = cur.scenesOpacity ?? 1;
+    const hadSelectedOutline = Boolean(map.getLayer("globe-selected-fill-outline"));
     syncSelectedSceneCollection(map, buildSelectedOverlayCollection(nextSelectedId), scenesOpacity, scenesVisible);
+    if (!hadSelectedOutline) {
+      ensureAoiOnTop(map);
+    }
   }, [buildSelectedOverlayCollection]);
 
   const applyHoveredInteractionState = useCallback((map: MapLibreMap, nextHoveredId: string | null) => {
@@ -1246,9 +1267,10 @@ export function WorkbenchGlobeMap({
         cur.aoi,
         {
           fill: "#eab308",
-          fillOpacity: 0.14 * aoiOpacity,
+          fillOpacity: 0,
           line: "#facc15",
           width: 2.5,
+          lineOpacity: aoiOpacity,
         },
         aoiVisible,
       );
