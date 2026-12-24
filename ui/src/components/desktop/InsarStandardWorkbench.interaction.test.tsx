@@ -1825,8 +1825,55 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
     assets: {
       project_root: manifest.root_dir,
       scanned_at: "2026-12-23T00:00:00Z",
-      buckets: [],
-      total_entries_scanned: 0,
+      buckets: [
+        {
+          bucket_key: "02_rslc_pool",
+          label_key: "panels.insarProject.bucketRslcPool",
+          items: [
+            {
+              asset_id: "ast_rslc_m",
+              bucket: "02_rslc_pool",
+              label: "20261019_IW1_305203_VV/rslc.tif",
+              abs_path: `${manifest.root_dir}/02_RSLC_Pool/20261019_IW1_305203_VV/rslc.tif`,
+              kind: "raster",
+              exists_on_disk: true,
+            },
+          ],
+          truncated: false,
+        },
+        {
+          bucket_key: "03_ifg_stacks",
+          label_key: "panels.insarProject.bucketIfgStacks",
+          items: [
+            {
+              asset_id: "ast_ifg_phase",
+              bucket: "03_ifg_stacks",
+              label: "20261019_20261031_IW1_305203_VV/wrapped_phase.tif",
+              abs_path: `${manifest.root_dir}/03_Ifg_Stacks/20261019_20261031_IW1_305203_VV/wrapped_phase.tif`,
+              kind: "raster",
+              exists_on_disk: true,
+            },
+            {
+              asset_id: "ast_ifg_coh",
+              bucket: "03_ifg_stacks",
+              label: "20261019_20261031_IW1_305203_VV/coherence.tif",
+              abs_path: `${manifest.root_dir}/03_Ifg_Stacks/20261019_20261031_IW1_305203_VV/coherence.tif`,
+              kind: "raster",
+              exists_on_disk: true,
+            },
+            {
+              asset_id: "ast_ifg_qc",
+              bucket: "03_ifg_stacks",
+              label: "20261019_20261031_IW1_305203_VV/burst_ifg_qc.json",
+              abs_path: `${manifest.root_dir}/03_Ifg_Stacks/20261019_20261031_IW1_305203_VV/burst_ifg_qc.json`,
+              kind: "manifest",
+              exists_on_disk: true,
+            },
+          ],
+          truncated: false,
+        },
+      ],
+      total_entries_scanned: 4,
       truncated: false,
     },
     qc_reports: sop1Recipe.nodes.map((n): StageQcReport => {
@@ -1863,9 +1910,18 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
                 mean_coherence: 0.5301,
                 median_coherence: 0.5514,
                 p90_coherence: 0.7838,
-                perp_baseline_m: -31.47,
-                temporal_baseline_days: 12.0,
                 valid_pixel_ratio: 0.9182,
+                perp_baseline_m: -31.47,
+                parallel_baseline_m: -1.72,
+                temporal_baseline_days: 12.0,
+                dem_source: "external_geotiff",
+                dem_coverage_ratio: 0.0672,
+                coreg_lut_max_residual_px: 3.7e-7,
+                mean_range_offset_px: 0.7394,
+                mean_azimuth_offset_px: 0.0688,
+                multilook: [10, 2],
+                output_shape: [746, 2131],
+                radar_wavelength_m: 0.05546576,
                 wrapped_phase_preview_data_url: injectUnsafeUrl
                   ? "https://evil.example/phase.png"
                   : SAFE_PHASE_PNG,
@@ -1959,7 +2015,10 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   );
 
   await waitFor(() => {
-    assert.equal(view.getByTestId("insar-l2-engine-pill").getAttribute("data-planned"), "false");
+    const enginePill = view.getByTestId("insar-l2-engine-pill");
+    assert.equal(enginePill.getAttribute("data-planned"), "false");
+    assert.equal(enginePill.textContent?.trim(), "本地 Rust L2");
+    assert.equal(enginePill.textContent?.includes("规划中"), false);
     assert.equal(
       view.getByTestId("insar-pipeline-node-l1_rslc_select").getAttribute("data-status"),
       "pending",
@@ -2031,5 +2090,50 @@ test("SOP-01 local burst D-InSAR runs with exact params, renders CSP-safe previe
   fireEvent.click(view.getByTestId("insar-burst-run-btn"));
   await waitFor(() => {
     assert.equal(view.queryByTestId("insar-burst-preview-img"), null);
+  });
+
+  // [Fix 1] QC tab must exclude *_data_url keys and localize all burst metrics + warnings.
+  fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
+  await waitFor(() => {
+    const qcPanel = view.getByTestId("insar-inspector-qc-panel").textContent ?? "";
+    assert.equal(qcPanel.includes("_data_url"), false);
+    assert.equal(qcPanel.includes("PARTIAL_DEM_COVERAGE"), false);
+    assert.ok(qcPanel.includes("外部 DEM 为部分覆盖"));
+    assert.equal(view.queryByTestId("insar-qc-metric-wrapped_phase_preview_data_url"), null);
+    assert.equal(view.queryByTestId("insar-qc-metric-coherence_preview_data_url"), null);
+    assert.ok(view.getByTestId("insar-qc-metric-mean_coherence").textContent?.includes("平均相干性"));
+    assert.ok(view.getByTestId("insar-qc-metric-valid_pixel_ratio").textContent?.includes("91.8%"));
+    assert.ok(view.getByTestId("insar-qc-metric-perp_baseline_m").textContent?.includes("-31.5 m"));
+    assert.ok(view.getByTestId("insar-qc-metric-parallel_baseline_m").textContent?.includes("-1.7 m"));
+    assert.ok(view.getByTestId("insar-qc-metric-temporal_baseline_days").textContent?.includes("12.0 d"));
+    assert.ok(view.getByTestId("insar-qc-metric-dem_source").textContent?.includes("外部 GeoTIFF DEM"));
+    assert.ok(view.getByTestId("insar-qc-metric-dem_coverage_ratio").textContent?.includes("6.7%"));
+    assert.ok(view.getByTestId("insar-qc-metric-coreg_lut_max_residual_px").textContent?.includes("3.7e-7 px"));
+    assert.ok(view.getByTestId("insar-qc-metric-mean_range_offset_px").textContent?.includes("0.739 px"));
+    assert.ok(view.getByTestId("insar-qc-metric-mean_azimuth_offset_px").textContent?.includes("0.069 px"));
+    assert.ok(view.getByTestId("insar-qc-metric-multilook").textContent?.includes("10 × 2"));
+    assert.ok(view.getByTestId("insar-qc-metric-output_shape").textContent?.includes("746 × 2,131"));
+    assert.ok(view.getByTestId("insar-qc-metric-radar_wavelength_m").textContent?.includes("5.55 cm"));
+  });
+
+  // [Fix 4] Nested 02_rslc_pool / 03_ifg_stacks items show distinct basenames + parent subtitle + relative title.
+  const phaseItem = view.getByTestId("insar-asset-item-ast_ifg_phase");
+  const cohItem = view.getByTestId("insar-asset-item-ast_ifg_coh");
+  const qcItem = view.getByTestId("insar-asset-item-ast_ifg_qc");
+  const rslcItem = view.getByTestId("insar-asset-item-ast_rslc_m");
+  assert.equal(phaseItem.getAttribute("title"), "20261019_20261031_IW1_305203_VV/wrapped_phase.tif");
+  assert.ok(phaseItem.textContent?.includes("wrapped_phase.tif"));
+  assert.ok(phaseItem.textContent?.includes("20261019_20261031_IW1_305203_VV"));
+  assert.ok(cohItem.textContent?.includes("coherence.tif"));
+  assert.ok(qcItem.textContent?.includes("burst_ifg_qc.json"));
+  assert.ok(rslcItem.textContent?.includes("rslc.tif"));
+
+  // [Fix 3] SOP-01 l2_local_unwrap shows node-scoped unwrap planned copy (not generic Phase 2 copy).
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_unwrap"));
+  await waitFor(() => {
+    const plannedText = view.getByTestId("insar-viewport-planned-l2").textContent ?? "";
+    assert.ok(plannedText.includes("本地相位解缠与地理编码规划中"));
+    assert.ok(plannedText.includes("本地单 Burst 配准与干涉已就绪"));
+    assert.equal(plannedText.includes("Phase 2"), false);
   });
 });

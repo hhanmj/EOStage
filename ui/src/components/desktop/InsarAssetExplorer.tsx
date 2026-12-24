@@ -103,6 +103,18 @@ function localizeAssetDisplay(
         ? t(qcMap[item.metadata_hint.toUpperCase()])
         : item.metadata_hint ?? null;
 
+  if (
+    (item.bucket === "02_rslc_pool" || item.bucket === "03_ifg_stacks") &&
+    item.label.includes("/")
+  ) {
+    const slashIdx = item.label.lastIndexOf("/");
+    const parent = item.label.slice(0, slashIdx);
+    const basename = item.label.slice(slashIdx + 1);
+    if (parent && basename) {
+      return { title: basename, subtitle: parent, statusBadge: null };
+    }
+  }
+
   return { title: item.label, subtitle: localizedHint, statusBadge: null };
 }
 
@@ -362,7 +374,12 @@ export function InsarAssetExplorer({
                               type="button"
                               data-testid={`insar-asset-item-${item.asset_id}`}
                               onClick={() => onSelectAsset(item)}
-                              title={item.abs_path || item.label}
+                              title={
+                                (item.bucket === "02_rslc_pool" || item.bucket === "03_ifg_stacks") &&
+                                item.label.includes("/")
+                                  ? item.label
+                                  : item.abs_path || item.label
+                              }
                               className={cn(
                                 "flex-1 min-w-0 rounded-sp-sm px-2 py-1 text-left text-xs transition-colors cursor-pointer",
                                 isSelected

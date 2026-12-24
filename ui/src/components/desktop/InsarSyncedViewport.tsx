@@ -139,6 +139,9 @@ export function InsarSyncedViewport({
 
     // [P1 #5] Never leak stale L3 MintPy quality cards or previews under a Planned L2 node.
     if (isPlannedNode) {
+      const isSop01UnwrapPlanned =
+        activeRecipeId === "sop_01_local_dinsar" &&
+        (activeNodeId === "l2_local_unwrap" || activeNodeId === "l3_dinsar_geocode_qc");
       return (
         <div
           data-testid="insar-viewport-planned-l2"
@@ -149,10 +152,18 @@ export function InsarSyncedViewport({
           </div>
           <div className="space-y-1 max-w-md">
             <h3 className="text-sm font-semibold text-sp-text">
-              {t("panels.insarWorkbench.plannedEngineTitle")}
+              {t(
+                isSop01UnwrapPlanned
+                  ? "panels.insarWorkbench.plannedUnwrapTitle"
+                  : "panels.insarWorkbench.plannedEngineTitle",
+              )}
             </h3>
             <p className="text-xs text-sp-text-muted leading-relaxed">
-              {t("panels.insarWorkbench.plannedEngineNotice")}
+              {t(
+                isSop01UnwrapPlanned
+                  ? "panels.insarWorkbench.plannedUnwrapNotice"
+                  : "panels.insarWorkbench.plannedEngineNotice",
+              )}
             </p>
           </div>
           {onSwitchToHyp3Cloud && (

@@ -120,6 +120,21 @@ const QC_METRIC_LABEL_KEYS: Record<string, MessageKey> = {
   p98_abs_mm_yr: "panels.insarWorkbench.qcMetricP98AbsMmYr",
   valid_sampled_pixels: "panels.insarWorkbench.qcMetricValidPixels",
   duration_ms_total: "panels.insarWorkbench.qcMetricDurationTotal",
+  mean_coherence: "panels.insarWorkbench.qcMetricMeanCoherence",
+  median_coherence: "panels.insarWorkbench.qcMetricMedianCoherence",
+  p90_coherence: "panels.insarWorkbench.qcMetricP90Coherence",
+  valid_pixel_ratio: "panels.insarWorkbench.qcMetricValidPixelRatio",
+  perp_baseline_m: "panels.insarWorkbench.qcMetricPerpBaseline",
+  parallel_baseline_m: "panels.insarWorkbench.qcMetricParallelBaseline",
+  temporal_baseline_days: "panels.insarWorkbench.qcMetricTemporalBaseline",
+  dem_source: "panels.insarWorkbench.qcMetricDemSource",
+  dem_coverage_ratio: "panels.insarWorkbench.qcMetricDemCoverageRatio",
+  coreg_lut_max_residual_px: "panels.insarWorkbench.qcMetricCoregLutMaxResidual",
+  mean_range_offset_px: "panels.insarWorkbench.qcMetricMeanRangeOffset",
+  mean_azimuth_offset_px: "panels.insarWorkbench.qcMetricMeanAzimuthOffset",
+  multilook: "panels.insarWorkbench.qcMetricMultilook",
+  output_shape: "panels.insarWorkbench.qcMetricOutputShape",
+  radar_wavelength_m: "panels.insarWorkbench.qcMetricRadarWavelength",
 };
 
 function middleTruncateId(raw: string, head = 6, tail = 6): string {
@@ -127,11 +142,101 @@ function middleTruncateId(raw: string, head = 6, tail = 6): string {
   return `${raw.slice(0, head)}…${raw.slice(-tail)}`;
 }
 
-function formatQcMetricValue(key: string, value: unknown): string {
+function formatQcWarningText(
+  warning: string,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  if (warning === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED") {
+    return t("panels.insarWorkbench.burstWarningNoDem");
+  }
+  if (warning === "PARTIAL_DEM_COVERAGE") {
+    return t("panels.insarWorkbench.burstWarningPartialDem");
+  }
+  return warning;
+}
+
+function formatQcMetricValue(
+  key: string,
+  value: unknown,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
   if (value === null || value === undefined) return "—";
-  if (key === "valid_retention_ratio" && typeof value === "number" && Number.isFinite(value)) {
+  if (
+    (key === "valid_retention_ratio" ||
+      key === "valid_pixel_ratio" ||
+      key === "dem_coverage_ratio") &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
     const pct = value <= 1 ? value * 100 : value;
     return `${pct.toFixed(1)}%`;
+  }
+  if (
+    (key === "perp_baseline_m" || key === "parallel_baseline_m") &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return `${value.toFixed(1)} m`;
+  }
+  if (
+    key === "temporal_baseline_days" &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return `${value.toFixed(1)} d`;
+  }
+  if (key === "dem_source" && typeof value === "string") {
+    if (value === "external_geotiff") {
+      return t("panels.insarWorkbench.burstDemSourceExternal");
+    }
+    if (value === "xml_geogrid_fallback") {
+      return t("panels.insarWorkbench.burstDemSourceXmlFallback");
+    }
+    return value;
+  }
+  if (
+    key === "coreg_lut_max_residual_px" &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    if (value !== 0 && Math.abs(value) < 1e-3) {
+      return `${value.toExponential(1)} px`;
+    }
+    return `${value.toFixed(3)} px`;
+  }
+  if (
+    (key === "mean_range_offset_px" || key === "mean_azimuth_offset_px") &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return `${value.toFixed(3)} px`;
+  }
+  if (
+    key === "multilook" &&
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    typeof value[1] === "number"
+  ) {
+    return `${value[0]} × ${value[1]}`;
+  }
+  if (
+    key === "output_shape" &&
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    typeof value[1] === "number" &&
+    Number.isFinite(value[0]) &&
+    Number.isFinite(value[1])
+  ) {
+    return `${value[0].toLocaleString("en-US")} × ${value[1].toLocaleString("en-US")}`;
+  }
+  if (
+    key === "radar_wavelength_m" &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return `${(value * 100).toFixed(2)} cm`;
   }
   if (key === "valid_sampled_pixels" && typeof value === "number" && Number.isFinite(value)) {
     return value.toLocaleString("en-US");
@@ -1106,80 +1211,89 @@ export function InsarNodeInspector({
                 <ul className="space-y-1 rounded-sp-sm bg-sp-warning-bg/60 px-3 py-2 text-sp-warning-text">
                   {qcReport.warnings.map((w, i) => (
                     <li key={i} className="break-words">
-                      {w}
+                      {formatQcWarningText(w, t)}
                     </li>
                   ))}
                 </ul>
               </div>
             )}
 
-            {qcReport && Object.keys(qcReport.metrics).length > 0 ? (
-              <div className="space-y-3">
-                <dl className="divide-y divide-sp-divider/60 tabular-nums">
-                  {Object.entries(qcReport.metrics).map(([k, v]) => {
-                    const labelKey = QC_METRIC_LABEL_KEYS[k];
-                    const label = labelKey ? t(labelKey) : k;
-                    const rawString = v === null || v === undefined ? "—" : String(v);
-                    const formatted = formatQcMetricValue(k, v);
-                    const isVerdictId = k === "verdict_id" && v !== null && v !== undefined;
-                    return (
-                      <div
-                        key={k}
-                        data-testid={`insar-qc-metric-${k}`}
-                        className="flex items-center justify-between gap-3 py-1.5 min-w-0"
-                      >
-                        <dt className="text-sp-text-muted shrink-0 whitespace-nowrap">
-                          {label}
-                        </dt>
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1 justify-end">
-                          <dd
-                            title={rawString}
-                            className="font-mono text-sp-text text-right min-w-0 truncate"
-                          >
-                            {formatted}
-                          </dd>
-                          {isVerdictId && (
-                            <button
-                              type="button"
-                              data-testid="insar-copy-verdict-id-btn"
-                              onClick={() => handleCopyVerdictId(rawString)}
-                              aria-label={
-                                copiedVerdictId
-                                  ? t("panels.insarWorkbench.copiedVerdictId")
-                                  : t("panels.insarWorkbench.copyVerdictId")
-                              }
-                              title={
-                                copiedVerdictId
-                                  ? t("panels.insarWorkbench.copiedVerdictId")
-                                  : t("panels.insarWorkbench.copyVerdictId")
-                              }
-                              className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+            {(() => {
+              const visibleMetricEntries = qcReport
+                ? Object.entries(qcReport.metrics).filter(([k]) => !k.endsWith("_data_url"))
+                : [];
+              if (visibleMetricEntries.length === 0) {
+                return (
+                  <p className="text-sp-text-muted">{t("panels.insarWorkbench.noQcMetricsYet")}</p>
+                );
+              }
+              const visibleMetricsRecord = Object.fromEntries(visibleMetricEntries);
+              return (
+                <div className="space-y-3">
+                  <dl className="divide-y divide-sp-divider/60 tabular-nums">
+                    {visibleMetricEntries.map(([k, v]) => {
+                      const labelKey = QC_METRIC_LABEL_KEYS[k];
+                      const label = labelKey ? t(labelKey) : k;
+                      const rawString = v === null || v === undefined ? "—" : String(v);
+                      const formatted = formatQcMetricValue(k, v, t);
+                      const isVerdictId = k === "verdict_id" && v !== null && v !== undefined;
+                      return (
+                        <div
+                          key={k}
+                          data-testid={`insar-qc-metric-${k}`}
+                          className="flex items-center justify-between gap-3 py-1.5 min-w-0"
+                        >
+                          <dt className="text-sp-text-muted shrink-0 whitespace-nowrap">
+                            {label}
+                          </dt>
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1 justify-end">
+                            <dd
+                              title={rawString}
+                              className="font-mono text-sp-text text-right min-w-0 truncate"
                             >
-                              {copiedVerdictId ? (
-                                <Check className="h-3.5 w-3.5 text-sp-success-text" strokeWidth={2} />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-                              )}
-                            </button>
-                          )}
+                              {formatted}
+                            </dd>
+                            {isVerdictId && (
+                              <button
+                                type="button"
+                                data-testid="insar-copy-verdict-id-btn"
+                                onClick={() => handleCopyVerdictId(rawString)}
+                                aria-label={
+                                  copiedVerdictId
+                                    ? t("panels.insarWorkbench.copiedVerdictId")
+                                    : t("panels.insarWorkbench.copyVerdictId")
+                                }
+                                title={
+                                  copiedVerdictId
+                                    ? t("panels.insarWorkbench.copiedVerdictId")
+                                    : t("panels.insarWorkbench.copyVerdictId")
+                                }
+                                className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+                              >
+                                {copiedVerdictId ? (
+                                  <Check className="h-3.5 w-3.5 text-sp-success-text" strokeWidth={2} />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                )}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </dl>
+                      );
+                    })}
+                  </dl>
 
-                <details className="border-t border-sp-divider/60 pt-2">
-                  <summary className="cursor-pointer select-none text-xs text-sp-text-muted hover:text-sp-text-secondary">
-                    {t("panels.insarWorkbench.rawMetricKeysToggle")}
-                  </summary>
-                  <pre className="mt-2 max-h-40 overflow-auto rounded-sp-sm bg-sp-card p-2 font-mono text-xs text-sp-text-secondary whitespace-pre-wrap break-all">
-                    {JSON.stringify(qcReport.metrics, null, 2)}
-                  </pre>
-                </details>
-              </div>
-            ) : (
-              <p className="text-sp-text-muted">{t("panels.insarWorkbench.noQcMetricsYet")}</p>
-            )}
+                  <details className="border-t border-sp-divider/60 pt-2">
+                    <summary className="cursor-pointer select-none text-xs text-sp-text-muted hover:text-sp-text-secondary">
+                      {t("panels.insarWorkbench.rawMetricKeysToggle")}
+                    </summary>
+                    <pre className="mt-2 max-h-40 overflow-auto rounded-sp-sm bg-sp-card p-2 font-mono text-xs text-sp-text-secondary whitespace-pre-wrap break-all">
+                      {JSON.stringify(visibleMetricsRecord, null, 2)}
+                    </pre>
+                  </details>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

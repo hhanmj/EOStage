@@ -38,10 +38,12 @@ export interface InsarWorkbenchTopbarProps {
   onOpenRuntimeSettings?: () => void;
 }
 
-function l2EngineLabelKey(engine: InsarL2EngineKind): MessageKey {
+function l2EngineLabelKey(engine: InsarL2EngineKind, isPlanned: boolean): MessageKey {
   if (engine === "hyp3_cloud") return "panels.insarWorkbench.engineShortHyp3";
   if (engine === "external_ingest") return "panels.insarWorkbench.engineShortExternal";
-  return "panels.insarWorkbench.engineShortRustLocal";
+  return isPlanned
+    ? "panels.insarWorkbench.engineShortRustLocal"
+    : "panels.insarWorkbench.engineShortRustLocalExecutable";
 }
 
 /**
@@ -164,7 +166,7 @@ export function InsarWorkbenchTopbar({
                       ? "panels.insarWorkbench.burstEnginePlannedAria"
                       : "panels.insarWorkbench.burstEngineExecutableAria",
                   )
-                : t(l2EngineLabelKey(activeL2Engine))
+                : t(l2EngineLabelKey(activeL2Engine, isPlanned))
             }
             className={cn(
               "hidden md:inline-flex h-6 items-center rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0",
@@ -173,7 +175,7 @@ export function InsarWorkbenchTopbar({
                 : "border-sp-line bg-sp-surface text-sp-text-secondary",
             )}
           >
-            {t(l2EngineLabelKey(activeL2Engine))}
+            {t(l2EngineLabelKey(activeL2Engine, isPlanned))}
           </span>
         )}
       </div>
