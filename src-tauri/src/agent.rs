@@ -3005,12 +3005,56 @@ impl DesktopGeeAgentService {
             }
         };
 
-        let chosen_freq = input
-            .get("selected_frequency")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        let explicit_freqs: Option<Vec<String>> = if let Some(arr) =
+            input.get("selected_frequencies").and_then(Value::as_array)
+        {
+            if arr.is_empty() {
+                return json!({
+                    "ok": false,
+                    "source_batch_id": source_batch_id,
+                    "error": "INVALID_NISAR_FREQUENCY",
+                });
+            }
+            let mut normalized = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(code) = item.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if !normalized.iter().any(|existing| existing == code) {
+                    normalized.push(code.to_owned());
+                }
+            }
+            Some(normalized)
+        } else {
+            None
+        };
+        let explicit_primary_freq: Option<String> = match input.get("selected_frequency") {
+            Some(v) if !v.is_null() => {
+                let Some(code) = v.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if let Some(ref listed) = explicit_freqs {
+                    if listed.first().map(String::as_str) != Some(code) {
+                        return json!({
+                            "ok": false,
+                            "source_batch_id": source_batch_id,
+                            "error": "INVALID_NISAR_FREQUENCY",
+                        });
+                    }
+                }
+                Some(code.to_owned())
+            }
+            _ => explicit_freqs.as_ref().and_then(|v| v.first().cloned()),
+        };
+        let chosen_freq = explicit_primary_freq
             .or_else(|| {
                 preflight
                     .common_selections
@@ -3118,15 +3162,8 @@ impl DesktopGeeAgentService {
                     expected_workbench_revision,
                     subset_draft_geometry,
                     selected_frequency: freq.clone(),
-                    selected_frequencies: input
-                        .get("selected_frequencies")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
+                    selected_frequencies: explicit_freqs
+                        .clone()
                         .unwrap_or_else(|| vec![freq.clone()]),
                     selected_polarizations: pols.clone(),
                     concat_adjacent_rslc_frames: false,
@@ -3253,14 +3290,49 @@ impl DesktopGeeAgentService {
                 .clamp(1, 8),
         });
         if let Some(obj) = input.as_object_mut() {
-            for key in [
-                "selected_frequency",
-                "selected_frequencies",
-                "selected_polarizations",
-            ] {
-                if let Some(val) = options.get(key) {
-                    obj.insert(key.to_owned(), val.clone());
+            let norm_freqs: Option<Vec<String>> = match options.get("selected_frequencies") {
+                Some(raw) => {
+                    let arr = raw.as_array().ok_or(ErrorClass::InvalidParameters)?;
+                    if arr.is_empty() {
+                        return Err(ErrorClass::InvalidParameters);
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let code = entry
+                            .as_str()
+                            .and_then(normalize_nisar_frequency_strict)
+                            .ok_or(ErrorClass::InvalidParameters)?;
+                        if !out.iter().any(|existing| existing == code) {
+                            out.push(code.to_owned());
+                        }
+                    }
+                    Some(out)
                 }
+                None => None,
+            };
+            let norm_primary: Option<String> = match options.get("selected_frequency") {
+                Some(raw) => {
+                    let code = raw
+                        .as_str()
+                        .and_then(normalize_nisar_frequency_strict)
+                        .ok_or(ErrorClass::InvalidParameters)?;
+                    if let Some(ref listed) = norm_freqs {
+                        if listed.first().map(String::as_str) != Some(code) {
+                            return Err(ErrorClass::InvalidParameters);
+                        }
+                    }
+                    Some(code.to_owned())
+                }
+                None => norm_freqs.as_ref().and_then(|v| v.first().cloned()),
+            };
+            if let Some(primary) = norm_primary {
+                obj.insert("selected_frequency".to_owned(), json!(primary));
+            }
+            if let Some(freqs) = norm_freqs {
+                obj.insert("selected_frequencies".to_owned(), json!(freqs));
+            }
+            if let Some(val) = options.get("selected_polarizations") {
+                obj.insert("selected_polarizations".to_owned(), val.clone());
             }
         }
         if let Some(bbox_val) = options.get("aoi_bbox") {
@@ -3338,6 +3410,7 @@ impl DesktopGeeAgentService {
         let selected_frequency = preflight_val
             .get("selected_frequency")
             .and_then(Value::as_str)
+            .and_then(normalize_nisar_frequency_strict)
             .unwrap_or("A")
             .to_owned();
         let selected_polarizations: Vec<String> = preflight_val
@@ -15331,6 +15404,234 @@ data: [DONE]
             .unwrap()
             .unwrap()
             .is_empty());
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_nisar_subset_normalizes_frequency_and_handles_frequencies_only() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-freqnorm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let batch_id = "nisar-freqnorm-batch";
+        let item_id =
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000099-ASF";
+        let footprint = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_G9900000099_P05023_N_F_J_001".to_owned(),
+            acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+            footprint_geojson: Some(footprint.clone()),
+            metadata: serde_json::Map::from_iter([
+                (
+                    "logical_dataset".to_owned(),
+                    json!("sar.nisar.l.rslc.provisional.v1"),
+                ),
+                ("band".to_owned(), json!("L")),
+                ("processing_level".to_owned(), json!("RSLC")),
+                ("science_level".to_owned(), json!("L1")),
+                ("production_configuration".to_owned(), json!("PR")),
+                ("crid".to_owned(), json!("P05023")),
+                ("product_specification_version".to_owned(), json!("1.5.0")),
+                (
+                    "collection_profile_id".to_owned(),
+                    json!("asf.nisar.l.rslc.provisional.v1"),
+                ),
+                ("quality_status".to_owned(), json!("Provisional")),
+                ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                ("frequency_b_polarization".to_owned(), json!("HH")),
+            ]),
+            payload: serde_json::Map::new(),
+            asset_access: Some(insar_core::FrozenAssetAccess {
+                reference: insar_core::StableAssetReference {
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    collection_id: "C2853145197-ASF".to_owned(),
+                    provider_product_id: "G9900000099-ASF".to_owned(),
+                    provider_product_key: item_id.to_owned(),
+                    canonical_product_key: None,
+                    asset_key: "science-rslc-hdf5".to_owned(),
+                    stable_asset_key: format!("{item_id}::ASSET::science-rslc-hdf5"),
+                },
+                descriptor: insar_core::AssetAccessDescriptor {
+                    resolver_id: "earthdata_https".to_owned(),
+                    scheme: insar_core::AssetAccessScheme::EarthdataHttps,
+                    stable_href: None,
+                    requires_credentials: false,
+                    credential_profile: None,
+                    resolver_parameters: insar_core::AssetResolverParameters {},
+                },
+                role: insar_core::AssetRole::Primary,
+                file_name: Some("G9900000099-ASF.h5".to_owned()),
+                expected_size_bytes: Some(12_000_000_000),
+                checksum_algorithm: Some("sha256".to_owned()),
+                checksum_value: Some("f".repeat(64)),
+            }),
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.nisar.earthdata-complete-hdf5.v2".to_owned(),
+                collection_profile_id: Some("asf.nisar.l.rslc.provisional.v1".to_owned()),
+            }),
+        };
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: batch_id.to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(footprint),
+                            query: serde_json::Map::new(),
+                            search_stats: None,
+                            candidates: vec![item],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: batch_id.to_owned(),
+                            checked_item_ids: vec![item_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .expect("save NISAR batch");
+            })
+            .expect("with_store");
+
+        let output_root = root.join("subset-output");
+        let _ = std::fs::create_dir_all(&output_root);
+
+        // (c) Conflicting primary frequency vs first entry of selected_frequencies fails closed.
+        let conflict = svc.application_create_task(
+            batch_id,
+            0,
+            &[item_id.to_owned()],
+            &json!({
+                "nisar_subset": true,
+                "selected_frequency": "B",
+                "selected_frequencies": ["A", "B"],
+                "selected_polarizations": ["HH"],
+                "output_root": output_root.to_string_lossy().to_string(),
+            }),
+        );
+        assert!(
+            matches!(
+                conflict,
+                Err(insar_agent::executor::ErrorClass::InvalidParameters)
+            ),
+            "conflicting frequency combo must fail closed, got {conflict:?}"
+        );
+
+        // (a) selected_frequencies: ["B"] without selected_frequency succeeds and uses primary "B".
+        let res_b = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "nisar_subset": true,
+                    "selected_frequencies": ["B"],
+                    "selected_polarizations": ["HH"],
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("selected_frequencies: [\"B\"] without selected_frequency must succeed");
+        let task_id_b = res_b["task_id"].as_str().expect("task_id_b");
+        assert_eq!(res_b["created"], json!(true));
+        let items_b = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id_b)
+                    .expect("load task_b")
+                    .expect("task_b exists")
+                    .snapshot
+                    .candidates
+            })
+            .expect("with_store");
+        let env_b = items_b[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("env_b");
+        assert_eq!(
+            env_b.get("selected_frequency").and_then(Value::as_str),
+            Some("B"),
+            "primary frequency must be B when only selected_frequencies: [\"B\"] is given"
+        );
+
+        // (b) selected_frequency: "frequencyB" normalizes to canonical "B".
+        let res_norm = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "nisar_subset": true,
+                    "selected_frequency": "frequencyB",
+                    "selected_polarizations": ["HH"],
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("selected_frequency: \"frequencyB\" must normalize and succeed");
+        let task_id_norm = res_norm["task_id"].as_str().expect("task_id_norm");
+        let items_norm = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id_norm)
+                    .expect("load task_norm")
+                    .expect("task_norm exists")
+                    .snapshot
+                    .candidates
+            })
+            .expect("with_store");
+        let env_norm = items_norm[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("env_norm");
+        assert_eq!(
+            env_norm.get("selected_frequency").and_then(Value::as_str),
+            Some("B"),
+            "frequencyB must normalize to canonical B"
+        );
+
+        // Also accept lowercase "b" via preflight.
+        let preflight_b = svc.execute_nisar_subset_preflight(&json!({
+            "source_batch_id": batch_id,
+            "source_item_ids": [item_id],
+            "bbox": [105.2, 38.2, 106.2, 39.2],
+            "selected_frequency": "b",
+            "selected_polarizations": ["HH"],
+        }));
+        assert_eq!(preflight_b["ok"], json!(true));
+        assert_eq!(preflight_b["selected_frequency"], json!("B"));
+
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

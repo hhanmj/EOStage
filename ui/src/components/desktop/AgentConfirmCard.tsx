@@ -27,7 +27,10 @@ import {
   defaultDirOffer,
   validateLocalOutputDir,
 } from "../../shell/api/confirmCardOutputDir";
-import { resolveApprovedOutputDir } from "../../shell/api/approvedOutputDirMemory";
+import {
+  resolveApprovedOutputDir,
+  recallApprovedNisarSubset,
+} from "../../shell/api/approvedOutputDirMemory";
 import { mappedSourceName } from "../../shell/api/sourceDisplayName";
 import { formatByteSize } from "@/lib/formatByteSize";
 import { MAP_ASC_COLOR, MAP_DESC_COLOR } from "../WorkbenchMap";
@@ -279,11 +282,19 @@ export function AgentConfirmCard({
     sourceLabel,
     productIdentifier,
   ]);
+  const proj = projectConfirmCard(item, subsequentProgress);
+  const recalledNisarSubset = recallApprovedNisarSubset(item.plan_id);
   const [includeNisarSubset, setIncludeNisarSubset] = useState<boolean>(() => {
     if (typeof snapshotRecord.nisar_subset === "boolean") {
       return snapshotRecord.nisar_subset;
     }
-    return snapshotRecord.nisar_subset_available !== false;
+    if (typeof recalledNisarSubset === "boolean") {
+      return recalledNisarSubset;
+    }
+    // Only default-check AOI subset while awaiting manual confirmation;
+    // auto-executed or terminal cards without a recorded subset choice match
+    // actual backend execution (full scene).
+    return proj.state === "pending" && !item.auto_executed;
   });
   const nisarSubsetFreqLabel = useMemo(() => {
     const freqs = Array.isArray(snapshotRecord.selected_frequencies)
@@ -320,7 +331,6 @@ export function AgentConfirmCard({
   const [editingDir, setEditingDir] = useState<boolean>(false);
   const [dirDraft, setDirDraft] = useState<string>("");
 
-  const proj = projectConfirmCard(item, subsequentProgress);
   const trimmedSourceLabel = sourceLabel?.trim() || "";
   const sourceText =
     (trimmedSourceLabel && trimmedSourceLabel !== t("agent.unknown") ? trimmedSourceLabel : null) ??

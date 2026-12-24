@@ -40,3 +40,22 @@ export function resolveApprovedOutputDir(
 export function clearApprovedOutputDirs(): void {
   approvedDirs.clear();
 }
+
+const approvedNisarSubsets = new Map<string, boolean>();
+
+export function rememberApprovedNisarSubset(
+  planId: string,
+  enabled: boolean | null | undefined,
+): void {
+  if (typeof planId !== "string" || !planId) return;
+  if (typeof enabled !== "boolean") return;
+  approvedNisarSubsets.set(planId, enabled);
+}
+
+export function recallApprovedNisarSubset(planId: string): boolean | null {
+  return approvedNisarSubsets.has(planId) ? approvedNisarSubsets.get(planId)! : null;
+}
+
+export function clearApprovedNisarSubsets(): void {
+  approvedNisarSubsets.clear();
+}

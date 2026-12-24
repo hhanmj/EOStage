@@ -12,9 +12,14 @@ import type {
 import { findTerminalProgressForPlan } from "../../shell/api/agentConversationLogic";
 import type { ApplicationTask } from "../../shell/api/types";
 import { getPreciseOrbitPreference } from "../../lib/preciseOrbitPreferences";
+import {
+  rememberApprovedNisarSubset,
+  clearApprovedNisarSubsets,
+} from "../../shell/api/approvedOutputDirMemory";
 
 test.afterEach(() => {
   cleanup();
+  clearApprovedNisarSubsets();
 });
 
 const baseSnapshot = {
@@ -1260,6 +1265,87 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
       assert.ok(params.textContent?.includes("频段 A+B"));
       assert.ok(params.textContent?.includes("极化 HH"));
       view2.unmount();
+    }
+  );
+
+  // 23. auto_executed & manual uncheck remount preserve unchecked state and full-scene size
+  await suite.test(
+    "23. NISAR confirm card: auto_executed 与手动取消勾选重挂载均保持未勾选与全景体积",
+    () => {
+      const autoItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 28,
+        run_id: "run-nisar-auto-full",
+        plan_id: "plan-nisar-auto-full",
+        plan_hash: "hash-nisar-auto-full",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+          nisar_subset_available: true,
+          estimated_bytes: 120_000_000_000,
+          estimated_subset_bytes: 600_000_000,
+          full_scene_bytes: 120_000_000_000,
+        },
+        auto_executed: true,
+      };
+      const autoView = render(<AgentConfirmCard item={autoItem} />);
+      const autoToggle = autoView.getByTestId("agent-confirm-nisar-subset") as HTMLInputElement;
+      assert.equal(autoToggle.checked, false);
+      assert.ok(/120(\.0)?\s*GB|111\.8\s*GB/.test(autoView.container.textContent ?? ""));
+      autoView.unmount();
+
+      // Pending card -> user manually unchecks -> approves -> remount as approved
+      const pendingItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 29,
+        run_id: "run-nisar-manual-full",
+        plan_id: "plan-nisar-manual-full",
+        plan_hash: "hash-nisar-manual-full",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+          nisar_subset_available: true,
+          estimated_bytes: 120_000_000_000,
+          estimated_subset_bytes: 600_000_000,
+          full_scene_bytes: 120_000_000_000,
+        },
+        auto_executed: false,
+      };
+      const approvals: Array<{ nisarSubset?: boolean }> = [];
+      const firstView = render(
+        <AgentConfirmCard
+          item={pendingItem}
+          onApprove={(planId, _snap, _dir, _orb, opts) => {
+            approvals.push(opts ?? {});
+            rememberApprovedNisarSubset(planId, opts?.nisarSubset);
+          }}
+        />
+      );
+      const toggle1 = firstView.getByTestId("agent-confirm-nisar-subset") as HTMLInputElement;
+      assert.equal(toggle1.checked, true);
+      fireEvent.click(toggle1);
+      assert.equal(toggle1.checked, false);
+      fireEvent.click(firstView.getByRole("button", { name: "加入下载队列" }));
+      assert.deepStrictEqual(approvals[0], { nisarSubset: false });
+      firstView.unmount();
+
+      const approvedProgress: StreamProgressCardItem = {
+        kind: "progress_card",
+        seq: 30,
+        run_id: "run-nisar-manual-full",
+        plan_id: "plan-nisar-manual-full",
+        status: "approved",
+        created_task_ids: ["nisar_sub_1"],
+      };
+      const remountedView = render(
+        <AgentConfirmCard item={pendingItem} subsequentProgress={approvedProgress} />
+      );
+      const toggle2 = remountedView.getByTestId("agent-confirm-nisar-subset") as HTMLInputElement;
+      assert.equal(toggle2.checked, false);
+      assert.ok(/120(\.0)?\s*GB|111\.8\s*GB/.test(remountedView.container.textContent ?? ""));
+      remountedView.unmount();
     }
   );
 });

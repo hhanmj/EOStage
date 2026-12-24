@@ -3445,10 +3445,20 @@ fn approval_view(decision: &str, mode: PermissionMode, reasons: &[CardReason]) -
 /// Aggregates confirm-card facts across ALL `create_task` steps in one plan
 /// so multi-step plans (e.g., Asc + Desc) never hide later scenes or bytes from
 /// the confirm card or permission gate.
+fn output_dir_source_trust_rank(source: Option<&str>) -> u8 {
+    match source {
+        Some("default") => 3,
+        Some("chosen_on_card") => 2,
+        Some("from_message") => 1,
+        Some("model_suggested") => 0,
+        _ => 0,
+    }
+}
+
 fn card_snapshot_for_create_tasks(
     store: &TaskStore,
     steps: &[&Value],
-    first_output_dir_source: Option<&str>,
+    output_dir_sources: &[Option<&str>],
 ) -> Result<(Value, String, serde_json::Map<String, Value>), HostError> {
     let mut total_items = 0usize;
     let mut total_queued = 0u64;
@@ -3463,7 +3473,9 @@ fn card_snapshot_for_create_tasks(
     let mut seen_orbits: Vec<String> = Vec::new();
     let mut previews: Vec<Value> = Vec::new();
     let mut first_batch: Option<insar_core::FrozenSearchBatch> = None;
-    let mut first_output_dir: Option<String> = None;
+    let mut common_output_dir: Option<Option<String>> = None;
+    let mut lowest_output_dir_source: Option<&str> = None;
+    let mut output_dir_conflict = false;
     let mut common_freq: Option<Option<String>> = None;
     let mut common_freqs: Option<Option<Vec<String>>> = None;
     let mut common_pols: Option<Option<Vec<String>>> = None;
@@ -3519,19 +3531,21 @@ fn card_snapshot_for_create_tasks(
         let selected_frequency = options
             .and_then(|o| o.get("selected_frequency"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(normalize_nisar_freq_code)
             .map(str::to_owned);
         let selected_frequencies: Option<Vec<String>> = options
             .and_then(|o| o.get("selected_frequencies"))
             .and_then(Value::as_array)
             .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
+                let mut norm = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(code) = item.as_str().and_then(normalize_nisar_freq_code) {
+                        if !norm.iter().any(|existing: &String| existing == code) {
+                            norm.push(code.to_owned());
+                        }
+                    }
+                }
+                norm
             })
             .filter(|v| !v.is_empty());
         let selected_polarizations: Option<Vec<String>> = options
@@ -3614,14 +3628,48 @@ fn card_snapshot_for_create_tasks(
             }
         }
         previews.extend(selected_items_preview(&selection.items));
+        let step_output_dir = options
+            .and_then(|o| o.get("output_root"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let step_source = output_dir_sources.get(idx).copied().flatten();
+        match (&step_output_dir, &common_output_dir) {
+            (None, _) => {
+                output_dir_conflict = true;
+                common_output_dir = Some(None);
+                lowest_output_dir_source = None;
+            }
+            (Some(dir), None) => {
+                common_output_dir = Some(Some(dir.clone()));
+                lowest_output_dir_source = step_source;
+            }
+            (Some(dir), Some(Some(existing))) if existing == dir => {
+                if step_source.is_none()
+                    || lowest_output_dir_source.is_none()
+                    || output_dir_source_trust_rank(step_source)
+                        < output_dir_source_trust_rank(lowest_output_dir_source)
+                {
+                    lowest_output_dir_source = step_source;
+                }
+            }
+            (Some(_), Some(_)) => {
+                output_dir_conflict = true;
+                common_output_dir = Some(None);
+                lowest_output_dir_source = None;
+            }
+        }
         if idx == 0 {
-            first_output_dir = options
-                .and_then(|o| o.get("output_root"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
             first_batch = Some(batch.clone());
         }
     }
+
+    let (resolved_output_dir, resolved_output_dir_source) = if output_dir_conflict {
+        (None, None)
+    } else {
+        (common_output_dir.flatten(), lowest_output_dir_source)
+    };
 
     let batch = first_batch.ok_or(HostError::Invalid)?;
     let mut snapshot = json!({
@@ -3633,8 +3681,8 @@ fn card_snapshot_for_create_tasks(
             "product": format!("{total_items} 个产品"),
         },
         "estimated_bytes": total_displayed_bytes,
-        "output_dir": first_output_dir,
-        "output_dir_source": first_output_dir_source,
+        "output_dir": resolved_output_dir,
+        "output_dir_source": resolved_output_dir_source,
         "result_count": total_items,
         "already_queued_count": total_queued,
         "orbit_directions": seen_orbits,
@@ -3682,7 +3730,7 @@ fn card_snapshot(
     let input = step.get("input").ok_or(HostError::Invalid)?;
     let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or("");
     match step.get("tool_id").and_then(Value::as_str) {
-        Some("create_task") => card_snapshot_for_create_tasks(store, &[step], output_dir_source),
+        Some("create_task") => card_snapshot_for_create_tasks(store, &[step], &[output_dir_source]),
         Some(tool @ ("task_action" | "update_download_task")) => {
             let task = store
                 .load_task_record(field("task_id"))?
@@ -15434,13 +15482,15 @@ where
             let tool_id = frozen[index]["tool_id"].as_str().unwrap_or("").to_owned();
             let snapshot = match self.service.with_store(|store| {
                 if tool_id == "create_task" {
-                    let create_steps: Vec<&Value> = frozen
+                    let (create_steps, create_sources): (Vec<&Value>, Vec<Option<&str>>) = frozen
                         .iter()
-                        .filter(|step| {
+                        .zip(sources.iter())
+                        .filter(|(step, _)| {
                             step.get("tool_id").and_then(Value::as_str) == Some("create_task")
                         })
-                        .collect();
-                    card_snapshot_for_create_tasks(store, &create_steps, sources[index])
+                        .map(|(step, source)| (step, *source))
+                        .unzip();
+                    card_snapshot_for_create_tasks(store, &create_steps, &create_sources)
                 } else {
                     card_snapshot(store, &frozen[index], sources[index])
                 }
@@ -19851,6 +19901,136 @@ mod tests {
         assert!(!art_dir.exists());
         assert!(!root.join("sessions").join("sess-1").exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn card_snapshot_normalizes_nisar_frequency_and_aggregates_multi_step_output_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_session_nisar_r2_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mut store = TaskStore::open(root.join("store.sqlite")).expect("open temp store");
+        let batch_id = "nisar-r2-batch";
+        let item_id = "PROVIDER::asf.nasa.earthdata::COLLECTION::C1::ITEM::G-R2-1";
+        let fp = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 40.0], [105.0, 40.0], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.5, 38.5], [106.5, 38.5], [106.5, 39.5], [105.5, 39.5], [105.5, 38.5]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: batch_id.to_owned(),
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "测试区".to_owned(),
+                    aoi_geojson: Some(aoi),
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![insar_core::SnapshotItem {
+                        item_id: item_id.to_owned(),
+                        provider_id: "asf.nasa.earthdata".to_owned(),
+                        display_name: "NISAR_L1_PR_RSLC_001_016_A_001".to_owned(),
+                        acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                        footprint_geojson: Some(fp),
+                        metadata: serde_json::Map::from_iter([
+                            (
+                                "logical_dataset".to_owned(),
+                                json!("sar.nisar.l.rslc.provisional.v1"),
+                            ),
+                            ("size_bytes".to_owned(), json!(100_000_000_000_u64)),
+                            ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                            ("frequency_b_polarization".to_owned(), json!("HH")),
+                        ]),
+                        payload: serde_json::Map::new(),
+                        asset_access: None,
+                        execution_policy: None,
+                    }],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: batch_id.to_owned(),
+                    checked_item_ids: vec![item_id.to_owned()],
+                    page_index: 0,
+                    page_size: 20,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .expect("save batch");
+
+        let mk_step = |options: Value| {
+            json!({
+                "tool_id": "create_task",
+                "input": {
+                    "batch_id": batch_id,
+                    "revision": 0,
+                    "item_ids": [item_id],
+                    "options": options,
+                }
+            })
+        };
+
+        // (a) selected_frequency: "frequencyB" & selected_frequencies: ["frequencyB", "a"] normalize to "B" / ["B", "A"]
+        let s_norm = mk_step(json!({
+            "output_root": "/tmp/dl-a",
+            "nisar_subset": true,
+            "selected_frequency": "frequencyB",
+            "selected_frequencies": ["frequencyB", "a", "B"],
+            "selected_polarizations": ["HH"]
+        }));
+        let (snap_norm, _, _) =
+            card_snapshot_for_create_tasks(&store, &[&s_norm], &[Some("default")])
+                .expect("norm snapshot");
+        assert_eq!(snap_norm["selected_frequency"], json!("B"));
+        assert_eq!(snap_norm["selected_frequencies"], json!(["B", "A"]));
+
+        // (b) Step 0 default + Step 1 model_suggested different path -> output_dir = null, source = null
+        let s0 = mk_step(json!({"output_root": "/tmp/dl-default"}));
+        let s1_diff = mk_step(json!({"output_root": "/tmp/dl-model-other"}));
+        let (snap_diff, _, _) = card_snapshot_for_create_tasks(
+            &store,
+            &[&s0, &s1_diff],
+            &[Some("default"), Some("model_suggested")],
+        )
+        .expect("diff snapshot");
+        assert_eq!(snap_diff["output_dir"], Value::Null);
+        assert_eq!(snap_diff["output_dir_source"], Value::Null);
+
+        // (c) Step 0 valid + Step 1 missing output_root -> output_dir = null, source = null
+        let s1_missing = mk_step(json!({}));
+        let (snap_missing, _, _) =
+            card_snapshot_for_create_tasks(&store, &[&s0, &s1_missing], &[Some("default"), None])
+                .expect("missing snapshot");
+        assert_eq!(snap_missing["output_dir"], Value::Null);
+        assert_eq!(snap_missing["output_dir_source"], Value::Null);
+
+        // (d) Step 0 default + Step 1 model_suggested same path -> output_dir preserved, lowest trust source
+        let s1_same = mk_step(json!({"output_root": "/tmp/dl-default"}));
+        let (snap_same, _, _) = card_snapshot_for_create_tasks(
+            &store,
+            &[&s0, &s1_same],
+            &[Some("default"), Some("model_suggested")],
+        )
+        .expect("same snapshot");
+        assert_eq!(snap_same["output_dir"], json!("/tmp/dl-default"));
+        assert_eq!(snap_same["output_dir_source"], json!("model_suggested"));
+        drop(store);
         let _ = fs::remove_dir_all(&root);
     }
 }

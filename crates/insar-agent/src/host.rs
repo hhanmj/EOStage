@@ -412,14 +412,13 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
                     "options.aoi_bbox must be within WGS84 bounds with east > west and north > south",
                 )?;
             }
-            let valid_freq = |s: &str| {
-                matches!(
-                    s.trim().to_ascii_lowercase().as_str(),
-                    "a" | "b" | "frequencya" | "frequencyb"
-                )
+            let normalize_freq = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+                "a" | "frequencya" => Some("A"),
+                "b" | "frequencyb" => Some("B"),
+                _ => None,
             };
             let valid_pol = |s: &str| {
-                matches!(s, "HH" | "HV" | "VV" | "VH" | "RH" | "RV")
+                matches!(s, "HH" | "HV" | "VV" | "VH" | "RH" | "RV" | "LH" | "LV")
             };
             if let Some(pols) = options_obj.get("selected_polarizations") {
                 let arr = pols
@@ -429,24 +428,50 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
                     !arr.is_empty()
                         && arr.len() <= 8
                         && arr.iter().all(|v| v.as_str().is_some_and(valid_pol)),
-                    "options.selected_polarizations must contain valid NISAR polarizations (HH, HV, VV, VH, RH, RV)",
+                    "options.selected_polarizations must contain valid NISAR polarizations (HH, HV, VV, VH, RH, RV, LH, LV)",
                 )?;
             }
-            if let Some(freqs) = options_obj.get("selected_frequencies") {
-                let arr = freqs
-                    .as_array()
-                    .ok_or_else(|| "options.selected_frequencies must be an array".to_owned())?;
+            let primary_freq = match options_obj.get("selected_frequency") {
+                Some(v) => Some(
+                    v.as_str()
+                        .and_then(normalize_freq)
+                        .ok_or_else(|| {
+                            "options.selected_frequency must be A, B, frequencyA, or frequencyB"
+                                .to_owned()
+                        })?,
+                ),
+                None => None,
+            };
+            let first_listed_freq = match options_obj.get("selected_frequencies") {
+                Some(v) => {
+                    let arr = v
+                        .as_array()
+                        .ok_or_else(|| "options.selected_frequencies must be an array".to_owned())?;
+                    require(
+                        !arr.is_empty() && arr.len() <= 4,
+                        "options.selected_frequencies must contain 1 to 4 entries",
+                    )?;
+                    let mut first = None;
+                    for entry in arr {
+                        let norm = entry
+                            .as_str()
+                            .and_then(normalize_freq)
+                            .ok_or_else(|| {
+                                "options.selected_frequencies must contain only A, B, frequencyA, or frequencyB"
+                                    .to_owned()
+                            })?;
+                        if first.is_none() {
+                            first = Some(norm);
+                        }
+                    }
+                    first
+                }
+                None => None,
+            };
+            if let (Some(primary), Some(first)) = (primary_freq, first_listed_freq) {
                 require(
-                    !arr.is_empty()
-                        && arr.len() <= 4
-                        && arr.iter().all(|v| v.as_str().is_some_and(valid_freq)),
-                    "options.selected_frequencies must contain only A, B, frequencyA, or frequencyB",
-                )?;
-            }
-            if let Some(freq) = options_obj.get("selected_frequency") {
-                require(
-                    freq.as_str().is_some_and(valid_freq),
-                    "options.selected_frequency must be A, B, frequencyA, or frequencyB",
+                    primary == first,
+                    "options.selected_frequency must match the first entry of options.selected_frequencies",
                 )?;
             }
             Ok(())

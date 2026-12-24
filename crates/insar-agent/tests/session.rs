@@ -19456,6 +19456,8 @@ fn create_task_rejects_invalid_nisar_subset_options_at_propose_plan() {
     let invalid_cases = vec![
         json!({"layout": "direct", "concurrency": 4, "selected_frequency": "L"}),
         json!({"layout": "direct", "concurrency": 4, "selected_frequencies": ["A", "INVALID"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "B", "selected_frequencies": ["A", "B"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "A", "selected_frequencies": ["B"]}),
         json!({"layout": "direct", "concurrency": 4, "selected_polarizations": ["hh"]}),
         json!({"layout": "direct", "concurrency": 4, "aoi_bbox": [200.0, 10.0, 210.0, 20.0]}),
         json!({"layout": "direct", "concurrency": 4, "nisar_subset": "false"}),
@@ -19477,6 +19479,26 @@ fn create_task_rejects_invalid_nisar_subset_options_at_propose_plan() {
         assert!(
             problem.is_some(),
             "invalid create_task options must be rejected: {options}"
+        );
+    }
+    let valid_cases = vec![
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "frequencyB", "selected_frequencies": ["B", "A"], "selected_polarizations": ["LH", "LV"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "a", "selected_frequencies": ["frequencyA"], "selected_polarizations": ["HH", "HV"]}),
+    ];
+    for options in valid_cases {
+        let problem = insar_agent::host::input_problem(
+            "create_task",
+            &json!({
+                "batch_id": "nisar-batch",
+                "revision": 0,
+                "item_ids": ["item-1"],
+                "event_id": "evt-1",
+                "options": options,
+            }),
+        );
+        assert!(
+            problem.is_none(),
+            "valid create_task options must be accepted: {options} -> {problem:?}"
         );
     }
 }

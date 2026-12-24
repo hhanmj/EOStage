@@ -292,6 +292,7 @@ import { useAgentActivityNotifier } from "./agentActivityHooks";
 import {
   rememberApprovedOutputDir,
   recallApprovedOutputDir,
+  rememberApprovedNisarSubset,
 } from "@/shell/api/approvedOutputDirMemory";
 import {
   projectApproval,
@@ -6306,6 +6307,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       // 底层对应 agent_plan_approve (必须原样回传 snapshot)
       await bridge.agent.planApprove(planId, rawSnapshot, outputDir);
       rememberApprovedOutputDir(planId, outputDir);
+      rememberApprovedNisarSubset(planId, options?.nisarSubset);
       // 主动触发一次拉取最新 progress_card 事件
       if (activeSessionId) {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
