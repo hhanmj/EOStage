@@ -856,6 +856,7 @@
    },
    "known_limitations": [
     "SAR queries should avoid mixing ascending/descending passes or incompatible polarizations (e.g. VV+VH vs HH).",
+    "For NISAR L-band RSLC search, frame_coverage only accepts FULL or PARTIAL (omit to match all frames; never pass ALL/ANY/BOTH). NISAR S-band (science.nisar.s.ssar.rslc.v1) does not support frame_coverage.",
     "Optical cloud_cover_lte reflects scene-level metadata and does not guarantee cloud-free pixels over a small AOI.",
     "DEM products differ in vertical datum (ellipsoid vs geoid) and surface vs bare-earth representation."
    ],

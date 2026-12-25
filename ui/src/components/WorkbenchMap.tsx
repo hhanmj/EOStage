@@ -138,7 +138,14 @@ import {
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { GlobeCompassButton } from "./map/GlobeCompassButton";
-import { buildGlobeLayers, rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import {
+  buildGlobeLayers,
+  DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+  isSafeQuicklookOverlayBbox,
+  rasterSourceId,
+  unwrapDatelineGeometry,
+  type GlobeRasterOverlay,
+} from "@/lib/spatial/globeLayers";
 import { shouldShow3dCompass } from "@/lib/spatial/maplibreGuardrails";
 import { useIsSceneHovered, type SceneHoverStore } from "@/lib/sceneHoverStore";
 
@@ -1166,9 +1173,6 @@ function MapToolbar({
   drawMode,
   drawActive,
   drawDisabled = false,
-  canEditAoi = false,
-  editingVertices = false,
-  onToggleEditVertices,
   globeMode = false,
   globeToggleEnabled = false,
   onToggleGlobe,
@@ -1185,9 +1189,6 @@ function MapToolbar({
   drawMode: WorkbenchDrawMode;
   drawActive: boolean;
   drawDisabled?: boolean;
-  canEditAoi?: boolean;
-  editingVertices?: boolean;
-  onToggleEditVertices?: () => void;
   globeMode?: boolean;
   globeToggleEnabled?: boolean;
   onToggleGlobe?: () => void;
@@ -1319,23 +1320,6 @@ function MapToolbar({
           >
             <Square className="h-4 w-4" />
           </MapToolButton>
-          {canEditAoi && onToggleEditVertices && (
-            <MapToolButton
-              declutter
-              disabled={drawDisabled}
-              dataTestId="map-tool-btn-edit-vertices"
-              ariaPressed={editingVertices}
-              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 7 ? tooltipId : undefined}
-              title={t("panels.map.editAoiVertices")}
-              active={!drawDisabled && editingVertices}
-              onHover={(el) => updateTooltipForButton(el, t("panels.map.editAoiVertices"), 7)}
-              onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.editAoiVertices"), 7)}
-              onBlurButton={hideFluidTooltip}
-              onClick={onToggleEditVertices}
-            >
-              <PencilRuler className="h-4 w-4" />
-            </MapToolButton>
-          )}
           <MapToolButton
             declutter
             disabled={drawDisabled}
@@ -1425,18 +1409,6 @@ function MapToolbar({
             >
               <Square className="h-4 w-4" />
             </MapToolButton>
-            {canEditAoi && onToggleEditVertices && (
-              <MapToolButton
-                disabled={drawDisabled}
-                dataTestId="map-tool-btn-edit-vertices"
-                ariaPressed={editingVertices}
-                title={t("panels.map.editAoiVertices")}
-                active={!drawDisabled && editingVertices}
-                onClick={onToggleEditVertices}
-              >
-                <PencilRuler className="h-4 w-4" />
-              </MapToolButton>
-            )}
           </div>
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton disabled={drawDisabled} title={t("panels.map.clearLayers")} onClick={onClearLayers}>
@@ -1457,7 +1429,7 @@ function MapToolbar({
             </div>
           )}
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
-            <MapToolButton title={t("panels.map.switchBasemap")} active={layersOpen} onClick={onToggleLayers}>
+            <MapToolButton dataTestId="map-tool-btn-layers" title={t("panels.map.switchBasemap")} active={layersOpen} onClick={onToggleLayers}>
               <Layers className="h-4 w-4" />
             </MapToolButton>
           </div>
@@ -2700,6 +2672,7 @@ function WorkbenchMapComponent({
   // PR2 unified MapLibre engine supports all 17 basemaps (including GCJ-02 via gcj02://) in 2D and 3D.
   const globeBasemapFallback = false;
   const [editingVertices, setEditingVertices] = useState(false);
+  const aoiRingBeforeEditRef = useRef<[number, number][] | null>(null);
   const [layersOpen, setLayersOpen] = useState(false);
   const [localGeodataRasterOverlay, setLocalGeodataRasterOverlay] =
     useState<GeodataRasterOverlaySpec | null>(null);
@@ -2720,6 +2693,53 @@ function WorkbenchMapComponent({
   useEffect(() => {
     if (!canEditAoi) setEditingVertices(false);
   }, [canEditAoi]);
+  const captureCurrentEditableRing = useCallback((): [number, number][] | null => {
+    const geom = aoiGeometry as Record<string, unknown> | null | undefined;
+    if (geom && geom.type === "Polygon" && Array.isArray(geom.coordinates) && Array.isArray(geom.coordinates[0])) {
+      const ring = (geom.coordinates[0] as unknown[]).map((pt) => {
+        const pair = pt as number[];
+        return [Number(pair[0]), Number(pair[1])] as [number, number];
+      });
+      if (ring.length >= 4 && ring.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) {
+        return ring;
+      }
+    }
+    if (isValidBbox(aoiBbox)) {
+      return [
+        [aoiBbox.west, aoiBbox.south],
+        [aoiBbox.east, aoiBbox.south],
+        [aoiBbox.east, aoiBbox.north],
+        [aoiBbox.west, aoiBbox.north],
+        [aoiBbox.west, aoiBbox.south],
+      ];
+    }
+    return null;
+  }, [aoiBbox, aoiGeometry]);
+  const handleToggleEditVertices = useCallback(() => {
+    if (drawActive) onDrawActiveChange(false);
+    setEditingVertices((prev) => {
+      const next = !prev;
+      if (next) {
+        aoiRingBeforeEditRef.current = captureCurrentEditableRing();
+        setLayersOpen(false);
+      } else {
+        aoiRingBeforeEditRef.current = null;
+      }
+      return next;
+    });
+  }, [drawActive, onDrawActiveChange, captureCurrentEditableRing]);
+  const handleFinishEditVertices = useCallback(() => {
+    aoiRingBeforeEditRef.current = null;
+    setEditingVertices(false);
+  }, []);
+  const handleCancelEditVertices = useCallback(() => {
+    const saved = aoiRingBeforeEditRef.current;
+    aoiRingBeforeEditRef.current = null;
+    setEditingVertices(false);
+    if (saved) {
+      onPolygonDraw(saved);
+    }
+  }, [onPolygonDraw]);
   const effectiveGeodataOverlay = localGeodataRasterOverlay ?? geodataRasterOverlay ?? null;
   const getWorkspaceGeeSnapshot = useCallback(
     () => getGeeLayerStoreSnapshot(mapWorkspaceId),
@@ -3120,7 +3140,7 @@ function WorkbenchMapComponent({
           subtitle: entry.sceneId,
           persistence: "ephemeral",
           visible: true,
-          opacity: 1,
+          opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
           pinned: false,
           removable: false,
           reorderable: true,
@@ -4298,7 +4318,7 @@ function WorkbenchMapComponent({
           geojson: layer.source.geojson,
           opacity: layer.opacity,
         });
-      } else if (layer.kind === "preview" && layer.source.bbox) {
+      } else if (layer.kind === "preview" && layer.source.bbox && (layer.source.tileUrlTemplate || isSafeQuicklookOverlayBbox(layer.source.bbox))) {
         storeOverlayIds.add(layer.id);
         const matchingPinned = pinnedPreviews?.find((entry) => `preview:${entry.identity}` === layer.id);
         images.push({
@@ -4328,6 +4348,7 @@ function WorkbenchMapComponent({
         const storeId = `preview:${entry.identity}`;
         if (storeOverlayIds.has(storeId)) continue;
         if (!gisEffectiveVisible(storeId)) continue;
+        if (!entry.tileLayer && !isSafeQuicklookOverlayBbox(entry.bbox)) continue;
         images.push({
           id: storeId,
           bbox: entry.bbox,
@@ -4335,20 +4356,26 @@ function WorkbenchMapComponent({
           tileUrlTemplate: entry.tileLayer?.urlTemplate,
           maxZoom: 15,
           attribution: entry.tileLayer?.attribution,
-          opacity: gisLayerOpacity(storeId, 1),
+          opacity: gisLayerOpacity(storeId, DEFAULT_QUICKLOOK_OVERLAY_OPACITY),
         });
       }
     } else {
-      if (previewTileLayerVisible && previewTileStatus !== "failed" && previewTileLayer && isValidBbox(displayPreviewBbox)) {
+      if (previewTileLayerVisible && previewTileStatus !== "failed" && previewTileLayer && isSafeQuicklookOverlayBbox(displayPreviewBbox)) {
         images.push({
           id: `catalog-${previewTileLayer.identity}`,
           bbox: displayPreviewBbox,
           tileUrlTemplate: previewTileLayer.urlTemplate,
           maxZoom: 15,
           attribution: previewTileLayer.attribution,
+          opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
         });
-      } else if (previewMapVisible && preview?.url && isLocalDisplayBbox(displayPreviewBbox)) {
-        images.push({ id: "catalog-preview", bbox: displayPreviewBbox, url: preview.url });
+      } else if (previewMapVisible && preview?.url && isSafeQuicklookOverlayBbox(displayPreviewBbox)) {
+        images.push({
+          id: "catalog-preview",
+          bbox: displayPreviewBbox,
+          url: preview.url,
+          opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+        });
       }
     }
     const hasControlledPair = Boolean(
@@ -5091,16 +5118,11 @@ function WorkbenchMapComponent({
           drawMode={drawMode}
           drawActive={!drawDisabled && drawActive}
           drawDisabled={drawDisabled}
-          canEditAoi={canEditAoi}
-          editingVertices={editingVertices}
-          onToggleEditVertices={() => {
-            if (drawActive) onDrawActiveChange(false);
-            setEditingVertices((prev) => !prev);
-          }}
           globeMode={globeMode}
           globeToggleEnabled={globeToggleEnabled}
           onToggleGlobe={() => {
             if (drawActive) onDrawActiveChange(false);
+            aoiRingBeforeEditRef.current = null;
             setEditingVertices(false);
             setMapContextMenu(null);
             setGlobeMode((current) => !current);
@@ -5114,6 +5136,36 @@ function WorkbenchMapComponent({
           onZoomOut={() => globeZoomControls?.zoomOut()}
           declutter={declutter}
         />
+      )}
+
+      {editingVertices && !drawDisabled && (
+        <div
+          role="toolbar"
+          data-testid="aoi-vertex-edit-bar"
+          aria-label={t("panels.map.editAoiVertices")}
+          className="pointer-events-auto absolute bottom-12 left-1/2 z-[760] flex -translate-x-1/2 items-center gap-2 rounded-full border border-sp-line bg-sp-surface/95 px-3 py-1.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl"
+        >
+          <PencilRuler className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
+          <span className="whitespace-nowrap font-medium text-sp-text-secondary">
+            {t("panels.map.editingAoiVerticesHint")}
+          </span>
+          <button
+            type="button"
+            data-testid="aoi-vertex-edit-done-btn"
+            onClick={handleFinishEditVertices}
+            className="inline-flex h-6 shrink-0 items-center rounded-full bg-sp-accent-fill px-2.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 cursor-pointer"
+          >
+            {t("panels.map.finishEditVertices")}
+          </button>
+          <button
+            type="button"
+            data-testid="aoi-vertex-edit-cancel-btn"
+            onClick={handleCancelEditVertices}
+            className="inline-flex h-6 shrink-0 items-center rounded-full border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+          >
+            {t("panels.map.cancelEditVertices")}
+          </button>
+        </div>
       )}
 
       {chrome === "panel" && !declutter && geodataOverlayToggleChip && (
@@ -5536,6 +5588,9 @@ function WorkbenchMapComponent({
           <GisLayerManagerPanel
             workspaceId={mapWorkspaceId}
             swipeSupported={true}
+            canEditAoi={canEditAoi && !drawDisabled}
+            editingVertices={editingVertices}
+            onToggleEditVertices={handleToggleEditVertices}
             footerSummary={{
               basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
               labelsLabel: t(

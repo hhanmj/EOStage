@@ -236,6 +236,65 @@ fn is_supported_http_proxy_url(raw: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_registry_gee_proxy(raw: &str) -> Option<String> {
+    let mut enabled = false;
+    let mut server = String::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let val = parts[2..].join(" ");
+        match parts[0] {
+            "ProxyEnable" => {
+                let clean = val.trim();
+                enabled = clean == "0x1" || clean == "1";
+            }
+            "ProxyServer" => server = val.trim().to_owned(),
+            _ => {}
+        }
+    }
+    if !enabled || server.is_empty() {
+        return None;
+    }
+    if !server.contains('=') {
+        let lower = server.to_ascii_lowercase();
+        if is_supported_http_proxy_url(&lower) {
+            return Some(server);
+        }
+        if !lower.contains("://") {
+            return Some(format!("http://{server}"));
+        }
+        return None;
+    }
+    let mut https_addr: Option<String> = None;
+    let mut http_addr: Option<String> = None;
+    for seg in server.split(';') {
+        if let Some((proto, addr)) = seg.split_once('=') {
+            let p = proto.trim().to_ascii_lowercase();
+            let a = addr.trim();
+            if a.is_empty() {
+                continue;
+            }
+            if p == "https" {
+                https_addr = Some(a.to_owned());
+            } else if p == "http" {
+                http_addr = Some(a.to_owned());
+            }
+        }
+    }
+    let chosen = https_addr.or(http_addr)?;
+    let lower = chosen.to_ascii_lowercase();
+    if is_supported_http_proxy_url(&lower) {
+        Some(chosen)
+    } else if !lower.contains("://") {
+        Some(format!("http://{chosen}"))
+    } else {
+        None
+    }
+}
+
 fn resolve_effective_gee_proxy(app_data_dir: &Path) -> EffectiveGeeProxy {
     // 1. Resolve per-channel policy for GEE from `network-settings.json`
     //    (defaults to System proxy even when global mode is Direct).
@@ -307,6 +366,29 @@ fn resolve_effective_gee_proxy(app_data_dir: &Path) -> EffectiveGeeProxy {
                 }
                 if http_enable && !http_host.is_empty() && !http_port.is_empty() {
                     return EffectiveGeeProxy::ProxyUrl(format!("http://{http_host}:{http_port}"));
+                }
+            }
+        }
+    }
+
+    // 4. On Windows, inspect HKCU Internet Settings so the active Windows system proxy
+    //    is honored reliably even when env vars are unset.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(url) = parse_windows_registry_gee_proxy(&text) {
+                    return EffectiveGeeProxy::ProxyUrl(url);
                 }
             }
         }
@@ -11486,6 +11568,32 @@ mod tests {
                 ("2025-03-02".to_owned(), "2025-04-01".to_owned()),
                 ("2025-04-01".to_owned(), "2025-04-11".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_windows_registry_gee_proxy_supports_single_and_per_protocol_entries() {
+        let disabled =
+            "    ProxyEnable    REG_DWORD    0x0\n    ProxyServer    REG_SZ    127.0.0.1:7897\n";
+        assert_eq!(parse_windows_registry_gee_proxy(disabled), None);
+
+        let single =
+            "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7897\n";
+        assert_eq!(
+            parse_windows_registry_gee_proxy(single),
+            Some("http://127.0.0.1:7897".to_owned())
+        );
+
+        let per_proto = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=127.0.0.1:8080;https=127.0.0.1:7897\n";
+        assert_eq!(
+            parse_windows_registry_gee_proxy(per_proto),
+            Some("http://127.0.0.1:7897".to_owned())
+        );
+
+        let http_only = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=127.0.0.1:8080\n";
+        assert_eq!(
+            parse_windows_registry_gee_proxy(http_only),
+            Some("http://127.0.0.1:8080".to_owned())
         );
     }
 }

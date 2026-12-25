@@ -188,8 +188,13 @@ impl NetworkSourceChannel {
     pub fn from_url(url: &url::Url) -> Option<Self> {
         let host = url.host_str()?.trim().to_ascii_lowercase();
         if dns_name_matches(&host, "earthengine.googleapis.com")
+            || dns_name_matches(&host, "earthengine-highvolume.googleapis.com")
             || dns_name_matches(&host, "earthengine.google.com")
             || dns_name_matches(&host, "storage.googleapis.com")
+            || dns_name_matches(&host, "oauth2.googleapis.com")
+            || dns_name_matches(&host, "accounts.google.com")
+            || dns_name_matches(&host, "www.googleapis.com")
+            || dns_name_matches(&host, "googleapis.com")
         {
             Some(Self::Gee)
         } else if dns_name_matches(&host, "bhoonidhi.nrsc.gov.in")
@@ -1323,5 +1328,39 @@ mod tests {
             resolve_ai_model_proxy(&manual),
             ResolvedProxyPolicy::Manual("http://127.0.0.1:7890".to_owned())
         );
+    }
+
+    #[test]
+    fn google_oauth_and_gee_api_hosts_route_to_gee_system_proxy_under_smart_split() {
+        let (mode, overrides) = preset_mode_and_overrides(NetworkScenePreset::SmartSplit);
+        let settings = ParsedNetworkProxyFile {
+            global_mode: mode,
+            proxy_url: String::new(),
+            source_overrides: overrides,
+            test_loopback: false,
+        };
+        assert_eq!(settings.global_mode, GlobalProxyMode::Direct);
+        for raw_url in [
+            "https://oauth2.googleapis.com/token",
+            "https://accounts.google.com/o/oauth2/auth",
+            "https://www.googleapis.com/oauth2/v3/tokeninfo",
+            "https://earthengine.googleapis.com/v1/projects/demo/algorithms",
+            "https://earthengine-highvolume.googleapis.com/v1/projects/demo/image:computePixels",
+            "https://storage.googleapis.com/earthengine-public/assets/demo",
+            "https://custom-service.googleapis.com/v1/demo",
+        ] {
+            let parsed = url::Url::parse(raw_url).expect("valid Google URL");
+            let channel = NetworkSourceChannel::from_url(&parsed);
+            assert_eq!(
+                channel,
+                Some(NetworkSourceChannel::Gee),
+                "{raw_url} must route to NetworkSourceChannel::Gee"
+            );
+            assert_eq!(
+                resolve_channel_proxy(&settings, channel.unwrap()),
+                ResolvedProxyPolicy::System,
+                "{raw_url} must inherit System proxy under SmartSplit even when global default is Direct"
+            );
+        }
     }
 }

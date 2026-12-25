@@ -644,6 +644,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     chunkedDownloadBtn: "GeoTIFF ダウンロード",
     availableScenesSummary: "利用可能シーン：{filtered} / {total} シーン · ネイティブ {scale}m",
     preflightSuccess: "事前検証完了：合計 {total} シーン、雲量フィルタ後 {filtered} シーン（ネイティブ {scale}m、全 {chunks} チャンク）",
+    retryProxyCheck: "接続を再試行",
     thresholdAreaSuffix: " · 条件適合面積 {area} km²",
     regionMeanSuffix: " · 領域平均 {mean}",
     changeDetectSuccess: "前後 2 時期の変化レイヤーを生成し、左右スワイプ比較を開始しました{extra}",

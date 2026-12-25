@@ -1055,6 +1055,55 @@ fn classify_umm_geometry_source(umm: &Value) -> &'static str {
     }
 }
 
+fn lon_intervals_for_bbox(west: f64, east: f64) -> Vec<(f64, f64)> {
+    if !west.is_finite() || !east.is_finite() {
+        return Vec::new();
+    }
+    if west <= east {
+        vec![(west, east)]
+    } else {
+        vec![(west, 180.0), (-180.0, east)]
+    }
+}
+
+fn bboxes_overlap_antimeridian_aware(a: [f64; 4], b: [f64; 4]) -> bool {
+    if a[3] <= b[1] || a[1] >= b[3] {
+        return false;
+    }
+    let a_lons = lon_intervals_for_bbox(a[0], a[2]);
+    let b_lons = lon_intervals_for_bbox(b[0], b[2]);
+    for &(aw, ae) in &a_lons {
+        for &(bw, be) in &b_lons {
+            if ae > bw && aw < be {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn swot_item_matches_search_bbox(item: &Value, search_bbox: [f64; 4]) -> bool {
+    if item.get("geometry_source").and_then(Value::as_str) == Some("fallback_bbox") {
+        return false;
+    }
+    if let Some(arr) = item.get("bbox").and_then(Value::as_array) {
+        if arr.len() >= 4 {
+            if let (Some(w), Some(s), Some(e), Some(n)) = (
+                arr[0].as_f64(),
+                arr[1].as_f64(),
+                arr[2].as_f64(),
+                arr[3].as_f64(),
+            ) {
+                if !bboxes_overlap_antimeridian_aware([w, s, e, n], search_bbox) {
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn confirm_swot_item_matches_filters(item: &Value, parsed: &ParsedSwotL2Request) -> bool {
     if parsed.start_date.is_some() || parsed.end_date.is_some() {
         let start_ymd = item
@@ -1635,6 +1684,13 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
 
     // Exact local polygon / multipolygon / polygon-with-holes intersection check:
     filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
+
+    // Fail-closed search-bbox check (antimeridian-aware): protects against
+    // fallback_bbox fabrication or strict AOI-topology rejections skipping
+    // `filter_open_geodata_items_by_aoi` (e.g., Pacific UTM60W vs Yunnan UTM48Q).
+    if let Some(req_bbox) = parsed.bbox {
+        items.retain(|item| swot_item_matches_search_bbox(item, req_bbox));
+    }
 
     let empty_reason_zh = if items.is_empty() {
         Some(
@@ -2613,5 +2669,93 @@ mod tests {
         assert!(confirm_swot_item_matches_filters(&raster_item, &parsed));
         assert!(confirm_swot_item_matches_filters(&lakesp_af, &parsed));
         assert!(!confirm_swot_item_matches_filters(&lakesp_as, &parsed));
+    }
+
+    #[test]
+    fn swot_search_rejects_pacific_utm60w_antimeridian_granules_and_fallback_bbox_against_yunnan() {
+        let yunnan_bbox = [101.8, 23.0, 102.7, 23.5];
+
+        // Pacific UTM60W antimeridian GPolygon must split into two halves and be rejected.
+        let utm60w_entry = json!({
+            "meta": {
+                "concept-id": "G-UTM60W",
+                "collection-concept-id": "C3267335199-POCLOUD",
+                "native-id": "SWOT_L2_HR_Raster_250m_UTM60W_N_x_x_x_022_001_001F_20261001T000000_20261001T000020_PIC0_01"
+            },
+            "umm": {
+                "GranuleUR": "SWOT_L2_HR_Raster_250m_UTM60W_N_x_x_x_022_001_001F_20261001T000000_20261001T000020_PIC0_01",
+                "CollectionReference": { "ShortName": "SWOT_L2_HR_Raster_D" },
+                "TemporalExtent": {
+                    "RangeDateTime": {
+                        "BeginningDateTime": "2026-10-01T00:00:00Z",
+                        "EndingDateTime": "2026-10-01T00:00:20Z"
+                    }
+                },
+                "SpatialExtent": {
+                    "HorizontalSpatialDomain": {
+                        "Geometry": {
+                            "GPolygons": [{
+                                "Boundary": { "Points": [
+                                    { "Longitude": 176.0, "Latitude": 64.0 },
+                                    { "Longitude": -176.0, "Latitude": 64.0 },
+                                    { "Longitude": -176.0, "Latitude": 72.0 },
+                                    { "Longitude": 176.0, "Latitude": 72.0 }
+                                ]}
+                            }]
+                        }
+                    }
+                },
+                "RelatedUrls": [
+                    {
+                        "Type": "GET DATA",
+                        "URL": "https://archive.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-protected/SWOT_L2_HR_Raster_D/SWOT_L2_HR_Raster_250m_UTM60W_N_x_x_x_022_001_001F_20261001T000000_20261001T000020_PIC0_01.nc"
+                    }
+                ]
+            }
+        });
+        let extracted = extract_swot_umm_items(&utm60w_entry, yunnan_bbox, None, false);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0]["bbox"], json!([176.0, 64.0, -176.0, 72.0]));
+        assert_eq!(extracted[0]["geometry"]["type"], json!("MultiPolygon"));
+        assert!(
+            !swot_item_matches_search_bbox(&extracted[0], yunnan_bbox),
+            "Pacific UTM60W granule must never match Yunnan UTM48Q bbox"
+        );
+        // Same granule must still match an antimeridian AOI at the same latitude!
+        assert!(swot_item_matches_search_bbox(
+            &extracted[0],
+            [179.0, 66.0, -179.0, 68.0]
+        ));
+
+        // Missing-geometry item using fallback_bbox must fail closed in search.
+        let no_geom_entry = json!({
+            "meta": {
+                "concept-id": "G-NOGEOM",
+                "collection-concept-id": "C3267335199-POCLOUD"
+            },
+            "umm": {
+                "GranuleUR": "SWOT_L2_HR_Raster_100m_UTM60W_N_x_x_x_022_001_001F_20261001T000000_20261001T000020_PIC0_01",
+                "CollectionReference": { "ShortName": "SWOT_L2_HR_Raster_D" },
+                "TemporalExtent": {
+                    "RangeDateTime": {
+                        "BeginningDateTime": "2026-10-01T00:00:00Z",
+                        "EndingDateTime": "2026-10-01T00:00:20Z"
+                    }
+                },
+                "RelatedUrls": [
+                    {
+                        "Type": "GET DATA",
+                        "URL": "https://archive.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-protected/SWOT_L2_HR_Raster_D/SWOT_L2_HR_Raster_100m_UTM60W_N_x_x_x_022_001_001F_20261001T000000_20261001T000020_PIC0_01.nc"
+                    }
+                ]
+            }
+        });
+        let no_geom_items = extract_swot_umm_items(&no_geom_entry, yunnan_bbox, None, false);
+        assert_eq!(no_geom_items.len(), 1);
+        assert_eq!(no_geom_items[0]["geometry_source"], json!("fallback_bbox"));
+        assert!(
+            !swot_item_matches_search_bbox(&no_geom_items[0], yunnan_bbox),
+            "fallback_bbox granules must fail closed during search"
+        );
     }
 }

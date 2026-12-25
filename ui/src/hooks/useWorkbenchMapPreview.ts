@@ -31,6 +31,7 @@ import {
   bhoonidhiThumbnailAsset,
   isBhoonidhiSsarCatalogProduct,
 } from "../lib/bhoonidhiSsarCatalog";
+import { isSafeQuicklookOverlayBbox } from "../lib/spatial/globeLayers";
 import { emitTopToast } from "../components/ui/TopCenterToast";
 
 export function directPreviewImageUrlFor(
@@ -557,6 +558,7 @@ export function useWorkbenchMapPreview({
         null;
       if (!bbox) continue;
       const tileLayer = resolveDirectTileForScene(sc);
+      if (!tileLayer && !isSafeQuicklookOverlayBbox(bbox)) continue;
       const allowedDirect = directPreviewImageUrlFor(sc);
       const resolvedUrl = tileLayer ? null : (resolvedPinnedUrls[sc.scene_id] ?? allowedDirect);
       if (!tileLayer && !resolvedUrl) continue;

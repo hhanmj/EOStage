@@ -958,6 +958,7 @@ fn recognized_request(
                     return Err(invalid("reviewed SAR route has incomplete source identity"));
                 }
                 let mut filters = request.filters.clone();
+                normalize_nisar_frame_coverage_filter(&search.selector, &mut filters);
                 if let Some(range) = &request.time_range {
                     filters.insert(
                         "datetime".to_owned(),
@@ -3163,5 +3164,51 @@ mod error_tests {
         );
 
         service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn normalize_nisar_frame_coverage_drops_wildcards_and_keeps_explicit_values() {
+        for selector in ["NISAR", "NISAR_SSAR"] {
+            for raw in ["", "ALL", "all", "ANY", "BOTH"] {
+                let mut filters = serde_json::Map::new();
+                filters.insert("frame_coverage".to_owned(), serde_json::json!(raw));
+                super::normalize_nisar_frame_coverage_filter(selector, &mut filters);
+                assert!(
+                    !filters.contains_key("frame_coverage"),
+                    "selector={selector} value={raw} should be stripped"
+                );
+            }
+            let mut null_filters = serde_json::Map::new();
+            null_filters.insert("frame_coverage".to_owned(), serde_json::Value::Null);
+            super::normalize_nisar_frame_coverage_filter(selector, &mut null_filters);
+            assert!(!null_filters.contains_key("frame_coverage"));
+        }
+
+        for explicit in ["FULL", "PARTIAL", "SUBSET"] {
+            let mut filters = serde_json::Map::new();
+            filters.insert("frame_coverage".to_owned(), serde_json::json!(explicit));
+            super::normalize_nisar_frame_coverage_filter("NISAR", &mut filters);
+            assert_eq!(filters["frame_coverage"], serde_json::json!(explicit));
+        }
+    }
+}
+
+fn normalize_nisar_frame_coverage_filter(
+    selector: &str,
+    filters: &mut serde_json::Map<String, Value>,
+) {
+    if selector != "NISAR" && selector != "NISAR_SSAR" {
+        return;
+    }
+    let drop_frame_coverage = match filters.get("frame_coverage") {
+        Some(Value::Null) => true,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_uppercase().as_str(),
+            "" | "ALL" | "ANY" | "BOTH"
+        ),
+        _ => false,
+    };
+    if drop_frame_coverage {
+        filters.remove("frame_coverage");
     }
 }

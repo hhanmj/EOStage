@@ -2829,3 +2829,66 @@ test("GeeLayerStackHud excludes change-detection before/after period layers from
   // Primary diff/composite layer retains artifact-level restyling.
   assert.ok(view.getByTestId("gee-restyle-toggle-chg-art-1"));
 });
+
+test("GeeWorkbenchPanel surfaces retry action on GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED and invokes retry", async () => {
+  let preflightCalls = 0;
+  setGeeQueryInvokerForTest(async (payload) => {
+    const ds = payload.dataset;
+    if (ds === "gee_quota_status") {
+      return {
+        ok: true,
+        configured: false,
+        account_tier: "free",
+        account_tier_label: "Free",
+        local_ledger: { total_requests: 0, total_wall_seconds: 0, profiled_eecu_seconds: 0, has_eecu_profile: false },
+        cloud_monitoring: { unlocked: false },
+      };
+    }
+    if (ds === "gee_catalog_search") {
+      return { ok: true, items: [] };
+    }
+    if (ds === "gee_check_availability") {
+      preflightCalls += 1;
+      if (preflightCalls === 1) {
+        throw {
+          code: "V3_OPEN_GEODATA_QUERY_FAILED",
+          context:
+            "GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED (https://oauth2.googleapis.com/token): error sending request for url (https://oauth2.googleapis.com/token)",
+        };
+      }
+      return {
+        ok: true,
+        total_scenes: 5,
+        cloud_filtered_scenes: 4,
+        native_scale_m: 10,
+        bands: ["B4", "B8"],
+        grid_plan: { total_chunks: 1, full_width: 256, full_height: 256, estimated_mb: 1.2 },
+      };
+    }
+    return { ok: true };
+  });
+
+  const view = render(
+    <GeeWorkbenchPanel
+      workingAoi={{ west: 102.0, south: 23.0, east: 102.3, north: 23.3 }}
+      aoiLabel="红河县"
+      startDate="2025-04-01"
+      endDate="2025-06-30"
+      onStartDateChange={() => {}}
+      onEndDateChange={() => {}}
+    />
+  );
+
+  fireEvent.click(view.getByTestId("gee-preflight-btn"));
+  await settle(40);
+  const note = view.getByTestId("gee-workbench-status-note");
+  assert.ok(note.textContent?.includes("GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED"));
+
+  const retryBtn =
+    view.queryByTestId("gee-switch-proxy-retry-btn") ??
+    view.getByTestId("gee-proxy-retry-btn");
+  fireEvent.click(retryBtn);
+
+  await settle(40);
+  assert.equal(preflightCalls, 2);
+});

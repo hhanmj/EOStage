@@ -1185,67 +1185,334 @@ fn umm_ring(points: &Value) -> Vec<Value> {
     }
 }
 
+/// Wraps a longitude into `[-180.0, 180.0]`, preserving `-180.0` / `180.0` endpoints.
+fn wrap_lon_180(lon: f64) -> f64 {
+    let mut v = (lon + 180.0).rem_euclid(360.0) - 180.0;
+    if v == -180.0 && lon > 0.0 {
+        v = 180.0;
+    }
+    v
+}
+
+/// Unwraps consecutive ring vertices so no edge jumps more than 180° in longitude.
+fn unwrap_lon_ring(ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(ring.len());
+    let Some(first) = ring.first().copied() else {
+        return out;
+    };
+    out.push(first);
+    for pt in ring.iter().skip(1) {
+        let prev_lon = out.last().map(|p| p[0]).unwrap_or(first[0]);
+        let mut lon = pt[0];
+        while lon - prev_lon > 180.0 {
+            lon -= 360.0;
+        }
+        while lon - prev_lon < -180.0 {
+            lon += 360.0;
+        }
+        out.push([lon, pt[1]]);
+    }
+    out
+}
+
+/// Clips a closed ring in unwrapped coordinates against `x <= cut` (or `x >= cut`).
+fn clip_ring_lon_half_plane(ring: &[[f64; 2]], cut: f64, keep_le: bool) -> Vec<[f64; 2]> {
+    if ring.len() < 4 {
+        return Vec::new();
+    }
+    let open = &ring[..ring.len() - 1];
+    let inside = |x: f64| if keep_le { x <= cut } else { x >= cut };
+    let intersect = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+        let dx = b[0] - a[0];
+        if dx.abs() <= f64::EPSILON {
+            return [cut, a[1]];
+        }
+        let t = ((cut - a[0]) / dx).clamp(0.0, 1.0);
+        [cut, a[1] + (b[1] - a[1]) * t]
+    };
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(open.len() + 2);
+    for i in 0..open.len() {
+        let curr = open[i];
+        let prev = open[(i + open.len() - 1) % open.len()];
+        let curr_in = inside(curr[0]);
+        let prev_in = inside(prev[0]);
+        if curr_in {
+            if !prev_in {
+                let hit = intersect(prev, curr);
+                if out.last().copied() != Some(hit) {
+                    out.push(hit);
+                }
+            }
+            if out.last().copied() != Some(curr) {
+                out.push(curr);
+            }
+        } else if prev_in {
+            let hit = intersect(prev, curr);
+            if out.last().copied() != Some(hit) {
+                out.push(hit);
+            }
+        }
+    }
+    if out.len() >= 3 && out.first() != out.last() {
+        if let Some(first) = out.first().copied() {
+            out.push(first);
+        }
+    }
+    if out.len() < 4 {
+        return Vec::new();
+    }
+    let min_x = out.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let max_x = out.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = out.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let max_y = out.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    if max_x - min_x <= 1e-12 || max_y - min_y <= 1e-12 {
+        return Vec::new();
+    }
+    out
+}
+
+fn ring_pts_to_json(ring: &[[f64; 2]]) -> Vec<Value> {
+    ring.iter().map(|p| json!([p[0], p[1]])).collect()
+}
+
+fn json_ring_to_pts(ring: &[Value]) -> Vec<[f64; 2]> {
+    ring.iter()
+        .filter_map(|pt| {
+            let lon = pt.get(0).and_then(Value::as_f64)?;
+            let lat = pt.get(1).and_then(Value::as_f64)?;
+            (lon.is_finite() && lat.is_finite()).then_some([lon, lat])
+        })
+        .collect()
+}
+
+/// Splits a polygon (outer + holes) at ±180° when it crosses the antimeridian
+/// so every emitted GeoJSON polygon stays strictly within `[-180, 180]`.
+fn split_polygon_at_antimeridian(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> Vec<Vec<Value>> {
+    let unwrapped_outer = unwrap_lon_ring(outer);
+    if unwrapped_outer.len() < 4 {
+        return Vec::new();
+    }
+    let min_lon = unwrapped_outer
+        .iter()
+        .map(|p| p[0])
+        .fold(f64::INFINITY, f64::min);
+    let max_lon = unwrapped_outer
+        .iter()
+        .map(|p| p[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let cut = if min_lon < 180.0 && max_lon > 180.0 {
+        Some((180.0, 0.0, -360.0))
+    } else if min_lon < -180.0 && max_lon > -180.0 {
+        Some((-180.0, 360.0, 0.0))
+    } else {
+        None
+    };
+
+    let Some((cut_lon, left_shift, right_shift)) = cut else {
+        let mut rings = vec![Value::Array(ring_pts_to_json(outer))];
+        for hole in holes {
+            if hole.len() >= 4 {
+                rings.push(Value::Array(ring_pts_to_json(hole)));
+            }
+        }
+        return vec![rings];
+    };
+
+    let unwrapped_holes: Vec<Vec<[f64; 2]>> = holes
+        .iter()
+        .filter(|h| h.len() >= 4)
+        .map(|h| {
+            let mut uh = unwrap_lon_ring(h);
+            // Align hole into the same unwrapped longitude frame as the outer ring.
+            let mid = (min_lon + max_lon) * 0.5;
+            if let Some(first_x) = uh.first().map(|p| p[0]) {
+                let k = ((mid - first_x) / 360.0).round() * 360.0;
+                if k != 0.0 {
+                    for p in &mut uh {
+                        p[0] += k;
+                    }
+                }
+            }
+            uh
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(2);
+    for (keep_le, shift) in [(true, left_shift), (false, right_shift)] {
+        let mut clipped_outer = clip_ring_lon_half_plane(&unwrapped_outer, cut_lon, keep_le);
+        if clipped_outer.is_empty() {
+            continue;
+        }
+        for p in &mut clipped_outer {
+            p[0] = (p[0] + shift).clamp(-180.0, 180.0);
+        }
+        let mut rings = vec![Value::Array(ring_pts_to_json(&clipped_outer))];
+        for uh in &unwrapped_holes {
+            let mut ch = clip_ring_lon_half_plane(uh, cut_lon, keep_le);
+            if !ch.is_empty() {
+                for p in &mut ch {
+                    p[0] = (p[0] + shift).clamp(-180.0, 180.0);
+                }
+                rings.push(Value::Array(ring_pts_to_json(&ch)));
+            }
+        }
+        out.push(rings);
+    }
+    out
+}
+
+/// Computes the tightest circular longitude span covering all `[west, east]`
+/// intervals (`west`, `east` in unwrapped degrees). When the minimal arc
+/// crosses the antimeridian, returns `(west, east)` with `west > east`.
+fn minimal_longitude_arc(intervals: &[(f64, f64)]) -> Option<(f64, f64)> {
+    if intervals.is_empty() {
+        return None;
+    }
+    let mut normalized: Vec<(f64, f64)> = Vec::with_capacity(intervals.len() * 2);
+    for &(w, e) in intervals {
+        if !w.is_finite() || !e.is_finite() {
+            continue;
+        }
+        let span = e - w;
+        if span >= 360.0 {
+            return Some((-180.0, 180.0));
+        }
+        let wn = w.rem_euclid(360.0);
+        let en = wn + span.max(0.0);
+        if en <= 360.0 {
+            normalized.push((wn, en));
+        } else {
+            normalized.push((wn, 360.0));
+            normalized.push((0.0, en - 360.0));
+        }
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    normalized.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(normalized.len());
+    for (s, e) in normalized {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 1e-12 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    if merged.len() == 1 {
+        let (s, e) = merged[0];
+        let mut west = wrap_lon_180(s);
+        let mut east = wrap_lon_180(e);
+        if (s - 0.0).abs() <= 1e-12 && (e - 360.0).abs() <= 1e-12 {
+            west = -180.0;
+            east = 180.0;
+        } else if west == 180.0 && e > s {
+            west = -180.0;
+        }
+        return Some((west, east));
+    }
+    // Find the largest empty gap between consecutive merged intervals (including wrap).
+    let mut best_gap = -1.0_f64;
+    let mut best_start = merged[0].0;
+    let mut best_end = merged.last().map(|x| x.1).unwrap_or(merged[0].1);
+    for i in 0..merged.len() {
+        let curr_end = merged[i].1;
+        let next_start = if i + 1 < merged.len() {
+            merged[i + 1].0
+        } else {
+            merged[0].0 + 360.0
+        };
+        let gap = next_start - curr_end;
+        if gap > best_gap {
+            best_gap = gap;
+            best_start = next_start;
+            best_end = curr_end + 360.0;
+        }
+    }
+    let west_raw = best_start.rem_euclid(360.0);
+    let east_raw = best_end.rem_euclid(360.0);
+    let mut west = wrap_lon_180(west_raw);
+    let mut east = wrap_lon_180(east_raw);
+    if west == 180.0 && (best_end - best_start) > 0.0 {
+        west = -180.0;
+    }
+    if east == -180.0 && (best_end - best_start) > 0.0 {
+        east = 180.0;
+    }
+    Some((west, east))
+}
+
 /// Every polygon of a UMM-G `HorizontalSpatialDomain/Geometry`: each GPolygon
 /// keeps its boundary ring plus any `ExclusiveZone.Boundaries` holes. SWOT
 /// KaRIn granules publish one polygon per swath, so shape intersections must
 /// consider all of them rather than the first one only.
+///
+/// Antimeridian-crossing `GPolygons` and `BoundingRectangles` (`west > east`)
+/// are split cleanly at `±180°` and retain wrapped continuous bounds
+/// (`bbox[0] > bbox[2]`) so downstream spatial checks and map overlays never
+/// expand them into a globe-spanning planar `[-17x, +17x]` rectangle.
 pub fn umm_spatial_polygon_and_bbox(umm: &Value, fallback_bbox: [f64; 4]) -> ([f64; 4], Value) {
     let mut polygons: Vec<Vec<Value>> = Vec::new();
-    let mut min_lon = f64::INFINITY;
+    let mut lon_intervals: Vec<(f64, f64)> = Vec::new();
     let mut min_lat = f64::INFINITY;
-    let mut max_lon = f64::NEG_INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
-    let mut extend_bounds = |ring: &[Value]| {
-        for pt in ring {
-            if let (Some(lon), Some(lat)) = (
-                pt.get(0).and_then(Value::as_f64),
-                pt.get(1).and_then(Value::as_f64),
-            ) {
-                min_lon = min_lon.min(lon);
-                max_lon = max_lon.max(lon);
-                min_lat = min_lat.min(lat);
-                max_lat = max_lat.max(lat);
-            }
-        }
-    };
 
     if let Some(gpolygons) = umm
         .pointer("/SpatialExtent/HorizontalSpatialDomain/Geometry/GPolygons")
         .and_then(Value::as_array)
     {
         for polygon in gpolygons {
-            let outer = polygon
+            let outer_json = polygon
                 .pointer("/Boundary/Points")
                 .map(umm_ring)
                 .unwrap_or_default();
-            if outer.is_empty() {
+            if outer_json.is_empty() {
                 continue;
             }
-            extend_bounds(&outer);
-            let mut rings = vec![Value::Array(outer)];
+            let outer_pts = json_ring_to_pts(&outer_json);
+            if outer_pts.len() < 4 {
+                continue;
+            }
+            let unwrapped = unwrap_lon_ring(&outer_pts);
+            let mut poly_min_lon = f64::INFINITY;
+            let mut poly_max_lon = f64::NEG_INFINITY;
+            for pt in &unwrapped {
+                poly_min_lon = poly_min_lon.min(pt[0]);
+                poly_max_lon = poly_max_lon.max(pt[0]);
+                min_lat = min_lat.min(pt[1]);
+                max_lat = max_lat.max(pt[1]);
+            }
+            if poly_min_lon.is_finite() && poly_max_lon.is_finite() {
+                lon_intervals.push((poly_min_lon, poly_max_lon));
+            }
+            let mut holes_pts: Vec<Vec<[f64; 2]>> = Vec::new();
             if let Some(boundaries) = polygon
                 .pointer("/ExclusiveZone/Boundaries")
                 .and_then(Value::as_array)
             {
                 for boundary in boundaries {
-                    let hole = boundary.get("Points").map(umm_ring).unwrap_or_default();
-                    if !hole.is_empty() {
-                        rings.push(Value::Array(hole));
+                    let hole_json = boundary.get("Points").map(umm_ring).unwrap_or_default();
+                    if !hole_json.is_empty() {
+                        holes_pts.push(json_ring_to_pts(&hole_json));
                     }
                 }
             }
-            polygons.push(rings);
+            polygons.extend(split_polygon_at_antimeridian(&outer_pts, &holes_pts));
         }
     }
 
-    if !polygons.is_empty() && min_lon.is_finite() && min_lat.is_finite() {
-        let bbox = [min_lon, min_lat, max_lon, max_lat];
-        let geometry = if polygons.len() == 1 {
-            json!({ "type": "Polygon", "coordinates": polygons.remove(0) })
-        } else {
-            json!({ "type": "MultiPolygon", "coordinates": polygons })
-        };
-        return (bbox, geometry);
+    if !polygons.is_empty() && min_lat.is_finite() && max_lat.is_finite() {
+        if let Some((west, east)) = minimal_longitude_arc(&lon_intervals) {
+            let bbox = [west, min_lat, east, max_lat];
+            let geometry = if polygons.len() == 1 {
+                json!({ "type": "Polygon", "coordinates": polygons.remove(0) })
+            } else {
+                json!({ "type": "MultiPolygon", "coordinates": polygons })
+            };
+            return (bbox, geometry);
+        }
     }
 
     if let Some(rect) =
@@ -1257,6 +1524,27 @@ pub fn umm_spatial_polygon_and_bbox(umm: &Value, fallback_bbox: [f64; 4]) -> ([f
             rect.get("EastBoundingCoordinate").and_then(Value::as_f64),
             rect.get("NorthBoundingCoordinate").and_then(Value::as_f64),
         ) {
+            if w > e && (w - e) < 360.0 {
+                let mut parts: Vec<Value> = Vec::with_capacity(2);
+                if 180.0 - w > 1e-12 {
+                    parts.push(json!([[[w, s], [180.0, s], [180.0, n], [w, n], [w, s]]]));
+                }
+                if e - (-180.0) > 1e-12 {
+                    parts.push(json!([[
+                        [-180.0, s],
+                        [e, s],
+                        [e, n],
+                        [-180.0, n],
+                        [-180.0, s]
+                    ]]));
+                }
+                let geometry = if parts.len() == 1 {
+                    json!({ "type": "Polygon", "coordinates": parts.remove(0) })
+                } else {
+                    json!({ "type": "MultiPolygon", "coordinates": parts })
+                };
+                return ([w, s, e, n], geometry);
+            }
             return (
                 [w, s, e, n],
                 json!({
@@ -2196,5 +2484,100 @@ mod tests {
         );
         assert!(!no_orbit_url.contains("ASCENDING_DESCENDING"));
         assert!(no_orbit_url.contains("page_size=50"));
+    }
+
+    #[test]
+    fn umm_spatial_polygon_and_bbox_splits_antimeridian_crossing_gpolygon_and_rect() {
+        // Pacific UTM60W-style GPolygon crossing the 180° meridian.
+        let gpoly_umm = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "GPolygons": [{
+                            "Boundary": { "Points": [
+                                { "Longitude": 176.0, "Latitude": 64.0 },
+                                { "Longitude": -176.0, "Latitude": 64.0 },
+                                { "Longitude": -176.0, "Latitude": 72.0 },
+                                { "Longitude": 176.0, "Latitude": 72.0 }
+                            ]}
+                        }]
+                    }
+                }
+            }
+        });
+        let (bbox, geom) = umm_spatial_polygon_and_bbox(&gpoly_umm, [101.8, 23.0, 102.7, 23.5]);
+        assert!(
+            bbox[0] > bbox[2],
+            "antimeridian-crossing GPolygon must preserve west > east instead of planar [-176, 176]: {bbox:?}"
+        );
+        assert_eq!(bbox, [176.0, 64.0, -176.0, 72.0]);
+        assert_eq!(geom["type"], json!("MultiPolygon"));
+        assert_eq!(
+            geom["coordinates"].as_array().expect("split halves").len(),
+            2
+        );
+
+        // Two separate swath polygons straddling ±180° (neither crosses individually).
+        let dual_swath_umm = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "GPolygons": [
+                            {
+                                "Boundary": { "Points": [
+                                    { "Longitude": 174.0, "Latitude": 65.0 },
+                                    { "Longitude": 179.0, "Latitude": 65.0 },
+                                    { "Longitude": 179.0, "Latitude": 70.0 },
+                                    { "Longitude": 174.0, "Latitude": 70.0 }
+                                ]}
+                            },
+                            {
+                                "Boundary": { "Points": [
+                                    { "Longitude": -179.0, "Latitude": 65.0 },
+                                    { "Longitude": -174.0, "Latitude": 65.0 },
+                                    { "Longitude": -174.0, "Latitude": 70.0 },
+                                    { "Longitude": -179.0, "Latitude": 70.0 }
+                                ]}
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let (dual_bbox, dual_geom) =
+            umm_spatial_polygon_and_bbox(&dual_swath_umm, [101.8, 23.0, 102.7, 23.5]);
+        assert_eq!(dual_bbox, [174.0, 65.0, -174.0, 70.0]);
+        assert_eq!(dual_geom["type"], json!("MultiPolygon"));
+        assert_eq!(
+            dual_geom["coordinates"].as_array().expect("2 swaths").len(),
+            2
+        );
+
+        // BoundingRectangle crossing ±180° must split into two valid halves.
+        let rect_umm = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "BoundingRectangles": [{
+                            "WestBoundingCoordinate": 175.0,
+                            "SouthBoundingCoordinate": 64.0,
+                            "EastBoundingCoordinate": -175.0,
+                            "NorthBoundingCoordinate": 72.0
+                        }]
+                    }
+                }
+            }
+        });
+        let (rect_bbox, rect_geom) =
+            umm_spatial_polygon_and_bbox(&rect_umm, [101.8, 23.0, 102.7, 23.5]);
+        assert_eq!(rect_bbox, [175.0, 64.0, -175.0, 72.0]);
+        assert_eq!(rect_geom["type"], json!("MultiPolygon"));
+        assert_eq!(
+            rect_geom["coordinates"]
+                .as_array()
+                .expect("split rect")
+                .len(),
+            2
+        );
     }
 }

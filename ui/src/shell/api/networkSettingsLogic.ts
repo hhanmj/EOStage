@@ -467,8 +467,13 @@ function matchChannelByUrlOrHost(text: string): SourceChannelId | null {
   const lower = text.toLowerCase();
   if (
     lower.includes("earthengine.googleapis.com") ||
+    lower.includes("earthengine-highvolume.googleapis.com") ||
     lower.includes("earthengine.google.com") ||
-    lower.includes("storage.googleapis.com")
+    lower.includes("storage.googleapis.com") ||
+    lower.includes("oauth2.googleapis.com") ||
+    lower.includes("accounts.google.com") ||
+    lower.includes("www.googleapis.com") ||
+    lower.includes(".googleapis.com")
   ) {
     return "gee";
   }
@@ -712,7 +717,7 @@ const NON_TRANSPORT_MESSAGE_RE =
   /(?:\b401\b|\b403\b|\b404\b|\b429\b|unauthorized|forbidden|未登录|需要登录|凭据缺失|账号未配置|空间不足|磁盘不可写|已取消|参数无效|请选择研究区|ログインが必要|認証失敗)/i;
 
 const TRANSPORT_CODE_RE =
-  /(?:TIMEOUT|TRANSPORT|NETWORK|CONNECT|TLS|SSL|DNS|UNREACHABLE|UPSTREAM_UNAVAILABLE|CONNECTION_RESET|EOF)/i;
+  /(?:TIMEOUT|TRANSPORT|NETWORK|CONNECT|TLS|SSL|DNS|UNREACHABLE|UPSTREAM_UNAVAILABLE|CONNECTION_RESET|EOF|GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED)/i;
 
 const TRANSPORT_MESSAGE_RE =
   /(?:dns|failed to lookup address|nodename nor servname|name or service not known|no such host|getaddrinfo|域名解析|无法解析|connection reset|tcp reset|econnreset|econnrefused|connection refused|connection closed before message|unexpected eof|broken pipe|network is unreachable|no route to host|error sending request|client error \(connect\)|tcp connect error|连接重置|连接被重置|连接失败|连接中断|拒绝连接|网络不可达|无法连接|无法建立连接|连接暂时失败|服务不可达|timed?\s*out|etimedout|deadline elapsed|超时|タイムアウト|tls|ssl|handshake|certificate|invalid peer certificate|unexpected message|握手失败|证书|ハンドシェイク|接続できません|ネットワークに到達)/i;

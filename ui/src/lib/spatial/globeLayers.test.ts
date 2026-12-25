@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildGlobeLayers, imageCoordinates, unwrapDatelineGeometry } from "./globeLayers.ts";
+import { buildGlobeLayers, imageCoordinates, isSafeQuicklookOverlayBbox, unwrapDatelineGeometry } from "./globeLayers.ts";
 
 const bbox = { west: 110, south: 30, east: 111, north: 31 };
 const polygon = { type: "Polygon", coordinates: [[[110, 30], [111, 30], [111, 31], [110, 31], [110, 30]]] };
@@ -720,4 +720,31 @@ test("fully polar antimeridian-spanning rectangle (87-89N) is cleanly discarded 
   for (const poly of midLatFeature.geometry.coordinates) {
     assertValidSimpleClosedRing(poly[0]! as number[][]);
   }
+});
+
+test("isSafeQuicklookOverlayBbox rejects antimeridian-wrapped and globe-spanning preview bboxes", () => {
+  assert.equal(
+    isSafeQuicklookOverlayBbox({ west: 101.8, south: 23.0, east: 102.7, north: 23.5, crs: "EPSG:4326" }),
+    true,
+  );
+  // Real SWOT continental pass spanning ~44° latitude and ~8° longitude stays allowed.
+  assert.equal(
+    isSafeQuicklookOverlayBbox({ west: 31.7, south: -28.7, east: 39.9, north: 15.0, crs: "EPSG:4326" }),
+    true,
+  );
+  // Planar antimeridian-expanded UTM60W bbox (~352° wide) must be blocked.
+  assert.equal(
+    isSafeQuicklookOverlayBbox({ west: -176, south: 64, east: 176, north: 72, crs: "EPSG:4326" }),
+    false,
+  );
+  // Wrapped west > east bbox must be blocked from single-image stretching.
+  assert.equal(
+    isSafeQuicklookOverlayBbox({ west: 176, south: 64, east: -176, north: 72, crs: "EPSG:4326" }),
+    false,
+  );
+  // Full-world fallback bbox must be blocked.
+  assert.equal(
+    isSafeQuicklookOverlayBbox({ west: -180, south: -90, east: 180, north: 90, crs: "EPSG:4326" }),
+    false,
+  );
 });

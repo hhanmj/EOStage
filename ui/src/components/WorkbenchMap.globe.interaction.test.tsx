@@ -128,8 +128,8 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal(toggle.nextElementSibling, view.getByTestId("map-tool-btn-layers"));
   const toolbarIds = () => [...toolbar.querySelectorAll("button")].map((button) => button.getAttribute("data-testid"));
   const toolbarIds2d = toolbarIds();
-  assert.equal(toolbarIds2d.length, 8);
-  assert.ok(toolbarIds2d.includes("map-tool-btn-edit-vertices"));
+  assert.equal(toolbarIds2d.length, 7);
+  assert.equal(toolbarIds2d.includes("map-tool-btn-edit-vertices"), false);
   assert.equal(view.queryByTestId("globe-camera-dock"), null);
   assert.equal(toggle.tagName, "BUTTON");
   assert.ok(toggle.className.includes("w-8"));
@@ -1964,10 +1964,12 @@ test("MapToolbar vertex-edit toggle hides static globe-aoi layers while editing 
     />,
   );
   await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
-  const editBtn = view.getByTestId("map-tool-btn-edit-vertices");
+  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null);
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  const editBtn = await view.findByTestId("gis-layer-aoi-edit-vertices-btn");
   fireEvent.click(editBtn);
-  assert.equal(editBtn.getAttribute("aria-pressed"), "true");
   await waitFor(() => {
+    assert.ok(view.getByTestId("aoi-vertex-edit-bar"));
     assert.equal(globe.state.layouts["globe-aoi-fill:visibility"], "none");
     assert.equal(globe.state.layouts["globe-aoi-fill-outline:visibility"], "none");
   });
@@ -2433,7 +2435,10 @@ test("MultiPolygon AOI disables vertex-edit toggle and stays visibly rendered", 
     />,
   );
   await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "MultiPolygon AOI layer must mount"));
-  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null, "MultiPolygon AOI must disable vertex-edit toggle");
+  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null, "MultiPolygon AOI must not show edit-vertices in toolbar");
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  await waitFor(() => assert.ok(view.getByTestId("map-layers-popover")));
+  assert.equal(view.queryByTestId("gis-layer-aoi-edit-vertices-btn"), null, "MultiPolygon AOI must disable vertex-edit toggle in Layer Panel");
   assert.equal(globe.layers.get("globe-aoi-fill")?.layout?.visibility, "visible", "MultiPolygon AOI fill must stay visible");
   assert.equal(globe.layers.get("globe-aoi-fill-outline")?.layout?.visibility, "visible", "MultiPolygon AOI outline must stay visible");
 });
@@ -2502,9 +2507,11 @@ test("vertex drag in edit mode updates AOI geometry without yanking camera, whil
   await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
   await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
 
-  // Enter vertex-edit mode
-  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  // Enter vertex-edit mode via Layer Panel AOI row
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
   await waitFor(() => {
+    assert.ok(view.getByTestId("aoi-vertex-edit-bar"));
     const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
     assert.ok(features.some((f: any) => f.properties?.kind === "vertex"), "vertex handles must render");
   });
@@ -2535,8 +2542,9 @@ test("vertex drag in edit mode updates AOI geometry without yanking camera, whil
   assert.equal(globe.state.fits.length, fitsBeforeDrag, "vertex drag must not call fitBounds");
   assert.equal(globe.state.flies.length, fliesBeforeDrag, "vertex drag must not call flyTo");
 
-  // Exit edit mode and trigger an external fitBbox update (e.g., admin region or KML import)
-  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  // Exit edit mode via the floating Finish button and trigger an external fitBbox update
+  fireEvent.click(view.getByTestId("aoi-vertex-edit-done-btn"));
+  assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null);
   fireEvent.click(view.getByTestId("btn-external-aoi-change"));
 
   await waitFor(() => assert.ok(globe.state.fits.length > fitsBeforeDrag, "external fitBbox must focus camera"));
