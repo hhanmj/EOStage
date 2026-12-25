@@ -4053,11 +4053,107 @@ fn sbas_load_and_validate_rejects_non_empty_subswaths_fail_closed() {
     };
     let err = preflight_local_sbas_stack(&req).unwrap_err();
     assert!(
-        err.to_string().contains("Multi-subswath local SBAS")
-            || err.to_string().contains("multi-subswath local SBAS"),
+        err.to_string().to_ascii_lowercase().contains("mix")
+            || err.to_string().contains("single-subswath"),
         "unexpected error: {err}"
     );
     assert!(!base.join("out").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sbas_multi_subswath_contract_validation_and_unified_grid() {
+    let base = make_temp_dir("sbas_ms_contract");
+    let mk_b = |name: &str, sw: &str, pol: &str, iso: &str| {
+        let d = base.join(name);
+        fs::create_dir_all(&d).unwrap();
+        write_synthetic_burst_files(&d, "S1A", sw, pol, iso, 32, 64, 9)
+    };
+    let (e1_iw2_t, e1_iw2_x) = mk_b("e1_iw2", "IW2", "VV", "2026-10-19T11:50:24.000000");
+    let (e1_iw3_t, e1_iw3_x) = mk_b("e1_iw3", "IW3", "VV", "2026-10-19T11:50:28.000000");
+    let (e2_iw2_t, e2_iw2_x) = mk_b("e2_iw2", "IW2", "VV", "2026-10-31T11:50:24.000000");
+    let (e2_iw3_t, e2_iw3_x) = mk_b("e2_iw3", "IW3", "VV", "2026-10-31T11:50:28.000000");
+    let (e1_vh_t, e1_vh_x) = mk_b("e1_vh", "IW3", "VH", "2026-10-19T11:50:28.000000");
+    let (e1_late_t, e1_late_x) = mk_b("e1_late", "IW3", "VV", "2026-10-19T11:55:24.000000");
+    let (e2_iw1_t, e2_iw1_x) = mk_b("e2_iw1", "IW1", "VV", "2026-10-31T11:50:20.000000");
+
+    let mk_ep = |t2: &Path, x2: &Path, sw_b: &str, t3: &Path, x3: &Path| LocalEpochBurstInput {
+        date: None,
+        tiff_path: PathBuf::new(),
+        xml_path: PathBuf::new(),
+        eof_path: None,
+        burst_selector: None,
+        subswaths: vec![
+            LocalSubswathBursts {
+                subswath: "IW2".to_owned(),
+                bursts: vec![LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: t2.to_path_buf(),
+                    xml_path: x2.to_path_buf(),
+                    eof_path: None,
+                    burst_selector: None,
+                    subswaths: Vec::new(),
+                }],
+            },
+            LocalSubswathBursts {
+                subswath: sw_b.to_owned(),
+                bursts: vec![LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: t3.to_path_buf(),
+                    xml_path: x3.to_path_buf(),
+                    eof_path: None,
+                    burst_selector: None,
+                    subswaths: Vec::new(),
+                }],
+            },
+        ],
+    };
+
+    // Valid IW2+IW3 stack uses default 0.00036° when not explicit.
+    let valid_req = LocalSbasStackRequest {
+        epochs: vec![
+            mk_ep(&e1_iw2_t, &e1_iw2_x, "IW3", &e1_iw3_t, &e1_iw3_x),
+            mk_ep(&e2_iw2_t, &e2_iw2_x, "IW3", &e2_iw3_t, &e2_iw3_x),
+        ],
+        dem_path: None,
+        output_dir: base.join("out_ok"),
+        network: LocalStackNetworkConfig::default(),
+    };
+    let plan = preflight_local_sbas_stack(&valid_req).expect("valid multi-subswath preflight");
+    assert_eq!(plan.subswaths, vec!["IW2".to_owned(), "IW3".to_owned()]);
+    assert!(
+        (plan.effective_geocode_resolution_deg - DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG)
+            .abs()
+            < 1e-12
+    );
+
+    // Cross-pol VH rejected.
+    let mut vh_req = valid_req.clone();
+    vh_req.epochs[0] = mk_ep(&e1_iw2_t, &e1_iw2_x, "IW3", &e1_vh_t, &e1_vh_x);
+    assert!(preflight_local_sbas_stack(&vh_req).is_err());
+
+    // >120s time spread rejected.
+    let mut late_req = valid_req.clone();
+    late_req.epochs[0] = mk_ep(&e1_iw2_t, &e1_iw2_x, "IW3", &e1_late_t, &e1_late_x);
+    assert!(preflight_local_sbas_stack(&late_req).is_err());
+
+    // Mismatched cross-epoch subswath set rejected.
+    let mut mismatch_req = valid_req.clone();
+    mismatch_req.epochs[1] = mk_ep(&e2_iw2_t, &e2_iw2_x, "IW1", &e2_iw1_t, &e2_iw1_x);
+    assert!(preflight_local_sbas_stack(&mismatch_req).is_err());
+
+    // Duplicate burst inside same subswath rejected.
+    let mut dup_req = valid_req.clone();
+    let dup_b = dup_req.epochs[0].subswaths[0].bursts[0].clone();
+    dup_req.epochs[0].subswaths[0].bursts.push(dup_b);
+    assert!(preflight_local_sbas_stack(&dup_req).is_err());
+
+    // 64M pixel guard rejects excessively fine resolution.
+    let mut fine_req = valid_req;
+    fine_req.network.geocode_resolution_deg = 0.00001;
+    fine_req.network.geocode_resolution_explicit = true;
+    assert!(preflight_local_sbas_stack(&fine_req).is_err());
+
     let _ = fs::remove_dir_all(&base);
 }
 

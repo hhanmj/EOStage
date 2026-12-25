@@ -202,8 +202,17 @@ fn run_sbas_subcommand(args: &[String]) -> Result<(), String> {
     let cfg_path = config_path.ok_or("missing --config <PATH> for sbas subcommand")?;
     let raw = fs::read_to_string(&cfg_path)
         .map_err(|e| format!("read sbas config '{}': {e}", cfg_path.display()))?;
-    let req: LocalSbasStackRequest =
+    let raw_val: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse sbas config JSON: {e}"))?;
+    let explicit_geo_res = raw_val
+        .get("network")
+        .and_then(|n| n.get("geocode_resolution_deg"))
+        .is_some();
+    let mut req: LocalSbasStackRequest =
+        serde_json::from_value(raw_val).map_err(|e| format!("parse sbas config JSON: {e}"))?;
+    if explicit_geo_res {
+        req.network.geocode_resolution_explicit = true;
+    }
     if preflight_only {
         let plan = preflight_local_sbas_stack(&req).map_err(|e| e.to_string())?;
         let out = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;

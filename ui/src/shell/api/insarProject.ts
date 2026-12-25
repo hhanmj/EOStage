@@ -149,16 +149,65 @@ export interface LocalBurstPairInputs {
   esd_enabled?: boolean;
 }
 
-export interface LocalSbasEpochInput {
-  date?: string | null;
+export interface LocalSbasSubswathBurst {
   tiff_path: string;
   xml_path: string;
   eof_path?: string | null;
 }
 
+export interface LocalSbasEpochSubswath {
+  subswath: "IW1" | "IW2" | "IW3";
+  bursts: LocalSbasSubswathBurst[];
+}
+
+export interface LocalSbasEpochInput {
+  date?: string | null;
+  tiff_path: string;
+  xml_path: string;
+  eof_path?: string | null;
+  subswaths?: LocalSbasEpochSubswath[];
+}
+
+export function isCompleteLocalSbasEpoch(ep: LocalSbasEpochInput): boolean {
+  if (ep.subswaths && ep.subswaths.length > 0) {
+    return (
+      ep.subswaths.length >= 2 &&
+      ep.subswaths.length <= 3 &&
+      ep.subswaths.every(
+        (sw) =>
+          sw.bursts.length >= 1 &&
+          sw.bursts.every(
+            (b) => b.tiff_path.trim().length > 0 && b.xml_path.trim().length > 0,
+          ),
+      )
+    );
+  }
+  return ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0;
+}
+
+export function isBlankLocalSbasEpoch(ep: LocalSbasEpochInput): boolean {
+  const hasTop =
+    ep.tiff_path.trim().length > 0 ||
+    ep.xml_path.trim().length > 0 ||
+    Boolean((ep.eof_path ?? "").trim());
+  if (hasTop) return false;
+  if (!ep.subswaths || ep.subswaths.length === 0) return true;
+  return ep.subswaths.every((sw) =>
+    sw.bursts.every(
+      (b) =>
+        b.tiff_path.trim().length === 0 &&
+        b.xml_path.trim().length === 0 &&
+        !(b.eof_path ?? "").trim(),
+    ),
+  );
+}
+
 export interface LocalSbasStackInputs {
   epochs: LocalSbasEpochInput[];
   dem_path?: string | null;
+  esd_enabled?: boolean | null;
+  seam_blend_mode?: string | null;
+  seam_feather_half_width_px?: number | null;
 }
 
 export interface LocalSbasStackIpcRequest {
@@ -177,6 +226,9 @@ export interface LocalSbasStackIpcRequest {
   geocode_resolution_deg?: number;
   resume_skip_valid?: boolean;
   overwrite?: boolean;
+  esd_enabled?: boolean | null;
+  seam_blend_mode?: string | null;
+  seam_feather_half_width_px?: number | null;
 }
 
 export interface SbasEpochSummary {
@@ -223,6 +275,8 @@ export interface SbasNetworkPlan {
   connected_components: number;
   target_grid: SbasTargetGrid;
   dem_source: string;
+  subswaths?: string[];
+  effective_geocode_resolution_deg?: number;
   warnings: string[];
 }
 
@@ -259,6 +313,10 @@ export interface SbasStackReport {
   network: SbasNetworkPlan;
   total_elapsed_ms: number;
   cancelled: boolean;
+  subswaths?: string[];
+  max_seam_residual_rad?: number | null;
+  low_overlap_warning_pairs?: number;
+  max_post_merge_rewrap_rmse_rad?: number | null;
   warnings: string[];
 }
 

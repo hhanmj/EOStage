@@ -14,6 +14,7 @@ import {
   insarRunLocalBurstIfg,
   insarRunLocalSbasStack,
   inspectInsarProject,
+  isCompleteLocalSbasEpoch,
   listInsarProjects,
   openInsarProject,
   openInsarProjectDir,
@@ -1036,7 +1037,7 @@ export function InsarStandardWorkbenchView({
         });
         const resp = await insarPreflightLocalSbasStack({
           project_id: targetProjectId,
-          epochs: inputs.epochs.filter((e) => e.tiff_path.trim() && e.xml_path.trim()),
+          epochs: inputs.epochs.filter(isCompleteLocalSbasEpoch),
           dem_path: inputs.dem_path?.trim() || null,
           max_temporal_baseline_days:
             typeof ep.max_temporal_baseline_days === "number" ? ep.max_temporal_baseline_days : 60,
@@ -1048,6 +1049,11 @@ export function InsarStandardWorkbenchView({
             typeof ep.coherence_threshold === "number" ? ep.coherence_threshold : 0.25,
           multilook_range: typeof ep.multilook_range === "number" ? ep.multilook_range : 10,
           multilook_azimuth: typeof ep.multilook_azimuth === "number" ? ep.multilook_azimuth : 2,
+          geocode_resolution_deg:
+            typeof ep.geocode_resolution_deg === "number" ? ep.geocode_resolution_deg : undefined,
+          esd_enabled: inputs.esd_enabled ?? undefined,
+          seam_blend_mode: inputs.seam_blend_mode ?? undefined,
+          seam_feather_half_width_px: inputs.seam_feather_half_width_px ?? undefined,
         });
         if (
           activeProjectIdRef.current !== targetProjectId ||
@@ -1097,7 +1103,7 @@ export function InsarStandardWorkbenchView({
         });
         const resp = await insarRunLocalSbasStack({
           project_id: targetProjectId,
-          epochs: inputs.epochs.filter((e) => e.tiff_path.trim() && e.xml_path.trim()),
+          epochs: inputs.epochs.filter(isCompleteLocalSbasEpoch),
           dem_path: inputs.dem_path?.trim() || null,
           max_temporal_baseline_days:
             typeof ep.max_temporal_baseline_days === "number" ? ep.max_temporal_baseline_days : 60,
@@ -1109,6 +1115,11 @@ export function InsarStandardWorkbenchView({
             typeof ep.coherence_threshold === "number" ? ep.coherence_threshold : 0.25,
           multilook_range: typeof ep.multilook_range === "number" ? ep.multilook_range : 10,
           multilook_azimuth: typeof ep.multilook_azimuth === "number" ? ep.multilook_azimuth : 2,
+          geocode_resolution_deg:
+            typeof ep.geocode_resolution_deg === "number" ? ep.geocode_resolution_deg : undefined,
+          esd_enabled: inputs.esd_enabled ?? undefined,
+          seam_blend_mode: inputs.seam_blend_mode ?? undefined,
+          seam_feather_half_width_px: inputs.seam_feather_half_width_px ?? undefined,
           resume_skip_valid: true,
         });
         setSbasLogsByProject((prev) => ({
@@ -1246,9 +1257,8 @@ export function InsarStandardWorkbenchView({
       inspection?.manifest.local_burst_inputs?.secondary_xml?.trim(),
   );
   const hasBoundSbasInputs =
-    (inspection?.manifest.local_sbas_inputs?.epochs ?? []).filter(
-      (ep) => ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0,
-    ).length >= 2;
+    (inspection?.manifest.local_sbas_inputs?.epochs ?? []).filter(isCompleteLocalSbasEpoch)
+      .length >= 2;
 
   const hasBoundSource = Boolean(
     inspection?.manifest.linked_manifest_id?.trim() ||
@@ -1742,15 +1752,22 @@ export function InsarStandardWorkbenchView({
             }
             logsByStep={isSop01Local ? [] : isPlannedEngine ? [] : logsByStep}
             logEmptyLabel={
-              isPlannedEngine || (isSop01Local && activeBurstLogs.length === 0)
+              isPlannedEngine
                 ? t("panels.insarWorkbench.plannedLogEmpty")
-                : isSop02Local && activeSbasLogs.length === 0 && logsTail.length === 0
-                  ? sbasStackReady
-                    ? t("panels.insarWorkbench.sbasCompletedLogSummary", {
-                        pairs: String(sbasStackPairCount),
-                      })
-                    : t("panels.insarWorkbench.sbasIdleLogEmpty")
-                  : undefined
+                : isSop01Local && activeBurstLogs.length === 0
+                  ? localBurstCoregQc &&
+                    (localBurstCoregQc.status === "pass" ||
+                      localBurstCoregQc.status === "warn" ||
+                      localBurstCoregQc.status === "cached")
+                    ? t("panels.insarWorkbench.localLoadedNoLiveLog")
+                    : t("panels.insarWorkbench.plannedLogEmpty")
+                  : isSop02Local && activeSbasLogs.length === 0 && logsTail.length === 0
+                    ? sbasStackReady
+                      ? t("panels.insarWorkbench.sbasCompletedLogSummary", {
+                          pairs: String(sbasStackPairCount),
+                        })
+                      : t("panels.insarWorkbench.sbasIdleLogEmpty")
+                    : undefined
             }
             workspaceDir={isPlannedEngine ? null : workspaceDir}
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}

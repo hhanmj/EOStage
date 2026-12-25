@@ -292,13 +292,31 @@ pub struct LocalBurstPairInputs {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalSbasEpochInput {
-    #[serde(default)]
-    pub date: Option<String>,
+pub struct LocalSbasSubswathBurst {
     pub tiff_path: String,
     pub xml_path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eof_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSbasEpochSubswath {
+    pub subswath: String,
+    pub bursts: Vec<LocalSbasSubswathBurst>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSbasEpochInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub tiff_path: String,
+    #[serde(default)]
+    pub xml_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eof_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subswaths: Vec<LocalSbasEpochSubswath>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +325,12 @@ pub struct LocalSbasStackInputs {
     pub epochs: Vec<LocalSbasEpochInput>,
     #[serde(default)]
     pub dem_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esd_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_blend_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_feather_half_width_px: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1691,7 +1715,7 @@ fn params_from_effective_map(
 
 pub(crate) const L2_RUN_SIGNATURE_FILENAME: &str = ".eostage_l2_run_signature.json";
 pub(crate) const L2_SBAS_SIGNATURE_FILENAME: &str = ".eostage_l2_sbas_signature.json";
-pub(crate) const L2_SBAS_SIGNATURE_SCHEMA_VERSION: u32 = 2;
+pub(crate) const L2_SBAS_SIGNATURE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LocalSbasStackSignature {
@@ -1708,6 +1732,48 @@ pub(crate) struct LocalSbasStackSignature {
     pub multilook_azimuth: usize,
     #[serde(default)]
     pub input_file_revisions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub subswaths: Vec<String>,
+    #[serde(default)]
+    pub subswath_file_revisions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub effective_geocode_resolution_deg: Option<f64>,
+    #[serde(default = "default_true_sig")]
+    pub esd_enabled: bool,
+    #[serde(default)]
+    pub merge_config_json: String,
+}
+
+pub(crate) fn canonical_sbas_merge_config(
+    blend_mode: Option<&str>,
+    half_width_px: Option<usize>,
+) -> Result<insar_burst_l2::SubswathMergeConfig, ShellError> {
+    let mode = match blend_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("cosine_feather") => insar_burst_l2::SeamBlendMode::CosineFeather {
+            half_width_px: half_width_px.unwrap_or(6),
+        },
+        Some("midline_hard_cut") => insar_burst_l2::SeamBlendMode::MidlineHardCut,
+        Some(other) => {
+            return Err(shell_err(
+                "INSAR_L2_INVALID_INPUT",
+                &format!(
+                    "Unsupported seam_blend_mode `{other}`; expected `cosine_feather` or `midline_hard_cut`."
+                ),
+            ));
+        }
+    };
+    let cfg = insar_burst_l2::SubswathMergeConfig {
+        blend_mode: mode,
+        ..insar_burst_l2::SubswathMergeConfig::default()
+    };
+    cfg.validate()
+        .map_err(|e| shell_err("INSAR_L2_INVALID_INPUT", &e.to_string()))?;
+    Ok(cfg)
 }
 
 struct LoadedSbasStackQc {
@@ -1807,27 +1873,54 @@ fn compute_sop02_stale_flags(
         return (true, true, true);
     };
     let inputs = manifest.local_sbas_inputs.as_ref();
+    let is_multi_sw = !sig.subswaths.is_empty()
+        || inputs.is_some_and(|i| i.epochs.iter().any(|e| !e.subswaths.is_empty()));
     let has_inputs = !sig.epochs.is_empty() || sig.dem_path.is_some();
+    let sig_ver_ok = if is_multi_sw {
+        sig.schema_version >= L2_SBAS_SIGNATURE_SCHEMA_VERSION
+    } else {
+        sig.schema_version >= 2
+    };
     let missing_expected_rev = has_inputs
-        && (sig.schema_version < L2_SBAS_SIGNATURE_SCHEMA_VERSION
-            || sig.input_file_revisions.is_empty()
+        && (!sig_ver_ok
+            || (sig.input_file_revisions.is_empty() && sig.subswath_file_revisions.is_empty())
             || sig
                 .dem_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_some_and(|p| !sig.input_file_revisions.contains_key(p))
+                .is_some_and(|p| {
+                    !sig.input_file_revisions.contains_key(p)
+                        && !sig.subswath_file_revisions.contains_key(p)
+                })
             || sig.epochs.iter().any(|e| {
-                !sig.input_file_revisions.contains_key(e.tiff_path.trim())
-                    || !sig.input_file_revisions.contains_key(e.xml_path.trim())
-                    || e.eof_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_some_and(|p| !sig.input_file_revisions.contains_key(p))
+                if !e.subswaths.is_empty() {
+                    e.subswaths.iter().any(|sw| {
+                        sw.bursts.iter().any(|b| {
+                            !sig.subswath_file_revisions.contains_key(b.tiff_path.trim())
+                                || !sig.subswath_file_revisions.contains_key(b.xml_path.trim())
+                                || b.eof_path
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .is_some_and(|p| !sig.subswath_file_revisions.contains_key(p))
+                        })
+                    })
+                } else {
+                    !sig.input_file_revisions.contains_key(e.tiff_path.trim())
+                        || !sig.input_file_revisions.contains_key(e.xml_path.trim())
+                        || e.eof_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|p| !sig.input_file_revisions.contains_key(p))
+                }
             }));
     let rev_changed = missing_expected_rev
         || sig.input_file_revisions.iter().any(|(path, expected)| {
+            file_revision_token(Path::new(path)).as_deref() != Some(expected.as_str())
+        })
+        || sig.subswath_file_revisions.iter().any(|(path, expected)| {
             file_revision_token(Path::new(path)).as_deref() != Some(expected.as_str())
         });
     let pool_stale = rev_changed
@@ -1840,10 +1933,45 @@ fn compute_sop02_stale_flags(
                 cur_dem != sig_dem
                     || inp.epochs.len() != sig.epochs.len()
                     || inp.epochs.iter().zip(sig.epochs.iter()).any(|(a, b)| {
-                        a.tiff_path.trim() != b.tiff_path.trim()
-                            || a.xml_path.trim() != b.xml_path.trim()
-                            || normalize_opt_str(a.eof_path.as_deref())
-                                != normalize_opt_str(b.eof_path.as_deref())
+                        if !a.subswaths.is_empty() || !b.subswaths.is_empty() {
+                            if a.subswaths.len() != b.subswaths.len()
+                                || normalize_opt_str(a.eof_path.as_deref())
+                                    != normalize_opt_str(b.eof_path.as_deref())
+                            {
+                                return true;
+                            }
+                            let mut asw: Vec<&LocalSbasEpochSubswath> =
+                                a.subswaths.iter().collect();
+                            let mut bsw: Vec<&LocalSbasEpochSubswath> =
+                                b.subswaths.iter().collect();
+                            asw.sort_by(|x, y| {
+                                x.subswath
+                                    .trim()
+                                    .to_ascii_uppercase()
+                                    .cmp(&y.subswath.trim().to_ascii_uppercase())
+                            });
+                            bsw.sort_by(|x, y| {
+                                x.subswath
+                                    .trim()
+                                    .to_ascii_uppercase()
+                                    .cmp(&y.subswath.trim().to_ascii_uppercase())
+                            });
+                            asw.iter().zip(bsw.iter()).any(|(ga, gb)| {
+                                !ga.subswath.trim().eq_ignore_ascii_case(gb.subswath.trim())
+                                    || ga.bursts.len() != gb.bursts.len()
+                                    || ga.bursts.iter().zip(gb.bursts.iter()).any(|(ba, bb)| {
+                                        ba.tiff_path.trim() != bb.tiff_path.trim()
+                                            || ba.xml_path.trim() != bb.xml_path.trim()
+                                            || normalize_opt_str(ba.eof_path.as_deref())
+                                                != normalize_opt_str(bb.eof_path.as_deref())
+                                    })
+                            })
+                        } else {
+                            a.tiff_path.trim() != b.tiff_path.trim()
+                                || a.xml_path.trim() != b.xml_path.trim()
+                                || normalize_opt_str(a.eof_path.as_deref())
+                                    != normalize_opt_str(b.eof_path.as_deref())
+                        }
                     })
             }
         } else {
@@ -1882,11 +2010,51 @@ fn compute_sop02_stale_flags(
         .get("multilook_azimuth")
         .and_then(|v| v.as_u64())
         .unwrap_or(2) as usize;
+    let cur_geo_res = if manifest
+        .param_overrides
+        .contains_key("geocode_resolution_deg")
+    {
+        manifest
+            .param_overrides
+            .get("geocode_resolution_deg")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG)
+    } else if is_multi_sw {
+        insar_burst_l2::DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG
+    } else {
+        insar_burst_l2::DEFAULT_GEOCODE_RESOLUTION_DEG
+    };
+    let geo_res_stale = match sig.effective_geocode_resolution_deg {
+        Some(sig_res) => (cur_geo_res - sig_res).abs() > 1e-6,
+        None => false,
+    };
+    let multi_cfg_stale = if is_multi_sw {
+        let cur_esd = inputs.and_then(|i| i.esd_enabled).unwrap_or(true);
+        let cur_merge_json = canonical_sbas_merge_config(
+            inputs.and_then(|i| i.seam_blend_mode.as_deref()),
+            inputs.and_then(|i| i.seam_feather_half_width_px),
+        )
+        .ok()
+        .and_then(|c| serde_json::to_string(&c).ok())
+        .unwrap_or_default();
+        let esd_stale = match inputs {
+            Some(_) => cur_esd != sig.esd_enabled,
+            None => false,
+        };
+        let merge_stale = !sig.merge_config_json.is_empty()
+            && inputs.is_some()
+            && cur_merge_json != sig.merge_config_json;
+        esd_stale || merge_stale
+    } else {
+        false
+    };
     let stack_stale = baseline_stale
         || cur_unw != sig.unwrap_method
         || (cur_coh - sig.coherence_threshold).abs() > 1e-6
         || cur_ml_rg != sig.multilook_range
-        || cur_ml_az != sig.multilook_azimuth;
+        || cur_ml_az != sig.multilook_azimuth
+        || geo_res_stale
+        || multi_cfg_stale;
     (pool_stale, baseline_stale, stack_stale)
 }
 
@@ -2842,6 +3010,22 @@ fn aggregate_stage_qc_reports(
                         serde_json::json!(sqc.report.resumed_pairs),
                     );
                     metrics.insert(s("dem_source"), json_str(&sqc.report.dem_source));
+                    if !sqc.report.subswaths.is_empty() {
+                        metrics.insert(s("subswaths"), serde_json::json!(sqc.report.subswaths));
+                    }
+                    if let Some(res) = sqc.report.max_seam_residual_rad {
+                        metrics.insert(s("max_seam_residual_rad"), json_f64(res));
+                    }
+                    if sqc.report.low_overlap_warning_pairs > 0 || !sqc.report.subswaths.is_empty()
+                    {
+                        metrics.insert(
+                            s("low_overlap_warning_pairs"),
+                            serde_json::json!(sqc.report.low_overlap_warning_pairs),
+                        );
+                    }
+                    if let Some(rmse) = sqc.report.max_post_merge_rewrap_rmse_rad {
+                        metrics.insert(s("max_post_merge_rewrap_rmse_rad"), json_f64(rmse));
+                    }
                     if let Ok(net_val) = serde_json::to_value(&sqc.report.network) {
                         metrics.insert(s("sbas_network"), net_val);
                     }
@@ -3878,16 +4062,6 @@ pub fn update_project_recipe(
                     }
                     let mut validated_epochs = Vec::with_capacity(inp.epochs.len());
                     for (idx, ep) in inp.epochs.iter().enumerate() {
-                        let tiff = validate_optional_path_str(
-                            &format!("local_sbas_inputs.epochs[{idx}].tiff_path"),
-                            Some(ep.tiff_path.as_str()),
-                        )?
-                        .unwrap_or_default();
-                        let xml = validate_optional_path_str(
-                            &format!("local_sbas_inputs.epochs[{idx}].xml_path"),
-                            Some(ep.xml_path.as_str()),
-                        )?
-                        .unwrap_or_default();
                         let eof = validate_optional_path_str(
                             &format!("local_sbas_inputs.epochs[{idx}].eof_path"),
                             ep.eof_path.as_deref(),
@@ -3898,29 +4072,137 @@ pub fn update_project_recipe(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned);
-                        if tiff.is_empty() || xml.is_empty() {
-                            return Err(shell_err(
-                                "INSAR_PROJECT_INVALID_PARAM",
-                                &format!(
-                                    "Epoch #{} must specify both TIFF and XML paths.",
-                                    idx + 1
-                                ),
-                            ));
+                        if !ep.subswaths.is_empty() {
+                            if !(2..=3).contains(&ep.subswaths.len()) {
+                                return Err(shell_err(
+                                    "INSAR_PROJECT_INVALID_PARAM",
+                                    &format!(
+                                        "Epoch #{} multi-subswath SBAS requires 2 or 3 subswaths (IW1/IW2/IW3), got {}.",
+                                        idx + 1,
+                                        ep.subswaths.len()
+                                    ),
+                                ));
+                            }
+                            let mut seen_sw = BTreeSet::new();
+                            let mut val_sw = Vec::with_capacity(ep.subswaths.len());
+                            for (sidx, sw_in) in ep.subswaths.iter().enumerate() {
+                                let sw_name = sw_in.subswath.trim().to_ascii_uppercase();
+                                if !matches!(sw_name.as_str(), "IW1" | "IW2" | "IW3") {
+                                    return Err(shell_err(
+                                        "INSAR_PROJECT_INVALID_PARAM",
+                                        &format!(
+                                            "Epoch #{} unsupported subswath `{sw_name}`; expected IW1, IW2, or IW3.",
+                                            idx + 1
+                                        ),
+                                    ));
+                                }
+                                if !seen_sw.insert(sw_name.clone()) {
+                                    return Err(shell_err(
+                                        "INSAR_PROJECT_INVALID_PARAM",
+                                        &format!(
+                                            "Epoch #{} duplicate subswath `{sw_name}`.",
+                                            idx + 1
+                                        ),
+                                    ));
+                                }
+                                if !(1..=9).contains(&sw_in.bursts.len()) {
+                                    return Err(shell_err(
+                                        "INSAR_PROJECT_INVALID_PARAM",
+                                        &format!(
+                                            "Epoch #{} subswath `{sw_name}` must contain 1..=9 bursts.",
+                                            idx + 1
+                                        ),
+                                    ));
+                                }
+                                let mut val_bursts = Vec::with_capacity(sw_in.bursts.len());
+                                for (bidx, b) in sw_in.bursts.iter().enumerate() {
+                                    let bt = validate_nested_subswath_path_str(
+                                        &format!(
+                                            "local_sbas_inputs.epochs[{idx}].subswaths[{sidx}].bursts[{bidx}].tiff_path"
+                                        ),
+                                        &b.tiff_path,
+                                    )?;
+                                    let bx = validate_nested_subswath_path_str(
+                                        &format!(
+                                            "local_sbas_inputs.epochs[{idx}].subswaths[{sidx}].bursts[{bidx}].xml_path"
+                                        ),
+                                        &b.xml_path,
+                                    )?;
+                                    let beof = match b.eof_path.as_deref() {
+                                        Some(raw) if !raw.trim().is_empty() => Some(
+                                            validate_nested_subswath_path_str(
+                                                &format!(
+                                                    "local_sbas_inputs.epochs[{idx}].subswaths[{sidx}].bursts[{bidx}].eof_path"
+                                                ),
+                                                raw,
+                                            )?,
+                                        ),
+                                        _ => None,
+                                    };
+                                    val_bursts.push(LocalSbasSubswathBurst {
+                                        tiff_path: bt,
+                                        xml_path: bx,
+                                        eof_path: beof,
+                                    });
+                                }
+                                val_sw.push(LocalSbasEpochSubswath {
+                                    subswath: sw_name,
+                                    bursts: val_bursts,
+                                });
+                            }
+                            val_sw.sort_by(|a, b| a.subswath.cmp(&b.subswath));
+                            let tiff = ep.tiff_path.trim().to_owned();
+                            let xml = ep.xml_path.trim().to_owned();
+                            validated_epochs.push(LocalSbasEpochInput {
+                                date,
+                                tiff_path: tiff,
+                                xml_path: xml,
+                                eof_path: eof,
+                                subswaths: val_sw,
+                            });
+                        } else {
+                            let tiff = validate_optional_path_str(
+                                &format!("local_sbas_inputs.epochs[{idx}].tiff_path"),
+                                Some(ep.tiff_path.as_str()),
+                            )?
+                            .unwrap_or_default();
+                            let xml = validate_optional_path_str(
+                                &format!("local_sbas_inputs.epochs[{idx}].xml_path"),
+                                Some(ep.xml_path.as_str()),
+                            )?
+                            .unwrap_or_default();
+                            if tiff.is_empty() || xml.is_empty() {
+                                return Err(shell_err(
+                                    "INSAR_PROJECT_INVALID_PARAM",
+                                    &format!(
+                                        "Epoch #{} must specify both TIFF and XML paths.",
+                                        idx + 1
+                                    ),
+                                ));
+                            }
+                            validated_epochs.push(LocalSbasEpochInput {
+                                date,
+                                tiff_path: tiff,
+                                xml_path: xml,
+                                eof_path: eof,
+                                subswaths: Vec::new(),
+                            });
                         }
-                        validated_epochs.push(LocalSbasEpochInput {
-                            date,
-                            tiff_path: tiff,
-                            xml_path: xml,
-                            eof_path: eof,
-                        });
                     }
                     let dem_path = validate_optional_path_str(
                         "local_sbas_inputs.dem_path",
                         inp.dem_path.as_deref(),
                     )?;
+                    canonical_sbas_merge_config(
+                        inp.seam_blend_mode.as_deref(),
+                        inp.seam_feather_half_width_px,
+                    )?;
                     Some(LocalSbasStackInputs {
                         epochs: validated_epochs,
                         dem_path,
+                        esd_enabled: inp.esd_enabled,
+                        seam_blend_mode: inp.seam_blend_mode.clone(),
+                        seam_feather_half_width_px: inp.seam_feather_half_width_px,
                     })
                 }
             };
@@ -6541,12 +6823,14 @@ mod tests {
                 tiff_path: e1_tiff.to_string_lossy().into_owned(),
                 xml_path: e1_xml.to_string_lossy().into_owned(),
                 eof_path: None,
+                subswaths: Vec::new(),
             },
             LocalSbasEpochInput {
                 date: Some("20201104".to_owned()),
                 tiff_path: e2_tiff.to_string_lossy().into_owned(),
                 xml_path: e2_xml.to_string_lossy().into_owned(),
                 eof_path: None,
+                subswaths: Vec::new(),
             },
         ];
         let dem_str = dem_file.to_string_lossy().into_owned();
@@ -6601,6 +6885,11 @@ mod tests {
             multilook_range: 10,
             multilook_azimuth: 2,
             input_file_revisions: BTreeMap::new(),
+            subswaths: Vec::new(),
+            subswath_file_revisions: BTreeMap::new(),
+            effective_geocode_resolution_deg: None,
+            esd_enabled: false,
+            merge_config_json: String::new(),
         };
         fs::write(
             stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
@@ -6624,6 +6913,9 @@ mod tests {
                 local_sbas_inputs: Some(Some(LocalSbasStackInputs {
                     epochs: epochs.clone(),
                     dem_path: Some(dem_str.clone()),
+                    esd_enabled: None,
+                    seam_blend_mode: None,
+                    seam_feather_half_width_px: None,
                 })),
                 aoi_summary: None,
             },
@@ -6658,6 +6950,11 @@ mod tests {
             multilook_range: 10,
             multilook_azimuth: 2,
             input_file_revisions: revs,
+            subswaths: Vec::new(),
+            subswath_file_revisions: BTreeMap::new(),
+            effective_geocode_resolution_deg: Some(0.0002777777777777778),
+            esd_enabled: false,
+            merge_config_json: String::new(),
         };
         fs::write(
             stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
@@ -6775,6 +7072,9 @@ mod tests {
                 local_sbas_inputs: Some(Some(LocalSbasStackInputs {
                     epochs,
                     dem_path: Some("/dem_v2.tif".to_owned()),
+                    esd_enabled: None,
+                    seam_blend_mode: None,
+                    seam_feather_half_width_px: None,
                 })),
                 aoi_summary: None,
             },
@@ -6796,6 +7096,295 @@ mod tests {
                 "expected {nid} stale after DEM change"
             );
         }
+    }
+
+    #[test]
+    fn sop02_multi_subswath_stale_flags_exact_match() {
+        let (_tmp, app_data, root_dir) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "SOP02 MS".to_owned(),
+                root_dir: root_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let stack_dir = root_dir.join("03_Ifg_Stacks").join("local_sbas_stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+
+        let mkf = |name: &str| {
+            let p = _tmp.path().join(name);
+            fs::write(&p, b"v1").unwrap();
+            p
+        };
+        let e1_iw2_t = mkf("e1_iw2.tiff");
+        let e1_iw2_x = mkf("e1_iw2.xml");
+        let e1_iw3_t = mkf("e1_iw3.tiff");
+        let e1_iw3_x = mkf("e1_iw3.xml");
+        let e2_iw2_t = mkf("e2_iw2.tiff");
+        let e2_iw2_x = mkf("e2_iw2.xml");
+        let e2_iw3_t = mkf("e2_iw3.tiff");
+        let e2_iw3_x = mkf("e2_iw3.xml");
+        let dem_file = mkf("dem.tif");
+
+        let epochs = vec![
+            LocalSbasEpochInput {
+                date: Some("20201011".to_owned()),
+                tiff_path: String::new(),
+                xml_path: String::new(),
+                eof_path: None,
+                subswaths: vec![
+                    LocalSbasEpochSubswath {
+                        subswath: "IW2".to_owned(),
+                        bursts: vec![LocalSbasSubswathBurst {
+                            tiff_path: e1_iw2_t.to_string_lossy().into_owned(),
+                            xml_path: e1_iw2_x.to_string_lossy().into_owned(),
+                            eof_path: None,
+                        }],
+                    },
+                    LocalSbasEpochSubswath {
+                        subswath: "IW3".to_owned(),
+                        bursts: vec![LocalSbasSubswathBurst {
+                            tiff_path: e1_iw3_t.to_string_lossy().into_owned(),
+                            xml_path: e1_iw3_x.to_string_lossy().into_owned(),
+                            eof_path: None,
+                        }],
+                    },
+                ],
+            },
+            LocalSbasEpochInput {
+                date: Some("20201104".to_owned()),
+                tiff_path: String::new(),
+                xml_path: String::new(),
+                eof_path: None,
+                subswaths: vec![
+                    LocalSbasEpochSubswath {
+                        subswath: "IW2".to_owned(),
+                        bursts: vec![LocalSbasSubswathBurst {
+                            tiff_path: e2_iw2_t.to_string_lossy().into_owned(),
+                            xml_path: e2_iw2_x.to_string_lossy().into_owned(),
+                            eof_path: None,
+                        }],
+                    },
+                    LocalSbasEpochSubswath {
+                        subswath: "IW3".to_owned(),
+                        bursts: vec![LocalSbasSubswathBurst {
+                            tiff_path: e2_iw3_t.to_string_lossy().into_owned(),
+                            xml_path: e2_iw3_x.to_string_lossy().into_owned(),
+                            eof_path: None,
+                        }],
+                    },
+                ],
+            },
+        ];
+
+        let mut sw_revs = BTreeMap::new();
+        for p in [
+            &e1_iw2_t, &e1_iw2_x, &e1_iw3_t, &e1_iw3_x, &e2_iw2_t, &e2_iw2_x, &e2_iw3_t, &e2_iw3_x,
+        ] {
+            sw_revs.insert(
+                p.to_string_lossy().into_owned(),
+                file_revision_token(p).unwrap(),
+            );
+        }
+        let mut input_revs = BTreeMap::new();
+        input_revs.insert(
+            dem_file.to_string_lossy().into_owned(),
+            file_revision_token(&dem_file).unwrap(),
+        );
+        let merge_cfg = canonical_sbas_merge_config(None, None).unwrap();
+        let merge_json = serde_json::to_string(&merge_cfg).unwrap();
+
+        let report = serde_json::json!({
+            "schema_version": 1,
+            "epoch_count": 2,
+            "pair_count": 1,
+            "completed_pairs": 1,
+            "resumed_pairs": 0,
+            "target_grid": {
+                "west_deg": 98.27,
+                "north_deg": 31.26,
+                "width": 100,
+                "height": 100,
+                "resolution_deg": 0.00036
+            },
+            "dem_source": "dem.tif",
+            "subswaths": ["IW2", "IW3"],
+            "max_seam_residual_rad": 0.42,
+            "low_overlap_warning_pairs": 1,
+            "max_post_merge_rewrap_rmse_rad": 0.41,
+            "pairs": [],
+            "network": {
+                "epochs": [],
+                "pairs": [],
+                "reference_epoch_index": 0,
+                "connected_components": 1,
+                "target_grid": {
+                    "west_deg": 98.27,
+                    "north_deg": 31.26,
+                    "width": 100,
+                    "height": 100,
+                    "resolution_deg": 0.00036
+                },
+                "dem_source": "dem.tif",
+                "subswaths": ["IW2", "IW3"],
+                "effective_geocode_resolution_deg": 0.00036,
+                "warnings": []
+            },
+            "total_elapsed_ms": 1234,
+            "cancelled": false,
+            "warnings": ["SBAS_STACK_SEAM_RESIDUAL_HIGH", "SBAS_STACK_LOW_OVERLAP_PAIRS", "SBAS_STACK_POST_MERGE_RMSE_HIGH"]
+        });
+        fs::write(
+            stack_dir.join(insar_burst_l2::SBAS_STACK_QC_FILENAME),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
+
+        let sig = LocalSbasStackSignature {
+            schema_version: L2_SBAS_SIGNATURE_SCHEMA_VERSION,
+            epochs: epochs.clone(),
+            dem_path: Some(dem_file.to_string_lossy().into_owned()),
+            max_temporal_baseline_days: 60.0,
+            max_perp_baseline_m: 200.0,
+            k_nearest: 3,
+            unwrap_method: "mcf".to_owned(),
+            coherence_threshold: 0.25,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            input_file_revisions: input_revs,
+            subswaths: vec!["IW2".to_owned(), "IW3".to_owned()],
+            subswath_file_revisions: sw_revs,
+            effective_geocode_resolution_deg: Some(0.00036),
+            esd_enabled: true,
+            merge_config_json: merge_json,
+        };
+        fs::write(
+            stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&sig).unwrap(),
+        )
+        .unwrap();
+
+        // Exact match with default 0.00036° -> fresh (not stale) and QC metrics surfaced.
+        let fresh = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: Some(Some(LocalSbasStackInputs {
+                    epochs: epochs.clone(),
+                    dem_path: Some(dem_file.to_string_lossy().into_owned()),
+                    esd_enabled: Some(true),
+                    seam_blend_mode: None,
+                    seam_feather_half_width_px: None,
+                })),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let stack_qc = fresh
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_ifg_stack")
+            .unwrap();
+        assert!(
+            !stack_qc.stale_due_to_override,
+            "matching multi-subswath run must be fresh"
+        );
+        assert_eq!(stack_qc.status, StageQcStatus::Warn);
+        assert_eq!(
+            stack_qc.metrics["subswaths"],
+            serde_json::json!(["IW2", "IW3"])
+        );
+        assert_eq!(
+            stack_qc.metrics["low_overlap_warning_pairs"],
+            serde_json::json!(1)
+        );
+
+        // Changing seam_blend_mode -> stale.
+        let stale_blend = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: Some(Some(LocalSbasStackInputs {
+                    epochs: epochs.clone(),
+                    dem_path: Some(dem_file.to_string_lossy().into_owned()),
+                    esd_enabled: Some(true),
+                    seam_blend_mode: Some("midline_hard_cut".to_owned()),
+                    seam_feather_half_width_px: None,
+                })),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            stale_blend
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l2_local_ifg_stack")
+                .unwrap()
+                .stale_due_to_override
+        );
+
+        // Mutating one nested subswath XML -> stale even with original settings.
+        fs::write(&e1_iw3_x, b"v2_mutated").unwrap();
+        let stale_file = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: None,
+                local_sbas_inputs: Some(Some(LocalSbasStackInputs {
+                    epochs,
+                    dem_path: Some(dem_file.to_string_lossy().into_owned()),
+                    esd_enabled: Some(true),
+                    seam_blend_mode: None,
+                    seam_feather_half_width_px: None,
+                })),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            stale_file
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l2_local_ifg_stack")
+                .unwrap()
+                .stale_due_to_override
+        );
     }
 
     #[test]
@@ -7283,6 +7872,11 @@ mod tests {
             multilook_range: 10,
             multilook_azimuth: 2,
             input_file_revisions: BTreeMap::new(),
+            subswaths: Vec::new(),
+            subswath_file_revisions: BTreeMap::new(),
+            effective_geocode_resolution_deg: None,
+            esd_enabled: false,
+            merge_config_json: String::new(),
         };
         fs::write(
             stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),

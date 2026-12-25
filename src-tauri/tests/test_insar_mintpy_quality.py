@@ -1129,6 +1129,46 @@ class AppleDoubleSafetyTests(unittest.TestCase):
             self.assertTrue((workspace_root / "._root_sidecar.txt").is_file())
             self.assertTrue(ext_sidecar.is_file())
 
+    def test_mintpy_worker_needs_clip_align_false_without_clip_suffix(self) -> None:
+        meta_a = {
+            "width": 1000,
+            "height": 800,
+            "dx": 0.00036,
+            "dy": 0.00036,
+            "gt": [98.0, 0.00036, 0.0, 31.5, 0.0, -0.00036],
+            "wkt": "EPSG:4326",
+            "epsg": 4326,
+            "bounds": [98.0, 31.212, 98.36, 31.5],
+        }
+        pairs = [
+            {
+                "unw_phase": "/fake/p1_unw_phase.tif",
+                "is_clipped": False,
+                "date1": "20201011",
+                "date2": "20201023",
+                "conncomp": "/fake/p1_conncomp.tif",
+                "water_mask": None,
+            },
+            {
+                "unw_phase": "/fake/p2_unw_phase.tif",
+                "is_clipped": False,
+                "date1": "20201023",
+                "date2": "20201104",
+                "conncomp": "/fake/p2_conncomp.tif",
+                "water_mask": None,
+            },
+        ]
+        with mock.patch.object(WORKER, "inspect_raster_meta", side_effect=[dict(meta_a), dict(meta_a)]):
+            summary = WORKER.analyze_pair_stack_geometry(pairs)
+        self.assertFalse(summary["needs_clip_align"])
+        self.assertFalse(summary["all_clipped"])
+        self.assertTrue(summary["crs_consistent"])
+
+        meta_b = dict(meta_a, bounds=[98.05, 31.212, 98.41, 31.5])
+        with mock.patch.object(WORKER, "inspect_raster_meta", side_effect=[dict(meta_a), meta_b]):
+            summary_shifted = WORKER.analyze_pair_stack_geometry(pairs)
+        self.assertTrue(summary_shifted["needs_clip_align"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -416,7 +416,13 @@ export function InsarSyncedViewport({
                               ? t("panels.insarWorkbench.burstWarningSeamLowOverlap")
                               : w === "SUBSWATH_POST_MERGE_RMSE_HIGH"
                                 ? t("panels.insarWorkbench.burstWarningPostMergeRmseHigh")
-                                : w === "PARTIAL_DEM_COVERAGE"
+                                : w === "SBAS_STACK_SEAM_RESIDUAL_HIGH"
+                                  ? t("panels.insarWorkbench.sbasWarningSeamResidualHigh")
+                                  : w === "SBAS_STACK_LOW_OVERLAP_PAIRS"
+                                    ? t("panels.insarWorkbench.sbasWarningLowOverlapPairs")
+                                    : w === "SBAS_STACK_POST_MERGE_RMSE_HIGH"
+                                      ? t("panels.insarWorkbench.sbasWarningPostMergeRmseHigh")
+                                      : w === "PARTIAL_DEM_COVERAGE"
                                 ? demCoverageRatio !== null
                                   ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
                                       pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,

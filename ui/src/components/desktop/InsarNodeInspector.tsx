@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type InputHTMLAttributes } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -20,17 +20,56 @@ import {
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import {
+  isBlankLocalSbasEpoch,
+  isCompleteLocalSbasEpoch,
   pickLocalBurstFilePath,
   type InsarL2EngineKind,
   type InsarSopNode,
   type InsarSopRecipe,
   type LocalBurstPairInputs,
   type LocalBurstPreflightResponse,
+  type LocalSbasEpochSubswath,
   type LocalSbasPreflightResponse,
   type LocalSbasStackInputs,
   type StageQcReport,
   type StageQcStatus,
 } from "@/shell/api/insarProject";
+
+function EndVisiblePathInput({
+  value,
+  onChange,
+  onBlur,
+  onFocus,
+  ...rest
+}: InputHTMLAttributes<HTMLInputElement>) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    const el = inputRef.current;
+    if (el && !focusedRef.current) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  }, [value]);
+  return (
+    <input
+      {...rest}
+      ref={inputRef}
+      type="text"
+      value={value}
+      title={typeof value === "string" ? value : undefined}
+      onChange={onChange}
+      onFocus={(e) => {
+        focusedRef.current = true;
+        onFocus?.(e);
+      }}
+      onBlur={(e) => {
+        focusedRef.current = false;
+        e.currentTarget.scrollLeft = e.currentTarget.scrollWidth;
+        onBlur?.(e);
+      }}
+    />
+  );
+}
 
 type InspectorTab = "params" | "inputs" | "qc";
 
@@ -176,6 +215,9 @@ const QC_METRIC_LABEL_KEYS: Record<string, MessageKey> = {
   esd_azimuth_offset_px: "panels.insarWorkbench.qcMetricEsdAzimuthOffset",
   esd_coherence: "panels.insarWorkbench.qcMetricEsdCoherence",
   esd_overlap_pixels: "panels.insarWorkbench.qcMetricEsdOverlapPixels",
+  max_seam_residual_rad: "panels.insarWorkbench.qcMetricMaxSeamResidual",
+  low_overlap_warning_pairs: "panels.insarWorkbench.qcMetricLowOverlapWarningPairs",
+  max_post_merge_rewrap_rmse_rad: "panels.insarWorkbench.qcMetricMaxPostMergeRmse",
 };
 
 function middleTruncateId(raw: string, head = 6, tail = 6): string {
@@ -230,6 +272,10 @@ const QC_METRIC_PHYSICAL_ORDER: readonly string[] = [
   "esd_azimuth_offset_px",
   "esd_coherence",
   "esd_overlap_pixels",
+  // 8. Multi-subswath SBAS stack seam QC
+  "max_seam_residual_rad",
+  "low_overlap_warning_pairs",
+  "max_post_merge_rewrap_rmse_rad",
 ];
 
 function getMetricOrderIndex(key: string): number {
@@ -265,6 +311,15 @@ function formatQcWarningPill(
   }
   if (warning === "SUBSWATH_POST_MERGE_RMSE_HIGH") {
     return t("panels.insarWorkbench.burstWarningPostMergeRmseHigh");
+  }
+  if (warning === "SBAS_STACK_SEAM_RESIDUAL_HIGH") {
+    return t("panels.insarWorkbench.sbasWarningSeamResidualHigh");
+  }
+  if (warning === "SBAS_STACK_LOW_OVERLAP_PAIRS") {
+    return t("panels.insarWorkbench.sbasWarningLowOverlapPairs");
+  }
+  if (warning === "SBAS_STACK_POST_MERGE_RMSE_HIGH") {
+    return t("panels.insarWorkbench.sbasWarningPostMergeRmseHigh");
   }
   if (warning === "Post-processing QC verdict is stale due to upstream parameter override") {
     return t("panels.insarWorkbench.qcWarnPostProcessStale");
@@ -321,6 +376,16 @@ function formatQcMetricValue(
     if (value === "mcf") return t("panels.insarWorkbench.burstUnwrapMethodMcf");
     if (value === "quality_guided") return t("panels.insarWorkbench.burstUnwrapMethodQgff");
     return value;
+  }
+  if (
+    (key === "max_seam_residual_rad" || key === "max_post_merge_rewrap_rmse_rad") &&
+    typeof value === "number" &&
+    Number.isFinite(value)
+  ) {
+    return `${value.toFixed(3)} rad`;
+  }
+  if (key === "low_overlap_warning_pairs" && typeof value === "number" && Number.isFinite(value)) {
+    return value.toLocaleString("en-US");
   }
   if (key === "re_wrapped_rmse_rad" && typeof value === "number" && Number.isFinite(value)) {
     return `${value === 0 ? "0.0" : value.toExponential(1)} rad`;
@@ -564,7 +629,12 @@ export function InsarNodeInspector({
   const sbasDraftRef = useRef<LocalSbasStackInputs>(
     localSbasInputs ?? { epochs: [], dem_path: null },
   );
+  const sbasDraftRevRef = useRef<number>(0);
+  const sbasBrowseGenRef = useRef<number>(0);
   const prevSbasProjectIdRef = useRef<string | null | undefined>(projectId);
+  const [expandedSbasEpochSubswaths, setExpandedSbasEpochSubswaths] = useState<
+    Record<number, boolean>
+  >({});
 
   useEffect(() => {
     mountedRef.current = true;
@@ -606,12 +676,15 @@ export function InsarNodeInspector({
     const incoming = localSbasInputs ?? { epochs: [], dem_path: null };
     if (prevSbasProjectIdRef.current !== projectId) {
       prevSbasProjectIdRef.current = projectId;
+      sbasBrowseGenRef.current += 1;
+      sbasDraftRevRef.current += 1;
       sbasDraftRef.current = incoming;
       setSbasDraft(incoming);
+      setExpandedSbasEpochSubswaths({});
       return;
     }
     const hasIncompleteLocal = sbasDraftRef.current.epochs.some(
-      (ep) => !ep.tiff_path.trim() || !ep.xml_path.trim(),
+      (ep) => !isCompleteLocalSbasEpoch(ep) && !isBlankLocalSbasEpoch(ep),
     );
     if (hasIncompleteLocal) {
       return;
@@ -1696,40 +1769,49 @@ export function InsarNodeInspector({
                       </div>
                       {(
                         [
-                          ["master_tiff", "panels.insarWorkbench.burstMasterTiffLabel", ["tiff", "tif"]],
-                          ["master_xml", "panels.insarWorkbench.burstMasterXmlLabel", ["xml"]],
-                          ["secondary_tiff", "panels.insarWorkbench.burstSecondaryTiffLabel", ["tiff", "tif"]],
-                          ["secondary_xml", "panels.insarWorkbench.burstSecondaryXmlLabel", ["xml"]],
+                          ["master_tiff", "panels.insarWorkbench.subswathFieldRefTiff", "panels.insarWorkbench.burstMasterTiffLabel", ["tiff", "tif"]],
+                          ["master_xml", "panels.insarWorkbench.subswathFieldRefXml", "panels.insarWorkbench.burstMasterXmlLabel", ["xml"]],
+                          ["secondary_tiff", "panels.insarWorkbench.subswathFieldSecTiff", "panels.insarWorkbench.burstSecondaryTiffLabel", ["tiff", "tif"]],
+                          ["secondary_xml", "panels.insarWorkbench.subswathFieldSecXml", "panels.insarWorkbench.burstSecondaryXmlLabel", ["xml"]],
                         ] as const
-                      ).map(([fieldKey, lblKey, exts]) => (
-                        <div key={fieldKey} className="flex items-center gap-1">
-                          <input
-                            type="text"
-                            placeholder={t(lblKey)}
-                            aria-label={`${grp.subswath} #${pIdx + 1} ${t(lblKey)}`}
-                            data-testid={`insar-subswath-${grp.subswath}-pair-${pIdx}-${fieldKey}`}
-                            value={pair[fieldKey]}
-                            onChange={(e) => {
-                              const next = (burstDraft.subswath_groups ?? []).slice();
-                              const nextPairs = grp.pairs.slice();
-                              nextPairs[pIdx] = { ...pair, [fieldKey]: e.target.value };
-                              next[gIdx] = { ...grp, pairs: nextPairs };
-                              updateBurstDraft({ ...burstDraft, subswath_groups: next });
-                            }}
-                            className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
-                          />
-                          <button
-                            type="button"
-                            data-testid={`insar-subswath-${grp.subswath}-pair-${pIdx}-browse-${fieldKey}`}
-                            onClick={() =>
-                              void browseSubswathBurstFile(grp.subswath, pIdx, fieldKey, [...exts])
-                            }
-                            className="eo-settings-btn-secondary h-7 px-1.5 text-xs shrink-0"
-                          >
-                            {t("panels.insarWorkbench.burstBrowseFileBtn")}
-                          </button>
-                        </div>
-                      ))}
+                      ).map(([fieldKey, shortLblKey, fullLblKey, exts]) => {
+                        const inputId = `insar-subswath-${grp.subswath}-pair-${pIdx}-${fieldKey}`;
+                        return (
+                          <div key={fieldKey} className="flex items-center gap-1">
+                            <label
+                              htmlFor={inputId}
+                              className="w-14 shrink-0 text-xs text-sp-text-muted"
+                            >
+                              {t(shortLblKey)}
+                            </label>
+                            <EndVisiblePathInput
+                              id={inputId}
+                              placeholder={t(fullLblKey)}
+                              aria-label={`${grp.subswath} #${pIdx + 1} ${t(fullLblKey)}`}
+                              data-testid={inputId}
+                              value={pair[fieldKey]}
+                              onChange={(e) => {
+                                const next = (burstDraft.subswath_groups ?? []).slice();
+                                const nextPairs = grp.pairs.slice();
+                                nextPairs[pIdx] = { ...pair, [fieldKey]: e.target.value };
+                                next[gIdx] = { ...grp, pairs: nextPairs };
+                                updateBurstDraft({ ...burstDraft, subswath_groups: next });
+                              }}
+                              className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                            />
+                            <button
+                              type="button"
+                              data-testid={`insar-subswath-${grp.subswath}-pair-${pIdx}-browse-${fieldKey}`}
+                              onClick={() =>
+                                void browseSubswathBurstFile(grp.subswath, pIdx, fieldKey, [...exts])
+                              }
+                              className="eo-settings-btn-secondary h-7 px-1.5 text-xs shrink-0"
+                            >
+                              {t("panels.insarWorkbench.burstBrowseFileBtn")}
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   ))}
                 </div>
@@ -1891,15 +1973,12 @@ export function InsarNodeInspector({
     }
 
     if (isSop02) {
-      const isCompleteEpoch = (ep: LocalSbasStackInputs["epochs"][number]) =>
-        ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0;
-      const isBlankEpoch = (ep: LocalSbasStackInputs["epochs"][number]) =>
-        ep.tiff_path.trim().length === 0 &&
-        ep.xml_path.trim().length === 0 &&
-        !(ep.eof_path ?? "").trim();
+      const isCompleteEpoch = isCompleteLocalSbasEpoch;
+      const isBlankEpoch = isBlankLocalSbasEpoch;
       const validEpochs = sbasDraft.epochs.filter(isCompleteEpoch);
       const canRunSbas = validEpochs.length >= 2;
       const updateSbasDraftLocal = (next: LocalSbasStackInputs) => {
+        sbasDraftRevRef.current += 1;
         sbasDraftRef.current = next;
         setSbasDraft(next);
       };
@@ -1913,6 +1992,43 @@ export function InsarNodeInspector({
           ...next,
           epochs: next.epochs.filter(isCompleteEpoch),
         });
+      };
+      const browseSbasSubswathFile = async (
+        epIdx: number,
+        swCode: "IW1" | "IW2" | "IW3",
+        burstIdx: number,
+        field: "tiff_path" | "xml_path" | "eof_path",
+        exts: string[],
+      ) => {
+        if (!isTauriDesktopHost()) return;
+        const startProjectId = activeProjectIdRef.current;
+        const startGen = sbasBrowseGenRef.current;
+        const startRev = sbasDraftRevRef.current;
+        const picked = await pickLocalBurstFilePath(exts);
+        if (!picked) return;
+        if (
+          !mountedRef.current ||
+          activeProjectIdRef.current !== startProjectId ||
+          sbasBrowseGenRef.current !== startGen ||
+          sbasDraftRevRef.current !== startRev
+        ) {
+          return;
+        }
+        const curEpochs = sbasDraftRef.current.epochs.slice();
+        const ep = curEpochs[epIdx];
+        if (!ep) return;
+        const nextSw = (ep.subswaths ?? []).map((sw) => {
+          if (sw.subswath !== swCode) return sw;
+          const nextBursts = sw.bursts.slice();
+          if (!nextBursts[burstIdx]) return sw;
+          nextBursts[burstIdx] = {
+            ...nextBursts[burstIdx],
+            [field]: field === "eof_path" ? picked || null : picked,
+          };
+          return { ...sw, bursts: nextBursts };
+        });
+        curEpochs[epIdx] = { ...ep, subswaths: nextSw };
+        persistSbas({ ...sbasDraftRef.current, epochs: curEpochs });
       };
       if (node.node_id === "l1_rslc_pool") {
         return (
@@ -1938,7 +2054,11 @@ export function InsarNodeInspector({
                 {t("panels.insarWorkbench.sbasAddEpochBtn")}
               </button>
             </div>
-            {sbasDraft.epochs.map((ep, idx) => (
+            {sbasDraft.epochs.map((ep, idx) => {
+              const epSubswaths = ep.subswaths ?? [];
+              const hasMultiSw = epSubswaths.length > 0;
+              const isSwExpanded = Boolean(expandedSbasEpochSubswaths[idx]) || hasMultiSw;
+              return (
               <div
                 key={`sbas-epoch-${idx}`}
                 data-testid={`insar-sbas-epoch-${idx}`}
@@ -1962,54 +2082,297 @@ export function InsarNodeInspector({
                     {t("panels.insarWorkbench.sbasRemoveEpochBtn")}
                   </button>
                 </div>
-                {(
-                  [
-                    ["tiff_path", "TIFF", ["tiff", "tif"]],
-                    ["xml_path", "XML", ["xml"]],
-                    ["eof_path", "EOF", ["eof", "EOF"]],
-                  ] as const
-                ).map(([field, placeholder, exts]) => (
-                  <div key={field} className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      data-testid={`insar-sbas-epoch-${idx}-${field}`}
-                      value={ep[field] ?? ""}
-                      placeholder={placeholder}
-                      onChange={(e) => {
-                        const nextEpochs = sbasDraftRef.current.epochs.slice();
-                        nextEpochs[idx] = {
-                          ...nextEpochs[idx],
-                          [field]: field === "eof_path" ? e.target.value || null : e.target.value,
-                        };
-                        updateSbasDraftLocal({ ...sbasDraftRef.current, epochs: nextEpochs });
-                      }}
-                      onBlur={(e) => {
-                        const nextEpochs = sbasDraftRef.current.epochs.slice();
-                        nextEpochs[idx] = {
-                          ...nextEpochs[idx],
-                          [field]: field === "eof_path" ? e.target.value || null : e.target.value,
-                        };
-                        persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
-                      }}
-                      className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!isTauriDesktopHost()) return;
-                        void pickLocalBurstFilePath([...exts]).then((picked) => {
-                          if (!picked) return;
+                {!hasMultiSw &&
+                  (
+                    [
+                      ["tiff_path", "TIFF", ["tiff", "tif"]],
+                      ["xml_path", "XML", ["xml"]],
+                      ["eof_path", "EOF", ["eof", "EOF"]],
+                    ] as const
+                  ).map(([field, placeholder, exts]) => (
+                    <div key={field} className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        data-testid={`insar-sbas-epoch-${idx}-${field}`}
+                        value={ep[field] ?? ""}
+                        placeholder={placeholder}
+                        onChange={(e) => {
                           const nextEpochs = sbasDraftRef.current.epochs.slice();
-                          nextEpochs[idx] = { ...nextEpochs[idx], [field]: picked };
+                          nextEpochs[idx] = {
+                            ...nextEpochs[idx],
+                            [field]: field === "eof_path" ? e.target.value || null : e.target.value,
+                          };
+                          updateSbasDraftLocal({ ...sbasDraftRef.current, epochs: nextEpochs });
+                        }}
+                        onBlur={(e) => {
+                          const nextEpochs = sbasDraftRef.current.epochs.slice();
+                          nextEpochs[idx] = {
+                            ...nextEpochs[idx],
+                            [field]: field === "eof_path" ? e.target.value || null : e.target.value,
+                          };
                           persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
-                        });
-                      }}
-                      className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                        }}
+                        className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!isTauriDesktopHost()) return;
+                          const startProjectId = activeProjectIdRef.current;
+                          const startGen = sbasBrowseGenRef.current;
+                          const startRev = sbasDraftRevRef.current;
+                          void pickLocalBurstFilePath([...exts]).then((picked) => {
+                            if (
+                              !picked ||
+                              !mountedRef.current ||
+                              activeProjectIdRef.current !== startProjectId ||
+                              sbasBrowseGenRef.current !== startGen ||
+                              sbasDraftRevRef.current !== startRev
+                            ) {
+                              return;
+                            }
+                            const nextEpochs = sbasDraftRef.current.epochs.slice();
+                            nextEpochs[idx] = { ...nextEpochs[idx], [field]: picked };
+                            persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                          });
+                        }}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                      >
+                        {t("panels.insarWorkbench.burstBrowseFileBtn")}
+                      </button>
+                    </div>
+                  ))}
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    data-testid={`insar-sbas-epoch-${idx}-subswaths-toggle`}
+                    aria-expanded={isSwExpanded}
+                    onClick={() =>
+                      setExpandedSbasEpochSubswaths((prev) => ({
+                        ...prev,
+                        [idx]: !prev[idx],
+                      }))
+                    }
+                    className="text-xs text-sp-text-muted hover:text-sp-text cursor-pointer"
+                  >
+                    {t("panels.insarWorkbench.sbasMultiSubswathToggle")}
+                  </button>
+                  {isSwExpanded && (
+                    <div
+                      data-testid={`insar-sbas-epoch-${idx}-subswaths-panel`}
+                      className="mt-1.5 space-y-1.5 rounded-sp-sm border border-sp-line/70 bg-sp-canvas/60 p-2"
                     >
-                      {t("panels.insarWorkbench.burstBrowseFileBtn")}
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(["IW1", "IW2", "IW3"] as const).map((swCode) => {
+                          const active = epSubswaths.some((g) => g.subswath === swCode);
+                          return (
+                            <button
+                              key={swCode}
+                              type="button"
+                              data-testid={`insar-sbas-epoch-${idx}-sw-toggle-${swCode}`}
+                              onClick={() => {
+                                const nextEpochs = sbasDraftRef.current.epochs.slice();
+                                const cur = nextEpochs[idx];
+                                if (!cur) return;
+                                const curSw = cur.subswaths ?? [];
+                                const nextSw: LocalSbasEpochSubswath[] = active
+                                  ? curSw.filter((g) => g.subswath !== swCode)
+                                  : [
+                                      ...curSw,
+                                      {
+                                        subswath: swCode,
+                                        bursts: [{ tiff_path: "", xml_path: "", eof_path: null }],
+                                      },
+                                    ].sort((a, b) => a.subswath.localeCompare(b.subswath));
+                                nextEpochs[idx] = { ...cur, subswaths: nextSw };
+                                persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                              }}
+                              className={cn(
+                                "h-6 rounded-sp-sm border px-2 text-xs font-mono cursor-pointer",
+                                active
+                                  ? "border-sp-accent bg-sp-accent-soft text-sp-accent"
+                                  : "border-sp-line bg-sp-card text-sp-text-muted hover:text-sp-text",
+                              )}
+                            >
+                              {swCode}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {epSubswaths.length === 1 && (
+                        <p className="text-xs text-sp-text-muted">
+                          {t("panels.insarWorkbench.sbasMultiSubswathHint")}
+                        </p>
+                      )}
+                      {epSubswaths.map((sw) => (
+                        <div
+                          key={`${idx}-${sw.subswath}`}
+                          data-testid={`insar-sbas-epoch-${idx}-sw-${sw.subswath}`}
+                          className="space-y-1 rounded-sp-sm border border-sp-line/60 bg-sp-card p-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-xs font-medium text-sp-text-secondary">
+                              {sw.subswath}
+                            </span>
+                            {sw.bursts.length < 9 && (
+                              <button
+                                type="button"
+                                data-testid={`insar-sbas-epoch-${idx}-sw-${sw.subswath}-add-burst`}
+                                onClick={() => {
+                                  const nextEpochs = sbasDraftRef.current.epochs.slice();
+                                  const cur = nextEpochs[idx];
+                                  if (!cur) return;
+                                  nextEpochs[idx] = {
+                                    ...cur,
+                                    subswaths: (cur.subswaths ?? []).map((g) =>
+                                      g.subswath === sw.subswath
+                                        ? {
+                                            ...g,
+                                            bursts: [
+                                              ...g.bursts,
+                                              { tiff_path: "", xml_path: "", eof_path: null },
+                                            ],
+                                          }
+                                        : g,
+                                    ),
+                                  };
+                                  updateSbasDraftLocal({
+                                    ...sbasDraftRef.current,
+                                    epochs: nextEpochs,
+                                  });
+                                }}
+                                className="text-xs text-sp-accent hover:underline cursor-pointer"
+                              >
+                                {t("panels.insarWorkbench.sbasBurstAddBtn")}
+                              </button>
+                            )}
+                          </div>
+                          {sw.bursts.map((b, bIdx) => (
+                            <div key={`${sw.subswath}-b-${bIdx}`} className="space-y-1">
+                              {sw.bursts.length > 1 && (
+                                <div className="flex items-center justify-between">
+                                  <span className="font-mono text-xs text-sp-text-muted">
+                                    {`${sw.subswath} #${bIdx + 1}`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextEpochs = sbasDraftRef.current.epochs.slice();
+                                      const cur = nextEpochs[idx];
+                                      if (!cur) return;
+                                      nextEpochs[idx] = {
+                                        ...cur,
+                                        subswaths: (cur.subswaths ?? []).map((g) =>
+                                          g.subswath === sw.subswath
+                                            ? {
+                                                ...g,
+                                                bursts: g.bursts.filter((_, i) => i !== bIdx),
+                                              }
+                                            : g,
+                                        ),
+                                      };
+                                      persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                                    }}
+                                    className="text-xs text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
+                                  >
+                                    {t("panels.insarWorkbench.sbasBurstRemoveBtn")}
+                                  </button>
+                                </div>
+                              )}
+                              {(
+                                [
+                                  ["tiff_path", "TIFF", ["tiff", "tif"]],
+                                  ["xml_path", "XML", ["xml"]],
+                                  ["eof_path", "EOF", ["eof", "EOF"]],
+                                ] as const
+                              ).map(([field, lbl, exts]) => (
+                                <div key={field} className="flex items-center gap-1">
+                                  <span className="w-10 shrink-0 text-xs text-sp-text-muted">
+                                    {lbl}
+                                  </span>
+                                  <EndVisiblePathInput
+                                    data-testid={`insar-sbas-epoch-${idx}-sw-${sw.subswath}-burst-${bIdx}-${field}`}
+                                    value={b[field] ?? ""}
+                                    placeholder={lbl}
+                                    onChange={(e) => {
+                                      const nextEpochs = sbasDraftRef.current.epochs.slice();
+                                      const cur = nextEpochs[idx];
+                                      if (!cur) return;
+                                      nextEpochs[idx] = {
+                                        ...cur,
+                                        subswaths: (cur.subswaths ?? []).map((g) =>
+                                          g.subswath === sw.subswath
+                                            ? {
+                                                ...g,
+                                                bursts: g.bursts.map((item, i) =>
+                                                  i === bIdx
+                                                    ? {
+                                                        ...item,
+                                                        [field]:
+                                                          field === "eof_path"
+                                                            ? e.target.value || null
+                                                            : e.target.value,
+                                                      }
+                                                    : item,
+                                                ),
+                                              }
+                                            : g,
+                                        ),
+                                      };
+                                      updateSbasDraftLocal({
+                                        ...sbasDraftRef.current,
+                                        epochs: nextEpochs,
+                                      });
+                                    }}
+                                    onBlur={(e) => {
+                                      const nextEpochs = sbasDraftRef.current.epochs.slice();
+                                      const cur = nextEpochs[idx];
+                                      if (!cur) return;
+                                      nextEpochs[idx] = {
+                                        ...cur,
+                                        subswaths: (cur.subswaths ?? []).map((g) =>
+                                          g.subswath === sw.subswath
+                                            ? {
+                                                ...g,
+                                                bursts: g.bursts.map((item, i) =>
+                                                  i === bIdx
+                                                    ? {
+                                                        ...item,
+                                                        [field]:
+                                                          field === "eof_path"
+                                                            ? e.target.value || null
+                                                            : e.target.value,
+                                                      }
+                                                    : item,
+                                                ),
+                                              }
+                                            : g,
+                                        ),
+                                      };
+                                      persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                                    }}
+                                    className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void browseSbasSubswathFile(idx, sw.subswath, bIdx, field, [
+                                        ...exts,
+                                      ])
+                                    }
+                                    className="eo-settings-btn-secondary h-7 px-1.5 text-xs shrink-0"
+                                  >
+                                    {t("panels.insarWorkbench.burstBrowseFileBtn")}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 {!isCompleteEpoch(ep) && !isBlankEpoch(ep) && (
                   <p
                     data-testid={`insar-sbas-epoch-${idx}-incomplete-hint`}
@@ -2019,7 +2382,8 @@ export function InsarNodeInspector({
                   </p>
                 )}
               </div>
-            ))}
+              );
+            })}
             <div className="space-y-1">
               <span className="block text-xs font-medium text-sp-text-secondary">
                 {t("panels.insarWorkbench.sbasSharedDemLabel")}
@@ -2528,66 +2892,113 @@ export function InsarNodeInspector({
               </div>
             )}
 
-            {Boolean(qcReport?.metrics?.subswath_merge_qc) &&
-              typeof qcReport?.metrics?.subswath_merge_qc === "object" &&
-              Array.isArray(
-                (qcReport.metrics.subswath_merge_qc as { subswaths?: unknown[] }).subswaths,
-              ) && (() => {
-                const mqc = qcReport.metrics.subswath_merge_qc as {
-                  anchor_subswath?: string;
-                  subswaths?: string[];
-                  total_burst_count?: number;
-                  blend_mode?: { kind?: string; half_width_px?: number };
-                  seams?: Array<{
-                    post_align_residual_rad?: number;
-                    overlap_pixels_high_coh?: number;
-                  }>;
-                };
-                const maxRes = (mqc.seams ?? []).reduce(
-                  (acc, s) => Math.max(acc, Math.abs(s.post_align_residual_rad ?? 0)),
-                  0,
-                );
-                const minOvl =
-                  (mqc.seams ?? []).length > 0
-                    ? Math.min(
-                        ...(mqc.seams ?? []).map((s) => s.overlap_pixels_high_coh ?? 0),
-                      )
-                    : 0;
-                const blendLabel =
-                  mqc.blend_mode?.kind === "midline_hard_cut"
-                    ? t("panels.insarWorkbench.subswathBlendHardCut")
-                    : t("panels.insarWorkbench.subswathBlendFeather", {
-                        px: String(mqc.blend_mode?.half_width_px ?? 6),
-                      });
+            {(() => {
+              const rawMqc = qcReport?.metrics?.subswath_merge_qc;
+              if (
+                !rawMqc ||
+                typeof rawMqc !== "object" ||
+                !Array.isArray((rawMqc as { subswaths?: unknown[] }).subswaths)
+              ) {
+                return null;
+              }
+              const mqc = rawMqc as {
+                anchor_subswath?: string;
+                subswaths?: string[];
+                total_burst_count?: number;
+                blend_mode?: { kind?: string; half_width_px?: number };
+                seams?: Array<{
+                  post_align_residual_rad?: number;
+                  overlap_pixels_high_coh?: number;
+                }>;
+              };
+              const maxRes = (mqc.seams ?? []).reduce(
+                (acc, s) => Math.max(acc, Math.abs(s.post_align_residual_rad ?? 0)),
+                0,
+              );
+              const minOvl =
+                (mqc.seams ?? []).length > 0
+                  ? Math.min(
+                      ...(mqc.seams ?? []).map((s) => s.overlap_pixels_high_coh ?? 0),
+                    )
+                  : 0;
+              const blendLabel =
+                mqc.blend_mode?.kind === "midline_hard_cut"
+                  ? t("panels.insarWorkbench.subswathBlendHardCut")
+                  : t("panels.insarWorkbench.subswathBlendFeather", {
+                      px: String(mqc.blend_mode?.half_width_px ?? 6),
+                    });
+              return (
+                <div
+                  data-testid="insar-qc-subswath-summary"
+                  className="rounded-sp-sm border border-sp-line bg-sp-canvas px-2.5 py-2 space-y-1 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-sp-text-secondary">
+                      {t("panels.insarWorkbench.qcMetricSubswathMerge")}
+                    </span>
+                    <span className="font-mono text-sp-accent">
+                      {(mqc.subswaths ?? []).join("+")}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-sp-text-muted">
+                    <span>{t("panels.insarWorkbench.subswathSummaryAnchorBurst")}</span>
+                    <span className="font-mono text-sp-text">
+                      {mqc.anchor_subswath ?? "IW2"}
+                      {mqc.total_burst_count ? ` · ${mqc.total_burst_count}` : ""}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-sp-text-muted">
+                    <span>{t("panels.insarWorkbench.subswathSummaryResidualOverlap")}</span>
+                    <span className="font-mono text-sp-text">
+                      {`${maxRes.toFixed(3)} rad · ${minOvl.toLocaleString("en-US")} px`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-sp-text-muted">
+                    <span>{t("panels.insarWorkbench.subswathSummaryBlendMode")}</span>
+                    <span className="font-mono text-sp-text">{blendLabel}</span>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {Array.isArray(qcReport?.metrics?.subswaths) &&
+              qcReport.metrics.subswaths.length >= 2 &&
+              (() => {
+                const swList = qcReport.metrics.subswaths as string[];
+                const maxRes =
+                  typeof qcReport.metrics.max_seam_residual_rad === "number"
+                    ? `${qcReport.metrics.max_seam_residual_rad.toFixed(3)} rad`
+                    : "—";
+                const lowOvl =
+                  typeof qcReport.metrics.low_overlap_warning_pairs === "number"
+                    ? qcReport.metrics.low_overlap_warning_pairs.toLocaleString("en-US")
+                    : "0";
+                const maxRmse =
+                  typeof qcReport.metrics.max_post_merge_rewrap_rmse_rad === "number"
+                    ? `${qcReport.metrics.max_post_merge_rewrap_rmse_rad.toFixed(3)} rad`
+                    : "—";
                 return (
                   <div
-                    data-testid="insar-qc-subswath-summary"
+                    data-testid="insar-qc-sbas-subswath-summary"
                     className="rounded-sp-sm border border-sp-line bg-sp-canvas px-2.5 py-2 space-y-1 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-sp-text-secondary">
-                        {t("panels.insarWorkbench.qcMetricSubswathMerge")}
+                        {t("panels.insarWorkbench.sbasSubswathSummaryTitle")}
                       </span>
-                      <span className="font-mono text-sp-accent">
-                        {(mqc.subswaths ?? []).join("+")}
-                      </span>
+                      <span className="font-mono text-sp-accent">{swList.join("+")}</span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-sp-text-muted">
-                      <span>{t("panels.insarWorkbench.subswathSummaryAnchorBurst")}</span>
-                      <span className="font-mono text-sp-text">
-                        {mqc.anchor_subswath ?? "IW2"}
-                        {mqc.total_burst_count ? ` · ${mqc.total_burst_count}` : ""}
-                      </span>
+                      <span>{t("panels.insarWorkbench.sbasSummaryMaxResidual")}</span>
+                      <span className="font-mono text-sp-text">{maxRes}</span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-sp-text-muted">
-                      <span>{t("panels.insarWorkbench.subswathSummaryResidualOverlap")}</span>
-                      <span className="font-mono text-sp-text">
-                        {`${maxRes.toFixed(3)} rad · ${minOvl.toLocaleString("en-US")} px`}
-                      </span>
+                      <span>{t("panels.insarWorkbench.sbasSummaryLowOverlapPairs")}</span>
+                      <span className="font-mono text-sp-text">{lowOvl}</span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-sp-text-muted">
-                      <span>{t("panels.insarWorkbench.subswathSummaryBlendMode")}</span>
-                      <span className="font-mono text-sp-text">{blendLabel}</span>
+                      <span>{t("panels.insarWorkbench.sbasSummaryMaxPostMergeRmse")}</span>
+                      <span className="font-mono text-sp-text">{maxRmse}</span>
                     </div>
                   </div>
                 );

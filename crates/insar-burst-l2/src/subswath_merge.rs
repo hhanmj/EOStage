@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -38,7 +39,7 @@ use crate::xml_meta::BurstPhysicsMeta;
 const TWO_PI: f64 = 2.0 * PI;
 const GRID_TOL: f64 = 1e-10;
 /// Maximum allowed start-time spread across IW1/IW2/IW3 of the same Sentinel-1 pass.
-const MAX_SUBSWATH_TIME_SPREAD_S: f64 = 120.0;
+pub(crate) const MAX_SUBSWATH_TIME_SPREAD_S: f64 = 120.0;
 
 fn default_true() -> bool {
     true
@@ -1364,66 +1365,65 @@ pub fn preflight_multi_subswath_pair(
     Ok(plan)
 }
 
-/// Runs pure-Rust multi-subswath (`IW1+IW2+IW3`) TOPS D-InSAR sequentially per subswath
-/// (keeping only each subswath's cropped WGS84 window in memory to keep peak RSS <= 4 GiB),
-/// restores wrapped-phase congruence before anchor-outward integer-cycle alignment,
-/// re-references ONCE to the anchor reference wrapped phase, and atomically commits
-/// GeoTIFFs, MapLibre overlays, previews, honest QC manifest, and optional MintPy outputs.
-pub fn run_multi_subswath_dinsar(
+pub(crate) struct MultiSubswathPairOutputs {
+    pub merged_geo: GeocodedProduct,
+    pub merge_qc: SubswathMergeQcReport,
+    pub rep_meta: BurstPhysicsMeta,
+    pub rep_sec_meta: BurstPhysicsMeta,
+    pub rep_orbit: crate::orbit::OrbitInterpolator,
+    pub rep_sec_orbit: crate::orbit::OrbitInterpolator,
+    pub baselines: crate::geometry::BaselineSummary,
+    pub wavelength_m: f64,
+    pub dem_source: String,
+    pub dem_used_total: u64,
+    pub dem_checked_total: u64,
+    pub rg_off_wsum: f64,
+    pub az_off_wsum: f64,
+    pub off_wtotal: u64,
+    pub lut_res_max: f64,
+    pub gold_alpha_wsum: f64,
+    pub valid_radar_total: usize,
+    pub total_residues: u64,
+    pub rep_esd_qc: Option<EsdQcReport>,
+    pub rep_unwrap_method: crate::unwrap::UnwrapMethod,
+    pub rep_unwrapper_name: String,
+    pub rep_ref_latlon: [f64; 2],
+    pub rep_ref_wrapped_rad: f64,
+    pub rep_coh_win: [usize; 2],
+    pub mean_coherence: f64,
+    pub median_coherence: f64,
+    pub p90_coherence: f64,
+    pub pre_geocode_weighted_rmse: f64,
+    pub all_warnings: Vec<String>,
+    pub subswaths_elapsed_ms: u64,
+    pub merge_elapsed_ms: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_multi_subswath_pair_on_grid(
     req: &MultiSubswathIfgRequest,
+    ordered_sw: Vec<(u8, String, Vec<BurstPairPaths>)>,
+    union_grid: TargetGrid,
+    shared_dem: Option<&GeoTiffDem>,
+    shared_subgrid: Option<&DemSubgrid>,
+    cancel: Option<&AtomicBool>,
     progress: Option<&dyn Fn(StageProgress)>,
-) -> Result<BurstIfgResult, BurstL2Error> {
-    let t_total = Instant::now();
-    let mut stage_ms: BTreeMap<String, u64> = BTreeMap::new();
+) -> Result<MultiSubswathPairOutputs, BurstL2Error> {
+    let check_cancel = || -> Result<(), BurstL2Error> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(BurstL2Error::Cancelled);
+        }
+        Ok(())
+    };
     let emit = |stage: &str, fraction: f64, message: &str| {
         if let Some(cb) = progress {
             cb(StageProgress {
                 stage: stage.to_string(),
-                fraction,
+                fraction: fraction.clamp(0.0, 1.0),
                 message: message.to_string(),
             });
         }
     };
-
-    emit(
-        "preflight",
-        0.0,
-        "Validating multi-subswath pairs, union TargetGrid, orbits, and DEM",
-    );
-    let t0 = Instant::now();
-    let _plan = preflight_multi_subswath_pair(req)?;
-    let ordered_sw = canonicalize_request_subswaths(req)?;
-
-    let mut union_bboxes = Vec::new();
-    for (_rank, _sw_name, pairs) in &ordered_sw {
-        for pair in pairs {
-            let m = crate::xml_meta::parse_burst_xml_file(
-                &pair.master_xml,
-                Some(&pair.master_tiff),
-                pair.master_burst_selector.as_ref(),
-            )?;
-            let (bb, _) = m
-                .geogrid
-                .burst_bounds(m.lines_per_burst, m.samples_per_burst);
-            union_bboxes.push(bb);
-        }
-    }
-    let union_grid = TargetGrid::from_union_bboxes(&union_bboxes, req.geocode.resolution_deg)?;
-    let shared_dem: Option<GeoTiffDem> = match req.dem_path {
-        Some(ref p) => Some(GeoTiffDem::open(p)?),
-        None => None,
-    };
-    let union_bbox_wsen = [
-        union_grid.west_deg,
-        union_grid.south_deg(),
-        union_grid.east_deg(),
-        union_grid.north_deg,
-    ];
-    let shared_subgrid: Option<DemSubgrid> = match shared_dem {
-        Some(ref d) => d.extract_subgrid(union_bbox_wsen, 0.05)?,
-        None => None,
-    };
-    stage_ms.insert("preflight".to_string(), t0.elapsed().as_millis() as u64);
 
     let n_sw = ordered_sw.len();
     let mut solved_crops: Vec<(String, crate::geocode::CroppedGeocodedProduct, f64)> =
@@ -1439,7 +1439,6 @@ pub fn run_multi_subswath_dinsar(
         "none".to_string()
     };
 
-    // Honest weighted QC accumulators across ALL subswaths.
     let mut rg_off_wsum = 0.0f64;
     let mut az_off_wsum = 0.0f64;
     let mut off_wtotal = 0u64;
@@ -1466,6 +1465,7 @@ pub fn run_multi_subswath_dinsar(
 
     let t_sw = Instant::now();
     for (idx, (_rank, sw_name, pairs)) in ordered_sw.into_iter().enumerate() {
+        check_cancel()?;
         total_bursts += pairs.len();
         let base_frac = 0.08 + 0.68 * (idx as f64 / n_sw as f64);
         let span_frac = 0.68 / n_sw as f64;
@@ -1476,7 +1476,7 @@ pub fn run_multi_subswath_dinsar(
         );
         let geo_cfg = GeocodeConfig {
             enabled: true,
-            resolution_deg: req.geocode.resolution_deg,
+            resolution_deg: union_grid.resolution_deg,
             export_mintpy_geometry: true,
             target_grid: Some(union_grid),
         };
@@ -1490,8 +1490,8 @@ pub fn run_multi_subswath_dinsar(
         };
         let solved = crate::stitch::compute_subswath_geocoded(
             &mb_req,
-            shared_dem.as_ref(),
-            shared_subgrid.as_ref(),
+            shared_dem,
+            shared_subgrid,
             Some(&forward_cb),
         )?;
         dem_source = solved.dem_source;
@@ -1529,7 +1529,8 @@ pub fn run_multi_subswath_dinsar(
         }
         solved_crops.push((sw_name, solved.cropped, solved.reference_wrapped_phase_rad));
     }
-    stage_ms.insert("subswaths".to_string(), t_sw.elapsed().as_millis() as u64);
+    let subswaths_elapsed_ms = t_sw.elapsed().as_millis() as u64;
+    check_cancel()?;
 
     let rep_m = rep_meta
         .ok_or_else(|| BurstL2Error::InvalidRequest("missing representative master meta".into()))?;
@@ -1592,20 +1593,8 @@ pub fn run_multi_subswath_dinsar(
             all_warnings.push(w.clone());
         }
     }
-    stage_ms.insert(
-        "merge_subswaths".to_string(),
-        t_merge.elapsed().as_millis() as u64,
-    );
+    let merge_elapsed_ms = t_merge.elapsed().as_millis() as u64;
 
-    // Derive anchor's actual [row, col] reference pixel on the merged WGS84 grid.
-    let ref_row = (((merged_geo.north_deg - rep_ref_latlon[0]) / merged_geo.resolution_deg)
-        .floor()
-        .clamp(0.0, merged_geo.height.saturating_sub(1) as f64)) as usize;
-    let ref_col = (((rep_ref_latlon[1] - merged_geo.west_deg) / merged_geo.resolution_deg)
-        .floor()
-        .clamp(0.0, merged_geo.width.saturating_sub(1) as f64)) as usize;
-
-    // Aggregate statistics on merged WGS84 rasters.
     let mut coh_valid: Vec<f32> = merged_geo
         .coherence
         .iter()
@@ -1620,6 +1609,185 @@ pub fn run_multi_subswath_dinsar(
     };
     let median_coherence = percentile(&coh_valid, 0.50);
     let p90_coherence = percentile(&coh_valid, 0.90);
+
+    let pre_geocode_weighted_rmse = if rewrap_wtotal > 0.0 {
+        (rewrap_sq_wsum / rewrap_wtotal).sqrt()
+    } else {
+        0.0
+    };
+    let total_px = merged_geo.width * merged_geo.height;
+    let mut post_sq_sum = 0.0f64;
+    let mut post_n = 0u64;
+    for idx in 0..total_px {
+        let is_prim = merged_geo
+            .conn_comp
+            .as_deref()
+            .is_none_or(|cc| cc[idx] == 1);
+        if !is_prim {
+            continue;
+        }
+        let u = merged_geo.unwrapped_phase[idx];
+        let w = merged_geo.wrapped_phase[idx];
+        if u.is_finite() && w.is_finite() {
+            let mut d = (((u as f64) + rep_ref_wrapped_rad) - (w as f64)).rem_euclid(TWO_PI);
+            if d > PI {
+                d -= TWO_PI;
+            }
+            post_sq_sum += d * d;
+            post_n += 1;
+        }
+    }
+    let post_merge_primary_rmse = if post_n > 0 {
+        (post_sq_sum / (post_n as f64)).sqrt()
+    } else {
+        0.0
+    };
+    merge_qc.post_merge_rewrapped_rmse_rad = Some(post_merge_primary_rmse);
+
+    Ok(MultiSubswathPairOutputs {
+        merged_geo,
+        merge_qc,
+        rep_meta: rep_m,
+        rep_sec_meta: rep_s,
+        rep_orbit: rep_m_orb,
+        rep_sec_orbit: rep_s_orb,
+        baselines,
+        wavelength_m,
+        dem_source,
+        dem_used_total,
+        dem_checked_total,
+        rg_off_wsum,
+        az_off_wsum,
+        off_wtotal,
+        lut_res_max,
+        gold_alpha_wsum,
+        valid_radar_total,
+        total_residues,
+        rep_esd_qc,
+        rep_unwrap_method,
+        rep_unwrapper_name,
+        rep_ref_latlon,
+        rep_ref_wrapped_rad,
+        rep_coh_win,
+        mean_coherence,
+        median_coherence,
+        p90_coherence,
+        pre_geocode_weighted_rmse,
+        all_warnings,
+        subswaths_elapsed_ms,
+        merge_elapsed_ms,
+    })
+}
+
+/// Runs pure-Rust multi-subswath (`IW1+IW2+IW3`) TOPS D-InSAR sequentially per subswath
+/// (keeping only each subswath's cropped WGS84 window in memory to keep peak RSS <= 4 GiB),
+/// restores wrapped-phase congruence before anchor-outward integer-cycle alignment,
+/// re-references ONCE to the anchor reference wrapped phase, and atomically commits
+/// GeoTIFFs, MapLibre overlays, previews, honest QC manifest, and optional MintPy outputs.
+pub fn run_multi_subswath_dinsar(
+    req: &MultiSubswathIfgRequest,
+    progress: Option<&dyn Fn(StageProgress)>,
+) -> Result<BurstIfgResult, BurstL2Error> {
+    let t_total = Instant::now();
+    let mut stage_ms: BTreeMap<String, u64> = BTreeMap::new();
+    let emit = |stage: &str, fraction: f64, message: &str| {
+        if let Some(cb) = progress {
+            cb(StageProgress {
+                stage: stage.to_string(),
+                fraction,
+                message: message.to_string(),
+            });
+        }
+    };
+
+    emit(
+        "preflight",
+        0.0,
+        "Validating multi-subswath pairs, union TargetGrid, orbits, and DEM",
+    );
+    let t0 = Instant::now();
+    let _plan = preflight_multi_subswath_pair(req)?;
+    let ordered_sw = canonicalize_request_subswaths(req)?;
+
+    let mut union_bboxes = Vec::new();
+    for (_rank, _sw_name, pairs) in &ordered_sw {
+        for pair in pairs {
+            let m = crate::xml_meta::parse_burst_xml_file(
+                &pair.master_xml,
+                Some(&pair.master_tiff),
+                pair.master_burst_selector.as_ref(),
+            )?;
+            let (bb, _) = m
+                .geogrid
+                .burst_bounds(m.lines_per_burst, m.samples_per_burst);
+            union_bboxes.push(bb);
+        }
+    }
+    let union_grid = TargetGrid::from_union_bboxes(&union_bboxes, req.geocode.resolution_deg)?;
+    let shared_dem: Option<GeoTiffDem> = match req.dem_path {
+        Some(ref p) => Some(GeoTiffDem::open(p)?),
+        None => None,
+    };
+    let union_bbox_wsen = [
+        union_grid.west_deg,
+        union_grid.south_deg(),
+        union_grid.east_deg(),
+        union_grid.north_deg,
+    ];
+    let shared_subgrid: Option<DemSubgrid> = match shared_dem {
+        Some(ref d) => d.extract_subgrid(union_bbox_wsen, 0.05)?,
+        None => None,
+    };
+    stage_ms.insert("preflight".to_string(), t0.elapsed().as_millis() as u64);
+
+    let pair_out = run_multi_subswath_pair_on_grid(
+        req,
+        ordered_sw,
+        union_grid,
+        shared_dem.as_ref(),
+        shared_subgrid.as_ref(),
+        None,
+        progress,
+    )?;
+    stage_ms.insert("subswaths".to_string(), pair_out.subswaths_elapsed_ms);
+    stage_ms.insert("merge_subswaths".to_string(), pair_out.merge_elapsed_ms);
+    let merged_geo = pair_out.merged_geo;
+    let merge_qc = pair_out.merge_qc;
+    let rep_m = pair_out.rep_meta;
+    let rep_s = pair_out.rep_sec_meta;
+    let rep_m_orb = pair_out.rep_orbit;
+    let _rep_s_orb = pair_out.rep_sec_orbit;
+    let baselines = pair_out.baselines;
+    let wavelength_m = pair_out.wavelength_m;
+    let dem_source = pair_out.dem_source;
+    let dem_used_total = pair_out.dem_used_total;
+    let dem_checked_total = pair_out.dem_checked_total;
+    let rg_off_wsum = pair_out.rg_off_wsum;
+    let az_off_wsum = pair_out.az_off_wsum;
+    let off_wtotal = pair_out.off_wtotal;
+    let lut_res_max = pair_out.lut_res_max;
+    let gold_alpha_wsum = pair_out.gold_alpha_wsum;
+    let valid_radar_total = pair_out.valid_radar_total;
+    let total_residues = pair_out.total_residues;
+    let rep_esd_qc = pair_out.rep_esd_qc;
+    let rep_unwrap_method = pair_out.rep_unwrap_method;
+    let rep_unwrapper_name = pair_out.rep_unwrapper_name;
+    let rep_ref_latlon = pair_out.rep_ref_latlon;
+    let rep_ref_wrapped_rad = pair_out.rep_ref_wrapped_rad;
+    let rep_coh_win = pair_out.rep_coh_win;
+    let mean_coherence = pair_out.mean_coherence;
+    let median_coherence = pair_out.median_coherence;
+    let p90_coherence = pair_out.p90_coherence;
+    let re_wrapped_rmse_rad = pair_out.pre_geocode_weighted_rmse;
+    let all_warnings = pair_out.all_warnings;
+
+    // Derive anchor's actual [row, col] reference pixel on the merged WGS84 grid.
+    let ref_row = (((merged_geo.north_deg - rep_ref_latlon[0]) / merged_geo.resolution_deg)
+        .floor()
+        .clamp(0.0, merged_geo.height.saturating_sub(1) as f64)) as usize;
+    let ref_col = (((rep_ref_latlon[1] - merged_geo.west_deg) / merged_geo.resolution_deg)
+        .floor()
+        .clamp(0.0, merged_geo.width.saturating_sub(1) as f64)) as usize;
 
     let mut los_valid: Vec<f32> = merged_geo
         .los_displacement_mm
@@ -1674,39 +1842,6 @@ pub fn run_multi_subswath_dinsar(
     } else {
         0.0
     };
-    let pre_geocode_weighted_rmse = if rewrap_wtotal > 0.0 {
-        (rewrap_sq_wsum / rewrap_wtotal).sqrt()
-    } else {
-        0.0
-    };
-    let mut post_sq_sum = 0.0f64;
-    let mut post_n = 0u64;
-    for idx in 0..total_px {
-        let is_prim = merged_geo
-            .conn_comp
-            .as_deref()
-            .is_none_or(|cc| cc[idx] == 1);
-        if !is_prim {
-            continue;
-        }
-        let u = merged_geo.unwrapped_phase[idx];
-        let w = merged_geo.wrapped_phase[idx];
-        if u.is_finite() && w.is_finite() {
-            let mut d = (((u as f64) + rep_ref_wrapped_rad) - (w as f64)).rem_euclid(TWO_PI);
-            if d > PI {
-                d -= TWO_PI;
-            }
-            post_sq_sum += d * d;
-            post_n += 1;
-        }
-    }
-    let post_merge_primary_rmse = if post_n > 0 {
-        (post_sq_sum / (post_n as f64)).sqrt()
-    } else {
-        0.0
-    };
-    let re_wrapped_rmse_rad = pre_geocode_weighted_rmse;
-    merge_qc.post_merge_rewrapped_rmse_rad = Some(post_merge_primary_rmse);
 
     // Stage outputs atomically.
     emit(
@@ -1906,6 +2041,7 @@ pub fn run_multi_subswath_dinsar(
     }
 
     let sw_joined = merge_qc.subswaths.join("+");
+    let total_bursts = merge_qc.total_burst_count;
     let qc_report = BurstIfgQcReport {
         schema_version: 3,
         master_burst_id: format!("{} ({sw_joined}, {total_bursts} bursts)", rep_m.burst_id),

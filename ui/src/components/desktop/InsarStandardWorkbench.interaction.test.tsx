@@ -18,6 +18,7 @@ import {
   type InsarProjectRecordRunRequest,
   type InsarSopRecipe,
   type InsarSopRecipeId,
+  type LocalSbasStackInputs,
   type StageQcReport,
 } from "@/shell/api/insarProject";
 import { InsarProcessingPage } from "./InsarProcessingPage";
@@ -4533,4 +4534,227 @@ test("Round-3: edit B during save A stays dirty, extra_burst_pairs survive brows
       win.__TAURI_INTERNALS__ = prevTauri;
     }
   }
+});
+
+test("SOP-02 collapsible multi-subswath editor, seam summary card, and P2-1 burst prefix labels", async () => {
+  setCurrentLocale("en");
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  const poolNode = sop02.nodes.find((n) => n.node_id === "l1_rslc_pool")!;
+  const stackNode = sop02.nodes.find((n) => n.node_id === "l2_local_ifg_stack")!;
+  let savedSbas: LocalSbasStackInputs | null = null;
+
+  const view = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sop02_ms",
+      recipe: sop02,
+      node: poolNode,
+      activeL2Engine: "rust_local",
+      qcReport: null,
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+      onUpdateLocalSbasInputs: (next: LocalSbasStackInputs) => {
+        savedSbas = next;
+      },
+      localSbasInputs: {
+        epochs: [
+          {
+            date: "20201011",
+            tiff_path: "",
+            xml_path: "",
+            subswaths: [
+              { subswath: "IW2", bursts: [{ tiff_path: "/d/e1_iw2.tiff", xml_path: "/d/e1_iw2.xml" }] },
+              { subswath: "IW3", bursts: [{ tiff_path: "/d/e1_iw3.tiff", xml_path: "/d/e1_iw3.xml" }] },
+            ],
+          },
+          {
+            date: "20201104",
+            tiff_path: "",
+            xml_path: "",
+            subswaths: [
+              { subswath: "IW2", bursts: [{ tiff_path: "/d/e2_iw2.tiff", xml_path: "/d/e2_iw2.xml" }] },
+              { subswath: "IW3", bursts: [{ tiff_path: "/d/e2_iw3.tiff", xml_path: "/d/e2_iw3.xml" }] },
+            ],
+          },
+        ],
+        dem_path: "/d/dem.tif",
+      },
+    }),
+  );
+
+  // Collapsible toggle and preflight enabled for complete multi-subswath epochs.
+  assert.ok(view.getByTestId("insar-sbas-epoch-0-subswaths-toggle"));
+  assert.ok(view.getByTestId("insar-sbas-epoch-0-sw-IW2"));
+  assert.ok(view.getByTestId("insar-sbas-epoch-0-sw-IW3"));
+  assert.equal(
+    (view.getByTestId("insar-sbas-preflight-btn") as HTMLButtonElement).disabled,
+    false,
+  );
+  // Adding IW1 toggles subswath cleanly without crashing.
+  fireEvent.click(view.getByTestId("insar-sbas-epoch-0-sw-toggle-IW1"));
+  assert.ok(view.getByTestId("insar-sbas-epoch-0-sw-IW1"));
+  assert.equal(savedSbas, null, "half-filled newly toggled IW1 must not prematurely save");
+
+  // Seam summary card renders above the fold on l2_local_ifg_stack QC tab.
+  view.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sop02_ms",
+      recipe: sop02,
+      node: stackNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l2_local_ifg_stack",
+        layer: "L2",
+        status: "warn",
+        stale_due_to_override: false,
+        metrics: {
+          subswaths: ["IW2", "IW3"],
+          max_seam_residual_rad: 0.41,
+          low_overlap_warning_pairs: 1,
+          max_post_merge_rewrap_rmse_rad: 0.38,
+        },
+        warnings: ["SBAS_STACK_SEAM_RESIDUAL_HIGH"],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
+  const summary = await waitFor(() => view.getByTestId("insar-qc-sbas-subswath-summary"));
+  assert.ok(summary.textContent?.includes("IW2+IW3"));
+  assert.ok(summary.textContent?.includes("0.410 rad"));
+  assert.ok(summary.textContent?.includes("0.380 rad"));
+
+  // P2-1: SOP-01 subswath burst rows render fixed-width English labels + title tooltip.
+  const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  const rslcNode = sop01.nodes.find((n) => n.node_id === "l1_rslc_select")!;
+  view.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_p2_1",
+      recipe: sop01,
+      node: rslcNode,
+      activeL2Engine: "rust_local",
+      qcReport: null,
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+      localBurstInputs: {
+        subswath_groups: [
+          {
+            subswath: "IW1",
+            pairs: [
+              {
+                master_tiff: "/long/path/20201011t231921-002.tiff",
+                master_xml: "/long/path/20201011t231921-002.xml",
+                secondary_tiff: "/long/path/20201023t231921-002.tiff",
+                secondary_xml: "/long/path/20201023t231921-002.xml",
+              },
+            ],
+          },
+          {
+            subswath: "IW2",
+            pairs: [
+              {
+                master_tiff: "/long/path/iw2_m.tiff",
+                master_xml: "/long/path/iw2_m.xml",
+                secondary_tiff: "/long/path/iw2_s.tiff",
+                secondary_xml: "/long/path/iw2_s.xml",
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  fireEvent.click(view.getByTestId("insar-inspector-tab-params"));
+  assert.ok(view.getAllByText("Ref TIFF").length >= 1);
+  assert.ok(view.getAllByText("Ref XML").length >= 1);
+  assert.ok(view.getAllByText("Sec TIFF").length >= 1);
+  assert.ok(view.getAllByText("Sec XML").length >= 1);
+  assert.equal(
+    view.getByTestId("insar-subswath-IW1-pair-0-master_tiff").getAttribute("title"),
+    "/long/path/20201011t231921-002.tiff",
+  );
+});
+
+test("SOP-01 loaded local results show localLoadedNoLiveLog when live logs are empty (P2-2)", async () => {
+  setCurrentLocale("en");
+  const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_p2_2",
+    name: "Loaded Local SOP01",
+    root_dir: "/tmp/proj-p2-2",
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T00:00:00Z",
+    active_recipe_id: "sop_01_local_dinsar",
+    active_l2_engine: "rust_local",
+    local_burst_inputs: null,
+    param_overrides: {},
+    runs: [],
+  };
+  const insp: InsarProjectInspection = {
+    manifest,
+    recipe: sop01,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-23T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop01.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: n.node_id === "l2_local_coreg_ifg" ? "pass" : "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {},
+  };
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async () => manifest,
+    inspectProject: async () => insp,
+  });
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      initialViewMode: "workbench",
+    }),
+  );
+  const logToggle = await waitFor(() => view.getByTestId("insar-log-drawer-toggle-btn"));
+  fireEvent.click(logToggle);
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("insar-log-drawer-empty").textContent?.trim(),
+      "Local results loaded (no live log in this session)",
+    );
+  });
+  setInsarProjectTestAdapterForTests(null);
 });

@@ -226,7 +226,7 @@ def analyze_pair_stack_geometry(pairs: list[dict[str, Any]]) -> dict[str, Any]:
         for m in metas
         for i in range(4)
     )
-    needs_clip_align = not (all_clipped and same_dims and same_bounds and crs_consistent)
+    needs_clip_align = not (same_dims and same_bounds and crs_consistent)
 
     epochs = sorted(
         {
