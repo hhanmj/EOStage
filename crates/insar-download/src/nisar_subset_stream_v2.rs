@@ -692,10 +692,10 @@ pub(crate) fn v2_stream_verify<T: V2StreamElement>(
 
 /// Test-only: the next validation pass on this thread fails to read the
 /// candidate at tile `index`, once, as a transient read error would.
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) struct V2VerifyReadFaultForTest(());
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 impl V2VerifyReadFaultForTest {
     pub(crate) fn arm(index: usize) -> Self {
         V2_VERIFY_READ_FAULT.with(|fault| fault.set(Some(index)));
@@ -703,7 +703,7 @@ impl V2VerifyReadFaultForTest {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 impl Drop for V2VerifyReadFaultForTest {
     fn drop(&mut self) {
         V2_VERIFY_READ_FAULT.with(|fault| fault.set(None));

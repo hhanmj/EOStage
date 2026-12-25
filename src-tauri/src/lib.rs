@@ -19,7 +19,10 @@ pub mod external_gis_bridge;
 mod external_url;
 pub mod gcj02_protocol;
 pub mod gee_cloud_suite;
-#[cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
+#[cfg_attr(
+    target_os = "linux",
+    allow(clippy::unnecessary_cast, clippy::needless_bool)
+)]
 pub mod geodata_tools;
 mod local_file_actions;
 mod local_gis_drop;
