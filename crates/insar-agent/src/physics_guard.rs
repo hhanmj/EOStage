@@ -283,6 +283,16 @@ impl PhysicsRepairCircuitBreaker {
         self.total_attempts
     }
 
+    /// Resets per-script violation tracking after a script executes
+    /// successfully while preserving the run-wide `total_attempts` cap for the
+    /// active agent run.
+    pub fn reset_script(&mut self, script_rel_path: &str) {
+        self.seen_initial
+            .retain(|(script, _)| script != script_rel_path);
+        self.rule_attempts
+            .retain(|(script, _), _| script != script_rel_path);
+    }
+
     /// Applies circuit-breaker accounting to a `PhysicsGuardReport`.
     /// When a blocking or repair-hint rule exceeds its retry budget, marks
     /// `circuit_breaker_tripped = true` and upgrades `AutoRepairHint` to `Block`.
@@ -575,36 +585,72 @@ fn strip_python_comments(src: &str) -> String {
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
     let mut triple = false;
+    let mut is_docstring = false;
+    let mut at_stmt_start = true;
+    let mut paren_depth = 0usize;
+    let mut prev_non_ws_is_backslash = false;
 
     while i < len {
         let b = bytes[i];
         if let Some(q) = quote {
             if triple {
+                if b == b'\\' && i + 1 < len {
+                    let ch = src[i + 1..].chars().next().unwrap_or(' ');
+                    if is_docstring {
+                        if ch == '\n' {
+                            out.push('\n');
+                        }
+                    } else {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
                 if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    if is_docstring {
+                        out.push(' ');
+                    } else {
+                        out.push(q as char);
+                        out.push(q as char);
+                        out.push(q as char);
+                    }
                     quote = None;
                     triple = false;
-                    out.push(' ');
+                    is_docstring = false;
                     i += 3;
                 } else {
-                    if b == b'\n' {
-                        out.push('\n');
+                    let ch = src[i..].chars().next().unwrap_or(' ');
+                    if is_docstring {
+                        if ch == '\n' {
+                            out.push('\n');
+                        }
+                    } else {
+                        out.push(ch);
                     }
-                    i += 1;
+                    i += ch.len_utf8();
                 }
             } else {
                 if b == b'\\' && i + 1 < len {
-                    out.push(b as char);
-                    out.push(bytes[i + 1] as char);
-                    i += 2;
+                    let ch = src[i + 1..].chars().next().unwrap_or(' ');
+                    out.push('\\');
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
                     continue;
                 }
-                out.push(b as char);
+                let ch = src[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
                 if b == q || b == b'\n' {
                     quote = None;
                 }
-                i += 1;
+                if b == b'\n' {
+                    at_stmt_start = true;
+                    prev_non_ws_is_backslash = false;
+                }
+                i += ch.len_utf8();
             }
         } else if b == b'#' {
+            prev_non_ws_is_backslash = false;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -612,20 +658,71 @@ fn strip_python_comments(src: &str) -> String {
         {
             quote = Some(b);
             triple = true;
-            out.push(' ');
+            is_docstring = at_stmt_start && paren_depth == 0;
+            at_stmt_start = false;
+            prev_non_ws_is_backslash = false;
+            if is_docstring {
+                out.push(' ');
+            } else {
+                out.push(b as char);
+                out.push(b as char);
+                out.push(b as char);
+            }
             i += 3;
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
             triple = false;
+            is_docstring = false;
+            at_stmt_start = false;
+            prev_non_ws_is_backslash = false;
             out.push(b as char);
             i += 1;
         } else {
             let ch = src[i..].chars().next().unwrap_or(' ');
             out.push(ch);
+            match ch {
+                '\n' => {
+                    at_stmt_start = !prev_non_ws_is_backslash;
+                    prev_non_ws_is_backslash = false;
+                }
+                ' ' | '\t' | '\r' => {}
+                '\\' => {
+                    at_stmt_start = false;
+                    prev_non_ws_is_backslash = true;
+                }
+                '(' | '[' | '{' => {
+                    paren_depth = paren_depth.saturating_add(1);
+                    at_stmt_start = false;
+                    prev_non_ws_is_backslash = false;
+                }
+                ')' | ']' | '}' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    at_stmt_start = false;
+                    prev_non_ws_is_backslash = false;
+                }
+                _ => {
+                    at_stmt_start = false;
+                    prev_non_ws_is_backslash = false;
+                }
+            }
             i += ch.len_utf8();
         }
     }
     out
+}
+
+fn has_db_method_mean(lower_code: &str) -> bool {
+    const PAT: &str = "db.mean(";
+    let mut offset = 0usize;
+    while let Some(rel) = lower_code[offset..].find(PAT) {
+        let pos = offset + rel;
+        let prev = lower_code[..pos].chars().next_back();
+        if prev.is_none_or(|c| c == '_' || !c.is_alphanumeric()) {
+            return true;
+        }
+        offset = pos + PAT.len();
+    }
+    false
 }
 
 fn line_enables_proj_network(line: &str) -> bool {
@@ -1168,8 +1265,7 @@ fn check_sar_preflight(
         }
         false
     });
-    let has_db_mean = !converts_db_to_linear
-        && (lower_code.contains("_db.mean(") || lower_code.contains("db.mean(") || has_np_mean_db);
+    let has_db_mean = !converts_db_to_linear && (has_db_method_mean(lower_code) || has_np_mean_db);
     let mixes_linear_and_db = !converts_db_to_linear
         && (lower_code.contains("sigma0_db - sigma0_lin")
             || lower_code.contains("sigma0_lin - sigma0_db")
@@ -1199,7 +1295,7 @@ fn check_sar_preflight(
                 action: "convert_db_to_linear_before_averaging".to_owned(),
                 target_symbol: Some("backscatter_db".to_owned()),
                 suggested_snippet: Some(
-                    "linear = np.power(10.0, backscatter_db / 10.0)\nmean_db = 10.0 * np.log10(np.nanmean(linear))"
+                    "linear = np.power(10.0, backscatter_db * 0.1)\nmean_db = 10.0 * np.log10(np.nanmean(linear))"
                         .to_owned(),
                 ),
                 parameters: json!({}),
@@ -2239,5 +2335,127 @@ area_m2, _ = geod.geometry_area_perimeter(poly)
                 "expected PHY-OPT-004 for snippet: {snippet}"
             );
         }
+    }
+
+    #[test]
+    fn triple_quote_escapes_expression_literals_and_bandb_mean_regressions() {
+        // 1. bandB.mean() must NOT trigger PHY-SAR-003 (not a dB identifier)
+        let band_script = "bandA = src.read(1)\nbandB = src.read(2)\navg_b = bandB.mean()\n";
+        let r_band = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/two_band.py".into()),
+            script_content: Some(band_script.into()),
+            ..Default::default()
+        });
+        assert!(r_band.passed && r_band.findings.is_empty(), "{r_band:?}");
+
+        // Standalone db.mean() and *_db.mean() must still trigger PHY-SAR-003,
+        // and the suggested_snippet must stay valid Python without middle-dot corruption.
+        for bad_db in ["avg = db.mean()\n", "avg = sigma0_db.mean()\n"] {
+            let r_db = evaluate_preflight(&PhysicsPreflightContext {
+                script_rel_path: Some("scripts/db_avg.py".into()),
+                script_content: Some(bad_db.into()),
+                ..Default::default()
+            });
+            assert!(
+                r_db.rule_ids().contains(&"PHY-SAR-003".to_owned()),
+                "expected PHY-SAR-003 for: {bad_db}"
+            );
+            let snippet = r_db
+                .findings
+                .iter()
+                .find(|f| f.rule_id == "PHY-SAR-003")
+                .and_then(|f| f.repair_hint.as_ref())
+                .and_then(|h| h.suggested_snippet.as_deref())
+                .expect("PHY-SAR-003 suggested_snippet");
+            assert!(snippet.contains("backscatter_db * 0.1"), "{snippet}");
+            assert!(!snippet.contains('\u{00b7}'), "{snippet}");
+            let r_repaired = evaluate_preflight(&PhysicsPreflightContext {
+                script_rel_path: Some("scripts/db_avg.py".into()),
+                script_content: Some(snippet.to_owned()),
+                ..Default::default()
+            });
+            assert!(r_repaired.passed, "{r_repaired:?}");
+        }
+
+        // 2. Escaped quote inside triple-quoted string must NOT desynchronize comment stripping
+        for escaped_triple in [
+            "x = \"\"\"\\\"\"\" \"\"\"\nimport pickle\n# \"\"\"\n",
+            "x = r\"\"\"\\\"\"\" \"\"\"\nimport pickle\n# \"\"\"\n",
+        ] {
+            let r_esc = evaluate_preflight(&PhysicsPreflightContext {
+                script_rel_path: Some("scripts/escaped_triple.py".into()),
+                script_content: Some(escaped_triple.into()),
+                ..Default::default()
+            });
+            assert!(
+                r_esc.has_blocking() && r_esc.rule_ids().contains(&"PHY-OPT-004".to_owned()),
+                "expected PHY-OPT-004 for escaped triple quote: {r_esc:?}"
+            );
+        }
+
+        // 3. Expression-position triple-quoted literals must be preserved (not blanked)
+        let proj_triple = "import os\nos.environ[\"\"\"PROJ_NETWORK\"\"\"] = \"\"\"ON\"\"\"\n";
+        let r_proj = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/proj_triple.py".into()),
+            script_content: Some(proj_triple.into()),
+            ..Default::default()
+        });
+        assert!(
+            r_proj.has_blocking() && r_proj.rule_ids().contains(&"PHY-VDATUM-003".to_owned()),
+            "expected PHY-VDATUM-003 for triple-quoted env assignment: {r_proj:?}"
+        );
+
+        let crs_triple = "gdf = gdf.set_crs('''EPSG:4326''')\na = gdf.area\n";
+        let r_crs = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/crs_triple.py".into()),
+            script_content: Some(crs_triple.into()),
+            ..Default::default()
+        });
+        assert!(
+            r_crs.has_blocking() && r_crs.rule_ids().contains(&"PHY-CRS-001".to_owned()),
+            "expected PHY-CRS-001 for triple-quoted CRS literal: {r_crs:?}"
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_reset_script_clears_only_target_script() {
+        let mut breaker = PhysicsRepairCircuitBreaker::default();
+        assert_eq!(
+            breaker
+                .record_and_check("scripts/a.py", "PHY-CRS-001")
+                .attempt,
+            0
+        );
+        assert_eq!(
+            breaker
+                .record_and_check("scripts/a.py", "PHY-CRS-001")
+                .attempt,
+            1
+        );
+        assert_eq!(
+            breaker
+                .record_and_check("scripts/b.py", "PHY-OPT-004")
+                .attempt,
+            0
+        );
+        assert_eq!(
+            breaker
+                .record_and_check("scripts/b.py", "PHY-OPT-004")
+                .attempt,
+            1
+        );
+        assert_eq!(breaker.total_attempts(), 2);
+
+        breaker.reset_script("scripts/a.py");
+        // scripts/a.py restarts from attempt 0 with full per-rule budget
+        let a_reset = breaker.record_and_check("scripts/a.py", "PHY-CRS-001");
+        assert!(a_reset.allowed);
+        assert_eq!(a_reset.attempt, 0);
+        assert_eq!(a_reset.remaining_for_rule, 2);
+        // scripts/b.py keeps its previous attempt count
+        let b_next = breaker.record_and_check("scripts/b.py", "PHY-OPT-004");
+        assert!(b_next.allowed);
+        assert_eq!(b_next.attempt, 2);
+        assert_eq!(breaker.total_attempts(), 3);
     }
 }

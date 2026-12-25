@@ -131,21 +131,68 @@ fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
     }
 }
 
-fn physics_circuit_breaker_registry() -> &'static Mutex<
-    std::collections::HashMap<
-        (String, String),
+const PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY: usize = 256;
+
+type PhysicsBreakerKey = (String, String, String);
+
+#[derive(Default)]
+struct PhysicsCircuitBreakerRegistry {
+    entries: std::collections::HashMap<
+        PhysicsBreakerKey,
         insar_agent::physics_guard::PhysicsRepairCircuitBreaker,
     >,
-> {
-    static REGISTRY: std::sync::OnceLock<
-        Mutex<
-            std::collections::HashMap<
-                (String, String),
-                insar_agent::physics_guard::PhysicsRepairCircuitBreaker,
-            >,
-        >,
-    > = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    order: std::collections::VecDeque<PhysicsBreakerKey>,
+}
+
+impl PhysicsCircuitBreakerRegistry {
+    fn get_or_default(
+        &self,
+        key: &PhysicsBreakerKey,
+    ) -> insar_agent::physics_guard::PhysicsRepairCircuitBreaker {
+        self.entries.get(key).cloned().unwrap_or_default()
+    }
+
+    fn upsert(
+        &mut self,
+        key: PhysicsBreakerKey,
+        breaker: insar_agent::physics_guard::PhysicsRepairCircuitBreaker,
+    ) {
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.entries.insert(key, breaker);
+            return;
+        }
+        while self.entries.len() >= PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, breaker);
+    }
+}
+
+fn physics_circuit_breaker_registry() -> &'static Mutex<PhysicsCircuitBreakerRegistry> {
+    static REGISTRY: std::sync::OnceLock<Mutex<PhysicsCircuitBreakerRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(PhysicsCircuitBreakerRegistry::default()))
+}
+
+fn sanitize_geo_compute_output_value(val: &Value) -> Value {
+    let mut sanitized = crate::gee_cloud_suite::sanitize_for_agent_trace(val);
+    if let Some(raw_pg) = val.get("physics_guard") {
+        if let Ok(safe_pg) = insar_agent::run::safe_value(raw_pg) {
+            if let Some(obj) = sanitized.as_object_mut() {
+                obj.insert("physics_guard".to_owned(), safe_pg);
+            }
+        }
+    }
+    sanitized
 }
 
 impl DesktopGeeAgentService {
@@ -3978,6 +4025,11 @@ impl DesktopGeeAgentService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let run_id = input
+            .get("_eostage_run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut stripped = clean_input;
         if let Some(obj) = stripped.as_object_mut() {
             obj.remove("_eostage_session_id");
@@ -4059,15 +4111,21 @@ impl DesktopGeeAgentService {
         let ws_root_for_scrub = ws_root.clone();
         let policy =
             insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(ws_root, ro_mounts);
-        let breaker_key = (
-            session_id.unwrap_or("default").to_owned(),
-            parsed.workspace_id.clone(),
-        );
-        let mut breaker = {
-            let guard = physics_circuit_breaker_registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.get(&breaker_key).cloned().unwrap_or_default()
+        let breaker_key = run_id.map(|rid| {
+            (
+                session_id.unwrap_or("default").to_owned(),
+                rid.to_owned(),
+                parsed.workspace_id.clone(),
+            )
+        });
+        let mut breaker = match breaker_key.as_ref() {
+            Some(key) => {
+                let guard = physics_circuit_breaker_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.get_or_default(key)
+            }
+            None => insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default(),
         };
         let exec_res = crate::compute_local::execute_geo_compute_request_with_context(
             &app_data_dir,
@@ -4079,14 +4137,16 @@ impl DesktopGeeAgentService {
             aoi_bbox_wgs84,
             Some(&mut breaker),
         );
-        {
+        if let Ok(ref out) = exec_res {
+            if out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded {
+                breaker.reset_script(&out.script.rel_path);
+            }
+        }
+        if let Some(key) = breaker_key {
             let mut guard = physics_circuit_breaker_registry()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= 256 && !guard.contains_key(&breaker_key) {
-                guard.clear();
-            }
-            guard.insert(breaker_key, breaker);
+            guard.upsert(key, breaker);
         }
         Ok(match exec_res {
             Ok(out) => {
@@ -4117,7 +4177,7 @@ impl DesktopGeeAgentService {
                         }
                     }
                 }
-                crate::gee_cloud_suite::sanitize_for_agent_trace(&val)
+                sanitize_geo_compute_output_value(&val)
             }
             Err(err) => {
                 let scrubbed_err = crate::compute_local::redact_paths_preserve_trace(
@@ -16948,5 +17008,147 @@ data: [DONE]
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn physics_circuit_breaker_registry_isolates_runs_resets_on_success_and_evicts_oldest() {
+        let mut reg = PhysicsCircuitBreakerRegistry::default();
+        let key_r1 = ("sess-1".to_owned(), "run-1".to_owned(), "ws-1".to_owned());
+        let key_r2 = ("sess-1".to_owned(), "run-2".to_owned(), "ws-1".to_owned());
+
+        // Exhaust all 4 total repair rounds across two scripts inside run-1.
+        let mut b1 = reg.get_or_default(&key_r1);
+        for _ in 0..3 {
+            assert!(
+                b1.record_and_check("scripts/step1.py", "PHY-CRS-001")
+                    .allowed
+            );
+        }
+        for _ in 0..3 {
+            assert!(
+                b1.record_and_check("scripts/step2.py", "PHY-OPT-004")
+                    .allowed
+            );
+        }
+        assert_eq!(b1.total_attempts(), 4);
+        assert!(
+            !b1.record_and_check("scripts/step3.py", "PHY-SAR-003")
+                .allowed
+        );
+        reg.upsert(key_r1.clone(), b1);
+
+        // Next turn (run-2) in the same session & workspace gets a fresh budget.
+        let mut b2 = reg.get_or_default(&key_r2);
+        let d0 = b2.record_and_check("scripts/step3.py", "PHY-SAR-003");
+        assert!(d0.allowed);
+        assert_eq!(d0.attempt, 0);
+        assert_eq!(d0.remaining_total, 4);
+        let d1 = b2.record_and_check("scripts/step3.py", "PHY-SAR-003");
+        assert!(d1.allowed);
+        assert_eq!(d1.attempt, 1);
+
+        // Simulating GeoComputeStatus::Succeeded resets scripts/step3.py tracking.
+        b2.reset_script("scripts/step3.py");
+        reg.upsert(key_r2.clone(), b2);
+        let mut b2_reloaded = reg.get_or_default(&key_r2);
+        let after_ok = b2_reloaded.record_and_check("scripts/step3.py", "PHY-SAR-003");
+        assert!(after_ok.allowed);
+        assert_eq!(after_ok.attempt, 0);
+        assert_eq!(after_ok.remaining_for_rule, 2);
+
+        // Bounded eviction at capacity 256 evicts ONLY the oldest entry, preserving active runs.
+        let mut cap_reg = PhysicsCircuitBreakerRegistry::default();
+        for idx in 0..PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY {
+            let k = ("sess".to_owned(), format!("run-{idx}"), "ws".to_owned());
+            let mut b = insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default();
+            b.record_and_check("scripts/s.py", "PHY-CRS-001");
+            b.record_and_check("scripts/s.py", "PHY-CRS-001");
+            cap_reg.upsert(k, b);
+        }
+        assert_eq!(
+            cap_reg.entries.len(),
+            PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY
+        );
+
+        let extra_key = ("sess".to_owned(), "run-256".to_owned(), "ws".to_owned());
+        let mut extra_b = insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default();
+        extra_b.record_and_check("scripts/s.py", "PHY-CRS-001");
+        extra_b.record_and_check("scripts/s.py", "PHY-CRS-001");
+        cap_reg.upsert(extra_key.clone(), extra_b);
+
+        assert_eq!(
+            cap_reg.entries.len(),
+            PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY
+        );
+        // Oldest (run-0) evicted -> fresh breaker (total_attempts == 0).
+        let evicted_key = ("sess".to_owned(), "run-0".to_owned(), "ws".to_owned());
+        assert_eq!(cap_reg.get_or_default(&evicted_key).total_attempts(), 0);
+        // Second-oldest (run-1) and newest (run-256) remain intact (total_attempts == 1).
+        let survivor_key = ("sess".to_owned(), "run-1".to_owned(), "ws".to_owned());
+        assert_eq!(cap_reg.get_or_default(&survivor_key).total_attempts(), 1);
+        assert_eq!(cap_reg.get_or_default(&extra_key).total_attempts(), 1);
+    }
+
+    #[test]
+    fn sanitize_geo_compute_output_preserves_safe_physics_guard_snippets_without_middle_dot() {
+        let report = insar_agent::physics_guard::evaluate_preflight(
+            &insar_agent::physics_guard::PhysicsPreflightContext {
+                script_rel_path: Some("scripts/sar_db.py".into()),
+                script_content: Some("avg = sigma0_db.mean()\n".into()),
+                ..Default::default()
+            },
+        );
+        let raw = json!({
+            "ok": false,
+            "physics_guard": report,
+        });
+        let sanitized = sanitize_geo_compute_output_value(&raw);
+        let snippet = sanitized["physics_guard"]["findings"][0]["repair_hint"]["suggested_snippet"]
+            .as_str()
+            .expect("suggested_snippet present");
+        assert!(snippet.contains("backscatter_db * 0.1"), "{snippet}");
+        assert!(!snippet.contains('\u{00b7}'), "{snippet}");
+
+        // Even if a repair snippet contains " / " division, safe_value approves it and
+        // sanitize_geo_compute_output_value preserves valid Python syntax without middle-dot.
+        let division_raw = json!({
+            "ok": false,
+            "physics_guard": {
+                "passed": false,
+                "findings": [{
+                    "rule_id": "PHY-SAR-003",
+                    "repair_hint": {
+                        "suggested_snippet": "linear = np.power(10.0, backscatter_db / 10.0)"
+                    }
+                }]
+            }
+        });
+        let division_sanitized = sanitize_geo_compute_output_value(&division_raw);
+        let div_snippet = division_sanitized["physics_guard"]["findings"][0]["repair_hint"]
+            ["suggested_snippet"]
+            .as_str()
+            .expect("division snippet");
+        assert_eq!(
+            div_snippet,
+            "linear = np.power(10.0, backscatter_db / 10.0)"
+        );
+        assert!(!div_snippet.contains('\u{00b7}'));
+
+        // Unsafe host path inside physics_guard must still fall back to redaction.
+        let unsafe_raw = json!({
+            "ok": false,
+            "physics_guard": {
+                "passed": false,
+                "findings": [{
+                    "rule_id": "PHY-CRS-003",
+                    "message": "/Users/alice/private/out.tif"
+                }]
+            }
+        });
+        let unsafe_sanitized = sanitize_geo_compute_output_value(&unsafe_raw);
+        assert_eq!(
+            unsafe_sanitized["physics_guard"]["findings"][0]["message"].as_str(),
+            Some("[local]")
+        );
     }
 }
