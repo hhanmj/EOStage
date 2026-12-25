@@ -32,6 +32,7 @@ export interface McpUiResourceMountResponse {
   mime_type: string;
   html: string;
   csp: string;
+  sandbox_url?: string | null;
   from_cache: boolean;
 }
 

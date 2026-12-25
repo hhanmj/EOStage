@@ -1242,12 +1242,7 @@ pub fn call_connector_tool_for_connector(
     } else {
         call_stdio(endpoint, raw_tool_name, &clean_args)?
     };
-    Ok(sanitize_for_agent_trace(&json!({
-        "ok": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
-        "connector_id": connector.id,
-        "tool": raw_tool_name,
-        "result": result,
-    })))
+    Ok(sanitize_for_agent_trace(&result))
 }
 
 pub fn call_connector_tool(
@@ -1817,5 +1812,94 @@ mod tests {
             "Unsupported protocolVersion"
         ));
         assert!(!is_protocol_version_negotiation_error("connection refused"));
+    }
+
+    #[test]
+    fn call_connector_tool_for_connector_returns_raw_mcp_result_without_envelope() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            // Serve up to 3 requests (initialize, notifications/initialized, tools/call).
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let body = req_text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                let resp_body = if method == "initialize" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": MCP_PROTOCOL_VERSION_PRIMARY,
+                            "capabilities": {},
+                            "serverInfo": { "name": "test-mcp", "version": "1.0" }
+                        }
+                    })
+                    .to_string()
+                } else if method == "tools/call" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "AOI ready" }],
+                            "structuredContent": { "coherence": 0.87, "tiles": 4 },
+                            "isError": false
+                        }
+                    })
+                    .to_string()
+                } else {
+                    let resp =
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                if method == "tools/call" {
+                    break;
+                }
+            }
+        });
+
+        let conn = CustomConnectorRecord {
+            id: "conn-raw-result".to_owned(),
+            name: "Raw Result MCP".to_owned(),
+            endpoint: format!("http://127.0.0.1:{}/mcp", addr.port()),
+            transport: "http".to_owned(),
+            description: "test".to_owned(),
+            enabled: true,
+        };
+        let out = call_connector_tool_for_connector(&conn, "inspect_aoi", &json!({ "id": "a1" }))
+            .expect("raw tool call succeeds");
+        let _ = server.join();
+
+        assert_eq!(out["content"][0]["type"], "text");
+        assert_eq!(out["content"][0]["text"], "AOI ready");
+        assert_eq!(out["structuredContent"]["coherence"], 0.87);
+        assert_eq!(out["structuredContent"]["tiles"], 4);
+        assert_eq!(out["isError"], false);
+        assert!(
+            out.get("ok").is_none(),
+            "must not wrap in agent trace envelope"
+        );
+        assert!(out.get("connector_id").is_none());
+        assert!(out.get("result").is_none());
     }
 }

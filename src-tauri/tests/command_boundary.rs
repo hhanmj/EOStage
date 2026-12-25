@@ -533,10 +533,25 @@ fn mcp_apps_commands_are_typed_registered_and_permission_gated() {
         mcp_apps.contains("MCP_APP_CROSS_CONNECTOR_DENIED"),
         "MCP Apps host must enforce same-connector isolation"
     );
+    let tauri_dev_conf = include_str!("../tauri.dev.conf.json");
     assert!(
-        tauri_conf.contains("\"frame-src\": [\"'self'\"]")
-            && tauri_conf.contains("\"child-src\": [\"'self'\"]"),
-        "tauri.conf.json must enable self-only srcdoc framing"
+        tauri_conf.contains("\"script-src\": [\"'self'\"]")
+            && tauri_dev_conf.contains("\"script-src\": [\"'self'\"]"),
+        "parent document script-src must remain strictly 'self'"
+    );
+    assert!(
+        tauri_conf.contains("\"frame-src\": [\"'self'\", \"http://127.0.0.1:*\"]")
+            && tauri_conf.contains("\"child-src\": [\"'self'\", \"http://127.0.0.1:*\"]")
+            && tauri_dev_conf.contains("\"frame-src\": [\"'self'\", \"http://127.0.0.1:*\"]")
+            && tauri_dev_conf.contains("\"child-src\": [\"'self'\", \"http://127.0.0.1:*\"]"),
+        "tauri configs must allow isolated loopback MCP App sandbox frames"
+    );
+    assert!(
+        mcp_apps.contains("/mcp-app-frame/")
+            && mcp_apps.contains("Cache-Control: no-store")
+            && mcp_apps.contains("X-Content-Type-Options: nosniff")
+            && mcp_apps.contains("Referrer-Policy: no-referrer"),
+        "MCP Apps host must serve sandbox HTML with independent loopback HTTP security headers"
     );
     assert!(
         tauri_conf.contains("\"object-src\": [\"'none'\"]")

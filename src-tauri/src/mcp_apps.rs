@@ -10,9 +10,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::application::CustomConnectorRecord;
@@ -29,6 +32,10 @@ pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
 pub const MAX_PENDING_APPROVALS_TOTAL: usize = 64;
 pub const MAX_PENDING_APPROVALS_PER_MOUNT: usize = 4;
 pub const MAX_UI_TOOL_ARGUMENTS_BYTES: usize = 64 * 1024;
+pub const SANDBOX_DOC_TTL: Duration = Duration::from_secs(1800);
+const SANDBOX_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const SANDBOX_HTTP_MAX_REQ_BYTES: usize = 4096;
+const SANDBOX_ROUTE_PREFIX: &str = "/mcp-app-frame/";
 const MAX_AUDIT_LOG_ENTRIES: usize = 256;
 
 /// Built-in EOStage tool names that an MCP App `ui/call-tool` must NEVER be
@@ -59,6 +66,8 @@ pub struct McpUiResourceMountResponse {
     pub mime_type: String,
     pub html: String,
     pub csp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_url: Option<String>,
     pub from_cache: bool,
 }
 
@@ -667,15 +676,237 @@ struct McpAppHostInner {
     audit_log: VecDeque<McpAppToolAuditEntry>,
 }
 
+#[derive(Debug, Clone)]
+struct SandboxDocumentEntry {
+    connector_id: String,
+    mount_token: String,
+    html: String,
+    csp: String,
+    created_at: Instant,
+    last_accessed: Instant,
+}
+
+#[derive(Debug, Default)]
+struct SandboxDocumentStore {
+    docs: HashMap<String, SandboxDocumentEntry>,
+}
+
+impl SandboxDocumentStore {
+    fn evict_expired(&mut self, now: Instant) {
+        self.docs
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < SANDBOX_DOC_TTL);
+    }
+
+    fn insert(&mut self, sandbox_token: String, entry: SandboxDocumentEntry, now: Instant) {
+        self.evict_expired(now);
+        while self.docs.len() >= MAX_ACTIVE_MOUNTS {
+            let Some(oldest) = self
+                .docs
+                .iter()
+                .min_by_key(|(_, d)| d.last_accessed)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.docs.remove(&oldest);
+        }
+        self.docs.insert(sandbox_token, entry);
+    }
+
+    fn get_if_fresh(&mut self, sandbox_token: &str, now: Instant) -> Option<(String, String)> {
+        self.evict_expired(now);
+        let entry = self.docs.get_mut(sandbox_token)?;
+        entry.last_accessed = now;
+        Some((entry.html.clone(), entry.csp.clone()))
+    }
+
+    fn remove_by_mount_token(&mut self, mount_token: &str) {
+        self.docs.retain(|_, d| d.mount_token != mount_token);
+    }
+
+    fn remove_by_connector(&mut self, connector_id: Option<&str>) {
+        match connector_id {
+            Some(cid) => self.docs.retain(|_, d| d.connector_id != cid),
+            None => self.docs.clear(),
+        }
+    }
+}
+
+fn is_valid_sandbox_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn write_sandbox_http_404(stream: &mut TcpStream, include_body: bool) {
+    let body = b"Not Found";
+    let header = format!(
+        "HTTP/1.1 404 Not Found\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if include_body {
+        let _ = stream.write_all(body);
+    }
+}
+
+fn handle_sandbox_http_connection(mut stream: TcpStream, store: &Arc<Mutex<SandboxDocumentStore>>) {
+    let _ = stream.set_read_timeout(Some(SANDBOX_HTTP_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SANDBOX_HTTP_IO_TIMEOUT));
+
+    let mut buf = [0u8; SANDBOX_HTTP_MAX_REQ_BYTES];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
+        return;
+    }
+
+    let request_text = String::from_utf8_lossy(&buf[..total]);
+    let first_line = request_text.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    if method != "GET" && method != "HEAD" {
+        let resp = "HTTP/1.1 405 Method Not Allowed\r\n\
+            Allow: GET, HEAD\r\n\
+            X-Content-Type-Options: nosniff\r\n\
+            Cache-Control: no-store\r\n\
+            Referrer-Policy: no-referrer\r\n\
+            Content-Length: 0\r\n\
+            Connection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    let include_body = method == "GET";
+    let Some(token) = path.strip_prefix(SANDBOX_ROUTE_PREFIX) else {
+        write_sandbox_http_404(&mut stream, include_body);
+        return;
+    };
+    if !is_valid_sandbox_token(token) {
+        write_sandbox_http_404(&mut stream, include_body);
+        return;
+    }
+
+    let doc = store
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.get_if_fresh(token, Instant::now()));
+    let Some((html, csp)) = doc else {
+        write_sandbox_http_404(&mut stream, include_body);
+        return;
+    };
+
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Security-Policy: {csp}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        html.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if include_body {
+        let _ = stream.write_all(html.as_bytes());
+    }
+}
+
+#[derive(Debug)]
+struct SandboxHttpServer {
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl SandboxHttpServer {
+    fn start(store: Arc<Mutex<SandboxDocumentStore>>) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("MCP_APP_SANDBOX_BIND_ERROR: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("MCP_APP_SANDBOX_ADDR_ERROR: {e}"))?
+            .port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown);
+        let handle = thread::Builder::new()
+            .name("mcp-app-sandbox-http".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Ok(stream) = incoming {
+                        handle_sandbox_http_connection(stream, &store);
+                    }
+                }
+            })
+            .map_err(|e| format!("MCP_APP_SANDBOX_THREAD_ERROR: {e}"))?;
+        Ok(Self {
+            port,
+            shutdown,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for SandboxHttpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Managed Tauri state for the MCP Apps host runtime.
 #[derive(Debug, Default)]
 pub struct McpAppHostState {
     inner: Mutex<McpAppHostInner>,
+    sandbox_docs: Arc<Mutex<SandboxDocumentStore>>,
+    sandbox_server: Mutex<Option<SandboxHttpServer>>,
 }
 
 impl McpAppHostState {
+    fn ensure_sandbox_server_port(&self) -> Result<u16, String> {
+        let mut guard = self
+            .sandbox_server
+            .lock()
+            .map_err(|_| "MCP_APP_SANDBOX_SERVER_LOCK_ERROR".to_owned())?;
+        if let Some(server) = guard.as_ref() {
+            return Ok(server.port);
+        }
+        let server = SandboxHttpServer::start(Arc::clone(&self.sandbox_docs))?;
+        let port = server.port;
+        *guard = Some(server);
+        Ok(port)
+    }
+
     /// Reads (with 120s bounded LRU cache), sanitizes, wraps with strict CSP +
-    /// 128-bit cryptographic nonce, and registers a mount session for a `ui://` resource.
+    /// 128-bit cryptographic nonce, and registers a mount session + isolated
+    /// loopback HTTP sandbox document for a `ui://` resource.
     pub fn mount_ui_resource(
         &self,
         connector: &CustomConnectorRecord,
@@ -711,8 +942,11 @@ impl McpAppHostState {
 
         let nonce = generate_nonce_hex_128()?;
         let mount_token = generate_nonce_hex_128()?;
+        let sandbox_token = generate_nonce_hex_128()?;
         let (html, csp) = sanitize_and_wrap_mcp_app_html(&content.text, &nonce)?;
+        let sandbox_port = self.ensure_sandbox_server_port()?;
 
+        let mut evicted_mounts = Vec::new();
         {
             let mut guard = self
                 .inner
@@ -731,6 +965,7 @@ impl McpAppHostState {
                 guard
                     .pending_approvals
                     .retain(|_, p| p.mount_token != oldest);
+                evicted_mounts.push(oldest);
             }
             guard.mounts.insert(
                 mount_token.clone(),
@@ -745,6 +980,33 @@ impl McpAppHostState {
             );
         }
 
+        {
+            let mut docs = self
+                .sandbox_docs
+                .lock()
+                .map_err(|_| "MCP_APP_SANDBOX_STORE_LOCK_ERROR".to_owned())?;
+            for evicted in &evicted_mounts {
+                docs.remove_by_mount_token(evicted);
+            }
+            let registered_at = Instant::now();
+            docs.insert(
+                sandbox_token.clone(),
+                SandboxDocumentEntry {
+                    connector_id: connector.id.clone(),
+                    mount_token: mount_token.clone(),
+                    html: html.clone(),
+                    csp: csp.clone(),
+                    created_at: registered_at,
+                    last_accessed: registered_at,
+                },
+                registered_at,
+            );
+        }
+
+        let sandbox_url = Some(format!(
+            "http://127.0.0.1:{sandbox_port}{SANDBOX_ROUTE_PREFIX}{sandbox_token}"
+        ));
+
         Ok(McpUiResourceMountResponse {
             mount_token,
             nonce,
@@ -757,6 +1019,7 @@ impl McpAppHostState {
             },
             html,
             csp,
+            sandbox_url,
             from_cache,
         })
     }
@@ -1048,15 +1311,22 @@ impl McpAppHostState {
             .unwrap_or_default()
     }
 
-    /// Destroys a mounted MCP App session and clears its pending approvals.
+    /// Destroys a mounted MCP App session, clears its pending approvals, and
+    /// purges its registered loopback sandbox document.
     pub fn unmount_ui_resource(&self, mount_token: &str) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
+        let removed = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let removed = guard.mounts.remove(mount_token).is_some();
+            guard
+                .pending_approvals
+                .retain(|_, p| p.mount_token != mount_token);
+            removed
         };
-        let removed = guard.mounts.remove(mount_token).is_some();
-        guard
-            .pending_approvals
-            .retain(|_, p| p.mount_token != mount_token);
+        if let Ok(mut docs) = self.sandbox_docs.lock() {
+            docs.remove_by_mount_token(mount_token);
+        }
         removed
     }
 
@@ -1105,8 +1375,9 @@ impl McpAppHostState {
         })
     }
 
-    /// Invalidates cached `ui://` resources AND revokes matching active mounts and
-    /// pending approvals whenever a connector is edited, disabled, or deleted.
+    /// Invalidates cached `ui://` resources AND revokes matching active mounts,
+    /// pending approvals, and loopback sandbox documents whenever a connector
+    /// is edited, disabled, or deleted.
     pub fn invalidate_cache(&self, connector_id: Option<&str>) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.cache.invalidate_connector(connector_id);
@@ -1120,6 +1391,9 @@ impl McpAppHostState {
                     guard.pending_approvals.clear();
                 }
             }
+        }
+        if let Ok(mut docs) = self.sandbox_docs.lock() {
+            docs.remove_by_connector(connector_id);
         }
     }
 }
@@ -1649,5 +1923,134 @@ mod tests {
             serde_json::from_str(content.trim()).expect("valid json");
         assert_eq!(parsed.approval_id, "appr-audit");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn raw_http_request(port: u16, method: &str, path: &str) -> (String, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect sandbox server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("write request");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read response");
+        let (head, body) = resp
+            .split_once("\r\n\r\n")
+            .expect("HTTP response header/body separator");
+        (head.to_owned(), body.to_owned())
+    }
+
+    fn parse_sandbox_url(url: &str) -> (u16, String) {
+        let rest = url
+            .strip_prefix("http://127.0.0.1:")
+            .expect("loopback sandbox URL");
+        let (port_str, path) = rest.split_once('/').expect("port and path");
+        let port = port_str.parse::<u16>().expect("valid u16 port");
+        (port, format!("/{path}"))
+    }
+
+    fn test_connector(id: &str) -> CustomConnectorRecord {
+        CustomConnectorRecord {
+            id: id.into(),
+            name: id.into(),
+            transport: "stdio".into(),
+            endpoint: "unused-stdio-cmd".into(),
+            description: "test".into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn sandbox_loopback_http_server_serves_independent_csp_and_purges_on_unmount_and_revoke() {
+        let host = McpAppHostState::default();
+        let conn_a = test_connector("conn-sandbox-a");
+        let conn_b = test_connector("conn-sandbox-b");
+        let html_a = "<html><body><h1>Sandbox A</h1></body></html>";
+        let html_b = "<html><body><h1>Sandbox B</h1></body></html>";
+        {
+            let mut guard = host.inner.lock().unwrap();
+            guard.cache.insert(
+                &conn_a.id,
+                "ui://conn-sandbox-a/view",
+                McpResourceContent {
+                    uri: "ui://conn-sandbox-a/view".into(),
+                    mime_type: MCP_APP_MIME_TYPE.into(),
+                    text: html_a.into(),
+                    bytes_len: html_a.len(),
+                },
+                Instant::now(),
+            );
+            guard.cache.insert(
+                &conn_b.id,
+                "ui://conn-sandbox-b/view",
+                McpResourceContent {
+                    uri: "ui://conn-sandbox-b/view".into(),
+                    mime_type: MCP_APP_MIME_TYPE.into(),
+                    text: html_b.into(),
+                    bytes_len: html_b.len(),
+                },
+                Instant::now(),
+            );
+        }
+
+        let mount_a = host
+            .mount_ui_resource(&conn_a, "ui://conn-sandbox-a/view", None)
+            .expect("mount A");
+        let mount_b = host
+            .mount_ui_resource(&conn_b, "ui://conn-sandbox-b/view", None)
+            .expect("mount B");
+
+        let url_a = mount_a.sandbox_url.as_deref().expect("sandbox_url A");
+        let url_b = mount_b.sandbox_url.as_deref().expect("sandbox_url B");
+        let (port_a, path_a) = parse_sandbox_url(url_a);
+        let (port_b, path_b) = parse_sandbox_url(url_b);
+        assert_eq!(
+            port_a, port_b,
+            "host reuses a single loopback sandbox server"
+        );
+        assert!(path_a.starts_with(SANDBOX_ROUTE_PREFIX));
+        assert!(
+            !path_a.contains(&mount_a.mount_token),
+            "sandbox token must not leak mount_token"
+        );
+
+        // 1. Registered document returns 200 OK with strict independent CSP & security headers
+        let (head, body) = raw_http_request(port_a, "GET", &path_a);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head: {head}");
+        assert!(head.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        assert!(head.contains(&format!("Content-Security-Policy: {}\r\n", mount_a.csp)));
+        assert!(head.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(head.contains("Cache-Control: no-store\r\n"));
+        assert!(head.contains("Referrer-Policy: no-referrer\r\n"));
+        assert_eq!(body, mount_a.html);
+
+        // 2. Non-GET/HEAD methods return 405 Method Not Allowed
+        let (head_405, _) = raw_http_request(port_a, "POST", &path_a);
+        assert!(head_405.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        // 3. Unknown or malformed token returns 404 Not Found
+        let (head_unknown, _) = raw_http_request(
+            port_a,
+            "GET",
+            "/mcp-app-frame/ffffffffffffffffffffffffffffffff",
+        );
+        assert!(head_unknown.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        let (head_bad, _) = raw_http_request(port_a, "GET", "/mcp-app-frame/../etc/passwd");
+        assert!(head_bad.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        // 4. Unmounting mount A purges only mount A's sandbox document
+        assert!(host.unmount_ui_resource(&mount_a.mount_token));
+        let (head_after_unmount, _) = raw_http_request(port_a, "GET", &path_a);
+        assert!(head_after_unmount.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        let (head_b_still_ok, body_b) = raw_http_request(port_b, "GET", &path_b);
+        assert!(head_b_still_ok.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(body_b, mount_b.html);
+
+        // 5. Connector revocation purges mount B's sandbox document
+        host.invalidate_cache(Some(&conn_b.id));
+        let (head_after_revoke, _) = raw_http_request(port_b, "GET", &path_b);
+        assert!(head_after_revoke.starts_with("HTTP/1.1 404 Not Found\r\n"));
     }
 }

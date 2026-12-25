@@ -598,29 +598,36 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
         </div>
       )}
 
-      {!loading && !error && mount && (
-        <iframe
-          ref={iframeRef}
-          data-testid="mcp-app-iframe"
-          title={t("agent.mcpApps.frameTitle", { title: displayTitle })}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
-          srcDoc={mount.html}
-          style={
-            isAux
-              ? { contain: "layout style" }
-              : {
-                  height: `${heightPx}px`,
-                  contain: "layout style",
-                  transition: "height 120ms ease-out",
-                }
-          }
-          className={cn(
-            "w-full border-0 bg-sp-surface",
-            isAux ? "flex-1 min-h-0 h-full" : "block",
-          )}
-        />
-      )}
+      {!loading && !error && mount && (() => {
+        const sandboxUrl =
+          typeof mount.sandbox_url === "string" &&
+          /^http:\/\/127\.0\.0\.1:\d+\/mcp-app-frame\/[0-9a-f]{32}$/.test(mount.sandbox_url)
+            ? mount.sandbox_url
+            : null;
+        return (
+          <iframe
+            ref={iframeRef}
+            data-testid="mcp-app-iframe"
+            title={t("agent.mcpApps.frameTitle", { title: displayTitle })}
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            {...(sandboxUrl ? { src: sandboxUrl } : { srcDoc: mount.html })}
+            style={
+              isAux
+                ? { contain: "layout style" }
+                : {
+                    height: `${heightPx}px`,
+                    contain: "layout style",
+                    transition: "height 120ms ease-out",
+                  }
+            }
+            className={cn(
+              "w-full border-0 bg-sp-surface",
+              isAux ? "flex-1 min-h-0 h-full" : "block",
+            )}
+          />
+        );
+      })()}
     </div>
   );
 };

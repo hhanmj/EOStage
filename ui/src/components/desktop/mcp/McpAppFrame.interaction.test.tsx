@@ -449,3 +449,93 @@ test("McpAppFrame ui/send-message stages text into composer draft and never auto
   assert.equal(agentSendCalls, 0);
   assert.equal(posted.length, 1);
 });
+
+test("McpAppFrame renders isolated loopback sandbox_url via src without srcdoc and preserves allow-scripts sandbox", () => {
+  const sandboxUrl = [
+    "http:",
+    "",
+    "127.0.0.1:43210",
+    "mcp-app-frame",
+    "0123456789abcdef0123456789abcdef",
+  ].join("/");
+  const mount: McpUiResourceMountResponse = {
+    ...makeMount(),
+    sandbox_url: sandboxUrl,
+  };
+
+  const view = render(
+    <I18nProvider>
+      <McpAppFrame
+        connectorId={mount.connector_id}
+        resourceUri={mount.resource_uri}
+        title="Isolated Sandbox"
+        preloadedMount={mount}
+      />
+    </I18nProvider>,
+  );
+
+  const iframe = view.getByTestId("mcp-app-iframe") as HTMLIFrameElement;
+  assert.equal(iframe.getAttribute("src"), sandboxUrl);
+  assert.equal(iframe.getAttribute("srcdoc"), null);
+  assert.equal(iframe.getAttribute("sandbox"), "allow-scripts");
+  assert.equal(iframe.getAttribute("referrerpolicy"), "no-referrer");
+});
+
+test("McpAppFrame ui/call-tool forwards top-level MCP content, structuredContent, and isError directly to iframe", async () => {
+  const mount = makeMount();
+
+  const view = render(
+    <I18nProvider>
+      <McpAppFrame
+        connectorId={mount.connector_id}
+        resourceUri={mount.resource_uri}
+        title="Direct MCP Result"
+        preloadedMount={mount}
+        onCallToolOverride={async (_mountToken, cid, toolName): Promise<McpAppCallToolResponse> => ({
+          status: "executed",
+          connector_id: cid,
+          tool_name: toolName,
+          result: {
+            content: [{ type: "text", text: "AOI coherence computed" }],
+            structuredContent: { coherence: 0.91, pairs: 6 },
+            isError: false,
+          },
+        })}
+      />
+    </I18nProvider>,
+  );
+
+  const iframe = view.getByTestId("mcp-app-iframe") as HTMLIFrameElement;
+  const { fakeWin, posted } = attachFakeIframeWindow(iframe);
+
+  dispatchIframeMessage(fakeWin, {
+    jsonrpc: "2.0",
+    id: 77,
+    method: "ui/call-tool",
+    nonce: SAMPLE_NONCE,
+    params: { name: "inspect_aoi", arguments: { id: "aoi-1" } },
+  });
+
+  await waitFor(() => {
+    assert.equal(posted.length, 1);
+  });
+
+  const reply = posted[0] as {
+    jsonrpc: string;
+    id: number;
+    nonce: string;
+    result: {
+      content?: Array<{ type: string; text: string }>;
+      structuredContent?: { coherence: number; pairs: number };
+      isError?: boolean;
+      ok?: boolean;
+    };
+  };
+  assert.equal(reply.jsonrpc, "2.0");
+  assert.equal(reply.id, 77);
+  assert.equal(reply.nonce, SAMPLE_NONCE);
+  assert.deepEqual(reply.result.content, [{ type: "text", text: "AOI coherence computed" }]);
+  assert.deepEqual(reply.result.structuredContent, { coherence: 0.91, pairs: 6 });
+  assert.equal(reply.result.isError, false);
+  assert.equal(reply.result.ok, undefined);
+});
