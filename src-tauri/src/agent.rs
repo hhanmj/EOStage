@@ -3997,6 +3997,7 @@ impl DesktopGeeAgentService {
                 }
             }
         }
+        let ws_root_for_scrub = ws_root.clone();
         let policy =
             insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(ws_root, ro_mounts);
         Ok(
@@ -4011,8 +4012,20 @@ impl DesktopGeeAgentService {
                 Ok(out) => {
                     let mut val =
                         serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
-                    // Strip local file:/// URIs before returning to the Agent trace/model
-                    // so record_extension_execution -> run::safe_value never fails closed.
+                    // Strip local file:/// URIs and scrub absolute path tokens inline
+                    // inside stdout/stderr so multi-line Python tracebacks survive
+                    // sanitize_for_agent_trace and record_extension_execution cleanly.
+                    if let Some(logs) = val.get_mut("logs").and_then(Value::as_object_mut) {
+                        for key in ["stdout", "stderr"] {
+                            if let Some(s) = logs.get(key).and_then(Value::as_str) {
+                                let scrubbed = crate::compute_local::redact_paths_preserve_trace(
+                                    s,
+                                    Some(&ws_root_for_scrub),
+                                );
+                                logs.insert(key.to_owned(), json!(scrubbed));
+                            }
+                        }
+                    }
                     if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut)
                     {
                         for art in artifacts {
@@ -4024,11 +4037,17 @@ impl DesktopGeeAgentService {
                     }
                     crate::gee_cloud_suite::sanitize_for_agent_trace(&val)
                 }
-                Err(err) => crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
-                    "ok": false,
-                    "tool_id": tool_id,
-                    "error": err,
-                })),
+                Err(err) => {
+                    let scrubbed_err = crate::compute_local::redact_paths_preserve_trace(
+                        &err,
+                        Some(&ws_root_for_scrub),
+                    );
+                    crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "error": scrubbed_err,
+                    }))
+                }
             },
         )
     }

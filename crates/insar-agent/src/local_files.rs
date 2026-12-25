@@ -655,11 +655,12 @@ fn strip_verbatim_drive_prefix(raw: &str) -> String {
 }
 
 fn is_unc_or_device_path(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\") {
+    let norm = raw.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\") || lower.starts_with(r"\??\") {
         return true;
     }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
         let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
         if !is_drive {
@@ -667,7 +668,29 @@ fn is_unc_or_device_path(raw: &str) -> bool {
         }
         return false;
     }
-    raw.starts_with(r"\\")
+    norm.starts_with(r"\\")
+}
+
+#[cfg(windows)]
+fn has_disallowed_windows_prefix(path: &Path) -> bool {
+    use std::path::Prefix;
+    for comp in path.components() {
+        if let std::path::Component::Prefix(prefix_comp) = comp {
+            match prefix_comp.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => return false,
+                Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn has_disallowed_windows_prefix(_path: &Path) -> bool {
+    false
 }
 
 fn normalized_path_segments(path: &Path) -> Vec<String> {
@@ -709,7 +732,7 @@ pub fn classify_workspace_path(
             "provide a valid absolute path",
         ));
     }
-    if is_unc_or_device_path(&raw) {
+    if is_unc_or_device_path(&raw) || has_disallowed_windows_prefix(path) {
         return Err(LocalFileError::PathDenied(format!(
             "UNC and device paths are not permitted: {raw}"
         )));
@@ -5285,8 +5308,13 @@ mod tests {
         assert!(write_atomic_in_place(&ext_file, b"nope", &policy).is_err());
         assert!(!ext_file.exists());
 
-        // UNC / Win32 device helpers and case-insensitive Zone W matching.
+        // UNC / Win32 device helpers (backslash, forward, mixed, and NT prefixes) and case-insensitive Zone W matching.
         assert!(is_unc_or_device_path(r"\\server\share\file.tif"));
+        assert!(is_unc_or_device_path("//server/share/x"));
+        assert!(is_unc_or_device_path("//./PHYSICALDRIVE0"));
+        assert!(is_unc_or_device_path("//?/UNC/server/share/file.tif"));
+        assert!(is_unc_or_device_path(r"/\server\share\file.tif"));
+        assert!(is_unc_or_device_path(r"\??\C:\x"));
         assert!(is_unc_or_device_path(r"\\.\PHYSICALDRIVE0"));
         assert!(is_unc_or_device_path(r"\\?\UNC\server\share\file.tif"));
         assert!(!is_unc_or_device_path(r"\\?\C:\workspace\scripts\a.py"));

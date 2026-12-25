@@ -12485,11 +12485,25 @@ where
         }
     }
 
-    fn evaluate_run_watchdog(&self, run_id: &str) -> crate::turn_guard::WatchdogState {
-        lock(&self.live)
-            .get(run_id)
-            .map(|entry| entry.turn_guard.evaluate_watchdog())
-            .unwrap_or(crate::turn_guard::WatchdogState::Healthy)
+    fn handle_run_watchdog(&self, run_id: &str) -> crate::turn_guard::WatchdogState {
+        let (state, cancel_token) = {
+            let live = lock(&self.live);
+            let Some(entry) = live.get(run_id) else {
+                return crate::turn_guard::WatchdogState::Healthy;
+            };
+            let st = entry.turn_guard.evaluate_watchdog();
+            let tok = if st == crate::turn_guard::WatchdogState::HardTimedOut {
+                entry.turn_guard.trigger_hard_cancel();
+                Some(entry.cancel.clone())
+            } else {
+                None
+            };
+            (st, tok)
+        };
+        if let Some(tok) = cancel_token {
+            tok.cancel();
+        }
+        state
     }
 
     fn notify_for_run(
@@ -12762,16 +12776,63 @@ where
     pub fn stream_poll(&self, session_id: &str, cursor: u64) -> Result<StreamPage, HostError> {
         let dir = self.session_dir(session_id)?;
         let snapshot_at_ms = current_now_ms();
-        let (active_run_id, abort_generation) = {
+        let (active_run_id, abort_generation, stalled_to_emit, timed_out_run) = {
             let live = lock(&self.live);
-            live.iter()
+            let mut active = (None, 0u64, None, None);
+            if let Some((rid, run)) = live
+                .iter()
                 .filter(|(_, run)| {
                     run.session_id == session_id && !run.force_sealed.load(Ordering::Acquire)
                 })
                 .max_by_key(|(_, run)| run.session_epoch)
-                .map(|(rid, run)| (Some(rid.clone()), run.abort_fence.generation()))
-                .unwrap_or((None, 0))
+            {
+                let wd = run.turn_guard.evaluate_watchdog();
+                let mut stalled = None;
+                let mut timed_out = None;
+                match wd {
+                    crate::turn_guard::WatchdogState::Healthy => {}
+                    crate::turn_guard::WatchdogState::SoftStalled => {
+                        stalled = Some(rid.clone());
+                    }
+                    crate::turn_guard::WatchdogState::HardTimedOut => {
+                        run.turn_guard.trigger_hard_cancel();
+                        run.cancel.cancel();
+                        timed_out = Some(rid.clone());
+                    }
+                }
+                active = (
+                    Some(rid.clone()),
+                    run.abort_fence.generation(),
+                    stalled,
+                    timed_out,
+                );
+            }
+            active
         };
+        if let Some(stalled_run_id) = stalled_to_emit {
+            let _ = self.append_event(
+                session_id,
+                "error",
+                json!({
+                    "run_id": stalled_run_id,
+                    "code": "run_soft_stalled",
+                    "status": "running",
+                    "message": "当前运行暂时无新输出，正在等待恢复或超时终止",
+                }),
+            );
+        }
+        if let Some(timeout_run_id) = timed_out_run {
+            let _ = self.append_event(
+                session_id,
+                "error",
+                json!({
+                    "run_id": timeout_run_id,
+                    "code": "run_watchdog_timeout",
+                    "status": "cancelled",
+                    "message": "当前运行长时间无响应，已自动触发终止",
+                }),
+            );
+        }
         let files = lock(&self.files);
         let (last_seq, truncate_epoch) = files
             .get(session_id)
@@ -14645,6 +14706,7 @@ where
                         );
                     }
                     ModelEvent::ThinkingDelta(delta) => {
+                        let _ = self.handle_run_watchdog(&run_id);
                         self.record_run_progress(&run_id);
                         let (safe_delta, started_at_ms) = {
                             let mut buf = lock(&buffer);
@@ -14745,8 +14807,8 @@ where
                         );
                     }
                     ModelEvent::Text(delta) => {
+                        let _ = self.handle_run_watchdog(&run_id);
                         self.record_run_progress(&run_id);
-                        let _ = self.evaluate_run_watchdog(&run_id);
                         let safe_delta = {
                             let mut buf = lock(&buffer);
                             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
@@ -14782,7 +14844,11 @@ where
                             );
                         }
                     }
-                    ModelEvent::ToolCall(_) => flush(&buffer),
+                    ModelEvent::ToolCall(_) => {
+                        let _ = self.handle_run_watchdog(&run_id);
+                        self.record_run_progress(&run_id);
+                        flush(&buffer);
+                    }
                 }
             },
         ));

@@ -55,7 +55,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Static isolated Python bootstrapper executed via `python -I -s -c`.
 /// Installs an audit hook that denies outbound network access, subprocess
-/// spawning, and filesystem mutations outside canonical `EOSTAGE_WORKSPACE_SCRATCH`.
+/// spawning, link creation, `dir_fd` escapes, and filesystem mutations outside
+/// canonical `EOSTAGE_WORKSPACE_SCRATCH`.
 const PYTHON_ISOLATED_BOOTSTRAP: &str = r#"import json, os, runpy, sys
 
 script_path = sys.argv[1]
@@ -63,6 +64,7 @@ network_policy = sys.argv[2]
 script_args = json.loads(sys.argv[3])
 _scratch_root = os.path.realpath(os.environ.get("EOSTAGE_WORKSPACE_SCRATCH") or os.getcwd())
 _scratch_norm = os.path.normcase(_scratch_root)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 def _is_loopback(addr):
     try:
@@ -76,7 +78,7 @@ def _in_scratch(raw_path):
     if raw_path is None:
         return True
     if isinstance(raw_path, int):
-        return True
+        return False
     try:
         p = os.fsdecode(raw_path)
     except Exception:
@@ -107,23 +109,40 @@ _BLOCKED_SPAWN_EVENTS = (
     "subprocess.Popen",
     "os.system",
     "os.posix_spawn",
+    "os.posix_spawnp",
     "os.exec",
     "os.spawn",
     "os.fork",
+    "os.forkpty",
+    "_posixsubprocess.fork_exec",
+    "_winapi.CreateProcess",
+    "os.startfile",
 )
-_SINGLE_PATH_MUTATION_EVENTS = (
-    "os.remove",
-    "os.unlink",
-    "os.rmdir",
-    "os.mkdir",
-    "os.truncate",
-    "os.chmod",
-    "os.chown",
-)
+# Map mutating single-path events -> index where optional dir_fd sits.
+_SINGLE_PATH_DIR_FD_INDEX = {
+    "os.remove": 1,
+    "os.unlink": 1,
+    "os.rmdir": 1,
+    "os.truncate": 1,
+    "os.mkfifo": 2,
+    "os.mknod": 2,
+    "os.mkdir": 2,
+    "os.chmod": 2,
+    "os.lchmod": 2,
+    "os.chflags": 2,
+    "os.utime": 2,
+    "os.chown": 3,
+    "os.lchown": 3,
+}
+
+def _has_dir_fd(val):
+    return val is not None and val != -1
 
 def _audit_hook(event, args):
-    if event in _BLOCKED_SPAWN_EVENTS:
+    if event in _BLOCKED_SPAWN_EVENTS or event.startswith(("_posixsubprocess.", "_winapi.CreateProcess")):
         raise PermissionError("EOSTAGE_SUBPROCESS_DENIED")
+    if event in ("os.symlink", "os.link"):
+        raise PermissionError("EOSTAGE_LINK_CREATION_DENIED")
     if network_policy == "deny":
         if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.getaddrinfo", "urllib.Request", "http.client.connect"):
             raise PermissionError("EOSTAGE_NETWORK_DENIED")
@@ -138,14 +157,51 @@ def _audit_hook(event, args):
         path = args[0]
         mode = args[1] if len(args) >= 2 else "r"
         flags = args[2] if len(args) >= 3 else 0
+        if isinstance(path, int):
+            if _is_write_mode(mode, flags):
+                raise PermissionError("EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED")
+            return
+        if _O_DIRECTORY and isinstance(flags, int) and (flags & _O_DIRECTORY) and not _in_scratch(path):
+            raise PermissionError("EOSTAGE_DIR_FD_OUTSIDE_SCRATCH_DENIED")
+        if mode is None and not _in_scratch(path):
+            try:
+                p_str = os.fsdecode(path)
+                if p_str and os.path.isdir(p_str):
+                    raise PermissionError("EOSTAGE_DIR_FD_OUTSIDE_SCRATCH_DENIED")
+            except PermissionError:
+                raise
+            except Exception:
+                pass
         if _is_write_mode(mode, flags) and not _in_scratch(path):
             raise PermissionError("EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED")
-    elif event in _SINGLE_PATH_MUTATION_EVENTS and len(args) >= 1:
+    elif event in _SINGLE_PATH_DIR_FD_INDEX and len(args) >= 1:
+        dir_fd_idx = _SINGLE_PATH_DIR_FD_INDEX[event]
+        if len(args) > dir_fd_idx and _has_dir_fd(args[dir_fd_idx]):
+            raise PermissionError("EOSTAGE_DIR_FD_OUTSIDE_SCRATCH_DENIED")
         if not _in_scratch(args[0]):
             raise PermissionError("EOSTAGE_FS_MUTATION_DENIED")
-    elif event in ("os.rename", "os.replace", "os.link", "os.symlink") and len(args) >= 2:
+    elif event in ("os.rename", "os.replace") and len(args) >= 2:
+        if len(args) >= 3 and any(_has_dir_fd(a) for a in args[2:]):
+            raise PermissionError("EOSTAGE_DIR_FD_OUTSIDE_SCRATCH_DENIED")
         if not _in_scratch(args[0]) or not _in_scratch(args[1]):
             raise PermissionError("EOSTAGE_FS_MUTATION_DENIED")
+
+def _deny_spawn(*_args, **_kwargs):
+    raise PermissionError("EOSTAGE_SUBPROCESS_DENIED")
+
+# Defense-in-depth: CPython builds may not emit audit events for direct
+# _posixsubprocess.fork_exec calls, so replace the entrypoint before user code runs.
+try:
+    import _posixsubprocess as _ps
+    _ps.fork_exec = _deny_spawn
+except Exception:
+    pass
+try:
+    import _winapi as _wa
+    if hasattr(_wa, "CreateProcess"):
+        _wa.CreateProcess = _deny_spawn
+except Exception:
+    pass
 
 sys.addaudithook(_audit_hook)
 sys.argv = [script_path] + list(script_args)
@@ -293,40 +349,10 @@ pub fn discover_python_environments(
         }
     }
 
-    // 4. Optional workspace-local .venv is admitted only as lowest priority
-    // and only when its canonical binary resolves outside the workspace root.
-    if let Some(ws_root) = workspace_root {
-        let ws_canon = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
-        #[cfg(windows)]
-        let candidates = [
-            ws_root.join(".venv").join("Scripts").join("python.exe"),
-            ws_root.join("venv").join("Scripts").join("python.exe"),
-        ];
-        #[cfg(not(windows))]
-        let candidates = [
-            ws_root.join(".venv").join("bin").join("python3"),
-            ws_root.join(".venv").join("bin").join("python"),
-            ws_root.join("venv").join("bin").join("python3"),
-        ];
-        for cand in candidates {
-            if let Ok(canon) = fs::canonicalize(&cand) {
-                if !canon.starts_with(&ws_canon)
-                    && crate::log_dehydrator::is_safe_executable_file(&canon)
-                    && seen_bins.insert(canon)
-                {
-                    let prefix = cand.parent().and_then(Path::parent).map(Path::to_path_buf);
-                    envs.push(DetectedPythonEnv {
-                        kind: "venv".to_owned(),
-                        name: ".venv".to_owned(),
-                        python_bin: cand,
-                        env_prefix: prefix,
-                        python_version: String::new(),
-                        key_packages: BTreeMap::new(),
-                    });
-                }
-            }
-        }
-    }
+    // Workspace-local .venv directories are intentionally excluded because
+    // Python virtualenvs execute site-packages/*.pth hooks before -c bootstrap
+    // installs sys.addaudithook.
+    let _ = workspace_root;
 
     envs
 }
@@ -674,6 +700,69 @@ fn run_raster_health_check(
     Some(summarize_numeric_samples(
         &samples, nodata, crs, shape, dtype,
     ))
+}
+
+/// Redacts absolute host filesystem path tokens inline while preserving
+/// multi-line Python tracebacks (exception classes, line numbers, messages) so
+/// callers can inspect and fix failing scripts without leaking local paths.
+pub fn redact_paths_preserve_trace(raw: &str, workspace_root: Option<&Path>) -> String {
+    let mut text = raw.to_owned();
+    if let Some(ws) = workspace_root {
+        let ws_str = ws.to_string_lossy();
+        if !ws_str.is_empty() {
+            text = text.replace(ws_str.as_ref(), "<workspace>");
+            let ws_slash = ws_str.replace('\\', "/");
+            if ws_slash != ws_str {
+                text = text.replace(&ws_slash, "<workspace>");
+            }
+        }
+        if let Ok(canon) = fs::canonicalize(ws) {
+            let c_str = canon.to_string_lossy();
+            if !c_str.is_empty() {
+                text = text.replace(c_str.as_ref(), "<workspace>");
+                let c_slash = c_str.replace('\\', "/");
+                if c_slash != c_str {
+                    text = text.replace(&c_slash, "<workspace>");
+                }
+            }
+        }
+    }
+
+    let mut out_lines = Vec::new();
+    for line in text.lines() {
+        let mut tokens = Vec::new();
+        for tok in line.split_inclusive(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '(')
+        }) {
+            let lower = tok.to_ascii_lowercase();
+            let has_path = lower.contains("file://")
+                || lower.contains("/users/")
+                || lower.contains("/home/")
+                || lower.contains("/private/var/")
+                || lower.contains("/var/")
+                || lower.contains("/tmp/")
+                || lower.contains(":\\")
+                || lower.contains("\\\\")
+                || lower.contains(":/");
+            if has_path {
+                let delim = tok
+                    .chars()
+                    .last()
+                    .filter(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '('))
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                tokens.push(format!("<path>{delim}"));
+            } else {
+                tokens.push(tok.to_owned());
+            }
+        }
+        out_lines.push(tokens.concat());
+    }
+    let mut joined = out_lines.join("\n");
+    if raw.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 fn rfc3339_utc_now() -> String {
@@ -1047,7 +1136,7 @@ pub fn execute_geo_compute_request(
     }
     let full_log_rel_path = format!("scratch/.runs/{run_id}/combined.log");
 
-    let status = if res.cancelled {
+    let mut status = if res.cancelled {
         GeoComputeStatus::Cancelled
     } else if res.timed_out {
         GeoComputeStatus::TimedOut
@@ -1062,6 +1151,10 @@ pub fn execute_geo_compute_request(
     let inspect_env = select_python_env(&envs, input.env_name.as_deref()).ok();
     let mut artifacts = Vec::new();
     for uri in res.produced_artifacts.iter().take(MAX_INSPECTED_ARTIFACTS) {
+        if cancel_flag.load(Ordering::Acquire) {
+            status = GeoComputeStatus::Cancelled;
+            break;
+        }
         let DataURI::File { path } = uri else {
             continue;
         };
@@ -1081,7 +1174,14 @@ pub fn execute_geo_compute_request(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let sha256 = sha256_file_cancellable(path, Some(cancel_flag)).unwrap_or_default();
+        let sha256 = match sha256_file_cancellable(path, Some(cancel_flag)) {
+            Ok(digest) => digest,
+            Err(_) if cancel_flag.load(Ordering::Acquire) => {
+                status = GeoComputeStatus::Cancelled;
+                break;
+            }
+            Err(err) => return Err(format!("GEO_COMPUTE_HASH_FAILED: {err}")),
+        };
         let health_check =
             if input.auto_inspect && status == GeoComputeStatus::Succeeded && kind == "geotiff" {
                 inspect_env.and_then(|env| {
@@ -1445,6 +1545,134 @@ print(json.dumps({
         assert_eq!(parsed["cpl_vsi_none"], json!(true));
         assert_eq!(parsed["home_isolated"], json!(true));
         assert!(!mount_target.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_hook_blocks_dir_fd_symlink_and_low_level_spawns() {
+        let (root, app_data, policy) = temp_workspace("audit-hook-r2");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mount_path = policy.read_only_mounts[0].clone();
+        let existing_ro = mount_path.join("scene.tif");
+        fs::write(&existing_ro, b"KEEP").unwrap();
+        let injected_ro = mount_path.join("injected.txt");
+        let mounts = vec![MountBinding {
+            alias: "raw".to_owned(),
+            uri: DataURI::File { path: mount_path },
+            read_only: true,
+        }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = r#"import json, os
+mounts = json.loads(os.environ["EOSTAGE_MOUNTS_JSON"])
+ro_dir = mounts["raw"]
+scratch = os.environ["EOSTAGE_WORKSPACE_SCRATCH"]
+
+dir_fd_blocked = False
+try:
+    dfd = os.open(ro_dir, os.O_RDONLY)
+    try:
+        fd = os.open("injected.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644, dir_fd=dfd)
+        os.close(fd)
+    finally:
+        os.close(dfd)
+except PermissionError as exc:
+    dir_fd_blocked = "EOSTAGE_DIR_FD_OUTSIDE_SCRATCH_DENIED" in str(exc) or "EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED" in str(exc)
+
+symlink_blocked = False
+try:
+    deep = os.path.join(scratch, "a", "b", "c")
+    os.makedirs(deep, exist_ok=True)
+    os.chdir(deep)
+    os.symlink("../..", os.path.join(scratch, "escape_link"))
+except PermissionError as exc:
+    symlink_blocked = "EOSTAGE_LINK_CREATION_DENIED" in str(exc)
+
+forkpty_blocked = False
+try:
+    os.forkpty()
+except PermissionError as exc:
+    forkpty_blocked = "EOSTAGE_SUBPROCESS_DENIED" in str(exc)
+except AttributeError:
+    forkpty_blocked = True
+
+posix_spawn_blocked = False
+try:
+    os.posix_spawnp("true", ["true"], {})
+except PermissionError as exc:
+    posix_spawn_blocked = "EOSTAGE_SUBPROCESS_DENIED" in str(exc)
+except AttributeError:
+    posix_spawn_blocked = True
+
+fork_exec_blocked = False
+try:
+    import _posixsubprocess
+    try:
+        _posixsubprocess.fork_exec([b"/usr/bin/true"], [b"/usr/bin/true"], True, (), None, None, -1, -1, -1, -1, -1, -1, -1, 3, False, False, -1, -1, None, -1, -1, None, False)
+    except TypeError:
+        _posixsubprocess.fork_exec([b"/usr/bin/true"], [b"/usr/bin/true"], True, (), None, None, -1, -1, -1, -1, -1, -1, -1, -1, False, False, None, None, None, None)
+except PermissionError as exc:
+    fork_exec_blocked = "EOSTAGE_SUBPROCESS_DENIED" in str(exc)
+except (ImportError, AttributeError):
+    fork_exec_blocked = True
+
+print(json.dumps({
+    "dir_fd_blocked": dir_fd_blocked,
+    "symlink_blocked": symlink_blocked,
+    "forkpty_blocked": forkpty_blocked,
+    "posix_spawn_blocked": posix_spawn_blocked,
+    "fork_exec_blocked": fork_exec_blocked,
+}))
+"#;
+        let out = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &mounts,
+            &GeoComputeInput {
+                workspace_id: "ws-audit-r2".into(),
+                script_rel_path: "scripts/probe_r2.py".into(),
+                script_content: Some(script.into()),
+                env_name: None,
+                args: vec![],
+                input_mounts: vec!["raw".into()],
+                timeout_sec: 30,
+                auto_inspect: false,
+            },
+            Some("sess-audit-r2"),
+            &cancel,
+        )
+        .expect("probe r2 runs");
+        assert_eq!(
+            out.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out.logs.stderr
+        );
+        let parsed: Value = serde_json::from_str(out.logs.stdout.trim()).unwrap();
+        assert_eq!(parsed["dir_fd_blocked"], json!(true));
+        assert_eq!(parsed["symlink_blocked"], json!(true));
+        assert_eq!(parsed["forkpty_blocked"], json!(true));
+        assert_eq!(parsed["posix_spawn_blocked"], json!(true));
+        assert_eq!(parsed["fork_exec_blocked"], json!(true));
+        assert!(existing_ro.exists());
+        assert!(!injected_ro.exists());
+
+        // Verify inline traceback redaction preserves exception class and line info.
+        let tb = "Traceback (most recent call last):\n  File \"/tmp/ws/scripts/ndvi.py\", line 12, in <module>\nZeroDivisionError: division by zero\n";
+        let scrubbed = redact_paths_preserve_trace(tb, Some(Path::new("/tmp/ws")));
+        assert!(scrubbed.contains("ZeroDivisionError: division by zero"));
+        assert!(scrubbed.contains("line 12"));
+        assert!(!scrubbed.contains("/tmp/ws"));
+        let trace_safe =
+            crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({"stderr": scrubbed}));
+        assert!(trace_safe["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("ZeroDivisionError: division by zero"));
 
         let _ = fs::remove_dir_all(&root);
     }
