@@ -2,6 +2,7 @@
 
 pub mod aoi;
 pub mod catalog;
+pub mod checkpoint;
 pub mod citation;
 pub mod compaction;
 pub mod compute_target;
