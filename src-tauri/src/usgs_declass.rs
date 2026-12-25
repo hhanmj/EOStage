@@ -1136,6 +1136,11 @@ fn download_declass_url_verified(
     product_code: &str,
 ) -> Result<(PathBuf, u64, bool), String> {
     let current_url = validate_usgs_declass_download_url(initial_url)?;
+    if let Some((existing_path, existing_bytes)) =
+        find_existing_canonical_declass_file(out_dir, alias, entity_id, Some(product_code))
+    {
+        return Ok((PathBuf::from(existing_path), existing_bytes, true));
+    }
     let is_loopback = cfg!(test)
         && matches!(
             current_url.host_str(),
@@ -2910,6 +2915,18 @@ mod tests {
             "expected .tif extension, got {path:?}"
         );
         assert_eq!(fs::read(&path).unwrap(), tif);
+        let (path_repeat, written_repeat, already_repeat) = download_declass_url_verified(
+            &tmp_dir,
+            "https://earthexplorer.usgs.gov/download/unreachable_repeat",
+            &tmp_dir,
+            "corona2",
+            "DS1025-1000",
+            "STD",
+        )
+        .expect("repeat call must skip network and reuse canonical file");
+        assert!(already_repeat);
+        assert_eq!(written_repeat, tif.len() as u64);
+        assert_eq!(path_repeat, path);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

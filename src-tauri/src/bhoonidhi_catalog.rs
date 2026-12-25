@@ -642,6 +642,37 @@ fn parse_retry_after_bounded(resp: &reqwest::blocking::Response) -> Duration {
     Duration::from_secs(secs)
 }
 
+fn infer_bhoonidhi_cd_hint(content_disposition: Option<&str>) -> Option<&'static str> {
+    let raw = content_disposition?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let filename = lower
+        .split(';')
+        .find_map(|part| {
+            let trimmed = part.trim();
+            if let Some(rest) = trimmed.strip_prefix("filename*=") {
+                let value = rest.split("''").nth(1).unwrap_or(rest);
+                Some(value.trim_matches(['"', '\'', ' ']))
+            } else if let Some(rest) = trimmed.strip_prefix("filename=") {
+                Some(rest.trim_matches(['"', '\'', ' ']))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(lower.as_str());
+    if filename.ends_with(".tgz") {
+        Some("tgz")
+    } else if filename.ends_with(".tar.gz") {
+        Some("tar.gz")
+    } else if filename.ends_with(".tar") {
+        Some("tar")
+    } else {
+        None
+    }
+}
+
 fn validate_staged_bhoonidhi_archive(
     open_file: &mut fs::File,
     cd_hint: Option<&'static str>,
@@ -1217,7 +1248,6 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
             for attempt in 0..2 {
                 let auth = insar_download::TransferAuth::bearer(bearer_tok.as_str())
                     .map_err(|e| format!("BHOONIDHI_UNAUTHORIZED: {e}"))?;
-                let mut attempt_ext: Option<String> = None;
                 let res = crate::direct_download_bridge::download_direct_validated(
                     crate::direct_download_bridge::DirectBridgeParams {
                         app_data_dir,
@@ -1235,15 +1265,32 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                         cancel_flag: None,
                     },
                     &auth,
-                    |open_file, _| {
-                        let ext = validate_staged_bhoonidhi_archive(open_file, None, &item_id)?;
-                        attempt_ext = Some(ext.to_owned());
-                        Ok(())
-                    },
+                    |_, _| Ok(()),
                 );
                 match res {
                     Ok(done) => {
-                        verified_ext_opt = attempt_ext;
+                        let cd_hint = infer_bhoonidhi_cd_hint(done.content_disposition.as_deref());
+                        let mut open_file = fs::OpenOptions::new()
+                            .read(true)
+                            .open(&staging_dest)
+                            .map_err(|e| {
+                                let _ = fs::remove_file(&staging_dest);
+                                format!(
+                                    "BHOONIDHI_INVALID_ARCHIVE_STRUCTURE ({item_id}): open staged failed ({e})"
+                                )
+                            })?;
+                        let ext = match validate_staged_bhoonidhi_archive(
+                            &mut open_file,
+                            cd_hint,
+                            &item_id,
+                        ) {
+                            Ok(ext) => ext,
+                            Err(err) => {
+                                let _ = fs::remove_file(&staging_dest);
+                                return Err(err);
+                            }
+                        };
+                        verified_ext_opt = Some(ext.to_owned());
                         written_opt = Some(done.bytes_written);
                         break;
                     }
@@ -2794,6 +2841,60 @@ mod tests {
         let mut f = fs::OpenOptions::new().read(true).open(&tmp).unwrap();
         let ext = validate_staged_bhoonidhi_archive(&mut f, None, "TAR_ITEM")
             .expect("valid POSIX tar must pass without cd_hint");
+        assert_eq!(ext, "tar");
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn infer_bhoonidhi_cd_hint_supports_pre_posix_v7_tar_and_tgz_disambiguation() {
+        assert_eq!(
+            infer_bhoonidhi_cd_hint(Some("attachment; filename=\"IRS1A_SCENE.tar\"")),
+            Some("tar")
+        );
+        assert_eq!(
+            infer_bhoonidhi_cd_hint(Some("attachment; filename*=UTF-8''IRS1A_SCENE.TGZ")),
+            Some("tgz")
+        );
+        assert_eq!(
+            infer_bhoonidhi_cd_hint(Some("attachment; filename=\"IRS1A_SCENE.tar.gz\"")),
+            Some("tar.gz")
+        );
+        assert_eq!(
+            infer_bhoonidhi_cd_hint(Some("attachment; filename=\"scene.zip\"")),
+            None
+        );
+        assert_eq!(infer_bhoonidhi_cd_hint(None), None);
+
+        // Pre-POSIX V7 tar has NO "ustar" magic at offset 257..262; with cd_hint = Some("tar")
+        // from Content-Disposition it must still validate and land as ".tar".
+        let mut tar_buf = vec![0u8; 2048];
+        let name = b"v7_sample.txt";
+        tar_buf[..name.len()].copy_from_slice(name);
+        tar_buf[100..108].copy_from_slice(b"0000644\0");
+        tar_buf[108..116].copy_from_slice(b"0000000\0");
+        tar_buf[116..124].copy_from_slice(b"0000000\0");
+        tar_buf[124..136].copy_from_slice(b"00000000004\0");
+        tar_buf[136..148].copy_from_slice(b"14000000000\0");
+        tar_buf[148..156].copy_from_slice(b"        ");
+        tar_buf[156] = b'0';
+        let chksum: u32 = tar_buf[..512].iter().map(|b| u32::from(*b)).sum();
+        let chksum_str = format!("{chksum:06o}\0 ");
+        tar_buf[148..156].copy_from_slice(chksum_str.as_bytes());
+        tar_buf[512..516].copy_from_slice(b"data");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bhoonidhi_v7_tar_test_{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&tmp, &tar_buf).unwrap();
+        let mut f = fs::OpenOptions::new().read(true).open(&tmp).unwrap();
+        assert!(validate_staged_bhoonidhi_archive(&mut f, None, "V7_TAR").is_err());
+        let ext = validate_staged_bhoonidhi_archive(
+            &mut f,
+            infer_bhoonidhi_cd_hint(Some("attachment; filename=\"scene.tar\"")),
+            "V7_TAR",
+        )
+        .expect("pre-POSIX V7 tar must pass with Content-Disposition cd_hint");
         assert_eq!(ext, "tar");
         let _ = fs::remove_file(&tmp);
     }

@@ -94,8 +94,13 @@ pub struct TransferRequest {
     /// to discover the authoritative remote size and unlock segmented Range
     /// delivery when the server supports `206 Partial Content`.
     pub probe_unknown_size_for_segmented: bool,
-    /// Optional per-request URL allowlist enforced on every redirect hop.
+    /// Optional per-request URL allowlist enforced on the initial request and
+    /// redirect hops when `redirect_host_allowlist` is unset.
     pub host_allowlist: Option<HostAllowlistFn>,
+    /// Optional redirect-hop-only URL allowlist (e.g., permitting signed
+    /// `*.cloudfront.net` redirects from a trusted Earthdata/ASF origin while
+    /// keeping Hop 0 restricted to `host_allowlist`).
+    pub redirect_host_allowlist: Option<HostAllowlistFn>,
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +342,7 @@ impl TransferRequest {
             max_bytes: None,
             probe_unknown_size_for_segmented: false,
             host_allowlist: None,
+            redirect_host_allowlist: None,
         })
     }
 
@@ -366,9 +372,16 @@ impl TransferRequest {
         self
     }
 
-    /// Enforces a custom URL allowlist across the initial request and every redirect hop.
+    /// Enforces a custom URL allowlist across the initial request and every redirect hop
+    /// (unless [`Self::with_redirect_host_allowlist`] overrides redirect hops).
     pub fn with_host_allowlist(mut self, allowlist: Option<HostAllowlistFn>) -> Self {
         self.host_allowlist = allowlist;
+        self
+    }
+
+    /// Enforces a separate URL allowlist strictly on redirect hops (`hop > 0`).
+    pub fn with_redirect_host_allowlist(mut self, allowlist: Option<HostAllowlistFn>) -> Self {
+        self.redirect_host_allowlist = allowlist;
         self
     }
 
@@ -2737,7 +2750,27 @@ impl HttpTransfer {
     }
 
     fn record_response_metadata(&self, destination: &Path, response: &Response) {
-        let snapshot = ResponseHeaderSnapshot {
+        let snapshot = Self::snapshot_response_headers(response);
+        if let Ok(mut map) = self.response_metadata.lock() {
+            if map.len() >= 1024 {
+                map.clear();
+            }
+            map.insert(destination.to_path_buf(), snapshot);
+        }
+    }
+
+    fn record_response_metadata_if_absent(&self, destination: &Path, response: &Response) {
+        let snapshot = Self::snapshot_response_headers(response);
+        if let Ok(mut map) = self.response_metadata.lock() {
+            if map.len() >= 1024 && !map.contains_key(destination) {
+                map.clear();
+            }
+            map.entry(destination.to_path_buf()).or_insert(snapshot);
+        }
+    }
+
+    fn snapshot_response_headers(response: &Response) -> ResponseHeaderSnapshot {
+        ResponseHeaderSnapshot {
             final_url: response.url().as_str().to_owned(),
             content_disposition: response
                 .headers()
@@ -2749,12 +2782,6 @@ impl HttpTransfer {
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned),
-        };
-        if let Ok(mut map) = self.response_metadata.lock() {
-            if map.len() >= 1024 {
-                map.clear();
-            }
-            map.insert(destination.to_path_buf(), snapshot);
         }
     }
 
@@ -5528,6 +5555,14 @@ impl HttpTransfer {
                 if !crate::redirect_policy::default_redirect_target_allowed(init, cand) {
                     return false;
                 }
+                if crate::redirect_policy::is_loopback_url(init)
+                    && crate::redirect_policy::is_loopback_url(cand)
+                {
+                    return true;
+                }
+                if let Some(ref redirect_allow) = request.redirect_host_allowlist {
+                    return redirect_allow(cand);
+                }
                 if let Some(ref custom) = request.host_allowlist {
                     return custom(cand);
                 }
@@ -6751,7 +6786,7 @@ impl HttpTransfer {
         domain_profile: DomainProfile,
     ) -> Result<TransferResult, AttemptError> {
         let status = response.status();
-        self.record_response_metadata(&request.destination, &response);
+        self.record_response_metadata(final_destination, &response);
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(AttemptError::credential_for_status(status, domain_profile));
         }
@@ -7433,7 +7468,7 @@ impl HttpTransfer {
                 )));
             };
             initial_probe_permit = probe_permit;
-            self.record_response_metadata(&request.destination, &probe_resp);
+            self.record_response_metadata(final_destination, &probe_resp);
             let status = probe_resp.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 return Ok(SegmentedAttemptOutcome::AuthRejected(probe_resp));
@@ -7865,6 +7900,7 @@ impl HttpTransfer {
                         initial_permit,
                         plan_ref,
                         dest_ref,
+                        final_destination,
                         url_ref,
                         effective_profile,
                         presigned_key_ref,
@@ -8108,6 +8144,7 @@ impl HttpTransfer {
         mut pending_permit: Option<DomainConnectionPermit>,
         plan: &SegmentPlan,
         destination: &Path,
+        final_destination: &Path,
         initial_url: &Url,
         effective_profile: DomainProfile,
         presigned_key: &PresignedCacheKey,
@@ -8589,6 +8626,7 @@ impl HttpTransfer {
                             status,
                         )));
                     }
+                    self.record_response_metadata_if_absent(final_destination, &resp);
                     let parsed_cr = resp
                         .headers()
                         .get(CONTENT_RANGE)
@@ -9428,6 +9466,40 @@ mod earthdata_auth_host_tests {
         assert!(!can_send_auth_on_url(&evil, DomainProfile::AsfEarthdata));
         assert!(!auth_allowed_redirect(&laads, &s3));
         assert!(!auth_allowed_redirect(&nsidc, &cf));
+    }
+
+    #[test]
+    fn cloudfront_redirect_allowed_with_separate_redirect_allowlist_and_auth_stripped() {
+        let origin = Url::parse("https://datapool.asf.alaska.edu/granule.tif").unwrap();
+        let cf = Url::parse("https://d1bctmng8vmwga.cloudfront.net/granule.tif?sig=1").unwrap();
+        let evil = Url::parse("https://evil.example.com/granule.tif").unwrap();
+
+        let hop0_allow: HostAllowlistFn = Arc::new(|u| {
+            u.host_str().is_some_and(|h| {
+                h == "datapool.asf.alaska.edu" || h.ends_with(".earthdatacloud.nasa.gov")
+            })
+        });
+        let redirect_allow: HostAllowlistFn = Arc::new(|u| {
+            u.host_str().is_some_and(|h| {
+                h == "datapool.asf.alaska.edu"
+                    || h.ends_with(".earthdatacloud.nasa.gov")
+                    || h.ends_with(".cloudfront.net")
+            })
+        });
+
+        assert!(hop0_allow(&origin));
+        assert!(!hop0_allow(&cf));
+        assert!(!can_send_auth_on_url(&cf, DomainProfile::AsfEarthdata));
+        assert!(crate::redirect_policy::default_redirect_target_allowed(
+            &origin, &cf
+        ));
+        assert!(redirect_allow(&cf));
+        assert!(!redirect_allow(&evil));
+        assert!(should_strip_credentials_on_redirect(
+            &origin,
+            &cf,
+            auth_allowed_redirect
+        ));
     }
 }
 

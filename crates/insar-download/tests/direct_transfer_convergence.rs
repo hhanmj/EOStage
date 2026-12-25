@@ -964,3 +964,202 @@ fn unallowlisted_external_fqdn_rejected_and_http_401_vs_403_preserved() {
         .expect_err("401 must fail with HTTP 401");
     assert_eq!(err_401.http_status, Some(401));
 }
+
+#[test]
+fn loopback_redirect_short_circuit_and_segmented_resume_preserves_metadata() {
+    let tmp = TempDir::new("r2_meta_and_redirect");
+    let facade = DirectTransferFacade::new();
+
+    // Part A: Loopback -> loopback cross-origin 302 redirect succeeds even with a strict
+    // custom host_allowlist, and strips Authorization/Cookie on the cross-origin hop.
+    let payload_small = make_deterministic_payload(128 * 1024);
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let seen_cdn = Arc::new(Mutex::new(Vec::<RecordedReq>::new()));
+    let seen_cdn_bg = Arc::clone(&seen_cdn);
+    let small_bg = payload_small.clone();
+    thread::spawn(move || {
+        for stream in cdn_listener.incoming().take(4) {
+            let Ok(mut stream) = stream else { break };
+            let Some(req) = parse_http_headers(&stream) else {
+                continue;
+            };
+            seen_cdn_bg.lock().unwrap().push(req);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"cf_redirected.tif\"\r\nConnection: close\r\n\r\n",
+                small_bg.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&small_bg);
+        }
+    });
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in origin_listener.incoming().take(4) {
+            let Ok(mut stream) = stream else { break };
+            let _ = parse_http_headers(&stream);
+            let hdr = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{cdn_addr}/signed.tif?sig=ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+        }
+    });
+
+    let strict_deny: insar_download::HostAllowlistFn = Arc::new(|_| false);
+    let redir_dest = tmp.path().join("redir.tif");
+    let redir_res = facade
+        .transfer_to_dest(
+            &DirectTransferRequest::new(
+                "r2-loopback-redir",
+                "lr1",
+                format!("http://{origin_addr}/granule.tif"),
+                redir_dest.clone(),
+            )
+            .with_allow_loopback(true)
+            .with_host_allowlist(Some(strict_deny))
+            .with_probe_unknown_size_for_segmented(false),
+            &TransferAuth::bearer("secret-earthdata-token").unwrap(),
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        )
+        .expect("loopback redirect must short-circuit custom host_allowlist");
+    assert_eq!(redir_res.bytes_written, payload_small.len() as u64);
+    assert_eq!(
+        redir_res.content_disposition.as_deref(),
+        Some("attachment; filename=\"cf_redirected.tif\"")
+    );
+    assert_eq!(
+        redir_res.final_url.as_deref(),
+        Some(format!("http://{cdn_addr}/signed.tif?sig=ok").as_str())
+    );
+    let cdn_reqs = seen_cdn.lock().unwrap();
+    assert!(!cdn_reqs.is_empty());
+    for req in cdn_reqs.iter() {
+        assert!(
+            req.authorization.is_none(),
+            "cross-origin redirect leaked Authorization: {req:?}"
+        );
+        assert!(
+            req.cookie.is_none(),
+            "cross-origin redirect leaked Cookie: {req:?}"
+        );
+    }
+    drop(cdn_reqs);
+
+    // Part B: Segmented resume preserves final_url and Content-Disposition metadata even
+    // when the initial Range=0-0 probe is skipped on the second call.
+    let total_len = 4 * 1024 * 1024usize;
+    let payload_big = Arc::new(make_deterministic_payload(total_len));
+    let seg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let seg_addr = seg_listener.local_addr().unwrap();
+    let stop_seg = Arc::new(AtomicBool::new(false));
+    let stop_seg_bg = Arc::clone(&stop_seg);
+    let big_bg = Arc::clone(&payload_big);
+    thread::spawn(move || {
+        for stream in seg_listener.incoming() {
+            if stop_seg_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let data = Arc::clone(&big_bg);
+            thread::spawn(move || {
+                let Some(req) = parse_http_headers(&stream) else {
+                    return;
+                };
+                if let Some(range) = req.range {
+                    let spec = range.trim_start_matches("bytes=");
+                    let mut parts = spec.split('-');
+                    let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let end: usize = parts
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(data.len().saturating_sub(1))
+                        .min(data.len().saturating_sub(1));
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: \"seg-resume-v1\"\r\nContent-Disposition: attachment; filename=\"resumed_scene.tif\"\r\nContent-Type: image/tiff\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    if stream.write_all(hdr.as_bytes()).is_err() {
+                        return;
+                    }
+                    for chunk in slice.chunks(32 * 1024) {
+                        if stream.write_all(chunk).is_err() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(8));
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"seg-resume-v1\"\r\nContent-Disposition: attachment; filename=\"resumed_scene.tif\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&data);
+                }
+            });
+        }
+    });
+
+    let seg_dest = tmp.path().join("resumed.tif");
+    let seg_req = DirectTransferRequest::new(
+        "r2-seg-resume",
+        "sr1",
+        format!("http://{seg_addr}/resumed.tif"),
+        seg_dest.clone(),
+    )
+    .with_expected_size(Some(total_len as u64))
+    .with_allow_loopback(true)
+    .with_per_file_segments(Some(4))
+    .with_segment_threshold_bytes(Some(512 * 1024));
+
+    let stop_flag = AtomicBool::new(false);
+    let stop_err = facade
+        .transfer_to_dest(
+            &seg_req,
+            &TransferAuth::None,
+            &|| stop_flag.load(Ordering::Relaxed),
+            &|| false,
+            &mut |p| {
+                if p.bytes_completed >= 128 * 1024 {
+                    stop_flag.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .expect_err("first transfer must interrupt mid-stream");
+    assert!(
+        stop_err.cancelled,
+        "expected cancelled error, got {stop_err:?}"
+    );
+    assert!(
+        insar_download::part_path(&seg_dest).exists(),
+        "interrupted segmented transfer must keep .part checkpoint for resume"
+    );
+
+    let resumed = facade
+        .transfer_to_dest(
+            &seg_req,
+            &TransferAuth::None,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        )
+        .expect("resumed segmented transfer must complete");
+    stop_seg.store(true, Ordering::Relaxed);
+    assert_eq!(resumed.bytes_written, total_len as u64);
+    assert_eq!(
+        resumed.content_disposition.as_deref(),
+        Some("attachment; filename=\"resumed_scene.tif\""),
+        "segmented resume must preserve Content-Disposition metadata"
+    );
+    assert_eq!(
+        resumed.final_url.as_deref(),
+        Some(format!("http://{seg_addr}/resumed.tif").as_str()),
+        "segmented resume must preserve final_url metadata"
+    );
+    assert_eq!(sha256_file_hex(&seg_dest), sha256_hex(&payload_big));
+}

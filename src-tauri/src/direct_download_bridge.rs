@@ -306,7 +306,21 @@ pub(crate) fn download_direct_validated<F>(
 where
     F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
 {
-    download_direct_validated_inner(params, auth, None, None, validator)
+    download_direct_validated_inner(params, auth, None, None, None, validator)
+}
+
+pub(crate) fn download_direct_validated_with_redirect_allowlist<F>(
+    params: DirectBridgeParams<'_>,
+    auth: &TransferAuth,
+    redirect_host_allowlist_fn: fn(&str) -> bool,
+    validator: F,
+) -> Result<DirectTransferResult, DirectTransferError>
+where
+    F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
+{
+    let redirect_allow: HostAllowlistFn =
+        Arc::new(move |u: &reqwest::Url| u.host_str().is_some_and(redirect_host_allowlist_fn));
+    download_direct_validated_inner(params, auth, None, None, Some(redirect_allow), validator)
 }
 
 pub(crate) fn download_direct_validated_with_url_allowlist<F>(
@@ -318,7 +332,7 @@ pub(crate) fn download_direct_validated_with_url_allowlist<F>(
 where
     F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
 {
-    download_direct_validated_inner(params, auth, None, Some(url_allowlist), validator)
+    download_direct_validated_inner(params, auth, None, Some(url_allowlist), None, validator)
 }
 
 pub(crate) fn download_direct_validated_with_resign<R, F>(
@@ -331,7 +345,14 @@ where
     R: FnOnce() -> Result<String, String>,
     F: FnOnce(&mut fs::File, &Path) -> Result<(), String>,
 {
-    download_direct_validated_inner(params, auth, Some(Box::new(resign_url)), None, validator)
+    download_direct_validated_inner(
+        params,
+        auth,
+        Some(Box::new(resign_url)),
+        None,
+        None,
+        validator,
+    )
 }
 
 #[allow(clippy::type_complexity)]
@@ -340,6 +361,7 @@ fn download_direct_validated_inner<'a, F>(
     auth: &TransferAuth,
     resign_url: Option<Box<dyn FnOnce() -> Result<String, String> + 'a>>,
     url_allowlist: Option<HostAllowlistFn>,
+    redirect_host_allowlist: Option<HostAllowlistFn>,
     validator: F,
 ) -> Result<DirectTransferResult, DirectTransferError>
 where
@@ -411,6 +433,7 @@ where
         .with_strict_part_context(params.strict_part_context)
         .with_allow_loopback(effective_allow_loopback)
         .with_host_allowlist(combined_allowlist)
+        .with_redirect_host_allowlist(redirect_host_allowlist)
         .with_probe_unknown_size_for_segmented(true)
         .with_options(Some(TransferOptions {
             max_attempts: if params.domain_profile == DomainProfile::IsroBhoonidhi {

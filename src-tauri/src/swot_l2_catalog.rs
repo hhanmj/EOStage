@@ -1462,7 +1462,7 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
         // granule still lands with a durable `<file>.sha256` integrity record.
         let mut staged_sha256: Option<String> = None;
         let context_tag = format!("SWOT_L2_DOWNLOAD ({target_id})");
-        let done = crate::direct_download_bridge::download_direct_validated(
+        let done = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
             crate::direct_download_bridge::DirectBridgeParams {
                 app_data_dir,
                 url: &data_url,
@@ -1475,10 +1475,11 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
                 allow_loopback: allow_debug_loopback,
                 timeout_secs: 600,
                 context_tag: &context_tag,
-                host_allowlist_fn: None,
+                host_allowlist_fn: Some(is_trusted_edl_or_science_host),
                 cancel_flag: None,
             },
             &auth,
+            is_trusted_edl_redirect_host,
             |f, staging_path| {
                 validate_science_artifact_open_file(f, expected_ext)
                     .map_err(|e| format!("SWOT_L2_INVALID_ARCHIVE_STRUCTURE: {e}"))?;

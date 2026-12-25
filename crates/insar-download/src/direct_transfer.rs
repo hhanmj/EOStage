@@ -109,6 +109,7 @@ pub struct DirectTransferRequest {
     pub probe_unknown_size_for_segmented: bool,
     pub options: Option<TransferOptions>,
     pub host_allowlist: Option<HostAllowlistFn>,
+    pub redirect_host_allowlist: Option<HostAllowlistFn>,
 }
 
 impl fmt::Debug for DirectTransferRequest {
@@ -149,6 +150,7 @@ impl DirectTransferRequest {
             probe_unknown_size_for_segmented: true,
             options: None,
             host_allowlist: None,
+            redirect_host_allowlist: None,
         }
     }
 
@@ -207,10 +209,16 @@ impl DirectTransferRequest {
         self
     }
 
-    /// Sets an explicit URL allowlist enforced on Hop 0, every redirect hop,
-    /// and any 403 re-sign retry URL.
+    /// Sets an explicit URL allowlist enforced on Hop 0, any 403 re-sign retry URL,
+    /// and redirect hops when [`Self::with_redirect_host_allowlist`] is unset.
     pub fn with_host_allowlist(mut self, allowlist: Option<HostAllowlistFn>) -> Self {
         self.host_allowlist = allowlist;
+        self
+    }
+
+    /// Sets a separate URL allowlist enforced strictly on redirect hops (`hop > 0`).
+    pub fn with_redirect_host_allowlist(mut self, allowlist: Option<HostAllowlistFn>) -> Self {
+        self.redirect_host_allowlist = allowlist;
         self
     }
 }
@@ -534,7 +542,8 @@ impl DirectTransferFacade {
                 req.probe_unknown_size_for_segmented
                     && domain_profile != DomainProfile::IsroBhoonidhi,
             )
-            .with_host_allowlist(req.host_allowlist.clone());
+            .with_host_allowlist(req.host_allowlist.clone())
+            .with_redirect_host_allowlist(req.redirect_host_allowlist.clone());
 
             // Prevent cross-host redirect reuse of an explicitly stale URL on retry.
             transfer_req.destination = transfer_dest.clone();

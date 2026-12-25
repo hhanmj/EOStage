@@ -24985,7 +24985,7 @@ pub fn execute_open_geodata_query_with_progress(
                         auth_mat.bearer.as_deref(),
                         auth_mat.basic.as_ref(),
                     )?;
-                    let written = crate::direct_download_bridge::download_direct_validated(
+                    let written = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
                         crate::direct_download_bridge::DirectBridgeParams {
                             app_data_dir,
                             url: &data_url,
@@ -25002,6 +25002,7 @@ pub fn execute_open_geodata_query_with_progress(
                             cancel_flag: None,
                         },
                         &auth,
+                        is_trusted_edl_redirect_host,
                         |f, _| {
                             validate_science_artifact_open_file(f, ext)
                                 .map(|_| ())
@@ -25206,7 +25207,7 @@ pub fn execute_open_geodata_query_with_progress(
                         auth_mat.bearer.as_deref(),
                         auth_mat.basic.as_ref(),
                     )?;
-                    let written = crate::direct_download_bridge::download_direct_validated(
+                    let written = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
                         crate::direct_download_bridge::DirectBridgeParams {
                             app_data_dir,
                             url: &data_url,
@@ -25223,6 +25224,7 @@ pub fn execute_open_geodata_query_with_progress(
                             cancel_flag: None,
                         },
                         &auth,
+                        is_trusted_edl_redirect_host,
                         |f, _| {
                             use std::io::{Read, Seek, SeekFrom};
                             f.seek(SeekFrom::Start(0))
@@ -26655,7 +26657,7 @@ pub fn execute_open_geodata_query_with_progress(
                         auth_mat.bearer.as_deref(),
                         auth_mat.basic.as_ref(),
                     )?;
-                    let written = crate::direct_download_bridge::download_direct_validated(
+                    let written = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
                         crate::direct_download_bridge::DirectBridgeParams {
                             app_data_dir,
                             url: &data_url,
@@ -26672,6 +26674,7 @@ pub fn execute_open_geodata_query_with_progress(
                             cancel_flag: None,
                         },
                         &auth,
+                        is_trusted_edl_redirect_host,
                         |f, _| {
                             use std::io::{Read, Seek, SeekFrom};
                             f.seek(SeekFrom::Start(0))

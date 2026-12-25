@@ -903,36 +903,41 @@ pub(crate) fn execute_opera_rtc_query_with_hooks(
                 m.basic.as_ref(),
             )?
         };
-        let done = crate::direct_download_bridge::download_direct_validated(
-            crate::direct_download_bridge::DirectBridgeParams {
-                app_data_dir,
-                url: &data_url,
-                dest: &dest,
-                domain_profile: insar_download::DomainProfile::AsfEarthdata,
-                max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
-                expected_size: None,
-                checksum: None,
-                strict_part_context: false,
-                allow_loopback: allow_debug_loopback,
-                timeout_secs: 600,
-                context_tag: &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
-                host_allowlist_fn: Some(is_trusted_edl_or_science_host),
-                cancel_flag: None,
-            },
-            &auth,
-            |f, _| {
-                validate_science_artifact_open_file(f, "tif")
-                    .map(|_| ())
-                    .map_err(|err| map_earthdata_download_stream_error(err, target_id))
-            },
-        )
-        .map_err(|err| {
-            let formatted = crate::direct_download_bridge::format_direct_error(
-                &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
-                err,
-            );
-            map_earthdata_download_stream_error(formatted, target_id)
-        })?;
+        let done =
+            crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
+                crate::direct_download_bridge::DirectBridgeParams {
+                    app_data_dir,
+                    url: &data_url,
+                    dest: &dest,
+                    domain_profile: insar_download::DomainProfile::AsfEarthdata,
+                    max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                    expected_size: None,
+                    checksum: None,
+                    strict_part_context: false,
+                    allow_loopback: allow_debug_loopback,
+                    timeout_secs: 600,
+                    context_tag: &format!(
+                        "OPERA_RTC_DOWNLOAD ({}/{target_id})",
+                        parsed.layer.slug()
+                    ),
+                    host_allowlist_fn: Some(is_trusted_edl_or_science_host),
+                    cancel_flag: None,
+                },
+                &auth,
+                is_trusted_edl_redirect_host,
+                |f, _| {
+                    validate_science_artifact_open_file(f, "tif")
+                        .map(|_| ())
+                        .map_err(|err| map_earthdata_download_stream_error(err, target_id))
+                },
+            )
+            .map_err(|err| {
+                let formatted = crate::direct_download_bridge::format_direct_error(
+                    &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
+                    err,
+                );
+                map_earthdata_download_stream_error(formatted, target_id)
+            })?;
         let written = done.bytes_written;
 
         downloaded_bytes = written;
@@ -1002,7 +1007,7 @@ pub(crate) fn execute_opera_rtc_query_with_hooks(
                         m.basic.as_ref(),
                     )?
                 };
-                let done = crate::direct_download_bridge::download_direct_validated(
+                let done = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
                     crate::direct_download_bridge::DirectBridgeParams {
                         app_data_dir,
                         url: &data_url,
@@ -1022,6 +1027,7 @@ pub(crate) fn execute_opera_rtc_query_with_hooks(
                         cancel_flag: None,
                     },
                     &auth,
+                    is_trusted_edl_redirect_host,
                     |f, _| {
                         validate_science_artifact_open_file(f, "tif")
                             .map(|_| ())
@@ -1643,6 +1649,9 @@ mod tests {
         ));
         assert!(!is_trusted_edl_or_science_host(
             "d24c78m3es2lu9.cloudfront.net"
+        ));
+        assert!(!is_trusted_edl_or_science_host(
+            "d1bctmng8vmwga.cloudfront.net"
         ));
         assert!(is_trusted_edl_redirect_host(
             "d1bctmng8vmwga.cloudfront.net"
