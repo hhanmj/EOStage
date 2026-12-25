@@ -4032,7 +4032,7 @@ pub fn check_latest_release(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 fn check_latest_release_from_url(
     application: &AgentApplication,
     current_version: &str,
@@ -6994,7 +6994,7 @@ fn verify_published_file_identity(
     Ok(verified_file)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub fn download_and_apply_app_update(
     application: &AgentApplication,
     app_data_dir: &Path,
@@ -7126,7 +7126,7 @@ pub fn download_and_apply_app_update_with_progress(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 fn download_and_apply_app_update_inner(
     application: &AgentApplication,
@@ -7156,7 +7156,7 @@ fn download_and_apply_app_update_inner(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 fn download_and_apply_app_update_inner_with_resolver(
     application: &AgentApplication,
@@ -8314,7 +8314,9 @@ mod tests {
     use flate2::Compression;
     use std::io::BufRead;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::AtomicU64;
+    #[cfg(any(windows, target_os = "macos"))]
+    use std::sync::atomic::AtomicUsize;
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -8834,6 +8836,7 @@ mod tests {
         assert_ne!(res.install_strategy, "open_release_page");
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn download_update_outer_entry_has_zero_disk_side_effects_on_rejection() {
         let tmp = TestTempDir::new("upd-zero-disk");
