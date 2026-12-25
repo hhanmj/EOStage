@@ -1133,7 +1133,9 @@ export function InsarBaselineNetworkChart({
           <div className="flex flex-wrap items-center gap-3 shrink-0 tabular-nums">
             {network.minAbsPairBperpM !== null && network.maxAbsPairBperpM !== null && (
               <span>
-                {`B⊥ ${network.minAbsPairBperpM >= 0 ? "+" : ""}${network.minAbsPairBperpM.toFixed(1)} ~ ${network.maxAbsPairBperpM >= 0 ? "+" : ""}${network.maxAbsPairBperpM.toFixed(1)} m`}
+                {network.hasSignedPairBperp
+                  ? `B⊥ ${network.minAbsPairBperpM >= 0 ? "+" : ""}${network.minAbsPairBperpM.toFixed(1)} ~ ${network.maxAbsPairBperpM >= 0 ? "+" : ""}${network.maxAbsPairBperpM.toFixed(1)} m`
+                  : `|B⊥| ${network.minAbsPairBperpM.toFixed(1)}–${network.maxAbsPairBperpM.toFixed(1)} m`}
               </span>
             )}
             {canToggleEdges && network.edges.length > 0 && (

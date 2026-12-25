@@ -1357,6 +1357,24 @@ pub(crate) fn resolve_custom_cfg_context(
     (rs.custom_cfg_hash.clone(), rs.custom_cfg_tropo.clone())
 }
 
+/// For legacy pre-`custom_cfg_hash` `run_status.json` files, derives candidate
+/// `(hash, tropo)` directly from `smallbaselineApp.cfg` on disk so completed or
+/// cached custom-template runs stay honestly matched after upgrade.
+pub(crate) fn resolve_legacy_disk_custom_cfg_context(
+    mintpy_dir: &Path,
+    run_status: Option<&InsarPipelineRunStatus>,
+) -> (Option<String>, Option<String>) {
+    if run_status.is_some_and(|rs| rs.custom_cfg_hash.is_some() || rs.custom_cfg_tropo.is_some()) {
+        return (None, None);
+    }
+    let cfg_path = mintpy_dir.join("smallbaselineApp.cfg");
+    if let Ok(text) = fs::read_to_string(&cfg_path) {
+        let (h, t) = compute_custom_cfg_context(&text);
+        return (Some(h), Some(t));
+    }
+    (None, None)
+}
+
 fn normalize_custom_cfg_hash(cfg_text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"eostage-custom-cfg-v1:");

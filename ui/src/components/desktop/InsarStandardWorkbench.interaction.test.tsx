@@ -3296,4 +3296,29 @@ test("Carbon M-1: adding and half-filling an SBAS epoch row stays local with zer
   assert.equal(manifest.local_sbas_inputs?.epochs.length, 1);
   assert.equal(manifest.local_sbas_inputs?.epochs[0]?.tiff_path, "/data/e1.tiff");
   assert.equal(manifest.local_sbas_inputs?.epochs[0]?.xml_path, "/data/e1.xml");
+
+  // 4. [R4-2] Clear XML on existing complete epoch #1 + blur, trigger inspection refresh,
+  //    and verify row stays in place without restoring saved row + appending duplicate row #2.
+  fireEvent.change(view.getByTestId("insar-sbas-epoch-0-xml_path"), { target: { value: "" } });
+  fireEvent.blur(view.getByTestId("insar-sbas-epoch-0-xml_path"));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
+  });
+  assert.equal(updateCalls.length, 1);
+  // Trigger a same-project inspection refresh via parameter update.
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l1_baseline_plan"));
+  fireEvent.change(view.getByTestId("insar-param-k_nearest"), { target: { value: "4" } });
+  await waitFor(() => {
+    assert.equal(updateCalls.length, 2);
+  });
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l1_rslc_pool"));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-sbas-epoch-0-xml_path"));
+  });
+  assert.equal(view.queryByTestId("insar-sbas-epoch-1"), null);
+  assert.equal(
+    (view.getByTestId("insar-sbas-epoch-0-xml_path") as HTMLInputElement).value,
+    "",
+  );
+  assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
 });

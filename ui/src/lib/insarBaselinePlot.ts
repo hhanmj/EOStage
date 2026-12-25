@@ -121,6 +121,7 @@ export interface InsarBaselineNetwork {
   maxBperpM: number | null;
   minAbsPairBperpM: number | null;
   maxAbsPairBperpM: number | null;
+  hasSignedPairBperp?: boolean;
   xTicks: BaselineAxisTick[];
   yTicks: BaselineAxisTick[];
   minorYTicks: number[];
@@ -845,6 +846,7 @@ export function buildInsarBaselineNetwork(input: {
   referenceNodeId?: string | null;
   lineColor?: string;
   yDomainOverride?: [number, number] | null;
+  hasSignedPairBperp?: boolean;
 }): InsarBaselineNetwork {
   const deduped = new Map<string, Hyp3Candidate>();
   for (const c of input.candidates) {
@@ -1260,6 +1262,8 @@ export function buildInsarBaselineNetwork(input: {
     maxBperpM,
     minAbsPairBperpM,
     maxAbsPairBperpM,
+    hasSignedPairBperp:
+      Boolean(input.hasSignedPairBperp) || (minAbsPairBperpM !== null && minAbsPairBperpM < 0),
     xTicks,
     yTicks,
     minorYTicks,

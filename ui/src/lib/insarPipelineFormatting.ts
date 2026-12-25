@@ -481,5 +481,6 @@ export function buildBaselineNetworkFromSbasPlan(
     includedPairs,
     perpendicularBaselines: perpBaselines,
     referenceNodeId: toIso(refEpoch.date),
+    hasSignedPairBperp: true,
   });
 }

@@ -184,7 +184,7 @@ test("flat quality card renders single-row spatial and stable RMS without border
   }
 });
 
-test("compact flat quality card renders only single-row header without clipped metrics list", () => {
+test("compact flat quality card hides metrics list by default and still expands reasons on click", () => {
   const view = render(
     React.createElement(InsarModeQualityCard, {
       verdict: RISK_VERDICT,
@@ -194,9 +194,12 @@ test("compact flat quality card renders only single-row header without clipped m
   );
   try {
     assert.ok(view.getByTestId("insar-mode-quality-badge"));
-    assert.ok(view.getByTestId("insar-mode-quality-reasons-toggle"));
+    const toggle = view.getByTestId("insar-mode-quality-reasons-toggle");
     assert.equal(view.queryByTestId("insar-step04-stable-rms"), null);
     assert.equal(view.queryByTestId("insar-mode-quality-reasons"), null);
+    fireEvent.click(toggle);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.ok(view.getByTestId("insar-mode-quality-reasons").textContent?.includes("DEM 绝对相关"));
   } finally {
     view.unmount();
   }

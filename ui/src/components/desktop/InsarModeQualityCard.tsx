@@ -248,7 +248,7 @@ export function InsarModeQualityCard({
           </dl>
         )}
 
-        {!compact && showReasons && verdict.reasons.length > 0 && (
+        {showReasons && verdict.reasons.length > 0 && (
           <div
             data-testid="insar-mode-quality-reasons"
             className="space-y-1.5 border-t border-sp-divider pt-2 text-xs text-sp-text-secondary"

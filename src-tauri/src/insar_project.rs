@@ -18,8 +18,9 @@ use crate::ifg_manifest::{IfgManifestRuntimeState, IfgStackSummary};
 use crate::insar_mintpy::{
     collect_gacos_signatures, collect_relative_pair_signature,
     compute_stage_fingerprint_with_context, encode_safe_png_data_url, locate_effective_input_root,
-    resolve_custom_cfg_context, stage_expected_outputs_exist, InsarModeQualityVerdict,
-    InsarPipelineConfigParams, InsarPipelineRunStatus,
+    resolve_custom_cfg_context, resolve_legacy_disk_custom_cfg_context,
+    stage_expected_outputs_exist, InsarModeQualityVerdict, InsarPipelineConfigParams,
+    InsarPipelineRunStatus,
 };
 
 const MAX_SNAPSHOT_PNG_BYTES: u64 = 8 * 1024 * 1024;
@@ -2221,6 +2222,12 @@ fn aggregate_stage_qc_reports(
         .as_ref()
         .map(|(_, md)| resolve_custom_cfg_context(md, run_status_pair.as_ref().map(|(rs, _)| rs)))
         .unwrap_or((None, None));
+    let (legacy_cfg_hash, legacy_cfg_tropo) = ws_pair
+        .as_ref()
+        .map(|(_, md)| {
+            resolve_legacy_disk_custom_cfg_context(md, run_status_pair.as_ref().map(|(rs, _)| rs))
+        })
+        .unwrap_or((None, None));
     let effective_tropo = custom_cfg_tropo
         .as_deref()
         .or(cfg_params.tropo_method.as_deref())
@@ -2236,6 +2243,7 @@ fn aggregate_stage_qc_reports(
 
     let mut reports = Vec::with_capacity(recipe.nodes.len());
     let mut prev_fp = "root".to_owned();
+    let mut legacy_prev_fp = "root".to_owned();
     let mut any_upstream_stale = false;
     let mut gacos_sigs: Option<Vec<String>> = None;
 
@@ -2849,6 +2857,53 @@ fn aggregate_stage_qc_reports(
                     )
                 };
 
+                let legacy_expected_fp = if legacy_cfg_hash.is_some() {
+                    let lfp = if step == "load_data" {
+                        if !pair_signatures.is_empty() {
+                            compute_stage_fingerprint_with_context(
+                                step,
+                                "root",
+                                &pair_signatures,
+                                &[],
+                                &cfg_params,
+                                legacy_cfg_tropo.as_deref(),
+                                legacy_cfg_hash.as_deref(),
+                            )
+                        } else {
+                            marker_pair
+                                .as_ref()
+                                .map(|(m, _)| m.fingerprint.clone())
+                                .unwrap_or_else(|| "root".to_owned())
+                        }
+                    } else {
+                        let legacy_tropo = legacy_cfg_tropo.as_deref().unwrap_or(&effective_tropo);
+                        let gs: &[String] = if step == "correct_troposphere"
+                            && legacy_tropo == "gacos"
+                        {
+                            if gacos_sigs.is_none() {
+                                gacos_sigs =
+                                    ws_pair.as_ref().map(|(ws, _)| collect_gacos_signatures(ws));
+                            }
+                            gacos_sigs.as_deref().unwrap_or(&[])
+                        } else {
+                            &[]
+                        };
+                        compute_stage_fingerprint_with_context(
+                            step,
+                            &legacy_prev_fp,
+                            &[],
+                            gs,
+                            &cfg_params,
+                            legacy_cfg_tropo.as_deref(),
+                            legacy_cfg_hash.as_deref(),
+                        )
+                    };
+                    legacy_prev_fp = lfp.clone();
+                    Some(lfp)
+                } else {
+                    None
+                };
+
                 fingerprint = Some(expected_fp.clone());
                 prev_fp = expected_fp.clone();
 
@@ -2863,7 +2918,8 @@ fn aggregate_stage_qc_reports(
                 if let Some((marker, marker_path)) = marker_pair {
                     evidence_paths.push(marker_path.to_string_lossy().into_owned());
                     duration_ms = Some(marker.duration_ms);
-                    let marker_matches = marker.fingerprint == expected_fp;
+                    let marker_matches = marker.fingerprint == expected_fp
+                        || legacy_expected_fp.as_deref() == Some(marker.fingerprint.as_str());
                     let step_has_param_override = node
                         .affected_param_keys
                         .iter()
@@ -7144,6 +7200,145 @@ mod tests {
             &app_data,
             &InsarProjectCreateRequest {
                 name: "custom-cfg-sbas".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let insp = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let load = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "load_data")
+            .unwrap();
+        assert_eq!(load.status, StageQcStatus::Pass);
+        assert!(!load.stale_due_to_override);
+        let tropo = insp
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "correct_troposphere")
+            .unwrap();
+        assert_eq!(tropo.status, StageQcStatus::Cached);
+        assert!(!tropo.stale_due_to_override);
+    }
+
+    #[test]
+    fn legacy_run_status_custom_cfg_marker_matches_disk_template() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let ws = _tmp.path().join("legacy_custom_cfg_ws");
+        let mintpy_dir = ws.join("mintpy");
+        let meta_dir = mintpy_dir.join(EOSTAGE_META_DIR);
+        let stages_dir = meta_dir.join(STAGES_SUBDIR);
+        fs::create_dir_all(&stages_dir).unwrap();
+        fs::create_dir_all(mintpy_dir.join("inputs")).unwrap();
+        fs::write(mintpy_dir.join("inputs").join("ifgramStack.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("timeseries.h5"), b"h5").unwrap();
+        fs::write(meta_dir.join("no_timeseries_source.h5"), b"h5").unwrap();
+        fs::write(mintpy_dir.join("timeseries_base.h5"), b"h5").unwrap();
+        fs::write(
+            mintpy_dir.join(".eostage_pipeline_tropo"),
+            b"height_correlation",
+        )
+        .unwrap();
+        let pair_dir = ws.join("interferograms").join("20201011_20201104");
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::write(
+            pair_dir.join(
+                "S1AA_20201011T000000_20201104T000000_VVP024_INT40_G_ueF_0001_unw_phase_clip.tif",
+            ),
+            b"tif_legacy_custom",
+        )
+        .unwrap();
+        let custom_cfg_text = "mintpy.troposphericDelay.method = height_correlation\n";
+        fs::write(mintpy_dir.join("smallbaselineApp.cfg"), custom_cfg_text).unwrap();
+        let (cfg_hash, cfg_tropo) =
+            crate::insar_mintpy::compute_custom_cfg_context(custom_cfg_text);
+        let pair_sigs = collect_relative_pair_signature(&locate_effective_input_root(&ws, &ws));
+        let sop02_recipe = builtin_sop_recipes()
+            .into_iter()
+            .find(|r| r.recipe_id == InsarSopRecipeId::Sop02LocalSbas)
+            .unwrap();
+        let base_cfg = params_from_effective_map(&recipe_default_params(&sop02_recipe));
+        let mut prev_fp = "root".to_owned();
+        let mut stages_json = Vec::new();
+        for step in MINTPY_STAGE_ORDER {
+            let sigs: &[String] = if *step == "load_data" {
+                &pair_sigs
+            } else {
+                &[]
+            };
+            let fp = compute_stage_fingerprint_with_context(
+                step,
+                &prev_fp,
+                sigs,
+                &[],
+                &base_cfg,
+                Some(&cfg_tropo),
+                Some(&cfg_hash),
+            );
+            prev_fp = fp.clone();
+            fs::write(
+                stages_dir.join(format!("{step}.done.json")),
+                serde_json::json!({
+                    "schema_version": 2, "step": step, "fingerprint": fp,
+                    "prev_fingerprint": "root", "duration_ms": 1500,
+                    "completed_at": "2026-12-24T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let (st, cached) = if *step == "correct_troposphere" {
+                ("skipped_cached", true)
+            } else {
+                ("completed", false)
+            };
+            stages_json.push(serde_json::json!({
+                "step": step, "status": st, "fingerprint": fp,
+                "duration_ms": 1500, "skipped_cached": cached,
+                "finished_at": "2026-12-24T00:01:00Z"
+            }));
+        }
+        // Pre-6a3ddd5db legacy run_status.json: omits custom_cfg_hash and custom_cfg_tropo.
+        fs::write(
+            meta_dir.join(RUN_STATUS_FILENAME),
+            serde_json::json!({
+                "run_id": "run_legacy_custom_cfg",
+                "workspace_dir": ws.to_string_lossy(),
+                "mintpy_dir": mintpy_dir.to_string_lossy(),
+                "state": "completed",
+                "current_step": null,
+                "stages": stages_json,
+                "cfg_path": mintpy_dir.join("smallbaselineApp.cfg").to_string_lossy(),
+                "timeseries_base_path": null,
+                "timeseries_base_sha256": null,
+                "peak_memory_bytes": null,
+                "error": null,
+                "logs_tail": [],
+                "updated_at": "2026-12-24T00:01:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "legacy-custom-cfg-sbas".to_owned(),
                 root_dir: proj_root.to_string_lossy().into_owned(),
                 active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
                 active_l2_engine: Some(InsarL2EngineKind::RustLocal),

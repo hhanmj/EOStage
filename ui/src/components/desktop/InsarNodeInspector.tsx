@@ -534,15 +534,14 @@ export function InsarNodeInspector({
       setSbasDraft(incoming);
       return;
     }
-    const localPending = sbasDraftRef.current.epochs.filter(
+    const hasIncompleteLocal = sbasDraftRef.current.epochs.some(
       (ep) => !ep.tiff_path.trim() || !ep.xml_path.trim(),
     );
-    const merged: LocalSbasStackInputs = {
-      dem_path: incoming.dem_path ?? null,
-      epochs: localPending.length > 0 ? [...incoming.epochs, ...localPending] : incoming.epochs,
-    };
-    sbasDraftRef.current = merged;
-    setSbasDraft(merged);
+    if (hasIncompleteLocal) {
+      return;
+    }
+    sbasDraftRef.current = incoming;
+    setSbasDraft(incoming);
   }, [projectId, localSbasInputs]);
 
   type BurstStringPathKey =
