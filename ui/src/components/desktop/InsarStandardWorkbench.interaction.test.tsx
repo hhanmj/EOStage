@@ -4014,7 +4014,11 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
             ],
           },
         },
-        warnings: ["SUBSWATH_SEAM_RESIDUAL_HIGH", "SUBSWATH_LOW_OVERLAP_COHERENCE"],
+        warnings: [
+          "SUBSWATH_SEAM_RESIDUAL_HIGH",
+          "SUBSWATH_LOW_OVERLAP_COHERENCE",
+          "SUBSWATH_POST_MERGE_RMSE_HIGH",
+        ],
         evidence_paths: [],
       },
       isStale: false,
@@ -4039,7 +4043,9 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
     assert.equal(view.queryByTestId("insar-qc-metric-subswath_merge_qc"), null);
     assert.match(view.container.textContent ?? "", /High subswath seam residual/);
     assert.match(view.container.textContent ?? "", /Insufficient high-coherence overlap pixels/);
+    assert.match(view.container.textContent ?? "", /Post-merge WGS84 primary re-wrapped phase RMSE/);
     assert.doesNotMatch(view.container.textContent ?? "", /SUBSWATH_SEAM_RESIDUAL_HIGH/);
+    assert.doesNotMatch(view.container.textContent ?? "", /SUBSWATH_POST_MERGE_RMSE_HIGH/);
   });
 
   // [Live-QA Polish #1] Viewport warning banner localizes seam warnings (zero raw UPPER_SNAKE_CASE).
@@ -4074,7 +4080,11 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
           mean_coherence: 0.72,
           valid_pixel_ratio: 0.9,
         },
-        warnings: ["SUBSWATH_SEAM_RESIDUAL_HIGH", "SUBSWATH_LOW_OVERLAP_COHERENCE"],
+        warnings: [
+          "SUBSWATH_SEAM_RESIDUAL_HIGH",
+          "SUBSWATH_LOW_OVERLAP_COHERENCE",
+          "SUBSWATH_POST_MERGE_RMSE_HIGH",
+        ],
         evidence_paths: [],
       },
     }),
@@ -4083,8 +4093,10 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
     const warnBox = vp.getByTestId("insar-burst-warnings").textContent ?? "";
     assert.match(warnBox, /High subswath seam residual/);
     assert.match(warnBox, /Insufficient high-coherence overlap pixels/);
+    assert.match(warnBox, /Post-merge WGS84 primary re-wrapped phase RMSE/);
     assert.doesNotMatch(warnBox, /SUBSWATH_SEAM_RESIDUAL_HIGH/);
     assert.doesNotMatch(warnBox, /SUBSWATH_LOW_OVERLAP_COHERENCE/);
+    assert.doesNotMatch(warnBox, /SUBSWATH_POST_MERGE_RMSE_HIGH/);
   });
 });
 

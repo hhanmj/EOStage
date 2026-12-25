@@ -263,6 +263,9 @@ function formatQcWarningPill(
   if (warning === "SUBSWATH_LOW_OVERLAP_COHERENCE") {
     return t("panels.insarWorkbench.burstWarningSeamLowOverlap");
   }
+  if (warning === "SUBSWATH_POST_MERGE_RMSE_HIGH") {
+    return t("panels.insarWorkbench.burstWarningPostMergeRmseHigh");
+  }
   if (warning === "Post-processing QC verdict is stale due to upstream parameter override") {
     return t("panels.insarWorkbench.qcWarnPostProcessStale");
   }

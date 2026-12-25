@@ -414,7 +414,9 @@ export function InsarSyncedViewport({
                             ? t("panels.insarWorkbench.burstWarningSeamResidualHigh")
                             : w === "SUBSWATH_LOW_OVERLAP_COHERENCE"
                               ? t("panels.insarWorkbench.burstWarningSeamLowOverlap")
-                              : w === "PARTIAL_DEM_COVERAGE"
+                              : w === "SUBSWATH_POST_MERGE_RMSE_HIGH"
+                                ? t("panels.insarWorkbench.burstWarningPostMergeRmseHigh")
+                                : w === "PARTIAL_DEM_COVERAGE"
                                 ? demCoverageRatio !== null
                                   ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
                                       pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,

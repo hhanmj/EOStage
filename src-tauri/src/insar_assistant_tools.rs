@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::hyp3::validate_output_dir;
+use crate::hyp3::{shell_err, validate_output_dir};
 use crate::ifg_manifest::IfgManifestRuntimeState;
 use crate::insar_burst_l2_cmd::{
     build_sbas_engine_request, derive_multi_subswath_slug_from_groups, derive_output_slugs,
@@ -54,6 +54,7 @@ use crate::insar_project::{
     InsarSopRecipeId, LocalBurstPairInputs, LocalBurstRunSignature, LocalSbasEpochInput,
     LocalSbasStackInputs, SubswathBurstGroup,
 };
+use crate::ShellError;
 
 pub const INSAR_PROJECT_UPDATED_EVENT: &str = "insar:project-updated";
 pub const INSAR_MAP_OVERLAY_READY_EVENT: &str = "insar:map-overlay-ready";
@@ -1569,6 +1570,26 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
             evidence: ev,
         });
     }
+    let post_merge_rmse = merge_obj
+        .and_then(|m| m.get("post_merge_rewrapped_rmse_rad"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite());
+    let post_merge_rmse_warn = has_warning_substring(metrics, "SUBSWATH_POST_MERGE_RMSE_HIGH")
+        || merge_obj.is_some_and(|m| has_warning_substring(m, "SUBSWATH_POST_MERGE_RMSE_HIGH"))
+        || post_merge_rmse.is_some_and(|v| v > 0.35);
+    if post_merge_rmse_warn {
+        let mut ev = Map::new();
+        if let Some(v) = post_merge_rmse {
+            ev.insert("post_merge_rewrapped_rmse_rad".to_owned(), json!(v));
+        }
+        findings.push(QcFinding {
+            code: "INSAR_SUBSWATH_POST_MERGE_RMSE_HIGH".to_owned(),
+            severity: "WARN".to_owned(),
+            summary: "Post-merge WGS84 primary re-wrapped phase RMSE exceeded 0.35 rad; verify seam integer-cycle alignment, geocoding interpolation, or feather blending."
+                .to_owned(),
+            evidence: ev,
+        });
+    }
 
     QcDiagnosis {
         findings,
@@ -2083,6 +2104,64 @@ fn exec_create_or_configure(
     }
 }
 
+fn sync_post_run_multi_subswath_manifest(
+    data_dir: &Path,
+    runtime: &InsarAssistantRuntime,
+    project_id: &str,
+    sig: &LocalBurstRunSignature,
+    ms_groups_sig: Vec<SubswathBurstGroup>,
+    ms_esd_enabled: bool,
+) -> Result<(), ShellError> {
+    let fresh = inspect_project_readonly(
+        &runtime.project_state,
+        &runtime.ifg_state,
+        data_dir,
+        &InsarProjectInspectRequest {
+            project_id: Some(project_id.to_owned()),
+            root_dir: None,
+        },
+    )
+    .map_err(|err| {
+        let detail = err.context.unwrap_or(err.message_key);
+        shell_err(
+            "INSAR_PROJECT_PERSIST_FAILED",
+            &format!("failed to re-read project manifest for post-run sync: {detail}"),
+        )
+    })?;
+    if fresh.manifest.local_burst_inputs.is_some() {
+        let synced_lbi = LocalBurstPairInputs {
+            master_tiff: Some(sig.master_tiff.clone()),
+            master_xml: Some(sig.master_xml.clone()),
+            secondary_tiff: Some(sig.secondary_tiff.clone()),
+            secondary_xml: Some(sig.secondary_xml.clone()),
+            dem_path: sig.dem_path.clone(),
+            master_eof: sig.master_eof.clone(),
+            secondary_eof: sig.secondary_eof.clone(),
+            extra_burst_pairs: Vec::new(),
+            subswath_groups: ms_groups_sig,
+            esd_enabled: ms_esd_enabled,
+        };
+        update_project_recipe(
+            &runtime.project_state,
+            &runtime.ifg_state,
+            data_dir,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(project_id.to_owned()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(synced_lbi)),
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistantRuntime) -> Value {
     let tool_id = "insar_run_local_dinsar";
     let args: RunLocalDinsarArgs = match parse_args(tool_id, input) {
@@ -2294,59 +2373,21 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
                         err.context.unwrap_or(err.message_key),
                     );
                 }
-                // [Codex R3-3] Re-read current on-disk manifest instead of writing a stale
-                // pre-run snapshot, and sync the actual executed fields matching the signature.
-                let latest_manifest = inspect_project_readonly(
-                    &runtime.project_state,
-                    &runtime.ifg_state,
+                // [Codex R3-3 / R4-1] Re-read current on-disk manifest explicitly (never `.ok()`)
+                // and fail closed before emitting completion events if read or persist fails.
+                if let Err(err) = sync_post_run_multi_subswath_manifest(
                     data_dir,
-                    &InsarProjectInspectRequest {
-                        project_id: Some(project_id.clone()),
-                        root_dir: None,
-                    },
-                )
-                .ok()
-                .map(|i| i.manifest);
-                if latest_manifest
-                    .as_ref()
-                    .and_then(|m| m.local_burst_inputs.as_ref())
-                    .is_some()
-                {
-                    let synced_lbi = LocalBurstPairInputs {
-                        master_tiff: Some(sig.master_tiff.clone()),
-                        master_xml: Some(sig.master_xml.clone()),
-                        secondary_tiff: Some(sig.secondary_tiff.clone()),
-                        secondary_xml: Some(sig.secondary_xml.clone()),
-                        dem_path: sig.dem_path.clone(),
-                        master_eof: sig.master_eof.clone(),
-                        secondary_eof: sig.secondary_eof.clone(),
-                        extra_burst_pairs: Vec::new(),
-                        subswath_groups: ms_groups_sig,
-                        esd_enabled: ms_esd_enabled,
-                    };
-                    if let Err(err) = update_project_recipe(
-                        &runtime.project_state,
-                        &runtime.ifg_state,
-                        data_dir,
-                        &InsarProjectUpdateRecipeRequest {
-                            project_id: Some(project_id.clone()),
-                            root_dir: None,
-                            active_recipe_id: None,
-                            active_l2_engine: None,
-                            param_overrides: None,
-                            linked_manifest_id: None,
-                            linked_mintpy_workspace_dir: None,
-                            local_burst_inputs: Some(Some(synced_lbi)),
-                            local_sbas_inputs: None,
-                            aoi_summary: None,
-                        },
-                    ) {
-                        return err_response(
-                            tool_id,
-                            &err.code,
-                            err.context.unwrap_or(err.message_key),
-                        );
-                    }
+                    runtime,
+                    &project_id,
+                    &sig,
+                    ms_groups_sig,
+                    ms_esd_enabled,
+                ) {
+                    return err_response(
+                        tool_id,
+                        &err.code,
+                        err.context.unwrap_or(err.message_key),
+                    );
                 }
                 runtime.emit_project_updated(&project_id, "local_dinsar_done", None);
                 runtime.emit_map_overlay_ready(
@@ -4216,6 +4257,26 @@ mod tests {
         let codes: Vec<&str> = diag.findings.iter().map(|f| f.code.as_str()).collect();
         assert!(codes.contains(&"INSAR_SUBSWATH_SEAM_RESIDUAL_HIGH"));
         assert!(codes.contains(&"INSAR_SUBSWATH_LOW_OVERLAP_COHERENCE"));
+
+        // [Codex R4-2] post_merge_rewrapped_rmse_rad > 0.35 or warning code triggers finding.
+        let diag_rmse = diagnose_insar_qc_metrics(&json!({
+            "subswath_merge_qc": {
+                "subswaths": ["IW1", "IW2"],
+                "post_merge_rewrapped_rmse_rad": 0.44,
+                "warnings": []
+            }
+        }));
+        assert!(diag_rmse
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_SUBSWATH_POST_MERGE_RMSE_HIGH"));
+        let diag_rmse_warn = diagnose_insar_qc_metrics(&json!({
+            "warnings": ["SUBSWATH_POST_MERGE_RMSE_HIGH"]
+        }));
+        assert!(diag_rmse_warn
+            .findings
+            .iter()
+            .any(|f| f.code == "INSAR_SUBSWATH_POST_MERGE_RMSE_HIGH"));
     }
 
     #[test]
@@ -4367,6 +4428,53 @@ mod tests {
             "unexpected rslc_output_dir error: {r3_1_err}"
         );
         assert!(!proj_root.join("02_RSLC_Pool").exists());
+
+        // [Codex R4-1] Post-run manifest re-read failure returns explicit INSAR_PROJECT_PERSIST_FAILED
+        // and does not emit completion events.
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let emitted_c = emitted.clone();
+        let rt_ev = rt.clone();
+        rt_ev.set_emitter(std::sync::Arc::new(move |ev: &str, _| {
+            if let Ok(mut guard) = emitted_c.lock() {
+                guard.push(ev.to_owned());
+            }
+        }));
+        let manifest_path = proj_root.join(crate::insar_project::INSAR_PROJECT_MANIFEST_FILENAME);
+        fs::write(&manifest_path, b"{corrupt-json").unwrap();
+        let dummy_sig = LocalBurstRunSignature {
+            master_tiff: dummy.to_string_lossy().into_owned(),
+            master_xml: dummy_x.to_string_lossy().into_owned(),
+            secondary_tiff: dummy.to_string_lossy().into_owned(),
+            secondary_xml: dummy_x.to_string_lossy().into_owned(),
+            dem_path: None,
+            master_eof: None,
+            secondary_eof: None,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            write_rslc: false,
+            goldstein_enabled: true,
+            goldstein_alpha_mode: "adaptive".to_owned(),
+            goldstein_alpha: 0.5,
+            unwrap_method: Some("mcf".to_owned()),
+            unwrap_coherence_threshold: 0.25,
+            unwrap_min_component_pixels: 64,
+            geocode_enabled: true,
+            geocode_resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+            extra_burst_pairs: Vec::new(),
+            subswath_groups: Vec::new(),
+            esd_enabled: true,
+        };
+        let sync_err = sync_post_run_multi_subswath_manifest(
+            &app_data,
+            &rt_ev,
+            &created.project_id,
+            &dummy_sig,
+            Vec::new(),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(sync_err.code, "INSAR_PROJECT_PERSIST_FAILED");
+        assert!(emitted.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&base);
     }
 }
