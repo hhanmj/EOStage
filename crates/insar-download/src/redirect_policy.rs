@@ -217,9 +217,36 @@ pub(crate) fn is_ip_public(ip: IpAddr) -> bool {
     }
 }
 
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [o0, o1, ..] = v4.octets();
+            o0 == 198 && (o1 == 18 || o1 == 19)
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [o0, o1, ..] = v4.octets();
+            o0 == 198 && (o1 == 18 || o1 == 19)
+        }),
+    }
+}
+
+fn is_resolved_addr_allowed(ip: IpAddr, allow_tun_fake_ip: bool) -> bool {
+    is_ip_public(ip) || (allow_tun_fake_ip && is_tun_fake_ip(ip))
+}
+
+fn allows_tun_fake_ip_dns(url: &Url) -> bool {
+    is_public_initial_host_allowed(url)
+        || (is_standard_https(url)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(is_earthdata_auth_host_str))
+}
+
 /// Resolves `url` (bounded by `timeout`) and rejects any loopback, private,
 /// link-local, or reserved IP address to defend against DNS rebinding on direct
-/// (non-proxied) connections.
+/// (non-proxied) connections. For allowlisted standard-HTTPS provider hostnames,
+/// RFC 2544 TUN fake-IP responses (`198.18.0.0/15`) are permitted while literal
+/// IPs and all non-public/loopback/private/link-local addresses stay rejected.
 pub(crate) fn resolve_and_validate_public_host(
     url: &Url,
     timeout: std::time::Duration,
@@ -234,6 +261,7 @@ pub(crate) fn resolve_and_validate_public_host(
             Err("non-public literal IP blocked".to_owned())
         };
     }
+    let allow_tun_fake_ip = allows_tun_fake_ip_dns(url);
     let host = url
         .host_str()
         .ok_or_else(|| "missing host".to_owned())?
@@ -253,7 +281,7 @@ pub(crate) fn resolve_and_validate_public_host(
     let mut saw_any = false;
     for addr in addrs {
         saw_any = true;
-        if !is_ip_public(addr.ip()) {
+        if !is_resolved_addr_allowed(addr.ip(), allow_tun_fake_ip) {
             return Err("hostname resolved to non-public IP".to_owned());
         }
     }
@@ -486,5 +514,38 @@ mod tests {
         assert!(!is_earthdata_auth_host(
             &Url::parse("https://urs.earthdata.nasa.gov:8443/oauth/authorize").unwrap()
         ));
+    }
+
+    #[test]
+    fn tun_fake_ip_allowed_only_for_allowlisted_https_hostnames() {
+        let fake_v4: IpAddr = "198.18.1.46".parse().unwrap();
+        let fake_v4_hi: IpAddr = "198.19.255.1".parse().unwrap();
+        let fake_mapped: IpAddr = "::ffff:198.18.1.46".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let private_10: IpAddr = "10.0.0.1".parse().unwrap();
+        let link_local: IpAddr = "169.254.169.254".parse().unwrap();
+
+        let cumulus = Url::parse("https://cumulus.asf.earthdatacloud.nasa.gov/a.tif").unwrap();
+        let cf = Url::parse("https://d1bctmng8vmwga.cloudfront.net/a.tif").unwrap();
+        let evil = Url::parse("https://evil.example/a.tif").unwrap();
+        let http_cumulus = Url::parse("http://cumulus.asf.earthdatacloud.nasa.gov/a.tif").unwrap();
+        let literal_fake = Url::parse("https://198.18.1.46/a.tif").unwrap();
+
+        assert!(allows_tun_fake_ip_dns(&cumulus));
+        assert!(allows_tun_fake_ip_dns(&cf));
+        assert!(!allows_tun_fake_ip_dns(&evil));
+        assert!(!allows_tun_fake_ip_dns(&http_cumulus));
+
+        assert!(is_resolved_addr_allowed(fake_v4, true));
+        assert!(is_resolved_addr_allowed(fake_v4_hi, true));
+        assert!(is_resolved_addr_allowed(fake_mapped, true));
+        assert!(!is_resolved_addr_allowed(fake_v4, false));
+        assert!(!is_resolved_addr_allowed(loopback, true));
+        assert!(!is_resolved_addr_allowed(private_10, true));
+        assert!(!is_resolved_addr_allowed(link_local, true));
+        assert!(
+            resolve_and_validate_public_host(&literal_fake, std::time::Duration::from_secs(1))
+                .is_err()
+        );
     }
 }
