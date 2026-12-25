@@ -33,6 +33,10 @@ import type { MenuNode } from "@/shell/api/sessionOrganize";
 import { SessionActionMenu } from "./SessionActionMenu";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 
+import {
+  AgentArtifactDeliveryBar,
+} from "./artifacts/AgentArtifactDeliveryBar";
+
 export interface ExportedFileCardProps {
   card: AgentExportCard;
   onSelect: () => void;
@@ -44,6 +48,7 @@ export interface AgentExportedFileResultsProps {
   onOpenFile?: (path: string) => void | Promise<void>;
   onRevealFile?: (path: string) => void | Promise<void>;
   onPreviewFile?: (path: string) => Promise<LocalFilePreviewResult>;
+  onPreviewArtifact?: (file: AgentExportCard) => void;
 }
 
 type ExternalFileAction = "open" | "reveal";
@@ -374,6 +379,7 @@ export function AgentExportedFileResults({
   onOpenFile,
   onRevealFile,
   onPreviewFile = previewLocalFile,
+  onPreviewArtifact,
 }: AgentExportedFileResultsProps) {
   const { t } = useI18n();
   const [selectedPath, setSelectedPath] = useState<string | null>(() => {
@@ -404,6 +410,17 @@ export function AgentExportedFileResults({
   }, [selectedFile, selectedPath]);
 
   if (uniqueFiles.length === 0) return null;
+
+  if (onPreviewArtifact) {
+    return (
+      <AgentArtifactDeliveryBar
+        files={uniqueFiles}
+        onPreviewArtifact={onPreviewArtifact}
+        onOpenFile={onOpenFile}
+        onRevealFile={onRevealFile}
+      />
+    );
+  }
 
   const openFile = async (path: string) => {
     if (onOpenFile) {

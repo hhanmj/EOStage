@@ -35,6 +35,7 @@ import type { RunUsageDetailState } from "./agentRunUsageHooks";
 export interface AgentConclusionCardProps {
   item: StreamConclusionItem;
   exportedFiles?: readonly AgentExportCard[];
+  onPreviewArtifact?: (file: AgentExportCard) => void;
   agentTasks?: ApplicationTask[];
   /** Task IDs already owned by another card (e.g., an approved confirm card) in this turn or an earlier turn. */
   suppressedTaskIds?: ReadonlySet<string> | readonly string[];
@@ -100,6 +101,7 @@ function formatHumanEvidenceRefLabel(
 export function AgentConclusionCard({
   item,
   exportedFiles = [],
+  onPreviewArtifact,
   agentTasks = [],
   suppressedTaskIds,
   onTaskAction,
@@ -314,8 +316,8 @@ export function AgentConclusionCard({
         </div>
       )}
 
-      {/* 最终回复拥有紧凑文件链接与预览入口；工作步骤只记录文件活动 */}
-      <AgentExportedFileResults files={exportedFiles} />
+      {/* 最终回复拥有紧凑文件交付栏与预览入口；工作步骤只记录文件活动 */}
+      <AgentExportedFileResults files={exportedFiles} onPreviewArtifact={onPreviewArtifact} />
 
       {/* 折叠的重复 JSON 代码块 */}
       {jsonBlocks.length > 0 && (
