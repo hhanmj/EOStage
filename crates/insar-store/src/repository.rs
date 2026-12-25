@@ -3496,7 +3496,9 @@ fn row_exists(connection: &Connection, sql: &str, id: &str) -> Result<bool, Stor
     Ok(connection.query_row(sql, [id], |row| row.get(0))?)
 }
 
-fn validate_workspace_context_hierarchy(context: &WorkspaceContextState) -> Result<(), StoreError> {
+pub(crate) fn validate_workspace_context_hierarchy(
+    context: &WorkspaceContextState,
+) -> Result<(), StoreError> {
     let mut project_ids = HashSet::<&str>::new();
     let mut region_ids = HashSet::<&str>::new();
     for project in &context.projects {

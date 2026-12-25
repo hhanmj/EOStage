@@ -3,6 +3,8 @@
 pub mod aoi;
 pub mod catalog;
 pub mod citation;
+pub mod compute_target;
+pub mod data_uri;
 pub mod eval_harness;
 pub mod executor;
 pub mod fact_verifier;
