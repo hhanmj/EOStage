@@ -1817,10 +1817,23 @@ pub fn merge_segment_temp_files_sequential(
         while remaining > 0 {
             if is_cancelled() {
                 // Truncate the in-progress merge file to 0 bytes while preserving `.part`
-                // and `.part.seg-*` so the next resume merges locally without re-downloading.
+                // and `.part.seg-*` and refreshing checkpoint metadata (length + mtime)
+                // so the next strict resume merges locally without re-downloading.
                 let _ = writer.flush();
-                let _ = writer.get_ref().set_len(0);
-                let _ = writer.get_ref().sync_data();
+                if writer.get_ref().set_len(0).is_ok() {
+                    let _ = writer.get_ref().sync_data();
+                    if let (Some(mut meta), Ok(metadata)) = (
+                        PartMetaCheckpoint::load(destination),
+                        guarded_file_metadata(writer.get_ref()),
+                    ) {
+                        if let Some((mtime_secs, mtime_nanos)) = file_mtime_tuple(&metadata) {
+                            meta.file_len = metadata.len();
+                            meta.mtime_secs = mtime_secs;
+                            meta.mtime_nanos = mtime_nanos;
+                            let _ = meta.save(destination);
+                        }
+                    }
+                }
                 drop(writer);
                 return Err(DownloadFileError::Cancelled);
             }
@@ -2379,5 +2392,119 @@ mod promotion_mapping_tests {
         assert!(!segment_temp_part_path(&dest, 0).exists());
         assert!(!segment_temp_part_path(&dest, 100).exists());
         assert!(!segment_temp_part_path(&dest, 200).exists());
+    }
+
+    #[test]
+    fn cancelling_sequential_merge_refreshes_checkpoint_mtime_for_strict_resume() {
+        let temp = std::env::temp_dir().join(format!(
+            "insar-merge-cancel-checkpoint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let dest = temp.join("strict_non_sparse.nc");
+        let seg0 = vec![0x11_u8; 100];
+        let seg1 = vec![0x22_u8; 200];
+        let mut full = Vec::with_capacity(300);
+        full.extend_from_slice(&seg0);
+        full.extend_from_slice(&seg1);
+        let total = full.len() as u64;
+
+        let mut hasher = Sha256::new();
+        Sha256::update(&mut hasher, &full);
+        let expected_sha = format!("{:x}", hasher.finalize());
+        let checksum = ExpectedChecksum::new("sha256", &expected_sha).unwrap();
+        let url_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let segs = vec![
+            SegmentProgressEntry {
+                start: 0,
+                end: 100,
+                written: 100,
+            },
+            SegmentProgressEntry {
+                start: 100,
+                end: 300,
+                written: 200,
+            },
+        ];
+        fs::write(segment_temp_part_path(&dest, 0), &seg0).unwrap();
+        fs::write(segment_temp_part_path(&dest, 100), &seg1).unwrap();
+        let p_path = part_path(&dest);
+        fs::write(&p_path, b"").unwrap();
+        let old_mtime_secs = 1_700_000_000_u64;
+        let old_meta = PartMetaCheckpoint {
+            schema_version: 1,
+            file_len: 0,
+            mtime_secs: old_mtime_secs,
+            mtime_nanos: 0,
+            url_sha256: url_sha.to_owned(),
+            etag: Some("\"strong-etag-v1\"".to_owned()),
+            last_modified: None,
+            segmented: Some(SegmentedProgressMeta {
+                total_length: total,
+                segments: segs.clone(),
+            }),
+            expected_size: Some(total),
+            expected_checksum: Some(("sha256".to_owned(), expected_sha)),
+            part_sha256: None,
+        };
+        old_meta.save(&dest).unwrap();
+
+        // Cancel during merge after open/truncate updates `.part`'s mtime.
+        let cancel_err = merge_segment_temp_files_sequential(&dest, &segs, total, &|| true);
+        assert!(matches!(cancel_err, Err(DownloadFileError::Cancelled)));
+
+        let disk_meta = fs::metadata(&p_path).unwrap();
+        assert_eq!(disk_meta.len(), 0);
+        let refreshed = PartMetaCheckpoint::load(&dest).expect("checkpoint must stay preserved");
+        assert_eq!(refreshed.file_len, 0);
+        assert_eq!(
+            Some((refreshed.mtime_secs, refreshed.mtime_nanos)),
+            file_mtime_tuple(&disk_meta)
+        );
+        assert_ne!(
+            refreshed.mtime_secs, old_mtime_secs,
+            "checkpoint mtime must refresh to match the truncated .part file"
+        );
+        assert!(segment_temp_part_path(&dest, 0).exists());
+        assert!(segment_temp_part_path(&dest, 100).exists());
+
+        // Strict inspection must resume locally instead of discarding segments.
+        assert_eq!(
+            inspect_destination_verified(&dest, Some(total), Some(&checksum), url_sha).unwrap(),
+            FilePreparation::Resume { offset: total }
+        );
+        assert_eq!(
+            inspect_resolved_destination(
+                &dest,
+                Some(total),
+                Some(&checksum),
+                ResolvedPartContext::CurrentExecution,
+            )
+            .unwrap(),
+            FilePreparation::Resume { offset: total }
+        );
+        assert_eq!(
+            inspect_resolved_destination(
+                &dest,
+                Some(total),
+                Some(&checksum),
+                ResolvedPartContext::RecoveredAfterRestart,
+            )
+            .unwrap(),
+            FilePreparation::Resume { offset: total }
+        );
+
+        // Next uncancelled merge completes cleanly from the preserved segments.
+        merge_segment_temp_files_sequential(&dest, &segs, total, &|| false).unwrap();
+        assert_eq!(fs::read(&p_path).unwrap(), full);
+        assert!(!segment_temp_part_path(&dest, 0).exists());
+        assert!(!segment_temp_part_path(&dest, 100).exists());
+        let _ = fs::remove_dir_all(&temp);
     }
 }
