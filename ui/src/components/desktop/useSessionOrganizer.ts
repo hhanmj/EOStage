@@ -204,7 +204,13 @@ export function useSessionOrganizer({
         ]);
         if (!mounted.current) return;
         setSessions(list);
-        if (spacesV2) setWorkspaces(spacesV2.map(mapWorkspaceV2Summary));
+        if (spacesV2) {
+          setWorkspaces(
+            spacesV2
+              .filter((item) => !item.workspace.is_default)
+              .map(mapWorkspaceV2Summary)
+          );
+        }
         setLoadError(false);
       } catch {
         if (mounted.current && !quiet) setLoadError(true);
@@ -547,8 +553,31 @@ export function useSessionOrganizer({
 
   const deleteWorkspace = useCallback(
     async (workspaceId: string) => {
-      const res = await run<void>(SESSION_ORGANIZE_ERRORS.workspaceDelete, async () => {
+      const res = await run<void>(SESSION_ORGANIZE_ERRORS.workspaceDelete, async (agent) => {
+        // 先收集隶属于该工作区的全部会话（含已归档会话），归档后同步解绑避免重载刷回旧 workspace_id。
+        const affectedIds = new Set<string>(
+          sessionsRef.current
+            .filter((s) => s.workspace_id === workspaceId)
+            .map((s) => s.session_id)
+        );
+        try {
+          const allSessions = await agent.sessionsList({ includeArchived: true });
+          for (const session of allSessions) {
+            if (session.workspace_id === workspaceId) {
+              affectedIds.add(session.session_id);
+            }
+          }
+        } catch {
+          // 回退到当前内存快照
+        }
         await workspaceV2Archive(workspaceId, true);
+        if (affectedIds.size > 0) {
+          await Promise.all(
+            [...affectedIds].map((sessionId) =>
+              agent.sessionsMove(sessionId, null).catch(() => null)
+            )
+          );
+        }
       });
       if (!res.ok) return false;
       setWorkspaces((prev) => prev.filter((w) => w.workspace_id !== workspaceId));

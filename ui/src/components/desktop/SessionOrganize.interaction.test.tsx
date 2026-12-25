@@ -9,13 +9,24 @@ import {
   registerTestDesktopShellBridge,
   type DesktopShellBridge,
 } from "../../lib/desktopShellBridge";
+import { clearWorkspaceComputeCache, slugifyWorkspaceName } from "../../lib/workspaceComputeBridge";
 import type { AgentSessionSummary, AgentWorkspace } from "../../lib/generated/v3-contracts";
+import type {
+  WorkspaceCreatePayload,
+  WorkspaceDataMountView,
+  WorkspaceDetailView,
+  WorkspaceMountUpsertPayload,
+  WorkspaceRecord,
+  WorkspaceSummaryView,
+  WorkspaceUpdatePayload,
+} from "../../shell/api/workspaceComputeTypes";
 import { SidebarSessionTree } from "./SidebarSessionTree";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 
 test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
+  clearWorkspaceComputeCache();
   try {
     window.localStorage.clear();
   } catch {
@@ -28,13 +39,78 @@ function at(minutesAgo: number): string {
   return new Date(NOW.getTime() - minutesAgo * 60_000).toISOString();
 }
 
-/** 内存版后端：语义与 agent_sessions_* / agent_workspaces_* 一致 */
+/** 内存版后端：语义与 agent_sessions_* / workspace_v2_* 一致 */
 function fakeBackend(initial: AgentSessionSummary[], initialWorkspaces: AgentWorkspace[] = []) {
   let sessions = initial.map((s) => ({ ...s }));
-  let workspaces = initialWorkspaces.map((w) => ({ ...w }));
   let seq = 0;
   const calls: string[] = [];
   const stamp = () => new Date(NOW.getTime() + ++seq * 1000).toISOString();
+
+  const defaultRecord: WorkspaceRecord = {
+    workspace_id: "workspace-default",
+    name: "Default Workspace",
+    slug: "default-workspace",
+    root_dir: "D:\\workspaces\\default",
+    scratch_root: "D:\\workspaces\\default\\.eostage\\scratch",
+    default_target_id: "local",
+    manifest_sha256: null,
+    is_default: true,
+    archived: false,
+    created_at: at(1000),
+    updated_at: at(1000),
+  };
+
+  let v2Workspaces: WorkspaceRecord[] = [
+    defaultRecord,
+    ...initialWorkspaces.map((w) => ({
+      workspace_id: w.workspace_id,
+      name: w.name,
+      slug: slugifyWorkspaceName(w.name),
+      root_dir: w.folder ?? null,
+      scratch_root: w.folder ? `${w.folder}\\.eostage\\scratch` : "",
+      default_target_id: "local",
+      manifest_sha256: null,
+      is_default: false,
+      archived: false,
+      created_at: w.created_at,
+      updated_at: w.created_at,
+    })),
+  ];
+  const v2Mounts = new Map<string, WorkspaceDataMountView[]>();
+
+  const toAgentWorkspace = (rec: WorkspaceRecord): AgentWorkspace => ({
+    workspace_id: rec.workspace_id,
+    name: rec.name,
+    folder: rec.root_dir ?? (rec.scratch_root || null),
+    created_at: rec.created_at,
+  });
+
+  const toSummary = (rec: WorkspaceRecord): WorkspaceSummaryView => {
+    const mounts = v2Mounts.get(rec.workspace_id) ?? [];
+    return {
+      workspace: { ...rec },
+      mount_count: mounts.length,
+      ro_mount_count: mounts.filter((m) => m.zone === "R").length,
+      has_spatial_context: false,
+      manifest_in_sync: true,
+      active: rec.is_default,
+    };
+  };
+
+  const toDetail = (rec: WorkspaceRecord): WorkspaceDetailView => {
+    const mounts = v2Mounts.get(rec.workspace_id) ?? [];
+    return {
+      workspace: { ...rec },
+      mounts: mounts.map((m) => ({ ...m, mount: { ...m.mount } })),
+      spatial_context: null,
+      detected_python_envs: [],
+      conda_env: null,
+      manifest_path: rec.root_dir ? `${rec.root_dir}\\.eostage\\workspace.toml` : null,
+      manifest_synced: true,
+      active: rec.is_default,
+    };
+  };
+
   const find = (id: string) => {
     const found = sessions.find((s) => s.session_id === id);
     if (!found) throw new Error("not found");
@@ -93,24 +169,127 @@ function fakeBackend(initial: AgentSessionSummary[], initialWorkspaces: AgentWor
       calls.push(`export:${id}:${format}:${directory}`);
       return `${directory}\\${id}.${format === "json" ? "json" : "md"}`;
     },
-    workspacesList: async () => workspaces.map((w) => ({ ...w })),
+    workspacesList: async () =>
+      v2Workspaces.filter((w) => !w.is_default && !w.archived).map(toAgentWorkspace),
     workspacesCreate: async (name: string, folder?: string | null) => {
-      const created: AgentWorkspace = { workspace_id: `ws-${++seq}`, name, folder: folder ?? null, created_at: stamp() };
-      workspaces.push(created);
+      const now = stamp();
+      const rec: WorkspaceRecord = {
+        workspace_id: `ws-${++seq}`,
+        name,
+        slug: slugifyWorkspaceName(name),
+        root_dir: folder ?? null,
+        scratch_root: folder ? `${folder}\\.eostage\\scratch` : "",
+        default_target_id: "local",
+        manifest_sha256: null,
+        is_default: false,
+        archived: false,
+        created_at: now,
+        updated_at: now,
+      };
+      v2Workspaces.push(rec);
       calls.push(`ws-create:${name}`);
-      return { ...created };
+      return toAgentWorkspace(rec);
     },
     workspacesUpdate: async (id: string, change: { name?: string; folder?: string | null }) => {
-      const ws = workspaces.find((w) => w.workspace_id === id)!;
-      if (change.name !== undefined) ws.name = change.name;
-      if (change.folder !== undefined) ws.folder = change.folder;
+      const ws = v2Workspaces.find((w) => w.workspace_id === id);
+      if (!ws) throw new Error(`workspace not found: ${id}`);
+      if (change.name !== undefined) {
+        ws.name = change.name;
+        ws.slug = slugifyWorkspaceName(change.name);
+      }
+      if (change.folder !== undefined) {
+        ws.root_dir = change.folder;
+        ws.scratch_root = change.folder ? `${change.folder}\\.eostage\\scratch` : "";
+      }
+      ws.updated_at = stamp();
       calls.push(`ws-update:${id}:${JSON.stringify(change)}`);
-      return { ...ws };
+      return toAgentWorkspace(ws);
     },
     workspacesDelete: async (id: string) => {
       calls.push(`ws-delete:${id}`);
-      workspaces = workspaces.filter((w) => w.workspace_id !== id);
+      v2Workspaces = v2Workspaces.filter((w) => w.workspace_id !== id);
       sessions = sessions.map((s) => (s.workspace_id === id ? { ...s, workspace_id: null } : s));
+    },
+    workspaceV2List: async (includeArchived = false): Promise<WorkspaceSummaryView[]> =>
+      v2Workspaces.filter((w) => includeArchived || !w.archived).map(toSummary),
+    workspaceV2PickDirectory: async (_title?: string | null, defaultPath?: string | null): Promise<string | null> => {
+      calls.push("ws-pick-dir");
+      return defaultPath ?? "D:\\workspaces\\picked";
+    },
+    workspaceV2Create: async (payload: WorkspaceCreatePayload): Promise<WorkspaceDetailView> => {
+      const now = stamp();
+      const rootDir = payload.root_dir.trim();
+      const rec: WorkspaceRecord = {
+        workspace_id: `ws-${++seq}`,
+        name: payload.name.trim(),
+        slug: slugifyWorkspaceName(payload.name),
+        root_dir: rootDir,
+        scratch_root: payload.scratch_root?.trim() || `${rootDir}\\.eostage\\scratch`,
+        default_target_id: payload.default_target_id ?? "local",
+        manifest_sha256: null,
+        is_default: false,
+        archived: false,
+        created_at: now,
+        updated_at: now,
+      };
+      v2Workspaces.push(rec);
+      calls.push(`ws-create:${rec.name}`);
+      return toDetail(rec);
+    },
+    workspaceV2Update: async (payload: WorkspaceUpdatePayload): Promise<WorkspaceDetailView> => {
+      const ws = v2Workspaces.find((w) => w.workspace_id === payload.workspace_id);
+      if (!ws) throw new Error(`workspace not found: ${payload.workspace_id}`);
+      if (payload.name !== undefined && payload.name !== null) {
+        ws.name = payload.name.trim();
+        ws.slug = slugifyWorkspaceName(ws.name);
+      }
+      if (payload.default_target_id !== undefined && payload.default_target_id !== null) {
+        ws.default_target_id = payload.default_target_id;
+      }
+      ws.updated_at = stamp();
+      calls.push(`ws-update:${payload.workspace_id}:${JSON.stringify(payload)}`);
+      return toDetail(ws);
+    },
+    workspaceV2Archive: async (id: string, archived = true): Promise<WorkspaceRecord> => {
+      const ws = v2Workspaces.find((w) => w.workspace_id === id);
+      if (!ws) throw new Error(`workspace not found: ${id}`);
+      if (ws.is_default && archived) {
+        throw new Error("cannot archive default workspace");
+      }
+      ws.archived = archived;
+      ws.updated_at = stamp();
+      // 真实后端 workspace_v2_archive 不会顺带清空会话的 workspace_id，留给前端同步解绑验证。
+      calls.push(`ws-archive:${id}:${archived}`);
+      return { ...ws };
+    },
+    workspaceV2MountUpsert: async (payload: WorkspaceMountUpsertPayload): Promise<WorkspaceDataMountView> => {
+      const ws = v2Workspaces.find((w) => w.workspace_id === payload.workspace_id);
+      if (!ws) throw new Error(`workspace not found: ${payload.workspace_id}`);
+      const now = stamp();
+      const mode = payload.access_mode ?? "read_only_mount";
+      const view: WorkspaceDataMountView = {
+        mount: {
+          mount_id: `mnt-${++seq}`,
+          workspace_id: payload.workspace_id,
+          alias: payload.alias.trim(),
+          uri: payload.uri_or_path.trim(),
+          access_mode: mode,
+          media_hint: payload.media_hint ?? null,
+          note: payload.note ?? "",
+          created_at: now,
+          updated_at: now,
+        },
+        resolved_local_path: payload.uri_or_path.trim(),
+        exists_on_disk: true,
+        zone: mode === "scratch_root" ? "W" : "R",
+      };
+      const existing = v2Mounts.get(payload.workspace_id) ?? [];
+      v2Mounts.set(
+        payload.workspace_id,
+        [...existing.filter((m) => m.mount.alias !== view.mount.alias), view]
+      );
+      calls.push(`ws-mount-upsert:${payload.workspace_id}:${view.mount.alias}`);
+      return view;
     },
   };
 
@@ -123,7 +302,11 @@ function fakeBackend(initial: AgentSessionSummary[], initialWorkspaces: AgentWor
     },
   } as unknown as DesktopShellBridge;
   registerTestDesktopShellBridge(bridge);
-  return { calls, sessions: () => sessions, workspaces: () => workspaces };
+  return {
+    calls,
+    sessions: () => sessions,
+    workspaces: () => v2Workspaces.filter((w) => !w.is_default && !w.archived).map(toAgentWorkspace),
+  };
 }
 
 function seed(): AgentSessionSummary[] {
@@ -307,8 +490,26 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
       assert.equal(view.container.querySelector('[data-workspace="ws-a"]') === null, true);
       assert.ok(unfiledTitles(view.container).includes("九寨沟 NISAR"), "expectation at line 308");
     });
-    assert.ok(backend.calls.includes("ws-delete:ws-a"), "expectation at line 310");
+    assert.ok(backend.calls.includes("ws-archive:ws-a:true"), "expectation at line 310");
+    assert.ok(backend.calls.includes("move:s-old:null"), "deleteWorkspace persists session detach via sessionsMove");
+    assert.equal(backend.sessions().find((s) => s.session_id === "s-old")?.workspace_id, null);
     assert.ok(view.getByText("最近对话"), "no workspaces left: label returns to 最近对话");
+
+    // 确认 agent:workspace-sync 重载后会话仍为未归入状态，菜单不再残留「移出工作区」
+    const sOldTrigger = within(row(view.container, "s-old")).getByRole("button", { name: "会话操作" });
+    fireEvent.click(sOldTrigger);
+    const sessionMenu = await waitFor(() => document.querySelector('[role="menu"]') as HTMLElement);
+    assert.equal(
+      within(sessionMenu).queryByRole("menuitem", { name: "移出工作区" }),
+      null,
+      "detached session menu must not show stale 移出工作区"
+    );
+    assert.equal(
+      within(sessionMenu).queryByRole("menuitem", { name: "移到工作区" }),
+      null,
+      "no remaining workspaces and session detached: 移到工作区 submenu hidden"
+    );
+    fireEvent.keyDown(sessionMenu, { key: "Escape" });
   });
 
   await suite.test("6. 导出：选文件夹后提示文件名", async () => {
@@ -568,5 +769,82 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
     fireEvent.click(view.getByTestId("sidebar-session-filter-btn"));
     fireEvent.click(await waitFor(() => view.getByRole("menuitemradio", { name: "按项目" })));
     await waitFor(() => assert.ok(view.getByTestId("sidebar-projects-section")));
+  });
+
+  await suite.test("V2 生命周期回归：默认工作区不显示在侧栏项目列表，归档工作区同步解绑含已归档在内的全部会话", async () => {
+    cleanup();
+    // 1. 仅存在内置默认工作区（is_default: true）时，侧栏不渲染 Default Workspace 且保留「最近对话」
+    fakeBackend(seed(), []);
+    const defaultOnly = renderSidebar().view;
+    await waitFor(() => assert.equal(unfiledTitles(defaultOnly.container).length, 3));
+    assert.equal(
+      defaultOnly.container.querySelector('[data-workspace="workspace-default"]'),
+      null,
+      "default workspace must be filtered out of sidebar project list"
+    );
+    assert.equal(defaultOnly.queryByText("Default Workspace"), null);
+    assert.ok(defaultOnly.getByText("最近对话"));
+    assert.equal(defaultOnly.queryByText("未归入工作区"), null);
+
+    // 2. 删除含活跃会话 + 已归档会话的自定义工作区后，两类会话均通过 sessionsMove(id, null) 持久解绑，
+    //    且在触发 agent:workspace-sync 重载后不再回填旧 workspace_id。
+    cleanup();
+    const mixedSessions: AgentSessionSummary[] = [
+      ...seed().map((s) => (s.session_id === "s-mid" ? { ...s, workspace_id: "ws-del" } : s)),
+      {
+        session_id: "s-archived-in-ws",
+        title: "归档历史课题",
+        created_at: at(200),
+        updated_at: at(180),
+        run_ids: [],
+        archived_at: at(90),
+        workspace_id: "ws-del",
+      },
+    ];
+    const backend = fakeBackend(mixedSessions, [
+      { workspace_id: "ws-del", name: "龙门山专题", folder: "D:\\insar\\lms", created_at: at(150) },
+      { workspace_id: "ws-keep", name: "鲜水河专题", folder: "D:\\insar\\xsh", created_at: at(140) },
+    ]);
+    const { view } = renderSidebar();
+    await waitFor(() => {
+      const group = view.container.querySelector('[data-workspace="ws-del"]') as HTMLElement | null;
+      assert.ok(group?.querySelector('[data-session-row="s-mid"]'));
+    });
+
+    const delGroup = view.container.querySelector('[data-workspace="ws-del"]') as HTMLElement;
+    await openMenuAndPick(within(delGroup).getByRole("button", { name: "工作区操作" }), "删除工作区");
+    const dialog = await view.findByRole("alertdialog", { name: "删除这个工作区？" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
+
+    await waitFor(() => {
+      assert.equal(view.container.querySelector('[data-workspace="ws-del"]'), null);
+      assert.ok(unfiledTitles(view.container).includes("茂县 Sentinel-1"));
+    });
+
+    assert.ok(backend.calls.includes("ws-archive:ws-del:true"));
+    assert.ok(backend.calls.includes("move:s-mid:null"));
+    assert.ok(backend.calls.includes("move:s-archived-in-ws:null"));
+    assert.equal(backend.sessions().find((s) => s.session_id === "s-mid")?.workspace_id, null);
+    assert.equal(backend.sessions().find((s) => s.session_id === "s-archived-in-ws")?.workspace_id, null);
+
+    // 手动再派发一次 agent:workspace-sync 验证重载后不会复活旧 workspace_id
+    window.dispatchEvent(new Event("agent:workspace-sync"));
+    await waitFor(() => assert.ok(unfiledTitles(view.container).includes("茂县 Sentinel-1")));
+
+    // 保留另一个工作区 ws-keep 时，打开 s-mid 的「移到工作区」子菜单应仅有「鲜水河专题」，无「移出工作区」
+    fireEvent.click(within(row(view.container, "s-mid")).getByRole("button", { name: "会话操作" }));
+    const rootMenu = await waitFor(() => document.querySelector('[role="menu"]') as HTMLElement);
+    fireEvent.click(within(rootMenu).getByRole("menuitem", { name: "移到工作区" }));
+    const subMenu = await waitFor(() => {
+      const menus = document.querySelectorAll('[role="menu"]');
+      assert.ok(menus.length >= 2, "move submenu should open");
+      return menus[menus.length - 1] as HTMLElement;
+    });
+    assert.ok(within(subMenu).getByRole("menuitem", { name: "鲜水河专题" }));
+    assert.equal(
+      within(subMenu).queryByRole("menuitem", { name: "移出工作区" }),
+      null,
+      "detached session must not retain stale 移出工作区 item after workspace-sync reload"
+    );
   });
 });
