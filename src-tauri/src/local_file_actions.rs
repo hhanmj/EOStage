@@ -477,6 +477,118 @@ pub fn sanitize_linux_path_arg(path: &Path) -> Result<String, String> {
     Ok(raw.into_owned())
 }
 
+const APPIMAGE_SCRUB_REMOVE_KEYS: &[&str] = &[
+    "GTK_PATH",
+    "GTK_EXE_PREFIX",
+    "GTK_DATA_PREFIX",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "GIO_EXTRA_MODULES",
+    "GSETTINGS_SCHEMA_DIR",
+    "QT_PLUGIN_PATH",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PERLLIB",
+];
+
+/// Environment mutations to apply before spawning a host Linux desktop tool so
+/// AppImage-bundled libraries/plugins never leak into host binaries.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LinuxAppImageEnvScrub {
+    pub remove_keys: Vec<String>,
+    pub set_vars: Vec<(String, String)>,
+}
+
+fn is_under_appdir(segment: &str, appdir: &str) -> bool {
+    let normalized = segment.trim_end_matches('/');
+    normalized == appdir
+        || normalized
+            .strip_prefix(appdir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn strip_appdir_colon_list(value: &str, appdir: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut stripped_any = false;
+    for segment in value.split(':') {
+        if segment.is_empty() {
+            continue;
+        }
+        if is_under_appdir(segment, appdir) {
+            stripped_any = true;
+        } else {
+            kept.push(segment);
+        }
+    }
+    if !stripped_any {
+        return None;
+    }
+    Some(kept.join(":"))
+}
+
+/// Compute the AppImage environment scrub plan from an arbitrary environment map.
+/// Returns an empty no-op plan when neither `APPIMAGE` nor `APPDIR` is set.
+pub fn compute_linux_appimage_env_scrub(
+    env: &std::collections::BTreeMap<String, String>,
+) -> LinuxAppImageEnvScrub {
+    let has_appimage = env
+        .get("APPIMAGE")
+        .is_some_and(|value| !value.trim().is_empty());
+    let appdir = env
+        .get("APPDIR")
+        .map(|value| value.trim().trim_end_matches('/'))
+        .filter(|value| !value.is_empty());
+    if !has_appimage && appdir.is_none() {
+        return LinuxAppImageEnvScrub::default();
+    }
+
+    let mut plan = LinuxAppImageEnvScrub {
+        remove_keys: APPIMAGE_SCRUB_REMOVE_KEYS
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect(),
+        set_vars: Vec::new(),
+    };
+
+    if let Some(appdir_prefix) = appdir {
+        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS"] {
+            if let Some(raw) = env.get(key) {
+                if let Some(cleaned) = strip_appdir_colon_list(raw, appdir_prefix) {
+                    if cleaned.is_empty() {
+                        plan.remove_keys.push(key.to_string());
+                    } else {
+                        plan.set_vars.push((key.to_string(), cleaned));
+                    }
+                }
+            }
+        }
+    }
+
+    plan
+}
+
+/// Apply a computed AppImage environment scrub to a `Command` using the given map.
+pub fn scrub_linux_appimage_env_with_map(
+    cmd: &mut std::process::Command,
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    let plan = compute_linux_appimage_env_scrub(env);
+    for key in plan.remove_keys {
+        cmd.env_remove(key);
+    }
+    for (key, value) in plan.set_vars {
+        cmd.env(key, value);
+    }
+}
+
+/// Scrub AppImage runtime environment variables from `cmd` using the current
+/// process environment before spawning a host Linux desktop tool.
+#[allow(dead_code)]
+pub(crate) fn scrub_linux_appimage_env(cmd: &mut std::process::Command) {
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    scrub_linux_appimage_env_with_map(cmd, &env);
+}
+
 /// Build the ordered Linux reveal strategy for a file:
 /// 1. D-Bus `org.freedesktop.FileManager1.ShowItems` via `gdbus` (preferred)
 ///    or `dbus-send`, highlighting the exact file in the user's file manager.
@@ -498,6 +610,8 @@ pub fn build_linux_reveal_commands(
             vec![
                 "call".to_string(),
                 "--session".to_string(),
+                "--timeout".to_string(),
+                "5".to_string(),
                 "--dest".to_string(),
                 "org.freedesktop.FileManager1".to_string(),
                 "--object-path".to_string(),
@@ -553,6 +667,7 @@ pub(crate) fn spawn_linux_detached(
     current_dir: Option<&Path>,
 ) -> Result<(), String> {
     let mut cmd = std::process::Command::new(program);
+    scrub_linux_appimage_env(&mut cmd);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -560,9 +675,31 @@ pub(crate) fn spawn_linux_detached(
     if let Some(dir) = current_dir {
         cmd.current_dir(dir);
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|error| format!("failed to launch {program}: {error}"))
+    let child = cmd
+        .spawn()
+        .map_err(|error| format!("failed to launch {program}: {error}"))?;
+    let child_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let reaper_slot = std::sync::Arc::clone(&child_slot);
+    if std::thread::Builder::new()
+        .name("linux-child-reaper".to_string())
+        .spawn(move || {
+            if let Ok(mut guard) = reaper_slot.lock() {
+                if let Some(mut c) = guard.take() {
+                    drop(guard);
+                    let _ = c.wait();
+                }
+            }
+        })
+        .is_err()
+    {
+        if let Ok(mut guard) = child_slot.lock() {
+            if let Some(mut c) = guard.take() {
+                drop(guard);
+                let _ = c.wait();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Hand an existing local file to the operating system's default app without
@@ -654,11 +791,9 @@ pub fn reveal_local_file(path: &Path) -> Result<(), String> {
             if program == "xdg-open" {
                 return spawn_linux_detached(&program, &args, None);
             }
-            match std::process::Command::new(&program)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
+            let mut cmd = std::process::Command::new(&program);
+            scrub_linux_appimage_env(&mut cmd);
+            match cmd.args(&args).stdin(std::process::Stdio::null()).output() {
                 Ok(out) if out.status.success() => return Ok(()),
                 Ok(out) => {
                     last_err = Some(format!(
@@ -1026,6 +1161,10 @@ mod tests {
         assert_eq!(gdbus_plan[0].0, "gdbus");
         assert!(gdbus_plan[0]
             .1
+            .windows(2)
+            .any(|pair| pair[0] == "--timeout" && pair[1] == "5"));
+        assert!(gdbus_plan[0]
+            .1
             .contains(&"org.freedesktop.FileManager1.ShowItems".to_string()));
         assert!(gdbus_plan[0]
             .1
@@ -1057,5 +1196,134 @@ mod tests {
         assert!(sanitize_linux_path_arg(Path::new("-rf")).is_err());
         assert!(sanitize_linux_path_arg(Path::new("relative/path.tif")).is_err());
         assert!(sanitize_linux_path_arg(Path::new("/tmp/a\nb.tif")).is_err());
+    }
+
+    #[test]
+    fn linux_appimage_env_scrub_passes_through_outside_appimage() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("LD_LIBRARY_PATH".to_string(), "/opt/host/lib".to_string());
+        env.insert("GTK_PATH".to_string(), "/usr/lib/gtk-3.0".to_string());
+        env.insert(
+            "XDG_DATA_DIRS".to_string(),
+            "/usr/local/share:/usr/share".to_string(),
+        );
+
+        let plan = compute_linux_appimage_env_scrub(&env);
+        assert!(plan.remove_keys.is_empty());
+        assert!(plan.set_vars.is_empty());
+
+        // Empty/whitespace APPIMAGE & APPDIR also pass through untouched.
+        env.insert("APPIMAGE".to_string(), "   ".to_string());
+        env.insert("APPDIR".to_string(), "".to_string());
+        let plan_empty = compute_linux_appimage_env_scrub(&env);
+        assert!(plan_empty.remove_keys.is_empty());
+        assert!(plan_empty.set_vars.is_empty());
+
+        let mut cmd = std::process::Command::new("xdg-open");
+        scrub_linux_appimage_env_with_map(&mut cmd, &env);
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn linux_appimage_env_scrub_strips_appdir_segments_and_runtime_vars() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "APPIMAGE".to_string(),
+            "/home/alice/EOStage.AppImage".to_string(),
+        );
+        env.insert("APPDIR".to_string(), "/tmp/.mount_EOStag123/".to_string());
+        env.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            "/tmp/.mount_EOStag123/usr/lib:/opt/custom/lib:/tmp/.mount_EOStag123_other/lib:/tmp/.mount_EOStag123"
+                .to_string(),
+        );
+        env.insert(
+            "XDG_DATA_DIRS".to_string(),
+            "/tmp/.mount_EOStag123/usr/share:/usr/local/share:/usr/share".to_string(),
+        );
+
+        let plan = compute_linux_appimage_env_scrub(&env);
+        for key in APPIMAGE_SCRUB_REMOVE_KEYS {
+            assert!(
+                plan.remove_keys.iter().any(|k| k == key),
+                "missing removal for {key}"
+            );
+        }
+        assert!(!plan.remove_keys.iter().any(|k| k == "LD_LIBRARY_PATH"));
+        assert_eq!(
+            plan.set_vars,
+            vec![
+                (
+                    "LD_LIBRARY_PATH".to_string(),
+                    "/opt/custom/lib:/tmp/.mount_EOStag123_other/lib".to_string()
+                ),
+                (
+                    "XDG_DATA_DIRS".to_string(),
+                    "/usr/local/share:/usr/share".to_string()
+                ),
+            ]
+        );
+
+        let mut cmd = std::process::Command::new("xdg-open");
+        scrub_linux_appimage_env_with_map(&mut cmd, &env);
+        let applied: std::collections::BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in APPIMAGE_SCRUB_REMOVE_KEYS {
+            assert_eq!(applied.get(*key), Some(&None), "expected {key} removed");
+        }
+        assert_eq!(
+            applied.get("LD_LIBRARY_PATH"),
+            Some(&Some(
+                "/opt/custom/lib:/tmp/.mount_EOStag123_other/lib".to_string()
+            ))
+        );
+        assert_eq!(
+            applied.get("XDG_DATA_DIRS"),
+            Some(&Some("/usr/local/share:/usr/share".to_string()))
+        );
+    }
+
+    #[test]
+    fn linux_appimage_env_scrub_removes_ld_library_path_when_empty_after_stripping() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("APPDIR".to_string(), "/tmp/.mount_EOStagXYZ".to_string());
+        env.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            "/tmp/.mount_EOStagXYZ/usr/lib:/tmp/.mount_EOStagXYZ/usr/lib/x86_64-linux-gnu"
+                .to_string(),
+        );
+        env.insert(
+            "XDG_DATA_DIRS".to_string(),
+            "/tmp/.mount_EOStagXYZ/usr/share".to_string(),
+        );
+
+        let plan = compute_linux_appimage_env_scrub(&env);
+        assert!(plan.remove_keys.iter().any(|k| k == "LD_LIBRARY_PATH"));
+        assert!(plan.remove_keys.iter().any(|k| k == "XDG_DATA_DIRS"));
+        assert!(plan.set_vars.is_empty());
+    }
+
+    #[test]
+    fn linux_appimage_env_scrub_handles_appimage_without_appdir() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "APPIMAGE".to_string(),
+            "/home/alice/EOStage.AppImage".to_string(),
+        );
+        env.insert("LD_LIBRARY_PATH".to_string(), "/usr/local/lib".to_string());
+
+        let plan = compute_linux_appimage_env_scrub(&env);
+        for key in APPIMAGE_SCRUB_REMOVE_KEYS {
+            assert!(plan.remove_keys.iter().any(|k| k == key));
+        }
+        assert!(!plan.remove_keys.iter().any(|k| k == "LD_LIBRARY_PATH"));
+        assert!(plan.set_vars.is_empty());
     }
 }

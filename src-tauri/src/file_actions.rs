@@ -2316,13 +2316,6 @@ pub fn select_linux_terminal_command(
 ) -> Result<LinuxCommandSpec, String> {
     let dir_arg = crate::local_file_actions::sanitize_linux_path_arg(dir)?;
     let cwd = Some(dir.to_path_buf());
-    if has_tool("x-terminal-emulator") {
-        return Ok(LinuxCommandSpec {
-            program: "x-terminal-emulator".to_string(),
-            args: Vec::new(),
-            current_dir: cwd,
-        });
-    }
     if has_tool("gnome-terminal") {
         return Ok(LinuxCommandSpec {
             program: "gnome-terminal".to_string(),
@@ -2365,6 +2358,13 @@ pub fn select_linux_terminal_command(
             current_dir: cwd,
         });
     }
+    if has_tool("x-terminal-emulator") {
+        return Ok(LinuxCommandSpec {
+            program: "x-terminal-emulator".to_string(),
+            args: Vec::new(),
+            current_dir: cwd,
+        });
+    }
     if has_tool("xterm") {
         return Ok(LinuxCommandSpec {
             program: "xterm".to_string(),
@@ -2378,8 +2378,8 @@ pub fn select_linux_terminal_command(
     )
 }
 
-/// Select a Linux desktop trash command (`gio trash`, `kioclient5`, `kioclient`,
-/// or `trash-put`) without invoking a shell.
+/// Select a Linux desktop trash command (`gio trash`, `kioclient6`, `kioclient5`,
+/// `kioclient`, or `trash-put`) without invoking a shell.
 pub fn select_linux_trash_command(
     path: &Path,
     has_tool: impl Fn(&str) -> bool,
@@ -2392,19 +2392,20 @@ pub fn select_linux_trash_command(
             current_dir: None,
         });
     }
-    if has_tool("kioclient5") {
-        return Ok(LinuxCommandSpec {
-            program: "kioclient5".to_string(),
-            args: vec!["move".to_string(), path_arg, "trash:/".to_string()],
-            current_dir: None,
-        });
-    }
-    if has_tool("kioclient") {
-        return Ok(LinuxCommandSpec {
-            program: "kioclient".to_string(),
-            args: vec!["move".to_string(), path_arg, "trash:/".to_string()],
-            current_dir: None,
-        });
+    for kio in ["kioclient6", "kioclient5", "kioclient"] {
+        if has_tool(kio) {
+            return Ok(LinuxCommandSpec {
+                program: kio.to_string(),
+                args: vec![
+                    "--noninteractive".to_string(),
+                    "move".to_string(),
+                    "--".to_string(),
+                    path_arg,
+                    "trash:/".to_string(),
+                ],
+                current_dir: None,
+            });
+        }
     }
     if has_tool("trash-put") {
         return Ok(LinuxCommandSpec {
@@ -2414,7 +2415,7 @@ pub fn select_linux_trash_command(
         });
     }
     Err(
-        "V3_LINUX_TRASH_TOOL_MISSING: install gio (glib2), kioclient5, or trash-cli to move files to trash"
+        "V3_LINUX_TRASH_TOOL_MISSING: install gio (glib2), kioclient6/kioclient5, or trash-cli to move files to trash"
             .to_string(),
     )
 }
@@ -2424,7 +2425,9 @@ pub fn move_local_path_to_trash(path: &Path) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let spec = select_linux_trash_command(path, crate::local_file_actions::linux_tool_in_path)?;
-        let output = std::process::Command::new(&spec.program)
+        let mut cmd = std::process::Command::new(&spec.program);
+        crate::local_file_actions::scrub_linux_appimage_env(&mut cmd);
+        let output = cmd
             .args(&spec.args)
             .stdin(std::process::Stdio::null())
             .output()
@@ -2450,30 +2453,36 @@ pub fn move_local_path_to_trash(path: &Path) -> Result<(), String> {
 fn write_linux_clipboard(spec: &LinuxCommandSpec, payload: &[u8]) -> Result<(), String> {
     // stdout/stderr MUST be Stdio::null() so xclip/wl-copy background clipboard
     // daemons never hold pipes open and block child.wait().
-    let mut child = std::process::Command::new(&spec.program)
+    let mut cmd = std::process::Command::new(&spec.program);
+    crate::local_file_actions::scrub_linux_appimage_env(&mut cmd);
+    let mut child = cmd
         .args(&spec.args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|error| format!("failed to launch {}: {error}", spec.program))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload)
-            .map_err(|error| format!("failed to write to {} stdin: {error}", spec.program))?;
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        let res = stdin.write_all(payload);
+        drop(stdin);
+        res
+    } else {
+        Ok(())
+    };
+    // Always reap child before surfacing write errors so an early EPIPE never
+    // leaves a <defunct> zombie process behind.
     let status = child
         .wait()
         .map_err(|error| format!("failed to wait for {}: {error}", spec.program))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
+    if !status.success() {
+        return Err(format!(
             "{} failed to update clipboard (exit {:?})",
             spec.program,
             status.code()
-        ))
+        ));
     }
+    write_res.map_err(|error| format!("failed to write to {} stdin: {error}", spec.program))?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -3016,7 +3025,6 @@ mod tests {
     fn linux_terminal_command_selection_covers_all_supported_emulators() {
         let dir = Path::new("/home/alice/work; $(id)");
         let cases: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &[]),
             (
                 "gnome-terminal",
                 &["--working-directory", "/home/alice/work; $(id)"],
@@ -3032,6 +3040,7 @@ mod tests {
             ),
             ("kitty", &["--directory", "/home/alice/work; $(id)"]),
             ("wezterm", &["start", "--cwd", "/home/alice/work; $(id)"]),
+            ("x-terminal-emulator", &[]),
             ("xterm", &[]),
         ];
         for &(tool, expected_args) in cases {
@@ -3046,6 +3055,30 @@ mod tests {
             );
             assert_eq!(spec.current_dir.as_deref(), Some(dir));
         }
+        // Explicit working-directory-aware emulators take precedence over x-terminal-emulator,
+        // and x-terminal-emulator takes precedence over xterm.
+        let prefer_explicit = select_linux_terminal_command(dir, |cand| {
+            matches!(cand, "x-terminal-emulator" | "gnome-terminal" | "xterm")
+        })
+        .unwrap();
+        assert_eq!(prefer_explicit.program, "gnome-terminal");
+        assert_eq!(
+            prefer_explicit.args,
+            vec!["--working-directory", "/home/alice/work; $(id)"]
+        );
+
+        let prefer_wezterm = select_linux_terminal_command(dir, |cand| {
+            matches!(cand, "x-terminal-emulator" | "wezterm" | "xterm")
+        })
+        .unwrap();
+        assert_eq!(prefer_wezterm.program, "wezterm");
+
+        let prefer_x_term_over_xterm = select_linux_terminal_command(dir, |cand| {
+            matches!(cand, "x-terminal-emulator" | "xterm")
+        })
+        .unwrap();
+        assert_eq!(prefer_x_term_over_xterm.program, "x-terminal-emulator");
+
         let err = select_linux_terminal_command(dir, |_| false).unwrap_err();
         assert!(err.starts_with("V3_LINUX_TERMINAL_NOT_FOUND"));
         assert!(select_linux_terminal_command(Path::new("relative/dir"), |_| true).is_err());
@@ -3054,23 +3087,36 @@ mod tests {
     #[test]
     fn linux_trash_command_selection_prefers_gio_then_kioclient_then_trash_put() {
         let target = Path::new("/home/alice/exports/-weird-name.csv");
-        let gio =
-            select_linux_trash_command(target, |t| matches!(t, "gio" | "kioclient5")).unwrap();
+        let gio = select_linux_trash_command(target, |t| {
+            matches!(t, "gio" | "kioclient6" | "kioclient5")
+        })
+        .unwrap();
         assert_eq!(gio.program, "gio");
         assert_eq!(
             gio.args,
             vec!["trash", "--", "/home/alice/exports/-weird-name.csv"]
         );
 
+        let expected_kio_args = vec![
+            "--noninteractive",
+            "move",
+            "--",
+            "/home/alice/exports/-weird-name.csv",
+            "trash:/",
+        ];
+
+        let kio6 = select_linux_trash_command(target, |t| matches!(t, "kioclient6" | "kioclient5"))
+            .unwrap();
+        assert_eq!(kio6.program, "kioclient6");
+        assert_eq!(kio6.args, expected_kio_args);
+
         let kio5 = select_linux_trash_command(target, |t| t == "kioclient5").unwrap();
         assert_eq!(kio5.program, "kioclient5");
-        assert_eq!(
-            kio5.args,
-            vec!["move", "/home/alice/exports/-weird-name.csv", "trash:/"]
-        );
+        assert_eq!(kio5.args, expected_kio_args);
 
         let kio = select_linux_trash_command(target, |t| t == "kioclient").unwrap();
         assert_eq!(kio.program, "kioclient");
+        assert_eq!(kio.args, expected_kio_args);
 
         let tp = select_linux_trash_command(target, |t| t == "trash-put").unwrap();
         assert_eq!(tp.program, "trash-put");
