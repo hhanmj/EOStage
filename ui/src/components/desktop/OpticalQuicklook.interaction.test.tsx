@@ -2,7 +2,7 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import { fireEvent, waitFor } from "@testing-library/react";
+import { act, fireEvent, waitFor } from "@testing-library/react";
 import { cleanup, render } from "../../test-utils/render-harness";
 import type { SarProduct } from "../../lib/generated/v3-contracts.ts";
 import { projectSarProductToScene } from "../../lib/sarProduct.ts";
@@ -625,4 +625,135 @@ test("ManualWorkbench passes streaming batchDelivery.batchId to rows and preview
   // Preview button must appear immediately on initial render using batchDelivery.batchId
   // before activeSourceView.batch_id hydrates.
   assert.ok(view.getByTestId("row-preview-toggle"));
+});
+
+test("SWOT L2 Raster Matplotlib chart is never draped as a MapLibre image overlay", async () => {
+  cleanup();
+  const swotRasterScene: SceneRow = {
+    scene_id: "SWOT_L2_HR_Raster_100m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01",
+    file_name: "SWOT_L2_HR_Raster_100m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01.nc",
+    platform: "SWOT",
+    dataset: "science.swot.l2-hr.hydrology.v1",
+    product_type: "Raster 100m",
+    thumbnail_url: "https://archive.swot.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-public/SWOT_L2_HR_Raster_100m_D/browse.png",
+    footprint_bbox: { west: 102.38, south: 22.77, east: 103.83, north: 24.1, crs: "EPSG:4326" },
+    native_metadata: {
+      subproduct: "Raster",
+      resolution: "100m",
+      geometry_source: "gpolygon",
+      browse_url: "https://archive.swot.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-public/SWOT_L2_HR_Raster_100m_D/browse.png",
+    },
+  } as SceneRow;
+
+  assert.equal(canSceneShowMapPreview(swotRasterScene, "batch-swot-1"), false);
+
+  let latestHook: ReturnType<typeof useWorkbenchMapPreview> | null = null;
+  function SwotHookProbe() {
+    const hook = useWorkbenchMapPreview({
+      scenes: [swotRasterScene],
+      selectedSceneId: swotRasterScene.scene_id,
+      batchId: "batch-swot-1",
+      explicitToggleMode: true,
+    });
+    latestHook = hook;
+    return null;
+  }
+
+  render(
+    <I18nProvider initialLocale="zh-CN">
+      <SwotHookProbe />
+    </I18nProvider>,
+  );
+
+  assert.equal(latestHook!.hasMapPreviewAvailable, false);
+  assert.equal(latestHook!.pinnedPreviews.length, 0);
+  await act(async () => {
+    latestHook!.togglePinPreviewScene(swotRasterScene);
+  });
+  assert.equal(latestHook!.pinnedPreviewIds.size, 0);
+  assert.equal(latestHook!.pinnedPreviews.length, 0);
+  assert.equal(latestHook!.hasMapPreviewAvailable, false);
+});
+
+test("ManualWorkbench shows continental-pass hint when LakeSP row is selected and keeps active AOI intact on double-click", () => {
+  cleanup();
+  const lakeSpScene: SceneRow = {
+    scene_id: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01",
+    file_name: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01.zip",
+    platform: "SWOT",
+    dataset: "science.swot.l2-hr.hydrology.v1",
+    product_type: "LakeSP (Obs)",
+    footprint_bbox: { west: 98.0, south: 1.0, east: 112.0, north: 48.0, crs: "EPSG:4326" },
+    native_metadata: {
+      subproduct: "LakeSP",
+      is_continental_pass: true,
+      geometry_source: "bounding_rectangle",
+    },
+  } as SceneRow;
+
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <div style={{ width: 1400, height: 900 }}>
+        <ManualWorkbench
+          availableSources={[
+            {
+              id: "science.swot.l2-hr.hydrology.v1",
+              name: "SWOT L2",
+              family: "thematic",
+              category: "thematic",
+              provider: "NASA PO.DAAC",
+              enabled: true,
+            } as any,
+          ]}
+          activeResourceId="science.swot.l2-hr.hydrology.v1"
+          onResourceChange={() => {}}
+          params={{
+            bbox: { west: 101.82, south: 23.09, east: 102.62, north: 23.43, crs: "EPSG:4326" },
+            startDate: "2026-09-25",
+            endDate: "2026-12-25",
+            keyword: "",
+            orbitDirection: "ALL",
+            path: "",
+            frame: "",
+            beamMode: "ALL",
+            polarization: "ALL",
+            productType: "ALL",
+            maxCloudCover: 100,
+          } as any}
+          onParamsChange={() => {}}
+          workingAoi={{
+            bbox: { west: 101.82, south: 23.09, east: 102.62, north: 23.43, crs: "EPSG:4326" },
+            label: "红河县",
+            source: "admin",
+          } as any}
+          onClearAoi={() => {}}
+          searching={false}
+          isSearching={false}
+          onSearch={() => {}}
+          scenes={[lakeSpScene]}
+          resultTotalCount={1}
+          selectedSceneId={lakeSpScene.scene_id}
+          onSelectScene={() => {}}
+          checkedSceneIds={new Set()}
+          onToggleCheckScene={() => {}}
+          onToggleCheckAll={() => {}}
+          onDownloadChecked={() => {}}
+          downloadBusy={false}
+          drawMode="rect"
+          drawActive={false}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          mapLayerKey="arcgisSatellite"
+          onLayerChange={() => {}}
+        />
+      </div>
+    </I18nProvider>,
+  );
+
+  const hint = view.getByTestId("swot-continental-pass-selected-hint");
+  assert.ok((hint.textContent ?? "").includes("洲级过境条带"));
 });

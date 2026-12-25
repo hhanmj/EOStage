@@ -345,11 +345,15 @@ function syncSceneCollection(
     2.2,
     1.8,
   ];
+  const outlineDashedId = `${layerId}-outline-dashed`;
+  const nonContinentalFilter = ["!", ["boolean", ["get", "isContinentalPass"], false]];
+  const continentalFilter = ["boolean", ["get", "isContinentalPass"], false];
   if (!map.getLayer(outlineId)) {
     map.addLayer({
       id: outlineId,
       type: "line",
       source: sourceId,
+      filter: nonContinentalFilter as never,
       layout: { visibility: vis },
       paint: {
         "line-color": colorExpr as never,
@@ -361,6 +365,37 @@ function syncSceneCollection(
     map.setLayoutProperty(outlineId, "visibility", vis);
     map.setPaintProperty(outlineId, "line-width", lineWidthExpr as never);
     map.setPaintProperty(outlineId, "line-opacity", lineOpacityExpr as never);
+  }
+  const dashedLineWidthExpr = [
+    "case",
+    ["any", isHoveredExpr, isSelectedExpr],
+    2.4,
+    1.6,
+  ];
+  const dashedLineOpacityExpr = [
+    "case",
+    ["any", isHoveredExpr, isSelectedExpr],
+    0.72 * sceneScale,
+    0.48 * sceneScale,
+  ];
+  if (!map.getLayer(outlineDashedId)) {
+    map.addLayer({
+      id: outlineDashedId,
+      type: "line",
+      source: sourceId,
+      filter: continentalFilter as never,
+      layout: { visibility: vis },
+      paint: {
+        "line-color": colorExpr as never,
+        "line-width": dashedLineWidthExpr as never,
+        "line-opacity": dashedLineOpacityExpr as never,
+        "line-dasharray": [5, 4] as never,
+      },
+    });
+  } else {
+    map.setLayoutProperty(outlineDashedId, "visibility", vis);
+    map.setPaintProperty(outlineDashedId, "line-width", dashedLineWidthExpr as never);
+    map.setPaintProperty(outlineDashedId, "line-opacity", dashedLineOpacityExpr as never);
   }
 }
 
@@ -400,11 +435,15 @@ function syncSelectedSceneCollection(
     map.setLayoutProperty(layerId, "visibility", vis);
     map.setPaintProperty(layerId, "fill-opacity", selectedFillOpacity as never);
   }
+  const outlineDashedId = `${layerId}-outline-dashed`;
+  const nonContinentalFilter = ["!", ["boolean", ["get", "isContinentalPass"], false]];
+  const continentalFilter = ["boolean", ["get", "isContinentalPass"], false];
   if (!map.getLayer(haloId)) {
     map.addLayer({
       id: haloId,
       type: "line",
       source: sourceId,
+      filter: nonContinentalFilter as never,
       layout: { visibility: vis },
       paint: { "line-color": "#ffffff", "line-width": 9, "line-opacity": 0.92 * sceneScale },
     });
@@ -417,6 +456,7 @@ function syncSelectedSceneCollection(
       id: outlineId,
       type: "line",
       source: sourceId,
+      filter: nonContinentalFilter as never,
       layout: { visibility: vis },
       paint: {
         "line-color": colorExpr as never,
@@ -427,6 +467,24 @@ function syncSelectedSceneCollection(
   } else {
     map.setLayoutProperty(outlineId, "visibility", vis);
     map.setPaintProperty(outlineId, "line-opacity", sceneScale);
+  }
+  if (!map.getLayer(outlineDashedId)) {
+    map.addLayer({
+      id: outlineDashedId,
+      type: "line",
+      source: sourceId,
+      filter: continentalFilter as never,
+      layout: { visibility: vis },
+      paint: {
+        "line-color": colorExpr as never,
+        "line-width": 2.4,
+        "line-opacity": 0.72 * sceneScale,
+        "line-dasharray": [5, 4] as never,
+      },
+    });
+  } else {
+    map.setLayoutProperty(outlineDashedId, "visibility", vis);
+    map.setPaintProperty(outlineDashedId, "line-opacity", 0.72 * sceneScale);
   }
 }
 
@@ -761,9 +819,11 @@ function ensureAoiOnTop(map: MapLibreMap): void {
     "globe-aoi-fill-outline",
     "globe-hovered-halo",
     "globe-scene-fill-outline",
+    "globe-scene-fill-outline-dashed",
     "globe-selected-fill",
     "globe-selected-halo",
     "globe-selected-fill-outline",
+    "globe-selected-fill-outline-dashed",
     AOI_FILL_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
@@ -1570,6 +1630,13 @@ export function WorkbenchGlobeMap({
         const feature = layersRef.current.scenes.features.find(
           (f) => (f.properties as Record<string, unknown> | undefined)?.sceneId === sceneId,
         );
+        const isContinentalPass =
+          (feature?.properties as Record<string, unknown> | undefined)?.isContinentalPass === true;
+        const hasActiveAoi = layersRef.current.aoi.features.length > 0;
+        if (isContinentalPass && hasActiveAoi) {
+          onSceneDoubleClickRef.current?.(sceneId);
+          return;
+        }
         const propBbox = (feature?.properties as Record<string, unknown> | undefined)?.bbox as
           | [number, number, number, number]
           | null

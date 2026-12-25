@@ -295,9 +295,10 @@ export function DataSourceCatalogModal({
         }
       });
     }
-    window.setTimeout(() => {
+    const focusTimer = window.setTimeout(() => {
       searchInputRef.current?.focus();
     }, 50);
+    return () => window.clearTimeout(focusTimer);
   }, [isOpen, activeResourceId, lockedToGee]);
 
   useEffect(() => {
