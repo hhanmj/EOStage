@@ -2610,6 +2610,120 @@ test("cancelling vertex edit via Escape or Cancel without dragging preserves AOI
   assert.equal(polygonDrawCalls, 0, "untouched Cancel must not invoke onPolygonDraw");
 });
 
+test("cancelling a dirty vertex edit on Feature or FeatureCollection restores the original non-rectangular ring", async () => {
+  const originalRing: [number, number][] = [
+    [110.0, 30.0],
+    [112.0, 30.2],
+    [111.5, 31.6],
+    [110.3, 31.1],
+    [110.0, 30.0],
+  ];
+  const polyBbox: Bbox = { west: 110.0, south: 30.0, east: 112.0, north: 31.6, crs: "EPSG:4326" };
+  const cases: Array<{ name: string; cancelVia: "escape" | "button"; wrap: (ring: [number, number][]) => Json }> = [
+    {
+      name: "Feature",
+      cancelVia: "escape",
+      wrap: (ring) => ({
+        type: "Feature",
+        properties: {},
+        geometry: { type: "Polygon", coordinates: [ring] },
+      }),
+    },
+    {
+      name: "FeatureCollection",
+      cancelVia: "button",
+      wrap: (ring) => ({
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: {},
+            geometry: { type: "Polygon", coordinates: [ring] },
+          },
+        ],
+      }),
+    },
+  ];
+
+  for (const tc of cases) {
+    const globe = fakeRuntime();
+    const polygonDraws: [number, number][][] = [];
+    function WrappedEditHarness() {
+      const [currentGeom, setCurrentGeom] = useState<Json>(tc.wrap(originalRing));
+      return (
+        <div style={{ width: 900, height: 600 }}>
+          <WorkbenchMap
+            mapWorkspaceId="manual"
+            bbox={polyBbox}
+            aoiBbox={polyBbox}
+            aoiGeometry={currentGeom}
+            scenes={[]}
+            layerKey="cartoLight"
+            tiandituToken=""
+            drawMode="polygon"
+            drawActive={false}
+            onLayerChange={() => {}}
+            onDrawModeChange={() => {}}
+            onDrawActiveChange={() => {}}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={(ring) => {
+              polygonDraws.push(ring);
+              setCurrentGeom(tc.wrap(ring));
+            }}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globe.runtime}
+            globeImageLoader={fakeImageLoader}
+          />
+        </div>
+      );
+    }
+
+    const view = render(<WrappedEditHarness />);
+    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), `${tc.name}: AOI layer must mount`));
+
+    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+    fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("aoi-vertex-edit-bar"), `${tc.name}: edit bar must open`);
+      const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
+      assert.ok(features.some((f: any) => f.properties?.kind === "vertex"), `${tc.name}: vertex handles must render`);
+    });
+
+    globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+      if (opts?.layers?.includes("aoi-vertices")) {
+        return [{ properties: { kind: "vertex", index: 1 } }];
+      }
+      return [];
+    };
+
+    act(() => {
+      globe.emit("mousedown", { point: { x: 112.0, y: 30.2 }, preventDefault() {} });
+      globe.emit("mousemove", { point: { x: 113.0, y: 29.5 } });
+      globe.emit("mouseup", { point: { x: 113.0, y: 29.5 } });
+    });
+
+    await waitFor(() => assert.equal(polygonDraws.length, 1, `${tc.name}: drag must emit modified ring`));
+
+    if (tc.cancelVia === "escape") {
+      fireEvent.keyDown(window, { key: "Escape" });
+    } else {
+      fireEvent.click(view.getByTestId("aoi-vertex-edit-cancel-btn"));
+    }
+
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null, `${tc.name}: edit bar must close`);
+      assert.equal(polygonDraws.length, 2, `${tc.name}: cancel must restore original ring`);
+    });
+    assert.deepEqual(
+      polygonDraws[1],
+      originalRing,
+      `${tc.name}: cancel must restore original non-rectangular ring, not its bounding box`,
+    );
+    view.unmount();
+  }
+});
+
 test("double-clicking a stacked scene footprint focuses camera and closes activeStackScenes popover", async () => {
   const globe = fakeRuntime();
   const stackedBbox = { west: 112.0, south: 31.0, east: 114.5, north: 33.2, crs: "EPSG:4326" };

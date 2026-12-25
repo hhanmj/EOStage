@@ -174,23 +174,42 @@ function isGlobeStatusUiEqual(prev: GlobeMapStatus | null, next: GlobeMapStatus)
   return true;
 }
 
-function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
-  if (!geometry || typeof geometry !== "object") return false;
+function extractEditableSingleRingAoi(geometry: Json | null | undefined): [number, number][] | null {
+  if (!geometry || typeof geometry !== "object") return null;
   const obj = geometry as Record<string, unknown>;
-  if (obj.type === "Feature") return isEditableSingleRingAoiGeometry(obj.geometry as Json | null);
+  if (obj.type === "Feature") return extractEditableSingleRingAoi(obj.geometry as Json | null);
   if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
-    return isEditableSingleRingAoiGeometry(obj.features[0] as Json | null);
+    return extractEditableSingleRingAoi(obj.features[0] as Json | null);
   }
   if (obj.type !== "Polygon" || !Array.isArray(obj.coordinates) || obj.coordinates.length !== 1) {
-    return false;
+    return null;
   }
   const ring = obj.coordinates[0];
-  if (!Array.isArray(ring) || ring.length < 4) return false;
+  if (!Array.isArray(ring) || ring.length < 4) return null;
   const unwrapped = unwrapDatelineGeometry({
     type: "Polygon",
     coordinates: obj.coordinates as number[][][],
   });
-  return unwrapped.type === "Polygon" && Array.isArray(unwrapped.coordinates) && unwrapped.coordinates.length === 1;
+  if (
+    unwrapped.type !== "Polygon" ||
+    !Array.isArray(unwrapped.coordinates) ||
+    unwrapped.coordinates.length !== 1
+  ) {
+    return null;
+  }
+  const parsed: [number, number][] = [];
+  for (const pt of ring as unknown[]) {
+    if (!Array.isArray(pt) || pt.length < 2) return null;
+    const x = Number(pt[0]);
+    const y = Number(pt[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    parsed.push([x, y]);
+  }
+  return parsed;
+}
+
+function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
+  return extractEditableSingleRingAoi(geometry) !== null;
 }
 import { TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
@@ -2695,15 +2714,9 @@ function WorkbenchMapComponent({
     if (!canEditAoi) setEditingVertices(false);
   }, [canEditAoi]);
   const captureCurrentEditableRing = useCallback((): [number, number][] | null => {
-    const geom = aoiGeometry as Record<string, unknown> | null | undefined;
-    if (geom && geom.type === "Polygon" && Array.isArray(geom.coordinates) && Array.isArray(geom.coordinates[0])) {
-      const ring = (geom.coordinates[0] as unknown[]).map((pt) => {
-        const pair = pt as number[];
-        return [Number(pair[0]), Number(pair[1])] as [number, number];
-      });
-      if (ring.length >= 4 && ring.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) {
-        return ring;
-      }
+    const extracted = extractEditableSingleRingAoi(aoiGeometry);
+    if (extracted) {
+      return extracted;
     }
     if (isValidBbox(aoiBbox)) {
       return [
