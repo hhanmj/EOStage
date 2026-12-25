@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, release/v0.1]
   pull_request:
+  schedule:
+    # Daily off-peak full Windows workspace nextest sweep (02:00 CST / 18:00 UTC).
+    - cron: "0 18 * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,11 +14,12 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'schedule' }}
 
 jobs:
   changes:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
@@ -53,17 +57,18 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] || continue
             case "$file" in
-              docs/fixtures/*|ui/public/skills/*)
+              docs/fixtures/*|ui/public/skills/*|ui/package-lock.json|ui/src/lib/generated/*)
                 DOCS_ONLY=false
                 RUST_NEEDED=true
                 continue
                 ;;
               ui/*)
                 DOCS_ONLY=false
-                # The distribution license audit reads the npm lockfile. Rust
-                # sources/tests also embed or assert a few TypeScript files.
-                if [ "$file" = "ui/package-lock.json" ] || \
-                   git grep -F -q -e "$file" -- crates src-tauri scripts contracts tests; then
+                # Rust sources/tests embed or assert a few specific UI files
+                # (e.g. adminBoundaries.ts, sarSourceCapabilities.ts). Only
+                # trigger Rust CI when the path is actually referenced in
+                # crates/ or src-tauri/, not by checks or comments in scripts/.
+                if git grep -F -q -e "$file" -- crates src-tauri; then
                   RUST_NEEDED=true
                 fi
                 ;;
@@ -89,6 +94,7 @@ jobs:
 
   hygiene-and-frontend:
     needs: changes
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
     steps:
@@ -185,7 +191,105 @@ jobs:
     needs: changes
     # Keep the established docs-only convention: GitHub treats an if-skipped
     # pull-request job as a successful required check, without allocating a VM.
-    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_needed == 'true'
+    # Run the full workspace test suite on ubuntu-latest for fast PR feedback
+    # (~5-8 min); Windows MSVC compile/lint safety runs in parallel below and
+    # full Windows workspace nextest runs post-merge and nightly.
+    if: github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_needed == 'true'
+    runs-on: ubuntu-latest
+    env:
+      HDF5_PLUGIN_PRELOAD: "::"
+      HDF5_USE_FILE_LOCKING: "FALSE"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri and native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libglib2.0-dev \
+            libdbus-1-dev \
+            libssl-dev \
+            libxdo-dev
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-rust-ci"
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain*') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD HDF5_USE_FILE_LOCKING"
+          cache-on-failure: true
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.14.1"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build Tauri frontend bundle
+        working-directory: ui
+        run: npm ci && npm run build:tauri
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Rust Clippy
+        run: |
+          . scripts/initialize_linux_native_build.sh
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run Rust workspace tests in isolated processes (optional native GIS tests remain ignored without runtime/gis)
+        run: |
+          . scripts/initialize_linux_native_build.sh
+          cargo nextest run --profile ci --locked --workspace --no-fail-fast
+
+      - name: Run Rust documentation tests
+        run: |
+          . scripts/initialize_linux_native_build.sh
+          cargo test --locked --workspace --doc
+
+      - name: Build GeoAgent replay harness
+        run: |
+          . scripts/initialize_linux_native_build.sh
+          cargo build --locked -p insar-agent --bin eval_replay
+
+      - name: Run GeoAgent replay evaluation suite
+        run: |
+          . scripts/initialize_linux_native_build.sh
+          python3 scripts/run_evals.py --mode replay
+
+      - name: Fetch Windows target crate manifests for offline license audit
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+
+      - name: Audit distribution dependency licenses
+        run: python3 scripts/audit_tauri_host_licenses.py --mode distribution
+
+  windows-compile-check:
+    needs: changes
+    if: github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_needed == 'true'
     runs-on: windows-latest
     env:
       HDF5_PLUGIN_PRELOAD: "::"
@@ -225,14 +329,63 @@ jobs:
         working-directory: ui
         run: npm ci && npm run build:tauri
 
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-
-      - name: Check Rust Clippy
+      - name: Check Rust Clippy (Windows MSVC)
         shell: powershell
         run: |
           . .\scripts\initialize_windows_native_build.ps1
           cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run fast targeted Windows tests
+        shell: powershell
+        run: |
+          . .\scripts\initialize_windows_native_build.ps1
+          cargo test --locked -p eostage-desktop --lib -- local_file_actions compute_local proxy windows event_target_guard
+
+  windows-full-tests:
+    # Full Windows nextest runs post-merge, nightly, and on manual dispatch -
+    # never on pull requests, so PR feedback stays fast (~5-8 min).
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/v0.1'))
+    runs-on: windows-latest
+    env:
+      HDF5_PLUGIN_PRELOAD: "::"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-rust-ci"
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain*') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD"
+          cache-on-failure: true
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'schedule' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install reviewed CMake
+        run: python -m pip install --disable-pip-version-check cmake==3.31.6
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.14.1"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build Tauri frontend bundle
+        working-directory: ui
+        run: npm ci && npm run build:tauri
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -248,18 +401,3 @@ jobs:
         run: |
           . .\scripts\initialize_windows_native_build.ps1
           cargo test --locked --workspace --doc
-
-      - name: Build GeoAgent replay harness
-        shell: powershell
-        run: |
-          . .\scripts\initialize_windows_native_build.ps1
-          cargo build --locked -p insar-agent --bin eval_replay
-
-      - name: Run GeoAgent replay evaluation suite
-        shell: powershell
-        run: |
-          . .\scripts\initialize_windows_native_build.ps1
-          python scripts/run_evals.py --mode replay
-
-      - name: Audit distribution dependency licenses
-        run: python scripts/audit_tauri_host_licenses.py --mode distribution
