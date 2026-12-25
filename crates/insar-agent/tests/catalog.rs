@@ -387,13 +387,14 @@ fn runtime_tool_boundaries_are_declared_and_consistent() {
         "open_geodata_query",
         "web_search",
         "web_fetch",
+        "geo_compute",
     ] {
         assert!(
             runtime_ids.contains(expected),
             "{expected} must declare boundaries"
         );
     }
-    assert_eq!(runtime_ids.len(), 27);
+    assert_eq!(runtime_ids.len(), 28);
     for tool in &catalog.runtime_tools {
         assert!(
             !tool.capability_boundaries.not_supported.is_empty(),

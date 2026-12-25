@@ -1,0 +1,960 @@
+//! Controlled local scientific compute (`geo_compute`) contracts, security
+//! validators, truncation receipt parity, numeric health summaries, and
+//! host-owned append-only lineage hashing.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use zip::ZipArchive;
+
+use crate::compute_target::EnvFingerprint;
+
+pub const DEFAULT_GEO_COMPUTE_TIMEOUT_SEC: u64 = 300;
+pub const MIN_GEO_COMPUTE_TIMEOUT_SEC: u64 = 5;
+pub const MAX_GEO_COMPUTE_TIMEOUT_SEC: u64 = 1_800;
+pub const MAX_GEO_COMPUTE_ARGS: usize = 32;
+pub const MAX_GEO_COMPUTE_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_MAX_SCRATCH_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DEFAULT_MAX_SCRATCH_FILES: usize = 512;
+
+/// Hard zip-bomb bounds for inspecting archive outputs or inputs.
+pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+
+/// Kill switch environment variable to disable `geo_compute` registration.
+pub const DISABLE_GEO_COMPUTE_ENV: &str = "EOSTAGE_DISABLE_GEO_COMPUTE";
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GeoComputeError {
+    #[error("invalid geo_compute input: {0}")]
+    InvalidInput(String),
+    #[error("security guard rejected value: {0}")]
+    SecurityRejected(String),
+    #[error("archive exceeds safety limits: {0}")]
+    ArchiveLimitExceeded(String),
+    #[error("lineage verification failed: {0}")]
+    LineageCorrupt(String),
+    #[error("io error: {0}")]
+    Io(String),
+}
+
+impl From<std::io::Error> for GeoComputeError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoComputeInput {
+    pub workspace_id: String,
+    pub script_rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_name: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub input_mounts: Vec<String>,
+    #[serde(default = "default_timeout_sec")]
+    pub timeout_sec: u64,
+    #[serde(default = "default_auto_inspect")]
+    pub auto_inspect: bool,
+}
+
+fn default_timeout_sec() -> u64 {
+    DEFAULT_GEO_COMPUTE_TIMEOUT_SEC
+}
+
+fn default_auto_inspect() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoComputeStatus {
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeoComputeScriptInfo {
+    pub rel_path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeoComputeLogs {
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_log_rel_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoComputeStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p98: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoComputeHealthCheck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodata: Option<f64>,
+    pub valid_fraction: f64,
+    pub nan_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<GeoComputeStats>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoComputeQuicklook {
+    pub artifact_id: String,
+    pub png_rel_path: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox_wgs84: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoComputeArtifact {
+    pub rel_path: String,
+    pub uri: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<GeoComputeHealthCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quicklook: Option<GeoComputeQuicklook>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoComputeOutput {
+    pub run_id: String,
+    pub workspace_id: String,
+    pub target_id: String,
+    pub status: GeoComputeStatus,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub script: GeoComputeScriptInfo,
+    pub env_fingerprint: EnvFingerprint,
+    pub logs: GeoComputeLogs,
+    pub artifacts: Vec<GeoComputeArtifact>,
+    pub lineage_entry_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageInput {
+    pub alias: String,
+    pub uri: String,
+    pub access: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineageOutput {
+    pub rel_path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineageEntry {
+    pub schema_version: u32,
+    pub lineage_entry_id: String,
+    pub run_id: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub timestamp_utc: String,
+    pub target_id: String,
+    pub inputs: Vec<LineageInput>,
+    pub script: GeoComputeScriptInfo,
+    pub args: Vec<String>,
+    pub env_fingerprint: EnvFingerprint,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub outputs: Vec<LineageOutput>,
+    pub prev_entry_sha256: String,
+}
+
+/// JSON Schema describing the `geo_compute` tool input for model wire calls.
+pub fn geo_compute_tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["workspace_id", "script_rel_path"],
+        "properties": {
+            "workspace_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Target workspace identifier."
+            },
+            "script_rel_path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Relative Python path under workspace scripts/ or scratch/ (e.g. 'scripts/ndvi_diff.py'). Must not contain '..'."
+            },
+            "script_content": {
+                "type": "string",
+                "description": "Optional UTF-8 Python source. Atomically written in place to script_rel_path before execution."
+            },
+            "env_name": {
+                "type": "string",
+                "description": "Optional Conda/uv/venv environment name from detected toolchains."
+            },
+            "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "maxItems": MAX_GEO_COMPUTE_ARGS
+            },
+            "input_mounts": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Workspace DataMount aliases to inject as read-only path map into EOSTAGE_MOUNTS_JSON."
+            },
+            "timeout_sec": {
+                "type": "integer",
+                "minimum": MIN_GEO_COMPUTE_TIMEOUT_SEC,
+                "maximum": MAX_GEO_COMPUTE_TIMEOUT_SEC,
+                "default": DEFAULT_GEO_COMPUTE_TIMEOUT_SEC
+            },
+            "auto_inspect": {
+                "type": "boolean",
+                "default": true,
+                "description": "Run numeric health checks and quicklook inspection for new or modified outputs."
+            }
+        }
+    })
+}
+
+/// Validates a relative script path confined to `scripts/` or `scratch/`.
+pub fn validate_script_rel_path(rel_path: &str) -> Result<String, GeoComputeError> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(GeoComputeError::InvalidInput(
+            "script_rel_path must be 1..=512 bytes".into(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
+        return Err(GeoComputeError::InvalidInput(
+            "script_rel_path contains invalid characters or backslashes".into(),
+        ));
+    }
+    if trimmed.starts_with('/') {
+        return Err(GeoComputeError::InvalidInput(
+            "script_rel_path must be relative to the workspace root".into(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    GeoComputeError::InvalidInput("script_rel_path must be valid UTF-8".into())
+                })?;
+                if s.is_empty() {
+                    return Err(GeoComputeError::InvalidInput(
+                        "script_rel_path contains empty segment".into(),
+                    ));
+                }
+                parts.push(s);
+            }
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(GeoComputeError::SecurityRejected(
+                    "script_rel_path must not contain traversal or root components".into(),
+                ));
+            }
+        }
+    }
+    if parts.len() < 2 || !matches!(parts[0], "scripts" | "scratch") {
+        return Err(GeoComputeError::SecurityRejected(
+            "script_rel_path must reside inside scripts/ or scratch/".into(),
+        ));
+    }
+    let filename = parts[parts.len() - 1];
+    if !filename.ends_with(".py") || filename.starts_with('.') {
+        return Err(GeoComputeError::InvalidInput(
+            "script_rel_path must target a visible .py file".into(),
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Rejects GDAL virtual filesystem paths (`/vsi*`) and remote URL schemes in
+/// script arguments.
+pub fn reject_remote_or_vsi_arg(arg: &str) -> Result<(), GeoComputeError> {
+    if arg.chars().any(char::is_control) {
+        return Err(GeoComputeError::SecurityRejected(
+            "script argument contains control characters".into(),
+        ));
+    }
+    let lower = arg.trim().to_ascii_lowercase();
+    if lower.contains("/vsicurl")
+        || lower.contains("/vsis3")
+        || lower.contains("/vsigs")
+        || lower.contains("/vsiaz")
+        || lower.contains("/vsihdfs")
+        || lower.contains("/vsizip")
+        || lower.contains("/vsioss")
+        || lower.contains("/vsitar")
+        || lower.starts_with("/vsi")
+    {
+        return Err(GeoComputeError::SecurityRejected(
+            "GDAL /vsi* virtual filesystem paths are not allowed in geo_compute arguments".into(),
+        ));
+    }
+    for scheme in [
+        "http://", "https://", "ftp://", "s3://", "gs://", "az://", "file://", "ssh://",
+    ] {
+        if lower.contains(scheme) {
+            return Err(GeoComputeError::SecurityRejected(
+                "remote or file:// URLs are not allowed in geo_compute arguments; use input_mounts"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when an environment variable key must never be forwarded
+/// into or injected by a `geo_compute` subprocess.
+pub fn is_blocked_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return true;
+    }
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "EOSTAGE_",
+        "EARTHDATA_",
+        "CDSE_",
+        "GEE_",
+        "AWS_",
+        "OPENAI_",
+        "ANTHROPIC_",
+        "AZURE_",
+        "GCP_",
+        "GEMINI_",
+        "DYLD_",
+        "LD_",
+        "PYTHON",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+        "NO_PROXY",
+    ];
+    if BLOCKED_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "GOOGLE_APPLICATION_CREDENTIALS"
+            | "NETRC"
+            | "SSH_AUTH_SOCK"
+            | "GIT_ASKPASS"
+            | "TOKEN"
+            | "API_KEY"
+            | "SECRET_KEY"
+    )
+}
+
+/// Validates a complete `GeoComputeInput` before any disk write or execution.
+pub fn validate_geo_compute_input(input: &GeoComputeInput) -> Result<String, GeoComputeError> {
+    let ws = input.workspace_id.trim();
+    if ws.is_empty()
+        || ws.len() > 128
+        || ws.chars().any(char::is_control)
+        || ws.contains('/')
+        || ws.contains('\\')
+        || ws.contains("..")
+    {
+        return Err(GeoComputeError::InvalidInput(
+            "workspace_id is invalid".into(),
+        ));
+    }
+    let normalized_script = validate_script_rel_path(&input.script_rel_path)?;
+    if let Some(content) = input.script_content.as_deref() {
+        if content.len() > MAX_GEO_COMPUTE_SCRIPT_BYTES {
+            return Err(GeoComputeError::InvalidInput(
+                "script_content exceeds 2 MiB limit".into(),
+            ));
+        }
+        if content.contains('\0') {
+            return Err(GeoComputeError::SecurityRejected(
+                "script_content contains NUL byte".into(),
+            ));
+        }
+    }
+    if !(MIN_GEO_COMPUTE_TIMEOUT_SEC..=MAX_GEO_COMPUTE_TIMEOUT_SEC).contains(&input.timeout_sec) {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "timeout_sec must be within {MIN_GEO_COMPUTE_TIMEOUT_SEC}..={MAX_GEO_COMPUTE_TIMEOUT_SEC}"
+        )));
+    }
+    if input.args.len() > MAX_GEO_COMPUTE_ARGS {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "args must contain at most {MAX_GEO_COMPUTE_ARGS} entries"
+        )));
+    }
+    for arg in &input.args {
+        reject_remote_or_vsi_arg(arg)?;
+    }
+    for alias in &input.input_mounts {
+        let trimmed = alias.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(GeoComputeError::InvalidInput(format!(
+                "invalid mount alias: '{alias}'"
+            )));
+        }
+    }
+    if let Some(env_name) = input.env_name.as_deref() {
+        let trimmed = env_name.trim();
+        if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+            return Err(GeoComputeError::InvalidInput("env_name is invalid".into()));
+        }
+    }
+    Ok(normalized_script)
+}
+
+/// Validates a zip archive against zip-bomb limits (1 GiB uncompressed total,
+/// 10,000 entries max, no path traversal entries).
+pub fn inspect_zip_safety(path: &Path) -> Result<(usize, u64), GeoComputeError> {
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file).map_err(|err| {
+        GeoComputeError::ArchiveLimitExceeded(format!("invalid zip archive: {err}"))
+    })?;
+    let entry_count = archive.len();
+    if entry_count > MAX_ARCHIVE_ENTRIES {
+        return Err(GeoComputeError::ArchiveLimitExceeded(format!(
+            "archive contains {entry_count} entries, exceeding limit {MAX_ARCHIVE_ENTRIES}"
+        )));
+    }
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..entry_count {
+        let entry = archive.by_index(i).map_err(|err| {
+            GeoComputeError::ArchiveLimitExceeded(format!("zip entry error: {err}"))
+        })?;
+        let name = entry.name().map_err(|err| {
+            GeoComputeError::ArchiveLimitExceeded(format!("zip entry name error: {err}"))
+        })?;
+        if name.starts_with('/')
+            || name.starts_with('\\')
+            || name.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(GeoComputeError::SecurityRejected(
+                "archive contains unsafe path traversal entry".into(),
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+            return Err(GeoComputeError::ArchiveLimitExceeded(format!(
+                "archive uncompressed size exceeds {MAX_ARCHIVE_UNCOMPRESSED_BYTES} bytes"
+            )));
+        }
+    }
+    Ok((entry_count, total_uncompressed))
+}
+
+/// Enforces receipt parity after any output/log truncation:
+/// when `was_truncated` is `true`, existing `complete` / `stdout_complete` /
+/// `stderr_complete` booleans are forced to `false` and existing `truncated` /
+/// `stdout_truncated` / `stderr_truncated` booleans are forced to `true`.
+/// Never flips an existing `false` completeness flag back to `true`, and never
+/// invents fields that were not present in the payload.
+pub fn enforce_truncation_receipt_parity(payload: &mut Value, was_truncated: bool) {
+    if !was_truncated {
+        return;
+    }
+    if let Value::Object(map) = payload {
+        for key in ["complete", "stdout_complete", "stderr_complete"] {
+            if let Some(val) = map.get_mut(key) {
+                if val.is_boolean() {
+                    *val = Value::Bool(false);
+                }
+            }
+        }
+        for key in ["truncated", "stdout_truncated", "stderr_truncated"] {
+            if let Some(val) = map.get_mut(key) {
+                if val.is_boolean() {
+                    *val = Value::Bool(true);
+                }
+            }
+        }
+        for nested in ["logs", "output", "result"] {
+            if let Some(child) = map.get_mut(nested) {
+                enforce_truncation_receipt_parity(child, true);
+            }
+        }
+    }
+}
+
+/// Computes a scientific numeric health summary from raw samples while
+/// strictly distinguishing `0.0` (valid value) from `nodata` / `NaN` / `Inf`.
+pub fn summarize_numeric_samples(
+    samples: &[f64],
+    nodata: Option<f64>,
+    crs: Option<String>,
+    shape: Vec<usize>,
+    dtype: Option<String>,
+) -> GeoComputeHealthCheck {
+    let total = samples.len();
+    let mut nan_count = 0usize;
+    let mut valid_values: Vec<f64> = Vec::with_capacity(total);
+
+    for &v in samples {
+        if v.is_nan() {
+            nan_count += 1;
+            continue;
+        }
+        if !v.is_finite() {
+            continue;
+        }
+        let is_nodata = nodata.is_some_and(|nd| {
+            if nd.is_nan() {
+                false
+            } else {
+                (v - nd).abs() <= f64::EPSILON * nd.abs().max(1.0)
+            }
+        });
+        if is_nodata {
+            continue;
+        }
+        valid_values.push(v);
+    }
+
+    let valid_fraction = if total == 0 {
+        0.0
+    } else {
+        valid_values.len() as f64 / total as f64
+    };
+    let nan_fraction = if total == 0 {
+        0.0
+    } else {
+        nan_count as f64 / total as f64
+    };
+
+    let mut warnings = Vec::new();
+    if crs.as_deref().is_none_or(|c| c.trim().is_empty()) {
+        warnings.push("MISSING_CRS".to_owned());
+    }
+
+    let stats = if valid_values.is_empty() {
+        warnings.push("ALL_NODATA".to_owned());
+        None
+    } else {
+        valid_values.sort_by(|a, b| a.total_cmp(b));
+        let pick = |q: f64| -> f64 {
+            let idx = ((valid_values.len() - 1) as f64 * q).round() as usize;
+            valid_values[idx.min(valid_values.len() - 1)]
+        };
+        let min = valid_values[0];
+        let max = valid_values[valid_values.len() - 1];
+        if (max - min).abs() == 0.0 {
+            warnings.push("CONSTANT_ARRAY".to_owned());
+        }
+        Some(GeoComputeStats {
+            min: Some(min),
+            p2: Some(pick(0.02)),
+            p50: Some(pick(0.50)),
+            p98: Some(pick(0.98)),
+            max: Some(max),
+        })
+    };
+
+    GeoComputeHealthCheck {
+        crs,
+        shape,
+        dtype,
+        nodata,
+        valid_fraction,
+        nan_fraction,
+        stats,
+        warnings,
+    }
+}
+
+/// Computes SHA-256 hex digest of a byte slice.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Computes SHA-256 hex digest of a file streamed in fixed-size chunks.
+pub fn sha256_file(path: &Path) -> Result<String, GeoComputeError> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn read_last_lineage_line_sha256(lineage_path: &Path) -> Result<String, GeoComputeError> {
+    if !lineage_path.exists() {
+        return Ok("0".repeat(64));
+    }
+    let file = File::open(lineage_path)?;
+    let reader = BufReader::new(file);
+    let mut last_line: Option<String> = None;
+    for line in reader.lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            last_line = Some(line);
+        }
+    }
+    Ok(match last_line {
+        Some(line) => sha256_hex(line.as_bytes()),
+        None => "0".repeat(64),
+    })
+}
+
+/// Appends one canonical hash-chained lineage record to `.eostage/lineage.jsonl`
+/// in host Rust using append-only semantics and `sync_all()`.
+pub fn append_lineage_entry(
+    lineage_path: &Path,
+    mut entry: LineageEntry,
+) -> Result<LineageEntry, GeoComputeError> {
+    if let Some(parent) = lineage_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let prev = read_last_lineage_line_sha256(lineage_path)?;
+    entry.prev_entry_sha256 = prev;
+    let line = serde_json::to_string(&entry)
+        .map_err(|err| GeoComputeError::InvalidInput(format!("lineage serialize error: {err}")))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(lineage_path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(entry)
+}
+
+/// Verifies the full SHA-256 hash chain of a `lineage.jsonl` file.
+pub fn verify_lineage_chain(lineage_path: &Path) -> Result<usize, GeoComputeError> {
+    let file = File::open(lineage_path)?;
+    let reader = BufReader::new(file);
+    let mut expected_prev = "0".repeat(64);
+    let mut count = 0usize;
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed: LineageEntry = serde_json::from_str(&line).map_err(|err| {
+            GeoComputeError::LineageCorrupt(format!("line {} invalid JSON: {err}", idx + 1))
+        })?;
+        if parsed.prev_entry_sha256 != expected_prev {
+            return Err(GeoComputeError::LineageCorrupt(format!(
+                "hash chain mismatch at line {}",
+                idx + 1
+            )));
+        }
+        expected_prev = sha256_hex(line.as_bytes());
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Atomically writes `run_manifest.json` inside the run directory.
+pub fn write_run_manifest(run_dir: &Path, manifest: &Value) -> Result<PathBuf, GeoComputeError> {
+    fs::create_dir_all(run_dir)?;
+    let target = run_dir.join("run_manifest.json");
+    let tmp = run_dir.join(format!(".run_manifest.json.tmp-{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|err| GeoComputeError::InvalidInput(format!("manifest serialize error: {err}")))?;
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(target)
+}
+
+/// Builds a sanitized environment map containing only non-blocked entries.
+pub fn filter_extra_env(
+    extra: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, GeoComputeError> {
+    let mut out = BTreeMap::new();
+    for (k, v) in extra {
+        if is_blocked_env_key(k) {
+            return Err(GeoComputeError::SecurityRejected(format!(
+                "environment variable '{k}' is blocked"
+            )));
+        }
+        if v.chars().any(char::is_control) {
+            return Err(GeoComputeError::SecurityRejected(format!(
+                "environment variable '{k}' contains control characters"
+            )));
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-geocompute-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validates_script_paths_args_and_env_keys() {
+        assert_eq!(
+            validate_script_rel_path("scripts/ndvi_diff.py").unwrap(),
+            "scripts/ndvi_diff.py"
+        );
+        assert_eq!(
+            validate_script_rel_path("scratch/sub/fix.py").unwrap(),
+            "scratch/sub/fix.py"
+        );
+        assert!(validate_script_rel_path("../escape.py").is_err());
+        assert!(validate_script_rel_path("scripts/../escape.py").is_err());
+        assert!(validate_script_rel_path("/abs/path.py").is_err());
+        assert!(validate_script_rel_path("data/not_allowed.py").is_err());
+        assert!(validate_script_rel_path("scripts/run.sh").is_err());
+
+        assert!(reject_remote_or_vsi_arg("--threshold").is_ok());
+        assert!(reject_remote_or_vsi_arg("/vsicurl/https://example.org/a.tif").is_err());
+        assert!(reject_remote_or_vsi_arg("/vsis3/bucket/key").is_err());
+        assert!(reject_remote_or_vsi_arg("https://example.org/a.tif").is_err());
+
+        assert!(is_blocked_env_key("EOSTAGE_SECRET"));
+        assert!(is_blocked_env_key("EARTHDATA_TOKEN"));
+        assert!(is_blocked_env_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(is_blocked_env_key("GOOGLE_APPLICATION_CREDENTIALS"));
+        assert!(is_blocked_env_key("HTTPS_PROXY"));
+        assert!(is_blocked_env_key("PYTHONPATH"));
+        assert!(!is_blocked_env_key("BAND_INDEX"));
+
+        let bad_input = GeoComputeInput {
+            workspace_id: "ws-1".into(),
+            script_rel_path: "scripts/test.py".into(),
+            script_content: None,
+            env_name: None,
+            args: vec!["/vsicurl/https://example.org/x.tif".into()],
+            input_mounts: vec![],
+            timeout_sec: 60,
+            auto_inspect: true,
+        };
+        assert!(validate_geo_compute_input(&bad_input).is_err());
+    }
+
+    #[test]
+    fn enforces_zip_bomb_entry_and_size_safety() {
+        let dir = temp_dir("zip");
+        let safe_zip = dir.join("safe.zip");
+        {
+            let file = File::create(&safe_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("ok.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"hello world").unwrap();
+            zw.finish().unwrap();
+        }
+        let (entries, size) = inspect_zip_safety(&safe_zip).unwrap();
+        assert_eq!(entries, 1);
+        assert_eq!(size, 11);
+
+        let traversal_zip = dir.join("traversal.zip");
+        {
+            let file = File::create(&traversal_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"bad").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(inspect_zip_safety(&traversal_zip).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncation_receipt_parity_never_leaves_complete_true() {
+        let mut payload = json!({
+            "complete": true,
+            "truncated": false,
+            "logs": {
+                "stdout": "truncated...",
+                "stdout_complete": true,
+                "stdout_truncated": false,
+                "complete": true,
+                "truncated": false
+            }
+        });
+        enforce_truncation_receipt_parity(&mut payload, true);
+        assert_eq!(payload["complete"], json!(false));
+        assert_eq!(payload["truncated"], json!(true));
+        assert_eq!(payload["logs"]["stdout_complete"], json!(false));
+        assert_eq!(payload["logs"]["stdout_truncated"], json!(true));
+        assert_eq!(payload["logs"]["complete"], json!(false));
+        assert_eq!(payload["logs"]["truncated"], json!(true));
+
+        // When not truncated, existing false flags must stay false.
+        let mut already_incomplete = json!({
+            "complete": false,
+            "truncated": true
+        });
+        enforce_truncation_receipt_parity(&mut already_incomplete, false);
+        assert_eq!(already_incomplete["complete"], json!(false));
+        assert_eq!(already_incomplete["truncated"], json!(true));
+    }
+
+    #[test]
+    fn numeric_health_check_distinguishes_zero_from_nodata() {
+        let zeros = [0.0, 0.0, 0.0, 0.0];
+        let health_zero = summarize_numeric_samples(
+            &zeros,
+            Some(-9999.0),
+            Some("EPSG:4326".into()),
+            vec![1, 2, 2],
+            Some("float32".into()),
+        );
+        assert_eq!(health_zero.valid_fraction, 1.0);
+        assert_eq!(health_zero.nan_fraction, 0.0);
+        assert_eq!(health_zero.warnings, vec!["CONSTANT_ARRAY".to_owned()]);
+        assert_eq!(health_zero.stats.unwrap().p50, Some(0.0));
+
+        let mixed = [-9999.0, 0.0, 1.0, f64::NAN];
+        let health_mixed =
+            summarize_numeric_samples(&mixed, Some(-9999.0), None, vec![1, 2, 2], None);
+        assert_eq!(health_mixed.valid_fraction, 0.5);
+        assert_eq!(health_mixed.nan_fraction, 0.25);
+        assert!(health_mixed.warnings.contains(&"MISSING_CRS".to_owned()));
+        assert!(!health_mixed.warnings.contains(&"ALL_NODATA".to_owned()));
+
+        let all_nd = [-9999.0, -9999.0, f64::NAN];
+        let health_nd = summarize_numeric_samples(
+            &all_nd,
+            Some(-9999.0),
+            Some("EPSG:32649".into()),
+            vec![1, 1, 3],
+            None,
+        );
+        assert_eq!(health_nd.valid_fraction, 0.0);
+        assert!(health_nd.warnings.contains(&"ALL_NODATA".to_owned()));
+    }
+
+    #[test]
+    fn lineage_hash_chain_verifies_and_detects_tampering() {
+        let dir = temp_dir("lineage");
+        let lineage_path = dir.join(".eostage").join("lineage.jsonl");
+        let sample = |id: &str, run_id: &str| LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: id.into(),
+            run_id: run_id.into(),
+            workspace_id: "ws-1".into(),
+            session_id: Some("sess-1".into()),
+            timestamp_utc: "2026-12-24T00:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![LineageInput {
+                alias: "raw".into(),
+                uri: "file:///mnt/raw".into(),
+                access: "read_only_mount".into(),
+            }],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/calc.py".into(),
+                sha256: "a".repeat(64),
+            },
+            args: vec!["--band".into(), "1".into()],
+            env_fingerprint: EnvFingerprint::default(),
+            exit_code: 0,
+            duration_ms: 42,
+            outputs: vec![],
+            prev_entry_sha256: String::new(),
+        };
+
+        let e1 = append_lineage_entry(&lineage_path, sample("lin-1", "run-1")).unwrap();
+        assert_eq!(e1.prev_entry_sha256, "0".repeat(64));
+        let e2 = append_lineage_entry(&lineage_path, sample("lin-2", "run-2")).unwrap();
+        assert_ne!(e2.prev_entry_sha256, "0".repeat(64));
+        assert_eq!(verify_lineage_chain(&lineage_path).unwrap(), 2);
+
+        // Tamper first line and verify chain detection fails closed.
+        let original = fs::read_to_string(&lineage_path).unwrap();
+        let tampered = original.replacen("run-1", "run-tampered", 1);
+        fs::write(&lineage_path, tampered).unwrap();
+        assert!(verify_lineage_chain(&lineage_path).is_err());
+
+        let manifest_path = write_run_manifest(
+            &dir.join("scratch/.runs/run-1"),
+            &json!({"run_id": "run-1"}),
+        )
+        .unwrap();
+        assert!(manifest_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

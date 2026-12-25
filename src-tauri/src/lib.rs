@@ -8,6 +8,7 @@ mod application;
 mod cli_console;
 mod commands;
 mod compat_worker;
+pub mod compute_local;
 pub mod control_plane;
 mod desktop_ui_prefs;
 mod diagnostics;

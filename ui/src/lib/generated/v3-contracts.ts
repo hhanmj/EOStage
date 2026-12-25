@@ -1651,9 +1651,20 @@ export type AgentStreamEvent = {
   payload: Record<string, unknown>;
 };
 
+export type AgentSessionLedgerMeta = {
+  session_id: string;
+  last_seq: number;
+  truncate_epoch: number;
+  server_snapshot_at_ms: number;
+  tombstoned_ids?: string[];
+  active_run_id?: string | null;
+  abort_generation?: number;
+};
+
 export type AgentStreamPage = {
   cursor: number;
   events: AgentStreamEvent[];
+  ledger?: AgentSessionLedgerMeta | null;
 };
 
 export type AgentMessageRole = "user" | "assistant";

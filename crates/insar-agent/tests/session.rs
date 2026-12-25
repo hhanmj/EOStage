@@ -19631,3 +19631,15 @@ fn nisar_card_snapshot_scales_subset_estimate_by_selected_frequency() {
         "dual-freq HH estimate ({dual_est}) must be ~2x single-freq HH estimate ({single_est})"
     );
 }
+
+#[test]
+fn stream_poll_includes_session_ledger_meta() {
+    let f = fixture("ledger-meta", vec![]);
+    let page = f.host.stream_poll(&f.session, 0).expect("stream_poll");
+    let ledger = page.ledger.expect("ledger metadata present");
+    assert_eq!(ledger.session_id, f.session);
+    assert_eq!(ledger.truncate_epoch, 0);
+    assert!(ledger.server_snapshot_at_ms > 0);
+    assert_eq!(ledger.abort_generation, 0);
+    assert_eq!(ledger.active_run_id, None);
+}

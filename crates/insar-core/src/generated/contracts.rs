@@ -7457,9 +7457,47 @@ impl AgentStreamEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct AgentSessionLedgerMeta {
+    pub session_id: String,
+    pub last_seq: u64,
+    pub truncate_epoch: u64,
+    pub server_snapshot_at_ms: u64,
+    #[serde(default)]
+    pub tombstoned_ids: Vec<String>,
+    #[serde(default)]
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub abort_generation: u64,
+}
+
+impl AgentSessionLedgerMeta {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.session_id.chars().count() < 1 {
+            return Err("session_id is too short".to_string());
+        }
+        if self.last_seq < 0 as _ {
+            return Err("last_seq must be >= 0".to_string());
+        }
+        if self.truncate_epoch < 0 as _ {
+            return Err("truncate_epoch must be >= 0".to_string());
+        }
+        if self.server_snapshot_at_ms < 0 as _ {
+            return Err("server_snapshot_at_ms must be >= 0".to_string());
+        }
+        if self.abort_generation < 0 as _ {
+            return Err("abort_generation must be >= 0".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AgentStreamPage {
     pub cursor: u64,
     pub events: Vec<AgentStreamEvent>,
+    #[serde(default)]
+    pub ledger: Option<AgentSessionLedgerMeta>,
 }
 
 impl AgentStreamPage {
@@ -7472,6 +7510,11 @@ impl AgentStreamPage {
             value
                 .validate()
                 .map_err(|error| format!("{}.{}", value_path, error))?;
+        }
+        if let Some(value) = &self.ledger {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "ledger", error))?;
         }
         Ok(())
     }

@@ -6799,6 +6799,53 @@
         }
       }
     },
+    "AgentSessionLedgerMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session_id",
+        "last_seq",
+        "truncate_epoch",
+        "server_snapshot_at_ms"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "last_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncate_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "server_snapshot_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tombstoned_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "active_run_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "abort_generation": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      }
+    },
     "AgentStreamPage": {
       "type": "object",
       "additionalProperties": false,
@@ -6816,6 +6863,11 @@
           "items": {
             "$ref": "#/$defs/AgentStreamEvent"
           }
+        },
+        "ledger": {
+          "$ref": "#/$defs/AgentSessionLedgerMeta",
+          "x-insar-nullable": true,
+          "default": null
         }
       }
     },

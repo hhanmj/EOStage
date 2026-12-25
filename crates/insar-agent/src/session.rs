@@ -358,6 +358,8 @@ pub struct StreamEvent {
 pub struct StreamPage {
     pub cursor: u64,
     pub events: Vec<StreamEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<crate::ledger::SessionLedgerMeta>,
 }
 /// An image or text/file snippet attached to a user message from the composer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1035,6 +1037,8 @@ struct Live<S> {
     session_epoch: u64,
     cancel: CancellationToken,
     cancel_flag: Arc<AtomicBool>,
+    abort_fence: Arc<crate::ledger::AbortWriteFence>,
+    turn_guard: Arc<crate::turn_guard::TurnExecutionGuard>,
     force_sealed: Arc<AtomicBool>,
     writer: SharedRunWriter,
     truncated: Arc<AtomicBool>,
@@ -2071,10 +2075,49 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
         _ => (json!([]), json!({})),
     };
     let mut schema = json!({"type": "object", "properties": props, "additionalProperties": false});
-    if required.as_array().is_some_and(|fields| !fields.is_empty()) {
-        schema["required"] = required;
-    }
+    schema["required"] = required;
+    normalize_tool_schema_required(&mut schema);
     schema
+}
+
+/// Recursively ensures every JSON Schema object node (`"type": "object"`)
+/// explicitly carries a `"required"` array (emitting `[]` when empty), so strict
+/// schema validators accept tools whose parameters are all optional.
+pub(crate) fn normalize_tool_schema_required(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            let is_object_schema = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "object");
+            if is_object_schema && !map.contains_key("required") {
+                map.insert("required".to_owned(), json!([]));
+            }
+            for key in ["properties", "$defs", "definitions"] {
+                if let Some(Value::Object(children)) = map.get_mut(key) {
+                    for child in children.values_mut() {
+                        normalize_tool_schema_required(child);
+                    }
+                }
+            }
+            if let Some(items) = map.get_mut("items") {
+                normalize_tool_schema_required(items);
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(Value::Array(variants)) = map.get_mut(key) {
+                    for variant in variants {
+                        normalize_tool_schema_required(variant);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_tool_schema_required(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Tier-0 read tools run directly; everything else is reachable only as a
@@ -5099,7 +5142,10 @@ fn geo_vector_has_unverified_dir_override(tool_id: &str, args: &Value) -> bool {
 fn is_side_effect_local_execution_tool(tool_id: &str) -> bool {
     matches!(
         tool_id,
-        "gis_external_execute" | "gis_local_process" | "reconstruct_local_s1_burst_safe"
+        "geo_compute"
+            | "gis_external_execute"
+            | "gis_local_process"
+            | "reconstruct_local_s1_burst_safe"
     )
 }
 
@@ -6302,12 +6348,59 @@ fn host_error_zh(code: &str) -> Option<&'static str> {
 /// refusal and no resend, and its replies are not marked
 /// `reasoning_off_refused` (L4 r10 P2-8: only a run that was refused and
 /// resent says the channel could not turn thinking off).
+/// Maximum number of tools expected on the model wire in a single turn.
+/// Exceeding this threshold triggers a diagnostic warning to catch accidental
+/// full-catalog leakage.
+pub(crate) const MAX_WIRE_TOOLS: usize = 64;
+
+/// Single authoritative entry point for building the model wire tool list.
+///
+/// Guarantees:
+/// - Tools with no required toolset group (core tools) are always preserved.
+/// - Toolset-gated tools (`gee`, `nisar`, `local_gis`, `mcp`) are disclosed
+///   only when their group is active.
+/// - Duplicate tool names are dropped deterministically.
+/// - Every `type: "object"` schema node is normalized to include `"required": []`
+///   when omitted.
+pub(crate) fn build_wire_tool_catalog(
+    tools: &[ToolDescription],
+    active_toolsets: &BTreeSet<String>,
+) -> Vec<ToolDescription> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(tools.len());
+    for td in tools {
+        let allowed = match tool_required_toolset(&td.name) {
+            None => true,
+            Some(group) => active_toolsets.contains(group),
+        };
+        if !allowed {
+            continue;
+        }
+        if !seen.insert(td.name.clone()) {
+            continue;
+        }
+        let mut normalized = td.clone();
+        normalize_tool_schema_required(&mut normalized.parameters);
+        out.push(normalized);
+    }
+    debug_assert!(
+        out.len() <= MAX_WIRE_TOOLS,
+        "wire tool catalog leaked {} tools (cap {})",
+        out.len(),
+        MAX_WIRE_TOOLS
+    );
+    out
+}
+
 fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
     if tool_id.starts_with("gee_") {
         Some("gee")
     } else if tool_id.starts_with("nisar_") {
         Some("nisar")
-    } else if tool_id.starts_with("gis_") || tool_id.starts_with("geo_vector_") {
+    } else if tool_id == "geo_compute"
+        || tool_id.starts_with("gis_")
+        || tool_id.starts_with("geo_vector_")
+    {
         Some("local_gis")
     } else if tool_id.starts_with("mcp__") {
         Some("mcp")
@@ -6380,6 +6473,9 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
         "提取道路",
         "提取树冠",
         "矢量提取",
+        "geo_compute",
+        "脚本计算",
+        "波段计算",
         "geo_vector",
         "vectorize",
         "polygonize",
@@ -6526,14 +6622,7 @@ impl Model for RecordingModel<'_> {
             // largest-context call never busts the KV prefix cache.
             let disclosed_tools: Vec<ToolDescription> = {
                 let active = lock(self.active_toolsets);
-                tools
-                    .iter()
-                    .filter(|td| match tool_required_toolset(&td.name) {
-                        None => true,
-                        Some(group) => active.contains(group),
-                    })
-                    .cloned()
-                    .collect()
+                build_wire_tool_catalog(tools, &active)
             };
             let effective_tools: &[ToolDescription] = &disclosed_tools;
             self.archive(self.model.request_body(messages, effective_tools))?;
@@ -12397,6 +12486,21 @@ where
         if epoch_guard.is_some_and(|(_, truncated)| truncated.load(Ordering::Acquire)) {
             return Ok(0);
         }
+        // Abort write fence: block delayed non-terminal streaming flushes
+        // once a run has been cancelled or its terminal state claimed.
+        if matches!(
+            kind,
+            "thinking" | "tool_progress" | "tool_round" | "message"
+        ) {
+            if let Some(run_id) = payload.get("run_id").and_then(Value::as_str) {
+                let fence_blocked = lock(&self.live)
+                    .get(run_id)
+                    .is_some_and(|entry| !entry.abort_fence.allow_streaming_flush());
+                if fence_blocked {
+                    return Ok(0);
+                }
+            }
+        }
         let dir = self.session_dir(session_id)?;
         let event = {
             let mut files = lock(&self.files);
@@ -12628,7 +12732,19 @@ where
 
     pub fn stream_poll(&self, session_id: &str, cursor: u64) -> Result<StreamPage, HostError> {
         let dir = self.session_dir(session_id)?;
-        let _files = lock(&self.files);
+        let snapshot_at_ms = current_now_ms() as i64;
+        let (active_run_id, abort_generation) = {
+            let live = lock(&self.live);
+            live.iter()
+                .find(|(_, run)| run.session_id == session_id)
+                .map(|(rid, run)| (Some(rid.clone()), run.abort_fence.generation()))
+                .unwrap_or((None, 0))
+        };
+        let files = lock(&self.files);
+        let (last_seq, truncate_epoch) = files
+            .get(session_id)
+            .map(|st| (st.last_seq, st.truncate_epoch))
+            .unwrap_or((0, 0));
         let mut events = Vec::new();
         for line in BufReader::new(fs::File::open(dir.join("events.jsonl"))?).lines() {
             let event: StreamEvent = serde_json::from_str(&line?)?;
@@ -12639,9 +12755,19 @@ where
                 }
             }
         }
+        let effective_last_seq = last_seq.max(events.last().map_or(cursor, |event| event.seq));
         Ok(StreamPage {
             cursor: events.last().map_or(cursor, |event| event.seq),
             events,
+            ledger: Some(crate::ledger::SessionLedgerMeta {
+                session_id: session_id.to_owned(),
+                last_seq: effective_last_seq,
+                truncate_epoch,
+                server_snapshot_at_ms: snapshot_at_ms,
+                tombstoned_ids: Vec::new(),
+                active_run_id,
+                abort_generation,
+            }),
         })
     }
 
@@ -12765,6 +12891,11 @@ where
         let run_id = self.new_id("run");
         let cancel = CancellationToken::new();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let abort_fence = Arc::new(crate::ledger::AbortWriteFence::new(0));
+        let turn_guard = Arc::new(crate::turn_guard::TurnExecutionGuard::with_defaults(
+            Arc::clone(&cancel_flag),
+            Arc::clone(&abort_fence),
+        ));
         let force_sealed = Arc::new(AtomicBool::new(false));
         let shared_writer: SharedRunWriter = Arc::new(Mutex::new(None));
         let truncated = Arc::new(AtomicBool::new(false));
@@ -12795,6 +12926,8 @@ where
                     session_epoch: run_epoch,
                     cancel: cancel.clone(),
                     cancel_flag: Arc::clone(&cancel_flag),
+                    abort_fence: Arc::clone(&abort_fence),
+                    turn_guard: Arc::clone(&turn_guard),
                     force_sealed: Arc::clone(&force_sealed),
                     writer: Arc::clone(&shared_writer),
                     truncated: Arc::clone(&truncated),
@@ -18010,7 +18143,7 @@ where
             let Some(run) = live.get_mut(run_id) else {
                 return Ok(false);
             };
-            run.cancel_flag.store(true, Ordering::Release);
+            run.turn_guard.trigger_hard_cancel();
             run.cancel.cancel();
             let parked = run.parked.take();
             let wait_ctx = if parked.is_none() {
@@ -18020,6 +18153,7 @@ where
                     run.session_epoch,
                     Arc::clone(&run.truncated),
                     Arc::clone(&run.force_sealed),
+                    Arc::clone(&run.abort_fence),
                     Arc::clone(&run.writer),
                 ))
             } else {
@@ -18084,8 +18218,15 @@ where
             }
             return Ok(true);
         }
-        if let Some((worker_done, session_id, session_epoch, truncated, force_sealed, writer)) =
-            wait_ctx
+        if let Some((
+            worker_done,
+            session_id,
+            session_epoch,
+            truncated,
+            force_sealed,
+            abort_fence,
+            writer,
+        )) = wait_ctx
         {
             let (count, cvar) = &*worker_done;
             let active = lock(count);
@@ -18114,6 +18255,7 @@ where
                     );
                     if sealed_ok {
                         force_sealed.store(true, Ordering::Release);
+                        let _ = abort_fence.claim_terminal_commit();
                         drop(writer_guard);
                         if !self.is_run_stale(&session_id, session_epoch, &truncated) {
                             self.seal_open_stream_events_for_run(
@@ -20073,5 +20215,105 @@ mod tests {
         assert_eq!(snap_same["output_dir_source"], json!("model_suggested"));
         drop(store);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_tool_schema_emits_empty_required_recursively() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "opt": { "type": "string" }
+                    }
+                },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": { "flag": { "type": "boolean" } }
+                    }
+                },
+                "choice": {
+                    "anyOf": [
+                        { "type": "object", "properties": {} },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        });
+        normalize_tool_schema_required(&mut schema);
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(schema["properties"]["nested"]["required"], json!([]));
+        assert_eq!(
+            schema["properties"]["items"]["items"]["required"],
+            json!([])
+        );
+        assert_eq!(
+            schema["properties"]["choice"]["anyOf"][0]["required"],
+            json!([])
+        );
+
+        // Existing non-empty required arrays are preserved.
+        let working_aoi_schema = input_schema("working_aoi_get");
+        assert_eq!(working_aoi_schema["required"], json!([]));
+    }
+
+    #[test]
+    fn build_wire_tool_catalog_filters_inactive_toolsets_and_keeps_core_tools() {
+        let mk = |name: &str| ToolDescription {
+            name: name.to_owned(),
+            description: "desc".to_owned(),
+            parameters: json!({"type": "object", "properties": {}}),
+        };
+        let all_tools = vec![
+            mk("service_readiness"),
+            mk("propose_plan"),
+            mk("toolset_activate"),
+            mk("gee_catalog_search"),
+            mk("nisar_subset_preflight"),
+            mk("geo_compute"),
+            mk("mcp__ext__ping"),
+            // Duplicate should be deduped.
+            mk("service_readiness"),
+        ];
+
+        // Inactive toolsets: only core tools appear; gated tools never leak onto the wire.
+        let empty = BTreeSet::new();
+        let wire_empty = build_wire_tool_catalog(&all_tools, &empty);
+        let names_empty: Vec<&str> = wire_empty.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names_empty,
+            vec!["service_readiness", "propose_plan", "toolset_activate"]
+        );
+        for td in &wire_empty {
+            assert_eq!(td.parameters["required"], json!([]));
+        }
+
+        // Activating local_gis discloses geo_compute while keeping gee/nisar/mcp gated.
+        let mut gis_active = BTreeSet::new();
+        gis_active.insert("local_gis".to_owned());
+        let wire_gis = build_wire_tool_catalog(&all_tools, &gis_active);
+        let names_gis: Vec<&str> = wire_gis.iter().map(|t| t.name.as_str()).collect();
+        assert!(names_gis.contains(&"geo_compute"));
+        assert!(!names_gis.contains(&"gee_catalog_search"));
+        assert!(!names_gis.contains(&"nisar_subset_preflight"));
+        assert!(!names_gis.contains(&"mcp__ext__ping"));
+    }
+
+    #[test]
+    fn abort_write_fence_and_turn_guard_block_late_flushes() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let fence = Arc::new(crate::ledger::AbortWriteFence::new(0));
+        let guard = crate::turn_guard::TurnExecutionGuard::with_defaults(
+            Arc::clone(&cancel_flag),
+            Arc::clone(&fence),
+        );
+        assert!(fence.allow_streaming_flush());
+        assert_eq!(fence.generation(), 0);
+        assert!(guard.trigger_hard_cancel());
+        assert!(!fence.allow_streaming_flush());
+        assert_eq!(fence.generation(), 1);
     }
 }
