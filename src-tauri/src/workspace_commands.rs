@@ -260,10 +260,77 @@ fn is_windows_system_dir_str(raw: &str) -> bool {
         .any(|prefix| trimmed == *prefix || trimmed.starts_with(&format!("{prefix}\\")))
 }
 
+fn is_windows_drive_path_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_path_key_for_comparison(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped =
+        strip_windows_verbatim_disk_prefix(&raw).unwrap_or_else(|_| raw.trim().to_owned());
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if cfg!(windows) || is_windows_drive_path_str(&normalized) {
+        normalized.make_ascii_lowercase();
+    }
+    normalized
+}
+
+fn path_key_is_same_or_descendant(candidate_key: &str, ancestor_key: &str) -> bool {
+    if ancestor_key.is_empty() {
+        return false;
+    }
+    if ancestor_key == "/" {
+        return candidate_key.starts_with('/');
+    }
+    candidate_key == ancestor_key
+        || candidate_key
+            .strip_prefix(ancestor_key)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn path_is_same_or_descendant_of(candidate: &Path, ancestor: &Path) -> bool {
+    let mut candidate_keys = vec![normalize_path_key_for_comparison(candidate)];
+    if let Ok(canon) = fs::canonicalize(candidate) {
+        let key = normalize_path_key_for_comparison(&canon);
+        if !candidate_keys.contains(&key) {
+            candidate_keys.push(key);
+        }
+    }
+    let mut ancestor_keys = vec![normalize_path_key_for_comparison(ancestor)];
+    if let Ok(canon) = fs::canonicalize(ancestor) {
+        let key = normalize_path_key_for_comparison(&canon);
+        if !ancestor_keys.contains(&key) {
+            ancestor_keys.push(key);
+        }
+    }
+    candidate_keys.iter().any(|cand| {
+        ancestor_keys
+            .iter()
+            .any(|anc| path_key_is_same_or_descendant(cand, anc))
+    })
+}
+
+fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
+    let a_key = normalize_path_key_for_comparison(a);
+    let b_key = normalize_path_key_for_comparison(b);
+    if a_key == b_key {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ac), Ok(bc)) => {
+            normalize_path_key_for_comparison(&ac) == normalize_path_key_for_comparison(&bc)
+        }
+        _ => false,
+    }
+}
+
 fn is_sensitive_credential_or_vault_dir(path: &Path, data_root: Option<&Path>) -> bool {
     if let Some(root) = data_root {
-        let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if path == root_canon || path.starts_with(&root_canon) {
+        if path_is_same_or_descendant_of(path, root) {
             return true;
         }
     }
@@ -485,7 +552,7 @@ fn validate_and_create_scaffold_dirs(root_canon: &Path) -> Result<PathBuf, Shell
         let canon = PathBuf::from(strip_windows_verbatim_disk_prefix(
             &raw_canon.to_string_lossy(),
         )?);
-        if !canon.starts_with(root_canon) {
+        if !path_is_same_or_descendant_of(&canon, root_canon) {
             return Err(ws_err(
                 "WORKSPACE_SYMLINK_REJECTED",
                 format!("scaffold path '{sub}' escapes workspace root"),
@@ -739,11 +806,146 @@ fn write_active_workspace_id_atomic(
     Ok(())
 }
 
+/// Verifies that `root_path`, `.eostage`, and `.eostage/workspace.toml`
+/// are not symlinks and remain canonically confined inside `root_path`.
+fn validate_manifest_path_confinement(root_path: &Path) -> Result<PathBuf, ShellError> {
+    let root_meta = fs::symlink_metadata(root_path).map_err(|err| {
+        ws_err(
+            "WORKSPACE_PATH_UNAVAILABLE",
+            format!("workspace root is unavailable: {err}"),
+        )
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(ws_err(
+            "WORKSPACE_SYMLINK_REJECTED",
+            "workspace root directory must not be a symlink",
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Err(ws_err(
+            "WORKSPACE_NOT_A_DIRECTORY",
+            "workspace root path is not a directory",
+        ));
+    }
+    let raw_root_canon = fs::canonicalize(root_path).map_err(|err| {
+        ws_err(
+            "WORKSPACE_PATH_UNAVAILABLE",
+            format!("failed to canonicalize workspace root: {err}"),
+        )
+    })?;
+    let root_canon = PathBuf::from(strip_windows_verbatim_disk_prefix(
+        &raw_root_canon.to_string_lossy(),
+    )?);
+
+    let dot_dir = root_path.join(".eostage");
+    if let Ok(meta) = fs::symlink_metadata(&dot_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(ws_err(
+                "WORKSPACE_SYMLINK_REJECTED",
+                ".eostage directory must not be a symlink",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(ws_err(
+                "WORKSPACE_NOT_A_DIRECTORY",
+                ".eostage path exists and is not a directory",
+            ));
+        }
+        let raw_dot_canon = fs::canonicalize(&dot_dir).map_err(|err| {
+            ws_err(
+                "WORKSPACE_IO_ERROR",
+                format!("failed to canonicalize .eostage directory: {err}"),
+            )
+        })?;
+        let dot_canon = PathBuf::from(strip_windows_verbatim_disk_prefix(
+            &raw_dot_canon.to_string_lossy(),
+        )?);
+        if !path_is_same_or_descendant_of(&dot_canon, &root_canon) {
+            return Err(ws_err(
+                "WORKSPACE_SYMLINK_REJECTED",
+                ".eostage directory escapes workspace root",
+            ));
+        }
+    }
+
+    let manifest_file = root_path.join(WORKSPACE_MANIFEST_REL_PATH);
+    if let Ok(meta) = fs::symlink_metadata(&manifest_file) {
+        if meta.file_type().is_symlink() {
+            return Err(ws_err(
+                "WORKSPACE_SYMLINK_REJECTED",
+                ".eostage/workspace.toml must not be a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(ws_err(
+                "WORKSPACE_MANIFEST_INVALID",
+                ".eostage/workspace.toml exists and is not a regular file",
+            ));
+        }
+        let raw_manifest_canon = fs::canonicalize(&manifest_file).map_err(|err| {
+            ws_err(
+                "WORKSPACE_IO_ERROR",
+                format!("failed to canonicalize .eostage/workspace.toml: {err}"),
+            )
+        })?;
+        let manifest_canon = PathBuf::from(strip_windows_verbatim_disk_prefix(
+            &raw_manifest_canon.to_string_lossy(),
+        )?);
+        if !path_is_same_or_descendant_of(&manifest_canon, &root_canon) {
+            return Err(ws_err(
+                "WORKSPACE_SYMLINK_REJECTED",
+                ".eostage/workspace.toml escapes workspace root",
+            ));
+        }
+    }
+
+    Ok(root_canon)
+}
+
+fn resolve_effective_active_workspace_id(
+    store: &TaskStore,
+    preferred_ws_id: Option<&str>,
+) -> Option<String> {
+    preferred_ws_id
+        .and_then(|id| store.get_workspace(id).ok().flatten())
+        .filter(|w| !w.archived)
+        .or_else(|| store.get_default_workspace().ok())
+        .map(|w| w.workspace_id)
+}
+
+fn should_invalidate_envelope_for_workspace(
+    store: &TaskStore,
+    preferred_ws_id: Option<&str>,
+    mutated_workspace_id: &str,
+) -> bool {
+    resolve_effective_active_workspace_id(store, preferred_ws_id).as_deref()
+        == Some(mutated_workspace_id)
+}
+
+#[cfg(test)]
+fn maybe_bump_envelope_epoch(
+    store: &TaskStore,
+    preferred_ws_id: Option<&str>,
+    mutated_workspace_id: &str,
+    bump: impl FnOnce(),
+) -> bool {
+    if should_invalidate_envelope_for_workspace(store, preferred_ws_id, mutated_workspace_id) {
+        bump();
+        true
+    } else {
+        false
+    }
+}
+
 fn check_manifest_in_sync(ws: &WorkspaceRecord) -> bool {
     let Some(ref root_dir) = ws.root_dir else {
         return true;
     };
-    match read_workspace_manifest(Path::new(root_dir)) {
+    let root_path = Path::new(root_dir);
+    if validate_manifest_path_confinement(root_path).is_err() {
+        return false;
+    }
+    match read_workspace_manifest(root_path) {
         Ok(Some((_, sha))) => ws.manifest_sha256.as_deref() == Some(sha.as_str()),
         Ok(None) => false,
         Err(_) => false,
@@ -870,24 +1072,7 @@ pub fn validate_and_sync_workspace_manifest_from_disk(
         return Ok(false);
     };
     let root_path = Path::new(root_dir);
-    let dot_dir = root_path.join(".eostage");
-    if let Ok(meta) = fs::symlink_metadata(&dot_dir) {
-        if meta.file_type().is_symlink() {
-            return Err(ws_err(
-                "WORKSPACE_SYMLINK_REJECTED",
-                ".eostage directory must not be a symlink",
-            ));
-        }
-    }
-    let manifest_file = root_path.join(WORKSPACE_MANIFEST_REL_PATH);
-    if let Ok(meta) = fs::symlink_metadata(&manifest_file) {
-        if meta.file_type().is_symlink() {
-            return Err(ws_err(
-                "WORKSPACE_SYMLINK_REJECTED",
-                ".eostage/workspace.toml must not be a symlink",
-            ));
-        }
-    }
+    let _ = validate_manifest_path_confinement(root_path)?;
     if let Some((manifest, _)) = read_workspace_manifest(root_path)
         .map_err(|err| ws_err("WORKSPACE_MANIFEST_INVALID", err.to_string()))?
     {
@@ -980,13 +1165,21 @@ pub fn create_workspace_core(
     // Fail-closed validation with ZERO disk or DB side effects before rejection.
     let root_canon =
         validate_canonical_directory_path_with_root(&payload.root_dir, "root_dir", data_root)?;
-    let custom_scratch =
-        match payload.scratch_root.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => Some(
-                validate_canonical_directory_path_with_root(raw, "scratch_root", data_root)?,
-            ),
-            _ => None,
-        };
+    let custom_scratch = match payload.scratch_root.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let scratch_canon =
+                validate_canonical_directory_path_with_root(raw, "scratch_root", data_root)?;
+            let expected_scratch = root_canon.join("scratch");
+            if !paths_equal_normalized(&scratch_canon, &expected_scratch) {
+                return Err(ws_err(
+                    "WORKSPACE_CUSTOM_SCRATCH_UNSUPPORTED",
+                    "custom scratch_root outside '<root_dir>/scratch' is not supported yet",
+                ));
+            }
+            Some(scratch_canon)
+        }
+        _ => None,
+    };
     let mut validated_mounts = Vec::with_capacity(payload.initial_mounts.len());
     for m in &payload.initial_mounts {
         let mode = match m.access_mode.as_deref() {
@@ -1013,16 +1206,8 @@ pub fn create_workspace_core(
     }
 
     // Check if an existing `.eostage/workspace.toml` already exists for non-destructive auto-import.
-    // Validate `.eostage` symlink BEFORE reading manifest.
-    let dot_dir = root_canon.join(".eostage");
-    if let Ok(meta) = fs::symlink_metadata(&dot_dir) {
-        if meta.file_type().is_symlink() {
-            return Err(ws_err(
-                "WORKSPACE_SYMLINK_REJECTED",
-                "existing .eostage path must not be a symlink",
-            ));
-        }
-    }
+    // Validate `.eostage` and `workspace.toml` confinement BEFORE reading manifest.
+    let _ = validate_manifest_path_confinement(&root_canon)?;
     let existing_manifest = read_workspace_manifest(&root_canon)
         .map_err(|err| ws_err("WORKSPACE_MANIFEST_INVALID", err.to_string()))?;
 
@@ -1177,6 +1362,7 @@ pub fn create_workspace_core(
             local.conda_env = Some(trimmed.to_owned());
         }
     }
+    let _ = validate_manifest_path_confinement(&root_canon)?;
     let sha = write_workspace_manifest_atomic(&root_canon, &manifest)
         .map_err(|err| ws_err("WORKSPACE_MANIFEST_WRITE_FAILED", err.to_string()))?;
     store
@@ -1235,6 +1421,13 @@ pub fn upsert_mount_core_with_root(
             "mount note is invalid",
         ));
     }
+    let root_dir = store
+        .get_workspace(&payload.workspace_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?
+        .and_then(|w| w.root_dir);
+    if let Some(ref root) = root_dir {
+        let _ = validate_manifest_path_confinement(Path::new(root))?;
+    }
     let now = now_iso();
     let mount = store
         .upsert_workspace_mount(&UpsertDataMountRequest {
@@ -1249,12 +1442,8 @@ pub fn upsert_mount_core_with_root(
         })
         .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
 
-    if store
-        .get_workspace(&payload.workspace_id)
-        .ok()
-        .flatten()
-        .is_some_and(|w| w.root_dir.is_some())
-    {
+    if let Some(ref root) = root_dir {
+        let _ = validate_manifest_path_confinement(Path::new(root))?;
         let _ = store.write_workspace_manifest_for_workspace(&payload.workspace_id, &now);
     }
     Ok(enrich_mount_view(mount))
@@ -1288,19 +1477,126 @@ pub fn remove_mount_core(
             ));
         }
     }
+    let root_dir = store
+        .get_workspace(workspace_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?
+        .and_then(|w| w.root_dir);
+    if let Some(ref root) = root_dir {
+        let _ = validate_manifest_path_confinement(Path::new(root))?;
+    }
     let removed = store
         .remove_workspace_mount(workspace_id, target)
         .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
-    if removed
-        && store
-            .get_workspace(workspace_id)
-            .ok()
-            .flatten()
-            .is_some_and(|w| w.root_dir.is_some())
-    {
-        let _ = store.write_workspace_manifest_for_workspace(workspace_id, &now_iso());
+    if removed {
+        if let Some(ref root) = root_dir {
+            let _ = validate_manifest_path_confinement(Path::new(root))?;
+            let _ = store.write_workspace_manifest_for_workspace(workspace_id, &now_iso());
+        }
     }
     Ok(removed)
+}
+
+/// Core testable implementation of `workspace_v2_update`.
+pub fn update_workspace_core(
+    store: &mut TaskStore,
+    data_root: Option<&Path>,
+    payload: WorkspaceUpdatePayload,
+) -> Result<WorkspaceDetailView, ShellError> {
+    let existing_ws = store
+        .get_workspace(&payload.workspace_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?
+        .ok_or_else(|| {
+            ws_err(
+                "WORKSPACE_NOT_FOUND",
+                format!("workspace '{}' not found", payload.workspace_id),
+            )
+        })?;
+    if let Some(root_dir) = existing_ws.root_dir.as_deref() {
+        let _ = validate_manifest_path_confinement(Path::new(root_dir))?;
+    }
+    let now = now_iso();
+    let conda_env_update = payload.conda_env;
+    let updated_ws = store
+        .update_workspace(&UpdateWorkspaceRequest {
+            workspace_id: payload.workspace_id.clone(),
+            name: payload.name,
+            slug: None,
+            root_dir: None,
+            scratch_root: None,
+            default_target_id: payload.default_target_id,
+            manifest_sha256: None,
+            updated_at: now.clone(),
+        })
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+    if let Some(root_dir) = updated_ws.root_dir.as_deref() {
+        let root_path = Path::new(root_dir);
+        let _ = validate_manifest_path_confinement(root_path)?;
+        let mut manifest = store
+            .export_workspace_manifest(&payload.workspace_id)
+            .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+        if let Ok(Some((existing, _))) = read_workspace_manifest(root_path) {
+            manifest.paths = existing.paths;
+            manifest.compute_local = existing.compute_local;
+            manifest.workspace.id = existing.workspace.id;
+            if let (Some(ref mut next_sp), Some(existing_sp)) =
+                (&mut manifest.spatial, existing.spatial)
+            {
+                if next_sp.aoi_geojson_rel.is_none() {
+                    next_sp.aoi_geojson_rel = existing_sp.aoi_geojson_rel;
+                }
+            }
+        }
+        if let Some(ref env_name) = conda_env_update {
+            let trimmed = env_name.trim();
+            let local = manifest.compute_local.get_or_insert_with(Default::default);
+            local.conda_env = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+        let _ = validate_manifest_path_confinement(root_path)?;
+        let sha = write_workspace_manifest_atomic(root_path, &manifest)
+            .map_err(|err| ws_err("WORKSPACE_MANIFEST_WRITE_FAILED", err.to_string()))?;
+        store
+            .update_workspace(&UpdateWorkspaceRequest {
+                workspace_id: payload.workspace_id.clone(),
+                name: None,
+                slug: None,
+                root_dir: None,
+                scratch_root: None,
+                default_target_id: None,
+                manifest_sha256: Some(Some(sha)),
+                updated_at: now,
+            })
+            .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+    }
+    build_detail_view(store, data_root, &payload.workspace_id, false)
+}
+
+/// Core testable implementation of `workspace_v2_spatial_save`.
+pub fn save_spatial_context_core(
+    store: &mut TaskStore,
+    workspace_id: &str,
+    spatial: &WorkspaceSpatialUpdatePayload,
+) -> Result<WorkspaceSpatialContext, ShellError> {
+    let now = now_iso();
+    let ctx = build_spatial_context_from_payload(workspace_id, spatial, &now)?;
+    let root_dir = store
+        .get_workspace(workspace_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?
+        .and_then(|w| w.root_dir);
+    if let Some(ref root) = root_dir {
+        let _ = validate_manifest_path_confinement(Path::new(root))?;
+    }
+    let saved = store
+        .save_workspace_spatial_context(&ctx)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+    if let Some(ref root) = root_dir {
+        let _ = validate_manifest_path_confinement(Path::new(root))?;
+        let _ = store.write_workspace_manifest_for_workspace(workspace_id, &now);
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -1403,69 +1699,26 @@ pub async fn workspace_v2_update(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
-        let now = now_iso();
-        let conda_env_update = payload.conda_env;
-        state
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
+        let ws_id = payload.workspace_id.clone();
+        let (detail, should_bump) = state
             .application()
             .with_store(|store| {
-                let updated_ws = store
-                    .update_workspace(&UpdateWorkspaceRequest {
-                        workspace_id: payload.workspace_id.clone(),
-                        name: payload.name,
-                        slug: None,
-                        root_dir: None,
-                        scratch_root: None,
-                        default_target_id: payload.default_target_id,
-                        manifest_sha256: None,
-                        updated_at: now.clone(),
-                    })
-                    .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
-                if let Some(root_dir) = updated_ws.root_dir.as_deref() {
-                    let root_path = Path::new(root_dir);
-                    let mut manifest = store
-                        .export_workspace_manifest(&payload.workspace_id)
-                        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
-                    if let Ok(Some((existing, _))) = read_workspace_manifest(root_path) {
-                        manifest.paths = existing.paths;
-                        manifest.compute_local = existing.compute_local;
-                        manifest.workspace.id = existing.workspace.id;
-                        if let (Some(ref mut next_sp), Some(existing_sp)) =
-                            (&mut manifest.spatial, existing.spatial)
-                        {
-                            if next_sp.aoi_geojson_rel.is_none() {
-                                next_sp.aoi_geojson_rel = existing_sp.aoi_geojson_rel;
-                            }
-                        }
-                    }
-                    if let Some(ref env_name) = conda_env_update {
-                        let trimmed = env_name.trim();
-                        let local = manifest.compute_local.get_or_insert_with(Default::default);
-                        local.conda_env = if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed.to_owned())
-                        };
-                    }
-                    let sha =
-                        write_workspace_manifest_atomic(root_path, &manifest).map_err(|err| {
-                            ws_err("WORKSPACE_MANIFEST_WRITE_FAILED", err.to_string())
-                        })?;
-                    store
-                        .update_workspace(&UpdateWorkspaceRequest {
-                            workspace_id: payload.workspace_id.clone(),
-                            name: None,
-                            slug: None,
-                            root_dir: None,
-                            scratch_root: None,
-                            default_target_id: None,
-                            manifest_sha256: Some(Some(sha)),
-                            updated_at: now,
-                        })
-                        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
-                }
-                build_detail_view(store, data_root.as_deref(), &payload.workspace_id, false)
+                let detail = update_workspace_core(store, data_root.as_deref(), payload)?;
+                let should_bump = should_invalidate_envelope_for_workspace(
+                    store,
+                    preferred_ws_id.as_deref(),
+                    &ws_id,
+                );
+                Ok::<_, ShellError>((detail, should_bump))
             })
-            .map_err(agent_error)?
+            .map_err(agent_error)??;
+        if should_bump {
+            if let Ok(host) = state.host() {
+                host.bump_envelope_epoch();
+            }
+        }
+        Ok::<_, ShellError>(detail)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -1653,13 +1906,22 @@ pub async fn workspace_v2_mount_upsert(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
         let ws_id = payload.workspace_id.clone();
-        let view = state
+        let (view, should_bump) = state
             .application()
-            .with_store(|store| upsert_mount_core_with_root(store, data_root.as_deref(), payload))
+            .with_store(|store| {
+                let view = upsert_mount_core_with_root(store, data_root.as_deref(), payload)?;
+                let should_bump = should_invalidate_envelope_for_workspace(
+                    store,
+                    preferred_ws_id.as_deref(),
+                    &ws_id,
+                );
+                Ok::<_, ShellError>((view, should_bump))
+            })
             .map_err(agent_error)??;
-        if let Ok(host) = state.host() {
-            if host.active_workspace_id().as_deref() == Some(ws_id.as_str()) {
+        if should_bump {
+            if let Ok(host) = state.host() {
                 host.bump_envelope_epoch();
             }
         }
@@ -1679,15 +1941,23 @@ pub async fn workspace_v2_mount_remove(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
-        let removed = state
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
+        let (removed, should_bump) = state
             .application()
-            .with_store(|store| remove_mount_core(store, &workspace_id, &alias_or_mount_id))
+            .with_store(|store| {
+                let removed = remove_mount_core(store, &workspace_id, &alias_or_mount_id)?;
+                let should_bump = removed
+                    && should_invalidate_envelope_for_workspace(
+                        store,
+                        preferred_ws_id.as_deref(),
+                        &workspace_id,
+                    );
+                Ok::<_, ShellError>((removed, should_bump))
+            })
             .map_err(agent_error)??;
-        if removed {
+        if should_bump {
             if let Ok(host) = state.host() {
-                if host.active_workspace_id().as_deref() == Some(workspace_id.as_str()) {
-                    host.bump_envelope_epoch();
-                }
+                host.bump_envelope_epoch();
             }
         }
         Ok::<_, ShellError>(removed)
@@ -1706,27 +1976,21 @@ pub async fn workspace_v2_spatial_save(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
-        let now = now_iso();
-        let ctx = build_spatial_context_from_payload(&workspace_id, &spatial, &now)?;
-        let saved = state
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
+        let (saved, should_bump) = state
             .application()
             .with_store(|store| {
-                let saved = store
-                    .save_workspace_spatial_context(&ctx)
-                    .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
-                if store
-                    .get_workspace(&workspace_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|w| w.root_dir.is_some())
-                {
-                    let _ = store.write_workspace_manifest_for_workspace(&workspace_id, &now);
-                }
-                Ok::<_, ShellError>(saved)
+                let saved = save_spatial_context_core(store, &workspace_id, &spatial)?;
+                let should_bump = should_invalidate_envelope_for_workspace(
+                    store,
+                    preferred_ws_id.as_deref(),
+                    &workspace_id,
+                );
+                Ok::<_, ShellError>((saved, should_bump))
             })
             .map_err(agent_error)??;
-        if let Ok(host) = state.host() {
-            if host.active_workspace_id().as_deref() == Some(workspace_id.as_str()) {
+        if should_bump {
+            if let Ok(host) = state.host() {
                 host.bump_envelope_epoch();
             }
         }
@@ -1757,7 +2021,8 @@ pub async fn workspace_v2_sync_manifest(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
-        let detail = state
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
+        let (detail, should_bump) = state
             .application()
             .with_store(|store| {
                 let _ = validate_and_sync_workspace_manifest_from_disk(
@@ -1766,11 +2031,17 @@ pub async fn workspace_v2_sync_manifest(
                     &workspace_id,
                     &now_iso(),
                 )?;
-                build_detail_view(store, data_root.as_deref(), &workspace_id, false)
+                let detail = build_detail_view(store, data_root.as_deref(), &workspace_id, false)?;
+                let should_bump = should_invalidate_envelope_for_workspace(
+                    store,
+                    preferred_ws_id.as_deref(),
+                    &workspace_id,
+                );
+                Ok::<_, ShellError>((detail, should_bump))
             })
             .map_err(agent_error)??;
-        if let Ok(host) = state.host() {
-            if host.active_workspace_id().as_deref() == Some(workspace_id.as_str()) {
+        if should_bump {
+            if let Ok(host) = state.host() {
                 host.bump_envelope_epoch();
             }
         }
@@ -2450,6 +2721,237 @@ access = "read_only_mount"
                 "WORKSPACE_SYMLINK_REJECTED"
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_verbatim_and_mixed_case_data_root_paths_are_rejected() {
+        let win_root = Path::new(r"\\?\C:\Users\demo\AppData\Local\Temp\eostage-ws\store");
+        let plain_same = Path::new(r"C:\Users\demo\AppData\Local\Temp\eostage-ws\store");
+        let mixed_case_child = Path::new(r"c:/users/DEMO/appdata/local/temp/eostage-ws/store/sub");
+        let sibling = Path::new(r"C:\Users\demo\AppData\Local\Temp\eostage-ws\store2");
+
+        assert!(is_sensitive_credential_or_vault_dir(
+            plain_same,
+            Some(win_root)
+        ));
+        assert!(is_sensitive_credential_or_vault_dir(
+            mixed_case_child,
+            Some(win_root)
+        ));
+        assert!(!is_sensitive_credential_or_vault_dir(
+            sibling,
+            Some(win_root)
+        ));
+    }
+
+    #[test]
+    fn rejects_nonstandard_custom_scratch_root_with_zero_side_effects() {
+        let tmp = temp_dir("custom-scratch");
+        let store_dir = tmp.join("store");
+        let ws_root = tmp.join("proj");
+        let alt_scratch = tmp.join("external_scratch");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&ws_root).unwrap();
+        fs::create_dir_all(&alt_scratch).unwrap();
+
+        let mut store = open_temp_store(&store_dir);
+        let err = create_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceCreatePayload {
+                name: "Custom Scratch WS".into(),
+                root_dir: ws_root.to_string_lossy().into_owned(),
+                scratch_root: Some(alt_scratch.to_string_lossy().into_owned()),
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "WORKSPACE_CUSTOM_SCRATCH_UNSUPPORTED");
+        assert!(!ws_root.join(".eostage").exists());
+        assert!(!ws_root.join("scratch").exists());
+
+        // Explicit `<root_dir>/scratch` is accepted.
+        let standard_scratch = ws_root.join("scratch");
+        fs::create_dir_all(&standard_scratch).unwrap();
+        let detail = create_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceCreatePayload {
+                name: "Standard Scratch WS".into(),
+                root_dir: ws_root.to_string_lossy().into_owned(),
+                scratch_root: Some(standard_scratch.to_string_lossy().into_owned()),
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        assert!(paths_equal_normalized(
+            Path::new(&detail.workspace.scratch_root),
+            &standard_scratch
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn implicit_default_workspace_mutations_bump_envelope_epoch() {
+        let tmp = temp_dir("epoch-default");
+        let store_dir = tmp.join("store");
+        let ws_root = tmp.join("proj");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&ws_root).unwrap();
+
+        let mut store = open_temp_store(&store_dir);
+        let default_ws = store.get_default_workspace().unwrap();
+        let other = create_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceCreatePayload {
+                name: "Secondary WS".into(),
+                root_dir: ws_root.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let other_id = other.workspace.workspace_id;
+
+        // When active_workspace_id is None, mutating the implicit default workspace MUST bump.
+        let mut bumps = 0usize;
+        assert!(maybe_bump_envelope_epoch(
+            &store,
+            None,
+            &default_ws.workspace_id,
+            || bumps += 1
+        ));
+        assert_eq!(bumps, 1);
+
+        // Mutating a non-default workspace when active_workspace_id is None must NOT bump.
+        assert!(!maybe_bump_envelope_epoch(&store, None, &other_id, || {
+            bumps += 1
+        }));
+        assert_eq!(bumps, 1);
+
+        // When active_workspace_id explicitly selects the secondary workspace, mutating it bumps.
+        assert!(maybe_bump_envelope_epoch(
+            &store,
+            Some(&other_id),
+            &other_id,
+            || bumps += 1
+        ));
+        assert_eq!(bumps, 2);
+
+        // When the explicitly selected workspace is archived, fallback returns to default.
+        store
+            .archive_workspace(&other_id, true, &now_iso())
+            .unwrap();
+        assert!(maybe_bump_envelope_epoch(
+            &store,
+            Some(&other_id),
+            &default_ws.workspace_id,
+            || bumps += 1
+        ));
+        assert_eq!(bumps, 3);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_manifest_dir_with_symlink_blocks_update_and_mutation_writes() {
+        let tmp = temp_dir("manifest-symlink-write");
+        let store_dir = tmp.join("store");
+        let ws_root = tmp.join("proj");
+        let outside = tmp.join("outside_target");
+        let ro_data = tmp.join("ro_data");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&ws_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&ro_data).unwrap();
+
+        let mut store = open_temp_store(&store_dir);
+        let created = create_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceCreatePayload {
+                name: "Original Name".into(),
+                root_dir: ws_root.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let ws_id = created.workspace.workspace_id;
+
+        // Replace `.eostage` with a symlink pointing outside the workspace.
+        fs::remove_dir_all(ws_root.join(".eostage")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws_root.join(".eostage")).unwrap();
+
+        // workspace_v2_update core MUST reject before writing DB or following the symlink.
+        let update_err = update_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceUpdatePayload {
+                workspace_id: ws_id.clone(),
+                name: Some("Renamed".into()),
+                default_target_id: None,
+                conda_env: Some("evil-env".into()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(update_err.code, "WORKSPACE_SYMLINK_REJECTED");
+        assert_eq!(
+            store.get_workspace(&ws_id).unwrap().unwrap().name,
+            "Original Name"
+        );
+        assert!(!outside.join("workspace.toml").exists());
+
+        // Mount upsert and spatial save MUST also reject before mutating DB or following symlink.
+        let mount_err = upsert_mount_core_with_root(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceMountUpsertPayload {
+                workspace_id: ws_id.clone(),
+                alias: "sar".into(),
+                uri_or_path: ro_data.to_string_lossy().into_owned(),
+                access_mode: Some("read_only_mount".into()),
+                media_hint: None,
+                note: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(mount_err.code, "WORKSPACE_SYMLINK_REJECTED");
+        assert!(!outside.join("workspace.toml").exists());
+
+        let spatial_err = save_spatial_context_core(
+            &mut store,
+            &ws_id,
+            &WorkspaceSpatialUpdatePayload {
+                aoi_name: "Blocked AOI".into(),
+                bbox_wgs84: None,
+                aoi_geometry_json: None,
+                preferred_crs: None,
+                time_range: None,
+                active_basemap: None,
+                viewport_json: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(spatial_err.code, "WORKSPACE_SYMLINK_REJECTED");
+        assert!(!outside.join("workspace.toml").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

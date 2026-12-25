@@ -497,6 +497,20 @@ pub fn build_standalone_python_repro_script_with_lineage(
         out.push_str("def main() -> None:\n");
         out.push_str("    os.environ.setdefault(\"PROJ_NETWORK\", \"OFF\")\n");
         out.push_str("    os.environ.setdefault(\"EOSTAGE_MOUNTS_JSON\", \"{}\")\n");
+        out.push_str("    scratch_dir = Path(\n");
+        out.push_str("        os.environ.setdefault(\n");
+        out.push_str("            \"EOSTAGE_WORKSPACE_SCRATCH\",\n");
+        out.push_str("            str((Path.cwd() / \"eostage_repro_scratch\").resolve()),\n");
+        out.push_str("        )\n");
+        out.push_str("    )\n");
+        out.push_str("    outputs_dir = Path(\n");
+        out.push_str("        os.environ.setdefault(\n");
+        out.push_str("            \"EOSTAGE_OUTPUTS_DIR\",\n");
+        out.push_str("            str((scratch_dir / \"outputs\").resolve()),\n");
+        out.push_str("        )\n");
+        out.push_str("    )\n");
+        out.push_str("    scratch_dir.mkdir(parents=True, exist_ok=True)\n");
+        out.push_str("    outputs_dir.mkdir(parents=True, exist_ok=True)\n");
         out.push_str(
             "    source_bytes = base64.b64decode(EMBEDDED_SOURCE_B64.encode(\"ascii\"))\n",
         );
@@ -518,6 +532,20 @@ pub fn build_standalone_python_repro_script_with_lineage(
         out.push_str("def main() -> None:\n");
         out.push_str("    os.environ.setdefault(\"PROJ_NETWORK\", \"OFF\")\n");
         out.push_str("    os.environ.setdefault(\"EOSTAGE_MOUNTS_JSON\", \"{}\")\n");
+        out.push_str("    scratch_dir = Path(\n");
+        out.push_str("        os.environ.setdefault(\n");
+        out.push_str("            \"EOSTAGE_WORKSPACE_SCRATCH\",\n");
+        out.push_str("            str((Path.cwd() / \"eostage_repro_scratch\").resolve()),\n");
+        out.push_str("        )\n");
+        out.push_str("    )\n");
+        out.push_str("    outputs_dir = Path(\n");
+        out.push_str("        os.environ.setdefault(\n");
+        out.push_str("            \"EOSTAGE_OUTPUTS_DIR\",\n");
+        out.push_str("            str((scratch_dir / \"outputs\").resolve()),\n");
+        out.push_str("        )\n");
+        out.push_str("    )\n");
+        out.push_str("    scratch_dir.mkdir(parents=True, exist_ok=True)\n");
+        out.push_str("    outputs_dir.mkdir(parents=True, exist_ok=True)\n");
         out.push_str("    script_path = Path(SCRIPT_REL_PATH)\n");
         out.push_str("    if not script_path.is_file():\n");
         out.push_str(
@@ -1011,8 +1039,20 @@ mod tests {
         assert!(repro.embedded_source);
         assert!(repro.python_script.contains("#!/usr/bin/env python3"));
         assert!(repro.python_script.contains("PROJ_NETWORK"));
+        assert!(repro.python_script.contains("EOSTAGE_WORKSPACE_SCRATCH"));
+        assert!(repro.python_script.contains("EOSTAGE_OUTPUTS_DIR"));
+        assert!(repro
+            .python_script
+            .contains("outputs_dir.mkdir(parents=True, exist_ok=True)"));
         assert!(!repro.python_script.contains("import eostage"));
         assert!(!repro.python_script.contains("import insar"));
+
+        // External-path repro branch (no embedded source) must also initialize both runtime env vars.
+        let external_py = build_standalone_python_repro_script(&manifest, None);
+        assert!(external_py.contains("EOSTAGE_WORKSPACE_SCRATCH"));
+        assert!(external_py.contains("EOSTAGE_OUTPUTS_DIR"));
+        assert!(external_py.contains("scratch_dir.mkdir(parents=True, exist_ok=True)"));
+        assert!(external_py.contains("outputs_dir.mkdir(parents=True, exist_ok=True)"));
 
         // Tamper with line 1 -> hash chain check MUST fail!
         let content = fs::read_to_string(&lineage_path).unwrap();
