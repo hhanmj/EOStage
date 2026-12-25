@@ -59,7 +59,7 @@ import {
   ANCHOR_VECTOR_TOP,
   ensureMapLayerAnchors,
 } from "@/lib/spatial/mapLayerAnchors";
-import { MapLayerReconciler } from "@/lib/spatial/mapLayerReconciler";
+import { computeOrderedRasterLayerIds, MapLayerReconciler } from "@/lib/spatial/mapLayerReconciler";
 
 export type GlobeRuntime = MapLibreRuntime;
 
@@ -817,10 +817,15 @@ function syncLocalPmTilesLayer(
   }
 }
 
-function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
+function orderRasterLayers(
+  map: MapLibreMap,
+  layers: GlobeLayers,
+  registryLayers?: readonly MapLayerRecord[],
+) {
   // Keep the transparent scene click/hit fill below raster quicklook previews,
-  // external vectors, and the hollow AOI outline so preview tiles render above
-  // `globe-scene-fill` while visible scene outlines remain above the AOI.
+  // registry rasters, external vectors, and the hollow AOI outline so preview
+  // tiles and registry rasters share one reconciled bottom-to-top order under
+  // `ANCHOR_RASTER_TOP` while visible scene outlines remain above the AOI.
   const anchor = map.getLayer(ANCHOR_RASTER_TOP)
     ? ANCHOR_RASTER_TOP
     : (layers.externalVectors?.map(vector => `globe-external-vector:${vector.id}`)
@@ -828,8 +833,7 @@ function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
   if (map.getLayer("globe-scene-fill") && anchor) {
     map.moveLayer("globe-scene-fill", anchor);
   }
-  for (const image of layers.images) {
-    const id = rasterSourceId(image);
+  for (const id of computeOrderedRasterLayerIds(layers.images, registryLayers)) {
     if (map.getLayer(id)) map.moveLayer(id, anchor);
   }
 }
@@ -1378,8 +1382,9 @@ export function WorkbenchGlobeMap({
               live.setPaintProperty(sourceId, "raster-opacity", liveOpacity);
             }
             // Loading order is independent of the store. Re-stack every
-            // mounted raster (including tiles) in this generation's order.
-            orderRasterLayers(live, layersRef.current);
+            // mounted raster (legacy previews, tiles, and registry rasters) in
+            // this generation's unified bottom-to-top order.
+            orderRasterLayers(live, layersRef.current, registryLayersRef.current);
             ensureAoiOnTop(live);
             live.triggerRepaint?.();
           })
@@ -1522,7 +1527,7 @@ export function WorkbenchGlobeMap({
       if (drawActiveRef.current) {
         aoiControllerRef.current?.syncVisuals();
       }
-      orderRasterLayers(map, cur);
+      orderRasterLayers(map, { ...cur, images: dedupedImages }, registryLayersRef.current);
       ensureAoiOnTop(map);
       markUiSmoke("aoi_overlay_rendered", cur.aoi.features.length > 0);
     },

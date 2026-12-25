@@ -16,11 +16,13 @@ import {
   resolveBeforeAnchorId,
 } from "./mapLayerAnchors.ts";
 import {
+  computeOrderedRasterLayerIds,
   makeReconcilerBaseLayerId,
   makeReconcilerSourceId,
   MapLayerReconciler,
   type MapReconcilerTarget,
 } from "./mapLayerReconciler.ts";
+import { rasterSourceId } from "./globeLayers.ts";
 import type { MapLayerRecord } from "../mapLayers/types.ts";
 
 class FakeMapLibreMap implements MapReconcilerTarget {
@@ -514,5 +516,88 @@ describe("Canonical Anchor Stack & MapLayerReconciler", () => {
     assert.equal(pushed[0].length, 1);
     assert.equal((pushed[0][0] as { beforeId: string }).beforeId, ANCHOR_DECK_TOP);
     assert.equal(map.sources.size, 0, "deck_layer must not create MapLibre sources");
+  });
+
+  it("orders local GeoTIFF registry rasters above legacy catalog previews and honors shared zIndex reordering", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style.layers.map((l) => l.id));
+    const reconciler = new MapLayerReconciler();
+
+    const localGeoTiff: MapLayerRecord = {
+      id: "local-gis:/data/dem_clip.tif",
+      workspaceId: "manual",
+      title: "dem_clip.tif",
+      sourceKind: "local_file",
+      renderKind: "raster_image",
+      anchorSlot: "raster_top",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      zIndex: 2,
+      status: "ready",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      legend: {},
+      provenance: { createdAt: 4000, localPath: "/data/dem_clip.tif" },
+      renderSpec: {
+        renderKind: "raster_image",
+        imageUrl: "data:image/png;base64,AA==",
+        bounds: [116.8, 31.5, 117.6, 32.1],
+      },
+      style: { opacity: 0.9, visible: true },
+      localSubkind: "local_raster",
+      localPath: "/data/dem_clip.tif",
+    };
+
+    const untrackedQuicklook = {
+      id: "catalog-preview",
+      url: "https://example.invalid/quicklook.png",
+    };
+    const pinnedQuicklook = {
+      id: "preview:scene-1",
+      url: "https://example.invalid/pinned.png",
+      zIndex: 1,
+    };
+
+    const untrackedId = rasterSourceId(untrackedQuicklook);
+    const pinnedId = rasterSourceId(pinnedQuicklook);
+    const localLayerId = makeReconcilerBaseLayerId(localGeoTiff.id);
+
+    // Mount legacy quicklooks + registry GeoTIFF under ANCHOR_RASTER_TOP
+    map.addLayer({ id: untrackedId, type: "raster", source: untrackedId }, ANCHOR_RASTER_TOP);
+    map.addLayer({ id: pinnedId, type: "raster", source: pinnedId }, ANCHOR_RASTER_TOP);
+    reconciler.reconcile(map, [localGeoTiff]);
+
+    const applyUnifiedOrder = (
+      images: readonly typeof untrackedQuicklook[],
+      registry: readonly MapLayerRecord[],
+    ) => {
+      for (const id of computeOrderedRasterLayerIds(images, registry)) {
+        if (map.getLayer(id)) map.moveLayer(id, ANCHOR_RASTER_TOP);
+      }
+    };
+
+    // 1. Default shared ordering: untracked catalog quicklook < pinned quicklook (z=1) < local GeoTIFF (z=2) < ANCHOR_RASTER_TOP
+    applyUnifiedOrder([untrackedQuicklook, pinnedQuicklook], [localGeoTiff]);
+    let ids = map.layerIds();
+    assert.ok(ids.indexOf(untrackedId) < ids.indexOf(pinnedId), "untracked quicklook below pinned quicklook");
+    assert.ok(ids.indexOf(pinnedId) < ids.indexOf(localLayerId), "local GeoTIFF must render above catalog quicklook");
+    assert.ok(ids.indexOf(localLayerId) < ids.indexOf(ANCHOR_RASTER_TOP), "local GeoTIFF stays below ANCHOR_RASTER_TOP");
+
+    // 2. User moves pinned quicklook above local GeoTIFF (z=3 vs z=2) -> shared ordering swaps them cleanly
+    applyUnifiedOrder(
+      [untrackedQuicklook, { ...pinnedQuicklook, zIndex: 3 }],
+      [localGeoTiff],
+    );
+    ids = map.layerIds();
+    assert.ok(ids.indexOf(untrackedId) < ids.indexOf(localLayerId), "untracked quicklook still stays below store rasters");
+    assert.ok(ids.indexOf(localLayerId) < ids.indexOf(pinnedId), "reordered pinned quicklook renders above local GeoTIFF");
+    assert.ok(ids.indexOf(pinnedId) < ids.indexOf(ANCHOR_RASTER_TOP));
   });
 });

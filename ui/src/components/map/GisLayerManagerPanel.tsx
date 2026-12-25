@@ -60,7 +60,8 @@ export interface GisLayerManagerPanelProps {
   footerSummary?: { basemapLabel: string; labelsLabel: string };
   /**
    * True only when the active renderer genuinely supports swipe comparison
-   * (2D GEE raster layers). Zero dead swipe buttons in 3D or for unsupported layers.
+   * (swipe-eligible cloud, local, and geo-compute raster layers). Zero dead
+   * swipe buttons in 3D or for unsupported layers.
    */
   swipeSupported?: boolean;
   onFocusBounds?: (bbox: Bbox) => void;
@@ -691,7 +692,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
               {layer.swipeEligible &&
                 props.swipeSupported &&
-                layer.origin === "gee" &&
+                Boolean(layer.source.geeLayerId) &&
                 layer.capabilities.flat && (
                 <div className="inline-flex items-center overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface text-xs">
                   <button

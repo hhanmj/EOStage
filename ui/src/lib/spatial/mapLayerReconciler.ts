@@ -22,7 +22,7 @@ import {
   type MapLayerAnchorId,
 } from "./mapLayerAnchors.ts";
 import { DeckOverlayBridge, type DeckOverlaySink } from "./deckOverlayBridge.ts";
-import { unwrapDatelineGeometry } from "./globeLayers.ts";
+import { rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "./globeLayers.ts";
 
 export interface MapReconcilerTarget {
   getSource(id: string): unknown;
@@ -80,6 +80,67 @@ export function makeReconcilerSourceId(recordId: string): string {
 
 export function makeReconcilerBaseLayerId(recordId: string): string {
   return `${LAYER_PREFIX}${encodeReconcilerId(recordId)}`;
+}
+
+/**
+ * Computes a single unified bottom-to-top MapLibre layer ID order across both
+ * legacy raster overlays (`layers.images`) and registry-managed rasters
+ * (`raster_tiles` / `raster_image`) so both share the `ANCHOR_RASTER_TOP` band
+ * without either pass blindly overriding the other.
+ *
+ * - Legacy images without a store `zIndex` (e.g., untracked fallback
+ *   `catalog-preview` quicklooks) stack beneath store/registry rasters while
+ *   preserving their original array order.
+ * - Layers with a numeric `zIndex` (from `mapLayerStore`'s monotonic
+ *   `renderRank`) interleave strictly ascending so moving a local GeoTIFF or
+ *   quicklook up/down in the Layer Manager immediately re-stacks them.
+ */
+export function computeOrderedRasterLayerIds(
+  legacyImages: readonly Pick<GlobeRasterOverlay, "id" | "tileUrlTemplate" | "url" | "zIndex">[],
+  registryLayers?: readonly Pick<MapLayerRecord, "id" | "renderKind" | "zIndex">[],
+): string[] {
+  const entries: Array<{
+    layerId: string;
+    hasStoreZ: boolean;
+    zIndex: number;
+    tieBreak: number;
+  }> = [];
+
+  for (let i = 0; i < legacyImages.length; i += 1) {
+    const image = legacyImages[i]!;
+    const hasStoreZ = typeof image.zIndex === "number" && Number.isFinite(image.zIndex);
+    entries.push({
+      layerId: rasterSourceId(image),
+      hasStoreZ,
+      zIndex: hasStoreZ ? image.zIndex! : -1,
+      tieBreak: i,
+    });
+  }
+
+  if (registryLayers) {
+    const offset = legacyImages.length;
+    for (let i = 0; i < registryLayers.length; i += 1) {
+      const record = registryLayers[i]!;
+      if (record.renderKind !== "raster_tiles" && record.renderKind !== "raster_image") {
+        continue;
+      }
+      const hasStoreZ = typeof record.zIndex === "number" && Number.isFinite(record.zIndex);
+      entries.push({
+        layerId: makeReconcilerBaseLayerId(record.id),
+        hasStoreZ: true,
+        zIndex: hasStoreZ ? record.zIndex : i,
+        tieBreak: offset + i,
+      });
+    }
+  }
+
+  entries.sort((a, b) => {
+    if (a.hasStoreZ !== b.hasStoreZ) return a.hasStoreZ ? 1 : -1;
+    if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
+    return a.tieBreak - b.tieBreak;
+  });
+
+  return entries.map((entry) => entry.layerId);
 }
 
 function normalizeVectorGeoJson(raw: unknown): Record<string, unknown> {

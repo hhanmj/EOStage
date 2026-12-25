@@ -30,7 +30,7 @@ import {
 } from "../lib/geeCloudSuiteClient";
 import { configureUiSmoke, isUiSmokeMode, uiSmokeReportForTest } from "../lib/uiSmoke";
 import { SWIPE_LEFT_LAYER_ID, SWIPE_RIGHT_LAYER_ID } from "../lib/spatial/maplibreSwipeLayers";
-import { makeReconcilerSourceId } from "../lib/spatial/mapLayerReconciler";
+import { makeReconcilerBaseLayerId, makeReconcilerSourceId } from "../lib/spatial/mapLayerReconciler";
 import type { Bbox } from "../lib/bridge";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
@@ -4275,6 +4275,86 @@ test("opening top-left GisLayerManagerPanel collapses bottom-left GeeLayerStackH
     await waitFor(() => {
       assert.equal(view.queryByTestId("map-layers-popover"), null);
       assert.ok(view.getByTestId("gee-layer-stack-panel"));
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+  }
+});
+
+test("local GeoTIFF registry raster renders above legacy catalog quicklook and honors layer manager reorder", async () => {
+  const globe = fakeRuntime();
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  pushGeeMapLayer(
+    {
+      id: "local-gis:/data/sample_dem.tif",
+      title: "sample_dem.tif",
+      datasetId: "local_raster",
+      sourceKind: "local_raster",
+      operation: "local_raster",
+      tileUrlTemplate: null,
+      previewDataUrl: "data:image/png;base64,CC==",
+      bbox: [110, 30, 111, 31],
+      visMin: 0,
+      visMax: 1000,
+      palette: [],
+      unit: "m",
+      visible: true,
+      opacity: 0.92,
+      pinned: false,
+      localPath: "/data/sample_dem.tif",
+    },
+    "manual",
+  );
+
+  try {
+    render(
+      <Harness
+        globe={globe}
+        overlayEnabled={false}
+        pinnedPreviews={[
+          {
+            sceneId: "scene-one",
+            identity: "quicklook-1",
+            productKey: "S1A-QL",
+            url: "data:image/png;base64,AA==",
+            tileLayer: null,
+            bbox,
+            footprintGeojson: null,
+            message: "",
+          },
+        ]}
+      />,
+    );
+
+    const localLayerId = makeReconcilerBaseLayerId("local-gis:/data/sample_dem.tif");
+    const previewLayerId = "globe-image-preview:quicklook-1-data:image/png;base64,AA==";
+
+    await waitFor(() => {
+      assert.ok(globe.layers.has(localLayerId), "local GeoTIFF registry layer must mount");
+      assert.ok(globe.layers.has(previewLayerId), "legacy catalog quicklook layer must mount");
+    });
+
+    // Local GeoTIFF must render above the legacy catalog quicklook, both under ANCHOR_RASTER_TOP
+    const orderBefore = [...globe.state.layerOrder];
+    assert.ok(
+      orderBefore.indexOf(previewLayerId) < orderBefore.indexOf(localLayerId),
+      `expected local GeoTIFF (${localLayerId}) above quicklook (${previewLayerId}), got: ${JSON.stringify(orderBefore)}`,
+    );
+    assert.ok(orderBefore.indexOf(localLayerId) < orderBefore.indexOf("eostage-anchor-raster-top"));
+
+    // Move quicklook above local GeoTIFF via unified store -> live MapLibre order swaps cleanly
+    await act(async () => {
+      moveLayerByDelta("manual", "preview:quicklook-1", -1);
+    });
+    await waitFor(() => {
+      const orderAfter = globe.state.layerOrder;
+      assert.ok(
+        orderAfter.indexOf(localLayerId) < orderAfter.indexOf(previewLayerId),
+        `expected reordered quicklook above local GeoTIFF, got: ${JSON.stringify(orderAfter)}`,
+      );
+      assert.ok(orderAfter.indexOf(previewLayerId) < orderAfter.indexOf("eostage-anchor-raster-top"));
     });
   } finally {
     resetGeeLayerStoreForTest();

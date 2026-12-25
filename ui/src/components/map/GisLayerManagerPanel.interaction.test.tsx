@@ -595,3 +595,127 @@ test("expanded layer detail localizes raw snake_case kinds across zh-CN, en, and
     assert.ok(zoomBtn.className.includes("focus-visible:ring-sp-text-secondary"));
   }
 });
+
+test("reclassified local_raster and geo_compute rasters retain L/R swipe controls while vectors and non-backed previews do not", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:local-dem",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "local",
+      title: "local_dem.tif",
+      subtitle: "local_raster",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,AA==", geeLayerId: "local-dem" },
+    },
+    {
+      id: "gee:compute-ndwi",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "geo_compute",
+      title: "Computed NDWI",
+      subtitle: "geo_compute",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,BB==", geeLayerId: "compute-ndwi" },
+    },
+    {
+      id: "gee:local-vec",
+      kind: "gee_vector",
+      group: "vector",
+      origin: "local",
+      title: "boundary.geojson",
+      subtitle: "local_vector",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "local-vec" },
+    },
+    {
+      id: "preview:quicklook-1",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Catalog Quicklook",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: false,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "https://example.invalid/ql.png", sceneId: "ql-1" },
+    },
+  ]);
+
+  const swipeCalls: any[] = [];
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      swipeSupported
+      onSwipeGeeChange={(patch) => swipeCalls.push(patch)}
+    />,
+  );
+
+  // Reclassified local_raster (origin="local") keeps L/R swipe controls
+  const localRow = view.getByTestId("gis-layer-row-gee:local-dem");
+  assert.equal(localRow.getAttribute("data-origin"), "local");
+  fireEvent.click(localRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(localRow, "卷帘 L"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.swipe.leftLayerId, "gee:local-dem");
+
+  // Reclassified geo_compute raster (origin="geo_compute") keeps L/R swipe controls
+  const computeRow = view.getByTestId("gis-layer-row-gee:compute-ndwi");
+  assert.equal(computeRow.getAttribute("data-origin"), "geo_compute");
+  fireEvent.click(computeRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(computeRow, "卷帘 R"));
+  const ws = getMapLayerStoreSnapshot().workspaces.manual;
+  assert.equal(ws.swipe.enabled, true);
+  assert.equal(ws.swipe.leftLayerId, "gee:local-dem");
+  assert.equal(ws.swipe.rightLayerId, "gee:compute-ndwi");
+  assert.deepEqual(swipeCalls.at(-1), {
+    enabled: true,
+    leftLayerId: "local-dem",
+    rightLayerId: "compute-ndwi",
+    positionPct: 50,
+  });
+
+  // local_vector (swipeEligible=false) and unbacked preview (no geeLayerId) must not render dead swipe controls
+  const vecRow = view.getByTestId("gis-layer-row-gee:local-vec");
+  fireEvent.click(vecRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(vecRow.querySelector('button[aria-label*="卷帘"]'), null);
+
+  const previewRow = view.getByTestId("gis-layer-row-preview:quicklook-1");
+  fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(previewRow.querySelector('button[aria-label*="卷帘"]'), null);
+});

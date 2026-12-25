@@ -84,9 +84,13 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       state.options.push(options);
       sources.clear();
       layers.clear();
+      state.layerOrder.length = 0;
       state.styles.push(options.style);
       if (options.style?.projection) state.projections.push(options.style.projection);
-      for (const layer of options.style.layers ?? []) layers.set(layer.id, layer);
+      for (const layer of options.style.layers ?? []) {
+        layers.set(layer.id, layer);
+        state.layerOrder.push(layer.id);
+      }
       state.center = { lng: options.center[0], lat: options.center[1] };
       state.zoom = options.zoom;
       state.pitch = options.pitch ?? 0;
@@ -111,7 +115,10 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       sources.clear();
       layers.clear();
       state.layerOrder.length = 0;
-      for (const layer of (style as any).layers ?? []) layers.set(layer.id, layer);
+      for (const layer of (style as any).layers ?? []) {
+        layers.set(layer.id, layer);
+        state.layerOrder.push(layer.id);
+      }
       queueMicrotask(() => emit("style.load"));
     }
     getSource(id: string) { return sources.get(id); }

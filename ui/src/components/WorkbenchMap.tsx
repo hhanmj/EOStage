@@ -2943,7 +2943,7 @@ function WorkbenchMapComponent({
   );
   const gisRenderZIndexById = useMemo(() => {
     const byId: Record<string, number> = {};
-    for (const layer of gisRenderable) byId[layer.id] = layer.renderZIndex;
+    for (const layer of gisRenderable) byId[layer.id] = layer.renderRank;
     return byId;
   }, [gisRenderable]);
   const gisLayerById = useMemo(() => {
@@ -3195,36 +3195,10 @@ function WorkbenchMapComponent({
         source: { bbox: unionBbox ?? sceneBbox ?? null },
       });
     }
-    if (pinnedPreviews !== undefined) {
-      for (const entry of pinnedPreviews) {
-        inputs.push({
-          id: `preview:${entry.identity}`,
-          kind: "preview",
-          group: "overlay",
-          origin: "preview",
-          title: entry.productKey || entry.sceneId,
-          subtitle: entry.sceneId,
-          persistence: "ephemeral",
-          visible: true,
-          opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
-          pinned: false,
-          removable: false,
-          reorderable: true,
-          swipeEligible: true,
-          status: "ready",
-          capabilities: { flat: true, globe: true },
-          legend: { items: [{ label: translateNow("panels.map.rasterLayerDefault"), color: "#0284c7" }] },
-          source: {
-            bbox: entry.bbox,
-            imageUrl: entry.url,
-            tileUrlTemplate: entry.tileLayer?.urlTemplate ?? null,
-            sceneId: entry.sceneId,
-          },
-        });
-      }
-    }
     // Strict per-workspace isolation: `geeLayerSnap` is scoped by `mapWorkspaceId`
     // (`"manual"` vs `"agent:${sessionId}"`), so each workspace renders only its own GEE/GIS layers.
+    // Listed before pinned catalog previews so imported local rasters / GEE layers
+    // default above quicklooks while still allowing drag-reordering in the Layer Manager.
     for (const geeLayer of geeLayerSnap.layers) {
       const isVector = Boolean(geeLayer.vectorGeoJson);
       const resolvedSourceKind = resolveSourceKindFromLegacy(geeLayer);
@@ -3270,6 +3244,34 @@ function WorkbenchMapComponent({
             geeLayerId: geeLayer.id,
         },
       });
+    }
+    if (pinnedPreviews !== undefined) {
+      for (const entry of pinnedPreviews) {
+        inputs.push({
+          id: `preview:${entry.identity}`,
+          kind: "preview",
+          group: "overlay",
+          origin: "preview",
+          title: entry.productKey || entry.sceneId,
+          subtitle: entry.sceneId,
+          persistence: "ephemeral",
+          visible: true,
+          opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+          pinned: false,
+          removable: false,
+          reorderable: true,
+          swipeEligible: true,
+          status: "ready",
+          capabilities: { flat: true, globe: true },
+          legend: { items: [{ label: translateNow("panels.map.rasterLayerDefault"), color: "#0284c7" }] },
+          source: {
+            bbox: entry.bbox,
+            imageUrl: entry.url,
+            tileUrlTemplate: entry.tileLayer?.urlTemplate ?? null,
+            sceneId: entry.sceneId,
+          },
+        });
+      }
     }
     for (const agentLayer of extraFootprintLayers) {
       inputs.push({
@@ -4383,6 +4385,7 @@ function WorkbenchMapComponent({
           tileUrlTemplate: layer.source.tileUrlTemplate ?? undefined,
           maxZoom: layer.source.maxZoom,
           opacity: layer.opacity,
+          zIndex: layer.renderRank,
         });
       } else if (layer.kind === "external_vector" && layer.source.geojson) {
         externalVectors.push({
@@ -4401,6 +4404,7 @@ function WorkbenchMapComponent({
           maxZoom: layer.source.tileUrlTemplate ? 15 : undefined,
           attribution: matchingPinned?.tileLayer?.attribution,
           opacity: layer.opacity,
+          zIndex: layer.renderRank,
         });
       } else if (layer.kind === "dem_geodata" && layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
         storeOverlayIds.add("geodata:active");
@@ -4412,6 +4416,7 @@ function WorkbenchMapComponent({
           maxZoom: effectiveGeodataOverlay.maxZoom,
           attribution: effectiveGeodataOverlay.attribution,
           opacity: gisLayerOpacity("geodata:active", 0.88),
+          zIndex: layer.renderRank,
         });
       }
     }
@@ -4819,9 +4824,11 @@ function WorkbenchMapComponent({
       if (!isVisible) return;
       if (!isVector && swipedIds.has(record.id)) return;
       const opacity = storeEntry?.opacity ?? gisLayerOpacity(`gee:${record.id}`, record.opacity ?? 0.9);
+      const effectiveZIndex =
+        typeof storeEntry?.zIndex === "number" ? storeEntry.zIndex : record.zIndex;
       const effectiveRecord =
-        opacity !== record.opacity
-          ? { ...record, opacity, style: { ...record.style, opacity } }
+        opacity !== record.opacity || effectiveZIndex !== record.zIndex
+          ? { ...record, opacity, zIndex: effectiveZIndex, style: { ...record.style, opacity } }
           : record;
       filtered.push({ record: effectiveRecord, index });
     });
