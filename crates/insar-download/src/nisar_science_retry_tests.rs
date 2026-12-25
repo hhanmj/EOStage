@@ -1941,3 +1941,990 @@ fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() 
         "stalled science recovery must complete far below the 15s stall hold / 30s HTTP timeout (total_elapsed={total_elapsed:?})"
     );
 }
+
+/// Multi-threaded loopback server for Item 187 streaming queue end-to-end tests.
+struct ConcurrentScienceServer {
+    url_root: String,
+    done: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ConcurrentScienceServer {
+    fn start(handler: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url_root = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let handler = Arc::new(handler);
+        let worker = thread::spawn(move || {
+            let mut conns = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !worker_done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let handler = Arc::clone(&handler);
+                        conns.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let req = read_science_request(&mut stream);
+                            if !req.is_empty() {
+                                handler(&req, &mut stream);
+                            }
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+        Self {
+            url_root,
+            done,
+            worker: Some(worker),
+        }
+    }
+
+    fn stop(mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn parse_request_range(request: &str) -> Option<(u64, u64)> {
+    let header = science_request_header(request, "Range")?;
+    let spec = header.strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start = start_s.parse::<u64>().ok()?;
+    let end_inclusive = end_s.parse::<u64>().ok()?;
+    Some((start, end_inclusive + 1))
+}
+
+#[test]
+fn streaming_parallel_workers_coalesce_batch_commit_and_match_bytes() {
+    let case = retry_case("streaming-parallel-e2e");
+    let source = Arc::new(fs::read(&case.source_path).unwrap());
+    let etag = case.physical().source_validator().value.clone();
+    let total_size = case.physical().source_size();
+    let server_source = Arc::clone(&source);
+    let server_etag = etag.clone();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let server_req_count = Arc::clone(&req_count);
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        server_req_count.fetch_add(1, Ordering::AcqRel);
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        thread::sleep(Duration::from_millis(20));
+        let body = &server_source[start as usize..end_exclusive as usize];
+        let resp = science_response(
+            "206 Partial Content",
+            &[
+                ("ETag", server_etag.clone()),
+                (
+                    "Content-Range",
+                    format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                ),
+                ("Content-Length", body.len().to_string()),
+            ],
+            body,
+        );
+        let _ = stream.write_all(&resp);
+        let _ = stream.flush();
+    });
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_science_coalesce_max_span_bytes(0);
+    let result = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .expect("multi-worker streaming queue must complete");
+    let metrics = executor.metrics_snapshot();
+    server.stop();
+
+    assert!(result.complete());
+    assert!(
+        metrics.max_in_flight_workers >= 2,
+        "expected >= 2 concurrent workers, got {}",
+        metrics.max_in_flight_workers
+    );
+    assert!(
+        metrics.sqlite_cas_commits <= 15,
+        "expected batch commits <= 15, got {}",
+        metrics.sqlite_cas_commits
+    );
+    assert_eq!(req_count.load(Ordering::Acquire), case.ranges.len());
+
+    let part_bytes = fs::read(case.bootstrap.science_workspace_v2().part_path()).unwrap();
+    for range in &case.ranges {
+        let s = range.start() as usize;
+        let e = range.end_exclusive() as usize;
+        assert_eq!(&part_bytes[s..e], &source[s..e]);
+    }
+
+    // Item 187 P1-2: verify EntryRevalidation uses Identity on matching mutation
+    // marker and fails closed back to full digest if the part mutates.
+    let ws = case.bootstrap.science_workspace_v2();
+    let ws_key = ws.bound_workspace_identity_v2().unwrap().0;
+    let total_science_bytes: u64 = case.ranges.iter().map(|r| r.len().unwrap()).sum();
+    let fresh_marker = executor
+        .last_verified_part_mutation_marker_sha256()
+        .expect("executor must capture mutation marker under workspace lock");
+    let before_hit = crate::nisar_science_transfer_v2::completed_material_hash_ledger::hashed_bytes(
+        &ws_key,
+        "writer_science_revalidation",
+    );
+    let _reval_hit =
+        crate::nisar_science_transfer_v2::revalidate_complete_science_for_writer_v2_with_check(
+            &case.work,
+            &case.completed,
+            &result,
+            &authority,
+            &WorkerControl::default(),
+            Some(fresh_marker.as_str()),
+        )
+        .expect("matching mutation marker must validate via Identity");
+    let after_hit = crate::nisar_science_transfer_v2::completed_material_hash_ledger::hashed_bytes(
+        &ws_key,
+        "writer_science_revalidation",
+    );
+    assert_eq!(
+        after_hit - before_hit,
+        0,
+        "matching mutation marker must skip redundant EntryRevalidation digest"
+    );
+    drop(_reval_hit);
+
+    // Mutate one byte in ranges.part to simulate corruption during an unlocked wait window.
+    let first_start = case.ranges[0].start();
+    let mut part_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(ws.part_path())
+        .unwrap();
+    let mut orig = [0_u8; 1];
+    part_file.seek(SeekFrom::Start(first_start)).unwrap();
+    part_file.read_exact(&mut orig).unwrap();
+    part_file.seek(SeekFrom::Start(first_start)).unwrap();
+    part_file.write_all(&[orig[0] ^ 0xaa]).unwrap();
+    part_file.sync_all().unwrap();
+    drop(part_file);
+
+    let err =
+        crate::nisar_science_transfer_v2::revalidate_complete_science_for_writer_v2_with_check(
+            &case.work,
+            &case.completed,
+            &result,
+            &authority,
+            &WorkerControl::default(),
+            Some(fresh_marker.as_str()),
+        )
+        .err()
+        .expect("mutated part must fail closed instead of trusting stale Identity marker");
+    assert_eq!(err, Error::RecoveryInvalid);
+    // Also verify cold call with None always digests full material.
+    let before_cold =
+        crate::nisar_science_transfer_v2::completed_material_hash_ledger::hashed_bytes(
+            &ws_key,
+            "writer_science_revalidation",
+        );
+    let _ = crate::nisar_science_transfer_v2::revalidate_complete_science_for_writer_v2_with_check(
+        &case.work,
+        &case.completed,
+        &result,
+        &authority,
+        &WorkerControl::default(),
+        None,
+    );
+    let after_cold = crate::nisar_science_transfer_v2::completed_material_hash_ledger::hashed_bytes(
+        &ws_key,
+        "writer_science_revalidation",
+    );
+    assert!(
+        after_cold > before_cold || total_science_bytes == 0,
+        "None mutation marker must always execute full digest check"
+    );
+}
+
+#[test]
+fn streaming_parallel_out_of_order_error_persists_completed_and_failed_charges_then_resumes() {
+    let case = retry_case("streaming-parallel-ooo-resume");
+    let source = Arc::new(fs::read(&case.source_path).unwrap());
+    let etag = case.physical().source_validator().value.clone();
+    let total_size = case.physical().source_size();
+    let range0_start = case.ranges[0].start();
+    let fail_range0 = Arc::new(AtomicBool::new(true));
+    let server_fail_range0 = Arc::clone(&fail_range0);
+    let server_source = Arc::clone(&source);
+    let server_etag = etag.clone();
+    let fast_served = Arc::new(AtomicUsize::new(0));
+    let server_fast_served = Arc::clone(&fast_served);
+
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        if start == range0_start && server_fail_range0.load(Ordering::Acquire) {
+            // Wait until at least one higher-index range finished out-of-order,
+            // then return a terminal 404 so range 0 fails while 1..N are already done.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while server_fast_served.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let resp = status_only("404 Not Found");
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+            return;
+        }
+        let body = &server_source[start as usize..end_exclusive as usize];
+        let resp = science_response(
+            "206 Partial Content",
+            &[
+                ("ETag", server_etag.clone()),
+                (
+                    "Content-Range",
+                    format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                ),
+                ("Content-Length", body.len().to_string()),
+            ],
+            body,
+        );
+        let _ = stream.write_all(&resp);
+        let _ = stream.flush();
+        if start != range0_start {
+            server_fast_served.fetch_add(1, Ordering::AcqRel);
+        }
+    });
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        science_asset(&server.url_root, case.physical(), Some(&etag), None, None),
+    )
+    .unwrap()
+    .with_parallel_range_workers(4)
+    .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let first_err = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    assert_eq!(first_err, Error::ResponseInvalid);
+
+    // P1-1: failed request charge must be persisted (never refunded) AND
+    // out-of-order completed ranges must be committed in strictly ascending order!
+    let cp_after_fail = case.checkpoint();
+    assert!(
+        counter(&cp_after_fail, "failed_science_request_count") >= 1,
+        "failed request must be durably charged in checkpoint: {cp_after_fail}"
+    );
+    let committed_after_fail = cp_after_fail["completed_ranges"].as_array().unwrap();
+    assert!(
+        !committed_after_fail.is_empty(),
+        "out-of-order completed ranges must not be dropped by HOL blocking"
+    );
+    let idxs: Vec<u64> = committed_after_fail
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
+    assert!(
+        idxs.windows(2).all(|w| w[0] < w[1]),
+        "completed_ranges must stay strictly ascending: {idxs:?}"
+    );
+
+    // Now fix Range 0 and resume — must fill the gap, stay sorted, keep failed charge, and match bytes!
+    fail_range0.store(false, Ordering::Release);
+    let resume_executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let resumed = resume_executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .expect("resumed multi-worker execution must fill gap and complete");
+    server.stop();
+
+    assert!(resumed.complete());
+    assert!(resumed.accounting().failed_science_request_count() >= 1);
+    let cp_final = case.checkpoint();
+    let final_idxs: Vec<u64> = cp_final["completed_ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        final_idxs,
+        (0..case.ranges.len() as u64).collect::<Vec<_>>()
+    );
+    let part_bytes = fs::read(case.bootstrap.science_workspace_v2().part_path()).unwrap();
+    for range in &case.ranges {
+        let s = range.start() as usize;
+        let e = range.end_exclusive() as usize;
+        assert_eq!(&part_bytes[s..e], &source[s..e]);
+    }
+}
+
+#[test]
+fn streaming_parallel_terminal_error_wakes_sleeping_429_workers_immediately() {
+    let case = retry_case("streaming-parallel-429-wake");
+    let etag = case.physical().source_validator().value.clone();
+    let range0_start = case.ranges[0].start();
+    let saw_429 = Arc::new(AtomicBool::new(false));
+    let server_saw_429 = Arc::clone(&saw_429);
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        let (start, _) = parse_request_range(req).expect("Range header");
+        if start == range0_start {
+            // Wait until another worker got 429 and entered the 30s backoff sleep,
+            // then trigger a terminal 404 to wake all sleeping workers via stop_flag.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !server_saw_429.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(40));
+            let _ = stream.write_all(&status_only("404 Not Found"));
+        } else {
+            server_saw_429.store(true, Ordering::Release);
+            let resp = science_response(
+                "429 Too Many Requests",
+                &[
+                    ("Retry-After", "30".to_owned()),
+                    ("Content-Length", "0".to_owned()),
+                ],
+                &[],
+            );
+            let _ = stream.write_all(&resp);
+        }
+        let _ = stream.flush();
+    });
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4);
+    let started = Instant::now();
+    let err = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    server.stop();
+
+    assert_eq!(err, Error::ResponseInvalid);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "terminal error must wake 30s-sleeping 429 sibling workers immediately (elapsed={elapsed:?})"
+    );
+    let cp = case.checkpoint();
+    assert!(
+        counter(&cp, "failed_science_request_count") >= 2,
+        "both 429 and terminal 404 requests must be charged: {cp}"
+    );
+}
+
+#[test]
+fn streaming_parallel_single_flight_auth_refresh_recovers_401() {
+    let case = retry_case("streaming-parallel-auth-refresh");
+    let source = Arc::new(fs::read(&case.source_path).unwrap());
+    let etag = case.physical().source_validator().value.clone();
+    let total_size = case.physical().source_size();
+    let server_source = Arc::clone(&source);
+    let server_etag = etag.clone();
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        if science_request_header(req, "Authorization") == Some("Bearer refreshed-token") {
+            let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+            let body = &server_source[start as usize..end_exclusive as usize];
+            let resp = science_response(
+                "206 Partial Content",
+                &[
+                    ("ETag", server_etag.clone()),
+                    (
+                        "Content-Range",
+                        format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                    ),
+                    ("Content-Length", body.len().to_string()),
+                ],
+                body,
+            );
+            let _ = stream.write_all(&resp);
+        } else {
+            let _ = stream.write_all(&status_only("401 Unauthorized"));
+        }
+        let _ = stream.flush();
+    });
+
+    let asset = science_asset_with_bearer(&server.url_root, case.physical(), &etag, "stale-token");
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&refresh_calls);
+    let phys_clone = case.physical().clone();
+    let etag_clone = etag.clone();
+    let refresh_root = server.url_root.clone();
+    let hook: Arc<crate::nisar_science_transfer_v2::SharedScienceAssetRefreshHook> =
+        Arc::new(move |_, _| {
+            calls_ref.fetch_add(1, Ordering::AcqRel);
+            thread::sleep(Duration::from_millis(30));
+            Ok(Arc::new(science_asset_with_bearer(
+                &refresh_root,
+                &phys_clone,
+                &etag_clone,
+                "refreshed-token",
+            )))
+        });
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_auth_refresh_hook(hook);
+    let result = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .expect("single-flight auth refresh under 4 workers must succeed");
+    server.stop();
+
+    assert!(result.complete());
+    assert_eq!(
+        refresh_calls.load(Ordering::Acquire),
+        1,
+        "concurrent 401 must trigger exactly 1 single-flight auth refresh"
+    );
+    let part_bytes = fs::read(case.bootstrap.science_workspace_v2().part_path()).unwrap();
+    for range in &case.ranges {
+        let s = range.start() as usize;
+        let e = range.end_exclusive() as usize;
+        assert_eq!(&part_bytes[s..e], &source[s..e]);
+    }
+}
+
+/// Regression test for Item 187 R2-P1-1:
+/// When prior partial-body failures leave `remaining_response_budget_bytes <
+/// total_unit_span_bytes` across >= 2 uncompleted Ranges entering
+/// `execute_streaming_work_queue` (`workers = 4`), the executor MUST gate even
+/// `attempts == 1` against the unified byte budget pool, return
+/// `CombinedBudgetExceeded` (never `RecoveryInvalid`), never exceed
+/// `max_response_body_bytes`, and leave a valid checkpoint on disk.
+#[test]
+fn streaming_parallel_partial_body_deficit_fails_with_combined_budget_exceeded_without_poisoning_checkpoint(
+) {
+    let case = retry_case("streaming-parallel-r2-budget-deficit");
+    let source = Arc::new(fs::read(&case.source_path).unwrap());
+    let etag = case.physical().source_validator().value.clone();
+    let total_size = case.physical().source_size();
+    let server_source = Arc::clone(&source);
+    let server_etag = etag.clone();
+    let round2_mode = Arc::new(AtomicBool::new(false));
+    let server_round2 = Arc::clone(&round2_mode);
+    let round2_served_bytes = Arc::new(AtomicUsize::new(0));
+    let server_r2_bytes = Arc::clone(&round2_served_bytes);
+
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        let full = &server_source[start as usize..end_exclusive as usize];
+        if !server_round2.load(Ordering::Acquire) {
+            // Round 1: serve half of the body then close so partial observed
+            // bytes are durably charged under the never-refund invariant.
+            let half = full.len() / 2;
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nETag: {}\r\nContent-Range: bytes {start}-{}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_etag,
+                end_exclusive - 1,
+                full.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&full[..half]);
+            let _ = stream.flush();
+        } else {
+            server_r2_bytes.fetch_add(full.len(), Ordering::AcqRel);
+            let resp = science_response(
+                "206 Partial Content",
+                &[
+                    ("ETag", server_etag.clone()),
+                    (
+                        "Content-Range",
+                        format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                    ),
+                    ("Content-Length", full.len().to_string()),
+                ],
+                full,
+            );
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+        }
+    });
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+
+    // Round 1: partial-body failures persist observed byte charges & Interrupted state.
+    let round1 = NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        science_asset(&server.url_root, case.physical(), Some(&etag), None, None),
+    )
+    .unwrap()
+    .with_parallel_range_workers(4)
+    .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let _r1_err = round1
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    let cp_r1 = case.checkpoint();
+    assert!(
+        counter(&cp_r1, "observed_science_response_body_bytes") > 0,
+        "round 1 must persist partial observed bytes: {cp_r1}"
+    );
+    assert!(
+        counter(&cp_r1, "failed_science_request_count") >= 1,
+        "round 1 must persist failed request count: {cp_r1}"
+    );
+
+    // Tighten remaining response byte budget so `remaining < total_unit_span_bytes`
+    // (leaving strictly less than even 1 single remaining Range so NO over-budget
+    // request may be sent in Round 2).
+    let budget = case.physical().budget_projection();
+    let completed_indices: std::collections::BTreeSet<usize> = cp_r1["completed_ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap() as usize)
+        .collect();
+    let uncompleted_lens: Vec<u64> = case
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !completed_indices.contains(idx))
+        .map(|(_, r)| r.len().unwrap())
+        .collect();
+    assert!(
+        uncompleted_lens.len() >= 2,
+        "need >= 2 uncompleted ranges to enter execute_streaming_work_queue"
+    );
+    let min_uncompleted = *uncompleted_lens.iter().min().unwrap();
+    let planning_bytes = counter(&cp_r1, "committed_planning_response_body_bytes");
+    let current_reserved = counter(&cp_r1, "reserved_science_response_body_bytes");
+    let remaining_now = budget
+        .max_response_body_bytes()
+        .saturating_sub(planning_bytes)
+        .saturating_sub(current_reserved);
+    let keep_allowance = (min_uncompleted / 2).min(remaining_now);
+    let extra_charge = remaining_now.saturating_sub(keep_allowance);
+    if extra_charge > 0 {
+        let (lineage, record) = case.anchor.state.lock().unwrap().clone().unwrap();
+        let advanced = advance_legacy_science_state_v2_for_test(
+            case.bootstrap.science_workspace_v2(),
+            &record,
+            &[LegacyScienceChangeV2ForTest::ChargeFailedBodyBytes(
+                extra_charge,
+            )],
+            false,
+        );
+        *case.anchor.state.lock().unwrap() = Some((lineage, advanced));
+    }
+
+    // Round 2: must enter streaming queue (`workers = 4`), refuse BEFORE sending
+    // over-budget requests, return CombinedBudgetExceeded, and keep checkpoint valid.
+    round2_mode.store(true, Ordering::Release);
+    let round2 = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let r2_err = round2
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        r2_err,
+        Error::CombinedBudgetExceeded,
+        "must fail with CombinedBudgetExceeded instead of RecoveryInvalid"
+    );
+    assert_eq!(
+        round2_served_bytes.load(Ordering::Acquire),
+        0,
+        "no over-budget HTTP Range request may be sent when remaining_response_bytes < unit_span"
+    );
+    let cp_r2 = case.checkpoint();
+    assert!(
+        counter(&cp_r2, "committed_planning_response_body_bytes")
+            + counter(&cp_r2, "reserved_science_response_body_bytes")
+            <= budget.max_response_body_bytes(),
+        "persisted checkpoint must never exceed max_response_body_bytes: {cp_r2}"
+    );
+    assert!(
+        cp_r2["state"].as_str() == Some("Interrupted")
+            || cp_r2["state"].as_str() == Some("InProgress"),
+        "checkpoint state must remain valid for budget upgrade/recovery: {cp_r2}"
+    );
+    // Verify checkpoint is NOT poisoned: re-executing still validates cleanly
+    // and returns CombinedBudgetExceeded (never RecoveryInvalid).
+    let r3_err = round2
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    server.stop();
+    assert_eq!(r3_err, Error::CombinedBudgetExceeded);
+}
+
+#[test]
+fn streaming_parallel_exhausted_request_budget_exits_promptly_without_deadlock() {
+    let case = retry_case("streaming-req-budget-exhaust");
+    let source = fs::read(&case.source_path).unwrap();
+    let etag = case.physical().source_validator().value.clone();
+    assert!(
+        case.ranges.len() >= 2,
+        "fixture must contain >= 2 ranges so multiple workers enter slot reservation"
+    );
+
+    let served_requests = Arc::new(AtomicUsize::new(0));
+    let server_served = Arc::clone(&served_requests);
+    let server_etag = etag.clone();
+    let total_size = source.len();
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        server_served.fetch_add(1, Ordering::AcqRel);
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        // Briefly hold the sole in-flight request so sibling workers park in
+        // the slot-reservation wait loop and verify they wake cleanly on exit.
+        thread::sleep(Duration::from_millis(40));
+        let slice = &source[start as usize..end_exclusive as usize];
+        let resp = science_response(
+            "206 Partial Content",
+            &[
+                ("ETag", server_etag.clone()),
+                (
+                    "Content-Range",
+                    format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                ),
+                ("Content-Length", slice.len().to_string()),
+            ],
+            slice,
+        );
+        let _ = stream.write_all(&resp);
+        let _ = stream.flush();
+    });
+
+    // Seed the checkpoint against the SAME server URL with all but 1 science
+    // request slot already spent so multiple concurrent workers collide on
+    // `remaining_req_slots == 0` while one worker holds the sole remaining
+    // reservation (PRRT_kwDOV-KneM7IltFT).
+    let seed_asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let seed_remote_source = NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+        seed_asset.effective_url(),
+        &case.work,
+        &case.completed,
+        case.physical(),
+    )
+    .unwrap();
+    let init_executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), seed_asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let seed_control = WorkerControl::default();
+    seed_control.set_paused_for_test(true);
+    let seed_auth = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: seed_remote_source,
+        anchor: &case.anchor,
+    };
+    let _ = init_executor.execute(&case.work, &case.completed, &seed_auth, &seed_control);
+
+    let cp_init = case.checkpoint();
+    let budget = case.physical().budget_projection();
+    let max_sci_reqs = budget.max_science_request_count().min(
+        budget
+            .max_request_count()
+            .saturating_sub(counter(&cp_init, "committed_planning_request_count")),
+    );
+    let already_reserved = counter(&cp_init, "reserved_science_request_count");
+    let to_charge = max_sci_reqs
+        .saturating_sub(already_reserved)
+        .saturating_sub(1);
+    assert!(to_charge > 0 || max_sci_reqs == 1);
+    if to_charge > 0 {
+        let (lineage, record) = case.anchor.state.lock().unwrap().clone().unwrap();
+        let advanced = advance_legacy_science_state_v2_for_test(
+            case.bootstrap.science_workspace_v2(),
+            &record,
+            &[LegacyScienceChangeV2ForTest::ChargeFailedRequests(
+                to_charge,
+            )],
+            false,
+        );
+        *case.anchor.state.lock().unwrap() = Some((lineage, advanced));
+    }
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_science_coalesce_max_span_bytes(0)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let err = thread::scope(|s| {
+        let exec_ref = &executor;
+        let work_ref = &case.work;
+        let completed_ref = &case.completed;
+        let auth_ref = &authority;
+        s.spawn(move || {
+            let res =
+                exec_ref.execute(work_ref, completed_ref, auth_ref, &WorkerControl::default());
+            let _ = done_tx.send(res);
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("workers deadlocked waiting for exhausted request slots")
+    })
+    .unwrap_err();
+    server.stop();
+
+    assert_eq!(err, Error::CombinedBudgetExceeded);
+    assert!(
+        served_requests.load(Ordering::Acquire) <= 1,
+        "at most 1 request may be served with 1 remaining request slot"
+    );
+    let cp_after = case.checkpoint();
+    assert!(
+        counter(&cp_after, "reserved_science_request_count") <= max_sci_reqs,
+        "persisted reserved_science_request_count must stay within budget: {cp_after}"
+    );
+}
+
+#[test]
+fn streaming_parallel_shutdown_persists_queued_and_in_flight_success_charges() {
+    let case = retry_case("streaming-shutdown-charge");
+    let source = fs::read(&case.source_path).unwrap();
+    let etag = case.physical().source_validator().value.clone();
+    assert!(case.ranges.len() >= 2, "fixture must contain >= 2 ranges");
+
+    let served_requests = Arc::new(AtomicUsize::new(0));
+    let served_bytes = Arc::new(AtomicUsize::new(0));
+    let fail_once_idx = Arc::new(AtomicUsize::new(0));
+    let server_reqs = Arc::clone(&served_requests);
+    let server_bytes = Arc::clone(&served_bytes);
+    let server_seq = Arc::clone(&fail_once_idx);
+    let server_etag = etag.clone();
+    let total_size = source.len();
+    let fail_seq = case.ranges.len().saturating_sub(1).min(2);
+
+    let server = ConcurrentScienceServer::start(move |req, stream| {
+        let seq = server_seq.fetch_add(1, Ordering::AcqRel);
+        server_reqs.fetch_add(1, Ordering::AcqRel);
+        if seq == fail_seq {
+            // Non-transient 404 triggers shutdown while concurrent workers
+            // finish serving 206 responses and hit `rx.try_recv()` or
+            // `tx.send(...)` Err(SendError) (PRRT_kwDOV-KneM7IltFb).
+            thread::sleep(Duration::from_millis(10));
+            let body = b"missing";
+            let resp = science_response(
+                "404 Not Found",
+                &[("Content-Length", body.len().to_string())],
+                body,
+            );
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+            return;
+        }
+        let (start, end_exclusive) = parse_request_range(req).expect("Range header");
+        let slice = &source[start as usize..end_exclusive as usize];
+        server_bytes.fetch_add(slice.len(), Ordering::AcqRel);
+        let resp = science_response(
+            "206 Partial Content",
+            &[
+                ("ETag", server_etag.clone()),
+                (
+                    "Content-Range",
+                    format!("bytes {start}-{}/{total_size}", end_exclusive - 1),
+                ),
+                ("Content-Length", slice.len().to_string()),
+            ],
+            slice,
+        );
+        let _ = stream.write_all(&resp);
+        let _ = stream.flush();
+    });
+
+    let asset = science_asset(&server.url_root, case.physical(), Some(&etag), None, None);
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_parallel_range_workers(4)
+        .with_science_coalesce_max_span_bytes(0)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+
+    let mut observed_progress_bytes = 0_u64;
+    let err = executor
+        .execute_with_progress(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+            &mut |evt| {
+                if let crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Bytes(
+                    delta,
+                ) = evt
+                {
+                    observed_progress_bytes = observed_progress_bytes.saturating_add(delta);
+                }
+            },
+        )
+        .unwrap_err();
+    server.stop();
+
+    assert!(
+        !matches!(err, Error::Paused | Error::Cancelled),
+        "expected terminal non-transient failure, got {err:?}"
+    );
+    let cp = case.checkpoint();
+    let actual_reqs = served_requests.load(Ordering::Acquire) as u64;
+    let _server_bytes_attempted = served_bytes.load(Ordering::Acquire) as u64;
+    assert_eq!(
+        counter(&cp, "issued_science_request_count"),
+        actual_reqs,
+        "shutdown must persist EVERY issued request including discarded/queued Ok outcomes: {cp}"
+    );
+    assert_eq!(
+        counter(&cp, "reserved_science_request_count"),
+        actual_reqs,
+        "reserved_science_request_count must match actual issued requests: {cp}"
+    );
+    assert_eq!(
+        counter(&cp, "committed_science_request_count")
+            + counter(&cp, "failed_science_request_count"),
+        actual_reqs,
+        "committed + failed request counts must equal total issued requests: {cp}"
+    );
+    assert!(
+        counter(&cp, "observed_science_response_body_bytes") >= observed_progress_bytes,
+        "shutdown must persist ALL client-observed bytes (progress={observed_progress_bytes}) including discarded/queued Ok outcomes: {cp}"
+    );
+    assert_eq!(
+        counter(&cp, "reserved_science_response_body_bytes"),
+        counter(&cp, "observed_science_response_body_bytes"),
+        "reserved_science_response_body_bytes must match observed_science_response_body_bytes: {cp}"
+    );
+}

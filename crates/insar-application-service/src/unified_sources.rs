@@ -61,7 +61,8 @@ fn account_for_provider(provider: &str) -> Option<AccountId> {
         "nisar-dem.asf.earthdata"
         | "opera.lpdaac.earthdata"
         | "nasa.laads.earthdata"
-        | "nasa.lpdaac.earthdata" => Some(AccountId::Earthdata),
+        | "nasa.lpdaac.earthdata"
+        | "nasa.podaac.earthdata" => Some(AccountId::Earthdata),
         "copernicus.dataspace.odata" => Some(AccountId::Cdse),
         "usgs.eros.m2m" => Some(AccountId::UsgsM2m),
         "microsoft.planetary-computer" => Some(AccountId::Mpc),
@@ -85,7 +86,7 @@ fn account_rank(account: &AccountId) -> u8 {
 }
 
 pub(crate) fn project_sources() -> Result<Vec<SourceDescriptor>, String> {
-    let registry = ResourceRegistry::embedded_ref()?;
+    let registry = ResourceRegistry::active()?;
     let schemas = SearchFilterSchemaCatalog::embedded_ref()?;
     let mut sources = Vec::with_capacity(registry.resources.len());
     for resource in &registry.resources {
@@ -174,7 +175,7 @@ pub(crate) fn project_sources() -> Result<Vec<SourceDescriptor>, String> {
             filter_schema_id: schema.map(|s| s.schema_id.clone()),
             filter_schema_revision: schema.map(|s| u64::from(s.schema_revision)),
             // #22 B slice 3(c): the same default target search_start uses.
-            result_cap: crate::unified_search::unified_default_target(registry, resource),
+            result_cap: crate::unified_search::unified_default_target(&registry, resource),
             accounts,
             network_default: if bhoonidhi {
                 SourceNetworkDefault::SystemProxy
@@ -199,7 +200,7 @@ fn source_for_route(
     native_collection_id: Option<&str>,
     dataset: Option<&str>,
 ) -> Option<String> {
-    let registry = ResourceRegistry::embedded_ref().ok()?;
+    let registry = ResourceRegistry::active().ok()?;
     if let Some(logical_dataset) = logical_dataset {
         return registry
             .catalogue_search_resource_for_source(
@@ -337,7 +338,7 @@ struct CanonicalRouteKeys {
 }
 
 fn canonical_route_for_resource(resource_id: &str) -> Option<CanonicalRouteKeys> {
-    let registry = ResourceRegistry::embedded_ref().ok()?;
+    let registry = ResourceRegistry::active().ok()?;
     let resource = registry.resource(resource_id)?;
     let common = resource.common();
     if let ResourceDescriptor::ScienceDataset { science, .. } = resource {

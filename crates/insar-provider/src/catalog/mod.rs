@@ -168,6 +168,25 @@ pub fn validate_catalog_search_query(
             crate::asf::nisar::build_nisar_rslc_query(&clamped, profile)?;
             Ok(())
         }
+        (NISAR_PROVIDER_ID, logical_dataset)
+            if crate::asf::nisar_catalog::is_active_nisar_rslc_logical_dataset(logical_dataset) =>
+        {
+            let active_spec = crate::asf::nisar_catalog::resolve_active_nisar_rslc_route(
+                logical_dataset,
+                NISAR_PROVIDER_ID,
+                &clamped.native_collection_id,
+            )
+            .ok_or_else(|| {
+                insar_core::ContractError::new(
+                    "CATALOGUE_ROUTE_UNAVAILABLE",
+                    "NISAR 目录路由不可用",
+                    serde_json::Map::new(),
+                )
+                .expect("empty route context is safe")
+            })?;
+            crate::asf::nisar::build_nisar_rslc_query_for_active(&clamped, &active_spec)?;
+            Ok(())
+        }
         (
             "copernicus.dataspace.odata",
             "optical.sentinel-2.l2a" | "optical.sentinel-2.l1c" | "optical.sentinel-3.standard",

@@ -1475,6 +1475,120 @@ pub fn fetch_configured_quota_status_with_endpoints(
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GeeEecuEstimate {
+    pub estimated_eecu_seconds: f64,
+    pub min_eecu_seconds: f64,
+    pub max_eecu_seconds: f64,
+    pub monthly_limit_eecu_seconds: Option<f64>,
+    pub monthly_used_eecu_seconds: f64,
+    pub projected_utilization_pct: Option<f64>,
+    /// `"ok"` | `"warning"` (>=70% or 180..=1800s) | `"confirm_required"` (>=85% or >1800s)
+    pub budget_level: String,
+    pub requires_confirmation: bool,
+    pub calibrated_from_ledger: bool,
+    pub warning_zh: Option<String>,
+}
+
+const BASE_EECU_SECS_PER_PX_BAND_SCENE: f64 = 1.5e-6;
+const EECU_WARN_SECS: f64 = 180.0;
+const EECU_CONFIRM_SECS: f64 = 1_800.0;
+const EECU_WARN_UTIL_PCT: f64 = 70.0;
+const EECU_CONFIRM_UTIL_PCT: f64 = 85.0;
+
+/// Pre-execution EECU-second estimate with 70% warning and 85% confirmation guardrails,
+/// calibrated gently against the local monthly ledger when real profiles exist.
+pub fn estimate_job_eecu_seconds(
+    app_data_dir: &Path,
+    bbox: [f64; 4],
+    scale_m: f64,
+    band_count: usize,
+    scene_count_est: usize,
+    op_kind: &str,
+    monthly_limit_eecu_seconds: Option<f64>,
+) -> GeeEecuEstimate {
+    let min_lon = bbox[0].min(bbox[2]);
+    let max_lon = bbox[0].max(bbox[2]);
+    let min_lat = bbox[1].min(bbox[3]);
+    let max_lat = bbox[1].max(bbox[3]);
+    let mid_lat_rad = ((min_lat + max_lat) * 0.5).to_radians();
+    let eff_scale = if scale_m.is_finite() && scale_m > 0.0 {
+        scale_m.clamp(1.0, 50_000.0)
+    } else {
+        30.0
+    };
+    let width_m =
+        ((max_lon - min_lon).abs() * 111_320.0 * mid_lat_rad.cos().abs().max(0.08)).max(eff_scale);
+    let height_m = ((max_lat - min_lat).abs() * 111_320.0).max(eff_scale);
+    let pixels = (width_m / eff_scale) * (height_m / eff_scale);
+
+    let bands = (band_count.clamp(1, 16)) as f64;
+    let scenes = (scene_count_est.clamp(1, 120)) as f64;
+    let op_factor = match op_kind.trim().to_ascii_lowercase().as_str() {
+        "composite" => 1.0,
+        "index" => 1.15,
+        "zonal_stats" => 1.2,
+        "change_detect" | "change" => 2.2,
+        "time_series" => 3.0,
+        "script" => 2.0,
+        _ => 1.25,
+    };
+
+    let month_utc = current_utc_month_key();
+    let (ledger, _, _) = load_local_ledger_snapshot_for_month(app_data_dir, &month_utc);
+    let calibrated_from_ledger = ledger.has_eecu_profile
+        && (ledger.analysis_runs + ledger.chunk_downloads + ledger.script_runs) > 0;
+    let monthly_used = round_eecu_secs(ledger.profiled_eecu_seconds);
+
+    let raw_mid = (pixels * bands * scenes * op_factor * BASE_EECU_SECS_PER_PX_BAND_SCENE)
+        .clamp(0.05, 500_000.0);
+    let estimated_eecu_seconds = round_eecu_secs(raw_mid);
+    let min_eecu_seconds = round_eecu_secs((raw_mid * 0.6).max(0.03));
+    let max_eecu_seconds = round_eecu_secs((raw_mid * 1.8).min(900_000.0));
+
+    let effective_limit = monthly_limit_eecu_seconds.filter(|v| v.is_finite() && *v > 0.0);
+    let projected_utilization_pct = effective_limit
+        .map(|lim| (((monthly_used + estimated_eecu_seconds) / lim) * 1000.0).round() / 10.0);
+
+    let util_val = projected_utilization_pct.unwrap_or(0.0);
+    let (budget_level, requires_confirmation, warning_zh) = if util_val >= EECU_CONFIRM_UTIL_PCT
+        || estimated_eecu_seconds > EECU_CONFIRM_SECS
+    {
+        (
+                "confirm_required".to_owned(),
+                true,
+                Some(format!(
+                    "预估计算量约 {:.1} EECU-秒（月度预计占比 {:.1}%），已达 85% 或高耗时确认阈值，建议确认范围与分辨率后再执行。",
+                    estimated_eecu_seconds, util_val
+                )),
+            )
+    } else if util_val >= EECU_WARN_UTIL_PCT || estimated_eecu_seconds >= EECU_WARN_SECS {
+        (
+            "warning".to_owned(),
+            false,
+            Some(format!(
+                "预估计算量约 {:.1} EECU-秒（月度预计占比 {:.1}%），已接近配额预算预警线（70%）。",
+                estimated_eecu_seconds, util_val
+            )),
+        )
+    } else {
+        ("ok".to_owned(), false, None)
+    };
+
+    GeeEecuEstimate {
+        estimated_eecu_seconds,
+        min_eecu_seconds,
+        max_eecu_seconds,
+        monthly_limit_eecu_seconds: effective_limit,
+        monthly_used_eecu_seconds: monthly_used,
+        projected_utilization_pct,
+        budget_level,
+        requires_confirmation,
+        calibrated_from_ledger,
+        warning_zh,
+    }
+}
+
 pub fn get_gee_quota_status(app_data_dir: &Path, refresh: bool) -> Result<Value, String> {
     let creds = match super::load_saved_gee_credentials(app_data_dir) {
         Ok(Some(mat)) => mat,
@@ -2122,5 +2236,111 @@ mod tests {
             parent.last_quota_header.as_deref(),
             Some("http_429_rate_limited")
         );
+    }
+
+    #[test]
+    fn unit_estimate_job_eecu_seconds_guardrails_70_and_85_percent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-eecu-est-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Small job on fresh ledger -> ok (< 180s, < 70%)
+        let small = estimate_job_eecu_seconds(
+            &tmp,
+            [117.25, 31.82, 117.28, 31.85],
+            30.0,
+            2,
+            5,
+            "index",
+            Some(540_000.0),
+        );
+        assert_eq!(small.budget_level, "ok");
+        assert!(!small.requires_confirmation);
+        assert!(small.estimated_eecu_seconds > 0.0);
+        assert!(small.min_eecu_seconds <= small.estimated_eecu_seconds);
+        assert!(small.estimated_eecu_seconds <= small.max_eecu_seconds);
+        assert!(!small.calibrated_from_ledger);
+
+        // 2. Large job (> 1800 EECU-s) -> confirm_required
+        let huge = estimate_job_eecu_seconds(
+            &tmp,
+            [110.0, 28.0, 118.0, 35.0],
+            10.0,
+            4,
+            10,
+            "time_series",
+            Some(540_000.0),
+        );
+        assert!(huge.estimated_eecu_seconds > 1800.0);
+        assert_eq!(huge.budget_level, "confirm_required");
+        assert!(huge.requires_confirmation);
+
+        // 3. Monthly ledger at 72% -> warning (even for small job)
+        let month = current_utc_month_key();
+        apply_ledger_mutation_for_month(
+            &tmp,
+            &month,
+            LedgerMutationInput {
+                op_kind: GeeLedgerOpKind::AnalysisRun,
+                op_succeeded: true,
+                http_requests: 1,
+                wall_seconds: 10.0,
+                profiled_eecu_seconds: Some(540_000.0 * 0.72),
+                saw_rate_limit_or_restriction: None,
+                last_quota_header: None,
+                pending_profile_ids: Vec::new(),
+                updated_at_ms: now_epoch_ms(),
+            },
+        )
+        .unwrap();
+        let warn_est = estimate_job_eecu_seconds(
+            &tmp,
+            [117.25, 31.82, 117.28, 31.85],
+            30.0,
+            2,
+            5,
+            "index",
+            Some(540_000.0),
+        );
+        assert_eq!(warn_est.budget_level, "warning");
+        assert!(!warn_est.requires_confirmation);
+        assert!(warn_est.calibrated_from_ledger);
+        assert!(warn_est.projected_utilization_pct.unwrap() >= 70.0);
+
+        // 4. Monthly ledger at 86% -> confirm_required
+        apply_ledger_mutation_for_month(
+            &tmp,
+            &month,
+            LedgerMutationInput {
+                op_kind: GeeLedgerOpKind::AnalysisRun,
+                op_succeeded: true,
+                http_requests: 1,
+                wall_seconds: 10.0,
+                profiled_eecu_seconds: Some(540_000.0 * 0.14),
+                saw_rate_limit_or_restriction: None,
+                last_quota_header: None,
+                pending_profile_ids: Vec::new(),
+                updated_at_ms: now_epoch_ms(),
+            },
+        )
+        .unwrap();
+        let crit_est = estimate_job_eecu_seconds(
+            &tmp,
+            [117.25, 31.82, 117.28, 31.85],
+            30.0,
+            2,
+            5,
+            "index",
+            Some(540_000.0),
+        );
+        assert_eq!(crit_est.budget_level, "confirm_required");
+        assert!(crit_est.requires_confirmation);
+        assert!(crit_est.projected_utilization_pct.unwrap() >= 85.0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

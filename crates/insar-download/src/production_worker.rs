@@ -12,7 +12,8 @@ use insar_core::{
 };
 use insar_provider::asf::client::AsfHttpClient;
 use insar_provider::asf::download::{
-    resolve_asf_download, resolve_frozen_asf_asset, ResolvedDownloadSource,
+    resolve_asf_download, resolve_frozen_asf_asset, resolve_frozen_asf_asset_with_loopback,
+    ResolvedDownloadSource,
 };
 use insar_provider::orbit_download::OrbitHttpClient;
 use insar_provider::usgs_m2m::UsgsM2mSession;
@@ -980,6 +981,8 @@ pub struct ProductionDownloadWorker {
     nisar_writer_long_wait_after: Option<Duration>,
     #[cfg(test)]
     bypass_earthdata_auth_for_test: bool,
+    #[cfg(test)]
+    allow_loopback_frozen_url_for_test: bool,
     #[cfg(feature = "nisar-subset-production")]
     live_evidence: Option<Arc<NisarLiveAcceptanceEvidenceSink>>,
     #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -1213,6 +1216,8 @@ impl ProductionDownloadWorker {
             nisar_writer_long_wait_after: None,
             #[cfg(test)]
             bypass_earthdata_auth_for_test: false,
+            #[cfg(test)]
+            allow_loopback_frozen_url_for_test: false,
             #[cfg(feature = "nisar-subset-production")]
             live_evidence: None,
             #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -1672,24 +1677,27 @@ impl ProductionDownloadWorker {
         ) {
             Ok(anchor) => anchor,
             Err(error) => {
-                let code = match error {
-                crate::scheduler::NisarExecutionAnchorAuthorityError::CoordinatorUnavailable => {
-                    "NISAR_SUBSET_V2_COORDINATOR_UNAVAILABLE"
-                }
-                crate::scheduler::NisarExecutionAnchorAuthorityError::Store(_) => {
-                    "NISAR_SUBSET_V2_ANCHOR_AUTHORITY_FAILED"
-                }
+                let (code, reason_zh) = match error {
+                crate::scheduler::NisarExecutionAnchorAuthorityError::CoordinatorUnavailable => (
+                    "NISAR_SUBSET_V2_COORDINATOR_UNAVAILABLE",
+                    "NISAR V2 Store execution-anchor authority is unavailable.",
+                ),
+                crate::scheduler::NisarExecutionAnchorAuthorityError::Store(
+                    insar_store::StoreError::NisarSubsetExecutionAnchorInvalid
+                    | insar_store::StoreError::NisarSubsetExecutionAnchorLineageConflict,
+                ) => (
+                    "NISAR_SUBSET_V2_RECOVERY_INVALID",
+                    "NISAR V2 stored science recovery anchor failed integrity verification.",
+                ),
+                crate::scheduler::NisarExecutionAnchorAuthorityError::Store(_) => (
+                    "NISAR_SUBSET_V2_ANCHOR_AUTHORITY_FAILED",
+                    "NISAR V2 Store execution-anchor authority is unavailable.",
+                ),
                 crate::scheduler::NisarExecutionAnchorAuthorityError::ExecutionStopped => {
                     return nisar_v2_stopped_result(&work, destination, &control);
                 }
             };
-                return failure_result(
-                    &work,
-                    destination,
-                    code,
-                    "NISAR V2 Store execution-anchor authority is unavailable.",
-                    false,
-                );
+                return failure_result(&work, destination, code, reason_zh, false);
             }
         };
         let prepared =
@@ -2246,13 +2254,17 @@ impl ProductionDownloadWorker {
                 remote_source,
                 science_anchor.as_ref(),
             );
+        let shared_direct_range_url =
+            subset_transfer.shared_direct_range_url_for(asset.effective_url());
         let science_executor =
             match crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
                 subset_transfer,
                 Arc::clone(&asset),
             ) {
                 Ok(executor) => {
-                    let executor = executor.with_body_activity(body_activity);
+                    let executor = executor
+                        .with_body_activity(body_activity)
+                        .with_shared_direct_range_url(shared_direct_range_url);
                     let executor = match &bhoonidhi_bearer_hook {
                         Some(hook) => executor.with_bearer_auth_hook(Arc::clone(hook)),
                         None => executor,
@@ -2350,13 +2362,15 @@ impl ProductionDownloadWorker {
         }
         let writer_anchor =
             authority.writer_recovery_anchor_v2(&work.task.task_id, &work.item.item_id, &control);
+        let verified_mutation_marker = science_executor.last_verified_part_mutation_marker_sha256();
         let writer = match OfflineNisarSubsetWriter::new(
             work.task.output_root.clone(),
             Arc::clone(&self.destination_lease),
         ) {
             Ok(writer) => writer
                 .with_writer_recovery_anchor_v2(writer_anchor)
-                .with_output_slots_v2(Arc::clone(&self.nisar_writer_output_slots)),
+                .with_output_slots_v2(Arc::clone(&self.nisar_writer_output_slots))
+                .with_verified_part_mutation_marker_v2(verified_mutation_marker),
             Err(error) => {
                 return nisar_v2_writer_failure(
                     &work,
@@ -4540,8 +4554,19 @@ impl ProductionDownloadWorker {
                         .item
                         .payload
                         .get("file_size_remote")
-                        .and_then(serde_json::Value::as_u64);
-                    resolve_frozen_asf_asset(&work.item.item_id, url, &file_name, expected_size)
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&size| size > 0);
+                    #[cfg(test)]
+                    let allow_loopback = self.allow_loopback_frozen_url_for_test;
+                    #[cfg(not(test))]
+                    let allow_loopback = false;
+                    resolve_frozen_asf_asset_with_loopback(
+                        &work.item.item_id,
+                        url,
+                        &file_name,
+                        expected_size,
+                        allow_loopback,
+                    )
                 }
             }
         };
@@ -4763,14 +4788,28 @@ impl ProductionDownloadWorker {
             Ok(guard) => guard,
             Err(error) => return Self::destination_lease_failure(&work, &destination, error),
         };
+        let is_swot_hydrology = work
+            .task
+            .query
+            .get("resource_id")
+            .and_then(serde_json::Value::as_str)
+            == Some("science.swot.l2-hr.hydrology.v1")
+            || work
+                .item
+                .metadata
+                .get("dataset")
+                .and_then(serde_json::Value::as_str)
+                == Some("science.swot.l2-hr.hydrology.v1");
         // Downloader D3: an existing planned file is decided before
         // credentials, sessions and network admission.
+        let legacy_checksum = legacy_item_checksum(&work);
+        let strict_part_context = is_swot_hydrology || legacy_checksum.is_some();
         let gate_request = GateRequest {
             work: &work,
             destination: &destination,
             file_name: &resolved.file_name,
             authoritative_size: resolved.expected_size,
-            checksum: None,
+            checksum: legacy_checksum.as_ref(),
             reuse_needs_validation: false,
             store,
             control: &control,
@@ -4779,6 +4818,25 @@ impl ProductionDownloadWorker {
             Ok(passage) => passage,
             Err(result) => return *result,
         };
+        if passage.deferred_reuse.is_some() && destination.exists() {
+            // A reusable existing file the validated route may not finish on
+            // its evidence alone must never be overwritten by a fresh download:
+            // keep its bytes under a conflict name first.
+            if crate::local_reuse::quarantine_conflict(
+                &destination,
+                &crate::local_reuse::conflict_stamp(&timestamp_now()),
+            )
+            .is_err()
+            {
+                return failure_result(
+                    &work,
+                    destination,
+                    "LOCAL_REUSE_QUARANTINE_FAILED",
+                    "已有文件无法改名另存（可能被占用或无权限），未改动",
+                    true,
+                );
+            }
+        }
         let request = match TransferRequest::new(
             work.task.task_id.clone(),
             work.item.item_id.clone(),
@@ -4796,7 +4854,9 @@ impl ProductionDownloadWorker {
                     false,
                 );
             }
-        };
+        }
+        .with_checksum(legacy_checksum.clone())
+        .with_strict_part_context(strict_part_context);
         #[cfg(test)]
         let bypass_burst_auth_for_test = burst_asset && self.bypass_earthdata_auth_for_test;
         #[cfg(not(test))]
@@ -4888,12 +4948,29 @@ impl ProductionDownloadWorker {
             });
         }
         classify_asf_dataset_access_restriction(&work, &mut result.failure);
-        let outcome = if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
-            DownloadOutcome::Cancelled
-        } else {
-            result.outcome
-        };
+        let mut outcome =
+            if result.outcome == DownloadOutcome::Interrupted && control.is_cancelled() {
+                DownloadOutcome::Cancelled
+            } else {
+                result.outcome
+            };
         let landed_sha256 = self.transfer.take_landed_sha256(&destination);
+        if outcome == DownloadOutcome::Completed && is_swot_hydrology {
+            let intact = matches!(
+                crate::probe_existing_path(&destination),
+                Ok(crate::StructuralIntegrity::Intact)
+            );
+            if !intact {
+                let _ = std::fs::remove_file(&destination);
+                outcome = DownloadOutcome::Failed;
+                result.failure = Some(DownloadFailure {
+                    code: "DL002".to_string(),
+                    reason_zh: "SWOT 水文产品文件结构校验未通过（非合法 ZIP/NetCDF-4 归档或内容截断），已拦截损坏文件落盘。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+        }
         if outcome == DownloadOutcome::Completed {
             record_local_landing(&gate_request, passage, landed_sha256);
         }
@@ -4907,6 +4984,24 @@ impl ProductionDownloadWorker {
             failure: result.failure,
             finished_at: timestamp_now(),
         }
+    }
+}
+
+/// The Provider checksum a frozen legacy item carries in its metadata (for
+/// example the SWOT CMR UMM-G granule checksum captured at search time).
+fn legacy_item_checksum(work: &DownloadWork) -> Option<ExpectedChecksum> {
+    match (
+        work.item
+            .metadata
+            .get("checksum_algorithm")
+            .and_then(serde_json::Value::as_str),
+        work.item
+            .metadata
+            .get("checksum_value")
+            .and_then(serde_json::Value::as_str),
+    ) {
+        (Some(algorithm), Some(value)) => ExpectedChecksum::new(algorithm, value).ok(),
+        _ => None,
     }
 }
 
@@ -7589,12 +7684,25 @@ pub(crate) fn nisar_v2_planning_failure_after(
 }
 
 #[cfg(feature = "nisar-subset-production")]
-fn nisar_science_parallel_range_workers(provider_id: &str) -> usize {
+fn nisar_science_parallel_range_workers_with_segments(
+    provider_id: &str,
+    per_file_segments: u8,
+) -> usize {
     if provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
         1
     } else {
-        4
+        match usize::from(per_file_segments) {
+            0..=2 => 4,
+            3..=6 => 6,
+            other => other.clamp(4, 8),
+        }
     }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn nisar_science_parallel_range_workers(provider_id: &str) -> usize {
+    let configured = crate::transfer_engine_prefs::active_transfer_engine_prefs().per_file_segments;
+    nisar_science_parallel_range_workers_with_segments(provider_id, configured)
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -9529,7 +9637,8 @@ mod tests {
     }
 
     #[test]
-    fn burst_resolver_authoritative_worker_completes_exact_tiff_and_xml_session_chain() {
+    fn local_reuse_burst_resolver_authoritative_worker_completes_exact_tiff_and_xml_session_chain()
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -9659,6 +9768,46 @@ mod tests {
             }
         });
 
+        // Intact, unledgered extracted files must finish before admission.
+        let folder = output_root.join(BURST_NATIVE_PRODUCT_ID);
+        fs::create_dir_all(&folder).unwrap();
+        for (item, name, data) in [
+            (
+                &items[0],
+                BURST_TIFF_NAME,
+                crate::local_reuse::tests::tiff_bytes(&[1; 32], 0),
+            ),
+            (&items[1], BURST_XML_NAME, expected_xml.clone()),
+        ] {
+            let path = folder.join(name);
+            fs::write(&path, &data).unwrap();
+            let reused = worker.execute(
+                DownloadWork {
+                    task: task.clone(),
+                    item: item.clone(),
+                },
+                WorkerControl::default(),
+                &mut |_| {},
+            );
+            assert_eq!(reused.outcome, DownloadOutcome::Skipped);
+            assert_eq!(fs::read(&path).unwrap(), data);
+            assert_eq!(admission.snapshot().grants, 0);
+            fs::write(&path, &data[..data.len() - 1]).unwrap();
+        }
+        let conflicts = || {
+            fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".eostage-conflict-")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(conflicts().is_empty());
+
         let results = items
             .iter()
             .cloned()
@@ -9683,6 +9832,11 @@ mod tests {
             [DownloadOutcome::Completed, DownloadOutcome::Completed]
         );
         assert!(results.iter().all(|result| result.attempt_count == 1));
+        let quarantined = conflicts();
+        assert_eq!(quarantined.len(), 2);
+        for entry in quarantined {
+            fs::remove_file(entry.path()).unwrap();
+        }
         assert_eq!(results[0].bytes_written, 1_024);
         assert_eq!(results[1].bytes_written, expected_xml.len() as u64);
         assert_eq!(
@@ -10315,6 +10469,53 @@ mod tests {
         assert_eq!(
             worker.bhoonidhi_transfer.as_ref().unwrap().proxy_policy(),
             ProxyPolicy::System
+        );
+    }
+
+    #[test]
+    fn nisar_science_parallel_range_workers_enforces_bhoonidhi_one_and_asf_range() {
+        for segments in [1_u8, 2, 4, 6, 8, 12, 16] {
+            assert_eq!(
+                super::nisar_science_parallel_range_workers_with_segments(
+                    insar_provider::catalog::BHOONIDHI_PROVIDER_ID,
+                    segments,
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                2
+            ),
+            4
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                4
+            ),
+            6
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                8
+            ),
+            8
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments(
+                insar_provider::catalog::NISAR_PROVIDER_ID,
+                16
+            ),
+            8
+        );
+        let asf_workers =
+            super::nisar_science_parallel_range_workers(insar_provider::catalog::NISAR_PROVIDER_ID);
+        assert!(
+            (4..=8).contains(&asf_workers),
+            "expected ASF science workers in 4..=8, got {asf_workers}"
         );
     }
 
@@ -11206,7 +11407,15 @@ mod tests {
         assert!(bhoonidhi_workers >= 1);
         assert!(bhoonidhi_workers <= crate::BHOONIDHI_MAX_CONCURRENT_DOWNLOADS);
         assert_eq!(bhoonidhi_workers, 1);
-        assert_eq!(super::nisar_science_parallel_range_workers("asf.nisar"), 4);
+        let asf_workers = super::nisar_science_parallel_range_workers("asf.nisar");
+        assert!(
+            (4..=8).contains(&asf_workers),
+            "expected ASF science workers in 4..=8, got {asf_workers}"
+        );
+        assert_eq!(
+            super::nisar_science_parallel_range_workers_with_segments("asf.nisar", 4),
+            6
+        );
     }
 
     #[test]

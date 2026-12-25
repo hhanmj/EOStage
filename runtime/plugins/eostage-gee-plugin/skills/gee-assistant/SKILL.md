@@ -1,6 +1,6 @@
 ---
 name: gee-assistant
-description: "Operational workflow for EOStage native Google Earth Engine tools (gee_catalog_search, gee_dataset_advisor, gee_check_availability, gee_export_preflight, gee_cloud_analyze, gee_chunked_download, gee_script_inspect, gee_quota_status)."
+description: "Operational workflow for EOStage native Google Earth Engine tools (gee_catalog_search, gee_dataset_advisor, gee_check_availability, gee_export_preflight, gee_cloud_analyze, gee_chunked_download, gee_quota_status) with read-only plan confirmation cards."
 author: EOStage
 license: GPL-3.0-or-later
 ---
@@ -9,7 +9,7 @@ license: GPL-3.0-or-later
 
 ## Trigger
 
-Activate this skill whenever `eostage-gee-plugin` is enabled and the user asks to discover GEE datasets, check scene availability over an AOI, run GEE cloud composites/indices, inspect or optimize an Earth Engine script, or export GeoTIFF rasters to disk.
+Activate this skill whenever `eostage-gee-plugin` is enabled and the user asks to discover GEE datasets, check scene availability over an AOI, run GEE cloud composites/indices, review a proposed cloud analysis plan in the read-only confirmation card, or export GeoTIFF rasters to disk.
 
 ## Inputs & Units
 
@@ -28,14 +28,15 @@ Follow this sequential pipeline using only the enabled native EOStage GEE tools:
    - Query matching public collections (prefer `COPERNICUS/S2_SR_HARMONIZED` and `LANDSAT/LC08/C02/T1_L2` / `LC09/C02/T1_L2`; never mix `TOA` and `SR`).
 3. **Spatiotemporal Availability Check (`gee_check_availability`)**:
    - Verify concrete image counts, acquisition date span, and cloud coverage over the active AOI before heavy analysis or download planning.
-4. **Cloud Computation or Script Review (`gee_cloud_analyze` / `gee_script_inspect`)**:
+4. **Cloud Computation (`gee_cloud_analyze`) & Read-Only Plan Confirmation**:
    - Filter early in time and space, defer `.clip()` / `.reproject()`, avoid double baseline shifting on `_HARMONIZED` Sentinel-2 assets, and validate index/reduction outputs.
+   - The user never writes or submits scripts directly: cloud analysis plans are reviewed through the read-only plan & quota confirmation card (collapsed provenance drawer only).
 5. **Preflight & Safe Chunked Export (`gee_export_preflight` -> `gee_chunked_download`)**:
    - Run export preflight to verify pixel count, byte estimate, and tiling safety before writing GeoTIFF chunks to the target directory.
 
 ## Companion Built-in Skills
 
-- `gee-textbook-cookbook`: Consult via `skill_read` for 5 methodology handbook chapters and 10 engineering guardrail cards (Cloud Score+ vs SCL, harmonic/Theil-Sen trends, Olofsson 2014 unbiased area estimation, EECU quota safety, provenance ledger, DAG debugging).
+- `gee-textbook-cookbook`: Consult via `skill_read` for 5 methodology handbook chapters and 12 engineering guardrail cards (Cloud Score+ vs SCL, harmonic/Theil-Sen trends, Olofsson 2014 unbiased area estimation, EECU quota safety, provenance ledger, DAG debugging, self-healing retry ladder, and publication cartography standards).
 - `eo-analysis-recipes`: Consult for 83 runnable GEE Python recipes covering specific sensors and environmental indices.
 
 ## Failure & Stop Conditions
@@ -49,3 +50,7 @@ Every GEE task summary must report:
 1. Exact verified collection ID(s), temporal range, cloud/QA mask rule, and radiometric scale rule.
 2. Observed availability count or preflight dimensions from tool responses (`gee_check_availability` / `gee_export_preflight`).
 3. Cloud analysis summary or verified output raster path(s) and CRS/resolution from `gee_chunked_download`.
+## Boundaries
+
+- **Auth prerequisites**: Requires an active Google Earth Engine OAuth session and a configured Google Cloud Project (`ee.Initialize(project=...)`), verified via `gee_quota_status` before cloud execution.
+- **Out of scope**: Do not use for offline local raster processing, SAR complex SLC phase interferometry (D-InSAR/SBAS), or bypassing GEE EECU/pixel export limits without `gee_export_preflight`.

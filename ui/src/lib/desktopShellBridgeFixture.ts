@@ -454,7 +454,7 @@ export function createBrowserFixtureDesktopShellBridge(
       diagnosticsRecord: async (input: any) => ({
         report_id: "diag-fixture",
         created_at: new Date().toISOString(),
-        app_version: "0.1.3",
+        app_version: "0.1.4",
         os: "fixture",
         arch: "fixture",
         category: input?.category || "frontend_error",
@@ -477,8 +477,36 @@ export function createBrowserFixtureDesktopShellBridge(
         failed: 0,
         message_zh: "没有待上报的本地诊断记录。",
       }),
+      getControlPlaneStatus: async () => ({
+        source: "embedded",
+        applied_revision: 0,
+        last_checked_at: null,
+        last_updated_at: null,
+        source_host: null,
+        last_http_status: null,
+        last_error_code: null,
+        refresh_hint_seconds: 28800,
+        release_notice: null,
+      }),
+      refreshControlPlane: async () => ({
+        outcome: "fallback_embedded",
+        previous_revision: 0,
+        upgraded: false,
+        status: {
+          source: "embedded",
+          applied_revision: 0,
+          last_checked_at: new Date().toISOString(),
+          last_updated_at: null,
+          source_host: null,
+          last_http_status: null,
+          last_error_code: null,
+          refresh_hint_seconds: 28800,
+          release_notice: null,
+        },
+        error_code: null,
+      }),
       checkAppUpdate: async () => ({
-        current_version: "0.1.3",
+        current_version: "0.1.4",
         latest_version: null,
         has_update: false,
         release_url: "https://github.com/hhanmj/EOStage/releases",
@@ -491,7 +519,7 @@ export function createBrowserFixtureDesktopShellBridge(
         install_strategy: "open_release_page",
         checked_at: new Date().toISOString(),
         status: "up_to_date",
-        message_zh: "当前已是最新版本（0.1.3）。",
+        message_zh: "当前已是最新版本 v0.1.4",
       }),
       downloadAndApplyAppUpdate: async () => {
         throw new Error("Browser Fixture does not support installer downloads");
@@ -515,7 +543,7 @@ export function createBrowserFixtureDesktopShellBridge(
       }),
     },
     app: {
-      getInfo: async () => ({ name: "EOStage", version: "0.1.3", offline: true }),
+      getInfo: async () => ({ name: "EOStage", version: "0.1.4", offline: true }),
     },
     window: {
       minimize: async () => ({ ok: true }),

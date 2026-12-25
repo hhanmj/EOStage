@@ -18,8 +18,7 @@ pub struct AsfCatalogArchiveWindow {
 /// exposed by their owning application route instead of being mislabeled as
 /// ASF sources.
 pub fn asf_catalog_capabilities() -> ProviderCapabilitiesResponse {
-    let registry =
-        ResourceRegistry::embedded_ref().expect("embedded Resource Registry must be valid");
+    let registry = ResourceRegistry::active().expect("active Resource Registry must be valid");
     ProviderCapabilitiesResponse {
         provider_id: ASF_PROVIDER_ID.to_owned(),
         available: true,
@@ -37,7 +36,7 @@ pub fn asf_catalog_capabilities() -> ProviderCapabilitiesResponse {
 /// from ASF's published mission coverage so reprocessed edge acquisitions are
 /// not silently excluded.
 pub fn asf_catalog_archive_window(dataset: &str) -> Option<AsfCatalogArchiveWindow> {
-    let registry = ResourceRegistry::embedded_ref().ok()?;
+    let registry = ResourceRegistry::active().ok()?;
     let resource = registry.resource_for_provider_selector(ASF_PROVIDER_ID, dataset)?;
     let ResourceDescriptor::ScienceDataset { science, .. } = resource else {
         return None;

@@ -117,6 +117,121 @@ pub fn outbound_text(text: &str) -> String {
     crate::outbound::redact_words(&text)
 }
 
+fn is_streaming_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '/' | '\\'
+                | ':'
+                | '.'
+                | '_'
+                | '-'
+                | '='
+                | '@'
+                | '?'
+                | '&'
+                | '%'
+                | '+'
+                | '~'
+                | '#'
+                | '$'
+        )
+}
+
+/// Returns the byte offset up to which `raw` has only complete ASCII tokens
+/// (and no unclosed PEM private key block or trailing multi-token redactor
+/// prefix). CJK prose, punctuation, and whitespace flush immediately with zero
+/// holdback, while slash-separated SAR acronyms (`IW/EW/SM/WV`,
+/// `SLC/GRD/RAW/OCN`, `SLC/Burst`) and local absolute POSIX/Windows paths are
+/// evaluated as full tokens before scrubbing.
+fn safe_streaming_prefix_end(raw: &str) -> usize {
+    let mut limit = raw.len();
+    if let Some(pem_start) = raw.find("-----BEGIN ") {
+        if !raw[pem_start..].contains("-----END ") {
+            limit = pem_start;
+        }
+    }
+    let slice = &raw[..limit];
+    let mut end = slice.len();
+    while let Some(c) = slice[..end].chars().next_back() {
+        if is_streaming_token_char(c) {
+            end -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    // If the safe prefix ends with whitespace right after one or more
+    // multi-token redactor prefix words (e.g. `"Authorization: Bearer "`,
+    // `"Basic "`, `"X-Api-Key: "`, `"login "`, dangling CJK secret keys),
+    // hold back the entire prefix chain so a split credential in the next
+    // chunk is scrubbed together with its header.
+    loop {
+        let ws_trimmed = slice[..end].trim_end();
+        if ws_trimmed.len() >= end {
+            break;
+        }
+        let word_start = ws_trimmed
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        if crate::outbound::is_streaming_holdback_word(&ws_trimmed[word_start..]) {
+            end = word_start;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Incremental outbound scrubber for live streaming deltas. Scrubs against the
+/// full accumulated step text (holding back only incomplete trailing ASCII
+/// tokens/PEM/credential headers) so chunk-initial `/E`, `/OCN`, `/B` are never
+/// misclassified as Unix absolute paths, while split local paths and secrets
+/// remain strictly redacted before any bytes leave the host.
+#[derive(Default)]
+pub struct StreamingDeltaScrubber {
+    emitted_scrubbed: String,
+}
+
+impl StreamingDeltaScrubber {
+    pub fn push_and_take_delta(&mut self, accumulated_raw: &str) -> String {
+        let safe_end = safe_streaming_prefix_end(accumulated_raw);
+        if safe_end == 0 {
+            return String::new();
+        }
+        self.take_from_scrubbed(outbound_text(&accumulated_raw[..safe_end]))
+    }
+
+    pub fn flush(&mut self, accumulated_raw: &str) -> String {
+        if accumulated_raw.is_empty() {
+            return String::new();
+        }
+        self.take_from_scrubbed(outbound_text(accumulated_raw))
+    }
+
+    pub fn reset(&mut self) {
+        self.emitted_scrubbed.clear();
+    }
+
+    fn take_from_scrubbed(&mut self, scrubbed: String) -> String {
+        if let Some(delta) = scrubbed.strip_prefix(&self.emitted_scrubbed) {
+            if delta.is_empty() {
+                return String::new();
+            }
+            let out = delta.to_owned();
+            self.emitted_scrubbed = scrubbed;
+            out
+        } else {
+            // A retroactive multi-token redaction altered an already-emitted
+            // prefix (e.g. a late netrc password or cross-space path/JSON).
+            // Re-sync to the current scrubbed prefix so subsequent deltas and
+            // flush() never stall permanently.
+            self.emitted_scrubbed = scrubbed;
+            String::new()
+        }
+    }
+}
+
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
     if text.chars().count() <= max {
@@ -694,5 +809,116 @@ mod tests {
         assert!(content.contains("仅作只读历史参考"), "{content}");
         assert!(content.contains("dataset=S2_SR"), "{content}");
         assert!(content.contains("count=4"), "{content}");
+    }
+
+    #[test]
+    fn streaming_delta_scrubber_preserves_sar_acronyms_and_redacts_split_paths() {
+        let stream = |chunks: &[&str]| -> String {
+            let mut scrubber = StreamingDeltaScrubber::default();
+            let mut raw = String::new();
+            let mut emitted = String::new();
+            for chunk in chunks {
+                raw.push_str(chunk);
+                emitted.push_str(&scrubber.push_and_take_delta(&raw));
+            }
+            emitted.push_str(&scrubber.flush(&raw));
+            emitted
+        };
+
+        // 1. Exact E2E chunking that previously produced IW[local-reference]W/SM,
+        //    SLC/GRD/RAW[local-reference], and SLC[local-reference]urst.
+        let sar_chunks = [
+            "Sentinel-1 支持 IW",
+            "/EW/SM/WV",
+            ", SLC/GRD/RAW",
+            "/OCN, SLC",
+            "/Burst",
+        ];
+        let sar_out = stream(&sar_chunks);
+        assert_eq!(
+            sar_out,
+            "Sentinel-1 支持 IW/EW/SM/WV, SLC/GRD/RAW/OCN, SLC/Burst"
+        );
+        assert!(!sar_out.contains("[local-reference]"), "{sar_out}");
+
+        // 2. Genuine POSIX absolute path split across chunks MUST stay redacted
+        //    and NEVER leak any path segment mid-stream.
+        let mut posix_scrubber = StreamingDeltaScrubber::default();
+        let mut posix_raw = String::new();
+        let mut posix_emitted = String::new();
+        for chunk in ["读取文件 /Us", "ers/ali", "ce/sec", "ret.txt 完成"] {
+            posix_raw.push_str(chunk);
+            let d = posix_scrubber.push_and_take_delta(&posix_raw);
+            assert!(
+                !d.contains("Users") && !d.contains("alice") && !d.contains("secret"),
+                "{d}"
+            );
+            posix_emitted.push_str(&d);
+        }
+        posix_emitted.push_str(&posix_scrubber.flush(&posix_raw));
+        assert_eq!(posix_emitted, "读取文件 [local-reference] 完成");
+
+        // 3. Genuine Windows absolute path split across chunks MUST stay redacted.
+        let mut win_scrubber = StreamingDeltaScrubber::default();
+        let mut win_raw = String::new();
+        let mut win_emitted = String::new();
+        for chunk in ["保存在 C:", "\\Users\\", "alice\\", "secret.txt。"] {
+            win_raw.push_str(chunk);
+            let d = win_scrubber.push_and_take_delta(&win_raw);
+            assert!(
+                !d.contains("Users") && !d.contains("alice") && !d.contains("secret"),
+                "{d}"
+            );
+            win_emitted.push_str(&d);
+        }
+        win_emitted.push_str(&win_scrubber.flush(&win_raw));
+        assert_eq!(win_emitted, "保存在 [local-reference]。");
+
+        // 4. Split Bearer header + token MUST stay redacted.
+        let bearer_out = stream(&["header: Bearer ", "secret_", "token_value done"]);
+        assert!(!bearer_out.contains("secret_token_value"), "{bearer_out}");
+        assert!(bearer_out.contains("[local-reference]"), "{bearer_out}");
+
+        // 5. Split Basic auth header + token + trailing text MUST redact cleanly
+        //    AND still emit the trailing text without stalling.
+        let basic_out = stream(&["Basic ", "abc12345 ", " trailing text"]);
+        assert_eq!(basic_out, "[local-reference]  trailing text");
+        assert!(!basic_out.contains("abc12345"), "{basic_out}");
+        assert!(basic_out.contains("trailing text"), "{basic_out}");
+
+        // 6. Chained Authorization + Bearer header split across chunks MUST hold
+        //    back both words and redact without stalling trailing text.
+        let chained_out = stream(&["Authorization: ", "Bearer ", "tok12345 ", "ok done"]);
+        assert_eq!(chained_out, "[local-reference] ok done");
+        assert!(!chained_out.contains("Authorization"), "{chained_out}");
+        assert!(!chained_out.contains("tok12345"), "{chained_out}");
+
+        // 7. Even if a prior emitted prefix diverges unexpectedly (simulated
+        //    retroactive rewrite like a late netrc password), subsequent deltas
+        //    and flush MUST continue emitting instead of stalling permanently.
+        let mut diverged = StreamingDeltaScrubber::default();
+        let mut div_raw = String::new();
+        let mut div_out = String::new();
+        div_raw.push_str("login ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str("alice ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str("password ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str("s3cr3t ");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_raw.push_str(" trailing text");
+        div_out.push_str(&diverged.push_and_take_delta(&div_raw));
+        div_out.push_str(&diverged.flush(&div_raw));
+        assert!(
+            div_out.ends_with(" trailing text"),
+            "trailing text must still emit after retroactive rewrite: {div_out:?}"
+        );
+        assert!(!div_out.contains("s3cr3t"), "{div_out:?}");
+
+        // 8. Non-secret prose using holdback words ("Basic concepts", "token budget")
+        //    still flushes cleanly without permanent holdback.
+        let prose_out = stream(&["Basic ", "concepts ", "and max_tokens ", "guide"]);
+        assert_eq!(prose_out, "Basic concepts and max_tokens guide");
     }
 }

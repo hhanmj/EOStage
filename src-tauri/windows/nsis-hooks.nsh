@@ -25,7 +25,7 @@
     !endif
     Pop $R9
     ${If} $R9 = 0
-    ${AndIf} $R8 < 12
+    ${AndIf} $R8 < 24
       IntOp $R8 $R8 + 1
       Sleep 250
       Goto eostage_wait_graceful_exit

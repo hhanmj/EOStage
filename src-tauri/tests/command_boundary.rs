@@ -280,6 +280,68 @@ fn external_urls_use_the_registered_native_os_opener() {
 }
 
 #[test]
+fn local_burst_to_safe_commands_are_typed_async_and_registered() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    let local_file_actions = include_str!("../src/local_file_actions.rs");
+    for command in [
+        "application_plan_local_s1_burst_safe",
+        "application_reconstruct_local_s1_burst_safe",
+    ] {
+        assert_eq!(
+            nearest_tauri_command_attribute(commands, command),
+            "#[tauri::command]",
+            "{command} must expose the async command wrapper"
+        );
+        let function_start = commands
+            .find(&format!("pub async fn {command}"))
+            .expect("typed command exists");
+        let body = &commands[function_start..];
+        assert!(
+            body.find("validate_application_window(&window)?")
+                .is_some_and(|offset| offset < 400),
+            "{command} must validate the calling application window first"
+        );
+        assert!(
+            body.find("tauri::async_runtime::spawn_blocking")
+                .is_some_and(|offset| offset < 1_000),
+            "{command} must move Burst scanning and .SAFE assembly off the Tauri main thread"
+        );
+        assert!(
+            shell.contains(&format!("commands::{command}")),
+            "{command} must be registered in the one Tauri host"
+        );
+    }
+    // The reconstruction command records every directory it just verified so the
+    // renderer can reveal it through the host-validated folder opener.
+    let reconstruct_start = commands
+        .find("pub async fn application_reconstruct_local_s1_burst_safe")
+        .expect("reconstruct command exists");
+    let reconstruct_body = &commands[reconstruct_start..reconstruct_start + 2_400];
+    assert!(reconstruct_body.contains("VerifiedLocalOutputDirectories"));
+    assert!(reconstruct_body.contains("created_safe_dirs"));
+    // The workbench folder opener is a typed, registered command backed by a
+    // host-side directory validator, never a raw renderer-provided path.
+    assert_eq!(
+        nearest_tauri_command_attribute(commands, "application_reveal_local_directory"),
+        "#[tauri::command]"
+    );
+    assert!(commands.contains("pub async fn application_reveal_local_directory"));
+    assert!(shell.contains("commands::application_reveal_local_directory"));
+    assert!(commands.contains("validate_local_directory_action_target"));
+    assert!(local_file_actions.contains("pub fn validate_local_directory_action_target"));
+    assert!(local_file_actions.contains("pub fn reveal_local_directory"));
+    assert!(local_file_actions.contains("pub struct VerifiedLocalOutputDirectories"));
+    assert!(shell.contains("VerifiedLocalOutputDirectories::default()"));
+    // The workspace fence for the Agent tools fails closed.
+    let agent = include_str!("../src/agent.rs");
+    assert!(agent.contains("fn local_burst_safe_authorized_roots"));
+    assert!(agent.contains("fn canonicalize_existing_ancestor"));
+    assert!(agent.contains("summarize_local_burst_safe_plan_for_agent"));
+    assert!(agent.contains("summarize_local_burst_safe_reconstruct_for_agent"));
+}
+
+#[test]
 fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity() {
     let raw_conf = include_str!("../tauri.conf.json");
     let config: serde_json::Value =
@@ -327,4 +389,121 @@ fn local_burst_l2_commands_are_typed_async_registered_and_spawn_blocking() {
         assert!(body.contains("tauri::async_runtime::spawn_blocking("));
         assert!(shell.contains(&format!("commands::{command}")));
     }
+}
+
+#[test]
+fn agent_session_artifact_hydration_command_and_contract_boundary() {
+    let shell = include_str!("../src/lib.rs");
+    let commands = include_str!("../src/commands.rs");
+    let schema = include_str!("../../contracts/v3/provider-contract.schema.json");
+    let session = include_str!("../../crates/insar-agent/src/session.rs");
+
+    assert!(shell.contains("commands::agent_read_session_artifact"));
+    assert!(commands.contains("pub async fn agent_read_session_artifact("));
+    assert!(commands.contains("crate::gee_cloud_suite::load_session_gee_artifact("));
+    assert!(commands.contains("\"agent_read_session_artifact\" =>"));
+    assert!(schema.contains("\"artifact_registered\""));
+    assert!(schema.contains("\"artifact_id\""));
+    assert!(schema.contains("\"artifact_kind\""));
+    assert!(schema.contains("\"auto_focus\""));
+    assert!(schema.contains("\"default_panel_tab\""));
+    assert!(session.contains("\"action\": \"artifact_registered\""));
+    assert!(session.contains("delete_session_artifacts_dir"));
+    assert!(session.contains("remove_unreferenced_artifacts"));
+}
+
+#[test]
+fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
+    let geodata = include_str!("../src/geodata_tools.rs");
+    let commands = include_str!("../src/commands.rs");
+    let agent = include_str!("../src/agent.rs");
+    let gee_mod = include_str!("../src/gee_cloud_suite/mod.rs");
+    let session = include_str!("../../crates/insar-agent/src/session.rs");
+
+    // P1-1 / card-driven executions bind session scope + originating seq.
+    assert!(geodata.contains("GEE_SCRIPT_SUBMISSION_FORBIDDEN"));
+    assert!(geodata.contains("pub session_id: Option<String>"));
+    assert!(geodata.contains("pub origin_event_seq: Option<u64>"));
+    assert!(geodata.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(commands.contains(".register_session_artifact_event("));
+    assert!(commands.contains("origin_event_seq"));
+    assert!(
+        commands.contains("let creates_session_artifact = matches!("),
+        "open_geodata_query must gate artifact_registered & rollback-delete to artifact-creating datasets"
+    );
+    let gate_start = commands
+        .find("let creates_session_artifact = matches!(")
+        .expect("creates_session_artifact exists");
+    let gate_end = commands[gate_start..]
+        .find("if creates_session_artifact {")
+        .expect("if creates_session_artifact follows");
+    let gate_block = &commands[gate_start..gate_start + gate_end];
+    for creating in [
+        "\"gee_cloud_analyze\"",
+        "\"gee_map_tiles\"",
+        "\"gee_chunked_download\"",
+        "\"gee_download\"",
+        "\"gee_script_execute\"",
+    ] {
+        assert!(gate_block.contains(creating), "missing {creating}");
+    }
+    for non_creating in [
+        "\"gee_restyle_layer\"",
+        "\"gee_probe_pixel\"",
+        "\"gee_artifact_get\"",
+    ] {
+        assert!(
+            !gate_block.contains(non_creating),
+            "non-creating query {non_creating} must not register/delete session artifacts"
+        );
+    }
+    assert!(session.contains("pub fn register_session_artifact_event("));
+    assert!(session.contains("\"action\": \"artifact_registered\""));
+
+    // P0-2 session artifact isolation + delete/truncate cache cleanup.
+    assert!(geodata.contains("crate::gee_cloud_suite::is_safe_artifact_segment(sid)"));
+    assert!(gee_mod.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(gee_mod.contains("fn store_artifact_for_scope("));
+    assert!(gee_mod.contains("pub fn clear_session_artifact_cache("));
+    assert!(commands.contains("crate::gee_cloud_suite::clear_session_artifact_cache(&session_id);"));
+    assert!(agent.contains("dispatch_gee_geodata_query_scoped("));
+    assert!(agent.contains("host_session_id.as_deref(),"));
+    let loader_start = gee_mod
+        .find("pub fn load_session_gee_artifact(")
+        .expect("session loader exists");
+    let loader_end = gee_mod[loader_start..]
+        .find("pub fn clear_session_artifact_cache(")
+        .expect("cache clear follows session loader");
+    let loader = &gee_mod[loader_start..loader_start + loader_end];
+    assert!(
+        !loader.contains("gee_artifacts"),
+        "session artifact loader must never fall back to the global gee_artifacts store"
+    );
+    assert!(
+        !loader.contains("ARTIFACT_CACHE"),
+        "session artifact loader must not resolve deleted/truncated artifacts from the cache"
+    );
+
+    // Round-2: geo_vector_prepare resolves downloaded GEE artifacts via the session store.
+    let geo_vector = include_str!("../src/geo_vector_agent.rs");
+    assert!(geo_vector.contains("load_session_gee_artifact(app_data_dir, sid, art_id)"));
+    assert!(geo_vector.contains("GEE_ARTIFACT_INVALID_SESSION_ID"));
+    assert!(agent.contains("host_session_scope_from_input(input)"));
+    assert!(agent.contains("handle_geo_vector_prepare("));
+
+    // Round-2: cross-turn card artifact event survives truncation via created_at_event_seq.
+    assert!(session.contains("fn event_survives_truncate("));
+    assert!(session.contains("event_survives_truncate(&event, before_seq)"));
+    assert!(session.contains("fn attach_session_identity("));
+    let executor = include_str!("../../crates/insar-agent/src/executor.rs");
+    assert!(executor.contains("obj.remove(\"_eostage_session_id\");"));
+    assert!(executor.contains("obj.remove(\"_eostage_run_id\");"));
+
+    // Round-3 P2: card artifact registration rejects truncated origins and cleans up.
+    assert!(session.contains("pub fn session_truncate_epoch("));
+    assert!(session.contains("append_artifact_registration_event("));
+    assert!(session.contains("return Err(HostError::Expired);"));
+    assert!(commands.contains("host.session_truncate_epoch(host_sid)"));
+    assert!(commands.contains("crate::gee_cloud_suite::remove_session_gee_artifact("));
+    assert!(gee_mod.contains("pub fn remove_session_gee_artifact("));
 }

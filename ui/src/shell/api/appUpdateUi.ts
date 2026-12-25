@@ -157,6 +157,14 @@ export type AppUpdateProgressMessageKey =
   | "shell.appUpdate.phaseInstalling"
   | "shell.appUpdate.downloadingBtn"
   | "shell.appUpdate.pillLabel"
+  | "shell.appUpdate.pillAria"
+  | "shell.appUpdate.pillAriaConnecting"
+  | "shell.appUpdate.pillAriaDownloading"
+  | "shell.appUpdate.pillAriaDownloadingPct"
+  | "shell.appUpdate.pillAriaDownloadingSpeed"
+  | "shell.appUpdate.pillAriaDownloadingPctSpeed"
+  | "shell.appUpdate.pillAriaVerifying"
+  | "shell.appUpdate.pillAriaReady"
   | "shell.appUpdate.pillDownloadingPct"
   | "shell.appUpdate.pillVerifying"
   | "shell.appUpdate.pillConnecting"
@@ -203,28 +211,46 @@ export function resolveManualDownloadLinks(
   return { gitcodeUrl, githubUrl };
 }
 
-export function formatUpdateProgressReadout(
+export interface AppUpdateProgressParts {
+  // Phase/size summary without the transfer rate, e.g. "Downloading 5.8 MB / 20.2 MB (20%)".
+  primary: string;
+  // Live transfer rate rendered as its own never-truncated element, e.g. "3.1 MB/s".
+  speed: string | null;
+}
+
+// Transfer rate is split out of the size summary so the dialog and titlebar pill can keep it
+// visible instead of letting a truncating summary line swallow the only live feedback.
+export function formatUpdateProgressSpeed(
+  progress: AppUpdateDownloadProgress | null | undefined
+): string | null {
+  if (!progress || progress.phase !== "downloading") return null;
+  const bps = progress.speed_bytes_per_sec ?? progress.bytes_per_second;
+  if (typeof bps !== "number" || !Number.isFinite(bps) || bps <= 0) return null;
+  return `${formatUpdateBytes(bps)}/s`;
+}
+
+export function formatUpdateProgressParts(
   progress: AppUpdateDownloadProgress | null | undefined,
   translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
-): string {
+): AppUpdateProgressParts {
   if (!progress) {
-    return translateFn("shell.appUpdate.downloadingBtn");
+    return { primary: translateFn("shell.appUpdate.downloadingBtn"), speed: null };
   }
   if (progress.phase === "connecting") {
-    return translateFn("shell.appUpdate.phaseConnecting");
+    return { primary: translateFn("shell.appUpdate.phaseConnecting"), speed: null };
   }
   if (progress.phase === "verifying") {
-    return translateFn("shell.appUpdate.phaseVerifying");
+    return { primary: translateFn("shell.appUpdate.phaseVerifying"), speed: null };
   }
   if (progress.phase === "installing") {
-    return translateFn("shell.appUpdate.phaseInstalling");
+    return { primary: translateFn("shell.appUpdate.phaseInstalling"), speed: null };
   }
   const done = Number.isFinite(progress.downloaded_bytes) ? Math.max(0, progress.downloaded_bytes) : 0;
   const total =
     typeof progress.total_bytes === "number" && Number.isFinite(progress.total_bytes) && progress.total_bytes > 0
       ? progress.total_bytes
       : null;
-  const base =
+  const primary =
     total !== null
       ? translateFn("shell.appUpdate.phaseDownloadingPct", {
           downloaded: formatUpdateBytes(done),
@@ -236,11 +262,25 @@ export function formatUpdateProgressReadout(
             downloaded: formatUpdateBytes(done),
           })
         : translateFn("shell.appUpdate.phaseDownloading");
-  const bps = progress.speed_bytes_per_sec ?? progress.bytes_per_second;
-  if (typeof bps === "number" && Number.isFinite(bps) && bps > 0) {
-    return `${base} · ${formatUpdateBytes(bps)}/s`;
-  }
-  return base;
+  return { primary, speed: formatUpdateProgressSpeed(progress) };
+}
+
+export function formatUpdateProgressReadout(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  const { primary, speed } = formatUpdateProgressParts(progress, translateFn);
+  return speed ? `${primary} · ${speed}` : primary;
+}
+
+// Hover tooltip for the titlebar pill: the same readout plus the active download mirror source.
+export function formatUpdateProgressTooltip(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  const readout = formatUpdateProgressReadout(progress, translateFn);
+  const mirror = formatUpdateMirrorLabel(progress?.mirror, translateFn);
+  return mirror ? `${readout} · ${mirror}` : readout;
 }
 
 export function formatUpdatePillLabel(
@@ -270,13 +310,58 @@ export function formatUpdatePillLabel(
   return translateFn("shell.appUpdate.pillLabel");
 }
 
+export function formatUpdatePillAriaLabel(
+  version: string,
+  busy: boolean,
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  if (!busy) {
+    return translateFn("shell.appUpdate.pillAria", { version });
+  }
+  if (!progress || progress.phase === "connecting") {
+    return translateFn("shell.appUpdate.pillAriaConnecting", { version });
+  }
+  if (progress.phase === "verifying") {
+    return translateFn("shell.appUpdate.pillAriaVerifying", { version });
+  }
+  if (progress.phase === "installing" || (progress.phase as string) === "ready") {
+    return translateFn("shell.appUpdate.pillAriaReady", { version });
+  }
+  const pct = computeUpdateDownloadPercent(progress);
+  const speed = formatUpdateProgressSpeed(progress);
+  if (pct !== null && speed) {
+    return translateFn("shell.appUpdate.pillAriaDownloadingPctSpeed", {
+      version,
+      percent: pct,
+      speed,
+    });
+  }
+  if (pct !== null) {
+    return translateFn("shell.appUpdate.pillAriaDownloadingPct", { version, percent: pct });
+  }
+  if (speed) {
+    return translateFn("shell.appUpdate.pillAriaDownloadingSpeed", { version, speed });
+  }
+  return translateFn("shell.appUpdate.pillAriaDownloading", { version });
+}
+
 function extractErrorText(err: unknown): string {
   if (!err) return "";
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
   if (typeof err === "object") {
     const rec = err as Record<string, unknown>;
-    return [rec.code, rec.message, rec.context, rec.detail]
+    const nested = rec.update_error ?? rec.updateError;
+    const nestedParts =
+      nested && typeof nested === "object"
+        ? [
+            (nested as Record<string, unknown>).code,
+            (nested as Record<string, unknown>).technicalDetail,
+            (nested as Record<string, unknown>).technical_detail,
+          ]
+        : [];
+    return [rec.code, rec.message, rec.context, rec.detail, ...nestedParts]
       .filter((v): v is string => typeof v === "string")
       .join(" ");
   }
@@ -289,6 +374,170 @@ export function isUpdateCancelledError(err: unknown): boolean {
 
 export function isUpdateStalledError(err: unknown): boolean {
   return extractErrorText(err).includes("UPDATE_DOWNLOAD_STALLED");
+}
+
+export interface AppUpdateStructuredError {
+  code: string;
+  stage?: string;
+  userHint?: string;
+  technicalDetail?: string;
+  mirror?: string;
+  proxyMode?: string;
+}
+
+export type AppUpdateErrorMessageKey =
+  | "shell.appUpdate.downloadFailed"
+  | "shell.appUpdate.downloadCancelled"
+  | "shell.appUpdate.downloadStalled"
+  | "shell.appUpdate.errorDnsPoisoned"
+  | "shell.appUpdate.errorProxyInvalid"
+  | "shell.appUpdate.errorProxyUnreachable"
+  | "shell.appUpdate.errorTlsHandshake"
+  | "shell.appUpdate.errorSha256Mismatch"
+  | "shell.appUpdate.errorInstallerLockedByAv"
+  | "shell.appUpdate.errorDiskSpaceInsufficient"
+  | "shell.appUpdate.errorDownloadTimeout"
+  | "shell.appUpdate.errorHttpError"
+  | "shell.appUpdate.errorSsrfBlocked";
+
+const KNOWN_UPDATE_ERROR_CODES: readonly string[] = [
+  "UPDATE_DOWNLOAD_CANCELLED",
+  "UPDATE_DOWNLOAD_STALLED",
+  "UPDATE_DNS_POISONED_OR_LOOPBACK",
+  "UPDATE_PROXY_INVALID",
+  "UPDATE_PROXY_UNREACHABLE",
+  "UPDATE_TLS_HANDSHAKE_FAILED",
+  "UPDATE_SHA256_MISMATCH",
+  "UPDATE_INSTALLER_LOCKED_BY_AV",
+  "UPDATE_DISK_SPACE_INSUFFICIENT",
+  "UPDATE_DOWNLOAD_TIMEOUT",
+  "UPDATE_DOWNLOAD_HTTP_ERROR",
+  "SSRF_FORBIDDEN_RESOLVED_IP",
+];
+
+function normalizeStructuredErrorRecord(raw: unknown): AppUpdateStructuredError | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const code = typeof rec.code === "string" ? rec.code.trim() : "";
+  if (!code) return null;
+  const stage = typeof rec.stage === "string" && rec.stage.trim() ? rec.stage.trim() : undefined;
+  const userHint =
+    typeof rec.userHint === "string" && rec.userHint.trim()
+      ? rec.userHint.trim()
+      : typeof rec.user_hint === "string" && rec.user_hint.trim()
+        ? rec.user_hint.trim()
+        : undefined;
+  const technicalDetail =
+    typeof rec.technicalDetail === "string" && rec.technicalDetail.trim()
+      ? rec.technicalDetail.trim()
+      : typeof rec.technical_detail === "string" && rec.technical_detail.trim()
+        ? rec.technical_detail.trim()
+        : undefined;
+  const mirror = typeof rec.mirror === "string" && rec.mirror.trim() ? rec.mirror.trim() : undefined;
+  const proxyMode =
+    typeof rec.proxyMode === "string" && rec.proxyMode.trim()
+      ? rec.proxyMode.trim()
+      : typeof rec.proxy_mode === "string" && rec.proxy_mode.trim()
+        ? rec.proxy_mode.trim()
+        : undefined;
+  return {
+    code,
+    stage,
+    userHint,
+    technicalDetail,
+    mirror,
+    proxyMode,
+  };
+}
+
+export function parseAppUpdateError(err: unknown): AppUpdateStructuredError | null {
+  if (!err) return null;
+  if (typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    const direct = normalizeStructuredErrorRecord(rec.update_error ?? rec.updateError);
+    if (direct) return direct;
+    if (typeof rec.context === "string") {
+      const trimmedCtx = rec.context.trim();
+      if (trimmedCtx.startsWith("{") && trimmedCtx.endsWith("}")) {
+        try {
+          const parsed = normalizeStructuredErrorRecord(JSON.parse(trimmedCtx));
+          if (parsed) return parsed;
+        } catch {
+          // fall through to plain text extraction
+        }
+      }
+    }
+    const selfStructured = normalizeStructuredErrorRecord(rec);
+    if (
+      selfStructured &&
+      (selfStructured.technicalDetail ||
+        selfStructured.stage ||
+        KNOWN_UPDATE_ERROR_CODES.includes(selfStructured.code))
+    ) {
+      return {
+        ...selfStructured,
+        technicalDetail:
+          selfStructured.technicalDetail ??
+          (typeof rec.context === "string" && rec.context.trim() ? rec.context.trim() : undefined),
+      };
+    }
+  }
+  const combined = extractErrorText(err).trim();
+  if (!combined) return null;
+  const matchedCode = KNOWN_UPDATE_ERROR_CODES.find((c) => combined.includes(c));
+  if (matchedCode) {
+    return {
+      code: matchedCode,
+      technicalDetail: combined,
+    };
+  }
+  return {
+    code: "APP_UPDATE_INSTALL_FAILED",
+    technicalDetail: combined,
+  };
+}
+
+const UPDATE_ERROR_CODE_TO_I18N_KEY: Record<string, AppUpdateErrorMessageKey> = {
+  APP_UPDATE_INSTALL_FAILED: "shell.appUpdate.downloadFailed",
+  UPDATE_DOWNLOAD_CANCELLED: "shell.appUpdate.downloadCancelled",
+  UPDATE_DOWNLOAD_STALLED: "shell.appUpdate.downloadStalled",
+  UPDATE_DNS_POISONED_OR_LOOPBACK: "shell.appUpdate.errorDnsPoisoned",
+  UPDATE_PROXY_INVALID: "shell.appUpdate.errorProxyInvalid",
+  UPDATE_PROXY_UNREACHABLE: "shell.appUpdate.errorProxyUnreachable",
+  UPDATE_TLS_HANDSHAKE_FAILED: "shell.appUpdate.errorTlsHandshake",
+  UPDATE_SHA256_MISMATCH: "shell.appUpdate.errorSha256Mismatch",
+  UPDATE_INSTALLER_LOCKED_BY_AV: "shell.appUpdate.errorInstallerLockedByAv",
+  UPDATE_DISK_SPACE_INSUFFICIENT: "shell.appUpdate.errorDiskSpaceInsufficient",
+  UPDATE_DOWNLOAD_TIMEOUT: "shell.appUpdate.errorDownloadTimeout",
+  UPDATE_DOWNLOAD_HTTP_ERROR: "shell.appUpdate.errorHttpError",
+  SSRF_FORBIDDEN_RESOLVED_IP: "shell.appUpdate.errorSsrfBlocked",
+};
+
+export function resolveAppUpdateErrorDisplay(
+  err: unknown,
+  translateFn: (key: AppUpdateErrorMessageKey) => string
+): { text: string; diagnostic?: AppUpdateStructuredError } {
+  const parsed = parseAppUpdateError(err);
+  if (!parsed) {
+    return { text: translateFn("shell.appUpdate.downloadFailed") };
+  }
+  const mappedKey = UPDATE_ERROR_CODE_TO_I18N_KEY[parsed.code];
+  const text = mappedKey
+    ? translateFn(mappedKey)
+    : translateFn("shell.appUpdate.downloadFailed");
+  return {
+    text,
+    diagnostic: parsed,
+  };
+}
+
+export function formatAppUpdateDiagnosticText(diag: AppUpdateStructuredError): string {
+  const lines: string[] = [`Code: ${diag.code}`];
+  if (diag.stage) lines.push(`Stage: ${diag.stage}`);
+  if (diag.mirror) lines.push(`Mirror: ${diag.mirror}`);
+  if (diag.proxyMode) lines.push(`ProxyMode: ${diag.proxyMode}`);
+  if (diag.technicalDetail) lines.push(`Detail: ${diag.technicalDetail}`);
+  return lines.join("\n");
 }
 
 export interface ParsedChangelogSection {
@@ -620,7 +869,9 @@ export function canInstallInApp(update: AppUpdateCheckResultView | null | undefi
   if (!update) return false;
   const strategy = (update.install_strategy ?? "").trim();
   return (
-    (strategy === "macos_installer" || strategy === "windows_installer") &&
+    (strategy === "macos_app_tar_gz" ||
+      strategy === "macos_installer" ||
+      strategy === "windows_installer") &&
     Boolean(update.latest_version?.trim()) &&
     Boolean(update.installer_asset_name?.trim()) &&
     Boolean(update.installer_download_url?.trim()) &&
@@ -631,6 +882,7 @@ export function canInstallInApp(update: AppUpdateCheckResultView | null | undefi
 export type AppUpdateInstallMessageKey =
   | "shell.appUpdate.downloadedFallback"
   | "shell.appUpdate.launchedMacosDmg"
+  | "shell.appUpdate.launchedMacosRestart"
   | "shell.appUpdate.launchedWindowsExit"
   | "shell.appUpdate.launchedSuccess";
 
@@ -640,6 +892,9 @@ export function resolveInstallSuccessMessage(
 ): string {
   if (!res.launched) {
     return translateFn("shell.appUpdate.downloadedFallback");
+  }
+  if (res.install_strategy === "macos_app_tar_gz") {
+    return translateFn("shell.appUpdate.launchedMacosRestart");
   }
   if (res.install_strategy === "macos_installer") {
     return translateFn("shell.appUpdate.launchedMacosDmg");

@@ -69,6 +69,11 @@ pub fn recovery(class: ErrorClass) -> Recovery {
 pub enum ExecutionError {
     #[error("tool missing from catalog or cannot be dispatched")]
     ToolDenied,
+    /// A declared negative capability boundary rejected the call before any
+    /// approval or execution; the structured rejection travels to the model and
+    /// the run record.
+    #[error("capability boundary rejected the call: {0:?}")]
+    Guardrail(crate::guardrails::GuardrailRejection),
     /// The service refused a call that passed the catalog and input checks;
     /// the class says why (the host tells the model, L4 r7).
     #[error("the service refused the call: {0:?}")]
@@ -144,12 +149,34 @@ pub trait ToolPort {
 
 pub struct Executor<P> {
     port: P,
-    last_result: Option<(String, String)>,
+    last_result: Option<(String, String, String)>,
     repeat: u8,
     /// Tasks whose `execution` event said `created=true`, in order, until
     /// the host takes them (`take_created_tasks`).
     created_tasks: Vec<String>,
     last_local_summary: Option<Value>,
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        Value::Object(map) => {
+            let mut sorted: Vec<(&String, &Value)> = map.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k.clone(), canonicalize_json(v));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn input_fingerprint(input: &Value) -> String {
+    let canonical = canonicalize_json(input);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
 }
 impl<P: ToolPort> Executor<P> {
     pub fn new(port: P) -> Self {
@@ -207,16 +234,22 @@ impl<P: ToolPort> Executor<P> {
         })
     }
 
-    /// Same read dispatch as `call_read_outcome_with_context`, but routes
-    /// trace writes through a short-lived callback so callers never hold a
-    /// shared `RunWriter` lock across blocking service calls.
-    pub fn call_read_outcome_with_context_and_tracer<F>(
+    pub fn port_cloned(&self) -> P
+    where
+        P: Clone,
+    {
+        self.port.clone()
+    }
+    /// Runs policy checks and emits the pre-call `tool_call` trace event for a
+    /// read-only built-in tool without invoking the underlying port. Callers
+    /// can pair this with `port_cloned()` + `finalize_read_call()` so blocking
+    /// reads never hold an `Executor` mutex across concurrent siblings.
+    pub fn preflight_read_call<F>(
         &mut self,
         tool_id: &str,
         input: &Value,
-        context: &ReadContext,
         mut host_trace: F,
-    ) -> Result<ReadOutcome, ExecutionError>
+    ) -> Result<catalog::Tool, ExecutionError>
     where
         F: FnMut(&'static str, &Value) -> Result<(), RunError>,
     {
@@ -240,23 +273,34 @@ impl<P: ToolPort> Executor<P> {
                 &json!({"tool_id":tool_id,"version":tool.version,"tier":tool.confirmation,"input":trace_input}),
             )?;
         }
-        let response = self
-            .port
-            .read_with_context(&tool.target_command, input, context)
-            .map_err(ExecutionError::Service)?;
-        let summary = if tool_id == "credential_readiness" {
+        Ok(tool)
+    }
+    /// Finalizes a read-only call whose port execution already completed
+    /// outside the `Executor` lock.
+    pub fn finalize_read_call<F>(
+        &mut self,
+        tool: &catalog::Tool,
+        input: &Value,
+        response: ToolResult,
+        mut host_trace: F,
+    ) -> Result<ReadOutcome, ExecutionError>
+    where
+        F: FnMut(&'static str, &Value) -> Result<(), RunError>,
+    {
+        let summary = if tool.tool_id == "credential_readiness" {
             catalog::credential_categories(&response.summary)
         } else {
             response.summary
         };
-        if tool_id == "credential_readiness" {
+        if tool.tool_id == "credential_readiness" {
             host_trace(
                 "tool_call",
-                &json!({"tool_id":tool_id,"version":tool.version,"tier":"none"}),
+                &json!({"tool_id":tool.tool_id,"version":tool.version,"tier":"none"}),
             )?;
         }
         let summary = self.record_with_tracer(
-            tool_id,
+            &tool.tool_id,
+            input,
             &summary,
             &response.observed_at,
             &response.source,
@@ -266,6 +310,26 @@ impl<P: ToolPort> Executor<P> {
             summary,
             local_summary: response.local_summary,
         })
+    }
+    /// Same read dispatch as `call_read_outcome_with_context`, but routes
+    /// trace writes through a short-lived callback so callers never hold a
+    /// shared `RunWriter` lock across blocking service calls.
+    pub fn call_read_outcome_with_context_and_tracer<F>(
+        &mut self,
+        tool_id: &str,
+        input: &Value,
+        context: &ReadContext,
+        mut host_trace: F,
+    ) -> Result<ReadOutcome, ExecutionError>
+    where
+        F: FnMut(&'static str, &Value) -> Result<(), RunError>,
+    {
+        let tool = self.preflight_read_call(tool_id, input, &mut host_trace)?;
+        let response = self
+            .port
+            .read_with_context(&tool.target_command, input, context)
+            .map_err(ExecutionError::Service)?;
+        self.finalize_read_call(&tool, input, response, &mut host_trace)
     }
     #[allow(
         clippy::too_many_arguments,
@@ -364,6 +428,9 @@ impl<P: ToolPort> Executor<P> {
             }
             Err(class) => return Err(ExecutionError::Service(class)),
         };
+        if response.summary.get("ok") == Some(&json!(false)) {
+            return Err(ExecutionError::Service(ErrorClass::Business));
+        }
         self.last_local_summary = response.local_summary;
         if tool.confirmation == "plan_confirm" {
             let landed = response
@@ -386,6 +453,7 @@ impl<P: ToolPort> Executor<P> {
         }
         self.record_with_tracer(
             &tool.tool_id,
+            input,
             &response.summary,
             &response.observed_at,
             &response.source,
@@ -400,13 +468,14 @@ impl<P: ToolPort> Executor<P> {
         at: &str,
         source: &str,
     ) -> Result<Value, ExecutionError> {
-        self.record_with_tracer(id, value, at, source, &mut |kind, payload| {
+        self.record_with_tracer(id, &Value::Null, value, at, source, &mut |kind, payload| {
             trace.append(kind, payload).map(|_| ())
         })
     }
     fn record_with_tracer<F>(
         &mut self,
         id: &str,
+        input: &Value,
         value: &Value,
         at: &str,
         source: &str,
@@ -417,6 +486,7 @@ impl<P: ToolPort> Executor<P> {
     {
         let safe = crate::run::safe_value(value)?;
         let semantic = crate::guardrails::strip_volatile_fields(&safe);
+        let input_hash = input_fingerprint(input);
         let fingerprint = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&semantic).map_err(RunError::Json)?)
@@ -424,7 +494,8 @@ impl<P: ToolPort> Executor<P> {
         let non_terminal_search_poll =
             id == "search_progress" && value.get("terminal") == Some(&Value::Bool(false));
         if !non_terminal_search_poll
-            && self.last_result.as_ref() == Some(&(id.into(), fingerprint.clone()))
+            && self.last_result.as_ref()
+                == Some(&(id.into(), input_hash.clone(), fingerprint.clone()))
         {
             self.repeat = self.repeat.saturating_add(1);
             if self.repeat >= 2 {
@@ -433,7 +504,7 @@ impl<P: ToolPort> Executor<P> {
             }
         } else if !non_terminal_search_poll {
             self.repeat = 0;
-            self.last_result = Some((id.into(), fingerprint.clone()));
+            self.last_result = Some((id.into(), input_hash, fingerprint.clone()));
         }
         host_trace(
             "tool_result",
@@ -443,9 +514,13 @@ impl<P: ToolPort> Executor<P> {
     }
 
     pub(crate) fn note_cached_tool(&mut self, id: &str) {
-        if self.last_result.as_ref().map(|(prev, _)| prev.as_str()) != Some(id) {
+        if self.last_result.as_ref().map(|(prev, _, _)| prev.as_str()) != Some(id) {
             self.repeat = 0;
-            self.last_result = Some((id.to_owned(), "__cached__".to_owned()));
+            self.last_result = Some((
+                id.to_owned(),
+                "__cached__".to_owned(),
+                "__cached__".to_owned(),
+            ));
         }
     }
 
@@ -479,6 +554,9 @@ pub fn authorize_extension_step(
     if !crate::permission::is_plannable_extension_side_effect_tool(tool_id) {
         return Err(ExecutionError::ToolDenied);
     }
+    if let Some(rejection) = crate::guardrails::evaluate_pre_execution_guardrails(tool_id, input) {
+        return Err(ExecutionError::Guardrail(rejection));
+    }
     let approved = plan::require_approved(store, plan_id, current_revision, now)?;
     let intent: Value =
         serde_json::from_str(&approved.plan_json).map_err(|_| ExecutionError::ToolDenied)?;
@@ -502,13 +580,16 @@ fn strip_internal_extension_keys(input: &Value) -> Value {
     let mut clean = input.clone();
     if let Some(obj) = clean.as_object_mut() {
         obj.remove("_eostage_approval_plan_id");
+        obj.remove("_eostage_session_id");
+        obj.remove("_eostage_run_id");
         obj.remove("event_id");
     }
     clean
 }
 
 /// Computes a lowercase hex SHA-256 digest over canonicalized host extension
-/// arguments (excluding `_eostage_approval_plan_id` and `event_id`), allowing
+/// arguments (excluding host identity/internal keys such as
+/// `_eostage_approval_plan_id`, `_eostage_session_id` and `event_id`), allowing
 /// persisted approval plans to bind exact invocation parameters without storing
 /// unredacted host paths inside `plan_json`.
 pub fn extension_input_sha256(input: &Value) -> Result<String, &'static str> {
@@ -592,6 +673,11 @@ pub fn authorize_step(
         .and_then(Value::as_array)
         .ok_or(ExecutionError::ToolDenied)?;
     let tool = catalog::resolve(tool_id).map_err(|_| ExecutionError::ToolDenied)?;
+    // The declared boundary is enforced again here, immediately before a step
+    // that an approval or permission mode already accepted can execute.
+    if let Some(rejection) = crate::guardrails::evaluate_pre_execution_guardrails(tool_id, input) {
+        return Err(ExecutionError::Guardrail(rejection));
+    }
     let needs_event = tool.confirmation == "plan_confirm";
     if !steps.iter().any(|step| {
         step.get("tool_id").and_then(Value::as_str) == Some(tool_id)

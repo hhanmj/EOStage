@@ -13,3 +13,7 @@ version: 1.3.0
    $$\Delta\phi_{ijk} = \text{wrap}(\phi_{ij} + \phi_{jk} - \phi_{ik})$$
    识别相位解缠 $2\pi$ 整周跳变与土壤湿度/植被非弹性散射引起的系统性闭合残差；
 3. **重加权最小二乘反演**：依据时间相干性 $\gamma_{\text{temp}} \ge 0.7$ 与闭合相位 RMS 建立方差-协方差矩阵，剔除强对流大气污染像对并输出毫米级年均形变速率场与累积位移序列。
+## Boundaries
+
+- **Auth prerequisites**: No authentication required for local interferogram and baseline network quality control; downloading missing Sentinel-1 SLC or orbit files requires provider credentials via the core download workflow.
+- **Out of scope**: Do not use for optical multispectral time-series compositing, single-pair raw SLC focusing, or substituting unverified interferogram pairs without checking baseline network connectivity.

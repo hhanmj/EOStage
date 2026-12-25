@@ -248,7 +248,7 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
   gee_script_inspect: {
     category: "sensing",
     icon: FileCode2,
-    defaultBriefZh: "预检自定义遥感脚本安全性与量纲",
+    defaultBriefZh: "预检云端分析方案安全性与量纲",
   },
   gee_quota_status: {
     category: "sensing",

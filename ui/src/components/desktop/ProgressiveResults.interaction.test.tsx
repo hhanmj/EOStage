@@ -105,6 +105,7 @@ function storeItem(index: number) {
 }
 
 type Script = {
+  visiblePrefix?: number;
   arrived: number;
   remoteTotal: number | null;
   state: SearchBatchProgressState;
@@ -216,7 +217,7 @@ function installBridge(
             throw { code: "V3_STORE_BATCH_PAGE_NOT_YET_LOADED", message_zh: "not yet" };
           }
           const items = Array.from(
-            { length: Math.max(0, Math.min(pageSize, script.arrived - start)) },
+            { length: Math.max(0, Math.min(pageSize, (script.visiblePrefix ?? script.arrived) - start)) },
             (_, offset) => storeItem(start + offset + 1),
           );
           return {
@@ -316,10 +317,37 @@ test("the provider total leads, a partial first prefix shows loading and complet
   await waitFor(() => assert.ok(view.getByTestId("result-page-loading")));
 
   script.arrived = 600;
-  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s1-item-250"]')), { timeout: 4000 });
-  await waitFor(() => assert.ok(view.getByText("250 / 600 景", { exact: true })));
+  await waitFor(() => assert.ok(view.getByText("250 / 600 景", { exact: true })), { timeout: 4000 });
   assert.equal(view.getByTestId("result-loaded-count").textContent, "已载入 600 / 600");
+  // Virtualized results list renders row 250 when scrolled to the bottom of the 250-row window.
+  const scroller = view.getByTestId("results-scroll-container") as HTMLDivElement;
+  await act(async () => {
+    scroller.scrollTop = 250 * 96;
+    fireEvent.scroll(scroller);
+    await new Promise<void>((resolve) => {
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+  });
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s1-item-250"]')), { timeout: 4000 });
 });
+
+for (const action of ["加载下一页", "加载全部"]) {
+  test(`${action} resumes a partial page at 488 of 690`, async () => {
+    const script = installBridge(690, 690);
+    script.visiblePrefix = 488;
+    script.state = "complete";
+    const view = await startLoadingSearch();
+    fireEvent.click(await view.findByText("加载下一页"));
+    await waitFor(() => assert.ok(view.getByText("488 / 690 景")));
+    script.visiblePrefix = 690;
+    fireEvent.click(view.getByText(action));
+    await waitFor(() => assert.ok(view.getByText(action === "加载全部" ? "690 / 690 景" : "500 / 690 景")));
+  });
+}
 
 test("select-all over every match hides below 250 scenes and waits when >= 250 while rows can still be checked and downloaded one by one", async () => {
   // Owner 2026-11-16: 「全选全部匹配的 xx 景」统一精简为「全选全部」，且小于 250 景时不需要出现

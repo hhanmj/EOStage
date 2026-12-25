@@ -57,3 +57,21 @@ test("ja locale has no Simplified-Chinese-only characters or untranslated Englis
   assert.notEqual(MESSAGES.ja.panels.map.ascending, "Ascending");
   assert.notEqual(MESSAGES.ja.panels.map.descending, "Descending");
 });
+
+test("missingAccountsBody uses general search/download wording without precise-orbit claims", () => {
+  assert.equal(
+    MESSAGES["zh-CN"].agent.workbench.missingAccountsBody,
+    "未配置 {accounts} 账号，补充后可开启对应数据源的检索与下载",
+  );
+  assert.equal(
+    MESSAGES.en.agent.workbench.missingAccountsBody,
+    "Missing accounts for {accounts}. Add them to enable search and download for those data sources.",
+  );
+  assert.equal(
+    MESSAGES.ja.agent.workbench.missingAccountsBody,
+    "{accounts} アカウントが未設定です。設定すると対象データソースの検索・ダウンロードが利用できます。",
+  );
+  assert.doesNotMatch(MESSAGES["zh-CN"].agent.workbench.missingAccountsBody, /精轨配准/);
+  assert.doesNotMatch(MESSAGES.en.agent.workbench.missingAccountsBody, /precise orbit/i);
+  assert.doesNotMatch(MESSAGES.ja.agent.workbench.missingAccountsBody, /精密軌道/);
+});

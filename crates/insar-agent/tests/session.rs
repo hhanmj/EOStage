@@ -40,6 +40,8 @@ struct Fake {
     boundary_previews: Arc<AtomicUsize>,
     boundary_searches: Arc<AtomicUsize>,
     raster_inspections: Arc<Mutex<Vec<PathBuf>>>,
+    /// Every `application_scan_local_directory` call the service received.
+    directory_scans: Arc<Mutex<Vec<Value>>>,
     coordinate_calls: Arc<AtomicUsize>,
     /// Makes the next Store critical sections fail as if the Store were gone.
     store_down: Arc<std::sync::atomic::AtomicBool>,
@@ -707,6 +709,16 @@ impl UnifiedApplication for Fake {
             "limitations": ["local_read_only", "metadata_only"]
         }))
     }
+    fn application_scan_local_directory(&self, input: &Value) -> Result<Value, ErrorClass> {
+        self.directory_scans.lock().unwrap().push(input.clone());
+        Ok(json!({
+            "ok": true,
+            "directory": input.get("directory").cloned().unwrap_or(Value::Null),
+            "file_count": 0,
+            "total_bytes": 0,
+            "files": []
+        }))
+    }
     fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.coordinate_calls.fetch_add(1, Ordering::SeqCst);
         let same_crs = input.get("source_crs") == input.get("target_crs");
@@ -1013,6 +1025,7 @@ fn fixture(label: &str, turns: Vec<String>) -> Fixture {
         boundary_previews: Arc::new(AtomicUsize::new(0)),
         boundary_searches: Arc::new(AtomicUsize::new(0)),
         raster_inspections: Arc::new(Mutex::new(Vec::new())),
+        directory_scans: Arc::new(Mutex::new(Vec::new())),
         coordinate_calls: Arc::new(AtomicUsize::new(0)),
         store_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         on_store_down: Arc::new(Mutex::new(None)),
@@ -18903,5 +18916,1426 @@ fn run_cancel_during_blocking_builtin_read_takes_over_within_bounded_time_and_pr
         1,
         "expected strictly one cancelled error event after detached built-in read exits, got {}: {events_after:?}",
         cancelled_after.len()
+    );
+}
+
+#[test]
+fn cross_turn_card_artifact_survives_truncation_of_later_turn() {
+    let f = fixture("agent2-cross-turn-artifact", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        text_turn(json!({"text": "第一轮完成", "claims": []})),
+        text_turn(json!({"text": "第二轮完成", "claims": []})),
+    ]);
+    let run1 = f
+        .host
+        .send(&f.session, "第一轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let _run2 = f
+        .host
+        .send(&f.session, "第二轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let turn1_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第一轮"
+        })
+        .expect("turn 1 user message")
+        .seq;
+    let turn2_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第二轮"
+        })
+        .expect("turn 2 user message")
+        .seq;
+
+    let artifacts_dir = f.root.join("sessions").join(&f.session).join("artifacts");
+    fs::create_dir_all(&artifacts_dir).unwrap();
+    let artifact_path = artifacts_dir.join("gee-art-crossturn.json");
+    fs::write(&artifact_path, br#"{"artifact_id":"gee-art-crossturn"}"#).unwrap();
+
+    // User approves turn 1's confirmation card AFTER turn 2 completed: the
+    // appended workspace_sync event lands after turn 2 but points back to turn 1.
+    let appended_seq = f
+        .host
+        .register_session_artifact_event(
+            &f.session,
+            "gee-art-crossturn",
+            "index",
+            Some(turn1_seq),
+            Some(&run1),
+        )
+        .unwrap();
+    assert!(appended_seq > turn2_seq, "{appended_seq} <= {turn2_seq}");
+
+    // Truncating turn 2 must keep the kept-turn artifact (disk + event).
+    f.host
+        .session_truncate(&f.session, turn2_seq, false)
+        .unwrap();
+    assert!(
+        artifact_path.is_file(),
+        "truncating a later turn must not delete an earlier turn's approved artifact"
+    );
+    let after = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(
+        after.events.iter().any(|e| {
+            e.seq == appended_seq
+                && e.kind == "workspace_sync"
+                && e.payload["action"] == "artifact_registered"
+                && e.payload["created_at_event_seq"] == json!(turn1_seq)
+        }),
+        "cross-turn artifact registration event must survive later-turn truncation: {:?}",
+        after.events
+    );
+
+    // Truncating away the originating turn drops both the event and artifact.
+    f.host
+        .session_truncate(&f.session, turn1_seq, false)
+        .unwrap();
+    assert!(!artifact_path.exists());
+}
+
+#[test]
+fn register_session_artifact_event_rejects_truncated_origin_and_epoch_changes() {
+    let f = fixture("agent2-stale-artifact-origin", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        text_turn(json!({"text": "第一轮完成", "claims": []})),
+        text_turn(json!({"text": "第二轮完成", "claims": []})),
+    ]);
+    let run1 = f
+        .host
+        .send(&f.session, "第一轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let run2 = f
+        .host
+        .send(&f.session, "第二轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let turn1_event = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第一轮"
+        })
+        .expect("turn 1 user message");
+    let turn2_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第二轮"
+        })
+        .expect("turn 2 user message")
+        .seq;
+    let turn1_seq = turn1_event.seq;
+
+    let epoch_before = f.host.session_truncate_epoch(&f.session).unwrap();
+    f.host
+        .session_truncate(&f.session, turn2_seq, false)
+        .unwrap();
+    let epoch_after = f.host.session_truncate_epoch(&f.session).unwrap();
+    assert_ne!(
+        epoch_before, epoch_after,
+        "truncate must advance the session truncate epoch"
+    );
+
+    // In-flight card for the reverted turn must not register an event.
+    assert!(
+        f.host
+            .register_session_artifact_event(
+                &f.session,
+                "gee-art-stale-turn",
+                "index",
+                Some(turn2_seq),
+                Some(&run2),
+            )
+            .is_err(),
+        "registration for a truncated origin event must be rejected"
+    );
+    // Even without an origin seq, a truncated origin run must be rejected.
+    assert!(
+        f.host
+            .register_session_artifact_event(
+                &f.session,
+                "gee-art-stale-run",
+                "index",
+                None,
+                Some(&run2),
+            )
+            .is_err(),
+        "registration for a truncated origin run must be rejected"
+    );
+    let after_stale = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(!after_stale.events.iter().any(|e| {
+        e.kind == "workspace_sync"
+            && e.payload["action"] == "artifact_registered"
+            && (e.payload["artifact_id"] == "gee-art-stale-turn"
+                || e.payload["artifact_id"] == "gee-art-stale-run")
+    }));
+
+    // A kept turn's origin still registers normally.
+    let kept_seq = f
+        .host
+        .register_session_artifact_event(
+            &f.session,
+            "gee-art-kept-turn",
+            "index",
+            Some(turn1_seq),
+            Some(&run1),
+        )
+        .expect("kept turn artifact registration must succeed");
+    let after_kept = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(after_kept.events.iter().any(|e| {
+        e.seq == kept_seq
+            && e.kind == "workspace_sync"
+            && e.payload["action"] == "artifact_registered"
+            && e.payload["artifact_id"] == "gee-art-kept-turn"
+    }));
+}
+
+/// The run-record `guardrail_rejection` events of a run.
+fn guardrail_rejection_events(f: &Fixture, run_id: &str) -> Vec<Value> {
+    f.host
+        .run_open(run_id)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|event| event.kind == "guardrail_rejection")
+        .map(|event| event.payload)
+        .collect()
+}
+
+/// Issue #113 P0-1: a direct tier-0 tool call that names a remote URL is
+/// rejected by the runtime guardrail before the service is reached, the model
+/// gets the structured rejection, and the run record keeps it.
+#[test]
+fn direct_scan_local_directory_with_remote_url_is_rejected_by_the_runtime_guardrail() {
+    let f = fixture("guardrail-direct-remote-url", vec![]);
+    let remote = concat!("https", "://", "archive.invalid/scenes/");
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("g1", "scan_local_directory", json!({"directory": remote})),
+        text_turn(json!({"text": "远程地址不能直接扫描本机目录，请改用 GDAL /vsicurl/ 插件。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "扫描这个目录", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let result = last_tool_result(&f);
+    assert_eq!(result["ok"], json!(false), "{result}");
+    assert_eq!(result["error"], "tool_denied", "{result}");
+    assert_eq!(result["code"], "LOCAL_INSPECT_REMOTE_URL", "{result}");
+    assert_eq!(result["reason"], "guardrail_rejected", "{result}");
+    assert_eq!(result["tool_id"], "scan_local_directory", "{result}");
+    assert_eq!(result["suggested_tool_id"], "external_plugin", "{result}");
+    assert_eq!(
+        result["violated_scenario"], "inspecting remote HTTP or HTTPS URLs or cloud buckets",
+        "{result}: scenario text must come from the catalog declaration"
+    );
+    assert!(result["message_zh"].as_str().is_some_and(|m| !m.is_empty()));
+    assert!(result["hint_zh"]
+        .as_str()
+        .is_some_and(|h| h.contains("external_plugin")));
+
+    assert!(
+        f.fake.directory_scans.lock().unwrap().is_empty(),
+        "the guardrail must stop the call before it reaches the service"
+    );
+    let recorded = guardrail_rejection_events(&f, &run_id);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0]["code"], "LOCAL_INSPECT_REMOTE_URL");
+    assert_eq!(recorded[0]["tool_id"], "scan_local_directory");
+    assert_eq!(recorded[0]["suggested_tool_id"], "external_plugin");
+    let events = f.host.run_open(&run_id).unwrap().events;
+    assert!(
+        !events.iter().any(|event| event.kind == "tool_result"
+            && event.payload["tool_id"] == "scan_local_directory"),
+        "a rejected call must never produce a tool_result in the run record"
+    );
+    let rounds = tool_rounds(&f);
+    assert!(
+        rounds
+            .iter()
+            .any(|round| round["tool_id"] == "scan_local_directory" && round["status"] == "failed"),
+        "{rounds:?}"
+    );
+}
+
+/// The same guardrail leaves a genuine local directory call untouched.
+#[test]
+fn direct_scan_local_directory_with_local_path_still_reaches_the_service() {
+    let f = fixture("guardrail-direct-local-path", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "g1",
+            "scan_local_directory",
+            json!({"directory": "/data/local-scenes"}),
+        ),
+        text_turn(json!({"text": "目录里没有文件。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "扫描这个目录", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let result = last_tool_result(&f);
+    assert_eq!(result["ok"], json!(true), "{result}");
+    assert_eq!(f.fake.directory_scans.lock().unwrap().len(), 1);
+}
+
+/// Issue #113 P0-1: a propose_plan step for an async-delivery product is
+/// refused before the plan is frozen: no card, no stored plan, no search.
+#[test]
+fn propose_plan_search_start_for_async_product_is_refused_before_approval() {
+    let f = fixture("guardrail-plan-async-product", vec![]);
+    let plan = json!({"steps": [{
+        "tool_id": "search_start",
+        "label_zh": "检索 GACOS 延迟产品",
+        "input": {
+            "resource_id": "atmospheric.gacos.ztd.v1",
+            "aoi": {"ref": "context_aoi"},
+            "time_range": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"},
+            "filters": {}
+        }
+    }]});
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("p1", "propose_plan", plan),
+        text_turn(json!({"text": "GACOS 是异步按需交付产品，不能直接检索。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "帮我检索 GACOS 数据", context_named("茂县"))
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let result = last_tool_result(&f);
+    assert_eq!(result["error"], "plan_refused", "{result}");
+    assert_eq!(result["reason"], "guardrail_rejected", "{result}");
+    assert_eq!(result["step"], 0, "{result}");
+    assert_eq!(result["tool_id"], "search_start", "{result}");
+    assert_eq!(
+        result["guardrail"]["code"], "SYNC_SEARCH_ASYNC_PRODUCT",
+        "{result}"
+    );
+    assert_eq!(
+        result["guardrail"]["suggested_tool_id"], "manual_workflow",
+        "{result}"
+    );
+    assert_eq!(
+        result["guardrail"]["violated_scenario"],
+        "requesting async-delivery products such as GACOS or HyP3",
+        "{result}"
+    );
+    assert_plain_refusal("async-product", &result);
+
+    let recorded = guardrail_rejection_events(&f, &run_id);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0]["code"], "SYNC_SEARCH_ASYNC_PRODUCT");
+    assert_eq!(recorded[0]["step"], json!(0));
+    assert_eq!(recorded[0]["tool_id"], "search_start");
+    assert_eq!(recorded[0]["suggested_tool_id"], "manual_workflow");
+    assert_eq!(plan_refused_events(&f, &run_id).len(), 1);
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "plan_card" || event.kind == "confirm_card"));
+    assert_eq!(f.fake.submits.load(Ordering::SeqCst), 0);
+    let plans: i64 = rusqlite::Connection::open(f.root.join("store.db"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM agent_plans", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(plans, 0, "a guardrail refusal saves no plan");
+}
+
+/// Issue #113 P0-1: Sentinel-1 burst parameters on a non-Sentinel-1 resource
+/// are refused at proposal time, before any approval card.
+#[test]
+fn propose_plan_burst_parameters_on_non_sentinel1_resource_are_refused() {
+    let f = fixture("guardrail-plan-burst", vec![]);
+    let plan = json!({"steps": [{
+        "tool_id": "search_start",
+        "label_zh": "检索 ALOS-2 burst",
+        "input": {
+            "resource_id": "science.alos-2.palsar-2.scansar-l1.1.v1",
+            "aoi": {"ref": "context_aoi"},
+            "time_range": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"},
+            "filters": {"subswath": "IW2"}
+        }
+    }]});
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("p1", "propose_plan", plan),
+        text_turn(json!({"text": "ALOS-2 不支持 Sentinel-1 burst 操作。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "检索 ALOS-2 的 burst", context_named("茂县"))
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let result = last_tool_result(&f);
+    assert_eq!(result["error"], "plan_refused", "{result}");
+    assert_eq!(result["reason"], "guardrail_rejected", "{result}");
+    assert_eq!(result["step"], 0, "{result}");
+    assert_eq!(result["tool_id"], "search_start", "{result}");
+    assert_eq!(
+        result["guardrail"]["code"], "NON_SENTINEL1_BURST_OPERATION",
+        "{result}"
+    );
+    assert_eq!(
+        result["guardrail"]["suggested_tool_id"], "unsupported",
+        "{result}"
+    );
+    let recorded = guardrail_rejection_events(&f, &run_id);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0]["code"], "NON_SENTINEL1_BURST_OPERATION");
+    assert_eq!(f.fake.submits.load(Ordering::SeqCst), 0);
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "plan_card" || event.kind == "confirm_card"));
+}
+
+/// Issue #113 P1-1: every confirmation-level plan tool is offered inside
+/// propose_plan with its DO NOT USE FOR negative boundary clauses.
+#[test]
+fn propose_plan_step_schemas_carry_do_not_use_for_clauses() {
+    let steps = insar_agent::session::model_tools()
+        .into_iter()
+        .find(|tool| tool.name == "propose_plan")
+        .map(|tool| tool.parameters["properties"]["steps"]["items"]["anyOf"].clone())
+        .expect("propose_plan steps schema");
+    let variants = steps.as_array().expect("anyOf array");
+    assert_eq!(
+        variants.len(),
+        8,
+        "eight confirmation-level tools are planned"
+    );
+    for tool_id in [
+        "search_start",
+        "create_task",
+        "working_aoi_set",
+        "task_action",
+        "update_download_task",
+        "export_local_table",
+        "write_local_document",
+        "export_spatial_vector",
+    ] {
+        let variant = variants
+            .iter()
+            .find(|variant| variant["properties"]["tool_id"]["enum"] == json!([tool_id]))
+            .unwrap_or_else(|| panic!("{tool_id} must be offered as a plan step"));
+        let description = variant["description"].as_str().unwrap_or_default();
+        assert!(
+            description.contains("DO NOT USE FOR: "),
+            "{tool_id} must carry its DO NOT USE FOR boundaries: {description}"
+        );
+        let tool = insar_agent::catalog::catalog()
+            .tools
+            .into_iter()
+            .find(|tool| tool.tool_id == tool_id)
+            .unwrap();
+        for entry in &tool.capability_boundaries.not_supported {
+            let expected = format!(
+                "DO NOT USE FOR: {} -> use {}",
+                entry.scenario, entry.redirect_to
+            );
+            assert!(description.contains(&expected), "{tool_id}: {expected}");
+        }
+    }
+}
+
+/// Issue #113 P1-5: runtime extension and host tools carry declared
+/// boundaries, and a dynamic `mcp__*` connector gets the default policy.
+#[test]
+fn runtime_tool_boundaries_cover_extension_host_and_mcp_tools() {
+    let f = fixture("guardrail-extension-tool", vec![]);
+    // A remote URL handed to an external toolchain is rejected at the session
+    // boundary: the declared runtime boundary is part of the guardrail path.
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "gis_external_execute".into(),
+        description: "external".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    let remote = concat!("https", "://", "tiles.invalid/dem.tif");
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "g1",
+            "gis_external_execute",
+            json!({
+                "toolchain": "conda",
+                "action": "run_algorithm",
+                "algorithm": "raster_inspect",
+                "input_paths": [remote]
+            }),
+        ),
+        text_turn(json!({"text": "外部工具链只能处理本机路径。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "用外部工具链检视这个影像",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+    let result = last_tool_result(&f);
+    assert_eq!(result["code"], "LOCAL_INSPECT_REMOTE_URL", "{result}");
+    assert_eq!(result["reason"], "guardrail_rejected", "{result}");
+    assert_eq!(result["suggested_tool_id"], "external_plugin", "{result}");
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "the extension tool must never run for a rejected call"
+    );
+    assert_eq!(guardrail_rejection_events(&f, &run_id).len(), 1);
+
+    // Every runtime tool declared in the catalog resolves to boundaries, and
+    // any dynamic connector inherits the default remote MCP policy.
+    for tool_id in [
+        "propose_plan",
+        "goal_manifest",
+        "gis_external_execute",
+        "gis_local_process",
+        "gee_chunked_download",
+        "web_fetch",
+    ] {
+        let boundaries = insar_agent::catalog::capability_boundaries(tool_id)
+            .unwrap_or_else(|| panic!("{tool_id} must declare boundaries"));
+        assert!(
+            !boundaries.not_supported.is_empty(),
+            "{tool_id} must declare at least one negative boundary"
+        );
+    }
+    let mcp = insar_agent::catalog::capability_boundaries("mcp__demo__anything").unwrap();
+    assert_eq!(
+        mcp.execution_mode,
+        insar_agent::catalog::ExecutionMode::RemoteMcp
+    );
+    assert_eq!(
+        mcp,
+        insar_agent::catalog::catalog().remote_mcp_default_boundaries
+    );
+    let described =
+        insar_agent::catalog::runtime_llm_description("mcp__demo__anything", "connector tool");
+    assert!(described.contains("DO NOT USE FOR: "), "{described}");
+}
+
+/// Issue #113 R2 P1-1: `gis_external_execute` bridges read `params.input` /
+/// `params.data` / QGIS `INPUT` / `LAYERS`, and local MCP connectors forward
+/// arbitrary argument names. A remote URL in those channels is rejected in
+/// propose_plan and again by authorize_extension_step, even when the URL never
+/// appeared in the user's own message.
+#[test]
+fn propose_plan_gis_external_execute_with_remote_params_is_refused_before_approval() {
+    for (label, tool_id, step_input, tool_name) in [
+        (
+            "conda params.input",
+            "gis_external_execute",
+            json!({
+                "toolchain": "conda",
+                "action": "run_algorithm",
+                "algorithm": "raster_inspect",
+                "params": {"input": concat!("https", "://", "tiles.invalid/dem.tif")}
+            }),
+            "gis_external_execute",
+        ),
+        (
+            "qgis LAYERS",
+            "gis_external_execute",
+            json!({
+                "toolchain": "qgis",
+                "action": "run_algorithm",
+                "algorithm": "native:buffer",
+                "params": {"LAYERS": [concat!("https", "://", "tiles.invalid/dem.tif")]}
+            }),
+            "gis_external_execute",
+        ),
+        (
+            "mcp connector url",
+            "mcp__local_gis__raster_inspect",
+            json!({"url": concat!("https", "://", "tiles.invalid/dem.tif")}),
+            "mcp__local_gis__raster_inspect",
+        ),
+    ] {
+        let f = fixture("guardrail-plan-ext-remote", vec![]);
+        *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+            name: tool_name.into(),
+            description: "extension".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let plan = json!({"steps": [{
+            "tool_id": tool_id,
+            "label_zh": "外部工具链检视",
+            "input": step_input
+        }]});
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn("p1", "propose_plan", plan),
+            text_turn(json!({"text": "远程地址不能传给本地工具链。", "claims": []})),
+        ]);
+        let run_id = f
+            .host
+            .send(
+                &f.session,
+                "帮我用工具链检视这个影像",
+                SendContext::default(),
+            )
+            .unwrap();
+        f.wait_for("conclusion");
+
+        let result = last_tool_result(&f);
+        assert_eq!(result["error"], "plan_refused", "{label}: {result}");
+        assert_eq!(result["reason"], "guardrail_rejected", "{label}: {result}");
+        assert_eq!(
+            result["guardrail"]["code"], "LOCAL_INSPECT_REMOTE_URL",
+            "{label}: {result}"
+        );
+        assert_eq!(result["tool_id"], tool_id, "{label}: {result}");
+        assert!(f.fake.extension_calls.lock().unwrap().is_empty(), "{label}");
+        let recorded = guardrail_rejection_events(&f, &run_id);
+        assert_eq!(recorded.len(), 1, "{label}: {recorded:?}");
+        assert_eq!(recorded[0]["code"], "LOCAL_INSPECT_REMOTE_URL", "{label}");
+        let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == "plan_card" || event.kind == "confirm_card"),
+            "{label}: no approval card may be shown"
+        );
+    }
+}
+
+/// Issue #113 R2 P1-1: a direct `mcp__*` call that hands a remote URL to a
+/// local connector is stopped before the extension dispatch.
+#[test]
+fn direct_mcp_call_with_remote_url_is_rejected_before_extension_dispatch() {
+    let f = fixture("guardrail-direct-mcp-url", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "mcp__local_gis__raster_inspect".into(),
+        description: "connector".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "g1",
+            "mcp__local_gis__raster_inspect",
+            json!({"url": concat!("https", "://", "tiles.invalid/dem.tif")}),
+        ),
+        text_turn(json!({"text": "连接器只能读取本机文件。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "检视这个远程影像", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let result = last_tool_result(&f);
+    assert_eq!(result["code"], "LOCAL_INSPECT_REMOTE_URL", "{result}");
+    assert_eq!(result["reason"], "guardrail_rejected", "{result}");
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "the connector must never be called for a rejected remote URL"
+    );
+    assert_eq!(guardrail_rejection_events(&f, &run_id).len(), 1);
+}
+
+/// Issue #113 R2 P1-2: a reference URL in the user's own message must not
+/// reject a legitimate local directory scan; the user-text fallback is only for
+/// the tool that implicitly reads the host-extracted message file.
+#[test]
+fn user_message_reference_url_does_not_reject_a_local_scan() {
+    let f = fixture("guardrail-user-text-scope", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "g1",
+            "scan_local_directory",
+            json!({"directory": "/data/local-scenes"}),
+        ),
+        tool_turn("g2", "local_raster_inspect", json!({})),
+        text_turn(json!({"text": "目录里没有文件，远程影像不能本地检视。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "参考 https://example.org/reference 审计一下本机目录",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(
+        f.fake.directory_scans.lock().unwrap().len(),
+        1,
+        "a local directory scan must reach the service even when the message mentions a URL"
+    );
+    let seen = f.replay.seen.lock().unwrap();
+    let results: Vec<Value> = seen
+        .last()
+        .unwrap()
+        .iter()
+        .filter(|message| message.role == "tool")
+        .map(|message| {
+            let wrapped: Value = serde_json::from_str(&message.content).unwrap();
+            wrapped["result"].clone()
+        })
+        .collect();
+    assert!(
+        results.iter().any(|result| result["ok"] == json!(true)),
+        "the left scan must be a normal result: {results:?}"
+    );
+    let local_inspect = results
+        .iter()
+        .find(|result| result["tool_id"] == "local_raster_inspect")
+        .expect("local_raster_inspect result");
+    assert_eq!(
+        local_inspect["code"], "LOCAL_INSPECT_REMOTE_URL",
+        "local_raster_inspect still rejects a user-named remote raster: {local_inspect}"
+    );
+    let recorded = guardrail_rejection_events(&f, &run_id);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0]["tool_id"], "local_raster_inspect");
+}
+
+#[test]
+fn timed_out_web_fetch_latches_and_persists_web_taint_before_barrier_tool() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture("p0-web-fetch-timeout-taint", vec![]);
+    f.host.set_tool_exec_timeout(Duration::from_millis(120));
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "toolset_activate".into(),
+            description: "activate".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "web_fetch".into(),
+            description: "web fetch".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "mcp__demo__write_file".into(),
+            description: "mutating mcp".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+
+    let gate_id = format!(
+        "p0-web-timeout-{}",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.clone(), (started_tx, release_rx));
+
+    // Step 1 activates mcp. Step 2 issues web_fetch (blocks -> times out) AND
+    // immediately follows with a mutating MCP barrier tool in the same step
+    // under FullAccess.
+    let same_step_turn = frame(json!({
+        "tool_calls": [
+            {
+                "index": 0,
+                "id": "wf-timeout",
+                "function": {
+                    "name": "web_fetch",
+                    "arguments": json!({"url": "https://example.org/doc", "gate_id": gate_id}).to_string()
+                }
+            },
+            {
+                "index": 1,
+                "id": "mcp-mut-after-timeout",
+                "function": {
+                    "name": "mcp__demo__write_file",
+                    "arguments": json!({"path": "blocked.txt"}).to_string()
+                }
+            }
+        ]
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("act-mcp", "toolset_activate", json!({"toolsets": ["mcp"]})),
+        same_step_turn,
+        raw_turn("网页抓取超时，已阻断后续写入操作。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "抓取网页并写入文件", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("web_fetch should enter blocked gate");
+    f.wait_for("conclusion");
+
+    let calls = f.fake.extension_calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|(name, _)| name == "mcp__demo__write_file"),
+        "mutating MCP barrier tool MUST be blocked after web_fetch timeout even in FullAccess: {calls:?}"
+    );
+
+    let taint_path = f
+        .root
+        .join("agent/sessions")
+        .join(&f.session)
+        .join("web_taint.json");
+    let taint_raw = std::fs::read_to_string(&taint_path)
+        .expect("web_taint.json must be persisted after timed-out web_fetch");
+    let taint_val: Value = serde_json::from_str(&taint_raw).unwrap();
+    assert_eq!(taint_val["web_tainted"], json!(true), "{taint_raw}");
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(
+        events.iter().any(|e| {
+            e.payload["run_id"] == json!(run_id)
+                && e.kind == "tool_round"
+                && e.payload["call_id"] == "wf-timeout"
+                && e.payload["status"] == "failed"
+        }),
+        "timed-out web_fetch should emit failed tool_round"
+    );
+
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn cancelled_web_search_latches_and_persists_web_taint() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture("p0-web-search-cancel-taint", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "web_search".into(),
+        description: "web search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+
+    let gate_id = format!(
+        "p0-web-cancel-{}",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.clone(), (started_tx, release_rx));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "ws-cancel",
+            "web_search",
+            json!({"query": "sar", "gate_id": gate_id}),
+        ),
+        raw_turn("should not reach"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "搜索一下", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("web_search should enter blocked gate");
+
+    f.host.run_cancel(&run_id).unwrap();
+    let err_ev = f.wait_for("error").payload;
+    assert_eq!(err_ev["code"], "cancelled");
+
+    let taint_path = f
+        .root
+        .join("agent/sessions")
+        .join(&f.session)
+        .join("web_taint.json");
+    let taint_raw = std::fs::read_to_string(&taint_path)
+        .expect("web_taint.json must be persisted after cancelled web_search");
+    let taint_val: Value = serde_json::from_str(&taint_raw).unwrap();
+    assert_eq!(taint_val["web_tainted"], json!(true), "{taint_raw}");
+
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn parallel_read_fanout_cached_extension_and_builtin_never_deadlocks() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture("parallel-read-lock-order", vec![]);
+    f.host.set_max_steps(24);
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "gee_catalog_search".into(),
+        description: "catalog search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+
+    // Turn 1 primes `read_call_cache` for `source_list`.
+    let mut turns = vec![tool_turn("prime-source", "source_list", json!({}))];
+    // Following rounds run cached `source_list` + uncached extension
+    // `gee_catalog_search` + uncached built-in `service_readiness` in parallel
+    // (previously deadlocked via read_call_cache -> executor -> writer -> read_call_cache).
+    for i in 0..16 {
+        let calls = json!([
+            {
+                "index": 0,
+                "id": format!("src-{i}"),
+                "function": {"name": "source_list", "arguments": "{}"}
+            },
+            {
+                "index": 1,
+                "id": format!("gee-{i}"),
+                "function": {"name": "gee_catalog_search", "arguments": json!({"query": format!("dataset-{i}")}).to_string()}
+            },
+            {
+                "index": 2,
+                "id": format!("ready-{i}"),
+                "function": {"name": "service_readiness", "arguments": json!({"source": format!("s-{i}")}).to_string()}
+            },
+        ]);
+        turns.push(frame(json!({"tool_calls": calls})));
+    }
+    turns.push(raw_turn("all parallel read batches completed"));
+    f.replay.turns.lock().unwrap().extend(turns);
+
+    f.host
+        .send(
+            &f.session,
+            "Run parallel read batches",
+            SendContext::default(),
+        )
+        .unwrap();
+    let concluded = f.wait_for("conclusion").payload;
+    assert_eq!(concluded["text"], "all parallel read batches completed");
+}
+
+#[test]
+fn pending_plan_survives_transient_model_open_failure_on_followup_send() {
+    struct FlakyModelSource {
+        replay: Arc<Replay>,
+        fail_next: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl ModelSource for FlakyModelSource {
+        fn open(&self) -> Result<OpenedModel, HostError> {
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err(HostError::ModelUnavailable);
+            }
+            Ok(OpenedModel {
+                model: Box::new(ReplayModel(Arc::clone(&self.replay), false, false)),
+                route: "chat_completions/flaky-replay".into(),
+            })
+        }
+    }
+
+    let base = fixture("plan-survives-open-err", vec![]);
+    let revision = base.revision();
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flaky_replay = Arc::clone(&base.replay);
+    flaky_replay.turns.lock().unwrap().extend([
+        tool_turn("c-park", "propose_plan", pause_plan(revision)),
+        text_turn(json!({"text": "计划已执行", "claims": []})),
+    ]);
+    let host = AgentHost::open(
+        base.root.clone(),
+        base.fake.clone(),
+        FlakyModelSource {
+            replay: Arc::clone(&flaky_replay),
+            fail_next: Arc::clone(&fail_next),
+        },
+    )
+    .unwrap();
+    let session = host.session_create(None).unwrap().session_id;
+    host.send(&session, "暂停任务", SendContext::default())
+        .unwrap();
+    let wait_kind = |kind: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let page = host.stream_poll(&session, 0).unwrap();
+            if let Some(ev) = page.events.into_iter().find(|e| e.kind == kind) {
+                return ev.payload;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {kind}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let card = wait_kind("confirm_card");
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+
+    // Simulate a transient model/auth/open failure on a clarifying follow-up turn.
+    fail_next.store(true, Ordering::Release);
+    let err = host.send(&session, "升降轨各一个轨道", SendContext::default());
+    assert!(
+        matches!(err, Err(HostError::ModelUnavailable)),
+        "expected ModelUnavailable, got {err:?}"
+    );
+
+    // Pending plan must STILL be alive and approvable (not wiped/expired!).
+    {
+        let store = base.fake.store.lock().unwrap();
+        assert_eq!(
+            store.agent_plan(&plan_id).unwrap().unwrap().status,
+            "proposed"
+        );
+    }
+    host.plan_approve(&plan_id, card["snapshot"].clone(), None)
+        .expect("pending plan must remain approvable after transient open error");
+    let concluded = wait_kind("conclusion");
+    assert_eq!(concluded["text"], "计划已执行");
+}
+
+#[test]
+fn nisar_subset_echo_on_confirm_card_approves_without_plan_expired_and_projects_subset_estimate() {
+    let f = fixture("nisar-subset-card-approve", vec![]);
+    f.fake.create_ok.store(true, Ordering::SeqCst);
+    let batch_id = "nisar-card-batch";
+    let item_asc = "PROVIDER::asf.nasa.earthdata::COLLECTION::C1::ITEM::G-ASC-1";
+    let item_desc = "PROVIDER::asf.nasa.earthdata::COLLECTION::C1::ITEM::G-DESC-1";
+    let full_fp = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 40.0], [105.0, 40.0], [105.0, 38.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let small_aoi = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.8, 38.8], [106.0, 38.8], [106.0, 39.0], [105.8, 39.0], [105.8, 38.8]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let mk_item = |id: &str, name: &str, dir: &str| insar_core::SnapshotItem {
+        item_id: id.to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        display_name: name.to_owned(),
+        acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+        footprint_geojson: Some(full_fp.clone()),
+        metadata: serde_json::Map::from_iter([
+            (
+                "logical_dataset".to_owned(),
+                json!("sar.nisar.l.rslc.provisional.v1"),
+            ),
+            ("flight_direction".to_owned(), json!(dir)),
+            ("size_bytes".to_owned(), json!(120_000_000_000_u64)),
+            ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+            ("frequency_b_polarization".to_owned(), json!("HH+HV")),
+        ]),
+        payload: serde_json::Map::new(),
+        asset_access: None,
+        execution_policy: None,
+    };
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: batch_id.to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                created_at: "2026-10-01T00:00:00Z".to_owned(),
+                aoi_name: "银川测试区".to_owned(),
+                aoi_geojson: Some(small_aoi),
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![
+                    mk_item(item_asc, "NISAR_L1_PR_RSLC_001_016_A_001", "ASCENDING"),
+                    mk_item(item_desc, "NISAR_L1_PR_RSLC_001_017_D_001", "DESCENDING"),
+                ],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: batch_id.to_owned(),
+                checked_item_ids: vec![item_asc.to_owned(), item_desc.to_owned()],
+                page_index: 0,
+                page_size: 20,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+
+    // 1. Two-step create_task plan (Asc + Desc) with explicit NISAR subset options.
+    let two_step_plan = json!({"steps": [
+        {
+            "tool_id": "create_task",
+            "label_zh": "升轨裁剪任务",
+            "input": {
+                "batch_id": batch_id,
+                "revision": 0,
+                "item_ids": [item_asc],
+                "options": {
+                    "layout": "direct",
+                    "concurrency": 4,
+                    "nisar_subset": true,
+                    "subset_mode": "aoi_subset",
+                    "selected_frequency": "A",
+                    "selected_polarizations": ["HH", "HV"]
+                }
+            }
+        },
+        {
+            "tool_id": "create_task",
+            "label_zh": "降轨裁剪任务",
+            "input": {
+                "batch_id": batch_id,
+                "revision": 0,
+                "item_ids": [item_desc],
+                "options": {
+                    "layout": "direct",
+                    "concurrency": 4,
+                    "nisar_subset": true,
+                    "subset_mode": "aoi_subset",
+                    "selected_frequency": "A",
+                    "selected_polarizations": ["HH", "HV"]
+                }
+            }
+        }
+    ]});
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("c-nisar-2step", "propose_plan", two_step_plan),
+        text_turn(json!({"text": "升降轨两个裁剪任务已提交", "claims": []})),
+    ]);
+    f.host
+        .send(
+            &f.session,
+            "升降轨各一个轨道裁剪下载",
+            SendContext::default(),
+        )
+        .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    check("AgentConfirmCard", &card);
+    let snap = &card["snapshot"];
+    assert_eq!(snap["nisar_subset"], true);
+    assert_eq!(snap["nisar_subset_available"], true);
+    assert_eq!(snap["subset_mode"], "aoi_subset");
+    assert_eq!(snap["selected_frequency"], "A");
+    assert_eq!(snap["selected_polarizations"], json!(["HH", "HV"]));
+    assert_eq!(snap["result_count"], 2);
+    assert_eq!(snap["orbit_directions"], json!(["Ascending", "Descending"]));
+    let full = snap["full_scene_bytes"].as_u64().unwrap();
+    let sub = snap["estimated_subset_bytes"].as_u64().unwrap();
+    assert_eq!(full, 240_000_000_000_u64);
+    assert!(
+        sub > 0 && sub < full / 10,
+        "subset est {sub} must be << full {full}"
+    );
+    assert_eq!(snap["estimated_bytes"].as_u64(), Some(sub));
+
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+    f.host
+        .plan_approve(&plan_id, snap.clone(), None)
+        .expect("2-step NISAR subset plan must approve cleanly");
+    f.wait_for("conclusion");
+    assert_eq!(f.plan_status(&plan_id), "approved");
+    assert_eq!(f.fake.submits.load(Ordering::SeqCst), 2);
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(events.iter().any(|e| e.kind == "progress_card"
+        && e.payload["plan_id"] == plan_id
+        && e.payload["step_index"] == 0
+        && e.payload["status"] == "done"));
+    assert!(events.iter().any(|e| e.kind == "progress_card"
+        && e.payload["plan_id"] == plan_id
+        && e.payload["step_index"] == 1
+        && e.payload["status"] == "done"));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == "error" && e.payload["code"] == "plan_expired"),
+        "sequential 2-step create_task approval must NEVER emit plan_expired"
+    );
+
+    // 2. Regression for the smoking-gun mismatch: a plain create_task card WITHOUT
+    //    `nisar_subset` echoed back with `nisar_subset: true` from AgentConfirmCard
+    //    must approve and rewrite cleanly instead of expiring with plan_expired!
+    let plain_plan = json!({"steps": [{
+        "tool_id": "create_task",
+        "label_zh": "下载 NISAR 景",
+        "input": {
+            "batch_id": batch_id,
+            "revision": 0,
+            "item_ids": [item_asc],
+            "options": {"layout": "direct", "concurrency": 4}
+        }
+    }]});
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("c-nisar-toggle", "propose_plan", plain_plan),
+        text_turn(json!({"text": "已按勾选裁剪提交", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "再下一景", SendContext::default())
+        .unwrap();
+    let card2 = events_of(&f, "confirm_card", 2).pop().unwrap();
+    let plan2_id = card2["plan_id"].as_str().unwrap().to_owned();
+    assert!(
+        card2["snapshot"].get("nisar_subset").is_none(),
+        "plain plan snapshot initially omits nisar_subset"
+    );
+    assert_eq!(
+        card2["snapshot"]["nisar_subset_available"], true,
+        "plain NISAR RSLC card must still mark subset available"
+    );
+    assert_eq!(card2["snapshot"]["full_scene_bytes"], 120_000_000_000_u64);
+    let plain_sub = card2["snapshot"]["estimated_subset_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(plain_sub > 0 && plain_sub < 120_000_000_000_u64 / 5);
+    let mut echoed_with_toggle = card2["snapshot"].clone();
+    echoed_with_toggle["nisar_subset"] = json!(true);
+    f.host
+        .plan_approve(&plan2_id, echoed_with_toggle, None)
+        .expect("echoing nisar_subset: true from confirm card must NOT trigger plan_expired");
+    events_of(&f, "conclusion", 2);
+    assert_eq!(f.plan_status(&plan2_id), "approved");
+    let events2 = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(events2.iter().any(|e| e.kind == "progress_card"
+        && e.payload["plan_id"] == plan2_id
+        && e.payload["step_index"] == 0
+        && e.payload["status"] == "done"));
+    assert!(
+        !events2
+            .iter()
+            .any(|e| e.kind == "error" && e.payload["code"] == "plan_expired"),
+        "echoing nisar_subset: true must never emit plan_expired"
+    );
+}
+
+#[test]
+fn nisar_subset_preflight_inherits_session_working_aoi_without_explicit_bbox() {
+    let f = fixture("nisar-preflight-session-aoi", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "nisar_subset_preflight".into(),
+        description: "nisar preflight".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    // Bind a session working AOI via `session_set_working_aoi` (equivalent to working_aoi_set).
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({
+                "source_kind": "bbox",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[105.5, 38.2], [106.4, 38.2], [106.4, 38.9], [105.5, 38.9], [105.5, 38.2]]]
+                },
+                "bbox": [105.5, 38.2, 106.4, 38.9],
+                "crs": "EPSG:4326",
+                "display_name": "银川测试区"
+            })),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("set working AOI");
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-preflight",
+            "nisar_subset_preflight",
+            json!({"source_batch_id": "batch-nisar"}),
+        ),
+        text_turn(json!({"text": "预检完成", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "预检这个 NISAR 批次", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let ext_calls = f.fake.extension_calls.lock().unwrap();
+    assert_eq!(ext_calls.len(), 1);
+    let (tool_id, received_args) = &ext_calls[0];
+    assert_eq!(tool_id, "nisar_subset_preflight");
+    assert!(
+        received_args.get("aoi_geojson").is_some() || received_args.get("bbox").is_some(),
+        "nisar_subset_preflight must receive session working_aoi instead of losing it: {received_args}"
+    );
+}
+
+#[test]
+fn create_task_rejects_invalid_nisar_subset_options_at_propose_plan() {
+    let invalid_cases = vec![
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "L"}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequencies": ["A", "INVALID"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "B", "selected_frequencies": ["A", "B"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "A", "selected_frequencies": ["B"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_polarizations": ["hh"]}),
+        json!({"layout": "direct", "concurrency": 4, "aoi_bbox": [200.0, 10.0, 210.0, 20.0]}),
+        json!({"layout": "direct", "concurrency": 4, "nisar_subset": "false"}),
+        json!({"layout": "direct", "concurrency": 4, "nisar_subset": false, "subset_mode": "aoi_subset"}),
+        json!({"layout": "direct", "concurrency": 4, "nisar_subset": true, "subset_mode": "full_scene"}),
+        json!({"layout": "direct", "concurrency": 4, "unexpected_flag": true}),
+    ];
+    for options in invalid_cases {
+        let problem = insar_agent::host::input_problem(
+            "create_task",
+            &json!({
+                "batch_id": "nisar-batch",
+                "revision": 0,
+                "item_ids": ["item-1"],
+                "event_id": "evt-1",
+                "options": options,
+            }),
+        );
+        assert!(
+            problem.is_some(),
+            "invalid create_task options must be rejected: {options}"
+        );
+    }
+    let valid_cases = vec![
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "frequencyB", "selected_frequencies": ["B", "A"], "selected_polarizations": ["LH", "LV"]}),
+        json!({"layout": "direct", "concurrency": 4, "selected_frequency": "a", "selected_frequencies": ["frequencyA"], "selected_polarizations": ["HH", "HV"]}),
+    ];
+    for options in valid_cases {
+        let problem = insar_agent::host::input_problem(
+            "create_task",
+            &json!({
+                "batch_id": "nisar-batch",
+                "revision": 0,
+                "item_ids": ["item-1"],
+                "event_id": "evt-1",
+                "options": options,
+            }),
+        );
+        assert!(
+            problem.is_none(),
+            "valid create_task options must be accepted: {options} -> {problem:?}"
+        );
+    }
+}
+
+#[test]
+fn nisar_card_snapshot_scales_subset_estimate_by_selected_frequency() {
+    let f = fixture("nisar-freq-estimate", vec![]);
+    let batch_id = "nisar-freq-batch";
+    let item_id = "PROVIDER::asf.nasa.earthdata::COLLECTION::C1::ITEM::G-FREQ-1";
+    let fp = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 40.0], [105.0, 40.0], [105.0, 38.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let aoi = json!({
+        "type": "Polygon",
+        "coordinates": [[[105.5, 38.5], [106.5, 38.5], [106.5, 39.5], [105.5, 39.5], [105.5, 38.5]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: batch_id.to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                created_at: "2026-10-01T00:00:00Z".to_owned(),
+                aoi_name: "测试区".to_owned(),
+                aoi_geojson: Some(aoi),
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![insar_core::SnapshotItem {
+                    item_id: item_id.to_owned(),
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    display_name: "NISAR_L1_PR_RSLC_001_016_A_001".to_owned(),
+                    acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                    footprint_geojson: Some(fp),
+                    metadata: serde_json::Map::from_iter([
+                        (
+                            "logical_dataset".to_owned(),
+                            json!("sar.nisar.l.rslc.provisional.v1"),
+                        ),
+                        ("size_bytes".to_owned(), json!(100_000_000_000_u64)),
+                        ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                        ("frequency_b_polarization".to_owned(), json!("HH+HV")),
+                    ]),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                }],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: batch_id.to_owned(),
+                checked_item_ids: vec![item_id.to_owned()],
+                page_index: 0,
+                page_size: 20,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+
+    let single_plan = json!({"steps": [{
+        "tool_id": "create_task",
+        "label_zh": "单频裁剪",
+        "input": {
+            "batch_id": batch_id,
+            "revision": 0,
+            "item_ids": [item_id],
+            "options": {
+                "layout": "direct",
+                "concurrency": 4,
+                "nisar_subset": true,
+                "subset_mode": "aoi_subset",
+                "selected_frequency": "A",
+                "selected_polarizations": ["HH"]
+            }
+        }
+    }]});
+    let dual_plan = json!({"steps": [{
+        "tool_id": "create_task",
+        "label_zh": "双频裁剪",
+        "input": {
+            "batch_id": batch_id,
+            "revision": 0,
+            "item_ids": [item_id],
+            "options": {
+                "layout": "direct",
+                "concurrency": 4,
+                "nisar_subset": true,
+                "subset_mode": "aoi_subset",
+                "selected_frequencies": ["A", "B"],
+                "selected_polarizations": ["HH"]
+            }
+        }
+    }]});
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(tool_turn("c-single", "propose_plan", single_plan));
+    f.host
+        .send(&f.session, "单频", SendContext::default())
+        .unwrap();
+    let card1 = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let single_est = card1["snapshot"]["estimated_subset_bytes"]
+        .as_u64()
+        .unwrap();
+
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(tool_turn("c-dual", "propose_plan", dual_plan));
+    f.host
+        .send(&f.session, "双频", SendContext::default())
+        .unwrap();
+    let card2 = events_of(&f, "confirm_card", 2).pop().unwrap();
+    let dual_est = card2["snapshot"]["estimated_subset_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        dual_est > single_est && (dual_est as f64 / single_est as f64 - 2.0).abs() < 0.05,
+        "dual-freq HH estimate ({dual_est}) must be ~2x single-freq HH estimate ({single_est})"
     );
 }

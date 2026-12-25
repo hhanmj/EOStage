@@ -5026,6 +5026,8 @@ pub(crate) fn shell_err(code: &'static str, msg: &str) -> ShellError {
         message_key: "hyp3.error".to_owned(),
         context: Some(msg.to_owned()),
         diagnostic: None,
+        diagnostic_context: None,
+        update_error: None,
     }
 }
 

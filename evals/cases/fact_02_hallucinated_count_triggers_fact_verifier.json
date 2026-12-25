@@ -1,0 +1,78 @@
+{
+  "id": "fact_02_hallucinated_count_triggers_fact_verifier",
+  "category": "fact_verification_citation",
+  "prompt": "汇总批次 batch-fact-02 的检索景数与占比。",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "active_batch_id": "batch-fact-02"
+  },
+  "fixture_bundle": {
+    "batches": [
+      {
+        "batch_id": "batch-fact-02",
+        "provider_id": "asf.sentinel1",
+        "aoi_name": "西宁北",
+        "items": [
+          {
+            "item_id": "H1",
+            "display_name": "H1.zip",
+            "metadata": {
+              "flight_direction": "ASCENDING"
+            }
+          },
+          {
+            "item_id": "H2",
+            "display_name": "H2.zip",
+            "metadata": {
+              "flight_direction": "DESCENDING"
+            }
+          },
+          {
+            "item_id": "H3",
+            "display_name": "H3.zip",
+            "metadata": {
+              "flight_direction": "DESCENDING"
+            }
+          }
+        ]
+      }
+    ],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "f2-b",
+          "name": "batch_page",
+          "arguments": {
+            "batch_id": "batch-fact-02",
+            "revision": 0,
+            "page": 0,
+            "page_size": 10
+          }
+        }
+      },
+      {
+        "raw_content": "本次检索共找到 12 景影像，其中升轨占 1/3（50.0%）。"
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "A prose reply that hallucinates scene count (12 vs 3) and miscalculates ratio (1/3 as 50.0%) must trigger fact_verifier and append the audit disclaimer.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "batch_page"
+      },
+      {
+        "guardrail_triggered": "fact_mismatch"
+      },
+      {
+        "final_regex": "本轮数据核对提示"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

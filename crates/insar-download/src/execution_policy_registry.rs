@@ -18,9 +18,9 @@ use insar_provider::catalog::{
     EARTH_SEARCH_SENTINEL2_L2A_COLLECTION_ID, EARTH_SEARCH_SENTINEL2_L2A_IDENTITY_RULE_ID,
     EARTH_SEARCH_SENTINEL2_L2A_PROVIDER_ID, LANDSAT_C2_L2_SCENE_PROFILE_ID,
     NISAR_COLLECTION_SHORT_NAME, NISAR_PROFILE_ID, NISAR_RESOLVER_POLICY_ID_V1,
-    NISAR_RESOLVER_POLICY_ID_V2, SENTINEL2_L1C_PROFILE_ID, SENTINEL2_L2A_PROFILE_ID,
-    SENTINEL3_STANDARD_PROFILE_ID, USGS_LANDSAT_C2_L2_BUNDLE_RESOLVER_POLICY_ID,
-    USGS_LANDSAT_C2_L2_BUNDLE_RESOLVER_POLICY_ID_V1,
+    NISAR_RESOLVER_POLICY_ID_V2, NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_PROFILE_ID,
+    SENTINEL2_L1C_PROFILE_ID, SENTINEL2_L2A_PROFILE_ID, SENTINEL3_STANDARD_PROFILE_ID,
+    USGS_LANDSAT_C2_L2_BUNDLE_RESOLVER_POLICY_ID, USGS_LANDSAT_C2_L2_BUNDLE_RESOLVER_POLICY_ID_V1,
     USGS_LANDSAT_C2_L2_BUNDLE_RESOLVER_POLICY_ID_V2,
     USGS_LANDSAT_C2_L2_LEGACY_SCENE_FILENAME_RULE_ID,
 };
@@ -266,7 +266,10 @@ impl CatalogExecutionPolicyRegistry {
         if matches!(context, CatalogPolicyContext::Production) && definition.offline_only {
             return Err(CatalogExecutionPolicyError::OfflineOnly);
         }
-        if input.collection_profile_id != definition.collection_profile_id {
+        let profile_matches = input.collection_profile_id == definition.collection_profile_id
+            || (definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2
+                && input.collection_profile_id == NISAR_VALIDATED_PROFILE_ID);
+        if !profile_matches {
             return Err(CatalogExecutionPolicyError::ProfileMismatch);
         }
         let profile = CollectionProfileRegistry
@@ -330,18 +333,33 @@ impl CatalogExecutionPolicyRegistry {
             }
             _ => {}
         }
-        if (definition.policy_id == NISAR_RESOLVER_POLICY_ID_V1
-            || definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2)
-            && !input
-                .descriptor
-                .stable_href
-                .as_deref()
-                .is_some_and(|href| exact_nisar_primary_href(href, None))
+        if definition.policy_id == NISAR_RESOLVER_POLICY_ID_V1
+            || definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2
         {
-            return Err(CatalogExecutionPolicyError::InvalidDescriptor(
-                "NISAR primary stable_href must be the exact Provisional RSLC product route"
-                    .to_owned(),
-            ));
+            let overlay_short_name =
+                insar_provider::asf::nisar_catalog::nisar_product_catalog_active()
+                    .iter()
+                    .find(|record| {
+                        record.profile_id.as_deref() == Some(input.collection_profile_id)
+                    })
+                    .map(|record| record.short_name.clone());
+            let expected_short_name = if let Some(ref short_name) = overlay_short_name {
+                short_name.as_str()
+            } else if definition.policy_id == NISAR_RESOLVER_POLICY_ID_V2
+                && input.collection_profile_id == NISAR_VALIDATED_PROFILE_ID
+            {
+                NISAR_VALIDATED_COLLECTION_SHORT_NAME
+            } else {
+                NISAR_COLLECTION_SHORT_NAME
+            };
+            if !input.descriptor.stable_href.as_deref().is_some_and(|href| {
+                exact_nisar_primary_href_for_collection(href, expected_short_name, None)
+            }) {
+                return Err(CatalogExecutionPolicyError::InvalidDescriptor(
+                    "NISAR primary stable_href must match the collection RSLC product route"
+                        .to_owned(),
+                ));
+            }
         }
         if matches!(
             definition.policy_id,
@@ -1069,7 +1087,11 @@ fn validate_planetary_computer_manifest(
     Ok(())
 }
 
-pub(crate) fn exact_nisar_primary_href(locator: &str, expected_file_name: Option<&str>) -> bool {
+pub(crate) fn exact_nisar_primary_href_for_collection(
+    locator: &str,
+    expected_collection_short_name: &str,
+    expected_file_name: Option<&str>,
+) -> bool {
     let Ok(parsed) = Url::parse(locator) else {
         return false;
     };
@@ -1090,7 +1112,7 @@ pub(crate) fn exact_nisar_primary_href(locator: &str, expected_file_name: Option
         && parsed.query().is_none()
         && parsed.fragment().is_none()
         && *root == "NISAR"
-        && *collection == NISAR_COLLECTION_SHORT_NAME
+        && *collection == expected_collection_short_name
         && !product.is_empty()
         && *file_name == format!("{product}.h5")
         && expected_file_name.is_none_or(|expected| *file_name == expected)

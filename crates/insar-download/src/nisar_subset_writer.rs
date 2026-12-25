@@ -70,8 +70,10 @@ use crate::nisar_hdf5_validation::{
 use crate::nisar_planning_v2::{NisarSubsetPhysicalExecutionPlanV2, NisarSubsetPlanningCompleteV2};
 use crate::nisar_science_root::NisarScienceRoot;
 #[cfg(feature = "nisar-subset-production")]
+#[cfg(test)]
+use crate::nisar_science_transfer_v2::revalidate_complete_science_for_writer_v2;
 use crate::nisar_science_transfer_v2::{
-    revalidate_complete_science_for_writer_v2, NisarSubsetScienceAuthorityV2,
+    revalidate_complete_science_for_writer_v2_with_check, NisarSubsetScienceAuthorityV2,
     NisarSubsetScienceTransferErrorV2, NisarSubsetScienceTransferResultV2, WriterMaterialCheckV2,
 };
 #[cfg(feature = "nisar-subset-production")]
@@ -2910,6 +2912,13 @@ pub struct OfflineNisarSubsetWriter {
     /// (downloader enhancement D1b).
     #[cfg(feature = "nisar-subset-production")]
     long_wait_after_v2: std::time::Duration,
+    /// Optional `science_part_mutation_marker_for_writer_v2` captured while
+    /// `science_executor` still held `_workspace_lock` immediately after
+    /// verifying the completed material. At `EntryRevalidation`, `Identity`
+    /// check is used only when the live re-pinned marker matches identically;
+    /// otherwise it fails closed back to full `FinalDigest`.
+    #[cfg(feature = "nisar-subset-production")]
+    verified_part_mutation_marker_v2: Option<String>,
 }
 
 impl OfflineNisarSubsetWriter {
@@ -2934,6 +2943,8 @@ impl OfflineNisarSubsetWriter {
             output_slots_v2: NisarWriterOutputSlotsV2::new(NISAR_WRITER_V2_DEFAULT_OUTPUT_SLOTS),
             #[cfg(feature = "nisar-subset-production")]
             long_wait_after_v2: NISAR_WRITER_V2_LONG_WAIT,
+            #[cfg(feature = "nisar-subset-production")]
+            verified_part_mutation_marker_v2: None,
         })
     }
 
@@ -2951,6 +2962,18 @@ impl OfflineNisarSubsetWriter {
     #[cfg(feature = "nisar-subset-production")]
     pub(crate) fn with_output_slots_v2(mut self, slots: Arc<NisarWriterOutputSlotsV2>) -> Self {
         self.output_slots_v2 = slots;
+        self
+    }
+
+    /// Supplies the `science_part_mutation_marker_for_writer_v2` captured under
+    /// `science_executor`'s `_workspace_lock` immediately after full material
+    /// verification. `EntryRevalidation` skips re-hashing ONLY when the newly
+    /// pinned part's live mutation marker matches identically; any mutation
+    /// during an unlocked wait window or any cold resume/recovery falls back
+    /// to full `FinalDigest`.
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn with_verified_part_mutation_marker_v2(mut self, marker: Option<String>) -> Self {
+        self.verified_part_mutation_marker_v2 = marker;
         self
     }
 
@@ -4516,16 +4539,20 @@ impl OfflineNisarSubsetWriter {
             &cancelled,
             admission,
         )?;
-        // Downloader enhancement D2: the first of the two digests of the
-        // completed material; the checks until the final digest compare the
-        // identities of the pinned handles and the workspace child instead.
+        // Downloader enhancement D2 + Item 187 P1-2: cold-resume / direct writer
+        // calls digest the completed material at entry and again before
+        // publication; when `science_executor` captured the part's mutation
+        // marker under `_workspace_lock` immediately after verifying it,
+        // `EntryRevalidation` uses `Identity` ONLY if the re-pinned live marker
+        // still matches identically (otherwise it fails closed to `FinalDigest`).
         timer.enter(NisarWriterStageV2::EntryRevalidation);
-        let first = revalidate_complete_science_for_writer_v2(
+        let first = revalidate_complete_science_for_writer_v2_with_check(
             work,
             completed,
             reported_science,
             authority,
             control,
+            self.verified_part_mutation_marker_v2.as_deref(),
         )
         .map_err(|error| {
             v2_science_revalidation_error(error, NisarSubsetWriteError::IncompleteScienceAuthority)
@@ -5256,6 +5283,7 @@ impl OfflineNisarSubsetWriter {
             let force_copy_promotion = failpoint == WriterFailpointV2::ForceCopyPromotionToNewInode;
             #[cfg(not(test))]
             let force_copy_promotion = false;
+            let candidate_identity_before_promote = candidate.identity.clone();
             let installed = promote_v2_candidate(
                 candidate,
                 &temp_path,
@@ -5275,7 +5303,15 @@ impl OfflineNisarSubsetWriter {
                 .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
             sync_parent_directory(&artifact_path)
                 .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
-            let installed_sha256 = installed.sha256(&cancelled)?;
+            // Avoid re-reading the entire published .h5 when atomic rename
+            // preserved the exact inode already validated and SHA-256-verified
+            // by `validate_v2_candidate` and `promote_validated_hdf5_core`.
+            // Cross-volume / copy promotions to a new inode hash once here.
+            let installed_sha256 = if installed.identity == candidate_identity_before_promote {
+                manifest.artifact_sha256.clone()
+            } else {
+                installed.sha256(&cancelled)?
+            };
             #[cfg(test)]
             if failpoint == WriterFailpointV2::ReplacePublishedArtifactBeforeArtifactAnchor {
                 let replaced =
@@ -5334,7 +5370,7 @@ impl OfflineNisarSubsetWriter {
             self.output_root
                 .verify()
                 .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-            if installed.sha256(&cancelled)? != manifest.artifact_sha256 {
+            if installed_sha256 != manifest.artifact_sha256 {
                 return Err(NisarSubsetWriteError::RecoveryInvalid);
             }
             let anchored = recovery_record
@@ -7812,9 +7848,11 @@ fn promote_v2_candidate(
             ".nisar-subset-writer-v2-copy-promotion-{}",
             temp_nonce()
         ));
-        fs::copy(candidate.hdf5_path(), &copy_path)
-            .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
-        sync_candidate_path(&copy_path)?;
+        let copied_sha256 = stream_copy_file_with_sha256(&candidate.file, &copy_path, cancelled)?;
+        if copied_sha256 != candidate_sha256 {
+            let _ = fs::remove_file(&copy_path);
+            return Err(NisarSubsetWriteError::AtomicPromotion);
+        }
         copy_path
     } else {
         candidate_path.to_path_buf()
@@ -7871,6 +7909,7 @@ fn promote_v2_candidate(
         .and_then(|_| destination.set_len(0))
         .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
     let mut buffer = [0_u8; 64 * 1024];
+    let mut hasher = Sha256::new();
     loop {
         if cancelled() {
             return Err(NisarSubsetWriteError::Cancelled);
@@ -7881,6 +7920,7 @@ fn promote_v2_candidate(
         if count == 0 {
             break;
         }
+        hasher.update(&buffer[..count]);
         destination
             .write_all(&buffer[..count])
             .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
@@ -7889,10 +7929,11 @@ fn promote_v2_candidate(
         .sync_all()
         .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
     drop(destination);
-    let installed = installed.seal()?;
-    if installed.sha256(cancelled)? != candidate_sha256 {
+    let copied_sha256 = format!("{:x}", hasher.finalize());
+    if copied_sha256 != candidate_sha256 {
         return Err(NisarSubsetWriteError::AtomicPromotion);
     }
+    let installed = installed.seal()?;
     let published = publish_unnamed_v2_artifact(&installed.file, artifact_publication)?;
     drop(candidate);
     drop(installed);
@@ -7901,6 +7942,57 @@ fn promote_v2_candidate(
         return Err(NisarSubsetWriteError::AtomicPromotion);
     }
     Ok(installed)
+}
+
+#[cfg(all(feature = "nisar-subset-production", any(windows, target_os = "macos")))]
+fn stream_copy_file_with_sha256(
+    source_file: &fs::File,
+    dest_path: &Path,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<String, NisarSubsetWriteError> {
+    let mut source = source_file
+        .try_clone()
+        .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
+    source
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
+    let mut dest = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        if cancelled() {
+            drop(dest);
+            let _ = fs::remove_file(dest_path);
+            return Err(NisarSubsetWriteError::Cancelled);
+        }
+        let count = source.read(&mut buffer).map_err(|_| {
+            let _ = fs::remove_file(dest_path);
+            NisarSubsetWriteError::AtomicPromotion
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        if dest.write_all(&buffer[..count]).is_err() {
+            drop(dest);
+            let _ = fs::remove_file(dest_path);
+            return Err(NisarSubsetWriteError::AtomicPromotion);
+        }
+    }
+    if dest.sync_all().is_err() {
+        drop(dest);
+        let _ = fs::remove_file(dest_path);
+        return Err(NisarSubsetWriteError::AtomicPromotion);
+    }
+    // Preserve source permissions (e.g. 0o400) just like `fs::copy`.
+    if let Ok(meta) = source.metadata() {
+        let _ = dest.set_permissions(meta.permissions());
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(all(
@@ -9046,6 +9138,85 @@ fn write_candidate(
     Ok(())
 }
 
+/// Bounded rendezvous producer/consumer pipeline that overlaps CPU band
+/// reconstruction with single-threaded HDF5 `write_slice` calls while keeping
+/// all libhdf5 calls strictly on the caller thread and bounding peak memory
+/// strictly to two bands (one active producer plus one active consumer).
+fn run_bounded_band_pipeline<T, P, W>(
+    rows: usize,
+    band_rows: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    produce_band: P,
+    mut write_band: W,
+) -> Result<(), NisarSubsetWriteError>
+where
+    T: Send,
+    P: Fn(usize, usize) -> Result<T, NisarSubsetWriteError> + Send + Sync,
+    W: FnMut(usize, usize, T) -> Result<(), NisarSubsetWriteError>,
+{
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows <= band_rows {
+        if cancelled() {
+            return Err(NisarSubsetWriteError::Cancelled);
+        }
+        let band = produce_band(0, rows)?;
+        return write_band(0, rows, band);
+    }
+
+    let (tx, rx) =
+        std::sync::mpsc::sync_channel::<Result<(usize, usize, T), NisarSubsetWriteError>>(0);
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(move || {
+            for output_start in (0..rows).step_by(band_rows) {
+                if cancelled() {
+                    let _ = tx.send(Err(NisarSubsetWriteError::Cancelled));
+                    return;
+                }
+                let output_end = output_start.saturating_add(band_rows).min(rows);
+                match produce_band(output_start, output_end) {
+                    Ok(band) => {
+                        if tx.send(Ok((output_start, output_end, band))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            }
+        });
+
+        let mut write_result: Result<(), NisarSubsetWriteError> = Ok(());
+        for item in rx {
+            if cancelled() {
+                write_result = Err(NisarSubsetWriteError::Cancelled);
+                break;
+            }
+            match item {
+                Ok((output_start, output_end, band)) => {
+                    if let Err(err) = write_band(output_start, output_end, band) {
+                        write_result = Err(err);
+                        break;
+                    }
+                }
+                Err(err) => {
+                    write_result = Err(err);
+                    break;
+                }
+            }
+        }
+        // Dropping `rx` (already moved into the loop) unblocks the producer if
+        // we exited early on error or cancellation.
+        let producer_join = producer.join();
+        write_result?;
+        producer_join.map_err(|_| NisarSubsetWriteError::Persistence)?;
+        Ok(())
+    })
+}
+
 fn write_science_window_streaming(
     dataset: &Dataset,
     material: &DerivedWindowMaterial,
@@ -9057,29 +9228,31 @@ fn write_science_window_streaming(
     let cols = usize::try_from(material.window.expected_shape[1])
         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
     let band_rows = stream_band_rows(cols, std::mem::size_of::<CFloat32>())?;
-    for output_start in (0..rows).step_by(band_rows) {
-        if cancelled() {
-            return Err(NisarSubsetWriteError::Cancelled);
-        }
-        let output_end = output_start.saturating_add(band_rows).min(rows);
-        let line_start = material
-            .window
-            .line_start
-            .checked_add(output_start as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        let line_end = material
-            .window
-            .line_start
-            .checked_add(output_end as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        let values = reconstruct_science_band(material, blocks, line_start, line_end)?;
-        let view = ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
-            .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        dataset
-            .write_slice(view, (output_start..output_end, 0..cols))
-            .map_err(|_| NisarSubsetWriteError::Persistence)?;
-    }
-    Ok(())
+    run_bounded_band_pipeline(
+        rows,
+        band_rows,
+        cancelled,
+        |output_start, output_end| {
+            let line_start = material
+                .window
+                .line_start
+                .checked_add(output_start as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            let line_end = material
+                .window
+                .line_start
+                .checked_add(output_end as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            reconstruct_science_band(material, blocks, line_start, line_end)
+        },
+        |output_start, output_end, values| {
+            let view = ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
+                .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            dataset
+                .write_slice(view, (output_start..output_end, 0..cols))
+                .map_err(|_| NisarSubsetWriteError::Persistence)
+        },
+    )
 }
 
 fn write_mask_window_streaming(
@@ -9095,29 +9268,31 @@ fn write_mask_window_streaming(
     let source_path = source_mask_path_for_window(&material.window);
     let datatype = mask_datatype_for_band(material, &source_path, blocks)?;
     let band_rows = stream_band_rows(cols, datatype.element_size())?;
-    for output_start in (0..rows).step_by(band_rows) {
-        if cancelled() {
-            return Err(NisarSubsetWriteError::Cancelled);
-        }
-        let output_end = output_start.saturating_add(band_rows).min(rows);
-        let line_start = material
-            .window
-            .line_start
-            .checked_add(output_start as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        let line_end = material
-            .window
-            .line_start
-            .checked_add(output_end as u64)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        match reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)? {
+    run_bounded_band_pipeline(
+        rows,
+        band_rows,
+        cancelled,
+        |output_start, output_end| {
+            let line_start = material
+                .window
+                .line_start
+                .checked_add(output_start as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            let line_end = material
+                .window
+                .line_start
+                .checked_add(output_end as u64)
+                .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)
+        },
+        |output_start, output_end, decoded| match decoded {
             DecodedMaskValues::U8(values) => {
                 let view =
                     ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
                         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
                 dataset
                     .write_slice(view, (output_start..output_end, 0..cols))
-                    .map_err(|_| NisarSubsetWriteError::Persistence)?;
+                    .map_err(|_| NisarSubsetWriteError::Persistence)
             }
             DecodedMaskValues::U16(values) => {
                 let view =
@@ -9125,11 +9300,10 @@ fn write_mask_window_streaming(
                         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
                 dataset
                     .write_slice(view, (output_start..output_end, 0..cols))
-                    .map_err(|_| NisarSubsetWriteError::Persistence)?;
+                    .map_err(|_| NisarSubsetWriteError::Persistence)
             }
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 fn create_source_groups(
@@ -15461,3 +15635,40 @@ fn shape_matches_3(shape: [usize; 3], length: usize) -> bool {
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
 #[path = "nisar_subset_writer_tests.rs"]
 pub mod tests;
+
+#[cfg(test)]
+mod item187_writer_tests {
+    use super::*;
+
+    #[cfg(all(feature = "nisar-subset-production", any(windows, target_os = "macos")))]
+    #[test]
+    fn stream_copy_file_with_sha256_matches_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.h5");
+        let dst = dir.path().join("dst.h5");
+        let data: Vec<u8> = (0..250_000_usize).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let src_file = fs::File::open(&src).unwrap();
+        let digest = stream_copy_file_with_sha256(&src_file, &dst, &|| false).unwrap();
+        assert_eq!(digest, sha256_bytes(&data));
+        assert_eq!(fs::read(&dst).unwrap(), data);
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn verified_part_mutation_marker_defaults_none_for_cold_resume_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = OfflineNisarSubsetWriter::new(
+            dir.path().to_path_buf(),
+            DestinationLeaseController::new_for_qualification_test(),
+        )
+        .unwrap();
+        assert!(writer.verified_part_mutation_marker_v2.is_none());
+        let marker = "a".repeat(64);
+        let fast = writer.with_verified_part_mutation_marker_v2(Some(marker.clone()));
+        assert_eq!(
+            fast.verified_part_mutation_marker_v2.as_deref(),
+            Some(marker.as_str())
+        );
+    }
+}

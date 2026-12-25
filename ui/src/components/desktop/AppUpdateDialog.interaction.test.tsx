@@ -30,7 +30,7 @@ test.afterEach(() => {
 
 function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpdateCheckResultView {
   return {
-    current_version: "0.1.3",
+    current_version: "0.1.4",
     latest_version: "v0.2.0",
     has_update: true,
     release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
@@ -45,7 +45,7 @@ function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpd
     install_strategy: "macos_installer",
     checked_at: "2026-11-30T08:05:00Z",
     status: "update_available",
-    message_zh: "发现新版本 v0.2.0（当前 0.1.3），可下载安装。",
+    message_zh: "发现新版本 v0.2.0（当前 0.1.4），可下载安装。",
     ...overrides,
   };
 }
@@ -656,7 +656,7 @@ test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and
   root.removeAttribute("data-theme");
 
   const base = createWorkbenchTestDesktopShellBridge();
-  let nextStrategy: "macos_installer" | "windows_installer" = "macos_installer";
+  let nextStrategy: "macos_app_tar_gz" | "macos_installer" | "windows_installer" = "macos_installer";
   let nextShouldExit = false;
   registerTestDesktopShellBridge({
     ...base,
@@ -666,7 +666,9 @@ test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and
         downloaded_path:
           nextStrategy === "windows_installer"
             ? "/tmp/updates/EOStage_0.2.0_x64-setup.exe"
-            : "/tmp/updates/EOStage_0.2.0_aarch64.dmg",
+            : nextStrategy === "macos_app_tar_gz"
+              ? "/tmp/updates/EOStage_0.2.0_aarch64.app.tar.gz"
+              : "/tmp/updates/EOStage_0.2.0_aarch64.dmg",
         sha256: req.expected_sha256 ?? "a".repeat(64),
         size_bytes: 52_000_000,
         launched: true,
@@ -753,6 +755,66 @@ test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and
   root.classList.remove("dark");
 });
 
+test("AppUpdateDialog accepts macos_app_tar_gz for in-app update and shows restart message", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  let calledInAppMacTar = false;
+  let openedExternal = false;
+  registerTestDesktopShellBridge({
+    ...base,
+    openExternalUrl: async () => {
+      openedExternal = true;
+    },
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: async (req) => {
+        calledInAppMacTar = true;
+        return {
+          downloaded_path: "/tmp/updates/EOStage_0.1.9_aarch64.app.tar.gz",
+          sha256: req.expected_sha256 ?? "b".repeat(64),
+          size_bytes: 48_000_000,
+          launched: true,
+          should_exit: true,
+          install_strategy: "macos_app_tar_gz",
+          message_zh: "ok",
+        };
+      },
+    },
+  });
+  const view = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({
+          latest_version: "v0.1.9",
+          installer_asset_name: "EOStage_0.1.9_aarch64.app.tar.gz",
+          installer_download_url:
+            "https://github.com/hhanmj/EOStage/releases/download/v0.1.9/EOStage_0.1.9_aarch64.app.tar.gz",
+          install_strategy: "macos_app_tar_gz",
+        })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(
+    () => {
+      const btn = view.getByTestId("update-dialog-download-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    },
+    { timeout: 3000 },
+  );
+  await act(async () => {
+    fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  });
+  await waitFor(() => {
+    assert.equal(calledInAppMacTar, true);
+    assert.equal(openedExternal, false);
+    const status = view.getByTestId("update-dialog-status");
+    assert.equal(status.textContent, "新版应用校验通过，正在原地替换并自动重启。");
+  });
+  view.unmount();
+});
+
 test("AppUpdateDialog supports live progress phases, background minimize with topbar/notification progress, responsive cancel/skip, idle background start, and stalled retry fallback", async () => {
   const cancelCalls: Array<{ version?: string } | undefined> = [];
   const skippedVersions: string[] = [];
@@ -792,7 +854,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
       total_bytes?: number | null;
       bytes_per_second?: number | null;
     } | null>(null);
-    const upd = sampleUpdate({ latest_version: "v0.1.3" });
+    const upd = sampleUpdate({ latest_version: "v0.1.4" });
 
     return (
       <I18nProvider>
@@ -813,12 +875,12 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
           open={open}
           update={upd}
           downloading={busy}
-          downloadingVersion={busy ? "0.1.3" : null}
+          downloadingVersion={busy ? "0.1.4" : null}
           downloadProgress={progress}
           onStartDownload={() => {
             setBusy(true);
             setProgress({
-              version: "0.1.3",
+              version: "0.1.4",
               phase: "connecting",
               downloaded_bytes: 0,
               total_bytes: 35_800_000,
@@ -838,7 +900,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
           data-testid="emit-dl-progress"
           onClick={() =>
             setProgress({
-              version: "0.1.3",
+              version: "0.1.4",
               phase: "downloading",
               downloaded_bytes: 12_400_000,
               total_bytes: 35_800_000,
@@ -853,7 +915,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
           data-testid="emit-verify-progress"
           onClick={() =>
             setProgress({
-              version: "0.1.3",
+              version: "0.1.4",
               phase: "verifying",
               downloaded_bytes: 35_800_000,
               total_bytes: 35_800_000,
@@ -908,7 +970,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
   fireEvent.click(skipBtn);
   assert.equal(view.queryByTestId("app-update-dialog"), null);
   assert.equal(cancelCalls.length, cancelsBeforeBg + 1);
-  assert.deepEqual(skippedVersions, ["v0.1.3"]);
+  assert.deepEqual(skippedVersions, ["v0.1.4"]);
   view.unmount();
 
   // 4. Standalone mode: stalled download shows localized error + GitHub fallback link + Retry,
@@ -1025,4 +1087,93 @@ test("AppUpdateDialog renders mirror badge, failover notice, monotonic sequence 
   fireEvent.click(view.getByTestId("update-dialog-manual-gitcode-btn"));
   fireEvent.click(view.getByTestId("update-dialog-manual-download-btn"));
   await waitFor(() => assert.deepEqual(openedUrls, [gitcode, github]));
+});
+
+test("AppUpdateDialog displays structured error message, collapsible diagnostics, and one-click copy", async () => {
+  const copiedPayloads: string[] = [];
+  const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedPayloads.push(text);
+      },
+    },
+  });
+
+  try {
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        downloadAndApplyAppUpdate: async () => {
+          throw {
+            code: "UPDATE_INSTALLER_LOCKED_BY_AV",
+            message_key: "application_service.invalid_request",
+            update_error: {
+              code: "UPDATE_INSTALLER_LOCKED_BY_AV",
+              stage: "install",
+              userHint: "安装程序被系统安全软件暂时占用",
+              technicalDetail: "UPDATE_INSTALLER_LOCKED_BY_AV: os_error=Some(32)",
+              mirror: "gitcode",
+              proxyMode: "auto",
+            },
+          };
+        },
+      },
+    });
+
+    const view = render(
+      <I18nProvider>
+        <AppUpdateDialog
+          open
+          update={sampleUpdate({ latest_version: "0.2.9" })}
+          onClose={() => {}}
+          onSkipVersion={() => {}}
+        />
+      </I18nProvider>
+    );
+
+    fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+
+    const status = await waitFor(() => view.getByTestId("update-dialog-status"));
+    assert.match(status.textContent ?? "", /安全软件暂时占用/);
+    assert.ok(!(status.textContent ?? "").includes("下载或启动安装程序失败"));
+
+    // Diagnostics panel is collapsed initially
+    assert.equal(view.queryByTestId("update-dialog-diagnostics-panel"), null);
+
+    // Toggle open
+    const toggleBtn = view.getByTestId("update-dialog-diagnostics-toggle");
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+    fireEvent.click(toggleBtn);
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+
+    const panel = view.getByTestId("update-dialog-diagnostics-panel");
+    assert.match(panel.textContent ?? "", /UPDATE_INSTALLER_LOCKED_BY_AV/);
+    assert.match(panel.textContent ?? "", /install/);
+    assert.match(panel.textContent ?? "", /gitcode/);
+    assert.match(panel.textContent ?? "", /auto/);
+    assert.match(
+      view.getByTestId("update-dialog-diagnostics-detail").textContent ?? "",
+      /os_error=Some\(32\)/
+    );
+
+    // One-click copy
+    const copyBtn = view.getByTestId("update-dialog-diagnostics-copy");
+    fireEvent.click(copyBtn);
+    await waitFor(() => assert.equal(copiedPayloads.length, 1));
+    assert.match(copiedPayloads[0], /Code: UPDATE_INSTALLER_LOCKED_BY_AV/);
+    assert.match(copiedPayloads[0], /Stage: install/);
+    assert.match(copiedPayloads[0], /Mirror: gitcode/);
+    assert.match(copiedPayloads[0], /ProxyMode: auto/);
+    assert.match(copyBtn.textContent ?? "", /已复制/);
+  } finally {
+    if (prevClipboard) {
+      Object.defineProperty(navigator, "clipboard", prevClipboard);
+    } else {
+      delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+  }
 });

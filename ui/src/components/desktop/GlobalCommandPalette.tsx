@@ -72,7 +72,7 @@ export type CommandPaletteTabKey =
   | "sessions_tasks"
   | "artifacts";
 
-export type ScientificWorkbenchMode = "sar" | "dem" | "orbit" | "convert" | "gee";
+export type ScientificWorkbenchMode = "sar" | "dem" | "orbit" | "convert" | "burst_safe" | "gee";
 
 export interface LocalArtifactEntry {
   id: string;

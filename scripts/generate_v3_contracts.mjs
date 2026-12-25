@@ -2161,18 +2161,246 @@ export async function checkBindings(bindings, outRoot) {
   }
 }
 
+export const RESERVED_REDIRECT_TARGETS = Object.freeze([
+  "manual_workflow",
+  "external_plugin",
+  "unsupported",
+]);
+
+// Credential profile tokens are joined into desktop status keys and form
+// fields, so only lowercase snake_case identifiers are accepted.
+const CREDENTIAL_TOKEN_RE = /^[a-z][a-z0-9_]*$/;
+const BOUNDARY_SCENARIO_CODE_RE = /^[A-Z][A-Z0-9_]*$/;
+
+function validateCapabilityBoundaries(toolId, boundaries, executionModes, redirectTargets, reservedRedirects) {
+  if (!isPlainObject(boundaries)) {
+    throw new Error(`missing agent capability_boundaries: ${toolId}`);
+  }
+  if (!executionModes.includes(boundaries.execution_mode)) {
+    throw new Error(`invalid agent capability_boundaries.execution_mode: ${toolId}`);
+  }
+  if (
+    !Array.isArray(boundaries.requires_credentials)
+    || boundaries.requires_credentials.some(
+      (key) => typeof key !== "string" || !CREDENTIAL_TOKEN_RE.test(key),
+    )
+  ) {
+    throw new Error(`invalid agent capability_boundaries.requires_credentials: ${toolId}`);
+  }
+  if (!Array.isArray(boundaries.not_supported)) {
+    throw new Error(`invalid agent capability_boundaries.not_supported: ${toolId}`);
+  }
+  const seenCodes = new Set();
+  for (const entry of boundaries.not_supported) {
+    if (!isPlainObject(entry)) {
+      throw new Error(`invalid not_supported entry: ${toolId}`);
+    }
+    if (typeof entry.scenario !== "string" || entry.scenario.trim().length === 0) {
+      throw new Error(`invalid not_supported.scenario: ${toolId}`);
+    }
+    if (
+      typeof entry.redirect_to !== "string"
+      || entry.redirect_to.trim().length === 0
+      || (!redirectTargets.has(entry.redirect_to) && !reservedRedirects.has(entry.redirect_to))
+    ) {
+      throw new Error(
+        `invalid not_supported.redirect_to (${entry.redirect_to}): ${toolId}`,
+      );
+    }
+    if (entry.redirect_to === toolId) {
+      throw new Error(`not_supported.redirect_to points back at its own tool: ${toolId}`);
+    }
+    if (
+      entry.reason !== undefined
+      && (typeof entry.reason !== "string" || entry.reason.trim().length === 0)
+    ) {
+      throw new Error(`invalid not_supported.reason: ${toolId}`);
+    }
+    if (entry.code !== undefined) {
+      if (typeof entry.code !== "string" || !BOUNDARY_SCENARIO_CODE_RE.test(entry.code)) {
+        throw new Error(`invalid not_supported.code (${entry.code}): ${toolId}`);
+      }
+      if (seenCodes.has(entry.code)) {
+        throw new Error(`duplicate not_supported.code (${entry.code}): ${toolId}`);
+      }
+      seenCodes.add(entry.code);
+    }
+  }
+}
+
+function assertExactKeys(obj, allowedKeys, context) {
+  if (!isPlainObject(obj)) {
+    throw new Error(`expected object for ${context}`);
+  }
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new Error(`unexpected key "${key}" in ${context}`);
+    }
+  }
+}
+
+export function validateErrorPrescriptions(registry, schema) {
+  if (!isPlainObject(schema) || !isPlainObject(registry)) {
+    throw new Error("invalid error prescriptions contract or schema");
+  }
+  const topAllowed = Object.keys(schema.properties ?? {});
+  assertExactKeys(registry, topAllowed, "error-prescriptions");
+  for (const key of schema.required ?? []) {
+    if (!Object.hasOwn(registry, key)) {
+      throw new Error(`missing error-prescriptions field: ${key}`);
+    }
+  }
+  if (registry.schema_version !== 1 || registry.registry_id !== "eostage.error-prescriptions.v1") {
+    throw new Error("invalid error-prescriptions header");
+  }
+  const keyTokenRe = /^[a-z][a-z0-9_]*$/;
+  const errorClasses = registry.error_classes;
+  if (!Array.isArray(errorClasses) || !errorClasses.length
+    || !errorClasses.every((v) => typeof v === "string" && keyTokenRe.test(v))
+    || new Set(errorClasses).size !== errorClasses.length) {
+    throw new Error("invalid error_classes in error-prescriptions");
+  }
+  const actionRoutes = registry.action_routes;
+  if (!Array.isArray(actionRoutes) || !actionRoutes.length
+    || !actionRoutes.every((v) => typeof v === "string" && keyTokenRe.test(v))
+    || new Set(actionRoutes).size !== actionRoutes.length) {
+    throw new Error("invalid action_routes in error-prescriptions");
+  }
+  const errorClassSet = new Set(errorClasses);
+  const actionRouteSet = new Set(actionRoutes);
+  const entryDef = schema.$defs?.prescription;
+  const entryAllowed = Object.keys(entryDef?.properties ?? {});
+  const entryRequired = entryDef?.required ?? [];
+  const codeRe = /^[A-Z][A-Z0-9_]+$/;
+  if (!Array.isArray(registry.prescriptions) || !registry.prescriptions.length) {
+    throw new Error("error-prescriptions must contain at least one prescription");
+  }
+  const seenCodes = new Set();
+  for (const entry of registry.prescriptions) {
+    assertExactKeys(entry, entryAllowed, `error prescription ${entry?.code ?? "<unknown>"}`);
+    for (const key of entryRequired) {
+      if (!Object.hasOwn(entry, key)) {
+        throw new Error(`missing error prescription field ${key}`);
+      }
+    }
+    if (typeof entry.code !== "string" || !codeRe.test(entry.code)) {
+      throw new Error(`invalid error prescription code: ${entry.code}`);
+    }
+    if (seenCodes.has(entry.code)) {
+      throw new Error(`duplicate error prescription code: ${entry.code}`);
+    }
+    seenCodes.add(entry.code);
+    if (!errorClassSet.has(entry.error_class)) {
+      throw new Error(`invalid error_class for ${entry.code}: ${entry.error_class}`);
+    }
+    if (typeof entry.retryable !== "boolean") {
+      throw new Error(`invalid retryable for ${entry.code}`);
+    }
+    if (!actionRouteSet.has(entry.action_route)) {
+      throw new Error(`invalid action_route for ${entry.code}: ${entry.action_route}`);
+    }
+    for (const field of ["user_guidance", "agent_next_step"]) {
+      if (typeof entry[field] !== "string" || !entry[field].trim()) {
+        throw new Error(`invalid ${field} for ${entry.code}`);
+      }
+    }
+  }
+}
+
 // The catalog is a separate versioned contract; generate both language bindings
 // from its entries, never maintain a parallel handwritten tool allowlist.
 export function generateAgentBindings(catalog, schema) {
   if (schema.properties?.tools?.items?.$ref !== "#/$defs/tool" || !schema.$defs?.tool) {
     throw new Error("invalid agent catalog schema");
   }
+  if (!schema.$defs?.runtimeTool) {
+    throw new Error("invalid agent catalog runtimeTool schema");
+  }
+  const capabilityBoundariesSchema = schema.$defs?.capabilityBoundaries;
+  const executionModes = capabilityBoundariesSchema?.properties?.execution_mode?.enum;
+  if (!Array.isArray(executionModes) || executionModes.length === 0) {
+    throw new Error("invalid agent catalog capabilityBoundaries schema");
+  }
   if (catalog.schema_version !== 1 || catalog.catalog_id !== "eostage.agent-tools.v1"
-    || !Array.isArray(catalog.tools)) throw new Error("invalid agent catalog header");
+    || !Array.isArray(catalog.tools) || !Array.isArray(catalog.runtime_tools)) {
+    throw new Error("invalid agent catalog header");
+  }
+  assertExactKeys(catalog, Object.keys(schema.properties ?? {}), "agent catalog root");
   const required = schema.$defs.tool.required;
   const enums = schema.$defs.tool.properties;
+  const toolAllowedKeys = Object.keys(schema.$defs.tool.properties ?? {});
+  const runtimeAllowedKeys = Object.keys(schema.$defs.runtimeTool.properties ?? {});
+  const primitiveAllowedKeys = Object.keys(schema.$defs.orthogonalPrimitive?.properties ?? {});
+  const lifecycleAllowedKeys = Object.keys(schema.$defs.toolLifecycle?.properties ?? {});
+  const primitiveIds = schema.$defs?.primitiveGroup?.enum;
+  const manifestEffects = schema.$defs?.manifestEffect?.enum;
+  const resourceKinds = schema.$defs?.resourceKind?.enum;
+  const lifecycleProps = schema.$defs?.toolLifecycle?.properties;
+  if (!Array.isArray(primitiveIds) || primitiveIds.length !== 7
+    || !Array.isArray(manifestEffects) || !Array.isArray(resourceKinds)
+    || !lifecycleProps?.phase1?.enum || !lifecycleProps?.phase2?.enum || !lifecycleProps?.phase3?.enum) {
+    throw new Error("invalid agent catalog orthogonal primitive schema");
+  }
+  const primitives = catalog.orthogonal_primitives;
+  if (!isPlainObject(primitives)) {
+    throw new Error("missing agent catalog orthogonal_primitives");
+  }
+  const primitiveKeySet = new Set(Object.keys(primitives));
+  if (primitiveKeySet.size !== primitiveIds.length || !primitiveIds.every((id) => primitiveKeySet.has(id))) {
+    throw new Error("orthogonal_primitives must define the exact 7 orthogonal primitives");
+  }
+  for (const id of primitiveIds) {
+    const spec = primitives[id];
+    assertExactKeys(spec, primitiveAllowedKeys, `orthogonal_primitives.${id}`);
+    if (!isPlainObject(spec) || typeof spec.description !== "string" || !spec.description.trim()) {
+      throw new Error(`invalid orthogonal primitive description: ${id}`);
+    }
+    if (!Array.isArray(spec.effect) || !spec.effect.length
+      || !spec.effect.every((e) => manifestEffects.includes(e))
+      || new Set(spec.effect).size !== spec.effect.length) {
+      throw new Error(`invalid orthogonal primitive effect bounds: ${id}`);
+    }
+    if (!Array.isArray(spec.resource) || !spec.resource.length
+      || !spec.resource.every((r) => resourceKinds.includes(r))
+      || new Set(spec.resource).size !== spec.resource.length) {
+      throw new Error(`invalid orthogonal primitive resource bounds: ${id}`);
+    }
+  }
+  function validateToolManifestMetadata(tool, effectField) {
+    const group = tool.primitive_group;
+    if (!primitiveIds.includes(group)) {
+      throw new Error(`invalid primitive_group for ${tool.tool_id}: ${group}`);
+    }
+    const effectVal = tool[effectField];
+    if (!manifestEffects.includes(effectVal)) {
+      throw new Error(`invalid ${effectField} for ${tool.tool_id}: ${effectVal}`);
+    }
+    if (!primitives[group].effect.includes(effectVal)) {
+      throw new Error(`${tool.tool_id} ${effectField}=${effectVal} exceeds ${group} effect bounds`);
+    }
+    if (!resourceKinds.includes(tool.resource)) {
+      throw new Error(`invalid resource for ${tool.tool_id}: ${tool.resource}`);
+    }
+    if (!primitives[group].resource.includes(tool.resource)) {
+      throw new Error(`${tool.tool_id} resource=${tool.resource} exceeds ${group} resource bounds`);
+    }
+    const lc = tool.lifecycle;
+    assertExactKeys(lc, lifecycleAllowedKeys, `${tool.tool_id}.lifecycle`);
+    if (!lifecycleProps.phase1.enum.includes(lc.phase1)
+      || !lifecycleProps.phase2.enum.includes(lc.phase2)
+      || !lifecycleProps.phase3.enum.includes(lc.phase3)) {
+      throw new Error(`invalid lifecycle for ${tool.tool_id}`);
+    }
+    if (!Array.isArray(tool.known_limitations)
+      || !tool.known_limitations.every((item) => typeof item === "string" && item.trim().length > 0)
+      || new Set(tool.known_limitations).size !== tool.known_limitations.length) {
+      throw new Error(`invalid known_limitations for ${tool.tool_id}`);
+    }
+  }
   const seen = new Set();
   for (const tool of catalog.tools) {
+    assertExactKeys(tool, toolAllowedKeys, `agent tool ${tool?.tool_id ?? "<unknown>"}`);
     for (const key of required) if (!Object.hasOwn(tool, key)) throw new Error(`missing agent tool ${key}`);
     if (seen.has(tool.tool_id)) throw new Error(`duplicate agent tool: ${tool.tool_id}`);
     seen.add(tool.tool_id);
@@ -2181,14 +2409,94 @@ export function generateAgentBindings(catalog, schema) {
       if (!allowed.includes(tool[key])) throw new Error(`invalid agent tool ${key}`);
     }
     if (!tool.evidence.length) throw new Error(`missing agent evidence: ${tool.tool_id}`);
+    validateToolManifestMetadata(tool, "manifest_effect");
   }
+  const runtimeRequired = schema.$defs.runtimeTool.required;
+  const runtimeSeen = new Set();
+  for (const tool of catalog.runtime_tools) {
+    if (!isPlainObject(tool)) throw new Error("invalid agent runtime tool entry");
+    assertExactKeys(tool, runtimeAllowedKeys, `agent runtime tool ${tool?.tool_id ?? "<unknown>"}`);
+    for (const key of runtimeRequired) {
+      if (!Object.hasOwn(tool, key)) throw new Error(`missing agent runtime tool ${key}`);
+    }
+    if (typeof tool.tool_id !== "string" || !/^[a-z][a-z0-9_]*$/.test(tool.tool_id)) {
+      throw new Error(`invalid agent runtime tool id: ${tool.tool_id}`);
+    }
+    if (runtimeSeen.has(tool.tool_id)) {
+      throw new Error(`duplicate agent runtime tool: ${tool.tool_id}`);
+    }
+    if (seen.has(tool.tool_id)) {
+      throw new Error(`runtime tool duplicates a catalog tool: ${tool.tool_id}`);
+    }
+    runtimeSeen.add(tool.tool_id);
+    validateToolManifestMetadata(tool, "effect");
+  }
+  const reservedRedirects = new Set(RESERVED_REDIRECT_TARGETS);
+  // Redirect targets may name a catalog tool, a runtime tool, or a reserved
+  // keyword; a tool may never redirect to itself.
+  const redirectTargets = new Set([...seen, ...runtimeSeen]);
+  for (const tool of catalog.tools) {
+    validateCapabilityBoundaries(
+      tool.tool_id,
+      tool.capability_boundaries,
+      executionModes,
+      redirectTargets,
+      reservedRedirects,
+    );
+  }
+  for (const tool of catalog.runtime_tools) {
+    validateCapabilityBoundaries(
+      tool.tool_id,
+      tool.capability_boundaries,
+      executionModes,
+      redirectTargets,
+      reservedRedirects,
+    );
+  }
+  validateCapabilityBoundaries(
+    "remote_mcp_default_boundaries",
+    catalog.remote_mcp_default_boundaries,
+    executionModes,
+    redirectTargets,
+    reservedRedirects,
+  );
   const ids = catalog.tools.map(({tool_id}) => tool_id);
+  const runtimeIds = catalog.runtime_tools.map(({tool_id}) => tool_id);
+  const runtimeBoundaries = Object.fromEntries(
+    catalog.runtime_tools.map(({tool_id, capability_boundaries: boundaries}) => [tool_id, boundaries]),
+  );
+  const rustToolIds = ids.map((id) => JSON.stringify(id)).join(", ");
+  const rustRuntimeToolIds = runtimeIds.map((id) => JSON.stringify(id)).join(", ");
+  const rustExecModes = executionModes.map((mode) => JSON.stringify(mode)).join(", ");
+  const rustRedirects = RESERVED_REDIRECT_TARGETS.map((target) => JSON.stringify(target)).join(", ");
   return {
     rust: "// Generated by scripts/generate_v3_contracts.mjs. DO NOT EDIT.\n"
-      + `pub const TOOL_IDS: &[&str] = &[${ids.map((id) => JSON.stringify(id)).join(", ")}];\n`,
+      + `pub const TOOL_IDS: &[&str] = &[${rustToolIds}];\n`
+      + `pub const RUNTIME_TOOL_IDS: &[&str] = &[${rustRuntimeToolIds}];\n`
+      + `pub const CAPABILITY_EXECUTION_MODES: &[&str] = &[${rustExecModes}];\n`
+      + `pub const RESERVED_REDIRECT_TARGETS: &[&str] = &[${rustRedirects}];\n`,
     typescript: "// Generated by scripts/generate_v3_contracts.mjs. DO NOT EDIT.\n"
       + `export const AGENT_TOOL_IDS = ${JSON.stringify(ids)} as const;\n`
-      + "export type AgentToolId = typeof AGENT_TOOL_IDS[number];\n",
+      + "export type AgentToolId = typeof AGENT_TOOL_IDS[number];\n"
+      + `export const AGENT_RUNTIME_TOOL_IDS = ${JSON.stringify(runtimeIds)} as const;\n`
+      + "export type AgentRuntimeToolId = typeof AGENT_RUNTIME_TOOL_IDS[number];\n"
+      + `export const CAPABILITY_EXECUTION_MODES = ${JSON.stringify(executionModes)} as const;\n`
+      + "export type CapabilityExecutionMode = typeof CAPABILITY_EXECUTION_MODES[number];\n"
+      + `export const RESERVED_REDIRECT_TARGETS = ${JSON.stringify(RESERVED_REDIRECT_TARGETS)} as const;\n`
+      + "export type ReservedRedirectTarget = typeof RESERVED_REDIRECT_TARGETS[number];\n"
+      + "export interface AgentNotSupportedScenario {\n"
+      + "  scenario: string;\n"
+      + "  redirect_to: AgentToolId | AgentRuntimeToolId | ReservedRedirectTarget;\n"
+      + "  reason?: string;\n"
+      + "  code?: string;\n"
+      + "}\n"
+      + "export interface AgentCapabilityBoundaries {\n"
+      + "  execution_mode: CapabilityExecutionMode;\n"
+      + "  requires_credentials: string[];\n"
+      + "  not_supported: AgentNotSupportedScenario[];\n"
+      + "}\n"
+      + `export const AGENT_RUNTIME_TOOL_BOUNDARIES: Record<AgentRuntimeToolId, AgentCapabilityBoundaries> = ${JSON.stringify(runtimeBoundaries)};\n`
+      + `export const DEFAULT_AGENT_REMOTE_MCP_BOUNDARIES: AgentCapabilityBoundaries = ${JSON.stringify(catalog.remote_mcp_default_boundaries)};\n`,
   };
 }
 
@@ -2212,6 +2520,9 @@ export async function main(argv = process.argv.slice(2)) {
     const catalog = JSON.parse(await readFile("contracts/v3/agent-tool-catalog.v1.json", "utf8"));
     const catalogSchema = JSON.parse(await readFile("contracts/v3/agent-tool-catalog.schema.json", "utf8"));
     const agentBindings = generateAgentBindings(catalog, catalogSchema);
+    const errorPrescriptions = JSON.parse(await readFile("contracts/v3/error-prescriptions.v1.json", "utf8"));
+    const errorPrescriptionsSchema = JSON.parse(await readFile("contracts/v3/error-prescriptions.schema.json", "utf8"));
+    validateErrorPrescriptions(errorPrescriptions, errorPrescriptionsSchema);
     for (const [language, relativePath] of Object.entries(AGENT_OUTPUTS)) {
       const outputPath = path.join(options.outRoot, relativePath);
       if (options.check) {

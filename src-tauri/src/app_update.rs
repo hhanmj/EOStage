@@ -66,6 +66,817 @@ const SPEED_ROLLING_MIN_SPAN: Duration = Duration::from_millis(200);
 const VERIFIED_RELEASE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const UPDATE_DOWNLOAD_CANCELLED_CODE: &str = "UPDATE_DOWNLOAD_CANCELLED";
 const UPDATE_DOWNLOAD_STALLED_CODE: &str = "UPDATE_DOWNLOAD_STALLED";
+pub const UPDATE_DNS_POISONED_OR_LOOPBACK_CODE: &str = "UPDATE_DNS_POISONED_OR_LOOPBACK";
+pub const UPDATE_PROXY_INVALID_CODE: &str = "UPDATE_PROXY_INVALID";
+pub const UPDATE_PROXY_UNREACHABLE_CODE: &str = "UPDATE_PROXY_UNREACHABLE";
+pub const UPDATE_TLS_HANDSHAKE_FAILED_CODE: &str = "UPDATE_TLS_HANDSHAKE_FAILED";
+pub const UPDATE_SHA256_MISMATCH_CODE: &str = "UPDATE_SHA256_MISMATCH";
+pub const UPDATE_INSTALLER_LOCKED_BY_AV_CODE: &str = "UPDATE_INSTALLER_LOCKED_BY_AV";
+pub const UPDATE_DISK_SPACE_INSUFFICIENT_CODE: &str = "UPDATE_DISK_SPACE_INSUFFICIENT";
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateStructuredError {
+    pub code: String,
+    pub stage: String,
+    pub user_hint: String,
+    pub technical_detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_mode: Option<String>,
+}
+
+fn redact_url_credentials_and_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let mut auth_end = rest.len();
+        let mut in_brackets = false;
+        for (idx, ch) in rest.char_indices() {
+            if ch == '[' && !in_brackets {
+                in_brackets = true;
+                continue;
+            }
+            if ch == ']' && in_brackets {
+                in_brackets = false;
+                continue;
+            }
+            if ch.is_whitespace()
+                || (!in_brackets
+                    && matches!(ch, '/' | '?' | '#' | ')' | ']' | '"' | '\'' | ',' | ';'))
+            {
+                auth_end = idx;
+                break;
+            }
+        }
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<redacted>@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+
+        let mut url_tail_end = rest.len();
+        let mut query_pos: Option<usize> = None;
+        for (idx, ch) in rest.char_indices() {
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}' | ',' | ';') {
+                url_tail_end = idx;
+                break;
+            }
+            if ch == '?' && query_pos.is_none() {
+                query_pos = Some(idx);
+            }
+        }
+        if let Some(q) = query_pos {
+            out.push_str(&rest[..=q]);
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(&rest[..url_tail_end]);
+        }
+        rest = &rest[url_tail_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_schemeless_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        let is_delim = |b: u8| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b'\\'
+                        | b'?'
+                        | b'#'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b'"'
+                        | b'\''
+                        | b','
+                        | b';'
+                        | b'='
+                        | b'<'
+                        | b'>'
+                )
+        };
+        if is_delim(bytes[i]) {
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        let tok_start = i;
+        while i < bytes.len() && !is_delim(bytes[i]) {
+            i += 1;
+        }
+        let tok = &input[tok_start..i];
+        if let Some(at_pos) = tok.rfind('@') {
+            let user_pass = &tok[..at_pos];
+            let host_port = &tok[at_pos + 1..];
+            let has_user_pass = user_pass
+                .split_once(':')
+                .is_some_and(|(u, p)| !u.is_empty() && !p.is_empty());
+            let has_host = host_port
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'[');
+            if has_user_pass && has_host {
+                out.push_str("<redacted>@");
+                out.push_str(host_port);
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "auth_token"
+            | "auth_key"
+            | "jwt"
+            | "sig"
+            | "signature"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "policy"
+            | "key-pair-id"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-amz-algorithm"
+            | "x-goog-signature"
+            | "x-goog-credential"
+    )
+}
+
+fn redact_sensitive_kv_params(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_key_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        if is_key_char(bytes[i]) && (i == 0 || !is_key_char(bytes[i - 1])) {
+            let key_start = i;
+            let mut key_end = i;
+            while key_end < bytes.len() && is_key_char(bytes[key_end]) {
+                key_end += 1;
+            }
+            if key_end < bytes.len() && bytes[key_end] == b'=' {
+                let key = &input[key_start..key_end];
+                if is_sensitive_param_key(key) {
+                    out.push_str(key);
+                    out.push('=');
+                    let mut val_end = key_end + 1;
+                    while val_end < bytes.len()
+                        && !bytes[val_end].is_ascii_whitespace()
+                        && !matches!(
+                            bytes[val_end],
+                            b'&' | b'#' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';'
+                        )
+                    {
+                        val_end += 1;
+                    }
+                    if val_end > key_end + 1 {
+                        out.push_str("<redacted>");
+                    }
+                    i = val_end;
+                    continue;
+                }
+            }
+            out.push_str(&input[key_start..key_end]);
+            i = key_end;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_auth_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    const PAT_PREFIXES: &[&str] = &[
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "glpat-",
+    ];
+    let is_token_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let is_auth_val_stop = |b: u8| {
+        b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'}' | b',' | b';')
+    };
+    while i < bytes.len() {
+        let prev_boundary = i == 0 || !is_token_char(bytes[i - 1]);
+        if prev_boundary {
+            let tail = &input[i..];
+            // Prefixed personal access tokens (GitHub / GitLab).
+            if let Some(prefix) = PAT_PREFIXES.iter().find(|p| tail.starts_with(*p)) {
+                let mut end = i + prefix.len();
+                while end < bytes.len() && is_token_char(bytes[end]) {
+                    end += 1;
+                }
+                if end > i + prefix.len() {
+                    out.push_str("<redacted>");
+                    i = end;
+                    continue;
+                }
+            }
+            // HTTP Authorization schemes: Bearer <token> and Basic <credentials>.
+            let tail_bytes = &bytes[i..];
+            let mut matched_scheme: Option<(&str, bool)> = None;
+            if tail_bytes.len() > 6
+                && tail_bytes[..6].eq_ignore_ascii_case(b"bearer")
+                && matches!(tail_bytes[6], b' ' | b'\t')
+            {
+                matched_scheme = Some((&tail[..6], false));
+            } else if tail_bytes.len() > 5
+                && tail_bytes[..5].eq_ignore_ascii_case(b"basic")
+                && matches!(tail_bytes[5], b' ' | b'\t')
+            {
+                matched_scheme = Some((&tail[..5], true));
+            }
+            if let Some((scheme_kw, is_basic)) = matched_scheme {
+                let mut ws_end = i + scheme_kw.len();
+                while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                    ws_end += 1;
+                }
+                let mut val_end = ws_end;
+                while val_end < bytes.len() && !is_auth_val_stop(bytes[val_end]) {
+                    val_end += 1;
+                }
+                if val_end > ws_end {
+                    let val = &input[ws_end..val_end];
+                    let prev_header_is_auth = input[..i]
+                        .trim_end()
+                        .to_ascii_lowercase()
+                        .ends_with("authorization:");
+                    let looks_like_basic_cred = !is_basic
+                        || prev_header_is_auth
+                        || scheme_kw.starts_with('B')
+                        || val.bytes().any(|b| {
+                            b.is_ascii_uppercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'=' | b'+' | b'/' | b'_' | b'-')
+                        });
+                    if looks_like_basic_cred {
+                        out.push_str(scheme_kw);
+                        out.push(' ');
+                        out.push_str("<redacted>");
+                        i = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_path_stop_delim(b: u8, next: Option<u8>) -> bool {
+    match b {
+        b'"' | b'\'' | b']' | b'}' | b',' | b';' => true,
+        b')' => !matches!(next, Some(b'\\') | Some(b'/')),
+        _ => false,
+    }
+}
+
+fn is_new_path_or_url_start(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    if let Some(pos) = tail.find("://") {
+        if pos > 0
+            && pos <= 16
+            && bytes[..pos]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if bytes.starts_with(b"\\\\") {
+        return true;
+    }
+    if bytes.starts_with(b"/") {
+        const UNIX_PREFIXES: &[&str] = &[
+            "/Users/",
+            "/home/",
+            "/private/",
+            "/var/",
+            "/tmp/",
+            "/opt/",
+            "/Applications/",
+            "/Library/",
+            "/Volumes/",
+            "/root/",
+            "/run/",
+            "/mnt/",
+            "/media/",
+            "/srv/",
+            "/etc/",
+            "/usr/",
+        ];
+        if UNIX_PREFIXES.iter().any(|p| tail.starts_with(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_prose_connector(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "for"
+            | "and"
+            | "or"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "by"
+            | "of"
+            | "with"
+            | "from"
+            | "while"
+            | "when"
+            | "during"
+            | "because"
+            | "into"
+            | "onto"
+            | "after"
+            | "before"
+            | "via"
+            | "failed"
+            | "error"
+            | "not"
+            | "is"
+            | "was"
+            | "are"
+            | "were"
+            | "has"
+            | "have"
+            | "cannot"
+            | "could"
+            | "would"
+            | "should"
+            | "access"
+            | "permission"
+            | "denied"
+            | "missing"
+            | "found"
+            | "exists"
+            | "timeout"
+            | "timed"
+            | "retry"
+            | "retrying"
+            | "returned"
+    )
+}
+
+fn has_known_file_extension(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    [
+        ".exe",
+        ".dmg",
+        ".msi",
+        ".pkg",
+        ".appimage",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".part",
+        ".tmp",
+        ".lock",
+        ".json",
+        ".txt",
+        ".log",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".pem",
+        ".crt",
+        ".key",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn consume_unquoted_path(input: &str, start: usize, is_windows_style: bool) -> usize {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let sep_matches = |b: u8| {
+        if is_windows_style {
+            b == b'\\' || b == b'/'
+        } else {
+            b == b'/'
+        }
+    };
+
+    while i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && !is_path_stop_delim(bytes[i], bytes.get(i + 1).copied())
+    {
+        i += 1;
+    }
+
+    loop {
+        if i >= bytes.len() || bytes[i] != b' ' {
+            break;
+        }
+        let mut probe = i;
+        let mut matched_end: Option<usize> = None;
+        let mut words_seen = 0usize;
+        while probe < bytes.len() && bytes[probe] == b' ' && words_seen < 2 {
+            while probe < bytes.len() && bytes[probe] == b' ' {
+                probe += 1;
+            }
+            if probe >= bytes.len() {
+                break;
+            }
+            let word_start = probe;
+            if is_new_path_or_url_start(&input[word_start..]) {
+                break;
+            }
+            let mut word_end = word_start;
+            let mut has_sep = false;
+            while word_end < bytes.len()
+                && !bytes[word_end].is_ascii_whitespace()
+                && !is_path_stop_delim(bytes[word_end], bytes.get(word_end + 1).copied())
+            {
+                if sep_matches(bytes[word_end]) {
+                    has_sep = true;
+                }
+                word_end += 1;
+            }
+            if word_end == word_start {
+                break;
+            }
+            let word = &input[word_start..word_end];
+            let ends_with_colon = word.ends_with(':');
+            let trimmed_end = if ends_with_colon {
+                word_end - 1
+            } else {
+                word_end
+            };
+            let clean_word = &input[word_start..trimmed_end];
+            if is_prose_connector(clean_word) {
+                break;
+            }
+            if has_sep {
+                matched_end = Some(trimmed_end);
+                break;
+            }
+            if has_known_file_extension(clean_word) && !ends_with_colon {
+                matched_end = Some(word_end);
+                break;
+            }
+            if ends_with_colon {
+                break;
+            }
+            words_seen += 1;
+            probe = word_end;
+        }
+        if let Some(next_end) = matched_end {
+            i = next_end;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn redact_local_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Windows drive path: a drive letter, a colon, then a path separator.
+        if i + 2 < bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            out.push_str("<local-path>");
+            if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
+                let quote = bytes[i - 1];
+                if let Some(rel_end) = input[i..].find(quote as char) {
+                    i += rel_end;
+                    continue;
+                }
+            }
+            i = consume_unquoted_path(input, i + 3, true);
+            continue;
+        }
+        // Windows UNC path (\\server\share\...)
+        if i + 2 < bytes.len()
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'\\'
+            && (i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'(' | b'[' | b'"' | b'\'' | b':' | b'='))
+        {
+            out.push_str("<local-path>");
+            if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
+                let quote = bytes[i - 1];
+                if let Some(rel_end) = input[i..].find(quote as char) {
+                    i += rel_end;
+                    continue;
+                }
+            }
+            i = consume_unquoted_path(input, i + 2, true);
+            continue;
+        }
+        // Unix local absolute path (avoid matching URL paths preceded by '://')
+        if bytes[i] == b'/' {
+            let prev_is_boundary = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'(' | b'[' | b'"' | b'\'' | b':' | b'=');
+            if prev_is_boundary {
+                let tail = &input[i..];
+                const UNIX_PREFIXES: &[&str] = &[
+                    "/Users/",
+                    "/home/",
+                    "/private/",
+                    "/var/",
+                    "/tmp/",
+                    "/opt/",
+                    "/Applications/",
+                    "/Library/",
+                    "/Volumes/",
+                    "/root/",
+                    "/run/",
+                    "/mnt/",
+                    "/media/",
+                    "/srv/",
+                    "/etc/",
+                    "/usr/",
+                ];
+                if UNIX_PREFIXES.iter().any(|p| tail.starts_with(p)) {
+                    out.push_str("<local-path>");
+                    if i > 0 && matches!(bytes[i - 1], b'"' | b'\'') {
+                        let quote = bytes[i - 1];
+                        if let Some(rel_end) = input[i..].find(quote as char) {
+                            i += rel_end;
+                            continue;
+                        }
+                    }
+                    i = consume_unquoted_path(input, i + 1, false);
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub fn sanitize_update_technical_detail(raw: &str) -> String {
+    let no_url_secrets = redact_url_credentials_and_queries(raw);
+    let no_paths = redact_local_paths(&no_url_secrets);
+    let no_schemeless = redact_schemeless_credentials(&no_paths);
+    let no_kv = redact_sensitive_kv_params(&no_schemeless);
+    let no_tokens = redact_auth_tokens(&no_kv);
+    let collapsed: String = no_tokens.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_LEN: usize = 480;
+    if collapsed.chars().count() <= MAX_LEN {
+        collapsed
+    } else {
+        let mut truncated: String = collapsed.chars().take(MAX_LEN).collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
+fn infer_mirror_from_error_message(raw_msg: &str) -> Option<String> {
+    let lower = raw_msg.to_ascii_lowercase();
+    let has_gitcode = lower.contains("gitcode");
+    let has_github = lower.contains("github");
+    match (has_gitcode, has_github) {
+        (true, true) => Some("gitcode+github".to_owned()),
+        (true, false) => Some("gitcode".to_owned()),
+        (false, true) => Some("github".to_owned()),
+        (false, false) => None,
+    }
+}
+
+pub fn classify_update_error_to_structured(
+    raw_msg: &str,
+    proxy_mode: Option<&str>,
+) -> AppUpdateStructuredError {
+    let lower = raw_msg.to_ascii_lowercase();
+    let (code, stage, user_hint) = if raw_msg.contains(UPDATE_DOWNLOAD_CANCELLED_CODE) {
+        (
+            UPDATE_DOWNLOAD_CANCELLED_CODE,
+            "download",
+            "已取消下载，可随时重试。",
+        )
+    } else if raw_msg.contains(UPDATE_DOWNLOAD_STALLED_CODE) {
+        (
+            UPDATE_DOWNLOAD_STALLED_CODE,
+            "download",
+            "下载连接长时间无响应，请检查网络或切换代理后重试。",
+        )
+    } else if raw_msg.contains(UPDATE_DNS_POISONED_OR_LOOPBACK_CODE) {
+        (
+            UPDATE_DNS_POISONED_OR_LOOPBACK_CODE,
+            "connect",
+            "检测到当前网络 DNS 解析异常，建议检查系统代理/VPN 设置，或前往 GitCode / GitHub 手动下载。",
+        )
+    } else if raw_msg.contains(UPDATE_PROXY_INVALID_CODE) {
+        (
+            UPDATE_PROXY_INVALID_CODE,
+            "connect",
+            "代理地址配置无效，请在设置中检查网络代理格式（支持 HTTP / HTTPS / SOCKS5）。",
+        )
+    } else if raw_msg.contains(UPDATE_PROXY_UNREACHABLE_CODE) {
+        (
+            UPDATE_PROXY_UNREACHABLE_CODE,
+            "connect",
+            "无法连接到当前网络代理，请确认代理客户端正在运行或切换为直连模式。",
+        )
+    } else if raw_msg.contains(UPDATE_TLS_HANDSHAKE_FAILED_CODE) {
+        (
+            UPDATE_TLS_HANDSHAKE_FAILED_CODE,
+            "connect",
+            "安全连接（TLS）握手失败，请检查系统时间、代理证书或稍后重试。",
+        )
+    } else if raw_msg.contains(UPDATE_SHA256_MISMATCH_CODE)
+        || raw_msg.contains("UPDATE_POST_PUBLISH_MISMATCH")
+    {
+        (
+            UPDATE_SHA256_MISMATCH_CODE,
+            "verify",
+            "安装包完整性校验未通过，文件可能已损坏或被篡改，请重试下载。",
+        )
+    } else if raw_msg.contains(UPDATE_INSTALLER_LOCKED_BY_AV_CODE) {
+        (
+            UPDATE_INSTALLER_LOCKED_BY_AV_CODE,
+            "install",
+            "安装程序被系统安全软件暂时占用，请稍候片刻后重试，或手动运行安装包。",
+        )
+    } else if raw_msg.contains(UPDATE_DISK_SPACE_INSUFFICIENT_CODE) {
+        (
+            UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
+            "download",
+            "本地磁盘可用空间不足，请清理空间后重新下载更新。",
+        )
+    } else if raw_msg.contains("UPDATE_DOWNLOAD_TIMEOUT")
+        || raw_msg.contains("UPDATE_CHECK_TIMEOUT")
+    {
+        (
+            "UPDATE_DOWNLOAD_TIMEOUT",
+            "download",
+            "下载超时，请检查网络连接后重试或前往发布页手动下载。",
+        )
+    } else if raw_msg.contains("UPDATE_DOWNLOAD_HTTP_ERROR") {
+        (
+            "UPDATE_DOWNLOAD_HTTP_ERROR",
+            "download",
+            "发布服务器返回异常状态，请稍后重试或前往发布页手动下载。",
+        )
+    } else if raw_msg.contains("SSRF_FORBIDDEN_RESOLVED_IP") {
+        (
+            "SSRF_FORBIDDEN_RESOLVED_IP",
+            "connect",
+            "安全策略阻止了异常内网地址连接，请检查本地 hosts 或代理配置。",
+        )
+    } else if raw_msg.contains("代理地址无效")
+        || raw_msg.contains("代理地址为空")
+        || raw_msg.contains("不支持的代理协议")
+        || raw_msg.contains("代理地址缺少")
+    {
+        (
+            UPDATE_PROXY_INVALID_CODE,
+            "connect",
+            "代理地址配置无效，请在设置中检查网络代理格式（支持 HTTP / HTTPS / SOCKS5）。",
+        )
+    } else if lower.contains("proxy connect")
+        || lower.contains("proxy authentication")
+        || lower.contains("http 407")
+        || lower.contains("socks")
+            && (lower.contains("connect")
+                || lower.contains("refused")
+                || lower.contains("unreachable"))
+    {
+        (
+            UPDATE_PROXY_UNREACHABLE_CODE,
+            "connect",
+            "无法连接到当前网络代理，请确认代理客户端正在运行或切换为直连模式。",
+        )
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("rustls")
+        || lower.contains("webpki")
+    {
+        (
+            UPDATE_TLS_HANDSHAKE_FAILED_CODE,
+            "connect",
+            "安全连接（TLS）握手失败，请检查系统时间、代理证书或稍后重试。",
+        )
+    } else if lower.contains("no space left")
+        || lower.contains("not enough space")
+        || lower.contains("os error 28")
+        || lower.contains("os error 112")
+        || raw_msg.contains("磁盘空间")
+    {
+        (
+            UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
+            "download",
+            "本地磁盘可用空间不足，请清理空间后重新下载更新。",
+        )
+    } else {
+        let inferred_stage = if raw_msg.contains("安装程序") || lower.contains("msiexec") {
+            "install"
+        } else if raw_msg.contains("校验") || raw_msg.contains("SHA-256") {
+            "verify"
+        } else {
+            "download"
+        };
+        (
+            "APP_UPDATE_INSTALL_FAILED",
+            inferred_stage,
+            "下载或启动安装程序失败，请重试或前往发布页手动下载。",
+        )
+    };
+
+    AppUpdateStructuredError {
+        code: code.to_owned(),
+        stage: stage.to_owned(),
+        user_hint: user_hint.to_owned(),
+        technical_detail: sanitize_update_technical_detail(raw_msg),
+        mirror: infer_mirror_from_error_message(raw_msg),
+        proxy_mode: proxy_mode.map(str::to_owned),
+    }
+}
+
+pub fn build_structured_update_error(
+    application: &AgentApplication,
+    raw_msg: &str,
+) -> AppUpdateStructuredError {
+    let proxy_mode = application
+        .0
+        .get_network_settings()
+        .ok()
+        .map(|s| match s.proxy_mode() {
+            NetworkProxyMode::Auto => "auto",
+            NetworkProxyMode::Manual => "manual",
+            NetworkProxyMode::Direct => "direct",
+        });
+    classify_update_error_to_structured(raw_msg, proxy_mode)
+}
 
 const MAX_PRE_CANCEL_TOMBSTONES: usize = 64;
 
@@ -649,10 +1460,40 @@ fn is_tun_fake_ip(ip: IpAddr) -> bool {
             let oct = v4.octets();
             oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
         }
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
-            let oct = v4.octets();
-            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
-        }),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let oct = v4.octets();
+                return oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_official_update_allowlist_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "api.gitcode.com"
+            | "gitcode.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "file-cdn.gitcode.com"
+    )
+}
+
+fn is_dns_poisoned_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_unspecified();
+            }
+            v6.is_loopback() || v6.is_unspecified()
+        }
     }
 }
 
@@ -1191,28 +2032,11 @@ where
     for key in keys {
         if let Some(val) = lookup(key) {
             let trimmed = val.trim();
-            if trimmed.is_empty()
-                || trimmed
-                    .bytes()
-                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-            {
+            if trimmed.is_empty() {
                 continue;
             }
-            let normalized = if trimmed.contains("://") {
-                trimmed.to_owned()
-            } else {
-                format!("http://{trimmed}")
-            };
-            if let Ok(parsed) = reqwest::Url::parse(&normalized) {
-                let sch = parsed.scheme().to_ascii_lowercase();
-                if matches!(sch.as_str(), "http" | "https")
-                    && parsed
-                        .host_str()
-                        .map(str::trim)
-                        .is_some_and(|h| !h.is_empty())
-                {
-                    return EnvProxyDecision::Use(normalized);
-                }
+            if let Ok(clean) = validate_proxy_url_scheme_and_host(trimmed) {
+                return EnvProxyDecision::Use(clean);
             }
         }
     }
@@ -1226,29 +2050,83 @@ fn validate_proxy_url_scheme_and_host(raw: &str) -> Result<String, String> {
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        return Err("代理地址为空或包含非法字符".to_owned());
+        return Err(format!(
+            "{UPDATE_PROXY_INVALID_CODE}: 代理地址为空或包含非法字符"
+        ));
     }
-    let normalized = if trimmed.contains("://") {
+    let candidate = if trimmed.contains("://") {
         trimmed.to_owned()
     } else {
         format!("http://{trimmed}")
     };
-    let parsed = reqwest::Url::parse(&normalized).map_err(|e| format!("代理地址无效: {e}"))?;
+    let parsed = reqwest::Url::parse(&candidate)
+        .map_err(|e| format!("{UPDATE_PROXY_INVALID_CODE}: 代理地址无效: {e}"))?;
     let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https") {
-        return Err(format!("不支持的代理协议: {scheme}"));
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(format!(
+            "{UPDATE_PROXY_INVALID_CODE}: 不支持的代理协议: {scheme}"
+        ));
     }
-    let host = parsed
+    let normalized = if scheme == "socks5" {
+        let rest = candidate
+            .split_once("://")
+            .map(|(_, tail)| tail)
+            .unwrap_or_default();
+        format!("socks5h://{rest}")
+    } else {
+        candidate
+    };
+    let parsed_norm = reqwest::Url::parse(&normalized)
+        .map_err(|e| format!("{UPDATE_PROXY_INVALID_CODE}: 代理地址无效: {e}"))?;
+    let host = parsed_norm
         .host_str()
         .map(str::trim)
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| "代理地址缺少主机名".to_owned())?;
-    let port = parsed
-        .port_or_known_default()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| format!("代理地址缺少有效端口 ({host})"))?;
+        .ok_or_else(|| format!("{UPDATE_PROXY_INVALID_CODE}: 代理地址缺少主机名"))?;
+    let port = match scheme.as_str() {
+        "http" | "https" => parsed_norm.port_or_known_default(),
+        "socks5" | "socks5h" => parsed_norm.port(),
+        _ => None,
+    }
+    .filter(|&p| p > 0)
+    .ok_or_else(|| format!("{UPDATE_PROXY_INVALID_CODE}: 代理地址缺少有效端口 ({host})"))?;
     let _ = port;
     Ok(normalized)
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn format_and_validate_scutil_proxy_url(
+    scheme: &str,
+    raw_host: &str,
+    raw_port: &str,
+) -> Option<String> {
+    let host = raw_host.trim();
+    let port_str = raw_port.trim();
+    if host.is_empty() || port_str.is_empty() {
+        return None;
+    }
+    if host.bytes().any(|b| {
+        b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'@' | b'/' | b'?' | b'#')
+    }) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let formatted_host =
+        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let addr: std::net::Ipv6Addr = inner.parse().ok()?;
+            format!("[{addr}]")
+        } else if let Ok(addr) = host.parse::<std::net::Ipv6Addr>() {
+            format!("[{addr}]")
+        } else if host.contains(':') || host.contains('[') || host.contains(']') {
+            return None;
+        } else {
+            host.to_owned()
+        };
+    let candidate = format!("{scheme}://{formatted_host}:{port}");
+    validate_proxy_url_scheme_and_host(&candidate).ok()
 }
 
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
@@ -1264,6 +2142,9 @@ fn parse_macos_scutil_proxy_output(
     let mut https_enable = false;
     let mut https_host = String::new();
     let mut https_port = String::new();
+    let mut socks_enable = false;
+    let mut socks_host = String::new();
+    let mut socks_port = String::new();
     let mut in_exceptions = false;
     let mut exceptions: Vec<String> = Vec::new();
 
@@ -1298,6 +2179,9 @@ fn parse_macos_scutil_proxy_output(
             "HTTPSEnable" => https_enable = val == "1",
             "HTTPSProxy" => https_host = val.to_owned(),
             "HTTPSPort" => https_port = val.to_owned(),
+            "SOCKSEnable" => socks_enable = val == "1",
+            "SOCKSProxy" => socks_host = val.to_owned(),
+            "SOCKSPort" => socks_port = val.to_owned(),
             _ => {}
         }
     }
@@ -1306,17 +2190,33 @@ fn parse_macos_scutil_proxy_output(
         return None;
     }
 
-    if scheme.eq_ignore_ascii_case("https") {
-        if https_enable && !https_host.is_empty() && !https_port.is_empty() {
-            return Some(format!("http://{https_host}:{https_port}"));
+    let socks_fallback = || {
+        if socks_enable {
+            format_and_validate_scutil_proxy_url("socks5h", &socks_host, &socks_port)
+        } else {
+            None
         }
-        return None;
+    };
+
+    if scheme.eq_ignore_ascii_case("https") {
+        if https_enable {
+            if let Some(valid) =
+                format_and_validate_scutil_proxy_url("http", &https_host, &https_port)
+            {
+                return Some(valid);
+            }
+        }
+        return socks_fallback();
     }
     if scheme.eq_ignore_ascii_case("http") {
-        if http_enable && !http_host.is_empty() && !http_port.is_empty() {
-            return Some(format!("http://{http_host}:{http_port}"));
+        if http_enable {
+            if let Some(valid) =
+                format_and_validate_scutil_proxy_url("http", &http_host, &http_port)
+            {
+                return Some(valid);
+            }
         }
-        return None;
+        return socks_fallback();
     }
     None
 }
@@ -1439,12 +2339,18 @@ fn parse_windows_registry_proxy_output(
         return None;
     }
 
-    if !server.contains('=') {
-        return Some(if server.contains("://") {
-            server
+    let normalize_windows_proxy_candidate = |addr: &str, default_scheme: &str| {
+        let trimmed = addr.trim();
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_owned()
         } else {
-            format!("http://{server}")
-        });
+            format!("{default_scheme}://{trimmed}")
+        };
+        validate_proxy_url_scheme_and_host(&candidate).ok()
+    };
+
+    if !server.contains('=') {
+        return normalize_windows_proxy_candidate(&server, "http");
     }
 
     let mut scheme_map: std::collections::HashMap<String, String> =
@@ -1466,11 +2372,16 @@ fn parse_windows_registry_proxy_output(
         return None;
     };
     if let Some(addr) = scheme_map.get(want_key) {
-        return Some(if addr.contains("://") {
-            addr.clone()
-        } else {
-            format!("http://{addr}")
-        });
+        if let Some(valid) = normalize_windows_proxy_candidate(addr, "http") {
+            return Some(valid);
+        }
+    }
+    for socks_key in ["socks", "socks5h", "socks5"] {
+        if let Some(socks_addr) = scheme_map.get(socks_key) {
+            if let Some(valid) = normalize_windows_proxy_candidate(socks_addr, "socks5h") {
+                return Some(valid);
+            }
+        }
     }
     None
 }
@@ -1569,8 +2480,17 @@ where
                     "DNS 解析返回空地址 ({lookup_host})"
                 )));
             }
+            let allow_official_fake_ip = is_official_update_allowlist_host(lookup_host);
             for addr in &addrs {
-                if is_forbidden_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
+                if is_forbidden_ip(addr.ip())
+                    && !(allow_official_fake_ip && is_tun_fake_ip(addr.ip()))
+                {
+                    if allow_official_fake_ip && is_dns_poisoned_or_loopback_ip(addr.ip()) {
+                        return Err(DirectFetchError::RetryableTransport(format!(
+                            "{UPDATE_DNS_POISONED_OR_LOOPBACK_CODE}: 官方域名 {lookup_host} 解析到回环或无效地址 ({})",
+                            addr.ip()
+                        )));
+                    }
                     return Err(DirectFetchError::Terminal(format!(
                         "SSRF_FORBIDDEN_RESOLVED_IP: 拒绝连接内网或保留 IP ({})",
                         addr.ip()
@@ -1615,6 +2535,7 @@ fn resolve_host_with_deadline(
     })
 }
 
+#[cfg(test)]
 fn screen_proxy_target_ips_with_resolver<F>(
     lookup_host: &str,
     port: u16,
@@ -1769,7 +2690,9 @@ fn build_pinned_client_for_hop_with_resolver(
                 if let Some(raw) = system_proxy_lookup.resolve(&hop.scheme, &hop.host, hop.port)? {
                     let clean_proxy = validate_proxy_url_scheme_and_host(&raw)?;
                     proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
-                        DirectFetchError::Terminal(format!("系统代理地址无效: {e}"))
+                        DirectFetchError::Terminal(format!(
+                            "{UPDATE_PROXY_INVALID_CODE}: 系统代理地址无效: {e}"
+                        ))
                     })?);
                 }
             }
@@ -1779,7 +2702,9 @@ fn build_pinned_client_for_hop_with_resolver(
                     if !raw.is_empty() {
                         let clean_proxy = validate_proxy_url_scheme_and_host(raw)?;
                         proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
-                            DirectFetchError::Terminal(format!("代理地址无效: {e}"))
+                            DirectFetchError::Terminal(format!(
+                                "{UPDATE_PROXY_INVALID_CODE}: 代理地址无效: {e}"
+                            ))
                         })?);
                     }
                 }
@@ -1789,7 +2714,9 @@ fn build_pinned_client_for_hop_with_resolver(
                     {
                         let clean_proxy = validate_proxy_url_scheme_and_host(&raw)?;
                         proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
-                            DirectFetchError::Terminal(format!("系统代理地址无效: {e}"))
+                            DirectFetchError::Terminal(format!(
+                                "{UPDATE_PROXY_INVALID_CODE}: 系统代理地址无效: {e}"
+                            ))
                         })?);
                     }
                 }
@@ -1797,27 +2724,17 @@ fn build_pinned_client_for_hop_with_resolver(
             },
         }
 
-        if !hop.is_loopback {
+        if !hop.is_loopback && proxy_override.is_none() {
+            // Under proxy mode, skip local DNS pre-screening: the target URL is already
+            // locked to HTTPS port 443 on official allowlist domains, and the proxy resolves
+            // DNS remotely (preventing false failures when local DNS is poisoned or offline).
             let lookup_host = hop.host.trim_matches(['[', ']']);
-            if proxy_override.is_some() {
-                // Major 7 & 8 fix: When routing through Manual/env/OS proxy, run a bounded local DNS
-                // screen to block internal/reserved IPs if resolvable while still permitting proxy-only
-                // networks whose local resolver cannot query external public DNS.
-                screen_proxy_target_ips_with_resolver(
-                    lookup_host,
-                    hop.port,
-                    connect_deadline,
-                    timeout_code,
-                    |h, p| (h.as_str(), p).to_socket_addrs().map(|it| it.collect()),
-                )?;
-            } else {
-                resolved_addrs = Some(resolve_host_with_deadline(
-                    lookup_host,
-                    hop.port,
-                    connect_deadline,
-                    timeout_code,
-                )?);
-            }
+            resolved_addrs = Some(resolve_host_with_deadline(
+                lookup_host,
+                hop.port,
+                connect_deadline,
+                timeout_code,
+            )?);
         }
     }
 
@@ -2164,7 +3081,9 @@ fn is_valid_strict_asset_name(name: &str, host_os: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     match host_os {
-        "macos" => lower.ends_with(".dmg") || lower.ends_with(".pkg"),
+        "macos" => {
+            lower.ends_with(".dmg") || lower.ends_with(".pkg") || lower.ends_with(".app.tar.gz")
+        }
         "windows" => lower.ends_with(".exe") || lower.ends_with(".msi"),
         _ => false,
     }
@@ -2218,11 +3137,335 @@ fn expected_official_asset_name(version: &str, host_os: &str, host_arch: &str) -
     }
 }
 
+fn expected_macos_app_tar_asset_name(
+    version: &str,
+    host_os: &str,
+    host_arch: &str,
+) -> Option<String> {
+    let norm = normalize_version_str(version);
+    if norm.is_empty() || parse_version(&norm).is_none() {
+        return None;
+    }
+    match (host_os, host_arch) {
+        ("macos", "aarch64") => Some(format!("EOStage_{norm}_aarch64.app.tar.gz")),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosBundleUpdateMode {
+    AtomicTarGz,
+    DmgFallback,
+}
+
+thread_local! {
+    static FORCE_MACOS_DMG_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static REQUIRE_SIGNED_MANIFEST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "macos")]
+struct ForceMacosDmgFallbackGuard(bool);
+
+#[cfg(target_os = "macos")]
+impl ForceMacosDmgFallbackGuard {
+    fn acquire() -> Self {
+        let prev = FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ForceMacosDmgFallbackGuard {
+    fn drop(&mut self) {
+        FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.set(self.0));
+    }
+}
+
+fn signed_manifest_enforcement_enabled(
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> bool {
+    let has_active = crate::app_update_trust::has_active_trusted_keys(trusted_keys);
+    #[cfg(test)]
+    {
+        has_active || REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.get())
+    }
+    #[cfg(not(test))]
+    {
+        has_active
+    }
+}
+
+fn allow_unsigned_legacy_fallback(
+    _allow_test_loopback: bool,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> bool {
+    // Transition guard: until at least one real Ed25519 public key slot is marked
+    // `active: true` in TRUSTED_ED25519_KEYS, allow SHA256SUMS.txt + latest-release.json
+    // verification so builds shipped without active keys are never stranded on future
+    // releases. The moment any active key is embedded, Fail-Closed locks permanently.
+    !signed_manifest_enforcement_enabled(trusted_keys)
+}
+
+#[cfg(target_os = "macos")]
+fn clear_verified_release_cache() {
+    if let Ok(mut guard) = verified_release_cache().lock() {
+        guard.record = None;
+    }
+}
+
+fn detect_macos_bundle_update_mode(bundle_override: Option<&Path>) -> MacosBundleUpdateMode {
+    if bundle_override.is_none() && FORCE_MACOS_DMG_FALLBACK.with(|flag| flag.get()) {
+        return MacosBundleUpdateMode::DmgFallback;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let candidate = bundle_override
+            .map(Path::to_path_buf)
+            .or_else(crate::macos_self_update::detect_current_app_bundle);
+        if let Some(bundle) = candidate {
+            if crate::macos_self_update::preflight_check_bundle_path(&bundle).is_ok() {
+                return MacosBundleUpdateMode::AtomicTarGz;
+            }
+        }
+        MacosBundleUpdateMode::DmgFallback
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bundle_override;
+        MacosBundleUpdateMode::DmgFallback
+    }
+}
+
+fn install_strategy_for_asset(host_os: &str, asset_name: &str) -> String {
+    if host_os == "macos" && asset_name.to_ascii_lowercase().ends_with(".app.tar.gz") {
+        "macos_app_tar_gz".to_owned()
+    } else {
+        current_os_install_strategy(host_os)
+    }
+}
+
 fn current_os_install_strategy(host_os: &str) -> String {
     match host_os {
         "macos" => "macos_installer".to_owned(),
         "windows" => "windows_installer".to_owned(),
         _ => default_install_strategy(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_verified_manifest_asset(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    current_version: &str,
+    expected_tag: &str,
+    host_os: &str,
+    host_arch: &str,
+    macos_mode: MacosBundleUpdateMode,
+    endpoints: Option<&ReleaseDiscoveryEndpoints>,
+    fallback_download_url: Option<&str>,
+    source_is_gitcode: bool,
+    allow_test_loopback: bool,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> Result<
+    Option<(SelectedInstallerAsset, Option<String>)>,
+    crate::app_update_trust::UpdateTrustError,
+> {
+    use crate::app_update_trust as trust;
+
+    let manifest = trust::verify_release_manifest_with_keys(
+        manifest_bytes,
+        sig_text,
+        current_version,
+        trusted_keys,
+    )?;
+    trust::verify_manifest_matches_tag(&manifest, expected_tag)?;
+
+    let (selected_entry, expected_filename, expected_kind) = match (host_os, host_arch) {
+        ("windows", "x86_64") => (
+            trust::select_manifest_artifact(&manifest, trust::PLATFORM_WINDOWS_X86_64_NSIS),
+            expected_official_asset_name(&manifest.tag, host_os, host_arch),
+            trust::INSTALL_KIND_WINDOWS_NSIS,
+        ),
+        ("macos", "aarch64") => {
+            let tar_candidate = if macos_mode == MacosBundleUpdateMode::AtomicTarGz {
+                trust::select_manifest_artifact(&manifest, trust::PLATFORM_DARWIN_AARCH64_APP_TAR)
+                    .map(|art| {
+                        (
+                            Some(art),
+                            expected_macos_app_tar_asset_name(&manifest.tag, host_os, host_arch),
+                            trust::INSTALL_KIND_MACOS_APP_TAR_GZ,
+                        )
+                    })
+            } else {
+                None
+            };
+            tar_candidate.unwrap_or_else(|| {
+                (
+                    trust::select_manifest_artifact(&manifest, trust::PLATFORM_DARWIN_AARCH64_DMG),
+                    expected_official_asset_name(&manifest.tag, host_os, host_arch),
+                    trust::INSTALL_KIND_MACOS_DMG,
+                )
+            })
+        }
+        _ => return Ok(None),
+    };
+
+    let (Some(artifact), Some(expected_name)) = (selected_entry, expected_filename) else {
+        return Ok(None);
+    };
+    if artifact.filename != expected_name
+        || artifact.install_kind != expected_kind
+        || !is_valid_strict_asset_name(&artifact.filename, host_os)
+    {
+        return Err(trust::UpdateTrustError::new(
+            trust::ERR_UPDATE_MANIFEST_INVALID,
+            format!(
+                "Signed manifest artifact mismatch for {host_os}/{host_arch}: got filename='{}' install_kind='{}', expected '{expected_name}' / '{expected_kind}'.",
+                artifact.filename, artifact.install_kind
+            ),
+        ));
+    }
+
+    let gitcode_dl = endpoints.and_then(|eps| {
+        build_official_mirror_download_url(
+            &eps.gitcode_download_base_url,
+            expected_tag,
+            &artifact.filename,
+            allow_test_loopback,
+        )
+    });
+    let github_dl = endpoints.and_then(|eps| {
+        build_official_mirror_download_url(
+            &eps.github_download_base_url,
+            expected_tag,
+            &artifact.filename,
+            allow_test_loopback,
+        )
+    });
+    let fallback_dl = fallback_download_url.and_then(|raw| {
+        validate_url_against_allowlist(raw, UrlAllowlistKind::InstallerInitial, allow_test_loopback)
+            .ok()
+            .map(|v| v.canonical_url)
+    });
+
+    let Some(primary_dl) = gitcode_dl
+        .clone()
+        .or_else(|| github_dl.clone())
+        .or_else(|| fallback_dl.clone())
+    else {
+        return Ok(None);
+    };
+
+    let (gitcode_download_url, github_download_url) = if gitcode_dl.is_some() || github_dl.is_some()
+    {
+        (gitcode_dl, github_dl)
+    } else if source_is_gitcode {
+        (fallback_dl, None)
+    } else {
+        (None, fallback_dl)
+    };
+
+    let published_at = Some(manifest.published_at.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let install_strategy = install_strategy_for_asset(host_os, &artifact.filename);
+
+    Ok(Some((
+        SelectedInstallerAsset {
+            asset_name: artifact.filename.clone(),
+            download_url: primary_dl,
+            gitcode_download_url,
+            github_download_url,
+            sha256: Some(artifact.sha256.trim().to_ascii_lowercase()),
+            size_bytes: Some(artifact.size),
+            install_strategy,
+        },
+        published_at,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fetch_and_verify_signed_manifest_pair(
+    application: &AgentApplication,
+    manifest_url: &str,
+    sig_url: &str,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<Option<(Vec<u8>, String)>, DirectFetchError> {
+    use crate::app_update_trust as trust;
+
+    let manifest_res = fetch_metadata_bytes_with_proxy_fallback(
+        application,
+        manifest_url,
+        UrlAllowlistKind::ReleaseCheck,
+        UrlAllowlistKind::ReleaseMetadataRedirect,
+        Some("application/json"),
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+    )?;
+    let sig_res = fetch_metadata_bytes_with_proxy_fallback(
+        application,
+        sig_url,
+        UrlAllowlistKind::ReleaseCheck,
+        UrlAllowlistKind::ReleaseMetadataRedirect,
+        None,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+    )?;
+
+    match (manifest_res, sig_res) {
+        (MetadataFetchResult::NotFound, MetadataFetchResult::NotFound) => Ok(None),
+        (MetadataFetchResult::Body(manifest_bytes), MetadataFetchResult::Body(sig_bytes)) => {
+            if manifest_bytes.len() > trust::MAX_RELEASE_MANIFEST_BYTES {
+                return Err(DirectFetchError::Terminal(format!(
+                    "{}: Signed release manifest exceeds maximum allowed size.",
+                    trust::ERR_UPDATE_MANIFEST_INVALID
+                )));
+            }
+            if sig_bytes.len() > trust::MAX_RELEASE_SIGNATURE_BYTES {
+                return Err(DirectFetchError::Terminal(format!(
+                    "{}: Release manifest signature exceeds maximum allowed size.",
+                    trust::ERR_UPDATE_SIGNATURE_INVALID
+                )));
+            }
+            let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
+                DirectFetchError::Terminal(format!(
+                    "{}: Release manifest signature is not valid UTF-8.",
+                    trust::ERR_UPDATE_SIGNATURE_INVALID
+                ))
+            })?;
+            Ok(Some((manifest_bytes, sig_text)))
+        }
+        (MetadataFetchResult::Body(_), MetadataFetchResult::NotFound) => {
+            Err(DirectFetchError::Terminal(format!(
+                "{}: Release provides release-manifest.v1.json without .sig signature.",
+                trust::ERR_UPDATE_SIGNATURE_INVALID
+            )))
+        }
+        (MetadataFetchResult::NotFound, MetadataFetchResult::Body(_)) => {
+            Err(DirectFetchError::Terminal(format!(
+                "{}: Release provides release-manifest.v1.json.sig without manifest payload.",
+                trust::ERR_UPDATE_SIGNATURE_INVALID
+            )))
+        }
+        (other_m, other_s) => {
+            let tag = match (other_m, other_s) {
+                (MetadataFetchResult::HttpError(c), _) => format!("MANIFEST_HTTP_{c}"),
+                (_, MetadataFetchResult::HttpError(c)) => format!("SIG_HTTP_{c}"),
+                _ => "SIGNED_MANIFEST_FETCH_INVALID".to_owned(),
+            };
+            Err(DirectFetchError::RetryableTransport(tag))
+        }
     }
 }
 
@@ -2811,7 +4054,7 @@ fn check_latest_release_from_url(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_latest_release_via_github_web(
+fn check_latest_release_via_github_web_with_keys(
     application: &AgentApplication,
     current_version: &str,
     endpoints: &ReleaseDiscoveryEndpoints,
@@ -2821,6 +4064,7 @@ fn check_latest_release_via_github_web(
     system_proxy_lookup: &SystemProxyLookup,
     user_cancelled: Option<&Arc<AtomicBool>>,
     checked_at: &str,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
 ) -> Result<(AppUpdateCheckResult, Option<VerifiedReleaseRecord>), DirectFetchError> {
     let maybe_tag = fetch_single_hop_redirect_tag(
         application,
@@ -2881,7 +4125,10 @@ fn check_latest_release_via_github_web(
                 install_strategy: default_install_strategy(),
                 checked_at: checked_at.to_owned(),
                 status: "up_to_date".to_owned(),
-                message_zh: format!("当前已是最新版本（{}）。", current_version),
+                message_zh: format!(
+                    "当前已是最新版本 v{}",
+                    current_version.trim_start_matches(['v', 'V'])
+                ),
             },
             None,
         ));
@@ -2889,117 +4136,183 @@ fn check_latest_release_via_github_web(
 
     let host_os = current_host_os_tag();
     let host_arch = std::env::consts::ARCH;
-    let expected_asset = expected_official_asset_name(&latest_tag, host_os, host_arch);
+    let macos_mode = detect_macos_bundle_update_mode(None);
 
     let mut selected_asset: Option<SelectedInstallerAsset> = None;
     let mut published_at: Option<String> = None;
 
-    if let Some(asset_name) = expected_asset {
-        let sums_url = format!(
-            "{}/{}/SHA256SUMS.txt",
+    // When an active Ed25519 trust key is embedded (or explicitly required in tests),
+    // enforce signed release-manifest.v1.json + .sig and fail closed on any missing,
+    // malformed, mismatched, untrusted, or downgraded manifest.
+    // While no active trust key is embedded, skip remote Ed25519 verification and use
+    // SHA256SUMS.txt + latest-release.json SHA-256 verification so v0.1.4 remains
+    // upgradable to future v0.1.5+ releases.
+    let enforce_signed = signed_manifest_enforcement_enabled(trusted_keys);
+    let mut legacy_fallback_needed = !enforce_signed;
+    if enforce_signed {
+        let signed_manifest_url = format!(
+            "{}/{}/{}",
             endpoints.github_download_base_url.trim_end_matches('/'),
-            latest_tag
+            latest_tag,
+            crate::app_update_trust::RELEASE_MANIFEST_FILENAME
         );
-        let sums_bytes = match fetch_metadata_bytes_with_proxy_fallback(
+        let signed_sig_url = format!(
+            "{}/{}/{}",
+            endpoints.github_download_base_url.trim_end_matches('/'),
+            latest_tag,
+            crate::app_update_trust::RELEASE_MANIFEST_SIG_FILENAME
+        );
+        if let Some((manifest_bytes, sig_text)) = try_fetch_and_verify_signed_manifest_pair(
             application,
-            &sums_url,
-            UrlAllowlistKind::ReleaseCheck,
-            UrlAllowlistKind::ReleaseMetadataRedirect,
-            None,
+            &signed_manifest_url,
+            &signed_sig_url,
             deadline,
             allow_test_loopback,
             allow_loopback_proxy_in_test,
             system_proxy_lookup,
             user_cancelled,
         )? {
-            MetadataFetchResult::Body(bytes) => bytes,
-            MetadataFetchResult::NotFound => {
-                return Err(DirectFetchError::RetryableTransport(
-                    "UPDATE_WEB_SHA256SUMS_NOT_FOUND".to_owned(),
-                ));
+            match select_verified_manifest_asset(
+                &manifest_bytes,
+                &sig_text,
+                current_version,
+                &latest_tag,
+                host_os,
+                host_arch,
+                macos_mode,
+                Some(endpoints),
+                None,
+                false,
+                allow_test_loopback,
+                trusted_keys,
+            ) {
+                Ok(Some((asset, pub_at))) => {
+                    selected_asset = Some(asset);
+                    published_at = pub_at;
+                }
+                Ok(None) => {}
+                Err(trust_err) => {
+                    return Err(DirectFetchError::Terminal(trust_err.to_string()));
+                }
             }
-            MetadataFetchResult::HttpError(code) => {
-                return Err(DirectFetchError::RetryableTransport(format!(
-                    "UPDATE_WEB_SHA256SUMS_HTTP_{code}"
-                )));
-            }
-            MetadataFetchResult::BadEncoding | MetadataFetchResult::BadContentType => {
-                return Err(DirectFetchError::RetryableTransport(
-                    "UPDATE_WEB_SHA256SUMS_INVALID".to_owned(),
-                ));
-            }
-        };
-        let sums_text = String::from_utf8_lossy(&sums_bytes);
-        let sha256_from_sums = parse_sha256sums_for_asset(&sums_text, &asset_name);
+        } else if !allow_unsigned_legacy_fallback(allow_test_loopback, trusted_keys) {
+            return Err(DirectFetchError::Terminal(format!(
+                "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
+                crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+            )));
+        } else {
+            legacy_fallback_needed = true;
+        }
+    }
+    if legacy_fallback_needed {
+        if let Some(asset_name) = expected_official_asset_name(&latest_tag, host_os, host_arch) {
+            // Legacy SHA256SUMS.txt + latest-release.json path (used while no active Ed25519 key is embedded).
+            let sums_url = format!(
+                "{}/{}/SHA256SUMS.txt",
+                endpoints.github_download_base_url.trim_end_matches('/'),
+                latest_tag
+            );
+            let sums_bytes = match fetch_metadata_bytes_with_proxy_fallback(
+                application,
+                &sums_url,
+                UrlAllowlistKind::ReleaseCheck,
+                UrlAllowlistKind::ReleaseMetadataRedirect,
+                None,
+                deadline,
+                allow_test_loopback,
+                allow_loopback_proxy_in_test,
+                system_proxy_lookup,
+                user_cancelled,
+            )? {
+                MetadataFetchResult::Body(bytes) => bytes,
+                MetadataFetchResult::NotFound => {
+                    return Err(DirectFetchError::RetryableTransport(
+                        "UPDATE_WEB_SHA256SUMS_NOT_FOUND".to_owned(),
+                    ));
+                }
+                MetadataFetchResult::HttpError(code) => {
+                    return Err(DirectFetchError::RetryableTransport(format!(
+                        "UPDATE_WEB_SHA256SUMS_HTTP_{code}"
+                    )));
+                }
+                MetadataFetchResult::BadEncoding | MetadataFetchResult::BadContentType => {
+                    return Err(DirectFetchError::RetryableTransport(
+                        "UPDATE_WEB_SHA256SUMS_INVALID".to_owned(),
+                    ));
+                }
+            };
+            let sums_text = String::from_utf8_lossy(&sums_bytes);
+            let sha256_from_sums = parse_sha256sums_for_asset(&sums_text, &asset_name);
 
-        let mut size_bytes: Option<u64> = None;
-        let manifest_url = format!(
-            "{}/{}/latest-release.json",
-            endpoints.github_download_base_url.trim_end_matches('/'),
-            latest_tag
-        );
-        let mut manifest_conflict = false;
-        if Instant::now() < deadline {
-            if let Ok(MetadataFetchResult::Body(manifest_bytes)) =
-                fetch_metadata_bytes_with_proxy_fallback(
-                    application,
-                    &manifest_url,
-                    UrlAllowlistKind::ReleaseCheck,
-                    UrlAllowlistKind::ReleaseMetadataRedirect,
-                    Some("application/json"),
-                    deadline,
-                    allow_test_loopback,
-                    allow_loopback_proxy_in_test,
-                    system_proxy_lookup,
-                    user_cancelled,
-                )
-            {
-                if let Some(info) = parse_latest_release_manifest(
-                    &manifest_bytes,
-                    &latest_tag,
-                    &asset_name,
-                    host_os,
-                    host_arch,
-                ) {
-                    if let (Some(ref sums_sha), Some(ref manifest_sha)) =
-                        (&sha256_from_sums, &info.sha256)
-                    {
-                        if sums_sha != manifest_sha {
-                            manifest_conflict = true;
+            let mut size_bytes: Option<u64> = None;
+            let manifest_url = format!(
+                "{}/{}/latest-release.json",
+                endpoints.github_download_base_url.trim_end_matches('/'),
+                latest_tag
+            );
+            let mut manifest_conflict = false;
+            if Instant::now() < deadline {
+                if let Ok(MetadataFetchResult::Body(manifest_bytes)) =
+                    fetch_metadata_bytes_with_proxy_fallback(
+                        application,
+                        &manifest_url,
+                        UrlAllowlistKind::ReleaseCheck,
+                        UrlAllowlistKind::ReleaseMetadataRedirect,
+                        Some("application/json"),
+                        deadline,
+                        allow_test_loopback,
+                        allow_loopback_proxy_in_test,
+                        system_proxy_lookup,
+                        user_cancelled,
+                    )
+                {
+                    if let Some(info) = parse_latest_release_manifest(
+                        &manifest_bytes,
+                        &latest_tag,
+                        &asset_name,
+                        host_os,
+                        host_arch,
+                    ) {
+                        if let (Some(ref sums_sha), Some(ref manifest_sha)) =
+                            (&sha256_from_sums, &info.sha256)
+                        {
+                            if sums_sha != manifest_sha {
+                                manifest_conflict = true;
+                            }
                         }
-                    }
-                    if !manifest_conflict {
-                        published_at = info.published_at;
-                        size_bytes = info.size_bytes;
+                        if !manifest_conflict {
+                            published_at = info.published_at;
+                            size_bytes = info.size_bytes;
+                        }
                     }
                 }
             }
-        }
 
-        if !manifest_conflict {
-            if let Some(sha256) = sha256_from_sums {
-                let github_dl = build_official_mirror_download_url(
-                    &endpoints.github_download_base_url,
-                    &latest_tag,
-                    &asset_name,
-                    allow_test_loopback,
-                );
-                let gitcode_dl = build_official_mirror_download_url(
-                    &endpoints.gitcode_download_base_url,
-                    &latest_tag,
-                    &asset_name,
-                    allow_test_loopback,
-                );
-                if let Some(primary_dl) = gitcode_dl.clone().or_else(|| github_dl.clone()) {
-                    selected_asset = Some(SelectedInstallerAsset {
-                        asset_name,
-                        download_url: primary_dl,
-                        gitcode_download_url: gitcode_dl,
-                        github_download_url: github_dl,
-                        sha256: Some(sha256),
-                        size_bytes,
-                        install_strategy: current_os_install_strategy(host_os),
-                    });
+            if !manifest_conflict {
+                if let Some(sha256) = sha256_from_sums {
+                    let github_dl = build_official_mirror_download_url(
+                        &endpoints.github_download_base_url,
+                        &latest_tag,
+                        &asset_name,
+                        allow_test_loopback,
+                    );
+                    let gitcode_dl = build_official_mirror_download_url(
+                        &endpoints.gitcode_download_base_url,
+                        &latest_tag,
+                        &asset_name,
+                        allow_test_loopback,
+                    );
+                    if let Some(primary_dl) = gitcode_dl.clone().or_else(|| github_dl.clone()) {
+                        selected_asset = Some(SelectedInstallerAsset {
+                            asset_name,
+                            download_url: primary_dl,
+                            gitcode_download_url: gitcode_dl,
+                            github_download_url: github_dl,
+                            sha256: Some(sha256),
+                            size_bytes,
+                            install_strategy: current_os_install_strategy(host_os),
+                        });
+                    }
                 }
             }
         }
@@ -3058,6 +4371,31 @@ fn check_latest_release_multi_channel(
     system_proxy_lookup: &SystemProxyLookup,
     user_cancelled: Option<&Arc<AtomicBool>>,
 ) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
+    check_latest_release_multi_channel_with_keys(
+        application,
+        current_version,
+        endpoints,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+        crate::app_update_trust::TRUSTED_ED25519_KEYS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_multi_channel_with_keys(
+    application: &AgentApplication,
+    current_version: &str,
+    endpoints: &ReleaseDiscoveryEndpoints,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
+) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let make_offline = |msg: String| AppUpdateCheckResult {
         current_version: current_version.to_owned(),
@@ -3091,7 +4429,7 @@ fn check_latest_release_multi_channel(
     if !endpoints.github_web_latest_url.trim().is_empty() && Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
         let ch1_deadline = Instant::now() + (rem / 2).max(rem.min(Duration::from_secs(5)));
-        match check_latest_release_via_github_web(
+        match check_latest_release_via_github_web_with_keys(
             application,
             current_version,
             endpoints,
@@ -3101,6 +4439,7 @@ fn check_latest_release_multi_channel(
             system_proxy_lookup,
             user_cancelled,
             &checked_at,
+            trusted_keys,
         ) {
             Ok((res, rec)) => return (res, rec),
             Err(err)
@@ -3112,6 +4451,9 @@ fn check_latest_release_multi_channel(
                     None,
                 );
             }
+            Err(err) if crate::app_update_trust::is_trust_chain_terminal_error(err.message()) => {
+                return (make_offline(err.into_message()), None);
+            }
             Err(_) => {}
         }
     }
@@ -3120,7 +4462,7 @@ fn check_latest_release_multi_channel(
     if !endpoints.gitcode_api_latest_url.trim().is_empty() && Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
         let ch2_deadline = Instant::now() + (rem * 2 / 3).max(rem.min(Duration::from_secs(4)));
-        let (res, rec) = check_latest_release_json_endpoint_inner(
+        let (res, rec) = check_latest_release_json_endpoint_with_keys(
             application,
             current_version,
             &endpoints.gitcode_api_latest_url,
@@ -3131,9 +4473,11 @@ fn check_latest_release_multi_channel(
             allow_loopback_proxy_in_test,
             system_proxy_lookup,
             user_cancelled,
+            trusted_keys,
         );
         if res.message_zh.contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
             || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || crate::app_update_trust::is_trust_chain_terminal_error(&res.message_zh)
         {
             return (res, None);
         }
@@ -3144,7 +4488,7 @@ fn check_latest_release_multi_channel(
 
     // Channel 3: GitHub REST API (last-resort fallback only)
     if !endpoints.github_api_latest_url.trim().is_empty() && Instant::now() < deadline {
-        return check_latest_release_json_endpoint_inner(
+        return check_latest_release_json_endpoint_with_keys(
             application,
             current_version,
             &endpoints.github_api_latest_url,
@@ -3155,6 +4499,7 @@ fn check_latest_release_multi_channel(
             allow_loopback_proxy_in_test,
             system_proxy_lookup,
             user_cancelled,
+            trusted_keys,
         );
     }
 
@@ -3202,6 +4547,35 @@ fn check_latest_release_json_endpoint_inner(
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
     user_cancelled: Option<&Arc<AtomicBool>>,
+) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
+    check_latest_release_json_endpoint_with_keys(
+        application,
+        current_version,
+        check_url,
+        endpoints,
+        source_is_gitcode,
+        deadline,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        user_cancelled,
+        crate::app_update_trust::TRUSTED_ED25519_KEYS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_latest_release_json_endpoint_with_keys(
+    application: &AgentApplication,
+    current_version: &str,
+    check_url: &str,
+    endpoints: Option<&ReleaseDiscoveryEndpoints>,
+    source_is_gitcode: bool,
+    deadline: Instant,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
+    trusted_keys: &[crate::app_update_trust::TrustedUpdateKey],
 ) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let make_offline = |msg: String| AppUpdateCheckResult {
@@ -3403,11 +4777,108 @@ fn check_latest_release_json_endpoint_inner(
 
     let mut sha256_from_sums: Option<String> = None;
     let mut manifest_size_hint: Option<u64> = None;
+    let mut signed_selected_asset: Option<SelectedInstallerAsset> = None;
     let mut manifest_conflict = source_is_gitcode
         && payload["assets"]
             .as_array()
             .is_some_and(|assets| assets.iter().any(|a| a["name"] == "latest-release.json"));
-    if has_update {
+
+    let signed_manifest_url = find_asset_download_url_by_name(
+        &payload,
+        crate::app_update_trust::RELEASE_MANIFEST_FILENAME,
+        allow_test_loopback,
+    );
+    let signed_sig_url = find_asset_download_url_by_name(
+        &payload,
+        crate::app_update_trust::RELEASE_MANIFEST_SIG_FILENAME,
+        allow_test_loopback,
+    );
+    let enforce_signed = signed_manifest_enforcement_enabled(trusted_keys);
+    let use_signed_manifest_path = has_update && enforce_signed;
+    let has_signed_manifest_assets = signed_manifest_url.is_some() || signed_sig_url.is_some();
+
+    if use_signed_manifest_path && has_signed_manifest_assets {
+        let (Some(m_url), Some(s_url)) = (signed_manifest_url, signed_sig_url) else {
+            return (
+                make_offline(format!(
+                    "{}: Release lists only one of release-manifest.v1.json and .sig.",
+                    crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+                )),
+                None,
+            );
+        };
+        let macos_mode = detect_macos_bundle_update_mode(None);
+        match try_fetch_and_verify_signed_manifest_pair(
+            application,
+            &m_url,
+            &s_url,
+            deadline,
+            allow_test_loopback,
+            allow_loopback_proxy_in_test,
+            system_proxy_lookup,
+            user_cancelled,
+        ) {
+            Ok(Some((manifest_bytes, sig_text))) => {
+                let target_hint_name =
+                    if host_os == "macos" && macos_mode == MacosBundleUpdateMode::AtomicTarGz {
+                        expected_macos_app_tar_asset_name(latest_tag, host_os, host_arch)
+                    } else {
+                        expected_official_asset_name(latest_tag, host_os, host_arch)
+                    };
+                let fallback_dl = target_hint_name.as_deref().and_then(|name| {
+                    find_asset_download_url_by_name(&payload, name, allow_test_loopback)
+                });
+                match select_verified_manifest_asset(
+                    &manifest_bytes,
+                    &sig_text,
+                    current_version,
+                    latest_tag,
+                    host_os,
+                    host_arch,
+                    macos_mode,
+                    endpoints,
+                    fallback_dl.as_deref(),
+                    source_is_gitcode,
+                    allow_test_loopback,
+                    trusted_keys,
+                ) {
+                    Ok(Some((asset, pub_at))) => {
+                        if published_at.is_none() {
+                            published_at = pub_at;
+                        }
+                        signed_selected_asset = Some(asset);
+                    }
+                    Ok(None) => {}
+                    Err(trust_err) => {
+                        return (make_offline(trust_err.to_string()), None);
+                    }
+                }
+            }
+            Ok(None) => {
+                return (
+                    make_offline(format!(
+                        "{}: Listed signed manifest files could not be retrieved.",
+                        crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+                    )),
+                    None,
+                );
+            }
+            Err(fetch_err) => {
+                return (make_offline(fetch_err.into_message()), None);
+            }
+        }
+    } else if use_signed_manifest_path
+        && !allow_unsigned_legacy_fallback(allow_test_loopback, trusted_keys)
+    {
+        return (
+            make_offline(format!(
+                "{}: Release is missing required Ed25519 signed manifest (release-manifest.v1.json + .sig).",
+                crate::app_update_trust::ERR_UPDATE_SIGNATURE_INVALID
+            )),
+            None,
+        );
+    } else if has_update {
+        // Legacy SHA256SUMS.txt + latest-release.json path (used while no active Ed25519 key is embedded).
         if let Some(expected_asset) = expected_official_asset_name(latest_tag, host_os, host_arch) {
             if let Some(sums_url) =
                 find_asset_download_url_by_name(&payload, "SHA256SUMS.txt", allow_test_loopback)
@@ -3482,21 +4953,22 @@ fn check_latest_release_json_endpoint_inner(
         }
     }
 
-    let mut selected_asset =
-        if manifest_conflict || (source_is_gitcode && sha256_from_sums.is_none()) {
-            None
-        } else {
-            select_installer_asset_for_platform(
-                &payload,
-                full_body,
-                latest_tag,
-                host_os,
-                host_arch,
-                allow_test_loopback,
-                sha256_from_sums,
-                source_is_gitcode,
-            )
-        };
+    let mut selected_asset = if use_signed_manifest_path && has_signed_manifest_assets {
+        signed_selected_asset
+    } else if manifest_conflict || (source_is_gitcode && sha256_from_sums.is_none()) {
+        None
+    } else {
+        select_installer_asset_for_platform(
+            &payload,
+            full_body,
+            latest_tag,
+            host_os,
+            host_arch,
+            allow_test_loopback,
+            sha256_from_sums,
+            source_is_gitcode,
+        )
+    };
 
     if let Some(ref mut asset) = selected_asset {
         if asset.size_bytes.is_none() {
@@ -3570,7 +5042,10 @@ fn check_latest_release_json_endpoint_inner(
                 latest_tag, current_version
             )
         } else {
-            format!("当前已是最新版本（{}）。", current_version)
+            format!(
+                "当前已是最新版本 v{}",
+                current_version.trim_start_matches(['v', 'V'])
+            )
         },
     };
     (result, verified_record)
@@ -5049,6 +6524,19 @@ fn validate_installer_binary_structure(
         validate_dmg_udif_structure(f, file_len)
     } else if lower.ends_with(".pkg") {
         validate_pkg_xar_structure(f, file_len)
+    } else if lower.ends_with(".app.tar.gz") {
+        if file_len < 18 {
+            return Err("INSTALLER_CORRUPT_HEADER: macOS 更新归档文件过小".to_owned());
+        }
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("读取归档头部失败: {e}"))?;
+        let mut magic = [0u8; 2];
+        f.read_exact(&mut magic)
+            .map_err(|e| format!("读取归档魔数失败: {e}"))?;
+        if magic != [0x1f, 0x8b] {
+            return Err("INSTALLER_CORRUPT_HEADER: 非有效 gzip (.app.tar.gz) 归档".to_owned());
+        }
+        Ok(())
     } else {
         Err("INSTALLER_UNSUPPORTED_EXTENSION: 不支持的安装包格式".to_owned())
     }
@@ -5059,11 +6547,47 @@ extern "C" {
     fn fchdir(fd: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
+#[cfg(target_os = "macos")]
+fn ensure_private_macos_staging_parent(app_data_dir: &Path) -> Result<PathBuf, String> {
+    ensure_not_symlink(app_data_dir)?;
+    let root = app_data_dir.join("macos-update-staging");
+    match fs::symlink_metadata(&root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    "UPDATE_MACOS_SWAP_SPAWN_FAILED: 私有更新暂存根目录不是普通目录".to_owned(),
+                );
+            }
+            #[cfg(unix)]
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("收紧私有更新暂存根目录权限失败: {e}"))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&root)
+                .map_err(|e| format!("创建私有更新暂存根目录失败: {e}"))?;
+        }
+        Err(err) => {
+            return Err(format!("检查私有更新暂存根目录失败: {err}"));
+        }
+    }
+    Ok(root)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_os_installer(
     path: &Path,
     asset_name: &str,
     #[cfg(unix)] stage_dir_fd: &File,
     #[cfg(unix)] expected_stage_dev_ino: (u64, u64),
+    #[cfg(target_os = "macos")] verified_archive_file: Option<&mut File>,
+    #[cfg(target_os = "macos")] macos_staging_parent: Option<&Path>,
 ) -> Result<bool, String> {
     if std::env::var("EOSTAGE_DISABLE_INSTALLER_LAUNCH")
         .ok()
@@ -5075,6 +6599,46 @@ fn spawn_os_installer(
     let lower = asset_name.to_ascii_lowercase();
     #[cfg(target_os = "macos")]
     {
+        if lower.ends_with(".app.tar.gz") {
+            let dir_meta = stage_dir_fd
+                .metadata()
+                .map_err(|e| format!("校验发布暂存目录句柄失败: {e}"))?;
+            if !dir_meta.is_dir()
+                || (dir_meta.dev(), dir_meta.ino()) != expected_stage_dev_ino
+                || (dir_meta.permissions().mode() & 0o222) != 0
+            {
+                return Err(
+                    "UPDATE_POST_PUBLISH_MISMATCH: 启动前暂存目录句柄节点或权限异常".to_owned(),
+                );
+            }
+            let current_app =
+                crate::macos_self_update::detect_current_app_bundle().ok_or_else(|| {
+                    "UPDATE_MACOS_READONLY_BUNDLE: 当前未从 EOStage.app 运行，请改用 .dmg 安装包"
+                        .to_owned()
+                })?;
+            let expected_version = asset_name
+                .strip_prefix("EOStage_")
+                .and_then(|rest| rest.split('_').next())
+                .unwrap_or("");
+            let staging_parent = macos_staging_parent.ok_or_else(|| {
+                "UPDATE_MACOS_SWAP_SPAWN_FAILED: 缺少私有更新暂存根目录".to_owned()
+            })?;
+            let _ = crate::macos_self_update::cleanup_stale_staging_dirs_in_dir(
+                staging_parent,
+                crate::macos_self_update::STALE_ARTIFACT_MIN_AGE,
+            );
+            let archive_file = verified_archive_file.ok_or_else(|| {
+                "UPDATE_POST_PUBLISH_MISMATCH: 缺少已校验的归档文件句柄".to_owned()
+            })?;
+            let _outcome = crate::macos_self_update::stage_and_launch_macos_self_update_from_file(
+                archive_file,
+                &current_app,
+                expected_version,
+                staging_parent,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
             let dir_meta = stage_dir_fd
                 .metadata()
@@ -5118,32 +6682,36 @@ fn spawn_os_installer(
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
         if lower.ends_with(".msi") {
-            spawn_windows_detached_with(|flags| {
-                std::process::Command::new("msiexec.exe")
-                    .arg("/i")
-                    .arg(path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(flags)
-                    .spawn()
-                    .map(|_| ())
-            })
-            .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
+            spawn_windows_detached_with_retry(
+                |flags| {
+                    std::process::Command::new("msiexec.exe")
+                        .arg("/i")
+                        .arg(path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(flags)
+                        .spawn()
+                        .map(|_| ())
+                },
+                std::thread::sleep,
+            )?;
             return Ok(true);
         }
         if lower.ends_with(".exe") {
-            spawn_windows_detached_with(|flags| {
-                std::process::Command::new(path)
-                    .args(windows_nsis_installer_update_args())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(flags)
-                    .spawn()
-                    .map(|_| ())
-            })
-            .map_err(|e| format!("启动 Windows 安装程序失败: {e}"))?;
+            spawn_windows_detached_with_retry(
+                |flags| {
+                    std::process::Command::new(path)
+                        .args(windows_nsis_installer_update_args())
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(flags)
+                        .spawn()
+                        .map(|_| ())
+                },
+                std::thread::sleep,
+            )?;
             return Ok(true);
         }
     }
@@ -5171,6 +6739,18 @@ const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 #[cfg(any(windows, test))]
 const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(any(windows, test))]
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(any(windows, test))]
+const WIN_INSTALLER_SPAWN_RETRY_DELAYS_MS: [u64; 5] = [150, 300, 600, 1000, 1500];
+
+#[cfg(any(windows, test))]
+fn is_windows_transient_installer_lock_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(WIN_ERROR_SHARING_VIOLATION) | Some(WIN_ERROR_ACCESS_DENIED)
+    ) || err.kind() == std::io::ErrorKind::PermissionDenied
+}
 
 #[cfg(any(windows, test))]
 fn spawn_windows_detached_with<F>(mut spawn_with_flags: F) -> Result<(), std::io::Error>
@@ -5188,6 +6768,44 @@ where
             spawn_with_flags(WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP)
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn spawn_windows_detached_with_retry<F, S>(
+    mut spawn_with_flags: F,
+    mut sleep_fn: S,
+) -> Result<(), String>
+where
+    F: FnMut(u32) -> Result<(), std::io::Error>,
+    S: FnMut(Duration),
+{
+    for delay_ms in WIN_INSTALLER_SPAWN_RETRY_DELAYS_MS.iter() {
+        match spawn_windows_detached_with(&mut spawn_with_flags) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if is_windows_transient_installer_lock_error(&err) {
+                    sleep_fn(Duration::from_millis(*delay_ms));
+                    continue;
+                }
+                return Err(format!("启动 Windows 安装程序失败: {err}"));
+            }
+        }
+    }
+    // Final attempt once every scheduled retry delay has been exhausted.
+    match spawn_windows_detached_with(&mut spawn_with_flags) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if is_windows_transient_installer_lock_error(&err) {
+                Err(format!(
+                    "{UPDATE_INSTALLER_LOCKED_BY_AV_CODE}: 安装程序被安全软件或系统进程占用，重试 {} 次后仍无法启动 (os_error={:?})",
+                    WIN_INSTALLER_SPAWN_RETRY_DELAYS_MS.len(),
+                    err.raw_os_error()
+                ))
+            } else {
+                Err(format!("启动 Windows 安装程序失败: {err}"))
+            }
+        }
     }
 }
 
@@ -5232,11 +6850,48 @@ impl Drop for WindowsReadonlyRestoreGuard {
     }
 }
 
+#[cfg(windows)]
+fn windows_file_identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok != 0
+        && (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0
+    {
+        let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some((info.dwVolumeSerialNumber as u64, file_index))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_identity_at_path(path: &Path) -> Result<(u64, u64), String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("启动后打开安装包复核属性失败: {e}"))?;
+    windows_file_identity(&file).ok_or_else(|| {
+        "UPDATE_POST_PUBLISH_MISMATCH: 无法读取安装包 NTFS 文件标识或目标为重解析点".to_owned()
+    })
+}
+
 fn verify_published_file_identity(
     final_path: &Path,
     expected_len: u64,
     expected_sha256: &str,
     #[cfg(unix)] expected_dev_ino: (u64, u64),
+    #[cfg(windows)] expected_win_file_id: (u64, u64),
 ) -> Result<File, String> {
     #[cfg(unix)]
     {
@@ -5290,8 +6945,13 @@ fn verify_published_file_identity(
     open_opts.read(true);
     #[cfg(windows)]
     {
-        // Lock the published file against concurrent writes/deletes/renames while re-hashing and spawning.
-        open_opts.share_mode(1); // FILE_SHARE_READ
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        // Share read-only access during SHA-256 verification so other processes cannot
+        // write, rename, or delete the file while it is being hashed.
+        open_opts.share_mode(FILE_SHARE_READ);
+        open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut verified_file = open_opts
         .open(final_path)
@@ -5306,6 +6966,13 @@ fn verify_published_file_identity(
     if (opened_meta.dev(), opened_meta.ino()) != expected_dev_ino {
         return Err(
             "UPDATE_POST_PUBLISH_MISMATCH: 打开的安装包 inode 与重命名目标不一致".to_owned(),
+        );
+    }
+    #[cfg(windows)]
+    if windows_file_identity(&verified_file) != Some(expected_win_file_id) {
+        return Err(
+            "UPDATE_POST_PUBLISH_MISMATCH: 打开的安装包 NTFS 文件标识与重命名目标不一致或为重解析点"
+                .to_owned(),
         );
     }
 
@@ -5379,6 +7046,9 @@ fn classify_mirror_switch_reason(err: &DirectFetchError) -> Option<&'static str>
     }
     if msg.contains(UPDATE_DOWNLOAD_STALLED_CODE) {
         return Some("stalled");
+    }
+    if msg.contains(UPDATE_DNS_POISONED_OR_LOOPBACK_CODE) {
+        return Some("dns_poisoned");
     }
     if msg.contains("UPDATE_SHA256_MISMATCH") {
         return Some("sha256_mismatch");
@@ -5523,9 +7193,12 @@ fn build_install_outcome_meta(
     launched: bool,
     asset_name: &str,
 ) -> (bool, String) {
-    let should_exit = launched && install_strategy == "windows_installer";
+    let should_exit =
+        launched && matches!(install_strategy, "windows_installer" | "macos_app_tar_gz");
     let message_zh = if launched && install_strategy == "windows_installer" {
         format!("新版安装包校验通过并已启动安装程序，应用将自动退出以便完成更新：{asset_name}")
+    } else if launched && install_strategy == "macos_app_tar_gz" {
+        format!("新版应用归档校验通过，正在原地替换并自动重启：{asset_name}")
     } else if launched && install_strategy == "macos_installer" {
         "已打开安装包，请拖入「应用程序」替换并重新启动".to_owned()
     } else if launched {
@@ -5588,6 +7261,43 @@ fn download_and_apply_app_update_with_source_and_controls(
     attempt_id: Option<String>,
     user_cancelled: Option<Arc<AtomicBool>>,
     on_progress: Option<AppUpdateProgressCallback>,
+) -> Result<AppUpdateInstallResult, String> {
+    download_and_apply_app_update_with_source_and_controls_inner(
+        application,
+        app_data_dir,
+        current_version,
+        request,
+        metadata_source,
+        in_flight_flag,
+        allow_test_loopback,
+        allow_loopback_proxy_in_test,
+        max_bytes,
+        system_proxy_lookup,
+        stall_timeout,
+        attempt_id,
+        user_cancelled,
+        on_progress,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_apply_app_update_with_source_and_controls_inner(
+    application: &AgentApplication,
+    app_data_dir: &Path,
+    current_version: &str,
+    request: &AppUpdateInstallRequest,
+    metadata_source: MetadataDiscoverySource<'_>,
+    in_flight_flag: &AtomicBool,
+    allow_test_loopback: bool,
+    allow_loopback_proxy_in_test: bool,
+    max_bytes: u64,
+    system_proxy_lookup: &SystemProxyLookup,
+    stall_timeout: Duration,
+    attempt_id: Option<String>,
+    user_cancelled: Option<Arc<AtomicBool>>,
+    on_progress: Option<AppUpdateProgressCallback>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] allow_macos_dmg_fallback: bool,
 ) -> Result<AppUpdateInstallResult, String> {
     // Redline #1: Validate EVERY caller field strictly BEFORE touching filesystem or network.
     if parse_version(&request.version).is_none() {
@@ -5702,8 +7412,12 @@ fn download_and_apply_app_update_with_source_and_controls(
             maybe_rec.ok_or_else(|| {
                 if !check_res.has_update {
                     "UPDATE_NO_NEWER_RELEASE: 服务端未确认存在可安装的新版本".to_owned()
-                } else {
+                } else if signed_manifest_enforcement_enabled(
+                    crate::app_update_trust::TRUSTED_ED25519_KEYS,
+                ) {
                     "UPDATE_MISSING_SHA256: 官方发布未提供已签名 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
+                } else {
+                    "UPDATE_MISSING_SHA256: 官方发布未提供有效 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
                 }
             })?
         }
@@ -5785,6 +7499,8 @@ fn download_and_apply_app_update_with_source_and_controls(
         _lifecycle_guard: TempFileLifecycleGuard,
         #[cfg(unix)]
         pre_dev_ino: (u64, u64),
+        #[cfg(windows)]
+        pre_win_file_id: (u64, u64),
         written: u64,
         actual_sha256: String,
     }
@@ -5921,6 +7637,9 @@ fn download_and_apply_app_update_with_source_and_controls(
                                         | "application/x-msdos-program"
                                         | "application/zip"
                                         | "application/x-zip-compressed"
+                                        | "application/gzip"
+                                        | "application/x-gzip"
+                                        | "application/x-tar"
                                         | "application/octet"
                                 )
                             {
@@ -6253,6 +7972,13 @@ fn download_and_apply_app_update_with_source_and_controls(
                         })?;
                         #[cfg(unix)]
                         let pre_dev_ino = (pre_meta.dev(), pre_meta.ino());
+                        #[cfg(windows)]
+                        let pre_win_file_id = windows_file_identity(&temp_file).ok_or_else(|| {
+                            DirectFetchError::Terminal(
+                                "UPDATE_POST_PUBLISH_MISMATCH: 无法读取临时安装包 NTFS 文件标识或目标为重解析点"
+                                    .to_owned(),
+                            )
+                        })?;
                         #[cfg(not(unix))]
                         {
                             let mut perms = pre_meta.permissions();
@@ -6280,6 +8006,8 @@ fn download_and_apply_app_update_with_source_and_controls(
                             _lifecycle_guard: lifecycle_guard,
                             #[cfg(unix)]
                             pre_dev_ino,
+                            #[cfg(windows)]
+                            pre_win_file_id,
                             written,
                             actual_sha256,
                         })
@@ -6417,12 +8145,15 @@ fn download_and_apply_app_update_with_source_and_controls(
         (dir_fd, (fd_meta.dev(), fd_meta.ino()))
     };
 
-    let locked_published = match verify_published_file_identity(
+    #[allow(unused_mut)]
+    let mut locked_published = match verify_published_file_identity(
         &final_path,
         staged.written,
         &expected_sha256,
         #[cfg(unix)]
         staged.pre_dev_ino,
+        #[cfg(windows)]
+        staged.pre_win_file_id,
     ) {
         Ok(handle) => {
             #[cfg(unix)]
@@ -6441,11 +8172,7 @@ fn download_and_apply_app_update_with_source_and_controls(
         }
     };
 
-    let install_strategy = match current_host_os_tag() {
-        "macos" => "macos_installer".to_owned(),
-        "windows" => "windows_installer".to_owned(),
-        _ => "open_release_page".to_owned(),
-    };
+    let install_strategy = install_strategy_for_asset(current_host_os_tag(), &asset_name);
     let should_launch = request.launch_after_download.unwrap_or(true);
     let launched = if should_launch {
         check_user_cancelled(user_cancel_ref.map(Arc::as_ref))
@@ -6463,6 +8190,26 @@ fn download_and_apply_app_update_with_source_and_controls(
             None,
             None,
         );
+        #[cfg(target_os = "macos")]
+        let is_macos_tar = asset_name.to_ascii_lowercase().ends_with(".app.tar.gz");
+        #[cfg(target_os = "macos")]
+        let macos_staging_parent = if is_macos_tar {
+            Some(ensure_private_macos_staging_parent(app_data_dir)?)
+        } else {
+            None
+        };
+        // Release the verified read handle before spawning non-tar OS installers so Windows
+        // CreateProcessW / Defender AV scans never collide with an open file handle.
+        // For macOS .app.tar.gz, pass the verified handle straight into the extractor to avoid TOCTOU.
+        #[cfg(not(target_os = "macos"))]
+        drop(locked_published);
+        #[cfg(target_os = "macos")]
+        let mut macos_archive_handle = if is_macos_tar {
+            Some(locked_published)
+        } else {
+            drop(locked_published);
+            None
+        };
         let res = spawn_os_installer(
             &final_path,
             &asset_name,
@@ -6470,7 +8217,48 @@ fn download_and_apply_app_update_with_source_and_controls(
             &stage_dir_fd,
             #[cfg(unix)]
             stage_dev_ino,
+            #[cfg(target_os = "macos")]
+            macos_archive_handle.as_mut(),
+            #[cfg(target_os = "macos")]
+            macos_staging_parent.as_deref(),
         );
+        #[cfg(target_os = "macos")]
+        if let Err(ref err_msg) = res {
+            if err_msg.starts_with(crate::macos_self_update::ERR_MACOS_READONLY_BUNDLE)
+                && is_macos_tar
+            {
+                clear_verified_release_cache();
+                if allow_macos_dmg_fallback {
+                    drop(macos_archive_handle);
+                    drop(stage_dir_fd);
+                    drop(_updates_unlock_guard);
+                    drop(_flight_guard);
+                    let _fallback_guard = ForceMacosDmgFallbackGuard::acquire();
+                    let mut dmg_request = request.clone();
+                    dmg_request.asset_name = None;
+                    dmg_request.expected_sha256 = None;
+                    return download_and_apply_app_update_with_source_and_controls_inner(
+                        application,
+                        app_data_dir,
+                        current_version,
+                        &dmg_request,
+                        metadata_source,
+                        in_flight_flag,
+                        allow_test_loopback,
+                        allow_loopback_proxy_in_test,
+                        max_bytes,
+                        system_proxy_lookup,
+                        stall_timeout,
+                        attempt_id,
+                        user_cancelled,
+                        on_progress,
+                        false,
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        drop(macos_archive_handle);
         #[cfg(unix)]
         if res.is_ok() {
             let post_dir_meta = stage_dir_fd
@@ -6484,11 +8272,21 @@ fn download_and_apply_app_update_with_source_and_controls(
                 || (post_stage_path_meta.dev(), post_stage_path_meta.ino()) != stage_dev_ino
                 || (post_meta.dev(), post_meta.ino()) != staged.pre_dev_ino
             {
-                drop(locked_published);
                 return Err("UPDATE_POST_PUBLISH_MISMATCH: 启动期间安装包路径发生替换".to_owned());
             }
         }
-        drop(locked_published);
+        #[cfg(windows)]
+        if res.is_ok() {
+            let post_meta = fs::symlink_metadata(&final_path)
+                .map_err(|e| format!("启动后复核安装包属性失败: {e}"))?;
+            if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+                return Err("UPDATE_SYMLINK_REJECTED: 启动期间安装包路径变为非普通文件".to_owned());
+            }
+            let post_win_id = windows_file_identity_at_path(&final_path)?;
+            if post_win_id != staged.pre_win_file_id {
+                return Err("UPDATE_POST_PUBLISH_MISMATCH: 启动期间安装包路径发生替换".to_owned());
+            }
+        }
         res?
     } else {
         drop(locked_published);
@@ -6916,11 +8714,17 @@ mod tests {
             resolve_applicable_env_proxy_with_lookup("https", "api.github.com", 443, |_| None);
         assert_eq!(proxy_when_unset, EnvProxyDecision::Unset);
 
-        assert!(
-            validate_proxy_url_scheme_and_host("socks5h://127.0.0.1:1080")
-                .unwrap_err()
-                .contains("不支持的代理协议")
+        assert_eq!(
+            validate_proxy_url_scheme_and_host("socks5h://127.0.0.1:1080").unwrap(),
+            "socks5h://127.0.0.1:1080"
         );
+        assert_eq!(
+            validate_proxy_url_scheme_and_host("socks5://127.0.0.1:1080").unwrap(),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert!(validate_proxy_url_scheme_and_host("ftp://127.0.0.1:21")
+            .unwrap_err()
+            .contains("不支持的代理协议"));
     }
 
     #[test]
@@ -7675,12 +9479,16 @@ mod tests {
             let m = fs::symlink_metadata(&pub_file).unwrap();
             (m.dev(), m.ino())
         };
+        #[cfg(windows)]
+        let win_file_id = windows_file_identity(&File::open(&pub_file).unwrap()).unwrap();
         assert!(verify_published_file_identity(
             &pub_file,
             valid_dmg.len() as u64,
             &valid_sha,
             #[cfg(unix)]
             dev_ino,
+            #[cfg(windows)]
+            win_file_id,
         )
         .unwrap_err()
         .contains("UPDATE_POST_PUBLISH_MISMATCH"));
@@ -7703,6 +9511,8 @@ mod tests {
             &"f".repeat(64),
             #[cfg(unix)]
             dev_ino,
+            #[cfg(windows)]
+            win_file_id,
         )
         .unwrap_err()
         .contains("UPDATE_POST_PUBLISH_MISMATCH"));
@@ -7712,6 +9522,8 @@ mod tests {
             &valid_sha,
             #[cfg(unix)]
             dev_ino,
+            #[cfg(windows)]
+            win_file_id,
         )
         .expect("read-only verified published file passes");
         #[cfg(unix)]
@@ -7786,8 +9598,8 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             None
         );
 
-        // Even under proxy mode, if local DNS returns forbidden private IP, screen rejects it
-        let proxy_ssrf_err = screen_proxy_target_ips_with_resolver(
+        // Official allowlist loopback resolves as retryable DNS poisoning, while private LAN IPs remain terminal SSRF.
+        let poisoned_err = screen_proxy_target_ips_with_resolver(
             "github.com",
             443,
             Instant::now() + Duration::from_secs(5),
@@ -7800,7 +9612,22 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             },
         )
         .unwrap_err();
-        assert!(proxy_ssrf_err.contains("SSRF_FORBIDDEN_RESOLVED_IP"));
+        assert!(poisoned_err.contains(UPDATE_DNS_POISONED_OR_LOOPBACK_CODE));
+
+        let private_ssrf_err = screen_proxy_target_ips_with_resolver(
+            "github.com",
+            443,
+            Instant::now() + Duration::from_secs(5),
+            "UPDATE_CHECK_TIMEOUT",
+            |_, _| {
+                Ok(vec![SocketAddr::new(
+                    IpAddr::V4("10.0.0.1".parse().unwrap()),
+                    443,
+                )])
+            },
+        )
+        .unwrap_err();
+        assert!(private_ssrf_err.contains("SSRF_FORBIDDEN_RESOLVED_IP"));
 
         // On proxy-only networks where local DNS fails, screening still allows forwarding through validated proxy
         screen_proxy_target_ips_with_resolver(
@@ -8068,17 +9895,18 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             assert!(!isolated_data.join("updates").exists());
         }
 
-        // 7. OS proxy discovery ignores SOCKS-only setups and scopes cleanly by protocol + ProxyOverride
+        // 7. OS proxy discovery supports SOCKS5 fallback (normalized to socks5h://) and scopes cleanly by protocol + ProxyOverride
         let mac_socks_only =
             "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}";
         assert_eq!(
-            parse_macos_scutil_proxy_output(mac_socks_only, "https", "github.com", 443),
-            None
+            parse_macos_scutil_proxy_output(mac_socks_only, "https", "github.com", 443).as_deref(),
+            Some("socks5h://127.0.0.1:1080")
         );
         let win_socks_only = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ socks=127.0.0.1:1080\n";
         assert_eq!(
-            parse_windows_registry_proxy_output(win_socks_only, "https", "github.com", 443),
-            None
+            parse_windows_registry_proxy_output(win_socks_only, "https", "github.com", 443)
+                .as_deref(),
+            Some("socks5h://127.0.0.1:1080")
         );
         let win_http_only = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ http=127.0.0.1:8080\n    ProxyOverride REG_SZ <local>;api.*\n";
         assert_eq!(
@@ -8099,10 +9927,20 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             Some("http://127.0.0.1:8080")
         );
 
-        // 8. Unsupported SOCKS env proxy is skipped so valid fallback HTTP_PROXY remains reachable
+        // 8. SOCKS5 env proxy is supported (normalized to socks5h://), while unsupported schemes still fall back
+        let socks_env =
+            resolve_applicable_env_proxy_with_lookup("https", "api.github.com", 443, |k| match k {
+                "ALL_PROXY" => Some("socks5://127.0.0.1:1080".to_owned()),
+                "HTTP_PROXY" => Some("http://127.0.0.1:7890".to_owned()),
+                _ => None,
+            });
+        assert_eq!(
+            socks_env,
+            EnvProxyDecision::Use("socks5h://127.0.0.1:1080".to_owned())
+        );
         let fallback_http =
             resolve_applicable_env_proxy_with_lookup("https", "api.github.com", 443, |k| match k {
-                "ALL_PROXY" => Some("socks5h://127.0.0.1:1080".to_owned()),
+                "ALL_PROXY" => Some("socks4://127.0.0.1:1080".to_owned()),
                 "HTTP_PROXY" => Some("http://127.0.0.1:7890".to_owned()),
                 _ => None,
             });
@@ -8500,7 +10338,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         // 1. Metadata check in Direct mode fails direct connect -> retries once via System Proxy
         let (check_res, _) = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + METADATA_CHECK_TIMEOUT,
             true,
@@ -8517,7 +10355,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let install_res = download_and_apply_app_update_inner_with_resolver(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -8573,7 +10411,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .expect("save manual proxy mode");
         let manual_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -8594,7 +10432,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .expect("save direct proxy mode");
         let no_proxy_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &dead_meta_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -8638,7 +10476,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let sha_err = download_and_apply_app_update_inner_with_resolver(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -8838,7 +10676,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             format!("http://127.0.0.1:{bad_redir_port}/repos/hhanmj/EOStage/releases/latest");
         let redir_res = check_latest_release_from_url_inner(
             &app,
-            "0.1.3",
+            "0.1.4",
             &redir_url,
             Instant::now() + Duration::from_secs(3),
             true,
@@ -8907,7 +10745,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let disk_err = download_and_apply_app_update_inner_with_resolver(
             &app,
             &blocking_file,
-            "0.1.3",
+            "0.1.4",
             &AppUpdateInstallRequest {
                 version: "v0.2.0".to_owned(),
                 attempt_id: None,
@@ -9447,7 +11285,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -9637,7 +11475,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             "http://127.0.0.1:9/repos/hhanmj/EOStage/releases/latest",
             &in_flight,
@@ -9901,7 +11739,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -10000,7 +11838,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -10145,7 +11983,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -10293,7 +12131,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             let res = download_and_apply_app_update_inner_with_controls(
                 &app_1,
                 &out_dir_1,
-                "0.1.3",
+                "0.1.4",
                 &req_1,
                 &stall_meta_url,
                 &in_flight_1,
@@ -10361,7 +12199,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res_2 = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.3",
+            "0.1.4",
             &req_2,
             &ok_meta_url,
             &in_flight,
@@ -11120,7 +12958,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let addr = listener.local_addr().expect("cancel mock addr");
         let base = format!("http{}127.0.0.1:{}", "://", addr.port());
         let handle = std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..10 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -11145,7 +12983,10 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                         sums_body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                } else if path == "/gh/download/v0.2.0/latest-release.json" {
+                } else if path == "/gh/download/v0.2.0/release-manifest.v1.json"
+                    || path == "/gh/download/v0.2.0/release-manifest.v1.json.sig"
+                    || path == "/gh/download/v0.2.0/latest-release.json"
+                {
                     let resp =
                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
@@ -11329,6 +13170,1266 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             windows_nsis_installer_update_args(),
             &["/P", "/UPDATE", "/R"],
             "Windows NSIS in-app update must pass /P, /UPDATE, and /R so upgrade never halts on old uninstaller wizard"
+        );
+    }
+
+    #[test]
+    fn install_strategy_and_outcome_meta_handle_macos_app_tar_gz() {
+        assert_eq!(
+            install_strategy_for_asset("macos", "EOStage_0.1.4_aarch64.app.tar.gz"),
+            "macos_app_tar_gz"
+        );
+        assert_eq!(
+            install_strategy_for_asset("macos", "EOStage_0.1.4_aarch64.dmg"),
+            "macos_installer"
+        );
+        assert_eq!(
+            install_strategy_for_asset("windows", "EOStage_0.1.4_x64-setup.exe"),
+            "windows_installer"
+        );
+
+        let (should_exit, msg) = build_install_outcome_meta(
+            "macos_app_tar_gz",
+            true,
+            "EOStage_0.1.4_aarch64.app.tar.gz",
+        );
+        assert!(
+            should_exit,
+            "macOS atomic tar.gz swap must trigger exit for relaunch"
+        );
+        assert!(msg.contains("原地替换"));
+    }
+
+    #[test]
+    fn signed_manifest_asset_selection_supports_macos_tar_and_dmg_fallback() {
+        use crate::app_update_trust as trust;
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::collections::BTreeMap;
+
+        let seed = [0x5Au8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("valid test seed");
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes.copy_from_slice(kp.public_key().as_ref());
+        let keys = [trust::TrustedUpdateKey {
+            key_id: trust::KEY_ID_PRIMARY,
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            trust::PLATFORM_WINDOWS_X86_64_NSIS.to_owned(),
+            trust::ReleaseArtifactV1 {
+                filename: "EOStage_0.1.4_x64-setup.exe".to_owned(),
+                sha256: "a".repeat(64),
+                size: 1000,
+                install_kind: trust::INSTALL_KIND_WINDOWS_NSIS.to_owned(),
+            },
+        );
+        artifacts.insert(
+            trust::PLATFORM_DARWIN_AARCH64_APP_TAR.to_owned(),
+            trust::ReleaseArtifactV1 {
+                filename: "EOStage_0.1.4_aarch64.app.tar.gz".to_owned(),
+                sha256: "b".repeat(64),
+                size: 2000,
+                install_kind: trust::INSTALL_KIND_MACOS_APP_TAR_GZ.to_owned(),
+            },
+        );
+        artifacts.insert(
+            trust::PLATFORM_DARWIN_AARCH64_DMG.to_owned(),
+            trust::ReleaseArtifactV1 {
+                filename: "EOStage_0.1.4_aarch64.dmg".to_owned(),
+                sha256: "c".repeat(64),
+                size: 3000,
+                install_kind: trust::INSTALL_KIND_MACOS_DMG.to_owned(),
+            },
+        );
+        let manifest = trust::ReleaseManifestV1 {
+            schema_version: 1,
+            key_id: trust::KEY_ID_PRIMARY.to_owned(),
+            version: "0.1.4".to_owned(),
+            tag: "v0.1.4".to_owned(),
+            published_at: "2026-12-25T10:00:00Z".to_owned(),
+            min_supported_version: Some("0.1.0".to_owned()),
+            notes_summary_zh: None,
+            artifacts,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(kp.sign(&manifest_bytes));
+        let endpoints = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: String::new(),
+            github_download_base_url: "https://github.com/hhanmj/EOStage/releases/download"
+                .to_owned(),
+            gitcode_api_latest_url: String::new(),
+            gitcode_download_base_url: "https://gitcode.com/hhanmj/EOStage/releases/download"
+                .to_owned(),
+            github_api_latest_url: String::new(),
+        };
+
+        // macOS writable bundle -> selects .app.tar.gz with macos_app_tar_gz strategy.
+        let (mac_tar, pub_at) = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.4",
+            "macos",
+            "aarch64",
+            MacosBundleUpdateMode::AtomicTarGz,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect("verified macos tar manifest")
+        .expect("macos tar asset selected");
+        assert_eq!(mac_tar.asset_name, "EOStage_0.1.4_aarch64.app.tar.gz");
+        assert_eq!(mac_tar.install_strategy, "macos_app_tar_gz");
+        assert_eq!(mac_tar.sha256.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(mac_tar.size_bytes, Some(2000));
+        assert_eq!(pub_at.as_deref(), Some("2026-12-25T10:00:00Z"));
+
+        // macOS read-only/DMG/translocated bundle -> gracefully falls back to .dmg.
+        let (mac_dmg, _) = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.4",
+            "macos",
+            "aarch64",
+            MacosBundleUpdateMode::DmgFallback,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect("verified macos dmg fallback manifest")
+        .expect("macos dmg asset selected");
+        assert_eq!(mac_dmg.asset_name, "EOStage_0.1.4_aarch64.dmg");
+        assert_eq!(mac_dmg.install_strategy, "macos_installer");
+        assert_eq!(mac_dmg.sha256.as_deref(), Some("c".repeat(64).as_str()));
+
+        // Windows -> selects .exe with windows_installer strategy.
+        let (win_exe, _) = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.4",
+            "windows",
+            "x86_64",
+            MacosBundleUpdateMode::DmgFallback,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect("verified windows manifest")
+        .expect("windows asset selected");
+        assert_eq!(win_exe.asset_name, "EOStage_0.1.4_x64-setup.exe");
+        assert_eq!(win_exe.install_strategy, "windows_installer");
+
+        // Tag mismatch fails closed.
+        let tag_err = select_verified_manifest_asset(
+            &manifest_bytes,
+            &sig_b64,
+            "0.1.3",
+            "v0.1.5",
+            "macos",
+            "aarch64",
+            MacosBundleUpdateMode::AtomicTarGz,
+            Some(&endpoints),
+            None,
+            false,
+            false,
+            &keys,
+        )
+        .expect_err("tag mismatch must fail closed");
+        assert_eq!(tag_err.code, trust::ERR_UPDATE_MANIFEST_INVALID);
+
+        // Read-only bundle paths always resolve to DmgFallback.
+        let vol_bundle = Path::new("/Volumes").join("EOStage").join("EOStage.app");
+        assert_eq!(
+            detect_macos_bundle_update_mode(Some(&vol_bundle)),
+            MacosBundleUpdateMode::DmgFallback
+        );
+        assert_eq!(
+            detect_macos_bundle_update_mode(Some(Path::new(
+                "/private/var/folders/xx/yy/T/AppTranslocation/abc/d/EOStage.app"
+            ))),
+            MacosBundleUpdateMode::DmgFallback
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = TestTempDir::new("upd-macos-writable-mode");
+            let app = tmp.path().join("EOStage.app");
+            let macos_dir = app.join("Contents").join("MacOS");
+            fs::create_dir_all(&macos_dir).expect("create fake app dir");
+            fs::write(
+                app.join("Contents").join("Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.eostage.desktop</string>
+<key>CFBundleShortVersionString</key><string>0.1.3</string>
+<key>CFBundleExecutable</key><string>EOStage</string>
+</dict></plist>"#,
+            )
+            .expect("write plist");
+            assert_eq!(
+                detect_macos_bundle_update_mode(Some(&app)),
+                MacosBundleUpdateMode::AtomicTarGz
+            );
+        }
+    }
+
+    #[test]
+    fn tun_fake_ip_allows_ipv6_ula_and_ipv4_benchmark_while_blocking_private_ssrf() {
+        assert!(is_tun_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_tun_fake_ip("198.19.255.254".parse().unwrap()));
+        assert!(is_tun_fake_ip("::ffff:198.18.0.42".parse().unwrap()));
+        assert!(is_tun_fake_ip("fc00::1".parse().unwrap()));
+        assert!(is_tun_fake_ip("fd12:3456:789a::1".parse().unwrap()));
+
+        for forbidden in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.10",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = forbidden.parse().unwrap();
+            assert!(
+                !is_tun_fake_ip(ip),
+                "{forbidden} must not be treated as TUN fake IP"
+            );
+            assert!(is_forbidden_ip(ip), "{forbidden} must remain forbidden");
+        }
+    }
+
+    #[test]
+    fn direct_dns_poisoning_on_allowlist_is_retryable_while_private_ip_is_terminal_ssrf() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        for (host, ip_str) in [
+            ("github.com", "0.0.0.0"),
+            ("api.github.com", "127.0.0.1"),
+            ("gitcode.com", "::"),
+            ("objects.githubusercontent.com", "::1"),
+            ("file-cdn.gitcode.com", "::ffff:127.0.0.1"),
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            let err = resolve_host_with_deadline_using(
+                host,
+                443,
+                deadline,
+                "UPDATE_CHECK_TIMEOUT",
+                false,
+                move |_, p| Ok(vec![SocketAddr::new(ip, p)]),
+            )
+            .unwrap_err();
+            assert!(
+                err.is_retryable(),
+                "{host} -> {ip_str} must be RetryableTransport, got {err:?}"
+            );
+            assert!(err.message().contains(UPDATE_DNS_POISONED_OR_LOOPBACK_CODE));
+            assert_eq!(classify_mirror_switch_reason(&err), Some("dns_poisoned"));
+        }
+
+        let ula_addrs = resolve_host_with_deadline_using(
+            "github.com",
+            443,
+            deadline,
+            "UPDATE_CHECK_TIMEOUT",
+            false,
+            |_, p| Ok(vec![SocketAddr::new("fc00::1234".parse().unwrap(), p)]),
+        )
+        .expect("official host IPv6 ULA Fake-IP should be permitted");
+        assert_eq!(ula_addrs.unwrap().len(), 1);
+
+        let fake_ipv4_addrs = resolve_host_with_deadline_using(
+            "api.github.com",
+            443,
+            deadline,
+            "UPDATE_CHECK_TIMEOUT",
+            false,
+            |_, p| Ok(vec![SocketAddr::new("198.18.0.1".parse().unwrap(), p)]),
+        )
+        .expect("official host 198.18.0.0/15 Fake-IP should be permitted");
+        assert_eq!(fake_ipv4_addrs.unwrap().len(), 1);
+
+        for private_ip in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254"] {
+            let ip: IpAddr = private_ip.parse().unwrap();
+            let err = resolve_host_with_deadline_using(
+                "github.com",
+                443,
+                deadline,
+                "UPDATE_CHECK_TIMEOUT",
+                false,
+                move |_, p| Ok(vec![SocketAddr::new(ip, p)]),
+            )
+            .unwrap_err();
+            assert!(!err.is_retryable(), "{private_ip} must stay Terminal");
+            assert!(err.message().contains("SSRF_FORBIDDEN_RESOLVED_IP"));
+            assert_eq!(classify_mirror_switch_reason(&err), None);
+        }
+
+        for non_allowlist_ip in [
+            "127.0.0.1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "198.18.0.1",
+            "::ffff:198.18.0.42",
+        ] {
+            let ip: IpAddr = non_allowlist_ip.parse().unwrap();
+            let err = resolve_host_with_deadline_using(
+                "untrusted.example.com",
+                443,
+                deadline,
+                "UPDATE_CHECK_TIMEOUT",
+                false,
+                move |_, p| Ok(vec![SocketAddr::new(ip, p)]),
+            )
+            .unwrap_err();
+            assert!(
+                !err.is_retryable(),
+                "untrusted host -> {non_allowlist_ip} must stay Terminal"
+            );
+            assert!(
+                err.message().contains("SSRF_FORBIDDEN_RESOLVED_IP"),
+                "untrusted host -> {non_allowlist_ip} got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_channel_fails_closed_when_signed_manifest_sig_stripped_or_invalid() {
+        struct RequireSignedGuard(bool);
+        impl Drop for RequireSignedGuard {
+            fn drop(&mut self) {
+                REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.set(self.0));
+            }
+        }
+        let prev = REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.replace(true));
+        let _guard = RequireSignedGuard(prev);
+
+        let tmp = TestTempDir::new("upd-signed-fail-closed");
+        let app = test_application(tmp.path());
+        let valid_sha = "d".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.2.0", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Case 1: release-manifest.v1.json present, .sig stripped (404) -> MUST fail closed
+        // and MUST NOT fall back to unsigned SHA256SUMS.txt or Channel 2/3.
+        let (base_stripped, server_stripped) =
+            spawn_multi_route_http_server(6, move |path, base| {
+                if path == "/gh/latest" {
+                    (
+                        "302 Found".to_owned(),
+                        vec![(
+                            "Location".to_owned(),
+                            format!("{base}/hhanmj/EOStage/releases/tag/v0.2.0"),
+                        )],
+                        Vec::new(),
+                    )
+                } else if path == "/gh/download/v0.2.0/release-manifest.v1.json" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        b"{}".to_vec(),
+                    )
+                } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        sums_body.clone().into_bytes(),
+                    )
+                } else {
+                    ("404 Not Found".to_owned(), vec![], Vec::new())
+                }
+            });
+        let eps = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_stripped}/gh/latest"),
+            github_download_base_url: format!("{base_stripped}/gh/download"),
+            gitcode_api_latest_url: format!("{base_stripped}/gc/latest"),
+            gitcode_download_base_url: format!("{base_stripped}/gc/download"),
+            github_api_latest_url: format!("{base_stripped}/gh/api"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (res, rec) = check_latest_release_multi_channel(
+            &app,
+            "0.1.3",
+            &eps,
+            deadline,
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        assert!(
+            rec.is_none(),
+            "stripped .sig must never produce verified record"
+        );
+        assert_eq!(res.status, "offline_error");
+        assert!(
+            res.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_stripped.trim_start_matches("http://"));
+        let _ = server_stripped.join();
+
+        // Case 2: Both manifest and .sig present with invalid signature -> MUST fail closed.
+        let (base_bad, server_bad) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.2.0"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.2.0/release-manifest.v1.json" {
+                let body = r#"{"schema_version":1,"key_id":"eostage-release-2026-primary","version":"0.2.0","tag":"v0.2.0","published_at":"2026-12-25T10:00:00Z","artifacts":{}}"#;
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body.as_bytes().to_vec(),
+                )
+            } else if path == "/gh/download/v0.2.0/release-manifest.v1.json.sig" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    b"AAAA\n".to_vec(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps_bad = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_bad}/gh/latest"),
+            github_download_base_url: format!("{base_bad}/gh/download"),
+            gitcode_api_latest_url: format!("{base_bad}/gc/latest"),
+            gitcode_download_base_url: format!("{base_bad}/gc/download"),
+            github_api_latest_url: format!("{base_bad}/gh/api"),
+        };
+        let (res_bad, rec_bad) = check_latest_release_multi_channel(
+            &app,
+            "0.1.3",
+            &eps_bad,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        assert!(rec_bad.is_none());
+        assert_eq!(res_bad.status, "offline_error");
+        assert!(
+            res_bad.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res_bad.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_bad.trim_start_matches("http://"));
+        let _ = server_bad.join();
+    }
+
+    #[test]
+    fn unsigned_release_missing_both_manifest_and_sig_fails_closed_when_required() {
+        struct RequireSignedGuard(bool);
+        impl Drop for RequireSignedGuard {
+            fn drop(&mut self) {
+                REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.set(self.0));
+            }
+        }
+        let prev = REQUIRE_SIGNED_MANIFEST_IN_TEST.with(|flag| flag.replace(true));
+        let _guard = RequireSignedGuard(prev);
+
+        let tmp = TestTempDir::new("upd-unsigned-both-missing");
+        let app = test_application(tmp.path());
+        let valid_sha = "e".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.2.0", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Channel 1 serves valid SHA256SUMS.txt but returns 404 for both manifest & .sig.
+        let (base, server) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.2.0"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.2.0/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_body.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base}/gh/latest"),
+            github_download_base_url: format!("{base}/gh/download"),
+            gitcode_api_latest_url: format!("{base}/gc/latest"),
+            gitcode_download_base_url: format!("{base}/gc/download"),
+            github_api_latest_url: format!("{base}/gh/api"),
+        };
+        let (res, rec) = check_latest_release_multi_channel(
+            &app,
+            "0.1.3",
+            &eps,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+        );
+        assert!(
+            rec.is_none(),
+            "unsigned release must never produce verified record"
+        );
+        assert_eq!(res.status, "offline_error");
+        assert!(
+            res.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn inactive_trust_keys_fall_back_to_sha256sums_for_v015_signed_and_unsigned_releases() {
+        let tmp = TestTempDir::new("upd-inactive-keys-v015-fallback");
+        let app = test_application(tmp.path());
+        let valid_sha = "a".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.1.5", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+        let latest_json = serde_json::json!({
+            "schema_version": 1,
+            "version": "0.1.5",
+            "tag_name": "v0.1.5",
+            "published_at": "2026-12-30T10:00:00Z",
+            "assets": {
+                "windows_x64": {
+                    "name": "EOStage_0.1.5_x64-setup.exe",
+                    "size": 123456,
+                    "sha256": valid_sha,
+                },
+                "macos_aarch64": {
+                    "name": "EOStage_0.1.5_aarch64.dmg",
+                    "size": 123456,
+                    "sha256": valid_sha,
+                },
+            }
+        })
+        .to_string();
+
+        // Case 1: v0.1.5 publishes release-manifest.v1.json + .sig signed by a future key
+        // alongside SHA256SUMS.txt + latest-release.json. With inactive TRUSTED_ED25519_KEYS,
+        // v0.1.4 skips Ed25519 verification and discovers v0.1.5 cleanly via SHA-256.
+        let sums_1 = sums_body.clone();
+        let latest_1 = latest_json.clone();
+        let (base_signed, server_signed) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.1.5/release-manifest.v1.json" {
+                let body = r#"{"schema_version":1,"key_id":"future-2027-key","version":"0.1.5","tag":"v0.1.5","published_at":"2026-12-30T10:00:00Z","artifacts":{}}"#;
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body.as_bytes().to_vec(),
+                )
+            } else if path == "/gh/download/v0.1.5/release-manifest.v1.json.sig" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    b"FUTURE_SIG\n".to_vec(),
+                )
+            } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_1.clone().into_bytes(),
+                )
+            } else if path == "/gh/download/v0.1.5/latest-release.json" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    latest_1.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps_signed = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_signed}/gh/latest"),
+            github_download_base_url: format!("{base_signed}/gh/download"),
+            gitcode_api_latest_url: format!("{base_signed}/gc/latest"),
+            gitcode_download_base_url: format!("{base_signed}/gc/download"),
+            github_api_latest_url: format!("{base_signed}/gh/api"),
+        };
+        let (res_signed, rec_signed) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_signed,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        );
+        assert_eq!(res_signed.status, "update_available", "{res_signed:?}");
+        assert!(res_signed.has_update);
+        assert_eq!(res_signed.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            res_signed.installer_sha256.as_deref(),
+            Some(valid_sha.as_str())
+        );
+        assert!(rec_signed.is_some());
+        let _ = std::net::TcpStream::connect(base_signed.trim_start_matches("http://"));
+        let _ = server_signed.join();
+
+        // Case 2: v0.1.5 has NO signed manifest (only SHA256SUMS.txt + latest-release.json).
+        let sums_2 = sums_body.clone();
+        let latest_2 = latest_json.clone();
+        let (base_unsigned, server_unsigned) =
+            spawn_multi_route_http_server(6, move |path, base| {
+                if path == "/gh/latest" {
+                    (
+                        "302 Found".to_owned(),
+                        vec![(
+                            "Location".to_owned(),
+                            format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                        )],
+                        Vec::new(),
+                    )
+                } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        sums_2.clone().into_bytes(),
+                    )
+                } else if path == "/gh/download/v0.1.5/latest-release.json" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        latest_2.clone().into_bytes(),
+                    )
+                } else {
+                    ("404 Not Found".to_owned(), vec![], Vec::new())
+                }
+            });
+        let eps_unsigned = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_unsigned}/gh/latest"),
+            github_download_base_url: format!("{base_unsigned}/gh/download"),
+            gitcode_api_latest_url: format!("{base_unsigned}/gc/latest"),
+            gitcode_download_base_url: format!("{base_unsigned}/gc/download"),
+            github_api_latest_url: format!("{base_unsigned}/gh/api"),
+        };
+        let (res_unsigned, rec_unsigned) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_unsigned,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        );
+        assert_eq!(res_unsigned.status, "update_available", "{res_unsigned:?}");
+        assert!(res_unsigned.has_update);
+        assert_eq!(res_unsigned.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            res_unsigned.installer_sha256.as_deref(),
+            Some(valid_sha.as_str())
+        );
+        assert!(rec_unsigned.is_some());
+        let _ = std::net::TcpStream::connect(base_unsigned.trim_start_matches("http://"));
+        let _ = server_unsigned.join();
+
+        // Case 3: Channel 2/3 JSON endpoint with future-signed assets listed alongside
+        // SHA256SUMS.txt also falls back cleanly when no active trust key is embedded.
+        let sums_3 = sums_body;
+        let asset_name_3 = asset_name;
+        let (base_json, server_json) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/api" {
+                let body = serde_json::json!({
+                    "tag_name": "v0.1.5",
+                    "draft": false,
+                    "prerelease": false,
+                    "html_url": format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                    "assets": [
+                        {
+                            "name": "release-manifest.v1.json",
+                            "browser_download_url": format!("{base}/dl/release-manifest.v1.json")
+                        },
+                        {
+                            "name": "release-manifest.v1.json.sig",
+                            "browser_download_url": format!("{base}/dl/release-manifest.v1.json.sig")
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                        },
+                        {
+                            "name": asset_name_3,
+                            "browser_download_url": format!("{base}/dl/{asset_name_3}")
+                        }
+                    ]
+                })
+                .to_string();
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body.into_bytes(),
+                )
+            } else if path == "/dl/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_3.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let (res_json, rec_json) = check_latest_release_json_endpoint_with_keys(
+            &app,
+            "0.1.4",
+            &format!("{base_json}/gh/api"),
+            None,
+            false,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            crate::app_update_trust::TRUSTED_ED25519_KEYS,
+        );
+        assert_eq!(res_json.status, "update_available", "{res_json:?}");
+        assert!(res_json.has_update);
+        assert_eq!(res_json.latest_version.as_deref(), Some("v0.1.5"));
+        assert_eq!(
+            res_json.installer_sha256.as_deref(),
+            Some(valid_sha.as_str())
+        );
+        assert!(rec_json.is_some());
+        let _ = std::net::TcpStream::connect(base_json.trim_start_matches("http://"));
+        let _ = server_json.join();
+    }
+
+    #[test]
+    fn active_trust_key_strictly_enforces_fail_closed_without_test_flag() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse kp");
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes.copy_from_slice(kp.public_key().as_ref());
+        let active_keys = [crate::app_update_trust::TrustedUpdateKey {
+            key_id: "eostage-release-2026-primary",
+            public_key_bytes: pub_bytes,
+            active: true,
+        }];
+
+        let tmp = TestTempDir::new("upd-active-key-fail-closed");
+        let app = test_application(tmp.path());
+        let valid_sha = "b".repeat(64);
+        let asset_name =
+            expected_official_asset_name("v0.1.5", current_host_os_tag(), std::env::consts::ARCH)
+                .expect("asset name");
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Case 1: missing manifest + .sig -> MUST fail closed with UPDATE_SIGNATURE_INVALID.
+        let sums_missing = sums_body.clone();
+        let (base_missing, server_missing) = spawn_multi_route_http_server(6, move |path, base| {
+            if path == "/gh/latest" {
+                (
+                    "302 Found".to_owned(),
+                    vec![(
+                        "Location".to_owned(),
+                        format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                    )],
+                    Vec::new(),
+                )
+            } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                (
+                    "200 OK".to_owned(),
+                    vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    sums_missing.clone().into_bytes(),
+                )
+            } else {
+                ("404 Not Found".to_owned(), vec![], Vec::new())
+            }
+        });
+        let eps_missing = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_missing}/gh/latest"),
+            github_download_base_url: format!("{base_missing}/gh/download"),
+            gitcode_api_latest_url: format!("{base_missing}/gc/latest"),
+            gitcode_download_base_url: format!("{base_missing}/gc/download"),
+            github_api_latest_url: format!("{base_missing}/gh/api"),
+        };
+        let (res_missing, rec_missing) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_missing,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            &active_keys,
+        );
+        assert!(rec_missing.is_none());
+        assert_eq!(res_missing.status, "offline_error");
+        assert!(
+            res_missing.message_zh.contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res_missing.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_missing.trim_start_matches("http://"));
+        let _ = server_missing.join();
+
+        // Case 2: manifest signed by an untrusted key_id -> MUST fail closed.
+        let other_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("other keygen");
+        let other_kp = Ed25519KeyPair::from_pkcs8(other_pkcs8.as_ref()).expect("other kp");
+        let untrusted_manifest = r#"{"schema_version":1,"key_id":"untrusted-key","version":"0.1.5","tag":"v0.1.5","published_at":"2026-12-30T10:00:00Z","artifacts":{}}"#;
+        let untrusted_sig = base64::engine::general_purpose::STANDARD
+            .encode(other_kp.sign(untrusted_manifest.as_bytes()).as_ref());
+        let (base_untrusted, server_untrusted) =
+            spawn_multi_route_http_server(6, move |path, base| {
+                if path == "/gh/latest" {
+                    (
+                        "302 Found".to_owned(),
+                        vec![(
+                            "Location".to_owned(),
+                            format!("{base}/hhanmj/EOStage/releases/tag/v0.1.5"),
+                        )],
+                        Vec::new(),
+                    )
+                } else if path == "/gh/download/v0.1.5/release-manifest.v1.json" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        untrusted_manifest.as_bytes().to_vec(),
+                    )
+                } else if path == "/gh/download/v0.1.5/release-manifest.v1.json.sig" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        format!("{untrusted_sig}\n").into_bytes(),
+                    )
+                } else if path == "/gh/download/v0.1.5/SHA256SUMS.txt" {
+                    (
+                        "200 OK".to_owned(),
+                        vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                        sums_body.clone().into_bytes(),
+                    )
+                } else {
+                    ("404 Not Found".to_owned(), vec![], Vec::new())
+                }
+            });
+        let eps_untrusted = ReleaseDiscoveryEndpoints {
+            github_web_latest_url: format!("{base_untrusted}/gh/latest"),
+            github_download_base_url: format!("{base_untrusted}/gh/download"),
+            gitcode_api_latest_url: format!("{base_untrusted}/gc/latest"),
+            gitcode_download_base_url: format!("{base_untrusted}/gc/download"),
+            github_api_latest_url: format!("{base_untrusted}/gh/api"),
+        };
+        let (res_untrusted, rec_untrusted) = check_latest_release_multi_channel_with_keys(
+            &app,
+            "0.1.4",
+            &eps_untrusted,
+            Instant::now() + Duration::from_secs(10),
+            true,
+            false,
+            &SystemProxyLookup::Fixed(None),
+            None,
+            &active_keys,
+        );
+        assert!(rec_untrusted.is_none());
+        assert_eq!(res_untrusted.status, "offline_error");
+        assert!(
+            res_untrusted
+                .message_zh
+                .contains("UPDATE_SIGNATURE_INVALID"),
+            "expected UPDATE_SIGNATURE_INVALID, got: {}",
+            res_untrusted.message_zh
+        );
+        let _ = std::net::TcpStream::connect(base_untrusted.trim_start_matches("http://"));
+        let _ = server_untrusted.join();
+    }
+
+    #[test]
+    fn proxy_mode_skips_local_dns_prescreening_and_supports_socks5_normalization() {
+        assert_eq!(
+            validate_proxy_url_scheme_and_host("socks5://127.0.0.1:1080").unwrap(),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert_eq!(
+            validate_proxy_url_scheme_and_host("socks5://user:pass@127.0.0.1:1080").unwrap(),
+            "socks5h://user:pass@127.0.0.1:1080"
+        );
+        assert!(validate_proxy_url_scheme_and_host("socks5://127.0.0.1")
+            .unwrap_err()
+            .contains(UPDATE_PROXY_INVALID_CODE));
+
+        let win_both = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ https=127.0.0.1:7890;socks=127.0.0.1:1080\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_both, "https", "github.com", 443).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        let win_socks_fallback = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ http=127.0.0.1:8080;socks=127.0.0.1:1080\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_socks_fallback, "https", "github.com", 443)
+                .as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        // Invalid https= entries must fall through to valid socks= instead of returning garbage.
+        let win_invalid_scheme_fallback = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ https=ftp://127.0.0.1:21;socks=127.0.0.1:1080\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(
+                win_invalid_scheme_fallback,
+                "https",
+                "github.com",
+                443
+            )
+            .as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        let win_invalid_space_fallback = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ https=http://bad host;socks=127.0.0.1:1080\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(
+                win_invalid_space_fallback,
+                "https",
+                "github.com",
+                443
+            )
+            .as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        let win_invalid_single = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ bad host\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_invalid_single, "https", "github.com", 443),
+            None
+        );
+        let win_invalid_socks_only = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ https=127.0.0.1:0;socks=127.0.0.1\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_invalid_socks_only, "https", "github.com", 443),
+            None
+        );
+
+        let mac_both = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}";
+        assert_eq!(
+            parse_macos_scutil_proxy_output(mac_both, "https", "github.com", 443).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        let mac_ipv6_socks =
+            "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : ::1\n  SOCKSPort : 1080\n}";
+        assert_eq!(
+            parse_macos_scutil_proxy_output(mac_ipv6_socks, "https", "github.com", 443).as_deref(),
+            Some("socks5h://[::1]:1080")
+        );
+        let mac_ipv6_https =
+            "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 2001:db8::1\n  HTTPSPort : 7890\n}";
+        assert_eq!(
+            parse_macos_scutil_proxy_output(mac_ipv6_https, "https", "github.com", 443).as_deref(),
+            Some("http://[2001:db8::1]:7890")
+        );
+        // Malformed scutil host strings must be rejected and fall back cleanly.
+        for bad_host in [
+            "user:pass@127.0.0.1",
+            "127.0.0.1/evil",
+            "127.0.0.1?q=1",
+            "127.0.0.1#frag",
+            "bad host",
+            "127.0.0.1\x07",
+        ] {
+            let mac_bad = format!(
+                "<dictionary> {{\n  HTTPSEnable : 1\n  HTTPSProxy : {bad_host}\n  HTTPSPort : 7890\n  SOCKSEnable : 1\n  SOCKSProxy : ::1\n  SOCKSPort : 1080\n}}"
+            );
+            assert_eq!(
+                parse_macos_scutil_proxy_output(&mac_bad, "https", "github.com", 443).as_deref(),
+                Some("socks5h://[::1]:1080"),
+                "bad host {bad_host:?} should be rejected and fall back to socks"
+            );
+        }
+
+        let tmp = TestTempDir::new("upd-proxy-skip-dns");
+        let app = test_application(tmp.path());
+        let hop = ParsedValidatedUrl {
+            canonical_url: "https://github.com/hhanmj/EOStage/releases/latest".to_owned(),
+            scheme: "https".to_owned(),
+            host: "github.com".to_owned(),
+            port: 443,
+            is_loopback: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = build_pinned_client_for_hop_with_resolver(
+            &app,
+            &hop,
+            deadline,
+            deadline,
+            "UPDATE_CHECK_TIMEOUT",
+            HopRouteMode::ForceSystemProxy,
+            false,
+            &SystemProxyLookup::Fixed(Some("socks5://127.0.0.1:1080".to_owned())),
+        );
+        assert!(
+            client.is_ok(),
+            "SOCKS5 proxy client should build without local DNS: {client:?}"
+        );
+    }
+
+    #[test]
+    fn windows_installer_spawn_retries_on_sharing_violation_and_access_denied() {
+        let mut attempts = 0usize;
+        let mut delays = Vec::new();
+        let res = spawn_windows_detached_with_retry(
+            |_| {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(std::io::Error::from_raw_os_error(
+                        WIN_ERROR_SHARING_VIOLATION,
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |d| delays.push(d.as_millis() as u64),
+        );
+        assert!(res.is_ok());
+        assert_eq!(delays, vec![150, 300, 600]);
+
+        let mut exhausted_delays = Vec::new();
+        let err = spawn_windows_detached_with_retry(
+            |_| {
+                Err(std::io::Error::from_raw_os_error(
+                    WIN_ERROR_SHARING_VIOLATION,
+                ))
+            },
+            |d| exhausted_delays.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert_eq!(exhausted_delays, vec![150, 300, 600, 1000, 1500]);
+        assert!(err.contains(UPDATE_INSTALLER_LOCKED_BY_AV_CODE));
+
+        let mut denied_delays = Vec::new();
+        let err_denied = spawn_windows_detached_with_retry(
+            |_| Err(std::io::Error::from_raw_os_error(WIN_ERROR_ACCESS_DENIED)),
+            |d| denied_delays.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert_eq!(denied_delays, vec![150, 300, 600, 1000, 1500]);
+        assert!(err_denied.contains(UPDATE_INSTALLER_LOCKED_BY_AV_CODE));
+
+        let mut no_delays = Vec::new();
+        let err_other = spawn_windows_detached_with_retry(
+            |_| Err(std::io::Error::from_raw_os_error(2)),
+            |d| no_delays.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert!(no_delays.is_empty());
+        assert!(!err_other.contains(UPDATE_INSTALLER_LOCKED_BY_AV_CODE));
+    }
+
+    #[test]
+    fn structured_update_error_classifies_codes_and_sanitizes_paths_and_credentials() {
+        let raw = "UPDATE_PROXY_UNREACHABLE: failed via socks5h://alice:s3cr3t@127.0.0.1:1080 while writing C:\\Users\\alice\\AppData\\Local\\EOStage\\updates\\setup.exe and /Users/alice/Library/Caches/eostage.dmg for github.com";
+        let structured = classify_update_error_to_structured(raw, Some("manual"));
+        assert_eq!(structured.code, UPDATE_PROXY_UNREACHABLE_CODE);
+        assert_eq!(structured.stage, "connect");
+        assert_eq!(structured.mirror.as_deref(), Some("github"));
+        assert_eq!(structured.proxy_mode.as_deref(), Some("manual"));
+        assert!(!structured.technical_detail.contains("alice:s3cr3t"));
+        assert!(!structured.technical_detail.contains("s3cr3t"));
+        assert!(!structured.technical_detail.contains("C:\\Users"));
+        assert!(!structured.technical_detail.contains("/Users/alice"));
+        assert!(structured
+            .technical_detail
+            .contains("socks5h://<redacted>@127.0.0.1:1080"));
+        assert!(structured.technical_detail.contains("<local-path>"));
+
+        let cases = [
+            (
+                "UPDATE_DNS_POISONED_OR_LOOPBACK: github.com -> 0.0.0.0",
+                UPDATE_DNS_POISONED_OR_LOOPBACK_CODE,
+                "connect",
+            ),
+            (
+                "UPDATE_PROXY_INVALID: 不支持的代理协议: ftp",
+                UPDATE_PROXY_INVALID_CODE,
+                "connect",
+            ),
+            (
+                "rustls TLS handshake failed",
+                UPDATE_TLS_HANDSHAKE_FAILED_CODE,
+                "connect",
+            ),
+            (
+                "UPDATE_SHA256_MISMATCH: expected != actual",
+                UPDATE_SHA256_MISMATCH_CODE,
+                "verify",
+            ),
+            (
+                "UPDATE_INSTALLER_LOCKED_BY_AV: os_error=Some(32)",
+                UPDATE_INSTALLER_LOCKED_BY_AV_CODE,
+                "install",
+            ),
+            (
+                "写入临时安装包失败: No space left on device (os error 28)",
+                UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
+                "download",
+            ),
+            // Explicit UPDATE_* / SSRF_* codes must take precedence over fuzzy tls/ssl substrings.
+            (
+                "UPDATE_SHA256_MISMATCH: checksum mismatch on https://example.com/ssl-bundle.exe",
+                UPDATE_SHA256_MISMATCH_CODE,
+                "verify",
+            ),
+            (
+                "UPDATE_DOWNLOAD_HTTP_ERROR: HTTP 502 from tls-gateway",
+                "UPDATE_DOWNLOAD_HTTP_ERROR",
+                "download",
+            ),
+            (
+                "UPDATE_DOWNLOAD_TIMEOUT: ssl mirror stalled",
+                "UPDATE_DOWNLOAD_TIMEOUT",
+                "download",
+            ),
+            (
+                "UPDATE_INSTALLER_LOCKED_BY_AV: C:\\ssl\\setup.exe locked (os_error=Some(32))",
+                UPDATE_INSTALLER_LOCKED_BY_AV_CODE,
+                "install",
+            ),
+            (
+                "UPDATE_DISK_SPACE_INSUFFICIENT: failed writing certificate store",
+                UPDATE_DISK_SPACE_INSUFFICIENT_CODE,
+                "download",
+            ),
+            (
+                "SSRF_FORBIDDEN_RESOLVED_IP: blocked internal tls host 10.0.0.1",
+                "SSRF_FORBIDDEN_RESOLVED_IP",
+                "connect",
+            ),
+        ];
+        for (msg, expected_code, expected_stage) in cases {
+            let s = classify_update_error_to_structured(msg, Some("auto"));
+            assert_eq!(s.code, expected_code, "for {msg}");
+            assert_eq!(s.stage, expected_stage, "for {msg}");
+        }
+
+        // Paths with spaces (macOS Application Support, Windows multi-word user, Program Files (x86), quoted, UNC, extra Unix roots)
+        let path_raw = concat!(
+            "open /Users/alice/Library/Application Support/org.eostage.desktop/updates/EOStage.dmg ",
+            "and C:\\Users\\alice Example\\AppData\\Local\\EOStage\\updates\\EOStage Setup.exe ",
+            "and C:\\Program Files (x86)\\EOStage\\setup.exe ",
+            "and \"C:\\Program Files (x86)\\EOStage\\quoted.exe\" ",
+            "and file=\\\\fileserver\\Team Share\\EOStage\\setup.exe ",
+            "and /root/.cache/eostage/a.dmg /etc/ssl/certs/ca.pem /usr/local/bin/eostage ",
+            "for github.com"
+        );
+        let path_san = sanitize_update_technical_detail(path_raw);
+        for leaked in [
+            "alice",
+            "Application Support",
+            "alice Example",
+            "Example",
+            "Program Files",
+            "x86",
+            "Team Share",
+            "fileserver",
+            "/root/",
+            "/etc/",
+            "/usr/",
+            "EOStage.dmg",
+            "Setup.exe",
+            "quoted.exe",
+        ] {
+            assert!(
+                !path_san.contains(leaked),
+                "path sanitizer leaked {leaked:?} in: {path_san}"
+            );
+        }
+        assert!(path_san.contains("for github.com"), "got: {path_san}");
+
+        // Schemeless proxy credentials (including IPv6), presigned CDN URL query params, bare sensitive kv, and auth tokens
+        let secret_raw = concat!(
+            "proxy=bob:s3cr3tP@ss@127.0.0.1:1080 ipv6=carol:pw@[::1]:1080 ",
+            "url (https://objects.githubusercontent.com/dl/EOStage.exe?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIASECRET&X-Amz-Security-Token=st0k&token=t123&sig=s456&signature=sig789) ",
+            "bare token=baretok123&access_token=acctok&jwt=eyJ.abc.def&key=mykey123 ",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload ",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz ",
+            "ghp_1234567890abcdef glpat-secretTokenValue basic authentication failed"
+        );
+        let secret_san = sanitize_update_technical_detail(secret_raw);
+        for leaked in [
+            "bob:s3cr3tP@ss",
+            "s3cr3tP@ss",
+            "carol:pw",
+            "deadbeef",
+            "AKIASECRET",
+            "st0k",
+            "t123",
+            "s456",
+            "sig789",
+            "baretok123",
+            "acctok",
+            "eyJ.abc.def",
+            "mykey123",
+            "eyJhbGciOiJIUzI1NiJ9.payload",
+            "dXNlcjpwYXNz",
+            "ghp_1234567890abcdef",
+            "glpat-secretTokenValue",
+        ] {
+            assert!(
+                !secret_san.contains(leaked),
+                "secret sanitizer leaked {leaked:?} in: {secret_san}"
+            );
+        }
+        assert!(
+            secret_san.contains("<redacted>@127.0.0.1:1080"),
+            "got: {secret_san}"
+        );
+        assert!(
+            secret_san.contains("<redacted>@[::1]:1080"),
+            "got: {secret_san}"
+        );
+        assert!(
+            secret_san.contains("Bearer <redacted>"),
+            "got: {secret_san}"
+        );
+        assert!(secret_san.contains("Basic <redacted>"), "got: {secret_san}");
+        assert!(
+            secret_san.contains("basic authentication failed"),
+            "prose should not be over-redacted: {secret_san}"
         );
     }
 }

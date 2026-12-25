@@ -161,6 +161,11 @@ fn source_authority(
         &anchor.record_sha256,
         &anchor.canonical_json,
     )?;
+    crate::core_restore::validate_nisar_science_anchor_canonical_v2(
+        &anchor.lineage_key_sha256,
+        &anchor.record_sha256,
+        &anchor.canonical_json,
+    )?;
     let value: Value = serde_json::from_str(&anchor.canonical_json).map_err(StoreError::Corrupt)?;
     if value.get("pending_transition") != Some(&Value::Null)
         || value

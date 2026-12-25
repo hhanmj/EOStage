@@ -31,9 +31,8 @@ import type {
   StreamGoalManifestItem,
   StreamItem,
   StreamPlanCardItem,
-  StreamProgressCardItem,
 } from "@/shell/api/agentStreamLogic";
-import { projectPlanStepStatus } from "@/shell/api/agentConversationLogic";
+import { projectPlanStepStatuses } from "@/shell/api/agentConversationLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
   renderToolSemanticGlyph,
@@ -84,19 +83,28 @@ export function deriveTurnTaskProgress(
         "run_id" in it && Boolean(it.run_id)
     )?.run_id ?? `turn-${lastUserIdx}`;
 
-  const hasTerminalEvent = slice.some(
-    (it) => it.kind === "conclusion" || it.kind === "error"
+  const hasConclusion = slice.some((it) => it.kind === "conclusion");
+  const hasFailureOrCancel = slice.some(
+    (it) => it.kind === "error" || it.kind === "stop_all"
   );
   const isTurnSettled =
-    hasTerminalEvent && (!activeRunId || activeRunId !== turnRunId);
+    (hasConclusion || hasFailureOrCancel) &&
+    (!activeRunId || activeRunId !== turnRunId);
+  const isTurnCleanlyCompleted =
+    hasConclusion &&
+    !hasFailureOrCancel &&
+    (!activeRunId || activeRunId !== turnRunId);
 
   let latestGoal: StreamGoalManifestItem | null = null;
   let latestPlan: StreamPlanCardItem | null = null;
-  let latestProgress: StreamProgressCardItem | null = null;
-  for (const it of slice) {
+  let latestPlanIdx = -1;
+  for (let i = 0; i < slice.length; i++) {
+    const it = slice[i];
     if (it.kind === "goal_manifest") latestGoal = it;
-    if (it.kind === "plan_card") latestPlan = it;
-    if (it.kind === "progress_card") latestProgress = it;
+    if (it.kind === "plan_card") {
+      latestPlan = it;
+      latestPlanIdx = i;
+    }
   }
 
   if (latestGoal && latestGoal.items.length >= 2) {
@@ -135,21 +143,29 @@ export function deriveTurnTaskProgress(
   }
 
   if (latestPlan && latestPlan.steps.length >= 2) {
-    const progressMatches =
-      latestProgress && latestProgress.plan_id === latestPlan.plan_id
-        ? latestProgress
-        : null;
+    const planTail = slice.slice(latestPlanIdx + 1);
+    const projectedStatuses = projectPlanStepStatuses(
+      latestPlan.steps,
+      latestPlan.plan_id,
+      planTail,
+      { cleanTurnCompleted: isTurnCleanlyCompleted }
+    );
+
     const steps: DerivedTaskProgressStep[] = latestPlan.steps.map((st, idx) => {
-      const projected = projectPlanStepStatus(
-        st.status,
-        progressMatches?.status ?? (isTurnSettled ? "completed" : null),
-        progressMatches?.code ?? null
-      );
+      const projected = projectedStatuses[idx] ?? "pending";
       let status: TaskProgressStepStatus = "pending";
-      if (projected === "done") status = "done";
-      else if (projected === "running") status = "running";
-      else if (projected === "failed" || projected === "expired") status = "failed";
-      else if (isTurnSettled) status = "done";
+      if (projected === "done" || projected === "approved") status = "done";
+      else if (projected === "running") {
+        status = hasFailureOrCancel ? "failed" : "running";
+      } else if (
+        projected === "failed" ||
+        projected === "expired" ||
+        projected === "rejected" ||
+        projected === "cancelled" ||
+        projected === "interrupted"
+      ) {
+        status = "failed";
+      }
 
       return {
         id: `${latestPlan!.plan_id}-${idx}`,
@@ -193,6 +209,9 @@ export interface AgentTaskProgressCardProps {
   classifiedItems: readonly StreamItem[];
   activeRunId?: string | null;
   compactWhenSplit?: boolean;
+  layoutSlot?: "inline" | "top-bar";
+  /** 当聊天流内已直接渲染 AgentPlanCard 时隐藏冗余的顶部「执行计划」重复胶囊（仍保留 goal_manifest 多阶段清单） */
+  hideWhenPlanCardInline?: boolean;
   className?: string;
 }
 
@@ -200,6 +219,8 @@ export function AgentTaskProgressCard({
   classifiedItems,
   activeRunId,
   compactWhenSplit = false,
+  layoutSlot = "inline",
+  hideWhenPlanCardInline = false,
   className,
 }: AgentTaskProgressCardProps) {
   const progress = useMemo(
@@ -270,7 +291,12 @@ export function AgentTaskProgressCard({
     }
   }, [progress]);
 
-  const isVisible = Boolean(progress && dismissedTurnKey !== progress.turnKey);
+  const isSuppressedPlanDuplicate = Boolean(
+    hideWhenPlanCardInline && progress && progress.turnKey.startsWith("plan:")
+  );
+  const isVisible = Boolean(
+    progress && !isSuppressedPlanDuplicate && dismissedTurnKey !== progress.turnKey
+  );
   const isExpanded = Boolean(
     progress &&
       (userExpandedOverride?.turnKey === progress.turnKey
@@ -278,12 +304,9 @@ export function AgentTaskProgressCard({
         : !compactWhenSplit && autoCollapsedTurnKey !== progress.turnKey)
   );
 
-  // `isClosingAnim` 仅在真实浏览器动画收缩期间短暂保持卡片内容挂载以平滑弹回胶囊；jsdom 或 reduced-motion 下立即同步切换
-  const [isClosingAnim, setIsClosingAnim] = useState(false);
   const outerRef = useRef<HTMLElement | null>(null);
   const cardBodyRef = useRef<HTMLDivElement | null>(null);
   const pillBodyRef = useRef<HTMLDivElement | null>(null);
-  const pillOverlayRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const settleTimerRef = useRef<number | null>(null);
   const prevExpandedRef = useRef<boolean>(isExpanded);
@@ -328,7 +351,7 @@ export function AgentTaskProgressCard({
   const clearSpringStyles = useCallback(() => {
     const outer = outerRef.current;
     const cardBody = cardBodyRef.current;
-    const pillOverlay = pillOverlayRef.current;
+    const pillBody = pillBodyRef.current;
     if (outer) {
       outer.style.width = "";
       outer.style.height = "";
@@ -336,8 +359,8 @@ export function AgentTaskProgressCard({
       outer.style.overflow = "";
       outer.style.transform = "";
     }
-    if (pillOverlay) {
-      pillOverlay.style.opacity = "0";
+    if (pillBody) {
+      pillBody.style.opacity = "";
     }
     if (cardBody) {
       cardBody.style.opacity = "";
@@ -354,22 +377,16 @@ export function AgentTaskProgressCard({
   useLayoutEffect(() => {
     if (!isVisible) {
       stopRaf();
-      setIsClosingAnim(false);
+      clearSpringStyles();
       prevExpandedRef.current = isExpanded;
       return;
     }
 
     const outer = outerRef.current;
-    const measureEl =
-      pillBodyRef.current && pillBodyRef.current.offsetWidth > 0
-        ? pillBodyRef.current
-        : pillOverlayRef.current && pillOverlayRef.current.offsetWidth > 0
-          ? pillOverlayRef.current
-          : null;
-    if (measureEl) {
+    if (pillBodyRef.current && pillBodyRef.current.offsetWidth > 0) {
       lastPillSizeRef.current = {
-        w: measureEl.offsetWidth + 2,
-        h: measureEl.offsetHeight + 2,
+        w: pillBodyRef.current.offsetWidth + 2,
+        h: pillBodyRef.current.offsetHeight + 2,
       };
     }
 
@@ -377,208 +394,76 @@ export function AgentTaskProgressCard({
     prevExpandedRef.current = isExpanded;
     if (wasExpanded === isExpanded) return;
 
-    if (!canAnimateSpringInBrowser(outer)) {
-      stopRaf();
-      clearSpringStyles();
-      setIsClosingAnim(false);
+    // 每次状态切换前先清理上一轮残留内联样式，杜绝胶囊/卡片在 WKWebView 下停留在 opacity:0 或错误尺寸的空白框
+    stopRaf();
+    clearSpringStyles();
+
+    if (!canAnimateSpringInBrowser(outer) || !isExpanded) {
       return;
     }
 
-    if (isExpanded) {
-      // Pill -> Expanded Card 新版弹簧展开（双层叠化 + 外层 stagger 不覆盖已完成行的初始灰态）
-      setIsClosingAnim(false);
-      const cardBody = cardBodyRef.current;
-      const targetH = cardBody && cardBody.offsetHeight > 0 ? cardBody.offsetHeight + 2 : 148;
-      const startW = lastPillSizeRef.current.w;
-      const startH = lastPillSizeRef.current.h;
+    // 仅在展开方向做轻量弹簧位姿与行级级联淡入（收起方向立即还原为完整可见胶囊，零空白框闪烁）
+    const cardBody = cardBodyRef.current;
+    const targetH = cardBody && cardBody.offsetHeight > 0 ? cardBody.offsetHeight + 2 : 148;
+    const startW = lastPillSizeRef.current.w;
+    const startH = lastPillSizeRef.current.h;
 
-      snapSpring(widthSpringRef.current, startW);
-      snapSpring(heightSpringRef.current, startH);
-      snapSpring(radiusSpringRef.current, 20);
-      snapSpring(contentFadeRef.current, 0);
-
-      tuneSpring(widthSpringRef.current, SPRING_PRESETS.dockOpenWidth.k, SPRING_PRESETS.dockOpenWidth.c, false);
-      tuneSpring(heightSpringRef.current, SPRING_PRESETS.dockOpenHeight.k, SPRING_PRESETS.dockOpenHeight.c, false);
-      tuneSpring(radiusSpringRef.current, SPRING_PRESETS.selectOpen.k, SPRING_PRESETS.selectOpen.c, false);
-      tuneSpring(contentFadeRef.current, SPRING_PRESETS.fade.k, SPRING_PRESETS.fade.c, false);
-
-      widthSpringRef.current.t = EXPANDED_CARD_W;
-      heightSpringRef.current.t = targetH;
-      radiusSpringRef.current.t = 14;
-      contentFadeRef.current.t = 1;
-
-      const rowEls = cardBody
-        ? Array.from(cardBody.querySelectorAll<HTMLElement>("[data-spring-item]"))
-        : [];
-      itemSpringsRef.current = rowEls.map(() =>
-        createSpring(0, SPRING_PRESETS.fade.k, SPRING_PRESETS.fade.c)
-      );
-      rowEls.forEach((el) => {
-        el.style.opacity = "0";
-        el.style.transform = "translate3d(0, 6px, 0)";
-      });
-
-      if (pillOverlayRef.current) {
-        pillOverlayRef.current.style.opacity = "1";
-      }
-      if (cardBody) {
-        cardBody.style.opacity = "0";
-      }
-      if (outer) {
-        outer.style.width = `${startW}px`;
-        outer.style.height = `${startH}px`;
-        outer.style.borderRadius = "20px";
-        outer.style.overflow = "hidden";
-        outer.style.transformOrigin = "top right";
-      }
-
-      stopRaf();
-      let last = performance.now();
-      let elapsedSec = 0;
-      const tickOpen = (now: number) => {
-        const dt = Math.min((now - last) / 1000, 1 / 30);
-        last = now;
-        elapsedSec += dt;
-
-        const liveCardH =
-          cardBodyRef.current && cardBodyRef.current.offsetHeight > 0
-            ? cardBodyRef.current.offsetHeight + 2
-            : targetH;
-        heightSpringRef.current.t = liveCardH;
-
-        stepSpringSubdivided(widthSpringRef.current, dt);
-        stepSpringSubdivided(heightSpringRef.current, dt);
-        stepSpringSubdivided(radiusSpringRef.current, dt);
-        stepSpringSubdivided(contentFadeRef.current, dt);
-
-        const w = clamp(widthSpringRef.current.x, startW * 0.92, EXPANDED_CARD_W + 10);
-        const h = clamp(heightSpringRef.current.x, startH * 0.92, liveCardH + 8);
-        const r = clamp(radiusSpringRef.current.x, 12, 24);
-        const op = clamp(contentFadeRef.current.x, 0, 1);
-        const pillOp = clamp(1 - op * 2.6, 0, 1);
-        const cardOp = clamp((op - 0.08) / 0.92, 0, 1);
-
-        if (outerRef.current) {
-          outerRef.current.style.width = `${w.toFixed(2)}px`;
-          outerRef.current.style.height = `${h.toFixed(2)}px`;
-          outerRef.current.style.borderRadius = `${r.toFixed(2)}px`;
-        }
-        if (pillOverlayRef.current) {
-          pillOverlayRef.current.style.opacity = `${pillOp.toFixed(3)}`;
-        }
-        if (cardBodyRef.current) {
-          cardBodyRef.current.style.opacity = `${cardOp.toFixed(3)}`;
-        }
-
-        let allRowsSettled = true;
-        rowEls.forEach((el, idx) => {
-          const sp = itemSpringsRef.current[idx];
-          if (!sp) return;
-          if (elapsedSec * 1000 >= idx * SPRING_PRESETS.staggerMs) {
-            sp.t = 1;
-            stepSpringSubdivided(sp, dt);
-          }
-          const rp = clamp(sp.x, 0, 1);
-          el.style.opacity = `${rp.toFixed(3)}`;
-          el.style.transform = `translate3d(0, ${((1 - rp) * 6).toFixed(2)}px, 0)`;
-          if (!settleIfClose(sp, 0.01, 0.06) || sp.t < 1) {
-            allRowsSettled = false;
-          }
-        });
-
-        const settled =
-          settleIfClose(widthSpringRef.current, 0.35, 1.2) &&
-          settleIfClose(heightSpringRef.current, 0.35, 1.2) &&
-          settleIfClose(radiusSpringRef.current, 0.2, 0.8) &&
-          settleIfClose(contentFadeRef.current, 0.015, 0.08) &&
-          allRowsSettled;
-
-        if (settled) {
-          stopRaf();
-          clearSpringStyles();
-          return;
-        }
-        rafRef.current = window.requestAnimationFrame(tickOpen);
-      };
-      rafRef.current = window.requestAnimationFrame(tickOpen);
-      if (settleTimerRef.current === null && typeof window !== "undefined") {
-        settleTimerRef.current = window.setTimeout(() => {
-          settleTimerRef.current = null;
-          stopRaf();
-          clearSpringStyles();
-        }, 380);
-      }
-      return;
-    }
-
-    // Expanded Card -> Pill 临界过阻尼无回弹收拢（k=440, c=44, ζ≈1.05，双层精准叠化零跳变）
-    const startH = outer && outer.offsetHeight > 0 ? outer.offsetHeight : 148;
-    const exactPillW =
-      pillOverlayRef.current && pillOverlayRef.current.offsetWidth > 0
-        ? pillOverlayRef.current.offsetWidth + 2
-        : lastPillSizeRef.current.w;
-    const exactPillH =
-      pillOverlayRef.current && pillOverlayRef.current.offsetHeight > 0
-        ? pillOverlayRef.current.offsetHeight + 2
-        : lastPillSizeRef.current.h;
-    lastPillSizeRef.current = { w: exactPillW, h: exactPillH };
-
-    setIsClosingAnim(true);
-    snapSpring(widthSpringRef.current, EXPANDED_CARD_W);
+    snapSpring(widthSpringRef.current, startW);
     snapSpring(heightSpringRef.current, startH);
-    snapSpring(radiusSpringRef.current, 14);
-    snapSpring(contentFadeRef.current, 1);
+    snapSpring(radiusSpringRef.current, 20);
+    snapSpring(contentFadeRef.current, 0.35);
 
-    tuneSpring(widthSpringRef.current, SPRING_PRESETS.pillCollapse.k, SPRING_PRESETS.pillCollapse.c, false);
-    tuneSpring(heightSpringRef.current, SPRING_PRESETS.pillCollapse.k, SPRING_PRESETS.pillCollapse.c, false);
-    tuneSpring(radiusSpringRef.current, SPRING_PRESETS.pillCollapse.k, SPRING_PRESETS.pillCollapse.c, false);
-    tuneSpring(contentFadeRef.current, SPRING_PRESETS.pillCollapse.k, SPRING_PRESETS.pillCollapse.c, false);
+    tuneSpring(widthSpringRef.current, SPRING_PRESETS.dockOpenWidth.k, SPRING_PRESETS.dockOpenWidth.c, false);
+    tuneSpring(heightSpringRef.current, SPRING_PRESETS.dockOpenHeight.k, SPRING_PRESETS.dockOpenHeight.c, false);
+    tuneSpring(radiusSpringRef.current, SPRING_PRESETS.selectOpen.k, SPRING_PRESETS.selectOpen.c, false);
+    tuneSpring(contentFadeRef.current, SPRING_PRESETS.fade.k, SPRING_PRESETS.fade.c, false);
 
-    widthSpringRef.current.t = exactPillW;
-    heightSpringRef.current.t = exactPillH;
-    radiusSpringRef.current.t = 20;
-    contentFadeRef.current.t = 0;
+    widthSpringRef.current.t = EXPANDED_CARD_W;
+    heightSpringRef.current.t = targetH;
+    radiusSpringRef.current.t = 14;
+    contentFadeRef.current.t = 1;
 
-    if (pillOverlayRef.current) {
-      pillOverlayRef.current.style.opacity = "0";
-    }
+    const rowEls = cardBody
+      ? Array.from(cardBody.querySelectorAll<HTMLElement>("[data-spring-item]"))
+      : [];
+    itemSpringsRef.current = rowEls.map(() =>
+      createSpring(0, SPRING_PRESETS.fade.k, SPRING_PRESETS.fade.c)
+    );
+    rowEls.forEach((el) => {
+      el.style.opacity = "0";
+      el.style.transform = "translate3d(0, 6px, 0)";
+    });
+
     if (outer) {
-      outer.style.width = `${EXPANDED_CARD_W}px`;
+      outer.style.width = `${startW}px`;
       outer.style.height = `${startH}px`;
-      outer.style.borderRadius = "14px";
+      outer.style.borderRadius = "20px";
       outer.style.overflow = "hidden";
       outer.style.transformOrigin = "top right";
     }
 
-    stopRaf();
     let last = performance.now();
-    const tickClose = (now: number) => {
+    let elapsedSec = 0;
+    const tickOpen = (now: number) => {
       const dt = Math.min((now - last) / 1000, 1 / 30);
       last = now;
+      elapsedSec += dt;
 
-      const livePillW =
-        pillOverlayRef.current && pillOverlayRef.current.offsetWidth > 0
-          ? pillOverlayRef.current.offsetWidth + 2
-          : exactPillW;
-      const livePillH =
-        pillOverlayRef.current && pillOverlayRef.current.offsetHeight > 0
-          ? pillOverlayRef.current.offsetHeight + 2
-          : exactPillH;
-      widthSpringRef.current.t = livePillW;
-      heightSpringRef.current.t = livePillH;
+      const liveCardH =
+        cardBodyRef.current && cardBodyRef.current.offsetHeight > 0
+          ? cardBodyRef.current.offsetHeight + 2
+          : targetH;
+      heightSpringRef.current.t = liveCardH;
 
       stepSpringSubdivided(widthSpringRef.current, dt);
       stepSpringSubdivided(heightSpringRef.current, dt);
       stepSpringSubdivided(radiusSpringRef.current, dt);
       stepSpringSubdivided(contentFadeRef.current, dt);
 
-      const w = widthSpringRef.current.x;
-      const h = heightSpringRef.current.x;
+      const w = clamp(widthSpringRef.current.x, startW * 0.92, EXPANDED_CARD_W + 10);
+      const h = clamp(heightSpringRef.current.x, startH * 0.92, liveCardH + 8);
       const r = clamp(radiusSpringRef.current.x, 12, 24);
-      const op = clamp(contentFadeRef.current.x, 0, 1);
-      const pClose = 1 - op;
-      const cardOp = clamp(1 - pClose * 2.2, 0, 1);
-      const pillOp = clamp((pClose - 0.22) / 0.78, 0, 1);
+      const op = clamp(contentFadeRef.current.x, 0.35, 1);
 
       if (outerRef.current) {
         outerRef.current.style.width = `${w.toFixed(2)}px`;
@@ -586,37 +471,55 @@ export function AgentTaskProgressCard({
         outerRef.current.style.borderRadius = `${r.toFixed(2)}px`;
       }
       if (cardBodyRef.current) {
-        cardBodyRef.current.style.opacity = `${cardOp.toFixed(3)}`;
-      }
-      if (pillOverlayRef.current) {
-        pillOverlayRef.current.style.opacity = `${pillOp.toFixed(3)}`;
+        cardBodyRef.current.style.opacity = `${op.toFixed(3)}`;
       }
 
-      const done =
+      let allRowsSettled = true;
+      rowEls.forEach((el, idx) => {
+        const sp = itemSpringsRef.current[idx];
+        if (!sp) return;
+        if (elapsedSec * 1000 >= idx * SPRING_PRESETS.staggerMs) {
+          sp.t = 1;
+          stepSpringSubdivided(sp, dt);
+        }
+        const rp = clamp(sp.x, 0, 1);
+        el.style.opacity = `${rp.toFixed(3)}`;
+        el.style.transform = `translate3d(0, ${((1 - rp) * 6).toFixed(2)}px, 0)`;
+        if (!settleIfClose(sp, 0.01, 0.06) || sp.t < 1) {
+          allRowsSettled = false;
+        }
+      });
+
+      const settled =
         settleIfClose(widthSpringRef.current, 0.35, 1.2) &&
         settleIfClose(heightSpringRef.current, 0.35, 1.2) &&
-        settleIfClose(contentFadeRef.current, 0.015, 0.08);
+        settleIfClose(radiusSpringRef.current, 0.2, 0.8) &&
+        settleIfClose(contentFadeRef.current, 0.015, 0.08) &&
+        allRowsSettled;
 
-      if (done) {
+      if (settled) {
         stopRaf();
         clearSpringStyles();
-        setIsClosingAnim(false);
         return;
       }
-      rafRef.current = window.requestAnimationFrame(tickClose);
+      rafRef.current = window.requestAnimationFrame(tickOpen);
     };
-    rafRef.current = window.requestAnimationFrame(tickClose);
+    rafRef.current = window.requestAnimationFrame(tickOpen);
     if (settleTimerRef.current === null && typeof window !== "undefined") {
       settleTimerRef.current = window.setTimeout(() => {
         settleTimerRef.current = null;
         stopRaf();
         clearSpringStyles();
-        setIsClosingAnim(false);
       }, 380);
     }
   }, [clearSpringStyles, isExpanded, isVisible, stopRaf]);
 
-  if (!progress || !isVisible) {
+  if (
+    !progress ||
+    !isVisible ||
+    progress.steps.length === 0 ||
+    progress.totalCount <= 0
+  ) {
     return null;
   }
 
@@ -632,12 +535,12 @@ export function AgentTaskProgressCard({
     });
   };
 
-  const renderCardView = isExpanded || isClosingAnim;
+  const renderCardView = isExpanded;
   const cardTitle = progress.title?.trim() || "任务进度";
   const allStepsDone =
     progress.totalCount > 0 && progress.doneCount === progress.totalCount;
   const pillSummaryText =
-    progress.isTurnSettled && allStepsDone
+    allStepsDone && !progress.hasRunning && !progress.hasFailed
       ? `已完成 ${progress.doneCount}/${progress.totalCount} 步`
       : `${cardTitle} ${progress.doneCount}/${progress.totalCount}`;
 
@@ -664,7 +567,7 @@ export function AgentTaskProgressCard({
           data-testid={isGhost ? undefined : "agent-task-pill-icon-done"}
           viewBox="0 0 16 16"
           fill="none"
-          className="h-3.5 w-3.5 shrink-0 text-sp-status-success"
+          className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
         >
           <path
             d="M3.5 8.5L6.5 11.5L12.5 4.5"
@@ -684,24 +587,27 @@ export function AgentTaskProgressCard({
     );
   };
 
-  return (
+  const cardElement = (
     <aside
       ref={outerRef}
       data-testid={isExpanded ? "agent-task-progress-card" : "agent-task-progress-pill"}
       data-spring-card="true"
       aria-label="本轮任务进度清单"
       className={cn(
-        "relative border border-sp-line bg-sp-surface/95 text-xs text-sp-text backdrop-blur-xs dark:bg-sp-card/95",
-        renderCardView
-          ? "w-[268px] rounded-[14px] sp-solid-glass-popover"
-          : "inline-flex items-center rounded-full sp-solid-glass-card",
+        "border border-sp-line bg-sp-surface text-xs text-sp-text dark:bg-sp-card",
+        layoutSlot === "top-bar" && renderCardView
+          ? "absolute top-1.5 right-5 z-30 w-[268px] rounded-[14px] sp-solid-glass-popover"
+          : renderCardView
+            ? "relative w-[268px] rounded-[14px] sp-solid-glass-popover"
+            : "relative inline-flex items-center rounded-full sp-solid-glass-card",
         className
       )}
     >
       {!renderCardView ? (
         <div
+          key="collapsed-pill"
           ref={pillBodyRef}
-          className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap"
+          className="relative z-10 inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap"
         >
           <button
             type="button"
@@ -723,24 +629,11 @@ export function AgentTaskProgressCard({
           </button>
         </div>
       ) : (
-        <>
-          {/* 幽灵胶囊叠化层：既提供精准无误差的胶囊目标宽高，也在展开/收拢时平滑交叉叠化，杜绝收起回弹与跳变 */}
-          <div
-            ref={pillOverlayRef}
-            aria-hidden="true"
-            className="pointer-events-none absolute top-0 right-0 inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap opacity-0"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              {renderCollapsedPillIcon(true)}
-              <span className="font-medium tabular-nums">{pillSummaryText}</span>
-              <ChevronDown className="h-3 w-3 text-sp-text-muted" />
-            </span>
-            <span className="flex h-5 w-5 items-center justify-center">
-              <X className="h-3 w-3 text-sp-text-muted" />
-            </span>
-          </div>
-
-          <div ref={cardBodyRef} className="ml-auto w-[266px] p-2.5">
+        <div
+          key="expanded-card"
+          ref={cardBodyRef}
+          className="relative z-10 w-[266px] p-2.5"
+        >
             {/* Header */}
             <div className="flex items-center justify-between gap-2 pb-1.5">
               <button
@@ -802,7 +695,7 @@ export function AgentTaskProgressCard({
               style={{ width: `${pct}%` }}
               className={cn(
                 "h-full rounded-full transition-[width] duration-300",
-                progress.hasFailed ? "bg-sp-status-warning" : "bg-sp-status-success"
+                progress.hasFailed ? "bg-sp-status-warning" : "bg-emerald-600 dark:bg-emerald-400"
               )}
             />
           </div>
@@ -830,7 +723,7 @@ export function AgentTaskProgressCard({
                         <svg
                           viewBox="0 0 16 16"
                           fill="none"
-                          className="h-3.5 w-3.5 text-sp-status-success"
+                          className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
                         >
                           <path
                             d="M3.5 8.5L6.5 11.5L12.5 4.5"
@@ -874,9 +767,21 @@ export function AgentTaskProgressCard({
               );
             })}
           </div>
-          </div>
-        </>
+        </div>
       )}
     </aside>
   );
+
+  if (layoutSlot === "top-bar") {
+    return (
+      <div
+        data-testid="agent-task-progress-topbar"
+        className="relative z-20 flex min-h-[38px] shrink-0 items-center justify-end border-b border-sp-line/60 bg-sp-surface px-5 py-1.5"
+      >
+        {cardElement}
+      </div>
+    );
+  }
+
+  return cardElement;
 }

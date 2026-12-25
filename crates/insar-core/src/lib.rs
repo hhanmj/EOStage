@@ -2,8 +2,10 @@ mod asf;
 mod burst_assets;
 mod cache;
 mod catalog_identity;
+pub mod control_plane_overlay;
 mod coordinate;
 mod dataset_presentation;
+pub mod ed25519_trust;
 mod error;
 mod frozen_task_graph;
 #[rustfmt::skip]
@@ -45,7 +47,11 @@ pub use coordinate::{
     MIN_COORDINATE_PRECISION_M,
 };
 pub use dataset_presentation::{project_dataset_presentation, DatasetPresentation};
-pub use error::{sanitize_external_error_message, validate_debug_context, SENSITIVE_CONTEXT_KEYS};
+pub use error::{
+    sanitize_external_error_message, validate_debug_context, CredentialPresenceReport,
+    CredentialSource, DiagnosticContractError, ErrorDiagnosticContext, ServiceHealth,
+    UpstreamOutageReport, MAX_BANNER_SUMMARY_CHARS, SENSITIVE_CONTEXT_KEYS,
+};
 pub use frozen_task_graph::{
     validate_frozen_task_snapshot_v3, validate_frozen_task_snapshot_v3_graph,
     FrozenTaskSnapshotV3CompanionCoverageSubject, FrozenTaskSnapshotV3GraphError,
@@ -61,12 +67,12 @@ pub use longitude_envelope::{
     WrappedAoiEnvelope, MAX_PROJECTED_RENDER_LONGITUDE,
 };
 pub use network_policy::{
-    all_follow_global_source_overrides, default_source_overrides, dns_name_matches,
-    normalize_dns_name, resolve_channel_proxy, resolve_global_proxy,
-    resolve_legacy_or_v2_network_mode_and_overrides, resolve_overseas_boundary_proxy,
-    ChannelProxyPolicies, GlobalProxyMode, ManualProxy, NetworkProxySettingsView,
-    NetworkSourceChannel, ParsedNetworkProxyFile, ProviderNetworkPolicy, ProxyPolicy,
-    ResolvedProxyPolicy, SourceProxyOverride,
+    all_follow_global_source_overrides, default_source_overrides, detect_network_scene_preset,
+    dns_name_matches, normalize_dns_name, preset_mode_and_overrides, resolve_ai_model_proxy,
+    resolve_channel_proxy, resolve_global_proxy, resolve_legacy_or_v2_network_mode_and_overrides,
+    resolve_overseas_boundary_proxy, ChannelProxyPolicies, GlobalProxyMode, ManualProxy,
+    NetworkProxySettingsView, NetworkScenePreset, NetworkSourceChannel, ParsedNetworkProxyFile,
+    ProviderNetworkPolicy, ProxyPolicy, ResolvedProxyPolicy, SourceProxyOverride,
 };
 pub use nisar_multiframe::*;
 pub use nisar_subset::*;
@@ -95,10 +101,13 @@ pub use query::{
 pub use registry::ProviderRegistry;
 pub use resource_registry::*;
 pub use sar_cache::{
-    catalog_query_superset_contains, catalog_search_cache_key, decide_sar_search_cache,
-    filter_catalog_batch_for_subset, filter_sar_batch_for_subset,
-    filter_sar_batch_for_subset_with_limit, is_complete_catalog_superset, is_complete_sar_superset,
-    sar_query_superset_contains, sar_search_cache_key, SarSearchCacheDecision,
+    active_control_plane_overlay_revision, catalog_query_superset_contains,
+    catalog_search_cache_key, catalog_search_cache_key_with_overlay_revision,
+    decide_sar_search_cache, filter_catalog_batch_for_subset, filter_sar_batch_for_subset,
+    filter_sar_batch_for_subset_with_limit, is_complete_catalog_superset,
+    is_complete_catalog_superset_with_overlay_revision, is_complete_sar_superset,
+    sar_query_superset_contains, sar_search_cache_key, set_active_control_plane_overlay_revision,
+    SarSearchCacheDecision,
 };
 pub use sar_capabilities::{
     asf_catalog_archive_window, asf_catalog_capabilities, AsfCatalogArchiveWindow,

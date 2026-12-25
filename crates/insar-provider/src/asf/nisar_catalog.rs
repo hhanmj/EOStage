@@ -1,7 +1,21 @@
 //! Live NASA ASF CMR multi-product catalog & UMM-G metadata mappers for
 //! NASA ARIA S1-GUNW and NASA-ISRO NISAR L-band / S-band science products.
 
+use std::sync::{Arc, OnceLock, RwLock};
+
+use insar_core::control_plane_overlay::{
+    LocalizedText, NisarOverlayAvailability, NisarOverlayBand, NisarOverlayProductType,
+    NisarOverlayTier, NisarProductOverlayEntry, OverlayOperation,
+};
 use serde_json::{json, Value};
+
+use crate::catalog::{
+    NISAR_COLLECTION_VERSION, NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_PROFILE_ID,
+    NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_RESOLVER_POLICY_ID,
+    NISAR_VALIDATED_COLLECTION_VERSION, NISAR_VALIDATED_LOGICAL_DATASET,
+    NISAR_VALIDATED_NATIVE_COLLECTION_ID, NISAR_VALIDATED_PROFILE_ID,
+    NISAR_VALIDATED_QUALITY_STATUS,
+};
 
 /// Empty-state explanation when NASA CMR returns zero ARIA S1-GUNW granules.
 pub const ARIA_S1_GUNW_EMPTY_REASON_ZH: &str =
@@ -146,10 +160,443 @@ pub struct NisarProductCatalogEntry {
     pub notes: &'static str,
 }
 
+/// Owned runtime catalog record enabling zero-restart hot-updates from a
+/// verified control-plane overlay while preserving the compiled baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NisarProductCatalogRecord {
+    pub band: NisarBand,
+    pub product_type: NisarProductType,
+    pub science_level: String,
+    pub tier: NisarReleaseTier,
+    pub short_name: String,
+    pub collection_concept_id: Option<String>,
+    pub availability: NisarProductAvailability,
+    pub provider_endpoint: String,
+    pub supports_client_subset_v2: bool,
+    pub crid: Option<String>,
+    pub product_specification_version: Option<String>,
+    pub profile_id: Option<String>,
+    pub temporal_start: Option<String>,
+    pub temporal_end: Option<String>,
+    pub deprecation_notice: Option<LocalizedText>,
+    pub notes: String,
+}
+
+impl From<&NisarProductCatalogEntry> for NisarProductCatalogRecord {
+    fn from(entry: &NisarProductCatalogEntry) -> Self {
+        Self {
+            band: entry.band,
+            product_type: entry.product_type,
+            science_level: entry.science_level.to_owned(),
+            tier: entry.tier,
+            short_name: entry.short_name.to_owned(),
+            collection_concept_id: entry.collection_concept_id.map(str::to_owned),
+            availability: entry.availability,
+            provider_endpoint: entry.provider_endpoint.to_owned(),
+            supports_client_subset_v2: entry.supports_client_subset_v2,
+            crid: None,
+            product_specification_version: None,
+            profile_id: None,
+            temporal_start: None,
+            temporal_end: None,
+            deprecation_notice: None,
+            notes: entry.notes.to_owned(),
+        }
+    }
+}
+
+fn embedded_catalog_records() -> Vec<NisarProductCatalogRecord> {
+    NISAR_MULTI_PRODUCT_CATALOG
+        .iter()
+        .map(NisarProductCatalogRecord::from)
+        .collect()
+}
+
+fn active_catalog_slot() -> &'static RwLock<Arc<Vec<NisarProductCatalogRecord>>> {
+    static ACTIVE: OnceLock<RwLock<Arc<Vec<NisarProductCatalogRecord>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(Arc::new(embedded_catalog_records())))
+}
+
+fn test_baseline_slot() -> &'static RwLock<Option<Arc<Vec<NisarProductCatalogRecord>>>> {
+    static TEST_BASE: OnceLock<RwLock<Option<Arc<Vec<NisarProductCatalogRecord>>>>> =
+        OnceLock::new();
+    TEST_BASE.get_or_init(|| RwLock::new(None))
+}
+
+fn current_base_records() -> Vec<NisarProductCatalogRecord> {
+    if let Ok(guard) = test_baseline_slot().read() {
+        if let Some(base) = guard.as_ref() {
+            return (**base).clone();
+        }
+    }
+    embedded_catalog_records()
+}
+
+/// Resolved runtime route/profile descriptor for an overlay-registered NISAR
+/// L-band RSLC collection so Manual Workbench (`Dispatcher` / `AsfCatalogClient`)
+/// and Agent (`nisar_catalog`) share one live source of truth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveNisarOverlayRouteSpec {
+    pub profile_id: String,
+    pub logical_dataset: String,
+    pub provider_id: String,
+    pub native_collection_id: String,
+    pub short_name: String,
+    pub quality_status: String,
+    pub collection_version: String,
+    pub resolver_policy_id: String,
+    pub supports_client_subset_v2: bool,
+    pub crid: Option<String>,
+    pub product_specification_version: Option<String>,
+}
+
+fn build_active_nisar_rslc_spec(
+    record: &NisarProductCatalogRecord,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    if record.band != NisarBand::L
+        || record.product_type != NisarProductType::Rslc
+        || matches!(
+            record.availability,
+            NisarProductAvailability::PendingAgencyRelease
+                | NisarProductAvailability::ProtectedBhoonidhiPortal
+        )
+    {
+        return None;
+    }
+    let native_collection_id = record.collection_concept_id.as_deref()?;
+    let (default_profile, quality_status, collection_version) = match record.tier {
+        NisarReleaseTier::Validated => (
+            NISAR_VALIDATED_PROFILE_ID,
+            NISAR_VALIDATED_QUALITY_STATUS,
+            NISAR_VALIDATED_COLLECTION_VERSION,
+        ),
+        NisarReleaseTier::Provisional => (
+            NISAR_PROFILE_ID,
+            NISAR_QUALITY_STATUS,
+            NISAR_COLLECTION_VERSION,
+        ),
+        NisarReleaseTier::AgencyStandard => return None,
+    };
+    Some(ActiveNisarOverlayRouteSpec {
+        profile_id: record
+            .profile_id
+            .clone()
+            .unwrap_or_else(|| default_profile.to_owned()),
+        logical_dataset: derived_nisar_rslc_logical_dataset(record),
+        provider_id: NISAR_PROVIDER_ID.to_owned(),
+        native_collection_id: native_collection_id.to_owned(),
+        short_name: record.short_name.clone(),
+        quality_status: quality_status.to_owned(),
+        collection_version: collection_version.to_owned(),
+        resolver_policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
+        supports_client_subset_v2: record.supports_client_subset_v2,
+        crid: record.crid.clone(),
+        product_specification_version: record.product_specification_version.clone(),
+    })
+}
+
+/// Return `true` when any active (compiled or overlay-registered) NISAR L-band
+/// RSLC catalog record resolves to `profile_id` after applying the same tier
+/// defaulting rules as [`build_active_nisar_rslc_spec`].
+pub fn has_active_nisar_rslc_profile(profile_id: &str) -> bool {
+    let active = nisar_product_catalog_active();
+    active.iter().any(|entry| {
+        build_active_nisar_rslc_spec(entry).is_some_and(|spec| spec.profile_id == profile_id)
+    })
+}
+
+/// Resolve an active overlay-registered NISAR L-band RSLC route for Manual
+/// Workbench typed catalogue search and dispatcher registration.
+pub fn resolve_active_nisar_rslc_route(
+    logical_dataset: &str,
+    provider_id: &str,
+    native_collection_id: &str,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    if provider_id != NISAR_PROVIDER_ID {
+        return None;
+    }
+    let active = nisar_product_catalog_active();
+    active.iter().find_map(|entry| {
+        let spec = build_active_nisar_rslc_spec(entry)?;
+        (spec.native_collection_id == native_collection_id
+            && spec.logical_dataset == logical_dataset)
+            .then_some(spec)
+    })
+}
+
+/// Resolve an active overlay-registered NISAR L-band RSLC collection by CMR
+/// concept ID and collection profile ID (for V2 subset planning, geolocation,
+/// and HDF5 science-root resolution).
+pub fn resolve_active_nisar_rslc_by_collection_and_profile(
+    native_collection_id: &str,
+    profile_id: &str,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    let active = nisar_product_catalog_active();
+    active.iter().find_map(|entry| {
+        let spec = build_active_nisar_rslc_spec(entry)?;
+        (spec.native_collection_id == native_collection_id && spec.profile_id == profile_id)
+            .then_some(spec)
+    })
+}
+
+/// Resolve an active overlay-registered NISAR L-band RSLC collection by CMR
+/// concept ID and short name (for direct scene freezing).
+pub fn resolve_active_nisar_rslc_by_collection_and_short_name(
+    native_collection_id: &str,
+    short_name: &str,
+) -> Option<ActiveNisarOverlayRouteSpec> {
+    let active = nisar_product_catalog_active();
+    active.iter().find_map(|entry| {
+        let spec = build_active_nisar_rslc_spec(entry)?;
+        (spec.native_collection_id == native_collection_id && spec.short_name == short_name)
+            .then_some(spec)
+    })
+}
+
+fn derived_nisar_rslc_logical_dataset(entry: &NisarProductCatalogRecord) -> String {
+    if entry.collection_concept_id.as_deref() == Some(NISAR_VALIDATED_NATIVE_COLLECTION_ID)
+        || (entry.tier == NisarReleaseTier::Validated
+            && entry.profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID))
+    {
+        return NISAR_VALIDATED_LOGICAL_DATASET.to_owned();
+    }
+    if entry.collection_concept_id.as_deref() == Some(NISAR_NATIVE_COLLECTION_ID)
+        || (entry.tier == NisarReleaseTier::Provisional
+            && entry.profile_id.as_deref() == Some(NISAR_PROFILE_ID))
+    {
+        return NISAR_LOGICAL_DATASET.to_owned();
+    }
+    if let Some(profile) = entry.profile_id.as_deref() {
+        let bare = profile.strip_prefix("asf.").unwrap_or(profile);
+        return format!("sar.{bare}");
+    }
+    match entry.tier {
+        NisarReleaseTier::Validated => NISAR_VALIDATED_LOGICAL_DATASET.to_owned(),
+        NisarReleaseTier::Provisional => NISAR_LOGICAL_DATASET.to_owned(),
+        NisarReleaseTier::AgencyStandard => "sar.nisar.s.ssar.rslc.v1".to_owned(),
+    }
+}
+
+/// Return the live (non-deprecated) NISAR L-band RSLC Validated and Provisional
+/// route specs in active catalog order so the combined Manual Workbench route
+/// honors control-plane deprecations and collection replacements.
+pub fn active_nisar_rslc_tier_specs_for_combined() -> (
+    Vec<ActiveNisarOverlayRouteSpec>,
+    Vec<ActiveNisarOverlayRouteSpec>,
+) {
+    let active = nisar_product_catalog_active();
+    let mut validated = Vec::new();
+    let mut provisional = Vec::new();
+    for entry in active.iter() {
+        let Some(spec) = build_active_nisar_rslc_spec(entry) else {
+            continue;
+        };
+        match entry.tier {
+            NisarReleaseTier::Validated => validated.push(spec),
+            NisarReleaseTier::Provisional => provisional.push(spec),
+            NisarReleaseTier::AgencyStandard => {}
+        }
+    }
+    (validated, provisional)
+}
+
+/// Look up an active NISAR L-band RSLC catalog record by `logical_dataset`,
+/// returning `true` when `logical_dataset` is registered in the live active catalog.
+pub fn is_active_nisar_rslc_logical_dataset(logical_dataset: &str) -> bool {
+    let active = nisar_product_catalog_active();
+    active.iter().any(|entry| {
+        entry.band == NisarBand::L
+            && entry.product_type == NisarProductType::Rslc
+            && !matches!(
+                entry.availability,
+                NisarProductAvailability::PendingAgencyRelease
+                    | NisarProductAvailability::ProtectedBhoonidhiPortal
+            )
+            && derived_nisar_rslc_logical_dataset(entry) == logical_dataset
+    })
+}
+
+/// Return the live active NISAR catalog snapshot (`O(1)` `Arc` clone).
+pub fn nisar_product_catalog_active() -> Arc<Vec<NisarProductCatalogRecord>> {
+    match active_catalog_slot().read() {
+        Ok(guard) => Arc::clone(&guard),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    }
+}
+
+/// Reset the active NISAR catalog back to the compiled baseline (or the active
+/// test baseline override if installed).
+pub fn reset_nisar_catalog_to_embedded() {
+    let base = Arc::new(current_base_records());
+    let mut guard = match active_catalog_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = base;
+}
+
+/// Test-harness helper simulating an older client build compiled with
+/// `PROVISIONAL`-only L-band collections (`P05023`) and zero `VALIDATED` entries.
+#[doc(hidden)]
+pub fn install_test_baseline_provisional_only() {
+    let prov_only: Vec<NisarProductCatalogRecord> = embedded_catalog_records()
+        .into_iter()
+        .filter(|entry| !(entry.band == NisarBand::L && entry.tier == NisarReleaseTier::Validated))
+        .collect();
+    let arc = Arc::new(prov_only);
+    {
+        let mut base = match test_baseline_slot().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *base = Some(Arc::clone(&arc));
+    }
+    let mut active = match active_catalog_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *active = arc;
+}
+
+/// Clear the test baseline override and restore the compiled embedded catalog.
+#[doc(hidden)]
+pub fn clear_test_baseline_override() {
+    {
+        let mut base = match test_baseline_slot().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *base = None;
+    }
+    reset_nisar_catalog_to_embedded();
+}
+
+/// Apply verified control-plane overlay entries on top of the immutable
+/// baseline and atomically swap the live active catalog snapshot.
+/// Stage a verified overlay catalog snapshot without mutating the active global slot.
+pub fn stage_nisar_catalog_overlay(
+    entries: &[NisarProductOverlayEntry],
+) -> (Arc<Vec<NisarProductCatalogRecord>>, usize) {
+    let mut merged = current_base_records();
+    let mut applied = 0usize;
+
+    for overlay in entries {
+        let band = match overlay.band {
+            NisarOverlayBand::L => NisarBand::L,
+            NisarOverlayBand::S => NisarBand::S,
+        };
+        let product_type = match overlay.product_type {
+            NisarOverlayProductType::Rslc => NisarProductType::Rslc,
+            NisarOverlayProductType::Gslc => NisarProductType::Gslc,
+            NisarOverlayProductType::Gcov => NisarProductType::Gcov,
+            NisarOverlayProductType::Gunw => NisarProductType::Gunw,
+            NisarOverlayProductType::Goff => NisarProductType::Goff,
+            NisarOverlayProductType::Rifg => NisarProductType::Rifg,
+            NisarOverlayProductType::Runw => NisarProductType::Runw,
+            NisarOverlayProductType::Roff => NisarProductType::Roff,
+            NisarOverlayProductType::Sme2 => NisarProductType::Sme2,
+        };
+        let tier = match overlay.tier {
+            NisarOverlayTier::Validated => NisarReleaseTier::Validated,
+            NisarOverlayTier::Provisional => NisarReleaseTier::Provisional,
+            NisarOverlayTier::AgencyStandard => NisarReleaseTier::AgencyStandard,
+        };
+        let availability = match overlay.availability {
+            NisarOverlayAvailability::Available | NisarOverlayAvailability::LiveAsfCmr => {
+                NisarProductAvailability::LiveAsfCmr
+            }
+            NisarOverlayAvailability::LiveLimitedValidatedAsfCmr => {
+                NisarProductAvailability::LiveLimitedValidatedAsfCmr
+            }
+            NisarOverlayAvailability::PendingAgencyRelease
+            | NisarOverlayAvailability::Deprecated => {
+                NisarProductAvailability::PendingAgencyRelease
+            }
+            NisarOverlayAvailability::ProtectedBhoonidhiPortal => {
+                NisarProductAvailability::ProtectedBhoonidhiPortal
+            }
+        };
+        let endpoint = overlay.provider_endpoint_id.endpoint_url().to_owned();
+
+        let existing_idx = merged.iter().position(|r| {
+            r.band == band
+                && r.product_type == product_type
+                && r.tier == tier
+                && r.short_name.eq_ignore_ascii_case(&overlay.short_name)
+        });
+
+        match overlay.operation {
+            OverlayOperation::Deprecate => {
+                if let Some(idx) = existing_idx {
+                    merged[idx].availability = NisarProductAvailability::PendingAgencyRelease;
+                    merged[idx].deprecation_notice = overlay.deprecation_notice.clone();
+                    if let Some(end) = &overlay.temporal_end {
+                        merged[idx].temporal_end = Some(end.clone());
+                    }
+                    applied += 1;
+                }
+            }
+            OverlayOperation::Upsert => {
+                let record = NisarProductCatalogRecord {
+                    band,
+                    product_type,
+                    science_level: overlay.science_level.clone(),
+                    tier,
+                    short_name: overlay.short_name.clone(),
+                    collection_concept_id: overlay.collection_concept_id.clone(),
+                    availability,
+                    provider_endpoint: endpoint,
+                    supports_client_subset_v2: overlay.supports_client_subset_v2,
+                    crid: overlay.crid.clone(),
+                    product_specification_version: overlay.product_specification_version.clone(),
+                    profile_id: overlay.profile_id.clone(),
+                    temporal_start: overlay.temporal_start.clone(),
+                    temporal_end: overlay.temporal_end.clone(),
+                    deprecation_notice: overlay.deprecation_notice.clone(),
+                    notes: overlay.notes.clone().unwrap_or_default(),
+                };
+                if let Some(idx) = existing_idx {
+                    merged[idx] = record;
+                } else {
+                    // Place newly registered Validated entries ahead of Provisional
+                    // entries of the same product type so primary order stays deterministic.
+                    let insert_at = if tier == NisarReleaseTier::Validated {
+                        merged
+                            .iter()
+                            .position(|r| r.band == band && r.product_type == product_type)
+                            .unwrap_or(merged.len())
+                    } else {
+                        merged.len()
+                    };
+                    merged.insert(insert_at, record);
+                }
+                applied += 1;
+            }
+        }
+    }
+
+    (Arc::new(merged), applied)
+}
+
+/// Infallibly commit a pre-staged overlay catalog snapshot into the active slot.
+pub fn commit_nisar_catalog(snapshot: Arc<Vec<NisarProductCatalogRecord>>) {
+    let mut guard = match active_catalog_slot().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = snapshot;
+}
+
+pub fn apply_nisar_catalog_overlay(entries: &[NisarProductOverlayEntry]) -> Result<usize, String> {
+    let (snapshot, applied) = stage_nisar_catalog_overlay(entries);
+    commit_nisar_catalog(snapshot);
+    Ok(applied)
+}
+
 const ASF_CMR_UMM_URL: &str = "https://cmr.earthdata.nasa.gov/search/granules.umm_json";
 const BHOONIDHI_SEARCH_ENDPOINT: &str = "https://bhoonidhi-api.nrsc.gov.in/data/search";
 
-/// Live-verified (2026-11-15) catalog of NASA ASF L-band and ISRO Bhoonidhi S-band
+/// Live-verified (2026-12-23) catalog of NASA ASF L-band and ISRO Bhoonidhi S-band
 /// NISAR collections across Level-1, Level-2, and Level-3 products.
 pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
     // L-band Validated collections on ASF CMR
@@ -163,7 +610,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: true,
-        notes: "Validated L-SAR L1 RSLC on NASA ASF CMR (~19.2k granules verified 2026-11).",
+        notes: "Validated L-SAR L1 RSLC on NASA ASF CMR (~86.3k granules, 2025-09..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -175,7 +622,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated L-SAR L2 GSLC on NASA ASF CMR (~19.1k granules verified 2026-11).",
+        notes: "Validated L-SAR L2 GSLC on NASA ASF CMR (~87.2k granules, 2025-09..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -187,7 +634,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated L-SAR L2 GCOV on NASA ASF CMR (~19.2k granules verified 2026-11).",
+        notes: "Validated L-SAR L2 GCOV on NASA ASF CMR (~88.1k granules, 2025-09..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -196,10 +643,10 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         tier: NisarReleaseTier::Validated,
         short_name: "NISAR_L2_GUNW_V1",
         collection_concept_id: Some("C3622247503-ASF"),
-        availability: NisarProductAvailability::LiveLimitedValidatedAsfCmr,
+        availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated L-SAR L2 GUNW on ASF CMR (140 granules; pair with Provisional for broad coverage).",
+        notes: "Validated L-SAR L2 GUNW on NASA ASF CMR (~50.4k granules, 2025-09..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -208,10 +655,10 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         tier: NisarReleaseTier::Validated,
         short_name: "NISAR_L2_GOFF_V1",
         collection_concept_id: Some("C3622250865-ASF"),
-        availability: NisarProductAvailability::LiveLimitedValidatedAsfCmr,
+        availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated L-SAR L2 GOFF on ASF CMR (32 granules; Provisional holds ~27.7k).",
+        notes: "Validated L-SAR L2 GOFF on NASA ASF CMR (~13.6k granules, 2025-10..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -220,10 +667,10 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         tier: NisarReleaseTier::Validated,
         short_name: "NISAR_L1_RIFG_V1",
         collection_concept_id: Some("C3622229381-ASF"),
-        availability: NisarProductAvailability::LiveLimitedValidatedAsfCmr,
+        availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated L-SAR L1 RIFG on ASF CMR (33 granules; Provisional holds ~27.2k).",
+        notes: "Validated L-SAR L1 RIFG on NASA ASF CMR (~13.4k granules, 2025-10..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -232,10 +679,10 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         tier: NisarReleaseTier::Validated,
         short_name: "NISAR_L1_RUNW_V1",
         collection_concept_id: Some("C3622237369-ASF"),
-        availability: NisarProductAvailability::LiveLimitedValidatedAsfCmr,
+        availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated L-SAR L1 RUNW on ASF CMR (33 granules; Provisional holds ~27.2k).",
+        notes: "Validated L-SAR L1 RUNW on NASA ASF CMR (~13.4k granules, 2025-10..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -244,10 +691,10 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         tier: NisarReleaseTier::Validated,
         short_name: "NISAR_L1_ROFF_V1",
         collection_concept_id: Some("C3622241997-ASF"),
-        availability: NisarProductAvailability::LiveLimitedValidatedAsfCmr,
+        availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated L-SAR L1 ROFF on ASF CMR (32 granules; Provisional holds ~27.7k).",
+        notes: "Validated L-SAR L1 ROFF on NASA ASF CMR (~13.6k granules, 2025-10..2026-12 verified 2026-12-23, CRID P05036).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -259,7 +706,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::PendingAgencyRelease,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Validated NISAR_L3_SME2_V1 not yet published on CMR (0 hits 2026-11); use Provisional.",
+        notes: "Validated NISAR_L3_SME2_V1 not yet published on CMR (0 hits 2026-12-23); use Provisional (active with P05036).",
     },
     // L-band Provisional collections on ASF CMR
     NisarProductCatalogEntry {
@@ -272,7 +719,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: true,
-        notes: "Provisional L-SAR L1 RSLC on NASA ASF CMR (~164.9k granules verified 2026-11).",
+        notes: "Provisional L-SAR L1 RSLC on NASA ASF CMR (~164.9k granules, 2025-10..2026-10-21, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -284,7 +731,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L2 GSLC on NASA ASF CMR (~162.9k granules verified 2026-11).",
+        notes: "Provisional L-SAR L2 GSLC on NASA ASF CMR (~162.9k granules, 2025-10..2026-10-21, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -296,7 +743,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L2 GCOV on NASA ASF CMR (~163.7k granules verified 2026-11).",
+        notes: "Provisional L-SAR L2 GCOV on NASA ASF CMR (~163.7k granules, 2025-10..2026-10-21, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -308,7 +755,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L2 GUNW on NASA ASF CMR (~94.2k granules verified 2026-11).",
+        notes: "Provisional L-SAR L2 GUNW on NASA ASF CMR (~94.2k granules, 2025-10..2026-10-09, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -320,7 +767,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L2 GOFF on NASA ASF CMR (~27.7k granules verified 2026-11).",
+        notes: "Provisional L-SAR L2 GOFF on NASA ASF CMR (~27.7k granules, 2025-10..2026-10-09, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -332,7 +779,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L1 RIFG on NASA ASF CMR (~27.2k granules verified 2026-11).",
+        notes: "Provisional L-SAR L1 RIFG on NASA ASF CMR (~27.2k granules, 2025-10..2026-10-09, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -344,7 +791,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L1 RUNW on NASA ASF CMR (~27.2k granules verified 2026-11).",
+        notes: "Provisional L-SAR L1 RUNW on NASA ASF CMR (~27.2k granules, 2025-10..2026-10-09, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -356,7 +803,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L1 ROFF on NASA ASF CMR (~27.7k granules verified 2026-11).",
+        notes: "Provisional L-SAR L1 ROFF on NASA ASF CMR (~27.7k granules, 2025-10..2026-10-09, CRID P05023; superseded by Validated).",
     },
     NisarProductCatalogEntry {
         band: NisarBand::L,
@@ -368,7 +815,7 @@ pub const NISAR_MULTI_PRODUCT_CATALOG: &[NisarProductCatalogEntry] = &[
         availability: NisarProductAvailability::LiveAsfCmr,
         provider_endpoint: ASF_CMR_UMM_URL,
         supports_client_subset_v2: false,
-        notes: "Provisional L-SAR L3 Soil Moisture on NASA ASF CMR (~103.9k granules verified 2026-11).",
+        notes: "Provisional L-SAR L3 Soil Moisture on NASA ASF CMR (~293.7k granules, 2025-10..2026-12-19 verified 2026-12-23, CRID P05036).",
     },
     // S-band collections via ISRO NRSC Bhoonidhi STAC
     NisarProductCatalogEntry {
@@ -425,10 +872,10 @@ pub fn nisar_product_catalog() -> &'static [NisarProductCatalogEntry] {
     NISAR_MULTI_PRODUCT_CATALOG
 }
 
-pub fn lookup_nisar_l_band_entries(
+pub fn lookup_nisar_l_band_entries_active(
     product_type: NisarProductType,
-) -> Vec<&'static NisarProductCatalogEntry> {
-    NISAR_MULTI_PRODUCT_CATALOG
+) -> Vec<NisarProductCatalogRecord> {
+    nisar_product_catalog_active()
         .iter()
         .filter(|entry| {
             entry.band == NisarBand::L
@@ -438,42 +885,46 @@ pub fn lookup_nisar_l_band_entries(
                     NisarProductAvailability::PendingAgencyRelease
                 )
         })
+        .cloned()
         .collect()
 }
 
+pub fn lookup_nisar_l_band_entries(
+    product_type: NisarProductType,
+) -> Vec<NisarProductCatalogRecord> {
+    lookup_nisar_l_band_entries_active(product_type)
+}
+
 /// Resolve a user/API token (e.g. `GCOV`, `NISAR_GSLC`, `NISAR_L2_GUNW_V1`, `SME2`)
-/// into the matching ASF CMR collection short name(s). Returns exact collection when
-/// a full collection short name is supplied, or all live collections (Validated +
-/// Provisional) for a bare NISAR product code.
-pub fn resolve_nisar_l_band_cmr_short_names(
-    raw: &str,
-) -> Option<(NisarProductType, Vec<&'static str>)> {
+/// into the matching ASF CMR collection short name(s) from the live active catalog.
+pub fn resolve_nisar_l_band_cmr_short_names(raw: &str) -> Option<(NisarProductType, Vec<String>)> {
     resolve_nisar_l_band_cmr_short_names_for_tiers(raw, true, true)
 }
 
-/// Resolve a user/API token into matching L-band ASF CMR collection short name(s),
-/// optionally filtered by release tier (Validated V1 and/or Provisional).
-/// If both flags are `false`, falls back to including both tiers.
+/// Resolve a user/API token into matching L-band ASF CMR collection short name(s)
+/// from the live active catalog, optionally filtered by release tier (Validated V1
+/// and/or Provisional). If both flags are `false`, falls back to including both tiers.
 pub fn resolve_nisar_l_band_cmr_short_names_for_tiers(
     raw: &str,
     include_validated: bool,
     include_provisional: bool,
-) -> Option<(NisarProductType, Vec<&'static str>)> {
+) -> Option<(NisarProductType, Vec<String>)> {
     let (allow_val, allow_prov) = if !include_validated && !include_provisional {
         (true, true)
     } else {
         (include_validated, include_provisional)
     };
     let normalized = raw.trim().to_ascii_uppercase();
-    if let Some(exact) = NISAR_MULTI_PRODUCT_CATALOG.iter().find(|entry| {
+    let active = nisar_product_catalog_active();
+    if let Some(exact) = active.iter().find(|entry| {
         entry.band == NisarBand::L
             && !matches!(
                 entry.availability,
                 NisarProductAvailability::PendingAgencyRelease
             )
-            && entry.short_name == normalized
+            && entry.short_name.eq_ignore_ascii_case(&normalized)
     }) {
-        return Some((exact.product_type, vec![exact.short_name]));
+        return Some((exact.product_type, vec![exact.short_name.clone()]));
     }
 
     let candidate_code = normalized
@@ -489,15 +940,22 @@ pub fn resolve_nisar_l_band_cmr_short_names_for_tiers(
         .unwrap_or(candidate_code);
 
     let product_type = NisarProductType::from_code(candidate_code)?;
-    let entries = lookup_nisar_l_band_entries(product_type);
-    let filtered: Vec<&'static str> = entries
+    let filtered: Vec<String> = active
         .iter()
+        .filter(|entry| {
+            entry.band == NisarBand::L
+                && entry.product_type == product_type
+                && !matches!(
+                    entry.availability,
+                    NisarProductAvailability::PendingAgencyRelease
+                )
+        })
         .filter(|entry| match entry.tier {
             NisarReleaseTier::Validated => allow_val,
             NisarReleaseTier::Provisional => allow_prov,
             NisarReleaseTier::AgencyStandard => true,
         })
-        .map(|entry| entry.short_name)
+        .map(|entry| entry.short_name.clone())
         .collect();
     // Never silently fall back to Provisional when the caller explicitly requested
     // Validated-only (e.g. SME2 has no published Validated collection on CMR yet).
@@ -532,6 +990,18 @@ pub fn build_cmr_umm_search_url(
     short_names: &[&str],
     bbox: [f64; 4],
     temporal: Option<(&str, &str)>,
+    page_size: usize,
+) -> String {
+    build_cmr_umm_search_url_with_orbit(short_names, bbox, temporal, None, page_size)
+}
+
+/// Build a NASA CMR UMM-G search URL across one or more collection short names,
+/// optionally pushing `ASCENDING_DESCENDING` orbit direction filtering server-side.
+pub fn build_cmr_umm_search_url_with_orbit(
+    short_names: &[&str],
+    bbox: [f64; 4],
+    temporal: Option<(&str, &str)>,
+    flight_direction: Option<&str>,
     page_size: usize,
 ) -> String {
     let mut url = String::from(ASF_CMR_UMM_URL);
@@ -574,7 +1044,106 @@ pub fn build_cmr_umm_search_url(
             url.push_str(&format!("&temporal={s_temporal},{e_temporal}"));
         }
     }
+    if let Some(dir) = flight_direction.map(|v| v.trim().to_ascii_uppercase()) {
+        if dir == "ASCENDING" || dir == "DESCENDING" {
+            url.push_str(&format!("&attribute[]=string,ASCENDING_DESCENDING,{dir}"));
+        }
+    }
     url
+}
+
+pub(crate) fn canonical_nisar_acquisition_key(granule_id: &str) -> Option<String> {
+    let stem = granule_id.strip_suffix(".h5").unwrap_or(granule_id);
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.first().copied() != Some("NISAR") || parts.len() <= 5 {
+        return None;
+    }
+    let crid_idx = parts
+        .iter()
+        .enumerate()
+        .skip(4)
+        .rev()
+        .find(|(_, part)| crate::catalog::is_valid_nisar_crid(part))
+        .map(|(idx, _)| idx)?;
+    Some(parts[..crid_idx].join("_"))
+}
+
+fn nisar_tier_priority(item: &Value) -> u8 {
+    match item.get("release_tier").and_then(Value::as_str) {
+        Some("validated") => 3,
+        Some("agency_standard") => 2,
+        Some("provisional") => 1,
+        _ => 0,
+    }
+}
+
+/// Deduplicate NISAR granules across multi-page and multi-tier (Validated + Provisional)
+/// queries while preserving relative order and preferring Validated over Provisional
+/// when the same logical acquisition appears in both collections.
+///
+/// Distinct bandwidth/mode/coverage granules sharing a start time (for example
+/// `4005_DHDH_A` partial vs `2005_DHDH_M` full frames) remain separate items because
+/// their pre-CRID granule stems differ.
+pub fn deduplicate_nisar_items(items: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashMap;
+
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    let mut by_concept: HashMap<String, usize> = HashMap::new();
+    let mut by_acq: HashMap<String, usize> = HashMap::new();
+
+    for item in items {
+        let concept_key = item
+            .get("concept_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let acq_key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(canonical_nisar_acquisition_key);
+
+        let existing_idx = concept_key
+            .as_deref()
+            .and_then(|k| by_concept.get(k).copied())
+            .or_else(|| acq_key.as_deref().and_then(|k| by_acq.get(k).copied()));
+
+        if let Some(idx) = existing_idx {
+            if nisar_tier_priority(&item) > nisar_tier_priority(&out[idx]) {
+                out[idx] = item;
+                if let Some(k) = concept_key {
+                    by_concept.insert(k, idx);
+                }
+                if let Some(k) = acq_key {
+                    by_acq.insert(k, idx);
+                }
+            }
+            continue;
+        }
+
+        let idx = out.len();
+        out.push(item);
+        if let Some(k) = concept_key {
+            by_concept.insert(k, idx);
+        }
+        if let Some(k) = acq_key {
+            by_acq.insert(k, idx);
+        }
+    }
+
+    out
+}
+
+pub fn umm_granule_identifier<'a>(umm: &'a Value, id_type: &str) -> Option<&'a str> {
+    umm.pointer("/DataGranule/Identifiers")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("IdentifierType").and_then(Value::as_str) == Some(id_type))
+        .and_then(|entry| entry.get("Identifier").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 pub fn umm_additional_attr<'a>(umm: &'a Value, attr_name: &str) -> Option<&'a str> {
@@ -590,42 +1159,93 @@ pub fn umm_additional_attr<'a>(umm: &'a Value, attr_name: &str) -> Option<&'a st
         .filter(|s| !s.is_empty())
 }
 
+/// Closes a ring of UMM-G `Points` and returns its `[lon, lat]` coordinates.
+fn umm_ring(points: &Value) -> Vec<Value> {
+    let mut ring: Vec<Value> = Vec::new();
+    let Some(points) = points.as_array() else {
+        return ring;
+    };
+    for pt in points {
+        if let (Some(lon), Some(lat)) = (
+            pt.get("Longitude").and_then(Value::as_f64),
+            pt.get("Latitude").and_then(Value::as_f64),
+        ) {
+            ring.push(json!([lon, lat]));
+        }
+    }
+    if ring.len() >= 3 && ring.first() != ring.last() {
+        if let Some(first) = ring.first().cloned() {
+            ring.push(first);
+        }
+    }
+    if ring.len() >= 4 {
+        ring
+    } else {
+        Vec::new()
+    }
+}
+
+/// Every polygon of a UMM-G `HorizontalSpatialDomain/Geometry`: each GPolygon
+/// keeps its boundary ring plus any `ExclusiveZone.Boundaries` holes. SWOT
+/// KaRIn granules publish one polygon per swath, so shape intersections must
+/// consider all of them rather than the first one only.
 pub fn umm_spatial_polygon_and_bbox(umm: &Value, fallback_bbox: [f64; 4]) -> ([f64; 4], Value) {
-    let mut poly_coords = Vec::new();
+    let mut polygons: Vec<Vec<Value>> = Vec::new();
     let mut min_lon = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
-
-    if let Some(points) = umm
-        .pointer("/SpatialExtent/HorizontalSpatialDomain/Geometry/GPolygons/0/Boundary/Points")
-        .and_then(Value::as_array)
-    {
-        for pt in points {
+    let mut extend_bounds = |ring: &[Value]| {
+        for pt in ring {
             if let (Some(lon), Some(lat)) = (
-                pt.get("Longitude").and_then(Value::as_f64),
-                pt.get("Latitude").and_then(Value::as_f64),
+                pt.get(0).and_then(Value::as_f64),
+                pt.get(1).and_then(Value::as_f64),
             ) {
                 min_lon = min_lon.min(lon);
                 max_lon = max_lon.max(lon);
                 min_lat = min_lat.min(lat);
                 max_lat = max_lat.max(lat);
-                poly_coords.push(json!([lon, lat]));
             }
         }
-    }
+    };
 
-    if poly_coords.len() >= 3 && poly_coords.first() != poly_coords.last() {
-        if let Some(first) = poly_coords.first().cloned() {
-            poly_coords.push(first);
+    if let Some(gpolygons) = umm
+        .pointer("/SpatialExtent/HorizontalSpatialDomain/Geometry/GPolygons")
+        .and_then(Value::as_array)
+    {
+        for polygon in gpolygons {
+            let outer = polygon
+                .pointer("/Boundary/Points")
+                .map(umm_ring)
+                .unwrap_or_default();
+            if outer.is_empty() {
+                continue;
+            }
+            extend_bounds(&outer);
+            let mut rings = vec![Value::Array(outer)];
+            if let Some(boundaries) = polygon
+                .pointer("/ExclusiveZone/Boundaries")
+                .and_then(Value::as_array)
+            {
+                for boundary in boundaries {
+                    let hole = boundary.get("Points").map(umm_ring).unwrap_or_default();
+                    if !hole.is_empty() {
+                        rings.push(Value::Array(hole));
+                    }
+                }
+            }
+            polygons.push(rings);
         }
     }
 
-    if poly_coords.len() >= 4 && min_lon.is_finite() && min_lat.is_finite() {
-        return (
-            [min_lon, min_lat, max_lon, max_lat],
-            json!({ "type": "Polygon", "coordinates": [poly_coords] }),
-        );
+    if !polygons.is_empty() && min_lon.is_finite() && min_lat.is_finite() {
+        let bbox = [min_lon, min_lat, max_lon, max_lat];
+        let geometry = if polygons.len() == 1 {
+            json!({ "type": "Polygon", "coordinates": polygons.remove(0) })
+        } else {
+            json!({ "type": "MultiPolygon", "coordinates": polygons })
+        };
+        return (bbox, geometry);
     }
 
     if let Some(rect) =
@@ -943,12 +1563,11 @@ pub fn parse_nisar_l_band_umm_items(
             })
             .map(str::to_owned);
         let file_size_bytes = umm_archive_size_bytes(umm, "h5");
-        let crid = umm_additional_attr(umm, "CRID")
+        let crid = umm_granule_identifier(umm, "CRID")
+            .or_else(|| umm_additional_attr(umm, "CRID"))
             .or_else(|| umm_additional_attr(umm, "COMPOSITE_RELEASE_ID"))
-            .or_else(|| {
-                id.split('_')
-                    .find(|value| value.len() == 6 && value.starts_with('P'))
-            });
+            .or_else(|| crate::catalog::extract_nisar_granule_crid(&id));
+        let product_version = umm_additional_attr(umm, "PRODUCT_VERSION");
         let product_specification_version =
             umm_additional_attr(umm, "PRODUCT_SPECIFICATION_VERSION")
                 .or_else(|| umm_additional_attr(umm, "PRODUCT_SPECIFICATION_VERSION_CONCAT"));
@@ -963,20 +1582,21 @@ pub fn parse_nisar_l_band_umm_items(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let active_catalog = nisar_product_catalog_active();
         let catalog_entry = collection_concept_id
             .as_deref()
             .and_then(|cid| {
-                NISAR_MULTI_PRODUCT_CATALOG
+                active_catalog
                     .iter()
-                    .find(|e| e.collection_concept_id == Some(cid))
+                    .find(|e| e.collection_concept_id.as_deref() == Some(cid))
             })
             .or_else(|| {
                 if let Some(sn) = umm_collection_short_name {
-                    NISAR_MULTI_PRODUCT_CATALOG
+                    active_catalog
                         .iter()
                         .find(|e| e.short_name.eq_ignore_ascii_case(sn))
                 } else {
-                    NISAR_MULTI_PRODUCT_CATALOG
+                    active_catalog
                         .iter()
                         .find(|e| e.short_name.eq_ignore_ascii_case(default_short_name))
                 }
@@ -985,13 +1605,17 @@ pub fn parse_nisar_l_band_umm_items(
         // Product) in BOTH Validated (`NISAR_L1_RSLC_V1`) and Provisional
         // (`NISAR_L1_RSLC_PROVISIONAL_V1`) granule filenames. Never infer release_tier from
         // `_PR_` in the granule ID; always derive it from CMR collection identity.
+        let supports_subset_v2 = catalog_entry.map_or_else(
+            || parsed_product.is_some_and(NisarProductType::supports_client_subset_v2),
+            |entry| entry.supports_client_subset_v2,
+        );
         let (release_tier, tier_label, resolved_short_name) = if let Some(entry) = catalog_entry {
             let rt = match entry.tier {
                 NisarReleaseTier::Validated => "validated",
                 NisarReleaseTier::Provisional => "provisional",
                 NisarReleaseTier::AgencyStandard => "agency_standard",
             };
-            (rt, entry.tier.label(), entry.short_name)
+            (rt, entry.tier.label(), entry.short_name.as_str())
         } else {
             let effective_short_name = umm_collection_short_name.unwrap_or(default_short_name);
             let upper_short = effective_short_name.to_ascii_uppercase();
@@ -1008,6 +1632,7 @@ pub fn parse_nisar_l_band_umm_items(
             "concept_id": concept_id,
             "collection_concept_id": collection_concept_id,
             "crid": crid,
+            "product_version": product_version,
             "product_specification_version": product_specification_version,
             "short_name": resolved_short_name,
             "collection_short_name": resolved_short_name,
@@ -1030,7 +1655,7 @@ pub fn parse_nisar_l_band_umm_items(
             "frame": frame,
             "flight_direction": flight_direction,
             "look_direction": look_direction,
-            "supports_subset_v2": parsed_product.is_some_and(NisarProductType::supports_client_subset_v2),
+            "supports_subset_v2": supports_subset_v2,
             "datetime": dt,
             "end_date": end_dt,
             "href": data_url,
@@ -1163,8 +1788,9 @@ mod tests {
             vec!["NISAR_L2_GCOV_V1", "NISAR_L2_GCOV_PROVISIONAL_V1"]
         );
 
+        let short_name_refs: Vec<&str> = short_names.iter().map(String::as_str).collect();
         let url = build_cmr_umm_search_url(
-            &short_names,
+            &short_name_refs,
             [-120.0, 34.0, -118.0, 36.0],
             Some(("2026-10-01", "2026-11-01")),
             15,
@@ -1358,5 +1984,217 @@ mod tests {
 
         let both = filter_nisar_items_by_release_tier(parsed, true, true);
         assert_eq!(both.len(), 3);
+    }
+
+    #[test]
+    fn all_eight_validated_l_band_collections_are_live_and_sme2_stays_pending() {
+        for product in [
+            NisarProductType::Rslc,
+            NisarProductType::Gslc,
+            NisarProductType::Gcov,
+            NisarProductType::Gunw,
+            NisarProductType::Goff,
+            NisarProductType::Rifg,
+            NisarProductType::Runw,
+            NisarProductType::Roff,
+        ] {
+            let entries = lookup_nisar_l_band_entries(product);
+            assert_eq!(
+                entries.len(),
+                2,
+                "{product:?} should have both Validated and Provisional"
+            );
+            let validated = entries
+                .iter()
+                .find(|e| e.tier == NisarReleaseTier::Validated)
+                .expect("validated entry exists");
+            assert_eq!(validated.availability, NisarProductAvailability::LiveAsfCmr);
+            assert!(validated.collection_concept_id.is_some());
+            assert!(validated.short_name.ends_with("_V1"));
+            assert!(!validated.short_name.contains("PROVISIONAL"));
+        }
+
+        let sme2_validated = nisar_product_catalog()
+            .iter()
+            .find(|e| {
+                e.band == NisarBand::L
+                    && e.product_type == NisarProductType::Sme2
+                    && e.tier == NisarReleaseTier::Validated
+            })
+            .expect("SME2 validated catalog placeholder exists");
+        assert_eq!(
+            sme2_validated.availability,
+            NisarProductAvailability::PendingAgencyRelease
+        );
+        let sme2_provisional = nisar_product_catalog()
+            .iter()
+            .find(|e| {
+                e.band == NisarBand::L
+                    && e.product_type == NisarProductType::Sme2
+                    && e.tier == NisarReleaseTier::Provisional
+            })
+            .expect("SME2 provisional entry exists");
+        assert_eq!(
+            sme2_provisional.availability,
+            NisarProductAvailability::LiveAsfCmr
+        );
+    }
+
+    #[test]
+    fn nagqu_validated_rslc_umm_extracts_crid_from_identifiers_and_product_version() {
+        let payload = json!({
+            "hits": 1,
+            "items": [{
+                "meta": {
+                    "concept-id": "G4448747907-ASF",
+                    "collection-concept-id": "C3622236985-ASF",
+                    "native-id": "NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001"
+                },
+                "umm": {
+                    "GranuleUR": "NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001",
+                    "CollectionReference": {
+                        "ShortName": "NISAR_L1_RSLC_V1",
+                        "Version": "1"
+                    },
+                    "TemporalExtent": {
+                        "RangeDateTime": {
+                            "BeginningDateTime": "2026-12-08T23:14:55.000000Z",
+                            "EndingDateTime": "2026-12-08T23:15:30.999342Z"
+                        }
+                    },
+                    "Platforms": [{
+                        "ShortName": "NISAR",
+                        "Instruments": [{
+                            "ShortName": "L-SAR",
+                            "Characteristics": [{"Name": "LookDirection", "Value": "LEFT"}]
+                        }]
+                    }],
+                    "AdditionalAttributes": [
+                        {"Name": "ASCENDING_DESCENDING", "Values": ["ASCENDING"]},
+                        {"Name": "FRAME_NUMBER", "Values": ["17"]},
+                        {"Name": "FREQUENCY_A_POLARIZATION_CONCAT", "Values": ["HH+HV"]},
+                        {"Name": "FREQUENCY_B_POLARIZATION_CONCAT", "Values": ["HH+HV"]},
+                        {"Name": "PROCESSING_LEVEL", "Values": ["L1"]},
+                        {"Name": "PRODUCTION_PIPELINE", "Values": ["PR"]},
+                        {"Name": "PRODUCT_TYPE", "Values": ["RSLC"]},
+                        {"Name": "PRODUCT_TYPE_DESC", "Values": ["Range Doppler Single Look Complex"]},
+                        {"Name": "PRODUCT_VERSION", "Values": ["1.0.20"]},
+                        {"Name": "RANGE_BANDWIDTH_CONCAT", "Values": ["40+5"]},
+                        {"Name": "TRACK_NUMBER", "Values": ["141"]}
+                    ],
+                    "DataGranule": {
+                        "Identifiers": [
+                            {"IdentifierType": "ProducerGranuleId", "Identifier": "NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001"},
+                            {"IdentifierType": "CRID", "Identifier": "P05036"}
+                        ],
+                        "ArchiveAndDistributionInformation": [
+                            {
+                                "Name": "NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001.h5",
+                                "SizeInBytes": 26843545600_u64
+                            },
+                            {
+                                "Name": "NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001_QA_STATS.h5",
+                                "SizeInBytes": 123456
+                            }
+                        ]
+                    },
+                    "RelatedUrls": [
+                        {
+                            "Type": "GET DATA",
+                            "URL": "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_RSLC_V1/example/NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001.h5"
+                        },
+                        {
+                            "Type": "VIEW RELATED INFORMATION",
+                            "URL": "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_RSLC_V1/example/NISAR_L1_PR_RSLC_037_141_A_017_4005_DHDH_A_20261208T231455_20261208T231530_P05036_N_F_J_001_QA_STATS.h5"
+                        }
+                    ]
+                }
+            }]
+        });
+
+        let items =
+            parse_nisar_l_band_umm_items(&payload, "NISAR_L1_RSLC_V1", [91.2, 30.5, 93.0, 32.1]);
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item["collection_concept_id"], "C3622236985-ASF");
+        assert_eq!(item["collection_short_name"], "NISAR_L1_RSLC_V1");
+        assert_eq!(item["release_tier"], "validated");
+        assert_eq!(item["tier"], "Validated");
+        assert_eq!(item["crid"], "P05036");
+        assert_eq!(item["product_version"], "1.0.20");
+        assert!(item["product_specification_version"].is_null());
+        assert_eq!(item["flight_direction"], "ASCENDING");
+        assert_eq!(item["track"], 141);
+        assert_eq!(item["frame"], 17);
+        assert_eq!(item["file_size_bytes"], 26_843_545_600_u64);
+        assert_eq!(item["supports_subset_v2"], true);
+        assert!(!item["href"].as_str().unwrap().contains("_QA_STATS.h5"));
+    }
+
+    #[test]
+    fn deduplicate_nisar_items_prefers_validated_and_keeps_distinct_bandwidth_frames() {
+        let prov_scene = json!({
+            "id": "NISAR_L1_PR_RSLC_033_141_A_017_4005_DHDH_A_20261021T231453_20261021T231528_P05023_N_F_J_001",
+            "concept_id": "G100-ASF",
+            "release_tier": "provisional",
+            "collection_short_name": "NISAR_L1_RSLC_PROVISIONAL_V1"
+        });
+        let val_scene = json!({
+            "id": "NISAR_L1_PR_RSLC_033_141_A_017_4005_DHDH_A_20261021T231453_20261021T231528_P05036_N_F_J_001",
+            "concept_id": "G200-ASF",
+            "release_tier": "validated",
+            "collection_short_name": "NISAR_L1_RSLC_V1"
+        });
+        let distinct_bw_scene = json!({
+            "id": "NISAR_L1_PR_RSLC_033_141_A_017_2005_DHDH_M_20261021T231453_20261021T231601_P05036_N_F_J_001",
+            "concept_id": "G201-ASF",
+            "release_tier": "validated",
+            "collection_short_name": "NISAR_L1_RSLC_V1"
+        });
+
+        // Provisional appears first -> Validated replaces it in place; distinct 2005 M frame stays.
+        let deduped = deduplicate_nisar_items(vec![
+            prov_scene.clone(),
+            val_scene.clone(),
+            val_scene.clone(),
+            distinct_bw_scene.clone(),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0]["concept_id"], "G200-ASF");
+        assert_eq!(deduped[0]["release_tier"], "validated");
+        assert_eq!(deduped[1]["concept_id"], "G201-ASF");
+
+        // Validated appears first -> Provisional duplicate is dropped.
+        let deduped_rev = deduplicate_nisar_items(vec![val_scene, prov_scene, distinct_bw_scene]);
+        assert_eq!(deduped_rev.len(), 2);
+        assert_eq!(deduped_rev[0]["concept_id"], "G200-ASF");
+        assert_eq!(deduped_rev[1]["concept_id"], "G201-ASF");
+    }
+
+    #[test]
+    fn build_cmr_umm_search_url_with_orbit_encodes_server_side_filter() {
+        let short_names = ["NISAR_L1_RSLC_V1", "NISAR_L1_RSLC_PROVISIONAL_V1"];
+        let asc_url = build_cmr_umm_search_url_with_orbit(
+            &short_names,
+            [91.2, 30.5, 93.0, 32.1],
+            Some(("2026-12-08", "2026-12-23")),
+            Some("ascending"),
+            100,
+        );
+        assert!(asc_url.contains("short_name[]=NISAR_L1_RSLC_V1"));
+        assert!(asc_url.contains("short_name[]=NISAR_L1_RSLC_PROVISIONAL_V1"));
+        assert!(asc_url.contains("temporal=2026-12-08T00:00:00Z,2026-12-23T23:59:59Z"));
+        assert!(asc_url.contains("attribute[]=string,ASCENDING_DESCENDING,ASCENDING"));
+        assert!(asc_url.contains("page_size=100"));
+
+        let no_orbit_url = build_cmr_umm_search_url_with_orbit(
+            &short_names,
+            [91.2, 30.5, 93.0, 32.1],
+            Some(("2026-06-01", "2026-12-23")),
+            None,
+            50,
+        );
+        assert!(!no_orbit_url.contains("ASCENDING_DESCENDING"));
+        assert!(no_orbit_url.contains("page_size=50"));
     }
 }

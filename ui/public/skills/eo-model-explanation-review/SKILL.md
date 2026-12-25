@@ -23,3 +23,8 @@ license: Apache-2.0
 | 要解决的问题 | 配方 |
 |---|---|
 | 在同一输出尺度复核单样本归因 | [check-attribution-additivity.md](references/check-attribution-additivity.md) |
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; the review works on prediction outputs, labels and explanation artifacts that already exist on this machine.
+- **Out of scope**: Do not use to claim causal effects from feature attribution, to retrain or tune the model, or to explain features that were never measured.

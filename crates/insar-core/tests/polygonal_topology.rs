@@ -1,4 +1,6 @@
-use insar_core::polygonal_topology::{MAX_POLYGONAL_COMPONENTS, MAX_POLYGONAL_COORDS_PER_RING};
+use insar_core::polygonal_topology::{
+    MAX_AUTHORITATIVE_TOTAL_COORDS, MAX_POLYGONAL_COMPONENTS, MAX_POLYGONAL_COORDS_PER_RING,
+};
 use insar_core::{
     validated_already_canonical_polygonal_geojson, validated_authoritative_polygonal_geojson,
     validated_polygonal_geojson,
@@ -733,4 +735,175 @@ fn already_canonical_rejects_disconnected_interiors_and_allows_acyclic_touches()
         three_holes_star_touch.as_object().unwrap()
     )
     .is_some());
+}
+
+#[test]
+fn authoritative_rejects_over_ceiling_and_star_intersection_dos_fast() {
+    // 1. Over-ceiling single ring (> MAX_AUTHORITATIVE_TOTAL_COORDS) fails closed
+    //    fast without running sweep-line or Boolean union fallback.
+    let huge_ring = dense_polygon(MAX_AUTHORITATIVE_TOTAL_COORDS + 10);
+    let started = std::time::Instant::now();
+    assert!(validated_already_canonical_polygonal_geojson(&huge_ring).is_none());
+    assert!(validated_authoritative_polygonal_geojson(&huge_ring).is_none());
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(2_000),
+        "over-ceiling rejection took {:?}",
+        started.elapsed()
+    );
+
+    // 2. Star-of-triangles sharing (0, 0) stays within polygon/ring/coord
+    //    ceilings (1,200 triangles) yet produces C(2,400, 2) = 2.88M sweep
+    //    intersections (> 500,000 budget). Must fail closed cleanly and fast
+    //    with no Boolean-union fallback hang.
+    let triangle_count = 1_200usize;
+    let mut components = Vec::with_capacity(triangle_count);
+    for idx in 0..triangle_count {
+        let theta1 = std::f64::consts::TAU * (idx as f64) / (triangle_count as f64);
+        let theta2 = std::f64::consts::TAU * (idx as f64 + 0.4) / (triangle_count as f64);
+        components.push(vec![vec![
+            json!([0.0, 0.0]),
+            json!([10.0 * theta1.cos(), 10.0 * theta1.sin()]),
+            json!([10.0 * theta2.cos(), 10.0 * theta2.sin()]),
+            json!([0.0, 0.0]),
+        ]]);
+    }
+    let star = json!({"type": "MultiPolygon", "coordinates": components});
+    let star_obj = star.as_object().unwrap();
+    let started = std::time::Instant::now();
+    assert!(validated_already_canonical_polygonal_geojson(star_obj).is_none());
+    assert!(validated_authoritative_polygonal_geojson(star_obj).is_none());
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(5_000),
+        "star-of-triangles DoS rejection took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn authoritative_normalizes_3d_and_foreign_fields_to_strict_2d_preserving_exact_bits() {
+    let lon_bits_sample = 113.123_456_789_012_34_f64;
+    let lat_bits_sample = 36.987_654_321_098_76_f64;
+    let count = MAX_POLYGONAL_COORDS_PER_RING + 150;
+    let bottom_vertices = count - 3;
+    let mut ring_3d = (0..bottom_vertices)
+        .map(|index| {
+            let fraction = index as f64 / (bottom_vertices - 1) as f64;
+            let lon = if index == 1 {
+                lon_bits_sample
+            } else {
+                113.0 + 7.0 * fraction
+            };
+            let lat = if index == 1 { lat_bits_sample } else { 36.0 };
+            json!([lon, lat, 1234.5])
+        })
+        .collect::<Vec<_>>();
+    ring_3d.extend([
+        json!([120.0, 43.0, 999.0]),
+        json!([113.0, 43.0, 888.0]),
+        ring_3d[0].clone(),
+    ]);
+    let noisy_large = json!({
+        "type": "Polygon",
+        "coordinates": [ring_3d],
+        "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"}},
+        "bbox": [0.0, 0.0, 1.0, 1.0],
+        "extra_meta": "must_be_stripped"
+    });
+    let validated_large = validated_authoritative_polygonal_geojson(
+        noisy_large.as_object().unwrap(),
+    )
+    .expect("clean >2048-vertex polygon with 3D/foreign fields must normalize to strict 2D");
+    assert_eq!(validated_large.geojson.len(), 2);
+    assert_eq!(
+        validated_large.geojson.get("type").and_then(Value::as_str),
+        Some("Polygon")
+    );
+    let out_ring = validated_large
+        .geojson
+        .get("coordinates")
+        .and_then(Value::as_array)
+        .and_then(|rings| rings.first())
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(out_ring.len(), count);
+    assert!(out_ring
+        .iter()
+        .all(|pos| pos.as_array().is_some_and(|coords| coords.len() == 2)));
+    assert_eq!(
+        out_ring[1][0].as_f64().unwrap().to_bits(),
+        lon_bits_sample.to_bits()
+    );
+    assert_eq!(
+        out_ring[1][1].as_f64().unwrap().to_bits(),
+        lat_bits_sample.to_bits()
+    );
+    assert_eq!(validated_large.bbox, [113.0, 36.0, 120.0, 43.0]);
+
+    // Also verify the <= 2,048 fast path strips 3D altitude and foreign members.
+    let noisy_small = json!({
+        "type": "Polygon",
+        "coordinates": [[[113.0, 36.0, 50.0], [114.0, 36.0, 60.0], [114.0, 37.0, 70.0], [113.0, 36.0, 50.0]]],
+        "crs": {"type": "name", "properties": {"name": "EPSG:4326"}},
+        "bbox": [0.0, 0.0, 1.0, 1.0]
+    });
+    let validated_small = validated_authoritative_polygonal_geojson(
+        noisy_small.as_object().unwrap(),
+    )
+    .expect("clean <=2048-vertex polygon with 3D/foreign fields must normalize to strict 2D");
+    assert_eq!(validated_small.geojson.len(), 2);
+    let small_ring = validated_small.geojson["coordinates"][0]
+        .as_array()
+        .unwrap();
+    assert!(small_ring
+        .iter()
+        .all(|pos| pos.as_array().is_some_and(|coords| coords.len() == 2)));
+}
+
+#[test]
+fn authoritative_normalizes_negative_zero_across_meridian_and_equator() {
+    // Two disjoint polygons meeting at the origin mixing -0.0 and +0.0, with
+    // one polygon's exterior exceeding 2,048 vertices to force the sweep-line
+    // validator path.
+    let min_edges = MAX_POLYGONAL_COORDS_PER_RING + 1;
+    let neg_zero_quad = subdivided_coords(
+        &[
+            [-0.0, -0.0],
+            [10.0, -0.0],
+            [10.0, 10.0],
+            [-0.0, 10.0],
+            [-0.0, -0.0],
+        ],
+        min_edges,
+    );
+    let poly_with_mixed_zero = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [neg_zero_quad],
+            [[[0.0, 0.0], [-5.0, 0.0], [-5.0, -5.0], [0.0, -5.0], [0.0, 0.0]]]
+        ]
+    });
+    let validated =
+        validated_already_canonical_polygonal_geojson(poly_with_mixed_zero.as_object().unwrap())
+            .expect("valid polygons touching at mixed -0.0 / +0.0 origin must pass");
+    for coord in validated
+        .geometry
+        .0
+        .iter()
+        .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors().iter()))
+        .flat_map(|ring| ring.0.iter())
+    {
+        if coord.x == 0.0 {
+            assert!(coord.x.is_sign_positive(), "expected +0.0, got -0.0 for x");
+        }
+        if coord.y == 0.0 {
+            assert!(coord.y.is_sign_positive(), "expected +0.0, got -0.0 for y");
+        }
+    }
+    let out_x = validated.geojson["coordinates"][0][0][0][0]
+        .as_f64()
+        .unwrap();
+    let out_y = validated.geojson["coordinates"][0][0][0][1]
+        .as_f64()
+        .unwrap();
+    assert!(out_x.is_sign_positive() && out_y.is_sign_positive());
 }

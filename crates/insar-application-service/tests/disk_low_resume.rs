@@ -513,13 +513,16 @@ fn task_resume_and_item_resume_bypass_corrupt_batch_snapshot_and_negative_cache_
         "item resume must issue at most one probe"
     );
     assert!(
-        first_elapsed < Duration::from_millis(350),
+        first_elapsed < Duration::from_secs(1),
         "single item resume must not double-pay probe timeout ({first_elapsed:?})"
     );
     assert_ne!(item_resumed.status, TaskLifecycleStatus::Paused);
 
     // 3. Immediately resume a second paused task on the same output volume:
-    // must hit the timeout negative cache (< 60ms) without spawning another probe thread.
+    // pass a much longer probe timeout so hitting the timeout negative cache
+    // is proven directly by probe call count == 1 and returning well before
+    // the probe timeout even on slow CI runners with SQLite jitter.
+    let second_timeout = Duration::from_secs(5);
     let second_start = Instant::now();
     let _ = service
         .task_item_action_with_bounded_free_space_probe(
@@ -528,14 +531,18 @@ fn task_resume_and_item_resume_bypass_corrupt_batch_snapshot_and_negative_cache_
             "corrupt-batch-task-2-item".to_owned(),
             UnifiedTaskItemAction::Resume,
             hung.clone(),
-            Duration::from_millis(120),
+            second_timeout,
         )
         .expect("second item resume must hit timeout negative cache");
     let second_elapsed = second_start.elapsed();
-    assert_eq!(hung.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hung.calls.load(Ordering::SeqCst),
+        1,
+        "second resume must hit timeout negative cache without invoking probe again"
+    );
     assert!(
-        second_elapsed < Duration::from_millis(60),
-        "second resume must hit timeout negative cache immediately ({second_elapsed:?})"
+        second_elapsed < Duration::from_secs(2),
+        "second resume must hit timeout negative cache instead of waiting on {second_timeout:?} ({second_elapsed:?})"
     );
 
     {

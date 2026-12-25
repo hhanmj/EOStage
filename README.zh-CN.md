@@ -237,7 +237,7 @@ npm --prefix ui run tauri:dev
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.3},
+  version = {0.1.4},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}

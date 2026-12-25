@@ -52,14 +52,14 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
       checkAppUpdate: async () => {
         updateChecks += 1;
         return {
-          current_version: "0.1.3",
+          current_version: "0.1.4",
           latest_version: "v0.2.0",
           has_update: true,
           release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
           release_notes: "New features",
           checked_at: "2026-11-30T09:00:00Z",
           status: "update_available",
-          message_zh: "发现新版本 v0.2.0（当前 0.1.3），可前往下载安装。",
+          message_zh: "发现新版本 v0.2.0（当前 0.1.4），可前往下载安装。",
         };
       },
       openExternalUrl: async (url: string) => {
@@ -72,17 +72,19 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   // 1. Expanded rail -> ? button opens About modal, update check is NOT called automatically
   const view = render(
     <I18nProvider>
-      <DesktopActivityRail
-        activeRoute="chat"
-        onNavigate={() => {}}
-        sidebarCollapsed={false}
-        onReplayOnboarding={() => {
-          replayClicks += 1;
-        }}
-        onReplayWelcome={() => {
-          welcomeClicks += 1;
-        }}
-      />
+      <div className="sp-modern">
+        <DesktopActivityRail
+          activeRoute="chat"
+          onNavigate={() => {}}
+          sidebarCollapsed={false}
+          onReplayOnboarding={() => {
+            replayClicks += 1;
+          }}
+          onReplayWelcome={() => {
+            welcomeClicks += 1;
+          }}
+        />
+      </div>
     </I18nProvider>
   );
 
@@ -95,6 +97,12 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   // Onboarding replay button immediately visible and functional (run_full_e2e_audit M0)
   const replayBtn = view.getByTestId("rail-replay-onboarding-btn");
   assert.ok(replayBtn);
+  assert.equal(replayBtn.textContent, "操作引导");
+  assert.equal(modal.className.includes("z-[1250]"), true, "About modal must inherit ModalOverlay z-[1250] inside .sp-modern");
+  assert.equal(modal.className.includes("z-50"), false, "About modal must not override ModalOverlay with z-50");
+  assert.equal(modal.className.includes("bg-black/45"), true, "About modal must inherit ModalOverlay light backdrop");
+  assert.equal(modal.className.includes("dark:bg-black/65"), true, "About modal must inherit ModalOverlay dark backdrop");
+  assert.equal(modal.className.includes("bg-black/35"), false, "About modal must not override with bg-black/35");
 
   // Explicit check update
   fireEvent.click(view.getByTestId("about-check-update-btn"));
@@ -217,7 +225,7 @@ test("AboutEOStageModal invalidates in-flight update checks across close and reo
 
   await act(async () => {
     resolveStaleCheck({
-      current_version: "0.1.3",
+      current_version: "0.1.4",
       latest_version: "v9.9.9",
       has_update: true,
       release_url: "https://github.com/hhanmj/EOStage/releases/tag/v9.9.9",
@@ -301,7 +309,7 @@ test("AboutEOStageModal renders one-click download button when an update is foun
   const startedUpdates: string[] = [];
   let closed = 0;
   const mockResult = {
-    current_version: "0.1.3",
+    current_version: "0.1.4",
     latest_version: "v0.2.0-beta.1",
     has_update: true,
     release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0-beta.1",
@@ -366,7 +374,7 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
           }
           if (callIndex === 2) {
             return Promise.resolve({
-              current_version: "0.1.3",
+              current_version: "0.1.4",
               latest_version: "v0.2.0",
               has_update: true,
               release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
@@ -405,14 +413,14 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   // up_to_date state
   await act(async () => {
     resolveCheck({
-      current_version: "0.1.3",
-      latest_version: "v0.1.3",
+      current_version: "0.1.4",
+      latest_version: "v0.1.4",
       has_update: false,
       release_url: null,
       release_notes: null,
       checked_at: "2026-12-18T10:00:00Z",
       status: "up_to_date",
-      message_zh: "当前已是最新版本。",
+      message_zh: "当前已是最新版本 v0.1.4",
     });
   });
   await waitFor(() => assert.ok(view.getByTestId("about-update-status") !== null));

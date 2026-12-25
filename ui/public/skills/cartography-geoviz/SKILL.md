@@ -139,3 +139,8 @@ checks is not a reason to render again.
 - **Failure modes:** stop or qualify delivery when denominators, CRS, units, accessibility, or cross-panel comparability are unresolved.
 - **Deliverables:** final map, legend and units, data/source note, projection and classification rationale, accessibility note, and reproducible style or code.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before using version-sensitive APIs and record the checked date.
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials or network access are required; cartography checks run offline on the data and layers the user already has.
+- **Out of scope**: Do not use for diagnostic statistical plots, for georeferencing or reprojection repair, or for assigning satellite processing levels to imagery.

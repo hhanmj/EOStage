@@ -343,8 +343,13 @@ fn the_streaming_seal_reads_staged_rows_in_bounded_batches() {
 /// #22 B slice 3(b) review fix 2: a streaming seal variant with a catalogue
 /// cache pointer must exist, publish the same batch/rows/blob as the classic
 /// cache-pointer seal, and write the cache pointer row.
+static OVERLAY_REVISION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn streaming_cache_pointer_seal_publishes_batch_and_pointer() {
+    let _overlay_guard = OVERLAY_REVISION_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let database = TempDatabase::new("stream-cache");
     let mut store = TaskStore::open(database.path()).unwrap();
     let items = candidates(120);
@@ -430,4 +435,92 @@ fn streaming_seal_never_decodes_the_whole_blob() {
         .unwrap()
         .expect("the sealed batch must load");
     assert_eq!(batch.candidates.len(), 600);
+}
+
+#[test]
+fn streaming_seal_preserves_captured_overlay_revision_across_bump() {
+    let _overlay_guard = OVERLAY_REVISION_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let previous = insar_core::active_control_plane_overlay_revision();
+    struct RestoreRevision(u64);
+    impl Drop for RestoreRevision {
+        fn drop(&mut self) {
+            insar_core::set_active_control_plane_overlay_revision(self.0);
+        }
+    }
+    let _restore = RestoreRevision(previous);
+    insar_core::set_active_control_plane_overlay_revision(10);
+    let database = TempDatabase::new("overlay-rev-span");
+    let mut store = TaskStore::open(database.path()).unwrap();
+    let request_id = "request-overlay-span";
+    let batch_id = "overlay-span-batch";
+    let items = candidates(4);
+    let query = insar_core::CatalogSearchQuery {
+        logical_dataset: "optical.sentinel-2.l2a".to_owned(),
+        provider_id: "fixture.catalog".to_owned(),
+        native_collection_id: "SENTINEL-2".to_owned(),
+        aoi_geojson: None,
+        cursor: None,
+        result_limit: Some(10),
+        filters: Map::new(),
+    };
+    let header = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: batch_id.to_owned(),
+        provider_id: query.provider_id.clone(),
+        created_at: "2026-07-01T00:00:00Z".to_owned(),
+        aoi_name: "fixture".to_owned(),
+        aoi_geojson: None,
+        query: serde_json::to_value(&query)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        search_stats: None,
+        candidates: Vec::new(),
+    };
+    store
+        .begin_search_batch_staging(&StoreSearchBatchStagingRequest {
+            request_id: request_id.to_owned(),
+            batch_header: header,
+            workbench: workbench(batch_id),
+            max_candidates: 100,
+        })
+        .unwrap();
+    store
+        .append_search_batch_staging_candidates(request_id, &items)
+        .unwrap();
+
+    let captured_revision = insar_core::active_control_plane_overlay_revision();
+    let cache_key =
+        insar_core::catalog_search_cache_key_with_overlay_revision(&query, captured_revision)
+            .unwrap();
+    // Simulate a background overlay hot-update completing while the search is in flight.
+    insar_core::set_active_control_plane_overlay_revision(11);
+
+    let now_epoch = 1_800_000_000_u64;
+    let seal_result = store
+        .seal_catalog_search_batch_staging_with_cache_streaming_with_overlay_revision(
+            request_id,
+            Some(stats(items.len() as u64)),
+            true,
+            &query,
+            &cache_key,
+            now_epoch,
+            captured_revision,
+        );
+    // Restore global revision immediately before asserting.
+    insar_core::set_active_control_plane_overlay_revision(previous);
+    seal_result.expect("in-flight search spanning an overlay bump must seal cleanly");
+
+    // Stored entry is keyed under captured revision 10, not revision 11.
+    let hit_r10 = store
+        .load_catalog_cache_hit_with_overlay_revision(&query, now_epoch, 60, 10)
+        .unwrap();
+    assert!(hit_r10.is_some());
+    let hit_r11 = store
+        .load_catalog_cache_hit_with_overlay_revision(&query, now_epoch, 60, 11)
+        .unwrap();
+    assert!(hit_r11.is_none());
 }

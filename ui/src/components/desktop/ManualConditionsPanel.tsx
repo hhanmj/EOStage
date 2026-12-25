@@ -48,6 +48,7 @@ import {
 } from "@/lib/dataSourceFilterContract";
 import { openExternalUrl, type AoiPreviewOk, type Bbox } from "@/lib/bridge";
 import type { GacosSentinel1ImportInfo } from "./GacosBatchPreviewPanel";
+import { LocalBurstSafePanel } from "./LocalBurstSafePanel";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
 import {
   initialGroupState,
@@ -238,6 +239,10 @@ export interface WorkbenchToolOptionsSnapshot {
   gemSlipType?: "ALL" | "Reverse" | "Normal" | "Strike-Slip" | "Subduction" | "Spreading";
   gemMinSlipRate?: string;
   gemFaultQuery?: string;
+  swotSubtype?: string;
+  swotCycle?: string;
+  swotPass?: string;
+  swotContinent?: string;
   nisarProductLevel?: string;
   nisarReleaseTiers?: ("validated" | "provisional")[];
   geeAssetId: string;
@@ -491,6 +496,10 @@ let workbenchToolOptionsState: WorkbenchToolOptionsSnapshot = {
   gemSlipType: "ALL",
   gemMinSlipRate: "",
   gemFaultQuery: "",
+  swotSubtype: "ALL",
+  swotCycle: "",
+  swotPass: "",
+  swotContinent: "ALL",
   nisarProductLevel: "RSLC",
   nisarReleaseTiers: ["validated", "provisional"],
   geeAssetId: "ALL",
@@ -753,6 +762,8 @@ export interface ManualConditionsPanelProps {
   searching: boolean;
   searchError?: string | null;
   onTriggerSearch: () => void;
+  onSwitchChannelToSystemProxyAndRetry?: () => void;
+  switchingChannelProxy?: boolean;
   onCancelSearch?: () => void;
   cancellingSearch?: boolean;
   activeSourceView?: SourceView | null;
@@ -950,6 +961,8 @@ export function ManualConditionsPanel({
   searching,
   searchError,
   onTriggerSearch,
+  onSwitchChannelToSystemProxyAndRetry,
+  switchingChannelProxy = false,
   onCancelSearch,
   cancellingSearch = false,
   activeSourceView,
@@ -2269,6 +2282,7 @@ export function ManualConditionsPanel({
   const headerCategoryBadge = (() => {
     const B = WORKBENCH_LOCALE_TEXT[locale].categoryBadge;
     if (scientificMode === "gee") return "GEE";
+    if (scientificMode === "burst_safe") return "SAFE";
     if (scientificMode === "dem") return "DEM";
     if (scientificMode === "orbit") {
       return B.orbit;
@@ -2312,6 +2326,7 @@ export function ManualConditionsPanel({
 
   const topModeSelectValue = (() => {
     if (scientificMode === "gee") return "gee";
+    if (scientificMode === "burst_safe") return "burst_safe";
     if (scientificMode === "convert") return "convert";
     return "sar";
   })();
@@ -2319,6 +2334,10 @@ export function ManualConditionsPanel({
   const handleTopModeSelectChange = (val: string) => {
     if (val === "gee") {
       onScientificModeChange("gee");
+      return;
+    }
+    if (val === "burst_safe") {
+      onScientificModeChange("burst_safe");
       return;
     }
     if (val === "convert" || val === "convert:sarscape" || val === "convert:ellipsoid") {
@@ -2396,6 +2415,10 @@ export function ManualConditionsPanel({
               label: WORKBENCH_LOCALE_TEXT[locale].modes.demConvert,
             },
             {
+              value: "burst_safe",
+              label: WORKBENCH_LOCALE_TEXT[locale].modes.burstSafe,
+            },
+            {
               value: "gee",
               label: WORKBENCH_LOCALE_TEXT[locale].modes.gee,
             },
@@ -2458,6 +2481,9 @@ export function ManualConditionsPanel({
                       className="sr-only"
                       tabIndex={-1}
                     >
+                      {!sourceGroups.some((group) => group.options.some((option) => option.value === activeResourceId)) && (
+                        <option value={activeResourceId}>{activeSourceCardTitle}</option>
+                      )}
                       {sourceGroups.map((grp) => (
                         <optgroup key={grp.group} label={grp.group}>
                           {grp.options.map((opt) => (
@@ -4232,6 +4258,7 @@ export function ManualConditionsPanel({
                     "science.nasa.black-marble.v1",
                     "science.nasa.emit.l2a.v1",
                     "science.nasa.ecostress.l2t.v1",
+                    "science.swot.l2-hr.hydrology.v1",
                     "science.dlr.enmap.l2a.v1",
                     "science.aws.sentinel-1-grd.v1",
                     "science.noaa.aws-weather.v1",
@@ -4581,6 +4608,128 @@ export function ManualConditionsPanel({
                           />
                         </div>
                       )}
+                      {activeResourceId === "science.swot.l2-hr.hydrology.v1" && (() => {
+                        const activeSubproduct = ["ALL", "LakeSP", "RiverSP", "Raster"].includes(
+                          toolOptions.openGeodataSubProduct,
+                        )
+                          ? toolOptions.openGeodataSubProduct
+                          : "ALL";
+                        const subtypeOptions =
+                          activeSubproduct === "LakeSP"
+                            ? [
+                                { value: "ALL", label: T.swotSubtypeAll },
+                                { value: "Obs", label: T.swotLakeObs },
+                                { value: "Prior", label: T.swotLakePrior },
+                                { value: "Unassigned", label: T.swotLakeUnassigned },
+                              ]
+                            : activeSubproduct === "RiverSP"
+                              ? [
+                                  { value: "ALL", label: T.swotSubtypeAll },
+                                  { value: "Reach", label: T.swotRiverReach },
+                                  { value: "Node", label: T.swotRiverNode },
+                                ]
+                              : activeSubproduct === "Raster"
+                                ? [
+                                    { value: "ALL", label: T.swotSubtypeAll },
+                                    { value: "100m", label: T.swotRaster100m },
+                                    { value: "250m", label: T.swotRaster250m },
+                                  ]
+                                : [];
+                        const activeSubtype = subtypeOptions.some((o) => o.value === toolOptions.swotSubtype)
+                          ? (toolOptions.swotSubtype || "ALL")
+                          : "ALL";
+                        return (
+                          <div className="flex flex-col gap-2" data-testid="nasa-swot-l2-panel">
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.swotSubproductLabel}</span>
+                              <SpSelect
+                                value={activeSubproduct}
+                                onChange={(val) =>
+                                  updateWorkbenchToolOptions({
+                                    openGeodataSubProduct: val,
+                                    swotSubtype: "ALL",
+                                    ...(val === "Raster" ? { swotContinent: "ALL" } : {}),
+                                  })
+                                }
+                                options={[
+                                  { value: "ALL", label: T.swotAll },
+                                  { value: "LakeSP", label: T.swotLakeSp },
+                                  { value: "RiverSP", label: T.swotRiverSp },
+                                  { value: "Raster", label: T.swotRaster },
+                                ]}
+                                aria-label={T.swotSubproductAria}
+                              />
+                            </div>
+                            {subtypeOptions.length > 0 && (
+                              <div className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotSubtypeLabel}</span>
+                                <SpSelect
+                                  value={activeSubtype}
+                                  onChange={(val) => updateWorkbenchToolOptions({ swotSubtype: val })}
+                                  options={subtypeOptions}
+                                  aria-label={T.swotSubtypeAria}
+                                />
+                              </div>
+                            )}
+                            {activeSubproduct !== "Raster" && (
+                              <div className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotContinentLabel}</span>
+                                <SpSelect
+                                  value={toolOptions.swotContinent || "ALL"}
+                                  onChange={(val) => updateWorkbenchToolOptions({ swotContinent: val })}
+                                  options={[
+                                    { value: "ALL", label: T.swotContinentAll },
+                                    { value: "AS", label: T.swotContinentAs },
+                                    { value: "EU", label: T.swotContinentEu },
+                                    { value: "NA", label: T.swotContinentNa },
+                                    { value: "SA", label: T.swotContinentSa },
+                                    { value: "AF", label: T.swotContinentAf },
+                                    { value: "AU", label: T.swotContinentAu },
+                                    { value: "SI", label: T.swotContinentSi },
+                                    { value: "GR", label: T.swotContinentGr },
+                                    { value: "AR", label: T.swotContinentAr },
+                                  ]}
+                                  aria-label={T.swotContinentAria}
+                                />
+                              </div>
+                            )}
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotCycleLabel}</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={toolOptions.swotCycle || ""}
+                                  onChange={(e) =>
+                                    updateWorkbenchToolOptions({
+                                      swotCycle: e.target.value.replace(/[^0-9]/g, "").slice(0, 3),
+                                    })
+                                  }
+                                  placeholder={T.swotCyclePlaceholder}
+                                  aria-label={T.swotCycleLabel}
+                                  className="h-8 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                                />
+                              </label>
+                              <label className="flex flex-col gap-1">
+                                <span className="text-xs text-sp-text-secondary">{T.swotPassLabel}</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={toolOptions.swotPass || ""}
+                                  onChange={(e) =>
+                                    updateWorkbenchToolOptions({
+                                      swotPass: e.target.value.replace(/[^0-9]/g, "").slice(0, 3),
+                                    })
+                                  }
+                                  placeholder={T.swotPassPlaceholder}
+                                  aria-label={T.swotPassLabel}
+                                  className="h-8 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        );
+                      })()}
                       {activeResourceId === "science.dlr.enmap.l2a.v1" && (
                         <div
                           data-testid="dlr-enmap-search-only-note"
@@ -5585,7 +5734,13 @@ export function ManualConditionsPanel({
 
                   {profile?.beamModes && visibleFilterFields(profile, "advanced").some((f) => f.id === "beamModes") && (
                     <div className="flex flex-col gap-1" data-condition-field="beamModes">
-                      <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.beamMode")}</span>
+                      <span className="text-xs text-sp-text-secondary">
+                        {t(
+                          profile.selector === "SLC-BURST"
+                            ? "mapWorkbench.conditions.beamModeSwath"
+                            : "mapWorkbench.conditions.beamMode",
+                        )}
+                      </span>
                       {profile.beamModes.multiple ? (
                         <div className="flex flex-wrap gap-1.5 pt-0.5">
                           {profile.beamModes.options.map((mode) => {
@@ -5614,7 +5769,7 @@ export function ManualConditionsPanel({
                           })}
                         </div>
                       ) : (
-                        <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
+                        <div className="flex flex-wrap items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                           {[
                             { label: t("mapWorkbench.conditions.all"), val: "" },
                             ...profile.beamModes.options.map((m) => ({ label: m, val: m })),
@@ -6395,7 +6550,10 @@ export function ManualConditionsPanel({
           );
         })()}
 
-        {/* ================= 模式 5: Google Earth Engine 云端计算与分块下载 ================= */}
+        {/* ================= 模式 5: 本地 Burst 重构标准 ESA .SAFE ================= */}
+        {scientificMode === "burst_safe" && <LocalBurstSafePanel />}
+
+        {/* ================= 模式 6: Google Earth Engine 云端计算与分块下载 ================= */}
         {scientificMode === "gee" && (
           <GeeWorkbenchPanel
             workingAoi={workingAoi}
@@ -6411,12 +6569,23 @@ export function ManualConditionsPanel({
       </div>
 
       {/* 底部检索按钮与内联结果摘要（EOStage Concentric Shell 检索动作栏） */}
-      {scientificMode !== "gee" && (
+      {scientificMode !== "gee" && scientificMode !== "burst_safe" && (
       <div className="p-2.5 border-t border-sp-line bg-[#fafafa] dark:bg-[#141416] flex flex-col gap-2 shrink-0">
         {/* SAR 模式显示检索错误 (Item 1) */}
         {scientificMode === "sar" && searchError && (
-          <div className="text-xs text-sp-danger-text leading-tight px-1 break-words">
-            {searchError}
+          <div className="flex flex-col items-start gap-1 px-1 text-xs text-sp-danger-text leading-tight break-words">
+            <span>{searchError}</span>
+            {onSwitchChannelToSystemProxyAndRetry && (
+              <button
+                type="button"
+                data-testid="conditions-switch-proxy-retry-btn"
+                disabled={searching || switchingChannelProxy}
+                onClick={onSwitchChannelToSystemProxyAndRetry}
+                className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+              >
+                <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -6424,25 +6593,42 @@ export function ManualConditionsPanel({
         {inlineToolResult && (
           <div
             className={cn(
-              "flex items-center justify-between gap-1 px-2 py-1 rounded-sp-sm text-xs leading-snug ring-1",
+              "flex flex-col gap-1 px-2 py-1 rounded-sp-sm text-xs leading-snug ring-1",
               inlineToolResult.ok
                 ? "bg-sp-surface text-sp-success-text ring-sp-line"
                 : "bg-sp-danger-bg text-sp-danger-text ring-sp-line"
             )}
           >
-            <span className="truncate flex-1" title={inlineToolResult.message}>
-              {inlineToolResult.message}
-            </span>
-            {onDismissToolResult && (
-              <button
-                type="button"
-                onClick={onDismissToolResult}
-                aria-label={t("mapWorkbench.conditions.dismissNotice")}
-                className="h-4 w-4 shrink-0 inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text rounded-sp-sm cursor-pointer"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
+            <div className="flex items-center justify-between gap-1">
+              <span className="truncate flex-1" title={inlineToolResult.message}>
+                {inlineToolResult.message}
+              </span>
+              {onDismissToolResult && (
+                <button
+                  type="button"
+                  onClick={onDismissToolResult}
+                  aria-label={t("mapWorkbench.conditions.dismissNotice")}
+                  className="h-4 w-4 shrink-0 inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text rounded-sp-sm cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+            {!inlineToolResult.ok &&
+              !(scientificMode === "sar" && searchError) &&
+              onSwitchChannelToSystemProxyAndRetry && (
+                <div>
+                  <button
+                    type="button"
+                    data-testid="tool-switch-proxy-retry-btn"
+                    disabled={searching || switchingChannelProxy}
+                    onClick={onSwitchChannelToSystemProxyAndRetry}
+                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                  >
+                    <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
+                  </button>
+                </div>
+              )}
           </div>
         )}
 

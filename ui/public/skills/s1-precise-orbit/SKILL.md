@@ -40,3 +40,8 @@ Activate this skill whenever matching, validating, or batch-downloading orbit ep
 ## Deliverable & Verification Protocol
 
 Consult `references/s1-orbit-matching.md` for canonical `.SAFE` and `.EOF` naming conventions, and report a per-scene match table (`Scene ID`, `Platform`, `Sensing UTC`, `Matched Orbit Class POEORB/RESORB`, `EOF Filename / Validity Enclosure`, `Plan Status`).
+
+## Boundaries
+
+- **Auth prerequisites**: Downloading AUX_POEORB or AUX_RESORB files requires Copernicus CDSE or ASF Earthdata credentials; scanning local SAFE directories needs none.
+- **Out of scope**: Do not use for non-Sentinel-1 missions, for extrapolating orbits beyond the published ephemeris, or for DEM datum conversion.

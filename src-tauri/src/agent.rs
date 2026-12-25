@@ -44,13 +44,58 @@ const GEE_AGENT_SYSTEM_PROMPT: &str = "\
 GEE 云端计算与分块下载套件（内置算子免 Python；若已设置工作区 AOI 可省略 `bbox`，勿输出本机路径或内部编号）：\n\
 - 目录配数：`gee_catalog_search`（检索官方/社区目录）、`gee_dataset_advisor`（recommend 配数 / compare / verify）\n\
 - 预检与计算：`gee_check_availability`（景数与分块）、`gee_export_preflight`（离线预算/可分块判定，PCA/RSEI 禁止独立分块）、`gee_cloud_analyze`（composite / index / zonal_stats / change_detect / time_series，自动生成主地图预览）、`gee_quota_status`\n\
-- 分块导出与脚本：`gee_chunked_download`（<=9 块直接导出 Float32 GeoTIFF，10..=64 块需用户确认，>64 块拒绝且禁止静默降采样）、`gee_script_inspect`（自定义 `ee` 脚本审查与批准运行）\n\
+- 分块导出与脚本：`gee_chunked_download`（<=9 块直接导出 Float32 GeoTIFF，10..=64 块需用户确认，>64 块拒绝且禁止静默降采样）、`gee_script_inspect`（生成只读云端分析方案与确认卡，预检安全性与量纲，由用户批准运行）\n\
 - 本地 GIS 工具链：`gis_toolchains_status` / `gis_external_execute`（开启 GDAL 插件模块后还将解锁 `gis_local_process`）";
 
 #[derive(Clone)]
 pub struct DesktopGeeAgentService {
     pub inner: AgentApplication,
     pub hyp3_runtime: Option<crate::hyp3::Hyp3RuntimeState>,
+}
+
+fn nisar_subset_error_class(code: &str) -> ErrorClass {
+    let upper = code.to_ascii_uppercase();
+    if upper.contains("AUTH")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("UNAUTHORIZED")
+        || upper.contains("FORBIDDEN")
+        || upper.contains("SESSION")
+    {
+        ErrorClass::Authentication
+    } else if upper.contains("UNSUPPORTED") {
+        ErrorClass::Unsupported
+    } else if upper.contains("MISSING")
+        || upper.contains("INVALID")
+        || upper.contains("EMPTY")
+        || upper.contains("NO_ELIGIBLE")
+        || upper.contains("NO_COMMON_POLARIZATION")
+        || upper.contains("REQUEST_INVALID")
+    {
+        ErrorClass::InvalidParameters
+    } else {
+        ErrorClass::Business
+    }
+}
+
+fn normalize_nisar_frequency_strict(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("A") || trimmed.eq_ignore_ascii_case("frequencyA") {
+        Some("A")
+    } else if trimmed.eq_ignore_ascii_case("B") || trimmed.eq_ignore_ascii_case("frequencyB") {
+        Some("B")
+    } else {
+        None
+    }
+}
+
+fn is_valid_wgs84_bbox(b: [f64; 4]) -> bool {
+    b.iter().all(|x| x.is_finite())
+        && b[0] >= -180.0
+        && b[2] <= 180.0
+        && b[1] >= -90.0
+        && b[3] <= 90.0
+        && b[2] > b[0]
+        && b[3] > b[1]
 }
 
 impl DesktopGeeAgentService {
@@ -106,6 +151,15 @@ impl DesktopGeeAgentService {
             }))),
         }
     }
+}
+
+fn host_session_scope_from_input(input: &Value) -> Option<String> {
+    input
+        .get("_eostage_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sid| crate::gee_cloud_suite::is_safe_artifact_segment(sid))
+        .map(str::to_owned)
 }
 
 fn collect_lon_lat_points(val: &Value, pts: &mut Vec<(f64, f64)>) {
@@ -486,20 +540,39 @@ impl UnifiedApplication for DesktopGeeAgentService {
         options: &Value,
     ) -> Result<Value, ErrorClass> {
         // Agent subset fidelity: when the user checked "按 AOI 范围裁剪" on the
-        // Agent confirm card (baked into the approved plan as
-        // options.nisar_subset), a NISAR RSLC batch must create a real AOI
-        // subset task (prepare → confirm → start, preserving frequency,
-        // polarizations, AOI bbox and the *_SUBSET.h5 output) — never degrade
-        // into a full-scene download of tens of GB.
-        if options.get("nisar_subset").and_then(Value::as_bool) == Some(true) {
+        // Agent confirm card (or the Agent proposed create_task with explicit
+        // options.nisar_subset / options.subset_mode = "aoi_subset"), a NISAR
+        // RSLC batch must create a real AOI subset task (prepare -> confirm ->
+        // start, preserving frequency, polarizations, AOI bbox and the
+        // *_SUBSET.h5 output) — never degrade into a full-scene download.
+        let explicit_subset = options.get("nisar_subset").and_then(Value::as_bool);
+        let explicit_mode = options.get("subset_mode").and_then(Value::as_str);
+        let want_subset = explicit_subset == Some(true)
+            || (explicit_subset.is_none() && explicit_mode == Some("aoi_subset"));
+        if want_subset {
             if let Some(result) =
                 self.try_create_nisar_subset_task(batch_id, revision, item_ids, options)?
             {
                 return Ok(result);
             }
         }
+        // Strip Agent-only NISAR subset keys before forwarding to
+        // UnifiedCreateTaskOptions (which uses deny_unknown_fields).
+        let mut forwarded = options.clone();
+        if let Some(obj) = forwarded.as_object_mut() {
+            for key in [
+                "nisar_subset",
+                "subset_mode",
+                "selected_frequency",
+                "selected_frequencies",
+                "selected_polarizations",
+                "aoi_bbox",
+            ] {
+                obj.remove(key);
+            }
+        }
         self.inner
-            .application_create_task(batch_id, revision, item_ids, options)
+            .application_create_task(batch_id, revision, item_ids, &forwarded)
     }
     fn application_task_action(
         &self,
@@ -724,7 +797,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "asset_id": { "type": "string", "description": "GEE 数据集 ID，如 COPERNICUS/S2_SR_HARMONIZED" },
                         "operation": { "type": "string", "enum": ["composite", "index", "zonal_stats", "change_detect", "time_series"], "description": "计算类型" },
-                        "index_name": { "type": "string", "enum": ["NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF"], "description": "内置物理定标指数名称（index / change_detect / time_series / zonal_stats 可用）" },
+                        "index_name": { "type": "string", "enum": ["NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF", "LST_C", "dNBR", "RdNBR", "FVC", "S1_FLOOD"], "description": "内置物理定标指数名称（LST_C 仅 Landsat C2 L2 / MODIS MOD11A1 / MYD11A1；dNBR / RdNBR / S1_FLOOD 仅用于 change_detect 前后两期对比；FVC 支持光学与 MODIS MOD13Q1）" },
+                        "cloud_mask_mode": { "type": "string", "enum": ["auto", "cs_plus", "scl", "qa_pixel", "none"], "description": "像元级去云模式：auto（默认，按传感器自动选 Cloud Score+ / QA_PIXEL / 早期景 SCL 回退）、cs_plus、scl、qa_pixel 或 none" },
+                        "sar_linear_power": { "type": "boolean", "description": "Sentinel-1 GRD 时间合成时是否先将 dB 转为线性功率（10^(dB/10)）再合成并转回 dB，默认 true" },
                         "reducer": { "type": "string", "enum": ["median", "mean", "min", "max", "mosaic"], "description": "时间合成方式，默认 median" },
                         "bbox": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "[west, south, east, north]；若已有 AOI 可省略" },
                         "start_date": { "type": "string", "description": "起始日期 YYYY-MM-DD（单期计算起点；若未提供 before_start_date，则亦作为 change_detect 前一期起点）" },
@@ -767,7 +842,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             },
             ToolDescription {
                 name: "gee_script_inspect".into(),
-                description: "检查自定义 Python Earth Engine (`ee`) 脚本的安全性与遥感物理量纲，并在界面生成待用户确认运行的脚本卡片".into(),
+                description: "依据自然语言目标生成云端 Earth Engine 分析方案，预检安全性与遥感物理量纲，并在界面生成只读方案与配额确认卡供用户批准运行".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -822,6 +897,33 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "probe_versions": { "type": "boolean", "description": "是否探查各外部工具与 Conda Python 实时版本号（默认 false，快速静态检测）" }
                     }
+                }),
+            },
+            ToolDescription {
+                name: "plan_local_s1_burst_safe".into(),
+                description: "只读扫描本地 Sentinel-1 SLC-BURST 目录（支持子目录 7.tiff+7.xml 与平铺命名，自动忽略 *.eostage-conflict-* 与已有 *.SAFE），按平台与任务号规划标准 ESA .SAFE 分组、统计孤立文件并检查 ESD 连续性。绝不修改或删除任何原始文件。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "input_dir": { "type": "string", "description": "本地 Sentinel-1 Burst 目录的绝对路径（须位于受控/授权目录内）" },
+                        "output_dir": { "type": "string", "description": "可选输出目录绝对路径（留空则默认与 input_dir 相同）" }
+                    },
+                    "required": ["input_dir"]
+                }),
+            },
+            ToolDescription {
+                name: "reconstruct_local_s1_burst_safe".into(),
+                description: "将本地已下载的 Sentinel-1 SLC-BURST 目录离线重组为标准 ESA .SAFE 目录（原子写入与校验）。默认不覆盖已存在的 .SAFE（overwrite_existing=false），且绝不修改或删除原始 Burst .tiff/.xml 与 *.eostage-conflict-* 备份。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "input_dir": { "type": "string", "description": "本地 Sentinel-1 Burst 目录的绝对路径（须位于受控/授权目录内）" },
+                        "output_dir": { "type": "string", "description": "可选输出目录绝对路径（留空则默认与 input_dir 相同）" },
+                        "overwrite_existing": { "type": "boolean", "description": "是否覆盖已存在的同名 .SAFE 目录（默认 false，跳过已存在目录）" }
+                    },
+                    "required": ["input_dir"]
                 }),
             },
         ]);
@@ -1107,6 +1209,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
+                        "admin_code": {
+                            "type": "string",
+                            "description": "可选：admin_boundary_search 返回的精确 admin_code（如 datav:540400 或 nominatim:relation:123）；传入时将解析真实多边形面积做校验，避免大型凹多边形地市被外包框误报超限"
+                        },
                         "bbox": {
                             "type": "array",
                             "items": { "type": "number" },
@@ -1248,6 +1354,13 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
             }
         }
+        // Declared negative capability boundaries travel with the description
+        // the model reads. Dynamic `mcp__*` connectors have no catalog row and
+        // get the default remote MCP boundary policy applied at registration.
+        for td in &mut tools {
+            td.description =
+                insar_agent::catalog::runtime_llm_description(&td.name, &td.description);
+        }
         tools
     }
     fn application_call_extension_tool_for_session(
@@ -1288,9 +1401,12 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if let Some(denied) = crate::hyp3_agent::validate_input(tool_id, input) {
             return Some(denied);
         }
+        let host_session_id = host_session_scope_from_input(input);
         let mut clean = input.clone();
         if let Some(obj) = clean.as_object_mut() {
             obj.remove("_eostage_approval_plan_id");
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
         }
         match tool_id {
             "geo_vector_prepare" => {
@@ -1301,6 +1417,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         &app_data_dir,
                         configured_root.as_deref(),
                         &clean,
+                        host_session_id.as_deref(),
                     )
                 {
                     return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1375,6 +1492,24 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
                 None
             }
+            "reconstruct_local_s1_burst_safe" => {
+                let app_data_dir = self.inner.data_root()?;
+                let configured_root = self.inner.application_default_output_root().ok().flatten();
+                if let Err(err) = validate_local_burst_safe_agent_input(
+                    &app_data_dir,
+                    configured_root.as_deref(),
+                    &clean,
+                    true,
+                ) {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -1438,9 +1573,12 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if tool_id != "geo_vector_prepare" {
             return Ok(None);
         }
+        let host_session_id = host_session_scope_from_input(host_input);
         let mut clean = host_input.clone();
         if let Some(obj) = clean.as_object_mut() {
             obj.remove("_eostage_approval_plan_id");
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
         }
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1455,6 +1593,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             &app_data_dir,
             configured_root.as_deref(),
             &clean,
+            host_session_id.as_deref(),
         ) {
             Ok(sha256) => {
                 let mut ann = serde_json::Map::new();
@@ -1619,6 +1758,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             tool_id,
             "geo_vector_prepare" | "geo_vector_inspect_tile" | "geo_vector_vectorize"
         ) {
+            let host_session_id = host_session_scope_from_input(input);
             let clean_input = if matches!(tool_id, "geo_vector_prepare" | "geo_vector_vectorize") {
                 match self.verify_persisted_extension_approval(tool_id, input) {
                     Ok(v) => v,
@@ -1627,6 +1767,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
             } else {
                 input.clone()
             };
+            let mut handler_input = clean_input;
+            if let Some(obj) = handler_input.as_object_mut() {
+                obj.remove("_eostage_session_id");
+                obj.remove("_eostage_run_id");
+            }
             let Some(app_data_dir) = self.inner.data_root() else {
                 return Some(Err(ErrorClass::Internal));
             };
@@ -1637,18 +1782,19 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_prepare(
                         &app_data_dir,
                         configured_root.as_deref(),
-                        &clean_input,
+                        &handler_input,
+                        host_session_id.as_deref(),
                     )
                 }
                 "geo_vector_inspect_tile" => {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_inspect_tile(
                         &app_data_dir,
-                        &clean_input,
+                        &handler_input,
                     )
                 }
                 _ => crate::geodata_tools::geo_vector_agent::handle_geo_vector_vectorize(
                     &app_data_dir,
-                    &clean_input,
+                    &handler_input,
                 ),
             };
             return Some(Ok(result));
@@ -1678,6 +1824,20 @@ impl UnifiedApplication for DesktopGeeAgentService {
             }
             return Some(self.call_gis_extension_tool(tool_id, &clean_input));
         }
+        if matches!(
+            tool_id,
+            "plan_local_s1_burst_safe" | "reconstruct_local_s1_burst_safe"
+        ) {
+            let clean_input = if tool_id == "reconstruct_local_s1_burst_safe" {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(v) => v,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                input.clone()
+            };
+            return Some(self.call_local_burst_safe_extension_tool(tool_id, &clean_input));
+        }
         if !matches!(
             tool_id,
             "gee_catalog_search"
@@ -1702,8 +1862,14 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 "message": "Google Earth Engine 插件尚未安装或已停用，请在「插件与技能 -> 功能模块」中安装并启用 eostage-gee-plugin 后重试。",
             })));
         }
+        let host_session_id = input
+            .get("_eostage_session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| crate::gee_cloud_suite::is_safe_artifact_segment(s))
+            .map(str::to_owned);
         let is_download_tool = matches!(tool_id, "gee_chunked_download" | "gee_download");
-        let sanitized_input = if is_download_tool {
+        let mut sanitized_input = if is_download_tool {
             let approved_input = match self.verify_persisted_extension_approval(tool_id, input) {
                 Ok(v) => v,
                 Err(denied) => return Some(Ok(denied)),
@@ -1716,6 +1882,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
             }
             clean
         };
+        if let Some(obj) = sanitized_input.as_object_mut() {
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
+        }
         let host_output_path = if is_download_tool {
             let configured_root = self.inner.application_default_output_root().ok().flatten();
             if let Some(cfg_root) = configured_root
@@ -1782,7 +1952,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         let end_date = sanitized_input.get("end_date").and_then(Value::as_str);
 
         let started = std::time::Instant::now();
-        let raw_outcome = crate::gee_cloud_suite::dispatch_gee_geodata_query(
+        let raw_outcome = crate::gee_cloud_suite::dispatch_gee_geodata_query_scoped(
             &app_data_dir,
             tool_id,
             None,
@@ -1791,6 +1961,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             end_date,
             host_output_path_str.as_deref(),
             Some(&sanitized_input),
+            host_session_id.as_deref(),
         );
 
         let trace_safe = match raw_outcome {
@@ -1984,9 +2155,9 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         prompt.push_str("\n\n");
     }
     let local_gis_summary = if gdal_stream_active {
-        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize` / `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe`\n"
     } else {
-        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize` / `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
     };
     prompt.push_str(
         "<available_toolsets>\n\
@@ -2019,8 +2190,8 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     prompt.push_str(
         "## NISAR Range V2 规则\n\
          - `nisar_gcov`、`nisar_gunw`、`nisar_rslc`、`nisar_gslc` 支持 `remote_range` 按研究区局部裁剪下载；严禁声称无法裁剪。\n\
-         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并调用 `nisar_create_subset_task`。\n\
-         - 对 NISAR RSLC 景的按研究区裁剪下载：优先调用 `nisar_create_subset_task`（保留频段/极化/AOI 并产出 `*_SUBSET.h5`）；若走通用 `create_task`，确认卡上的「按 AOI 范围裁剪」勾选会随方案生效——不得在预检已给出子集体积估算后，仍以通用 `create_task` 创建数十 GB 的整景下载任务。\n\n",
+         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并按权限模式提交裁剪下载。\n\
+         - 在 `confirm_changes` 模式下创建 NISAR RSLC 按研究区裁剪下载任务时，请直接通过 `propose_plan` 提交 `create_task`，在 `input.options` 中显式填写 `nisar_subset: true`、`subset_mode: \"aoi_subset\"`、`selected_frequency`、`selected_polarizations`（及可选 `aoi_bbox`），使确认卡直接展示裁剪频段/极化与准确子集体积估算；自动批准模式下可直接调用 `nisar_create_subset_task`。\n\n",
     );
     let gee_flood_hint = if gee_active {
         " 或 `gee_cloud_analyze`"
@@ -2029,7 +2200,7 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(&format!(
         "## Disaster Response Playbooks\n\
-         - 灾害定位：未知坐标时先用 `global_disaster_search`，过大/重名行政区先 `aoi_validate_boundary` 再 `working_aoi_set`。\n\
+         - 灾害定位：未知坐标时先用 `global_disaster_search`；仅在边界存在重名歧义或缺少官方 `admin_code` 的超大未知区域时才先 `aoi_validate_boundary`（有 `datav:`/`nominatim:` 精确编码时直接传 `admin_code` 给 `working_aoi_set` 以保留真实多边形）。\n\
          - 地震/洪涝/山火/滑坡：按场景组合 Sentinel-1/NISAR（走 Range V2）、Sentinel-2/Landsat{gee_flood_hint} 与 DEM。\n\n"
     ));
     let web_search_enabled = app_data_dir
@@ -2233,10 +2404,13 @@ fn collect_relative_skill_files(base_dir: &Path) -> Vec<String> {
             }
             if p.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') {
+                if !name.starts_with('.') && name != "__pycache__" {
                     walk(base, &p, out);
                 }
             } else if p.is_file() {
+                if matches!(p.extension().and_then(|s| s.to_str()), Some("pyc" | "pyo")) {
+                    continue;
+                }
                 if let Ok(rel) = p.strip_prefix(base) {
                     let s = rel.to_string_lossy().replace('\\', "/");
                     if s != "skill.json" {
@@ -2856,11 +3030,89 @@ impl DesktopGeeAgentService {
         }
     }
 
+    fn parse_validate_boundary_admin_code(raw: &str) -> Result<(String, String), &'static str> {
+        if raw.is_empty() || raw.chars().count() > 160 || raw.chars().any(char::is_control) {
+            return Err("admin_code 格式无效（包含控制字符或超长）");
+        }
+        if let Some(id) = raw.strip_prefix("datav:") {
+            let trimmed = id.trim();
+            if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(("datav".to_owned(), trimmed.to_owned()));
+            }
+            return Err("datav admin_code 必须是 6 位数字编码");
+        }
+        if raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(("datav".to_owned(), raw.to_owned()));
+        }
+        let nom_id = raw.strip_prefix("nominatim:").map(str::trim).unwrap_or(raw);
+        if let Some((kind, num)) = nom_id.split_once(':') {
+            if matches!(kind, "node" | "way" | "relation")
+                && num.parse::<u64>().ok().is_some_and(|v| v > 0)
+            {
+                return Ok(("nominatim".to_owned(), format!("{kind}:{num}")));
+            }
+        }
+        Err("不支持的 admin_code 前缀或格式；仅支持 datav:XXXXXX 或 nominatim:<node|way|relation>:<id>")
+    }
+
     fn execute_aoi_validate_boundary(&self, input: &Value) -> Value {
-        let candidate_bbox = input
+        let mut candidate_bbox = input
             .get("bbox")
             .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
             .or_else(|| self.resolve_working_bbox());
+        let resolved_geometry = match input.get("admin_code").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let (provider, provider_object_id) =
+                    match Self::parse_validate_boundary_admin_code(raw.trim()) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => {
+                            return json!({
+                                "ok": false,
+                                "tool_id": "aoi_validate_boundary",
+                                "error": "INVALID_ADMIN_CODE",
+                                "message_zh": msg,
+                            });
+                        }
+                    };
+                match self.inner.0.admin_boundary_resolve(
+                    &insar_application_service::AdminBoundaryResolveRequest {
+                        provider,
+                        provider_object_id,
+                    },
+                ) {
+                    Ok(res) => {
+                        if candidate_bbox.is_none() {
+                            let rb = [res.bbox.west, res.bbox.south, res.bbox.east, res.bbox.north];
+                            if insar_agent::aoi::is_valid_bbox(rb) {
+                                candidate_bbox = Some(rb);
+                            }
+                        }
+                        if res.geometry.is_none() {
+                            return json!({
+                                "ok": false,
+                                "tool_id": "aoi_validate_boundary",
+                                "error": "ADMIN_BOUNDARY_GEOMETRY_MISSING",
+                                "message_zh": "该行政区编码未返回有效多边形几何，无法完成校验",
+                            });
+                        }
+                        res.geometry
+                    }
+                    Err(err) => {
+                        return json!({
+                            "ok": false,
+                            "tool_id": "aoi_validate_boundary",
+                            "error": "ADMIN_BOUNDARY_RESOLVE_FAILED",
+                            "code": err.code(),
+                            "message_zh": "行政区编码解析失败，请核对编码或重试",
+                        });
+                    }
+                }
+            }
+            _ => None,
+        };
+        let geom_map = resolved_geometry
+            .as_ref()
+            .and_then(insar_agent::aoi::geometry);
         let reference = match (
             input.get("reference_lat").and_then(Value::as_f64),
             input.get("reference_lon").and_then(Value::as_f64),
@@ -2883,7 +3135,8 @@ impl DesktopGeeAgentService {
         {
             config.max_centroid_drift_km = max_drift;
         }
-        let report = insar_agent::aoi::validate_place_aoi(None, candidate_bbox, reference, &config);
+        let report =
+            insar_agent::aoi::validate_place_aoi(geom_map, candidate_bbox, reference, &config);
         json!({
             "ok": true,
             "tool_id": "aoi_validate_boundary",
@@ -2968,12 +3221,56 @@ impl DesktopGeeAgentService {
             }
         };
 
-        let chosen_freq = input
-            .get("selected_frequency")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        let explicit_freqs: Option<Vec<String>> = if let Some(arr) =
+            input.get("selected_frequencies").and_then(Value::as_array)
+        {
+            if arr.is_empty() {
+                return json!({
+                    "ok": false,
+                    "source_batch_id": source_batch_id,
+                    "error": "INVALID_NISAR_FREQUENCY",
+                });
+            }
+            let mut normalized = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(code) = item.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if !normalized.iter().any(|existing| existing == code) {
+                    normalized.push(code.to_owned());
+                }
+            }
+            Some(normalized)
+        } else {
+            None
+        };
+        let explicit_primary_freq: Option<String> = match input.get("selected_frequency") {
+            Some(v) if !v.is_null() => {
+                let Some(code) = v.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if let Some(ref listed) = explicit_freqs {
+                    if listed.first().map(String::as_str) != Some(code) {
+                        return json!({
+                            "ok": false,
+                            "source_batch_id": source_batch_id,
+                            "error": "INVALID_NISAR_FREQUENCY",
+                        });
+                    }
+                }
+                Some(code.to_owned())
+            }
+            _ => explicit_freqs.as_ref().and_then(|v| v.first().cloned()),
+        };
+        let chosen_freq = explicit_primary_freq
             .or_else(|| {
                 preflight
                     .common_selections
@@ -3081,15 +3378,8 @@ impl DesktopGeeAgentService {
                     expected_workbench_revision,
                     subset_draft_geometry,
                     selected_frequency: freq.clone(),
-                    selected_frequencies: input
-                        .get("selected_frequencies")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
+                    selected_frequencies: explicit_freqs
+                        .clone()
                         .unwrap_or_else(|| vec![freq.clone()]),
                     selected_polarizations: pols.clone(),
                     concat_adjacent_rslc_frames: false,
@@ -3131,10 +3421,12 @@ impl DesktopGeeAgentService {
         })
     }
 
-    /// Agent subset fidelity gate: returns Some(result) when this create_task
-    /// call must become a NISAR AOI subset task (user checked "按 AOI 范围裁剪"
-    /// on the confirm card for a NISAR RSLC batch), otherwise None so the
-    /// caller falls through to the generic full-scene path.
+    /// Agent subset fidelity gate: ALWAYS fails closed when `want_subset` is
+    /// true. Accepts both ASF Earthdata (`asf.nasa.earthdata`) and Bhoonidhi
+    /// S-band (`isro.nrsc.bhoonidhi`) NISAR RSLC batches; rejects any
+    /// unsupported batch or subset failure with `Err(ErrorClass)` so the
+    /// executor never records a fake `"done"` or silently degrades into a
+    /// full-scene download.
     fn try_create_nisar_subset_task(
         &self,
         batch_id: &str,
@@ -3143,31 +3435,43 @@ impl DesktopGeeAgentService {
         options: &Value,
     ) -> Result<Option<Value>, ErrorClass> {
         if item_ids.is_empty() {
-            return Ok(None);
+            return Err(ErrorClass::InvalidParameters);
         }
-        let is_nisar_rslc = self
+        let subset_check = self
             .with_store(|store| {
                 let Some(batch) = store.load_search_batch(batch_id).ok().flatten() else {
-                    return false;
+                    return (false, false);
                 };
-                if batch.provider_id != "asf.nasa.earthdata" {
-                    return false;
+                let provider_ok = matches!(
+                    batch.provider_id.as_str(),
+                    insar_provider::catalog::NISAR_PROVIDER_ID
+                        | insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+                );
+                if !provider_ok {
+                    return (false, false);
                 }
+                let batch_logical = batch
+                    .query
+                    .get("logical_dataset")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut found = 0usize;
                 let mut all_rslc = true;
                 for item in &batch.candidates {
                     if !item_ids.iter().any(|id| id == &item.item_id) {
                         continue;
                     }
-                    if !Self::is_nisar_rslc_logical_dataset(item) {
+                    found += 1;
+                    if !Self::is_nisar_rslc_logical_dataset(item, batch_logical) {
                         all_rslc = false;
                         break;
                     }
                 }
-                all_rslc
+                (true, found > 0 && all_rslc)
             })
             .map_err(|_| ErrorClass::Internal)?;
-        if !is_nisar_rslc {
-            return Ok(None);
+        if !matches!(subset_check, (true, true)) {
+            return Err(ErrorClass::Unsupported);
         }
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(ErrorClass::Internal);
@@ -3201,34 +3505,93 @@ impl DesktopGeeAgentService {
                 .unwrap_or(4)
                 .clamp(1, 8),
         });
-        let Some(aoi) = &batch_aoi else {
-            // A NISAR RSLC batch without a frozen AOI cannot subset at all:
-            // fail loudly instead of silently degrading to a full-scene download.
-            return Ok(Some(json!({
-                "ok": false,
-                "error": "NISAR_SUBSET_AOI_MISSING",
-                "message": "该 NISAR RSLC 批次缺少冻结 AOI 研究区几何，无法创建 AOI 裁剪任务；已阻止整景下载回退。请先绑定研究区后再提交。",
-            })));
-        };
         if let Some(obj) = input.as_object_mut() {
-            obj.insert("aoi_geojson".to_owned(), Value::Object(aoi.clone()));
+            let norm_freqs: Option<Vec<String>> = match options.get("selected_frequencies") {
+                Some(raw) => {
+                    let arr = raw.as_array().ok_or(ErrorClass::InvalidParameters)?;
+                    if arr.is_empty() {
+                        return Err(ErrorClass::InvalidParameters);
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let code = entry
+                            .as_str()
+                            .and_then(normalize_nisar_frequency_strict)
+                            .ok_or(ErrorClass::InvalidParameters)?;
+                        if !out.iter().any(|existing| existing == code) {
+                            out.push(code.to_owned());
+                        }
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let norm_primary: Option<String> = match options.get("selected_frequency") {
+                Some(raw) => {
+                    let code = raw
+                        .as_str()
+                        .and_then(normalize_nisar_frequency_strict)
+                        .ok_or(ErrorClass::InvalidParameters)?;
+                    if let Some(ref listed) = norm_freqs {
+                        if listed.first().map(String::as_str) != Some(code) {
+                            return Err(ErrorClass::InvalidParameters);
+                        }
+                    }
+                    Some(code.to_owned())
+                }
+                None => norm_freqs.as_ref().and_then(|v| v.first().cloned()),
+            };
+            if let Some(primary) = norm_primary {
+                obj.insert("selected_frequency".to_owned(), json!(primary));
+            }
+            if let Some(freqs) = norm_freqs {
+                obj.insert("selected_frequencies".to_owned(), json!(freqs));
+            }
+            if let Some(val) = options.get("selected_polarizations") {
+                obj.insert("selected_polarizations".to_owned(), val.clone());
+            }
         }
-        // Once the subset gate matches, ALWAYS return its result. A refused
-        // preflight/prepare/confirm is surfaced to the Agent and can never fall
-        // through to the generic full-scene task path.
-        Ok(Some(
-            self.execute_nisar_create_subset_task(&app_data_dir, &input),
-        ))
+        if let Some(bbox_val) = options.get("aoi_bbox") {
+            let bbox = serde_json::from_value::<[f64; 4]>(bbox_val.clone())
+                .ok()
+                .filter(|b| is_valid_wgs84_bbox(*b))
+                .ok_or(ErrorClass::InvalidParameters)?;
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("bbox".to_owned(), json!(bbox));
+            }
+        } else if let Some(aoi) = &batch_aoi {
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("aoi_geojson".to_owned(), Value::Object(aoi.clone()));
+            }
+        } else {
+            return Err(ErrorClass::InvalidParameters);
+        }
+        // Fail closed: any refusal or error from subset creation propagates as
+        // Err(ErrorClass) so Executor records failure and aborts later steps.
+        let res = self.execute_nisar_create_subset_task(&app_data_dir, &input);
+        if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = res
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("NISAR_SUBSET_FAILED");
+            return Err(nisar_subset_error_class(code));
+        }
+        Ok(Some(res))
     }
 
     /// Matches every NISAR RSLC logical resource id (L-band and S-band
-    /// variants, provisional or later), not just one brittle string.
-    fn is_nisar_rslc_logical_dataset(item: &insar_core::SnapshotItem) -> bool {
+    /// variants, provisional or later), falling back to the batch query's
+    /// `logical_dataset` when an individual item omits it.
+    fn is_nisar_rslc_logical_dataset(
+        item: &insar_core::SnapshotItem,
+        batch_logical_dataset: &str,
+    ) -> bool {
         let logical = item
             .metadata
             .get("logical_dataset")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(batch_logical_dataset);
         let lower = logical.to_ascii_lowercase();
         lower.contains("nisar") && lower.contains("rslc")
     }
@@ -3263,6 +3626,7 @@ impl DesktopGeeAgentService {
         let selected_frequency = preflight_val
             .get("selected_frequency")
             .and_then(Value::as_str)
+            .and_then(normalize_nisar_frequency_strict)
             .unwrap_or("A")
             .to_owned();
         let selected_polarizations: Vec<String> = preflight_val
@@ -3294,39 +3658,74 @@ impl DesktopGeeAgentService {
             });
         }
         let expected_workbench_revision = self.resolve_batch_workbench_revision(source_batch_id);
-        // Agent subset fidelity: the Agent confirm card has no frequency UI, so
-        // the subset intent freezes EVERY frequency group the batch advertises
-        // (frequencyA and/or frequencyB) — dual-frequency L-band split-spectrum
-        // subsetting writes both groups into the single *_SUBSET.h5, exactly
-        // like the modal's Owner-Option-A default.
-        let mut advertised_frequencies: Vec<String> = Vec::new();
-        if let Some(items) = preflight_val
-            .get("eligible_items")
-            .and_then(Value::as_array)
+        // When the caller explicitly chose `selected_frequencies` or a single
+        // `selected_frequency`, honor that choice strictly (never coerce an
+        // unrecognized frequency to "B"). Otherwise fall back to freezing EVERY
+        // frequency group the batch advertises (frequencyA and/or frequencyB).
+        let explicit_frequencies: Option<Vec<String>> = if let Some(arr) =
+            input.get("selected_frequencies").and_then(Value::as_array)
         {
-            for item in items {
-                if let Some(selections) = item.get("available_selections").and_then(Value::as_array)
-                {
-                    for selection in selections {
-                        if let Some(code) = selection.get("frequency").and_then(Value::as_str) {
-                            let normalized = if code.eq_ignore_ascii_case("A")
-                                || code.eq_ignore_ascii_case("frequencyA")
+            if arr.is_empty() {
+                return json!({
+                    "ok": false,
+                    "source_batch_id": source_batch_id,
+                    "error": "INVALID_NISAR_FREQUENCY",
+                });
+            }
+            let mut normalized = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(code) = item.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if !normalized.iter().any(|existing| existing == code) {
+                    normalized.push(code.to_owned());
+                }
+            }
+            Some(normalized)
+        } else if let Some(raw_freq) = input.get("selected_frequency") {
+            let Some(code) = raw_freq.as_str().and_then(normalize_nisar_frequency_strict) else {
+                return json!({
+                    "ok": false,
+                    "source_batch_id": source_batch_id,
+                    "error": "INVALID_NISAR_FREQUENCY",
+                });
+            };
+            Some(vec![code.to_owned()])
+        } else {
+            None
+        };
+        let advertised_frequencies: Vec<String> = if let Some(explicit) = explicit_frequencies {
+            explicit
+        } else {
+            let mut found = Vec::new();
+            if let Some(items) = preflight_val
+                .get("eligible_items")
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    if let Some(selections) =
+                        item.get("available_selections").and_then(Value::as_array)
+                    {
+                        for selection in selections {
+                            if let Some(code) = selection
+                                .get("frequency")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_nisar_frequency_strict)
                             {
-                                "A"
-                            } else {
-                                "B"
-                            };
-                            if !advertised_frequencies
-                                .iter()
-                                .any(|value| value == normalized)
-                            {
-                                advertised_frequencies.push(normalized.to_owned());
+                                if !found.iter().any(|value| value == code) {
+                                    found.push(code.to_owned());
+                                }
                             }
                         }
                     }
                 }
             }
-        }
+            found
+        };
         // The Agent has no polarization UI: when freezing multiple
         // frequencies, retain only polarizations advertised for EVERY selected
         // group (for example A=HH+HV and B=HH must plan HH, not reject HV).
@@ -3489,9 +3888,24 @@ impl DesktopGeeAgentService {
             (false, "paused", Value::Null)
         };
 
+        let revision = self
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(&task_id)
+                    .ok()
+                    .flatten()
+                    .map(|task| task.runtime.revision)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+
         json!({
             "ok": true,
             "task_id": task_id,
+            "revision": revision,
+            "created": true,
             "status": status,
             "started": started,
             "start_warning": start_warning,
@@ -3510,6 +3924,79 @@ impl DesktopGeeAgentService {
 }
 
 impl DesktopGeeAgentService {
+    fn call_local_burst_safe_extension_tool(
+        &self,
+        tool_id: &str,
+        input: &Value,
+    ) -> Result<Value, ErrorClass> {
+        let Some(app_data_dir) = self.inner.data_root() else {
+            return Err(ErrorClass::Internal);
+        };
+        let configured_root = self.inner.application_default_output_root().ok().flatten();
+        let allow_create_output = tool_id == "reconstruct_local_s1_burst_safe";
+        let (resolved_input, resolved_output) = match validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            configured_root.as_deref(),
+            input,
+            allow_create_output,
+        ) {
+            Ok(paths) => paths,
+            Err(err) => {
+                return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": err,
+                })));
+            }
+        };
+        let input_str = resolved_input.to_string_lossy().to_string();
+        let output_str = resolved_output.to_string_lossy().to_string();
+        match tool_id {
+            "plan_local_s1_burst_safe" => {
+                let req = insar_s1_safe::LocalBurstSafePlanRequest {
+                    input_dir: input_str,
+                    output_dir: Some(output_str),
+                };
+                match insar_s1_safe::plan_local_s1_burst_safe(&req) {
+                    Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": true,
+                        "tool_id": "plan_local_s1_burst_safe",
+                        "plan": summarize_local_burst_safe_plan_for_agent(&report),
+                    }))),
+                    Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "plan_local_s1_burst_safe",
+                        "error": err,
+                    }))),
+                }
+            }
+            "reconstruct_local_s1_burst_safe" => {
+                let overwrite_existing = input
+                    .get("overwrite_existing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let req = insar_s1_safe::LocalBurstSafeReconstructRequest {
+                    input_dir: input_str,
+                    output_dir: Some(output_str),
+                    overwrite_existing,
+                };
+                match insar_s1_safe::reconstruct_local_s1_burst_safe(&req) {
+                    Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": true,
+                        "tool_id": "reconstruct_local_s1_burst_safe",
+                        "result": summarize_local_burst_safe_reconstruct_for_agent(&report),
+                    }))),
+                    Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "reconstruct_local_s1_burst_safe",
+                        "error": err,
+                    }))),
+                }
+            }
+            _ => Err(ErrorClass::Unsupported),
+        }
+    }
+
     fn call_gis_extension_tool(&self, tool_id: &str, input: &Value) -> Result<Value, ErrorClass> {
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(ErrorClass::Internal);
@@ -4189,6 +4676,320 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
     }
     crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
     Ok(())
+}
+
+/// Maximum number of orphan diagnostics projected into an Agent tool result.
+const LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT: usize = 8;
+/// Maximum number of planned/created `.SAFE` entries projected into a tool result.
+const LOCAL_BURST_SAFE_AGENT_MAX_ROWS: usize = 64;
+/// Maximum characters kept for any projected text field.
+const LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS: usize = 240;
+
+fn local_burst_safe_compact_text(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_owned();
+    }
+    let mut out: String = raw.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+/// Basename-only identifier for a local path: the Agent sees `7.xml`, never the
+/// absolute directory it lives in.
+fn local_burst_safe_basename_identifier(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+    let name = if name.is_empty() { "?" } else { name };
+    local_burst_safe_compact_text(name, 120)
+}
+
+/// Bounded, path-free projection of orphan diagnostics. The raw report carries
+/// one absolute path per orphan, which both leaks local directories and can grow
+/// without limit; the Agent only needs the count and a short basename sample.
+fn local_burst_safe_orphan_fields(
+    orphans: &[insar_s1_safe::LocalBurstOrphanEntry],
+    dropped: usize,
+) -> (usize, bool, Vec<Value>) {
+    let total = orphans.len().saturating_add(dropped);
+    let samples: Vec<Value> = orphans
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT)
+        .map(|orphan| {
+            json!({
+                "file_name": local_burst_safe_basename_identifier(&orphan.path),
+                "kind": serde_json::to_value(orphan.kind).unwrap_or(Value::Null),
+                "reason": local_burst_safe_compact_text(
+                    &orphan.reason,
+                    LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                ),
+            })
+        })
+        .collect();
+    (total, total > samples.len(), samples)
+}
+
+fn local_burst_safe_failed_group_summary(entry: &insar_s1_safe::FailedSafeGroupEntry) -> Value {
+    json!({
+        "group_key": entry.group_key,
+        "platform": entry.platform,
+        "mission_data_take_id": entry.mission_data_take_id,
+        "burst_count": entry.burst_count,
+        "error": local_burst_safe_compact_text(
+            &entry.error,
+            LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+        ),
+    })
+}
+
+/// Compact Agent-facing plan summary: safe-name identifiers only, no absolute
+/// input/output paths and no unbounded orphan or group lists.
+fn summarize_local_burst_safe_plan_for_agent(
+    report: &insar_s1_safe::LocalBurstSafePlanReport,
+) -> Value {
+    let groups: Vec<Value> = report
+        .groups
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|group| {
+            json!({
+                "group_key": group.group_key,
+                "planned_safe_name": group.planned_safe_name,
+                "platform": group.platform,
+                "mission_data_take_id": group.mission_data_take_id,
+                "absolute_orbit": group.absolute_orbit,
+                "acquisition_date": group.acquisition_date,
+                "swaths": group.swaths,
+                "polarizations": group.polarizations,
+                "burst_count": group.burst_count,
+                "esd_ok": group.esd_ok,
+                "esd_warnings": group
+                    .esd_warnings
+                    .iter()
+                    .take(LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT)
+                    .map(|warning| local_burst_safe_compact_text(
+                        warning,
+                        LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                    ))
+                    .collect::<Vec<_>>(),
+                "already_exists": group.already_exists,
+            })
+        })
+        .collect();
+    let planning_errors: Vec<Value> = report
+        .planning_errors
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(local_burst_safe_failed_group_summary)
+        .collect();
+    let (orphan_count, orphan_truncated, orphan_samples) =
+        local_burst_safe_orphan_fields(&report.orphan_files, report.orphan_files_truncated);
+    json!({
+        "discovered_pair_count": report.discovered_pair_count,
+        "valid_burst_count": report.valid_burst_count,
+        "planned_safe_count": report.planned_safe_count,
+        "existing_safe_count": report.existing_safe_count,
+        "source_files_preserved": report.source_files_preserved,
+        "groups_truncated": report.groups.len() > groups.len(),
+        "groups": groups,
+        "planning_errors_truncated": report.planning_errors.len() > planning_errors.len(),
+        "planning_errors": planning_errors,
+        "orphan_count": orphan_count,
+        "orphan_truncated": orphan_truncated,
+        "orphan_samples": orphan_samples,
+    })
+}
+
+/// Compact Agent-facing reconstruction summary: safe-name identifiers only.
+fn summarize_local_burst_safe_reconstruct_for_agent(
+    report: &insar_s1_safe::LocalBurstSafeReconstructReport,
+) -> Value {
+    let created: Vec<Value> = report
+        .created_safe_dirs
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|item| {
+            json!({
+                "group_key": item.group_key,
+                "safe_name": item.safe_name,
+                "platform": item.platform,
+                "mission_data_take_id": item.mission_data_take_id,
+                "acquisition_date": item.acquisition_date,
+                "swaths": item.swaths,
+                "polarizations": item.polarizations,
+                "burst_count": item.burst_count,
+                "stream_count": item.stream_count,
+                "overwritten_existing": item.overwritten_existing,
+                "esd_ok": item.esd_ok,
+            })
+        })
+        .collect();
+    let skipped: Vec<Value> = report
+        .skipped_existing
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|item| {
+            json!({
+                "group_key": item.group_key,
+                "safe_name": item.safe_name,
+                "reason": local_burst_safe_compact_text(
+                    &item.reason,
+                    LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                ),
+            })
+        })
+        .collect();
+    let failed: Vec<Value> = report
+        .failed_groups
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(local_burst_safe_failed_group_summary)
+        .collect();
+    let (orphan_count, orphan_truncated, orphan_samples) =
+        local_burst_safe_orphan_fields(&report.orphan_files, report.orphan_files_truncated);
+    json!({
+        "discovered_pair_count": report.discovered_pair_count,
+        "elapsed_ms": report.elapsed_ms,
+        "source_files_preserved": report.source_files_preserved,
+        "created_count": report.created_safe_dirs.len(),
+        "created_truncated": report.created_safe_dirs.len() > created.len(),
+        "created_safe_dirs": created,
+        "skipped_count": report.skipped_existing.len(),
+        "skipped_truncated": report.skipped_existing.len() > skipped.len(),
+        "skipped_existing": skipped,
+        "failed_count": report.failed_groups.len(),
+        "failed_truncated": report.failed_groups.len() > failed.len(),
+        "failed_groups": failed,
+        "orphan_count": orphan_count,
+        "orphan_truncated": orphan_truncated,
+        "orphan_samples": orphan_samples,
+    })
+}
+
+/// Canonicalizes `path` by canonicalizing its longest existing ancestor and
+/// re-attaching the not-yet-existing tail literally. Symlinks on the way are
+/// resolved by `canonicalize`, so the result is always in canonical space and
+/// can be compared with `starts_with` even when the leaf directory does not
+/// exist on disk yet.
+fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(cursor) {
+            let mut joined = canonical;
+            for part in tail.iter().rev() {
+                joined.push(part);
+            }
+            return Some(joined);
+        }
+        let file_name = cursor.file_name()?.to_os_string();
+        tail.push(file_name);
+        cursor = cursor.parent()?;
+        if cursor.as_os_str().is_empty() {
+            return None;
+        }
+    }
+}
+
+/// Authorized workspace roots for the local Burst -> `.SAFE` Agent tools.
+///
+/// Fails closed: the application data directory is always an authorized root,
+/// and the configured default output root is added only when it is an absolute,
+/// traversal-free path without symlink ancestors (the same predicate
+/// `allocate_safe_gis_agent_output_path` applies). When no default output root
+/// is configured the fence still restricts the tools to `app_data_dir` instead
+/// of admitting every directory on the machine.
+fn local_burst_safe_authorized_roots(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if std::fs::symlink_metadata(app_data_dir)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        return roots;
+    }
+    if let Some(canonical_app_data) = canonicalize_existing_ancestor(app_data_dir) {
+        roots.push(canonical_app_data);
+    }
+    if let Some(root) = configured_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = Path::new(root);
+        let literal_is_clean = candidate.is_absolute()
+            && !candidate
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir));
+        if literal_is_clean
+            && crate::geodata_tools::check_no_symlink_ancestors_io(
+                &candidate.join("local_burst_safe").join("probe"),
+                "LOCAL_BURST_SAFE_PATH_DENIED",
+            )
+            .is_ok()
+        {
+            if let Some(canonical_root) = canonicalize_existing_ancestor(candidate) {
+                roots.push(canonical_root);
+            }
+        }
+    }
+    roots
+}
+
+fn validate_local_burst_safe_agent_input(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+    input: &Value,
+    allow_create_output: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let raw_input = input
+        .get("input_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_input.is_empty() {
+        return Err("LOCAL_BURST_SAFE_INVALID_INPUT_DIR: 缺少有效的 input_dir 目录路径".to_owned());
+    }
+    let resolved_input = insar_agent::local_files::resolve_scoped_directory(raw_input, false)
+        .map_err(|err| format!("LOCAL_BURST_SAFE_PATH_DENIED: {err}"))?;
+    if !resolved_input.is_dir() {
+        return Err("LOCAL_BURST_SAFE_INVALID_INPUT_DIR: input_dir 不存在或不是目录".to_owned());
+    }
+    let raw_output = input
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_output = match raw_output {
+        Some(out) => insar_agent::local_files::resolve_scoped_directory(out, allow_create_output)
+            .map_err(|err| format!("LOCAL_BURST_SAFE_PATH_DENIED: {err}"))?,
+        None => resolved_input.clone(),
+    };
+    // `resolve_scoped_directory` returns the canonicalized path when the leaf
+    // exists and `canonical(existing ancestor) + literal tail` when it does not,
+    // so re-canonicalizing here closes the "output_dir does not exist yet" gap:
+    // a candidate that escapes through a symlinked ancestor can never compare as
+    // being inside an authorized root.
+    let canonical_input = canonicalize_existing_ancestor(&resolved_input)
+        .ok_or_else(|| "LOCAL_BURST_SAFE_PATH_DENIED: 无法解析 input_dir 的规范路径".to_owned())?;
+    let canonical_output = canonicalize_existing_ancestor(&resolved_output)
+        .ok_or_else(|| "LOCAL_BURST_SAFE_PATH_DENIED: 无法解析 output_dir 的规范路径".to_owned())?;
+    let authorized_roots = local_burst_safe_authorized_roots(app_data_dir, configured_root);
+    if authorized_roots.is_empty() {
+        return Err("LOCAL_BURST_SAFE_PATH_DENIED: 无法确定当前授权工作区目录范围".to_owned());
+    }
+    let within_authorized = |candidate: &Path| -> bool {
+        authorized_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+    };
+    if !within_authorized(&canonical_input) {
+        return Err(
+            "LOCAL_BURST_SAFE_PATH_DENIED: input_dir 超出当前授权工作区目录范围".to_owned(),
+        );
+    }
+    if !within_authorized(&canonical_output) {
+        return Err(
+            "LOCAL_BURST_SAFE_PATH_DENIED: output_dir 超出当前授权工作区目录范围".to_owned(),
+        );
+    }
+    Ok((resolved_input, resolved_output))
 }
 
 fn validate_gis_local_process_agent_input(
@@ -5982,40 +6783,49 @@ fn proxy_policy_from_network_settings(
 /// The default channel (or, without one, the first with a saved key) drives
 /// new runs. A refused reasoning switch is written back to that channel
 /// (W3o), so later runs send none.
+fn resolve_ai_model_proxy_mode(
+    settings: &insar_application_service::ApplicationNetworkSettings,
+) -> insar_core::ResolvedProxyPolicy {
+    use insar_application_service::NetworkProxyMode;
+    match settings.proxy_mode() {
+        NetworkProxyMode::Manual => {
+            insar_core::ResolvedProxyPolicy::Manual(settings.proxy_url.trim().to_owned())
+        }
+        NetworkProxyMode::Auto | NetworkProxyMode::Direct => {
+            insar_core::resolve_ai_model_proxy(settings)
+        }
+    }
+}
+
 fn network_proxy_cache_key(
     application: &AgentApplication,
     timeout: Duration,
 ) -> Result<(String, String, u64), ModelError> {
-    use insar_application_service::NetworkProxyMode;
     let settings = application
         .0
         .get_network_settings()
         .map_err(|_| ModelError::new(insar_agent_model::ErrorKind::Parameter, None))?;
-    let mode = match settings.proxy_mode() {
-        NetworkProxyMode::Auto => "auto".to_owned(),
-        NetworkProxyMode::Direct => "direct".to_owned(),
-        NetworkProxyMode::Manual => "manual".to_owned(),
+    let (mode, url) = match resolve_ai_model_proxy_mode(&settings) {
+        insar_core::ResolvedProxyPolicy::System => ("system".to_owned(), String::new()),
+        insar_core::ResolvedProxyPolicy::Direct => ("direct".to_owned(), String::new()),
+        insar_core::ResolvedProxyPolicy::Manual(url) => ("manual".to_owned(), url),
     };
-    Ok((
-        mode,
-        settings.proxy_url.trim().to_owned(),
-        timeout.as_secs(),
-    ))
+    Ok((mode, url, timeout.as_secs()))
 }
 
 fn model_client(
     application: &AgentApplication,
     timeout: Duration,
 ) -> Result<ModelClient, ModelError> {
-    use insar_application_service::NetworkProxyMode;
     let settings = application
         .0
         .get_network_settings()
         .map_err(|_| ModelError::new(insar_agent_model::ErrorKind::Parameter, None))?;
-    let proxy = match settings.proxy_mode() {
-        NetworkProxyMode::Auto => ModelProxy::System,
-        NetworkProxyMode::Direct => ModelProxy::Direct,
-        NetworkProxyMode::Manual => ModelProxy::Manual(settings.proxy_url.trim()),
+    let resolved = resolve_ai_model_proxy_mode(&settings);
+    let proxy = match &resolved {
+        insar_core::ResolvedProxyPolicy::System => ModelProxy::System,
+        insar_core::ResolvedProxyPolicy::Direct => ModelProxy::Direct,
+        insar_core::ResolvedProxyPolicy::Manual(url) => ModelProxy::Manual(url.as_str()),
     };
     ModelClient::with_proxy(timeout, proxy)
 }
@@ -6629,6 +7439,242 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::net::TcpListener;
+
+    fn unique_local_burst_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-local-burst-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Canonical identity of a path that may not exist yet: the longest
+    /// existing ancestor is canonicalized (resolving `/var` aliases, Windows
+    /// `\\?\C:\...` verbatim prefixes and symlinks) and the literal tail is
+    /// re-attached, so comparisons are spelling-independent.
+    fn canonical_identity(path: &std::path::Path) -> std::path::PathBuf {
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = path;
+        loop {
+            if let Ok(canonical) = std::fs::canonicalize(cursor) {
+                let mut joined = canonical;
+                for part in tail.iter().rev() {
+                    joined.push(part);
+                }
+                return joined;
+            }
+            let Some(name) = cursor.file_name() else {
+                return path.to_path_buf();
+            };
+            let Some(parent) = cursor.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return path.to_path_buf();
+            };
+            tail.push(name.to_os_string());
+            cursor = parent;
+        }
+    }
+
+    fn same_canonical_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+        canonical_identity(left) == canonical_identity(right)
+    }
+
+    fn canonical_path_starts_with(child: &std::path::Path, root: &std::path::Path) -> bool {
+        canonical_identity(child).starts_with(canonical_identity(root))
+    }
+
+    /// Best-effort directory symlink/junction. Returns `false` when the host
+    /// refuses (on Windows symlink creation needs Developer Mode or an elevated
+    /// token), so capability-dependent cases can be skipped explicitly instead
+    /// of silently disappearing behind `#[cfg(unix)]`.
+    fn try_symlink_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn local_burst_safe_agent_fence_fails_closed_without_default_output_root() {
+        let root = unique_local_burst_test_dir("fence-none");
+        let app_data_dir = root.join("app-data");
+        let outside = root.join("user-folder").join("bursts");
+        std::fs::create_dir_all(&app_data_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // The fence takes the literal absolute paths a caller passes. On Windows
+        // `std::fs::canonicalize` returns a `\\?\C:\...` verbatim path, which
+        // the shared local-file sandbox deliberately refuses (it only accepts
+        // drive-letter rooted paths), so inputs stay literal and path identity is
+        // compared canonically below instead of by string equality.
+        let outside_input = outside.to_string_lossy().into_owned();
+
+        // No default output root configured: the fence still applies instead of
+        // admitting every directory on the machine.
+        for configured_root in [None, Some(""), Some("   ")] {
+            let err = validate_local_burst_safe_agent_input(
+                &app_data_dir,
+                configured_root,
+                &json!({"input_dir": outside_input}),
+                false,
+            )
+            .expect_err("input outside the authorized workspace must be denied");
+            assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+        }
+
+        // app_data_dir stays authorized, so a plan inside it still works.
+        let inside = app_data_dir.join("bursts");
+        std::fs::create_dir_all(&inside).unwrap();
+        let inside_input = inside.to_string_lossy().into_owned();
+        let (resolved_input, resolved_output) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({"input_dir": inside_input}),
+            false,
+        )
+        .expect("app_data_dir stays inside the authorized workspace");
+        assert!(
+            same_canonical_path(&resolved_input, &inside),
+            "unexpected resolved input: {resolved_input:?}"
+        );
+        assert!(
+            same_canonical_path(&resolved_output, &inside),
+            "unexpected resolved output: {resolved_output:?}"
+        );
+
+        // A not-yet-existing output_dir keeps its literal tail and stays inside
+        // the authorized workspace.
+        let nested_new_output = inside.join("nested").join("new-output");
+        assert!(!nested_new_output.exists());
+        let (_, resolved_new_output) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({
+                "input_dir": inside_input,
+                "output_dir": nested_new_output.to_string_lossy(),
+            }),
+            true,
+        )
+        .expect("a not-yet-existing output_dir inside app_data_dir is authorized");
+        assert!(
+            canonical_path_starts_with(&resolved_new_output, &inside),
+            "unexpected nested output: {resolved_new_output:?}"
+        );
+
+        // ...while a not-yet-existing output_dir outside the workspace is denied
+        // even though its leaf cannot be canonicalized.
+        let outside_new_output = root.join("outside-new-output");
+        assert!(!outside_new_output.exists());
+        let err = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({
+                "input_dir": inside_input,
+                "output_dir": outside_new_output.to_string_lossy(),
+            }),
+            true,
+        )
+        .expect_err("a not-yet-existing output_dir outside the workspace must be denied");
+        assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+
+        // A symlinked ancestor must not smuggle a missing output_dir outside the
+        // workspace. Directory symlinks need extra privileges on Windows, so this
+        // single case is skipped only when the host refuses to create the link.
+        let escape_via_symlink = root.join("link-to-outside");
+        if try_symlink_dir(&outside, &escape_via_symlink) {
+            let err = validate_local_burst_safe_agent_input(
+                &app_data_dir,
+                None,
+                &json!({
+                    "input_dir": inside_input,
+                    "output_dir": escape_via_symlink
+                        .join("nested")
+                        .join("new-output")
+                        .to_string_lossy(),
+                }),
+                true,
+            )
+            .expect_err("symlinked ancestor escape must be denied");
+            assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+        }
+
+        // A configured default output root re-opens exactly that root.
+        let configured_root = root.join("configured-out-root");
+        let configured_inside = configured_root.join("collection").join("bursts");
+        std::fs::create_dir_all(&configured_inside).unwrap();
+        let (resolved_configured_input, _) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            Some(configured_root.to_string_lossy().as_ref()),
+            &json!({"input_dir": configured_inside.to_string_lossy()}),
+            false,
+        )
+        .expect("configured default output root must be authorized");
+        assert!(
+            canonical_path_starts_with(&resolved_configured_input, &configured_root),
+            "unexpected configured input: {resolved_configured_input:?}"
+        );
+
+        // A relative or `..` configured root is ignored, not trusted.
+        let roots = local_burst_safe_authorized_roots(&app_data_dir, Some("../escape"));
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert!(
+            same_canonical_path(&roots[0], &app_data_dir),
+            "unexpected authorized roots: {roots:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_burst_safe_agent_projection_stays_bounded_and_path_free() {
+        let orphan = insar_s1_safe::LocalBurstOrphanEntry {
+            path: "/Users/someone/secret/bursts/orphan_only.tiff".to_string(),
+            kind: insar_s1_safe::LocalBurstOrphanKind::MissingXml,
+            reason: "missing paired .xml metadata for 'orphan_only'".to_string(),
+        };
+        let orphan_files = vec![orphan; 30];
+        let plan = insar_s1_safe::LocalBurstSafePlanReport {
+            input_dir: "/Users/someone/secret/bursts".to_string(),
+            output_dir: "/Users/someone/secret/bursts".to_string(),
+            discovered_pair_count: 2,
+            valid_burst_count: 2,
+            orphan_files,
+            orphan_files_truncated: 170,
+            planned_safe_count: 0,
+            existing_safe_count: 0,
+            groups: Vec::new(),
+            planning_errors: Vec::new(),
+            source_files_preserved: true,
+        };
+        let projected = summarize_local_burst_safe_plan_for_agent(&plan);
+        assert_eq!(projected["orphan_count"], 200);
+        assert_eq!(projected["orphan_truncated"], true);
+        assert_eq!(
+            projected["orphan_samples"].as_array().unwrap().len(),
+            LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT
+        );
+        assert_eq!(
+            projected["orphan_samples"][0]["file_name"],
+            "orphan_only.tiff"
+        );
+        let text = projected.to_string();
+        assert!(!text.contains("someone"), "absolute path leaked: {text}");
+        assert!(!text.contains("secret"));
+    }
 
     #[test]
     fn local_raster_projection_keeps_metadata_and_removes_paths() {
@@ -8964,13 +10010,42 @@ data: [DONE]
             hyp3_runtime: None,
         };
         let tools = svc.application_extension_tools();
-        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
-        assert_eq!(tools.len(), 28);
+        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
+        // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
+        // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
+        assert_eq!(tools.len(), 30);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
         assert!(tools.iter().any(|t| t.name == "web_search"));
         assert!(tools.iter().any(|t| t.name == "web_fetch"));
+        // The two local Burst -> .SAFE tools are registered and their envelopes
+        // pass the run safe_value gate (a denied path still answers with a
+        // structured, path-free envelope instead of throwing).
+        for tool_id in [
+            "plan_local_s1_burst_safe",
+            "reconstruct_local_s1_burst_safe",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == tool_id)
+                .unwrap_or_else(|| panic!("{tool_id} registered"));
+            assert_eq!(tool.parameters["required"], json!(["input_dir"]));
+        }
+        let denied_burst_plan = svc
+            .application_call_extension_tool(
+                "plan_local_s1_burst_safe",
+                &json!({ "input_dir": root.join("outside-or-missing").to_string_lossy() }),
+            )
+            .expect("plan_local_s1_burst_safe handled")
+            .expect("plan_local_s1_burst_safe envelope");
+        assert_eq!(denied_burst_plan["ok"], false);
+        assert_eq!(denied_burst_plan["tool_id"], "plan_local_s1_burst_safe");
+        assert_eq!(
+            insar_agent::run::safe_value(&denied_burst_plan)
+                .expect("local burst plan envelope passes safe_value"),
+            denied_burst_plan
+        );
 
         let aoi_check = svc
             .application_call_extension_tool(
@@ -8991,6 +10066,136 @@ data: [DONE]
         assert_eq!(aoi_check["ok"], true);
         assert_eq!(aoi_check["validation"]["status"], "oversized_warning");
         assert_eq!(aoi_check["validation"]["fallback_applied"], true);
+
+        // P1-3: invalid admin_code must fail closed even when a valid bbox is supplied alongside it
+        for bad_code in ["datav:bad", "invalid;drop", "tianditu:710100"] {
+            let invalid_admin = svc
+                .application_call_extension_tool(
+                    "aoi_validate_boundary",
+                    &json!({
+                        "admin_code": bad_code,
+                        "bbox": [117.1, 31.7, 117.5, 32.0]
+                    }),
+                )
+                .expect("aoi_validate_boundary handled")
+                .expect("aoi_validate_boundary returns structured envelope");
+            assert_eq!(invalid_admin["ok"], false, "bad_code={bad_code}");
+            assert_eq!(invalid_admin["error"], "INVALID_ADMIN_CODE");
+        }
+        let unresolvable_admin = svc
+            .application_call_extension_tool(
+                "aoi_validate_boundary",
+                &json!({
+                    "admin_code": "datav:999999",
+                    "bbox": [117.1, 31.7, 117.5, 32.0]
+                }),
+            )
+            .expect("aoi_validate_boundary handled")
+            .expect("aoi_validate_boundary returns structured envelope");
+        assert_eq!(unresolvable_admin["ok"], false);
+        assert_eq!(unresolvable_admin["error"], "ADMIN_BOUNDARY_RESOLVE_FAILED");
+
+        // P1-3: admin_code-only resolution reuses the resolved boundary bbox
+        let poly_geom = json!({
+            "type": "Polygon",
+            "coordinates": [[[117.1, 31.7], [117.5, 31.7], [117.5, 32.0], [117.1, 32.0], [117.1, 31.7]]]
+        });
+        struct StubGlobalBoundary;
+        impl insar_provider::boundary::GlobalBoundaryProvider for StubGlobalBoundary {
+            fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryFeature>>
+            {
+                Ok(Vec::new())
+            }
+            fn discover(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryCandidate>>
+            {
+                Ok(Vec::new())
+            }
+            fn resolve(
+                &self,
+                _id: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ProviderBoundaryFeature>
+            {
+                unreachable!("not used")
+            }
+            fn discover_china(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryCandidate>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        struct StubChinaBoundary(Value);
+        impl insar_provider::boundary::ChinaBoundaryProvider for StubChinaBoundary {
+            fn options(
+                &self,
+                _province: &str,
+                _city: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ChinaAdminOptions>
+            {
+                Ok(insar_provider::boundary::ChinaAdminOptions::default())
+            }
+            fn resolve_exact_adcode(
+                &self,
+                adcode: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ProviderBoundaryFeature>
+            {
+                Ok(insar_provider::boundary::ProviderBoundaryFeature {
+                    provider_object_id: adcode.to_owned(),
+                    name: "合肥市".to_owned(),
+                    display_name: "安徽省 / 合肥市".to_owned(),
+                    country_code: Some("CN".to_owned()),
+                    admin_level: Some("city".to_owned()),
+                    geometry: self.0.clone(),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [117.1, 31.7, 117.5, 32.0],
+                    source: "DataV areas_v3".to_owned(),
+                    attribution: None,
+                })
+            }
+            fn search(
+                &self,
+                _province: &str,
+                _city: &str,
+                _district: &str,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryFeature>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        let stubbed_app = insar_application_service::ApplicationService::with_boundary_providers(
+            insar_application_service::ApplicationServiceConfig::liveness_only(),
+            Arc::new(StubGlobalBoundary),
+            Arc::new(StubChinaBoundary(poly_geom)),
+        );
+        let stubbed_svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(stubbed_app)),
+            hyp3_runtime: Default::default(),
+        };
+        let admin_only = stubbed_svc
+            .application_call_extension_tool(
+                "aoi_validate_boundary",
+                &json!({ "admin_code": "datav:340100" }),
+            )
+            .expect("aoi_validate_boundary handled")
+            .expect("aoi_validate_boundary ok");
+        assert_eq!(admin_only["ok"], true, "{admin_only}");
+        assert_eq!(admin_only["validation"]["status"], "valid");
+        assert_eq!(
+            admin_only["validation"]["effective_bbox"],
+            json!([117.1, 31.7, 117.5, 32.0])
+        );
 
         let quota_tool = tools
             .iter()
@@ -9020,6 +10225,28 @@ data: [DONE]
         assert!(analyze_props.get("after_start_date").is_some());
         assert!(analyze_props.get("after_end_date").is_some());
         assert!(analyze_props.get("step_days").is_some());
+        assert!(analyze_props.get("cloud_mask_mode").is_some());
+        assert!(analyze_props.get("sar_linear_power").is_some());
+        let mask_enum = analyze_props["cloud_mask_mode"]["enum"]
+            .as_array()
+            .expect("cloud_mask_mode enum present");
+        assert!(mask_enum.iter().any(|v| v == "auto"));
+        assert!(mask_enum.iter().any(|v| v == "cs_plus"));
+        assert!(mask_enum.iter().any(|v| v == "scl"));
+        assert!(mask_enum.iter().any(|v| v == "qa_pixel"));
+        assert!(mask_enum.iter().any(|v| v == "none"));
+        let idx_enum = analyze_props["index_name"]["enum"]
+            .as_array()
+            .expect("index_name enum present");
+        for expected_idx in [
+            "NDVI", "EVI", "NDWI", "MNDWI", "NDBI", "NBR", "BSI", "SAR_DIFF", "LST_C", "dNBR",
+            "RdNBR", "FVC", "S1_FLOOD",
+        ] {
+            assert!(
+                idx_enum.iter().any(|v| v == expected_idx),
+                "missing index_name enum value {expected_idx}"
+            );
+        }
 
         let script_tool = tools
             .iter()
@@ -10048,7 +11275,7 @@ data: [DONE]
         }
 
         let original_script =
-            "# 光学/雷达融合\nb8 = 0.62\nb4 = 0.14\ndenom = b8 + b4\nndvi = (b8 - b4)/denom\nRESULT = {'ndvi': round(ndvi, 4), 'aoi': AOI}\n";
+            "# 光学/雷达融合\n# export: /tmp/gee_out\nb8 = 0.62\nb4 = 0.14\ndenom = b8 + b4\nndvi = (b8 - b4)/denom\nRESULT = {'ndvi': round(ndvi, 4), 'aoi': AOI}\n";
         let inspect_out = svc
             .application_call_extension_tool(
                 "gee_script_inspect",
@@ -10065,8 +11292,14 @@ data: [DONE]
         // Simulate AGENT-REG-002 session.rs:5829-5835 outbound_text scrubbing on ext_args["script"]
         let scrubbed_preview = insar_agent::history::outbound_text(original_script);
         assert!(
-            scrubbed_preview.contains("[local-reference]"),
-            "outbound_text should scrub slash-containing comment/formula: {scrubbed_preview}"
+            scrubbed_preview.contains("[local-reference]")
+                && !scrubbed_preview.contains("/tmp/gee_out"),
+            "outbound_text should scrub local path while keeping prose/formula slashes: {scrubbed_preview}"
+        );
+        assert!(
+            scrubbed_preview.contains("# 光学/雷达融合")
+                && scrubbed_preview.contains("(b8 - b4)/denom"),
+            "outbound_text must preserve prose comment and arithmetic slash: {scrubbed_preview}"
         );
 
         // Local desktop IPC `gee_script_preview` returns the exact uncorrupted script for human review
@@ -10289,9 +11522,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 18 base non-plugin tools (including 5 HyP3 tools + web_search + web_fetch; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 20 base non-plugin tools (including 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 18, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 20, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -10363,7 +11596,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 26);
+        assert_eq!(svc.application_extension_tools().len(), 28);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -10372,7 +11605,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 27);
+        assert_eq!(svc.application_extension_tools().len(), 29);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -10385,7 +11618,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 28);
+        assert_eq!(svc.application_extension_tools().len(), 30);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -10425,7 +11658,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 20);
+        assert_eq!(svc.application_extension_tools().len(), 22);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -10445,7 +11678,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 18);
+        assert_eq!(svc.application_extension_tools().len(), 20);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -10457,7 +11690,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 16);
+        assert_eq!(tools_web_disabled.len(), 18);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -10475,7 +11708,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 18);
+        assert_eq!(tools_web_reenabled.len(), 20);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -10870,6 +12103,21 @@ data: [DONE]
             proxy_policy_from_network_settings(&manual),
             ProxyPolicy::Manual(_)
         ));
+
+        // AI model provider channels stay on System proxy under remote-sensing Direct
+        // defaults (Smart Split & All Direct) and honor explicit Manual proxy.
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&direct),
+            insar_core::ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&auto),
+            insar_core::ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&manual),
+            insar_core::ResolvedProxyPolicy::Manual("http://127.0.0.1:7890".to_owned())
+        );
     }
 
     #[test]
@@ -10893,6 +12141,36 @@ data: [DONE]
         );
         assert_eq!(batch["ok"], true, "{batch}");
         assert_eq!(batch["files"].as_array().unwrap().len(), 2, "{batch}");
+    }
+
+    #[test]
+    fn skill_file_collection_skips_python_bytecode_caches() {
+        for (skill_id, rel, _) in EMBEDDED_BUILTIN_SKILLS {
+            assert!(
+                !rel.contains("__pycache__") && !rel.ends_with(".pyc") && !rel.ends_with(".pyo"),
+                "embedded builtin skill leaks python bytecode cache: {skill_id}/{rel}"
+            );
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("eostage-skill-cache-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("scripts/__pycache__")).unwrap();
+        std::fs::write(base.join("SKILL.md"), "# skill\n").unwrap();
+        std::fs::write(base.join("scripts/run.py"), "print('ok')\n").unwrap();
+        std::fs::write(
+            base.join("scripts/__pycache__/run.cpython-313.pyc"),
+            [0xff_u8, 0xfe, 0x00],
+        )
+        .unwrap();
+        std::fs::write(base.join("scripts/stale.pyc"), [0xff_u8, 0xfe]).unwrap();
+
+        let files = collect_relative_skill_files(&base);
+        assert_eq!(
+            files,
+            vec!["SKILL.md".to_owned(), "scripts/run.py".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -11081,7 +12359,7 @@ data: [DONE]
             );
         }
 
-        // Also prove updated GEE prompt + all 23 tools (including advisor, preflight, disaster, geo_vector, AOI guard, open_geodata_query & web_search/web_fetch) pass all 4 protocols
+        // Also prove updated GEE prompt + all 25 tools (including advisor, preflight, disaster, geo_vector, AOI guard, open_geodata_query, web_search/web_fetch and the two local Burst->.SAFE tools) pass all 4 protocols
         for plugin_id in [
             "eostage-gee-plugin",
             "eostage-gdal-stream-plugin",
@@ -11097,9 +12375,15 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 28);
+        assert_eq!(gee_tools.len(), 30);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "plan_local_s1_burst_safe"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "reconstruct_local_s1_burst_safe"));
         let gee_msgs = vec![
             Message {
                 role: "system".into(),
@@ -11199,8 +12483,8 @@ data: [DONE]
         let textbook_files = embedded_builtin_skill_files("gee-textbook-cookbook");
         assert_eq!(
             textbook_files.len(),
-            16,
-            "expected SKILL.md + 5 handbook chapters + 10 practice cards in gee-textbook-cookbook, got {}",
+            18,
+            "expected SKILL.md + 5 handbook chapters + 12 practice cards in gee-textbook-cookbook, got {}",
             textbook_files.len()
         );
         let radar_files = embedded_builtin_skill_files("radar-satellite-analysis");
@@ -11329,6 +12613,31 @@ data: [DONE]
             .as_str()
             .unwrap()
             .contains("COPERNICUS/S2_SR_HARMONIZED"));
+    }
+
+    #[test]
+    fn ecmwf_open_data_embeds_extensionless_license_and_notice() {
+        // PR #146 thread PRRT_kwDOV-KneM7HzSBA: standalone embedded fallback must
+        // keep resolving the extensionless LICENSE and NOTICE files.
+        let embedded_files = embedded_builtin_skill_files("ecmwf-open-data");
+        for expected in ["SKILL.md", "LICENSE", "NOTICE"] {
+            assert!(
+                embedded_files.iter().any(|f| f == expected),
+                "embedded ecmwf-open-data files missing {expected}: {embedded_files:?}"
+            );
+        }
+        let license = read_embedded_builtin_skill_file("ecmwf-open-data", "LICENSE")
+            .expect("embedded ecmwf-open-data/LICENSE present");
+        assert!(
+            license.contains("Apache License"),
+            "unexpected embedded LICENSE body: {license}"
+        );
+        let notice = read_embedded_builtin_skill_file("ecmwf-open-data", "NOTICE")
+            .expect("embedded ecmwf-open-data/NOTICE present");
+        assert!(
+            notice.contains("European Centre for Medium-Range Weather Forecasts"),
+            "unexpected embedded NOTICE body: {notice}"
+        );
     }
 
     #[test]
@@ -14433,6 +15742,14 @@ data: [DONE]
             )
             .expect("create_task must route to the subset path");
         assert_eq!(result["ok"], true, "subset task creation failed: {result}");
+        assert_eq!(
+            result["created"], true,
+            "subset task must report created=true for executor/stop_all tracking: {result}"
+        );
+        assert!(
+            result.get("revision").and_then(Value::as_u64).is_some(),
+            "subset task must report real store revision: {result}"
+        );
         let task_id = result["task_id"].as_str().expect("task id").to_owned();
         assert!(
             task_id.starts_with("nisar_sub_"),
@@ -14618,25 +15935,21 @@ data: [DONE]
 
         let output_root = root.join("subset-output");
         let _ = std::fs::create_dir_all(&output_root);
-        let result = svc
-            .application_create_task(
-                batch_id,
-                0,
-                &[item_id.to_owned()],
-                &json!({
-                    "nisar_subset": true,
-                    "output_root": output_root.to_string_lossy().to_string(),
-                }),
-            )
-            .expect("create_task must surface the structured failure");
-        assert_eq!(
-            result["ok"], false,
-            "subset failure must be surfaced, not silently degraded"
+        let result = svc.application_create_task(
+            batch_id,
+            0,
+            &[item_id.to_owned()],
+            &json!({
+                "nisar_subset": true,
+                "output_root": output_root.to_string_lossy().to_string(),
+            }),
         );
-        assert_eq!(
-            result["error"],
-            json!("NISAR_SUBSET_AOI_MISSING"),
-            "missing batch AOI must fail loudly"
+        assert!(
+            matches!(
+                result,
+                Err(insar_agent::executor::ErrorClass::InvalidParameters)
+            ),
+            "missing batch AOI must fail closed with Err(InvalidParameters), got {result:?}"
         );
         // No full-scene download task may ever be created.
         let task_rows = svc
@@ -14677,20 +15990,15 @@ data: [DONE]
             })
             .unwrap()
             .expect("save no-overlap batch");
-        let refused = svc
-            .application_create_task(
-                "nisar-no-overlap-batch",
-                0,
-                &[item_id.to_owned()],
-                &json!({"nisar_subset": true}),
-            )
-            .unwrap();
-        assert_eq!(refused["ok"], false);
+        let refused = svc.application_create_task(
+            "nisar-no-overlap-batch",
+            0,
+            &[item_id.to_owned()],
+            &json!({"nisar_subset": true}),
+        );
         assert!(
-            refused["error"]
-                .as_str()
-                .is_some_and(|error| !error.is_empty()),
-            "no-overlap preflight must return its structured refusal"
+            refused.is_err(),
+            "no-overlap NISAR subset must fail closed with Err(ErrorClass), got {refused:?}"
         );
         assert!(svc
             .inner
@@ -14698,6 +16006,1045 @@ data: [DONE]
             .unwrap()
             .unwrap()
             .is_empty());
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_nisar_subset_normalizes_frequency_and_handles_frequencies_only() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-freqnorm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+        };
+
+        let batch_id = "nisar-freqnorm-batch";
+        let item_id =
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000099-ASF";
+        let footprint = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_G9900000099_P05023_N_F_J_001".to_owned(),
+            acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+            footprint_geojson: Some(footprint.clone()),
+            metadata: serde_json::Map::from_iter([
+                (
+                    "logical_dataset".to_owned(),
+                    json!("sar.nisar.l.rslc.provisional.v1"),
+                ),
+                ("band".to_owned(), json!("L")),
+                ("processing_level".to_owned(), json!("RSLC")),
+                ("science_level".to_owned(), json!("L1")),
+                ("production_configuration".to_owned(), json!("PR")),
+                ("crid".to_owned(), json!("P05023")),
+                ("product_specification_version".to_owned(), json!("1.5.0")),
+                (
+                    "collection_profile_id".to_owned(),
+                    json!("asf.nisar.l.rslc.provisional.v1"),
+                ),
+                ("quality_status".to_owned(), json!("Provisional")),
+                ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                ("frequency_b_polarization".to_owned(), json!("HH")),
+            ]),
+            payload: serde_json::Map::new(),
+            asset_access: Some(insar_core::FrozenAssetAccess {
+                reference: insar_core::StableAssetReference {
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    collection_id: "C2853145197-ASF".to_owned(),
+                    provider_product_id: "G9900000099-ASF".to_owned(),
+                    provider_product_key: item_id.to_owned(),
+                    canonical_product_key: None,
+                    asset_key: "science-rslc-hdf5".to_owned(),
+                    stable_asset_key: format!("{item_id}::ASSET::science-rslc-hdf5"),
+                },
+                descriptor: insar_core::AssetAccessDescriptor {
+                    resolver_id: "earthdata_https".to_owned(),
+                    scheme: insar_core::AssetAccessScheme::EarthdataHttps,
+                    stable_href: None,
+                    requires_credentials: false,
+                    credential_profile: None,
+                    resolver_parameters: insar_core::AssetResolverParameters {},
+                },
+                role: insar_core::AssetRole::Primary,
+                file_name: Some("G9900000099-ASF.h5".to_owned()),
+                expected_size_bytes: Some(12_000_000_000),
+                checksum_algorithm: Some("sha256".to_owned()),
+                checksum_value: Some("f".repeat(64)),
+            }),
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.nisar.earthdata-complete-hdf5.v2".to_owned(),
+                collection_profile_id: Some("asf.nisar.l.rslc.provisional.v1".to_owned()),
+            }),
+        };
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: batch_id.to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(footprint),
+                            query: serde_json::Map::new(),
+                            search_stats: None,
+                            candidates: vec![item],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: batch_id.to_owned(),
+                            checked_item_ids: vec![item_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .expect("save NISAR batch");
+            })
+            .expect("with_store");
+
+        let output_root = root.join("subset-output");
+        let _ = std::fs::create_dir_all(&output_root);
+
+        // (c) Conflicting primary frequency vs first entry of selected_frequencies fails closed.
+        let conflict = svc.application_create_task(
+            batch_id,
+            0,
+            &[item_id.to_owned()],
+            &json!({
+                "nisar_subset": true,
+                "selected_frequency": "B",
+                "selected_frequencies": ["A", "B"],
+                "selected_polarizations": ["HH"],
+                "output_root": output_root.to_string_lossy().to_string(),
+            }),
+        );
+        assert!(
+            matches!(
+                conflict,
+                Err(insar_agent::executor::ErrorClass::InvalidParameters)
+            ),
+            "conflicting frequency combo must fail closed, got {conflict:?}"
+        );
+
+        // (a) selected_frequencies: ["B"] without selected_frequency succeeds and uses primary "B".
+        let res_b = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "nisar_subset": true,
+                    "selected_frequencies": ["B"],
+                    "selected_polarizations": ["HH"],
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("selected_frequencies: [\"B\"] without selected_frequency must succeed");
+        let task_id_b = res_b["task_id"].as_str().expect("task_id_b");
+        assert_eq!(res_b["created"], json!(true));
+        let items_b = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id_b)
+                    .expect("load task_b")
+                    .expect("task_b exists")
+                    .snapshot
+                    .candidates
+            })
+            .expect("with_store");
+        let env_b = items_b[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("env_b");
+        assert_eq!(
+            env_b.get("selected_frequency").and_then(Value::as_str),
+            Some("B"),
+            "primary frequency must be B when only selected_frequencies: [\"B\"] is given"
+        );
+
+        // (b) selected_frequency: "frequencyB" normalizes to canonical "B".
+        let res_norm = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "nisar_subset": true,
+                    "selected_frequency": "frequencyB",
+                    "selected_polarizations": ["HH"],
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("selected_frequency: \"frequencyB\" must normalize and succeed");
+        let task_id_norm = res_norm["task_id"].as_str().expect("task_id_norm");
+        let items_norm = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id_norm)
+                    .expect("load task_norm")
+                    .expect("task_norm exists")
+                    .snapshot
+                    .candidates
+            })
+            .expect("with_store");
+        let env_norm = items_norm[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("env_norm");
+        assert_eq!(
+            env_norm.get("selected_frequency").and_then(Value::as_str),
+            Some("B"),
+            "frequencyB must normalize to canonical B"
+        );
+
+        // Also accept lowercase "b" via preflight.
+        let preflight_b = svc.execute_nisar_subset_preflight(&json!({
+            "source_batch_id": batch_id,
+            "source_item_ids": [item_id],
+            "bbox": [105.2, 38.2, 106.2, 39.2],
+            "selected_frequency": "b",
+            "selected_polarizations": ["HH"],
+        }));
+        assert_eq!(preflight_b["ok"], json!(true));
+        assert_eq!(preflight_b["selected_frequency"], json!("B"));
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_s1_burst_safe_agent_tools_are_registered_and_enforce_authorized_directory_fence() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-agent-local-burst-safe-fence-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let authorized_workspace = root.join("authorized_workspace");
+        let outside_dir = root.join("outside_unauthorized");
+        std::fs::create_dir_all(&authorized_workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("data/fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+        };
+
+        let tools = svc.application_extension_tools();
+        assert!(tools.iter().any(|t| t.name == "plan_local_s1_burst_safe"));
+        assert!(tools
+            .iter()
+            .any(|t| t.name == "reconstruct_local_s1_burst_safe"));
+
+        // Authorized-directory fence rejects directories outside configured_root
+        let outside_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            Some(authorized_workspace.to_string_lossy().as_ref()),
+            &json!({ "input_dir": outside_dir.to_string_lossy() }),
+            false,
+        )
+        .expect_err("outside directory must be rejected by authorized-directory fence");
+        assert!(outside_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        // Sensitive system directories and relative traversal paths are rejected
+        let sensitive_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            None,
+            &json!({ "input_dir": "/etc" }),
+            false,
+        )
+        .expect_err("sensitive system dir must be rejected");
+        assert!(sensitive_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        let rel_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            None,
+            &json!({ "input_dir": "../escape" }),
+            false,
+        )
+        .expect_err("relative path must be rejected");
+        assert!(rel_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        // Path inside authorized workspace succeeds
+        let (resolved_in, resolved_out) = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            Some(authorized_workspace.to_string_lossy().as_ref()),
+            &json!({ "input_dir": authorized_workspace.to_string_lossy() }),
+            false,
+        )
+        .expect("authorized workspace path must succeed");
+        assert_eq!(resolved_in, resolved_out);
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Single-burst ASF-wrapped SLC-BURST XML fixture with complete `<product>`,
+    /// `<calibration>` and `<noise>` subtrees. A fixture without `<calibration>`
+    /// or `<noise>` fails closed with `MissingRequiredMetadata`, which is exactly
+    /// the defect round-1 shipped: the tool call returned no `.SAFE` at all.
+    fn local_burst_complete_fixture_xml() -> String {
+        const LINES_PER_BURST: u32 = 4;
+        const SAMPLES_PER_BURST: u32 = 4;
+        const AZ_INTERVAL: f64 = 0.002_055_556;
+        const ORBIT: u32 = 41_398;
+        const DATA_TAKE: u32 = 327_029;
+        const REL_BURST_ID: u32 = 53_831;
+        const SLANT_RANGE_TIME: f64 = 5.33e-3;
+        const RANGE_SAMPLING_RATE: f64 = 6.434_523_812_571_428e7;
+        const ANX_TIME: f64 = 1_520.0;
+
+        let first_az = insar_s1_safe::UtcTimestamp::parse("2022-01-10T11:15:20.000000")
+            .expect("fixture azimuth time");
+        let as_of = |offset: f64| -> String {
+            first_az
+                .add_seconds(offset)
+                .expect("fixture offset")
+                .format_iso_micros()
+        };
+        let start_iso = first_az.format_iso_micros();
+        let stop_iso = first_az
+            .add_seconds(f64::from(LINES_PER_BURST - 1) * AZ_INTERVAL)
+            .expect("fixture stop time")
+            .format_iso_micros();
+        let total_lines = LINES_PER_BURST;
+
+        let orbit_xml: String = [-120.0, -55.0, 0.0, 55.0, 120.0]
+            .iter()
+            .map(|offset| {
+                format!(
+                    "<orbit><time>{}</time><frame>Earth Fixed</frame>\
+                     <position><x>1000.0</x><y>2000.0</y><z>3000.0</z></position>\
+                     <velocity><x>1.0</x><y>2.0</y><z>3.0</z></velocity></orbit>",
+                    as_of(*offset)
+                )
+            })
+            .collect();
+        let attitude_xml: String = [-100.0, -40.0, 0.0, 40.0, 100.0]
+            .iter()
+            .map(|offset| {
+                format!(
+                    "<attitude><time>{}</time><frame>Earth Fixed</frame>\
+                     <q0>0.5</q0><q1>0.5</q1><q2>0.5</q2><q3>0.5</q3></attitude>",
+                    as_of(*offset)
+                )
+            })
+            .collect();
+        let mut fm_xml = String::new();
+        let mut dc_xml = String::new();
+        let mut ap_xml = String::new();
+        for offset in [-20.0, -4.0, 0.0, 4.0, 20.0] {
+            let t = as_of(offset);
+            fm_xml.push_str(&format!(
+                "<azimuthFmRate><azimuthTime>{t}</azimuthTime>\
+                 <t0>{SLANT_RANGE_TIME:.10e}</t0>\
+                 <azimuthFmRatePolynomial count=\"3\">-2000.0 10.0 -0.1</azimuthFmRatePolynomial>\
+                 </azimuthFmRate>"
+            ));
+            dc_xml.push_str(&format!(
+                "<dcEstimate><azimuthTime>{t}</azimuthTime>\
+                 <t0>{SLANT_RANGE_TIME:.10e}</t0>\
+                 <geometryDcPolynomial count=\"3\">0.0 0.0 0.0</geometryDcPolynomial>\
+                 </dcEstimate>"
+            ));
+            ap_xml.push_str(&format!(
+                "<antennaPattern><swath>IW2</swath><azimuthTime>{t}</azimuthTime>\
+                 <slantRangeTime count=\"2\">{SLANT_RANGE_TIME:.10e} 0.006</slantRangeTime>\
+                 <elevationAngle count=\"2\">30.0 35.0</elevationAngle>\
+                 <elevationPattern count=\"2\">1.0 1.0</elevationPattern>\
+                 </antennaPattern>"
+            ));
+        }
+
+        // Outer burst lines are edge-invalid (`-1`), interior lines carry samples.
+        let first_valid: Vec<&str> = (0..LINES_PER_BURST)
+            .map(|r| {
+                if r == 0 || r + 1 == LINES_PER_BURST {
+                    "-1"
+                } else {
+                    "1"
+                }
+            })
+            .collect();
+        let last_valid: Vec<String> = (0..LINES_PER_BURST)
+            .map(|r| {
+                if r == 0 || r + 1 == LINES_PER_BURST {
+                    "-1".to_string()
+                } else {
+                    (SAMPLES_PER_BURST - 2).to_string()
+                }
+            })
+            .collect();
+        let bursts_xml = format!(
+            "<burst><azimuthTime>{start_iso}</azimuthTime>\
+             <azimuthAnxTime>{ANX_TIME:.12e}</azimuthAnxTime>\
+             <sensingTime>{start_iso}</sensingTime>\
+             <byteOffset>0</byteOffset>\
+             <firstValidSample count=\"{LINES_PER_BURST}\">{}</firstValidSample>\
+             <lastValidSample count=\"{LINES_PER_BURST}\">{}</lastValidSample>\
+             <burstId absolute=\"{}\">{REL_BURST_ID}</burstId></burst>",
+            first_valid.join(" "),
+            last_valid.join(" "),
+            100_000_000u64 + u64::from(REL_BURST_ID),
+        );
+
+        // (num_bursts + 1) geolocation grid lines x 2 pixels, matching the
+        // stitched grid so the reconstructor can remap every point.
+        let mut geo_xml = String::new();
+        for edge in 0..=1u32 {
+            let line = edge * LINES_PER_BURST;
+            let lat = 35.0 + f64::from(edge) * 0.15;
+            for px in [0u32, SAMPLES_PER_BURST - 1] {
+                let lon = 120.8 + if px == 0 { 0.0 } else { 0.7 };
+                geo_xml.push_str(&format!(
+                    "<geolocationGridPoint><azimuthTime>{start_iso}</azimuthTime>\
+                     <slantRangeTime>{SLANT_RANGE_TIME:.10e}</slantRangeTime>\
+                     <line>{line}</line><pixel>{px}</pixel>\
+                     <latitude>{lat:.6}</latitude><longitude>{lon:.6}</longitude>\
+                     <height>12.5</height><incidenceAngle>34.0</incidenceAngle>\
+                     <elevationAngle>30.0</elevationAngle></geolocationGridPoint>"
+                ));
+            }
+        }
+
+        let mut calibration_vectors = String::new();
+        let mut noise_range_vectors = String::new();
+        for edge in 0..=1u32 {
+            let line = edge * LINES_PER_BURST;
+            let px_last = SAMPLES_PER_BURST - 1;
+            calibration_vectors.push_str(&format!(
+                "<calibrationVector><azimuthTime>{start_iso}</azimuthTime>\
+                 <line>{line}</line><pixel count=\"2\">0 {px_last}</pixel>\
+                 <sigmaNought count=\"2\">1.0 1.1</sigmaNought>\
+                 <betaNought count=\"2\">1.0 1.1</betaNought>\
+                 <gamma count=\"2\">1.0 1.1</gamma>\
+                 <dn count=\"2\">1.0 1.1</dn></calibrationVector>"
+            ));
+            noise_range_vectors.push_str(&format!(
+                "<noiseRangeVector><azimuthTime>{start_iso}</azimuthTime>\
+                 <line>{line}</line><pixel count=\"2\">0 {px_last}</pixel>\
+                 <noiseRangeLut count=\"2\">2.0e+02 2.2e+02</noiseRangeLut>\
+                 </noiseRangeVector>"
+            ));
+        }
+
+        let ads_header = |tag: &str| {
+            format!(
+                "<{tag}><missionId>S1A</missionId><productType>SLC</productType>\
+                 <polarisation>VV</polarisation><mode>IW</mode><swath>IW2</swath>\
+                 <startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+                 <absoluteOrbitNumber>{ORBIT}</absoluteOrbitNumber>\
+                 <missionDataTakeId>{DATA_TAKE}</missionDataTakeId>\
+                 <imageNumber>001</imageNumber></{tag}>"
+            )
+        };
+
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <burst><manifest><metadataSection>\
+               <metadataObject ID=\"processing\"><metadataWrap><xmlData>\
+                 <safe:processing name=\"SLC Post Processing\">\
+                   <safe:facility name=\"ASF\">\
+                     <safe:software name=\"Sentinel-1 IPF\" version=\"003.71\"/>\
+                   </safe:facility></safe:processing>\
+               </xmlData></metadataWrap></metadataObject>\
+               <metadataObject ID=\"measurementOrbitReference\"><metadataWrap><xmlData>\
+                 <safe:orbitReference>\
+                   <safe:relativeOrbitNumber type=\"start\">123</safe:relativeOrbitNumber>\
+                   <safe:relativeOrbitNumber type=\"stop\">123</safe:relativeOrbitNumber>\
+                   <safe:cycleNumber>210</safe:cycleNumber>\
+                 </safe:orbitReference></xmlData></metadataWrap></metadataObject>\
+             </metadataSection></manifest><metadata>\
+             <product source_filename=\"LOCAL_BURST_FIXTURE\">\
+               {product_ads}\
+               <generalAnnotation>\
+                 <productInformation>\
+                   <pass>Ascending</pass><timelinessCategory>Fast-24h</timelinessCategory>\
+                   <platformHeading>-10.5</platformHeading><projection>Slant Range</projection>\
+                   <rangeSamplingRate>{RANGE_SAMPLING_RATE:.10e}</rangeSamplingRate>\
+                   <radarFrequency>5.405000454334350e+09</radarFrequency>\
+                   <azimuthSteeringRate>1.590368784000000e+00</azimuthSteeringRate>\
+                 </productInformation>\
+                 <orbitList count=\"5\">{orbit_xml}</orbitList>\
+                 <attitudeList count=\"5\">{attitude_xml}</attitudeList>\
+                 <azimuthFmRateList count=\"5\">{fm_xml}</azimuthFmRateList>\
+               </generalAnnotation>\
+               <imageAnnotation><imageInformation>\
+                 <productFirstLineUtcTime>{start_iso}</productFirstLineUtcTime>\
+                 <productLastLineUtcTime>{stop_iso}</productLastLineUtcTime>\
+                 <ascendingNodeTime>2022-01-10T10:50:00.000000</ascendingNodeTime>\
+                 <anchorTime>{start_iso}</anchorTime>\
+                 <productComposition>Slice</productComposition><sliceNumber>1</sliceNumber>\
+                 <sliceList count=\"0\"/><sliceProductFlag>true</sliceProductFlag>\
+                 <slantRangeTime>{SLANT_RANGE_TIME:.10e}</slantRangeTime>\
+                 <pixelValue>Complex</pixelValue>\
+                 <outputPixels>16 bit Signed Integer</outputPixels>\
+                 <rangePixelSpacing>2.329562e+00</rangePixelSpacing>\
+                 <azimuthPixelSpacing>1.395125e+01</azimuthPixelSpacing>\
+                 <azimuthTimeInterval>{AZ_INTERVAL:.12e}</azimuthTimeInterval>\
+                 <azimuthFrequency>4.864863102995529e+02</azimuthFrequency>\
+                 <numberOfSamples>{SAMPLES_PER_BURST}</numberOfSamples>\
+                 <numberOfLines>{total_lines}</numberOfLines>\
+                 <imageStatistics>\
+                   <outputDataMean><re>0.0</re><im>0.0</im></outputDataMean>\
+                   <outputDataStdDev><re>0.0</re><im>0.0</im></outputDataStdDev>\
+                 </imageStatistics>\
+               </imageInformation></imageAnnotation>\
+               <dopplerCentroid><dcEstimateList count=\"5\">{dc_xml}</dcEstimateList></dopplerCentroid>\
+               <antennaPattern><antennaPatternList count=\"5\">{ap_xml}</antennaPatternList></antennaPattern>\
+               <swathTiming>\
+                 <linesPerBurst>{LINES_PER_BURST}</linesPerBurst>\
+                 <samplesPerBurst>{SAMPLES_PER_BURST}</samplesPerBurst>\
+                 <burstList count=\"1\">{bursts_xml}</burstList>\
+               </swathTiming>\
+               <geolocationGrid>\
+                 <geolocationGridPointList count=\"4\">{geo_xml}</geolocationGridPointList>\
+               </geolocationGrid>\
+             </product>\
+             <calibration>\
+               {calibration_ads}\
+               <calibrationInformation><absoluteCalibrationConstant>1.0</absoluteCalibrationConstant></calibrationInformation>\
+               <calibrationVectorList count=\"2\">{calibration_vectors}</calibrationVectorList>\
+             </calibration>\
+             <noise>\
+               {noise_ads}\
+               <noiseRangeVectorList count=\"2\">{noise_range_vectors}</noiseRangeVectorList>\
+               <noiseAzimuthVectorList count=\"1\"><noiseAzimuthVector>\
+                 <swath>IW2</swath><firstAzimuthLine>0</firstAzimuthLine>\
+                 <firstRangeSample>0</firstRangeSample>\
+                 <lastAzimuthLine>{last_azimuth_line}</lastAzimuthLine>\
+                 <lastRangeSample>{last_range_sample}</lastRangeSample>\
+                 <line count=\"2\">0 {LINES_PER_BURST}</line>\
+                 <noiseAzimuthLut count=\"2\">1.000 1.050</noiseAzimuthLut>\
+               </noiseAzimuthVector></noiseAzimuthVectorList>\
+             </noise>\
+             </metadata></burst>",
+            product_ads = ads_header("adsHeader"),
+            calibration_ads = ads_header("adsHeader"),
+            noise_ads = ads_header("adsHeader"),
+            last_azimuth_line = total_lines - 1,
+            last_range_sample = SAMPLES_PER_BURST - 1,
+        )
+    }
+
+    /// Writes the complete synthetic Burst fixture (`7.tiff` + `7.xml`) that
+    /// `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe` can turn
+    /// into a verified `.SAFE` directory.
+    fn write_local_burst_complete_fixture(burst_dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        const LINES_PER_BURST: u32 = 4;
+        const SAMPLES_PER_BURST: u32 = 4;
+        std::fs::create_dir_all(burst_dir).expect("create burst dir");
+        let xml_path = burst_dir.join("7.xml");
+        let tiff_path = burst_dir.join("7.tiff");
+        std::fs::write(&xml_path, local_burst_complete_fixture_xml()).expect("write fixture xml");
+        let spec = insar_s1_safe::MeasurementTiffSpec::new(SAMPLES_PER_BURST, LINES_PER_BURST);
+        let file = std::fs::File::create(&tiff_path).expect("create fixture tiff");
+        let mut writer =
+            insar_s1_safe::MeasurementTiffWriter::new(file, &spec).expect("init fixture tiff");
+        for row_index in 0..LINES_PER_BURST {
+            let mut row = Vec::with_capacity((SAMPLES_PER_BURST as usize) * 4);
+            for col in 0..SAMPLES_PER_BURST {
+                let re: i16 = 100 + (row_index as i16) * 7 + (col as i16) * 3;
+                let im: i16 = -(row_index as i16) * 5 - (col as i16) * 2;
+                row.extend_from_slice(&re.to_le_bytes());
+                row.extend_from_slice(&im.to_le_bytes());
+            }
+            writer.write_row(&row).expect("write fixture tiff row");
+        }
+        let _ = writer.finish().expect("finish fixture tiff");
+        (xml_path, tiff_path)
+    }
+
+    #[test]
+    fn local_s1_burst_safe_agent_reconstruct_requires_approval_and_projects_path_free_result() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-agent-local-burst-safe-exec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bursts_dir = root.join("bursts");
+        let burst_sub = bursts_dir.join("S1_053831_IW2_20220110T111520_VV_4066-BURST");
+        let (xml_path, tiff_path) = write_local_burst_complete_fixture(&burst_sub);
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+        };
+
+        // 1. Dry-run plan tool runs read-only without approval
+        let plan_res = svc
+            .application_call_extension_tool(
+                "plan_local_s1_burst_safe",
+                &json!({ "input_dir": bursts_dir.to_string_lossy() }),
+            )
+            .expect("plan handled")
+            .expect("plan ok");
+        assert_eq!(plan_res["ok"], true, "{plan_res:?}");
+        assert_eq!(plan_res["plan"]["planned_safe_count"], 1);
+        assert_eq!(plan_res["plan"]["source_files_preserved"], true);
+        // The Agent projection is path-free: only counts and basename samples.
+        assert_eq!(plan_res["plan"]["orphan_count"], 0);
+        assert!(!plan_res
+            .to_string()
+            .contains(&bursts_dir.to_string_lossy().to_string()));
+
+        // 2. Reconstruct without persisted approval is refused
+        let unapproved = svc
+            .application_call_extension_tool(
+                "reconstruct_local_s1_burst_safe",
+                &json!({ "input_dir": bursts_dir.to_string_lossy() }),
+            )
+            .expect("reconstruct handled")
+            .expect("reconstruct refusal envelope");
+        assert_eq!(unapproved["ok"], false);
+
+        // 3. Reconstruct with persisted approval writes .SAFE and preserves original Burst files
+        let approved_input = approve_test_extension_call(
+            &svc,
+            "reconstruct_local_s1_burst_safe",
+            json!({ "input_dir": bursts_dir.to_string_lossy(), "overwrite_existing": false }),
+        );
+        let exec_res = svc
+            .application_call_extension_tool("reconstruct_local_s1_burst_safe", &approved_input)
+            .expect("reconstruct handled")
+            .expect("reconstruct ok");
+        assert_eq!(exec_res["ok"], true, "{exec_res:?}");
+        assert_eq!(exec_res["result"]["source_files_preserved"], true);
+        // A real .SAFE is produced: one created deliverable, nothing failed.
+        assert_eq!(
+            exec_res["result"]["failed_count"], 0,
+            "reconstruction must not fail: {exec_res:?}"
+        );
+        assert_eq!(exec_res["result"]["created_count"], 1, "{exec_res:?}");
+        let created = exec_res["result"]["created_safe_dirs"]
+            .as_array()
+            .expect("created_safe_dirs array");
+        assert_eq!(created.len(), 1);
+        let safe_name = created[0]["safe_name"]
+            .as_str()
+            .expect("created deliverable carries a safe_name");
+        assert!(
+            safe_name.ends_with(".SAFE"),
+            "unexpected safe_name: {safe_name}"
+        );
+        // The .SAFE directory really exists on disk in the Burst directory.
+        let safe_dir = bursts_dir.join(safe_name);
+        assert!(safe_dir.is_dir(), "missing .SAFE at {}", safe_dir.display());
+        assert!(safe_dir.join("manifest.safe").is_file());
+        assert!(safe_dir.join("measurement").is_dir());
+        // Safe-name identifiers only: no absolute path leaks to the model.
+        let projected = exec_res.to_string();
+        assert!(
+            !projected.contains(&bursts_dir.to_string_lossy().to_string()),
+            "absolute Burst directory leaked into the Agent projection: {projected}"
+        );
+        assert!(!projected.contains(&root.to_string_lossy().to_string()));
+        assert!(
+            !projected.contains("[local]"),
+            "path scrubbing leaked: {projected}"
+        );
+        // The original Burst sources are untouched.
+        assert!(tiff_path.exists() && xml_path.exists());
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_create_task_honors_explicit_subset_mode_frequency_polarizations_and_bbox() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-explicit-subset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+        };
+
+        let batch_id = "nisar-explicit-subset-batch";
+        let item_id =
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000022-ASF";
+        let footprint = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_004_092_A_016_2005_DHDH_A_20260726T155803_20260726T155838_P05023_N_F_J_001.h5".to_owned(),
+            acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+            footprint_geojson: Some(footprint.clone()),
+            metadata: serde_json::Map::from_iter([
+                ("logical_dataset".to_owned(), json!("sar.nisar.l.rslc.provisional.v1")),
+                ("band".to_owned(), json!("L")),
+                ("processing_level".to_owned(), json!("RSLC")),
+                ("science_level".to_owned(), json!("L1")),
+                ("production_configuration".to_owned(), json!("PR")),
+                ("crid".to_owned(), json!("P05023")),
+                ("product_specification_version".to_owned(), json!("1.5.0")),
+                ("collection_profile_id".to_owned(), json!("asf.nisar.l.rslc.provisional.v1")),
+                ("quality_status".to_owned(), json!("Provisional")),
+                ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                ("frequency_b_polarization".to_owned(), json!("HH")),
+            ]),
+            payload: serde_json::Map::new(),
+            asset_access: Some(insar_core::FrozenAssetAccess {
+                reference: insar_core::StableAssetReference {
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    collection_id: "C2853145197-ASF".to_owned(),
+                    provider_product_id: "G9900000022-ASF".to_owned(),
+                    provider_product_key: item_id.to_owned(),
+                    canonical_product_key: None,
+                    asset_key: "science-rslc-hdf5".to_owned(),
+                    stable_asset_key: format!("{item_id}::ASSET::science-rslc-hdf5"),
+                },
+                descriptor: insar_core::AssetAccessDescriptor {
+                    resolver_id: "earthdata_https".to_owned(),
+                    scheme: insar_core::AssetAccessScheme::EarthdataHttps,
+                    stable_href: None,
+                    requires_credentials: false,
+                    credential_profile: None,
+                    resolver_parameters: insar_core::AssetResolverParameters {},
+                },
+                role: insar_core::AssetRole::Primary,
+                file_name: Some("G9900000022-ASF.h5".to_owned()),
+                expected_size_bytes: Some(120_000_000_000),
+                checksum_algorithm: Some("sha256".to_owned()),
+                checksum_value: Some("a".repeat(64)),
+            }),
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.nisar.earthdata-complete-hdf5.v2".to_owned(),
+                collection_profile_id: Some("asf.nisar.l.rslc.provisional.v1".to_owned()),
+            }),
+        };
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: batch_id.to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(footprint),
+                            query: serde_json::Map::new(),
+                            search_stats: None,
+                            candidates: vec![item],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: batch_id.to_owned(),
+                            checked_item_ids: vec![item_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .expect("save batch");
+            })
+            .expect("with_store");
+
+        let output_root = root.join("out");
+        let _ = std::fs::create_dir_all(&output_root);
+        let result = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "subset_mode": "aoi_subset",
+                    "selected_frequency": "A",
+                    "selected_polarizations": ["HH", "HV"],
+                    "aoi_bbox": [105.5, 38.4, 106.2, 38.9],
+                    "layout": "direct",
+                    "concurrency": 4,
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("explicit subset_mode create_task must succeed");
+        assert_eq!(result["ok"], true, "{result}");
+        let task_id = result["task_id"].as_str().expect("task_id");
+        let task_items = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id)
+                    .unwrap()
+                    .unwrap()
+                    .snapshot
+                    .candidates
+            })
+            .unwrap();
+        let envelope = task_items[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("envelope present");
+        assert_eq!(envelope["selected_frequency"], "A");
+        // Single-frequency V2 intents canonically leave `selected_frequencies`
+        // empty (defaulting to `selected_frequency`); verify frequency B was
+        // NOT silently added when the caller explicitly requested "A".
+        let freqs = envelope["selected_frequencies"]
+            .as_array()
+            .expect("selected_frequencies array");
+        assert!(
+            freqs.is_empty() || freqs == &vec![json!("A")],
+            "expected single frequency A (empty canonical or [\"A\"]), got {freqs:?}"
+        );
+        assert_eq!(envelope["selected_polarizations"], json!(["HH", "HV"]));
+        assert_eq!(result["created"], true);
+        assert!(result.get("revision").and_then(Value::as_u64).is_some());
+
+        // Invalid frequency must be rejected, NEVER coerced to "B".
+        let bad_freq = svc.application_create_task(
+            batch_id,
+            0,
+            &[item_id.to_owned()],
+            &json!({
+                "subset_mode": "aoi_subset",
+                "selected_frequency": "L",
+                "selected_polarizations": ["HH"],
+                "layout": "direct",
+                "concurrency": 4,
+            }),
+        );
+        assert!(
+            matches!(
+                bad_freq,
+                Err(insar_agent::executor::ErrorClass::InvalidParameters)
+            ),
+            "invalid frequency L must fail closed, got {bad_freq:?}"
+        );
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_create_task_accepts_bhoonidhi_sband_rslc_and_rejects_unsupported_non_rslc_subset() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-bhoonidhi-failclosed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+        };
+
+        let fp = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        // 1. Unsupported non-RSLC NISAR (GCOV) with nisar_subset=true MUST fail closed (Err(Unsupported)).
+        let gcov_id = "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G-GCOV-1";
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: "nisar-gcov-batch".to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(fp.clone()),
+                            query: json!({"logical_dataset": "sar.nisar.l.gcov.v1"})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                            search_stats: None,
+                            candidates: vec![insar_core::SnapshotItem {
+                                item_id: gcov_id.to_owned(),
+                                provider_id: "asf.nasa.earthdata".to_owned(),
+                                display_name: "NISAR_L2_PR_GCOV_001_016_A_001".to_owned(),
+                                acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                                footprint_geojson: Some(fp.clone()),
+                                metadata: serde_json::Map::from_iter([(
+                                    "logical_dataset".to_owned(),
+                                    json!("sar.nisar.l.gcov.v1"),
+                                )]),
+                                payload: serde_json::Map::new(),
+                                asset_access: None,
+                                execution_policy: None,
+                            }],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: "nisar-gcov-batch".to_owned(),
+                            checked_item_ids: vec![gcov_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let gcov_res = svc.application_create_task(
+            "nisar-gcov-batch",
+            0,
+            &[gcov_id.to_owned()],
+            &json!({"nisar_subset": true, "layout": "direct", "concurrency": 4}),
+        );
+        assert!(
+            matches!(
+                gcov_res,
+                Err(insar_agent::executor::ErrorClass::Unsupported)
+            ),
+            "non-RSLC NISAR subset must fail closed with Unsupported, got {gcov_res:?}"
+        );
+
+        // 2. Bhoonidhi S-band RSLC must be admitted into the V2 subset path (not rejected as Unsupported).
+        let sband_id = format!(
+            "PROVIDER::{}::COLLECTION::{}::ITEM::NISAR_S1_PR_RSLC_001_016_A_001",
+            insar_provider::catalog::BHOONIDHI_PROVIDER_ID,
+            insar_provider::catalog::BHOONIDHI_NATIVE_COLLECTION_ID
+        );
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: "bhoonidhi-rslc-batch".to_owned(),
+                            provider_id: insar_provider::catalog::BHOONIDHI_PROVIDER_ID.to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(fp.clone()),
+                            query: json!({"logical_dataset": "sar.nisar.s.ssar.rslc.v1"})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                            search_stats: None,
+                            candidates: vec![insar_core::SnapshotItem {
+                                item_id: sband_id.to_owned(),
+                                provider_id: insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+                                    .to_owned(),
+                                display_name: "NISAR_S1_PR_RSLC_001_016_A_001".to_owned(),
+                                acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                                footprint_geojson: Some(fp),
+                                metadata: serde_json::Map::from_iter([
+                                    (
+                                        "logical_dataset".to_owned(),
+                                        json!("sar.nisar.s.ssar.rslc.v1"),
+                                    ),
+                                    ("band".to_owned(), json!("S")),
+                                    ("processing_level".to_owned(), json!("RSLC")),
+                                    ("science_level".to_owned(), json!("S1")),
+                                    ("production_configuration".to_owned(), json!("PR")),
+                                    ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                                ]),
+                                payload: serde_json::Map::new(),
+                                asset_access: None,
+                                execution_policy: None,
+                            }],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: "bhoonidhi-rslc-batch".to_owned(),
+                            checked_item_ids: vec![sband_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let sband_res = svc.application_create_task(
+            "bhoonidhi-rslc-batch",
+            0,
+            std::slice::from_ref(&sband_id),
+            &json!({"nisar_subset": true, "layout": "direct", "concurrency": 4}),
+        );
+        assert!(
+            !matches!(
+                sband_res,
+                Err(insar_agent::executor::ErrorClass::Unsupported)
+            ),
+            "Bhoonidhi S-band RSLC must not be rejected as Unsupported provider: {sband_res:?}"
+        );
+        let task_rows = svc
+            .inner
+            .with_store(|store| store.load_scheduler_tasks())
+            .unwrap()
+            .unwrap();
+        assert!(
+            task_rows.is_empty(),
+            "subset path without valid asset must never fall back to full-scene download"
+        );
+
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

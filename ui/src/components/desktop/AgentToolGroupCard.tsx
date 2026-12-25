@@ -45,6 +45,56 @@ const LOCATABLE_TOOL_IDS = new Set([
   "map_workspace_action",
 ]);
 
+function isValidLocateBbox(bbox: unknown): bbox is [number, number, number, number] {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return false;
+  const [west, south, east, north] = bbox.map(Number);
+  return (
+    [west, south, east, north].every(Number.isFinite) &&
+    west >= -180 &&
+    east <= 180 &&
+    south >= -90 &&
+    north <= 90 &&
+    west < east &&
+    south < north
+  );
+}
+
+export function canLocateToolRoundOnMap(
+  round: AgentToolRoundPayload | undefined,
+  rowStatus: string
+): boolean {
+  if (!round || !round.tool_id || !LOCATABLE_TOOL_IDS.has(round.tool_id)) {
+    return false;
+  }
+  const rawRec = round as Record<string, unknown>;
+  if (rowStatus !== "done" || round.status !== "done" || rawRec.ok === false) {
+    return false;
+  }
+  if (round.tool_id === "working_aoi_set") {
+    const inputRec =
+      rawRec.input && typeof rawRec.input === "object"
+        ? (rawRec.input as Record<string, unknown>)
+        : null;
+    if (
+      rawRec.clear === true ||
+      inputRec?.clear === true ||
+      rawRec.state === "none" ||
+      (typeof rawRec.input_summary === "string" &&
+        /\bclear\s*[:=]\s*true\b/i.test(rawRec.input_summary)) ||
+      (typeof rawRec.output_summary === "string" &&
+        rawRec.output_summary.includes("已清空"))
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (round.tool_id === "admin_boundary_search") {
+    if (round.result_count === 0) return false;
+    return isValidLocateBbox(round.preview_bbox);
+  }
+  return true;
+}
+
 const PILL_HIGHLIGHT_TOOL_IDS = new Set([
   "working_aoi_set",
   "admin_boundary_search",
@@ -296,7 +346,9 @@ export function AgentToolGroupCard({
           {pillEntries.map(({ row, rawRound, rIdx }) => {
             const toolId = rawRound.tool_id;
             const meta = resolveToolSemanticMeta(toolId);
-            const canLocate = Boolean(onLocateOnMap && LOCATABLE_TOOL_IDS.has(toolId));
+            const canLocate = Boolean(
+              onLocateOnMap && canLocateToolRoundOnMap(rawRound, row.status)
+            );
             return (
               <div
                 key={`${rawRound.call_id || rIdx}`}
@@ -411,7 +463,7 @@ export function AgentToolGroupCard({
               );
 
               const canLocate = Boolean(
-                onLocateOnMap && rawRound && toolId && LOCATABLE_TOOL_IDS.has(toolId)
+                onLocateOnMap && canLocateToolRoundOnMap(rawRound, row.status)
               );
 
               return (

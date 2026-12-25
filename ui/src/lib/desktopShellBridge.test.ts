@@ -469,7 +469,7 @@ test("Browser Fixture is deterministic, cancellable, and shell-only", async () =
   assert.equal(await bridge.ready(), true);
   assert.deepEqual(await bridge.app.getInfo(), {
     name: "EOStage",
-    version: "0.1.3",
+    version: "0.1.4",
     offline: true,
   });
   assert.deepEqual(await bridge.dialog.pickOpenFile("Open", ["Any (*.*)"]), {
@@ -2997,6 +2997,159 @@ test("Tauri local file preview uses the authorized native command and validates 
   payload = { ok: true, path: "/Users/me/Downloads/scenes.csv" };
   const malformed = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
   assert.equal(malformed.ok, false);
+});
+
+test("Tauri local Burst to .SAFE rejects schema drift instead of crashing the panel", async () => {
+  const windowStub = () => ({
+    minimize: async () => undefined,
+    toggleMaximize: async () => undefined,
+    close: async () => undefined,
+    innerSize: async () => ({ width: 100, height: 100 }),
+    startResizeDragging: async () => undefined,
+  });
+  const validGroup = {
+    group_key: "S1A_04A1B2",
+    planned_safe_name: "S1A_IW_SLC__1SSV_20250501T000500_20250501T000502_052001_04A1B2_XXXX.SAFE",
+    platform: "S1A",
+    mission_data_take_id: 0x04a1b2,
+    absolute_orbit: 52001,
+    acquisition_date: "2025-05-01",
+    start_time_utc: "2025-05-01T00:05:00.000000",
+    stop_time_utc: "2025-05-01T00:05:02.000000",
+    swaths: ["IW2"],
+    polarizations: ["VV"],
+    burst_count: 2,
+    esd_ok: true,
+    esd_warnings: [],
+    already_exists: false,
+    existing_safe_path: null,
+  };
+
+  // Structured Rust entries (FailedSafeGroupEntry / SkippedSafeEntry) parse.
+  const structured = createTauriDesktopShellBridge(
+    {
+      invoke: async (command) =>
+        command === "application_plan_local_s1_burst_safe"
+          ? {
+              input_dir: "/data/s1-bursts",
+              output_dir: "/data/s1-bursts",
+              discovered_pair_count: 2,
+              valid_burst_count: 2,
+              orphan_files: [],
+              orphan_files_truncated: 0,
+              planned_safe_count: 1,
+              existing_safe_count: 0,
+              groups: [validGroup],
+              planning_errors: [
+                {
+                  group_key: "S1A_04A1B3",
+                  platform: "S1A",
+                  mission_data_take_id: 0x04a1b3,
+                  burst_count: 1,
+                  error: "burst gap exceeds the 3s maximum",
+                },
+              ],
+              source_files_preserved: true,
+            }
+          : {
+              input_dir: "/data/s1-bursts",
+              output_dir: "/data/s1-bursts",
+              discovered_pair_count: 2,
+              orphan_files: [],
+              orphan_files_truncated: 0,
+              created_safe_dirs: [],
+              skipped_existing: [
+                {
+                  group_key: "S1A_04A1B2",
+                  safe_name: "S1A_IW_SLC__1SSV_20250501T000500_20250501T000502_052001_04A1B2_1A2B.SAFE",
+                  existing_safe_dir:
+                    "/data/s1-bursts/S1A_IW_SLC__1SSV_20250501T000500_20250501T000502_052001_04A1B2_1A2B.SAFE",
+                  reason: "target .SAFE directory already exists and overwrite_existing is false",
+                },
+              ],
+              failed_groups: [],
+              elapsed_ms: 42,
+              source_files_preserved: true,
+            },
+      getCurrentWindow: windowStub,
+      open: async () => null,
+    },
+    "tauri://localhost/",
+    false,
+  );
+  const plan = await structured.application.planLocalS1BurstSafe!({
+    input_dir: "/data/s1-bursts",
+  });
+  assert.equal("ok" in plan, false);
+  const parsedPlan = plan as import("./desktopShellBridge").DesktopLocalBurstSafePlanReport;
+  assert.equal(parsedPlan.planning_errors.length, 1);
+  assert.equal(parsedPlan.planning_errors[0]?.group_key, "S1A_04A1B3");
+  assert.equal(parsedPlan.planning_errors[0]?.error, "burst gap exceeds the 3s maximum");
+  const exec = await structured.application.reconstructLocalS1BurstSafe!({
+    input_dir: "/data/s1-bursts",
+  });
+  const parsedExec = exec as import("./desktopShellBridge").DesktopLocalBurstSafeReconstructReport;
+  assert.equal(parsedExec.skipped_existing.length, 1);
+  assert.equal(parsedExec.skipped_existing[0]?.safe_name.endsWith(".SAFE"), true);
+
+  // A legacy/object-shaped planning_errors payload is refused explicitly.
+  const drifted = createTauriDesktopShellBridge(
+    {
+      invoke: async () => ({
+        input_dir: "/data/s1-bursts",
+        output_dir: "/data/s1-bursts",
+        discovered_pair_count: 1,
+        valid_burst_count: 1,
+        orphan_files: [],
+        planned_safe_count: 1,
+        existing_safe_count: 0,
+        groups: [validGroup],
+        planning_errors: [{ unexpected: true }],
+        source_files_preserved: true,
+      }),
+      getCurrentWindow: windowStub,
+      open: async () => null,
+    },
+    "tauri://localhost/",
+    false,
+  );
+  const rejected = await drifted.application.planLocalS1BurstSafe!({
+    input_dir: "/data/s1-bursts",
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(
+    (rejected as { code?: string }).code,
+    "LOCAL_S1_BURST_SAFE_PLAN_FAILED",
+  );
+});
+
+test("Tauri revealLocalDirectory forwards the host-validated directory identity", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge(
+    {
+      invoke: async (command, args) => {
+        calls.push({ command, args });
+        return { ok: true, path: "/private/tmp/out" };
+      },
+      getCurrentWindow: () => ({
+        minimize: async () => undefined,
+        toggleMaximize: async () => undefined,
+        close: async () => undefined,
+        innerSize: async () => ({ width: 100, height: 100 }),
+        startResizeDragging: async () => undefined,
+      }),
+      open: async () => null,
+    },
+    "tauri://localhost/",
+    false,
+  );
+  assert.deepEqual(await bridge.application.revealLocalDirectory!("/tmp/out"), {
+    ok: true,
+    path: "/private/tmp/out",
+  });
+  assert.deepEqual(calls, [
+    { command: "application_reveal_local_directory", args: { path: "/tmp/out" } },
+  ]);
 });
 
 test("Tauri Open and Reveal accept the host-validated canonical identity", async () => {

@@ -1536,4 +1536,274 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
     }
     assert.equal(resolveToolSemanticMeta("hyp3_download_job").category, "delivery");
   });
+  await suite.test(
+    "AgentTaskProgressCard renders nothing on empty/single-step state and keeps collapsed pill visible without backdrop-blur or stale opacity",
+    () => {
+      const emptyView = render(
+        <AgentTaskProgressCard classifiedItems={[]} activeRunId={null} />
+      );
+      assert.ok(emptyView.queryByTestId("agent-task-progress-pill") === null);
+      assert.ok(emptyView.queryByTestId("agent-task-progress-card") === null);
+      emptyView.unmount();
+
+      const emptyGoalView = render(
+        <AgentTaskProgressCard
+          classifiedItems={[
+            {
+              kind: "message",
+              role: "user",
+              seq: 1,
+              run_id: "r-empty",
+              text: "hi",
+            } as any,
+            {
+              kind: "goal_manifest",
+              seq: 2,
+              run_id: "r-empty",
+              title_zh: "Empty",
+              items: [],
+            } as any,
+          ]}
+          activeRunId="r-empty"
+        />
+      );
+      assert.ok(emptyGoalView.queryByTestId("agent-task-progress-pill") === null);
+      assert.ok(emptyGoalView.queryByTestId("agent-task-progress-card") === null);
+      emptyGoalView.unmount();
+
+      const multiStepItems = [
+        {
+          kind: "message",
+          role: "user",
+          seq: 1,
+          run_id: "r-multi",
+          text: "search",
+        } as any,
+        {
+          kind: "plan_card",
+          seq: 2,
+          run_id: "r-multi",
+          plan_id: "p-multi",
+          status: "completed",
+          steps: [
+            { tool_id: "working_aoi_set", label_zh: "绑定合肥市", status: "done" },
+            { tool_id: "search_datasets", label_zh: "检索 Sentinel-1", status: "done" },
+          ],
+        } as any,
+        {
+          kind: "conclusion",
+          seq: 3,
+          run_id: "r-multi",
+          text: "done",
+        } as any,
+      ];
+
+      const view = render(
+        <AgentTaskProgressCard
+          classifiedItems={multiStepItems}
+          activeRunId="r-multi"
+          compactWhenSplit={false}
+        />
+      );
+      assert.ok(view.queryByTestId("agent-task-progress-card") !== null);
+
+      view.rerender(
+        <AgentTaskProgressCard
+          classifiedItems={multiStepItems}
+          activeRunId={null}
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+        />
+      );
+      const topbar = view.getByTestId("agent-task-progress-topbar");
+      assert.ok(topbar.className.includes("shrink-0"));
+      assert.ok(topbar.className.includes("border-b"));
+      const pill = view.getByTestId("agent-task-progress-pill");
+      assert.ok(!pill.className.includes("backdrop-blur"));
+      assert.ok(!pill.className.includes("absolute"));
+      assert.ok(pill.textContent?.includes("已完成 2/2 步"));
+      const doneIcon = view.getByTestId("agent-task-pill-icon-done");
+      assert.ok(doneIcon.getAttribute("class")?.includes("text-emerald-600"));
+      const pillInner = pill.firstElementChild as HTMLElement | null;
+      assert.ok(pillInner !== null);
+      assert.ok(pillInner.className.includes("relative") && pillInner.className.includes("z-10"));
+      assert.notEqual(pillInner.style.opacity, "0");
+      view.unmount();
+
+      // Count sync & toggle regression: per-step progress_card done events must show 2/2 (never stale 0/2),
+      // even when a different plan_id has a later progress_card, and toggling open/close keeps text visible.
+      const syncedItems = [
+        {
+          kind: "message",
+          role: "user",
+          seq: 1,
+          run_id: "r-sync",
+          text: "林芝市 NISAR",
+        } as any,
+        {
+          kind: "plan_card",
+          seq: 2,
+          run_id: "r-sync",
+          plan_id: "p-linzhi",
+          plan_hash: "h-linzhi",
+          max_tier: 1,
+          steps: [
+            { tool_id: "working_aoi_set", label_zh: "设置工作区为林芝市", status: "pending" },
+            { tool_id: "search_start", label_zh: "检索 NISAR 数据", status: "pending" },
+          ],
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 3,
+          run_id: "r-sync",
+          plan_id: "p-linzhi",
+          step_index: 0,
+          tool_id: "working_aoi_set",
+          status: "done",
+          code: null,
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 4,
+          run_id: "r-sync",
+          plan_id: "p-linzhi",
+          step_index: 1,
+          tool_id: "search_start",
+          status: "done",
+          code: null,
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 5,
+          run_id: "r-sync",
+          plan_id: "p-other",
+          step_index: 0,
+          tool_id: "search_start",
+          status: "running",
+          code: null,
+        } as any,
+      ];
+      const syncView = render(
+        <AgentTaskProgressCard
+          classifiedItems={syncedItems}
+          activeRunId="r-sync"
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+        />
+      );
+      const syncPill = syncView.getByTestId("agent-task-progress-pill");
+      assert.ok(syncPill.textContent?.includes("已完成 2/2 步"), `expected 2/2, got: ${syncPill.textContent}`);
+      fireEvent.click(syncPill.querySelector("button")!);
+      const reopenedCard = syncView.getByTestId("agent-task-progress-card");
+      assert.ok(reopenedCard.textContent?.includes("2/2"));
+      assert.ok(reopenedCard.textContent?.includes("设置工作区为林芝市"));
+      fireEvent.click(syncView.getByLabelText("收起任务进度卡"));
+      const recollapsedPill = syncView.getByTestId("agent-task-progress-pill");
+      assert.ok(recollapsedPill.textContent?.includes("已完成 2/2 步"));
+      assert.notEqual((recollapsedPill.firstElementChild as HTMLElement | null)?.style.opacity, "0");
+      syncView.unmount();
+
+      // Suppress redundant top-bar duplicate when inline plan card renders in chat flow
+      const suppressedView = render(
+        <AgentTaskProgressCard
+          classifiedItems={syncedItems}
+          activeRunId="r-sync"
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+          hideWhenPlanCardInline
+        />
+      );
+      assert.strictEqual(suppressedView.queryByTestId("agent-task-progress-topbar"), null);
+      assert.strictEqual(suppressedView.queryByTestId("agent-task-progress-pill"), null);
+      suppressedView.unmount();
+
+      // P2-1: Turn ended via error/cancel after step 0 completed must NOT falsely report "已完成 2/2 步"
+      const cancelledTurnItems = [
+        { kind: "message", role: "user", seq: 1, run_id: "r-cancel", text: "林芝市 NISAR" } as any,
+        {
+          kind: "plan_card",
+          seq: 2,
+          run_id: "r-cancel",
+          plan_id: "p-cancel",
+          plan_hash: "h-cancel",
+          max_tier: 1,
+          steps: [
+            { tool_id: "working_aoi_set", label_zh: "设置工作区为林芝市", status: "pending" },
+            { tool_id: "search_start", label_zh: "检索 NISAR 数据", status: "pending" },
+          ],
+        } as any,
+        {
+          kind: "progress_card",
+          seq: 3,
+          run_id: "r-cancel",
+          plan_id: "p-cancel",
+          step_index: 0,
+          tool_id: "working_aoi_set",
+          status: "done",
+          code: null,
+        } as any,
+        {
+          kind: "error",
+          seq: 4,
+          run_id: "r-cancel",
+          code: "cancelled",
+          status: "cancelled",
+          plan_id: "p-cancel",
+        } as any,
+      ];
+      const cancelledView = render(
+        <AgentTaskProgressCard
+          classifiedItems={cancelledTurnItems}
+          activeRunId={null}
+          compactWhenSplit={true}
+          layoutSlot="top-bar"
+        />
+      );
+      const cancelledPill = cancelledView.getByTestId("agent-task-progress-pill");
+      assert.ok(
+        cancelledPill.textContent?.includes("1/2"),
+        `expected 1/2 for cancelled turn, got: ${cancelledPill.textContent}`
+      );
+      assert.ok(
+        !cancelledPill.textContent?.includes("已完成"),
+        `cancelled turn must not claim 已完成: ${cancelledPill.textContent}`
+      );
+      fireEvent.click(cancelledPill.querySelector("button")!);
+      const cancelledRows = cancelledView.getAllByTestId("agent-task-progress-row");
+      assert.strictEqual(cancelledRows[0].getAttribute("data-step-status"), "done");
+      assert.strictEqual(cancelledRows[1].getAttribute("data-step-status"), "pending");
+      cancelledView.unmount();
+
+      // P2-1b: Running step when stop_all arrives settles to failed (not done)
+      const stoppedRunningItems = [
+        ...cancelledTurnItems.slice(0, 3),
+        {
+          kind: "progress_card",
+          seq: 4,
+          run_id: "r-cancel",
+          plan_id: "p-cancel",
+          step_index: 1,
+          tool_id: "search_start",
+          status: "running",
+          code: null,
+        } as any,
+        { kind: "stop_all", seq: 5, payload: {} } as any,
+      ];
+      const stoppedView = render(
+        <AgentTaskProgressCard
+          classifiedItems={stoppedRunningItems}
+          activeRunId={null}
+          compactWhenSplit={false}
+        />
+      );
+      const stoppedPill = stoppedView.getByTestId("agent-task-progress-pill");
+      assert.ok(stoppedPill.textContent?.includes("执行计划 1/2"));
+      assert.ok(stoppedView.getByTestId("agent-task-pill-icon-failed"));
+      fireEvent.click(stoppedPill.querySelector("button")!);
+      const stoppedRows = stoppedView.getAllByTestId("agent-task-progress-row");
+      assert.strictEqual(stoppedRows[0].getAttribute("data-step-status"), "done");
+      assert.strictEqual(stoppedRows[1].getAttribute("data-step-status"), "failed");
+      stoppedView.unmount();
+    }
+  );
 });

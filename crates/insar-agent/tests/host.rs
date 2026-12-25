@@ -116,8 +116,29 @@ impl UnifiedApplication for FakeService {
     }
     fn application_admin_boundary_search(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.0.fetch_add(1, Ordering::SeqCst);
+        let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+        if query == "林芝市" {
+            return Ok(json!({
+                "ok": true,
+                "provider": "datav",
+                "count": 1,
+                "matched_count": 1,
+                "selection_required": false,
+                "candidates": [{
+                    "admin_code": "datav:540400",
+                    "name": "林芝市",
+                    "display_name": "西藏自治区 / 林芝市",
+                    "level": "city",
+                    "admin_level": "city",
+                    "provider": "datav",
+                    "provider_object_id": "540400",
+                    "source": "datav_local_gazetteer",
+                    "bbox": [92.161753, 27.561021, 98.753098, 30.672784],
+                }],
+            }));
+        }
         Ok(json!({
-            "query": input.get("query").and_then(Value::as_str).unwrap_or(""),
+            "query": query,
             "items": [{
                 "admin_code": "datav:510000",
                 "boundary_id": "datav:510000",
@@ -636,6 +657,25 @@ fn admin_boundary_search_and_working_aoi_set_respect_tier_and_geometry_redaction
 }
 
 #[test]
+fn city_bbox_candidate_without_geometry_does_not_falsely_trip_oversized_warning() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut port = HostPort::new(FakeService(calls));
+    let res = port
+        .read(
+            "application_admin_boundary_search",
+            &json!({"query": "林芝市", "limit": 5}),
+        )
+        .unwrap();
+    let cand = &res.summary["candidates"][0];
+    assert_eq!(cand["area_source"], "bbox_upper_bound");
+    assert!(cand["area_km2"].as_f64().unwrap() > 200_000.0);
+    assert!(
+        cand.get("aoi_guard").is_none(),
+        "city candidate without polygon must not falsely emit oversized_warning: {cand}"
+    );
+}
+
+#[test]
 fn local_raster_inspect_uses_typed_host_path_and_never_accepts_model_paths() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut port = HostPort::new(FakeService(Arc::clone(&calls)));
@@ -719,4 +759,122 @@ fn search_start_plan_schema_documents_sentinel1_land_polarizations_in_plain_text
     assert!(description.contains("HH"), "{description}");
     assert!(description.contains("单极化"), "{description}");
     assert!(!description.contains('"'), "{description}");
+}
+
+struct EnrichedReadinessService;
+impl UnifiedApplication for EnrichedReadinessService {
+    fn application_service_readiness(&self) -> Result<Value, ErrorClass> {
+        Ok(json!({
+            "contract": "application_service_readonly_v1",
+            "status": "store_ready",
+            "store_schema_version": 6,
+            "credential_presence": [
+                {
+                    "provider_id": "asf_earthdata",
+                    "auth_mode": "bearer_token",
+                    "configured": true,
+                    "source": "keyring",
+                    "missing_fields": []
+                }
+            ],
+            "upstream_status": [
+                {
+                    "provider_id": "asf_earthdata",
+                    "status": "degraded",
+                    "banner_summary": "Scheduled maintenance",
+                    "status_page_url": "https://search.asf.alaska.edu/",
+                    "checked_at_utc": "2026-12-22T00:00:00Z"
+                }
+            ]
+        }))
+    }
+    fn application_provider_capabilities(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_working_aoi(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_workbench_page(&self, _: u64, _: u64) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_download_task_page(&self, _: &str, _: u64, _: u64) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_download_task_event_page(&self, _: &str, _: u64) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_credential_categories(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_list_sources(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_search_start(
+        &self,
+        _: &str,
+        _: &Value,
+        _: &str,
+        _: &Value,
+        _: &Value,
+        _: &str,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_search_progress(&self, _: &str) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_batch_page(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+        _: u32,
+        _: Option<&[String]>,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_create_task(
+        &self,
+        _: &str,
+        _: u64,
+        _: &[String],
+        _: &Value,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_task_action(
+        &self,
+        _: &str,
+        _: u64,
+        _: &str,
+        _: &str,
+    ) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_update_download_task(&self, _: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_task_overview(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_account_session_statuses(&self) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_task_event_state(&self, _: &str, _: &str) -> Result<Option<Value>, ErrorClass> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn service_readiness_keeps_the_closed_agent_category_projection() {
+    let mut port = HostPort::new(EnrichedReadinessService);
+    let observed = port
+        .read("application_service_readiness", &json!({}))
+        .unwrap();
+    // The application readiness payload carries sanitized credential presence
+    // and upstream status, but the agent-facing `AgentReadinessOutput` contract
+    // is closed to `category`, so those diagnostics never enter an agent trace.
+    assert_eq!(observed.summary, json!({"category": "ready"}));
+    assert!(observed.summary.get("credential_presence").is_none());
+    assert!(observed.summary.get("upstream_status").is_none());
 }

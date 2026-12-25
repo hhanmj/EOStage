@@ -24,7 +24,12 @@ use crate::catalog::{
 
 use super::alos2::map_alos2_umm_granule;
 use super::client::AsfHttpClient;
-use super::nisar::{build_nisar_rslc_query, map_nisar_rslc_umm_granule};
+use super::nisar::{
+    build_nisar_rslc_query, build_nisar_rslc_query_for_active,
+    build_nisar_rslc_query_for_collection, map_nisar_rslc_umm_granule,
+    map_nisar_rslc_umm_granule_for_active,
+};
+use super::nisar_catalog::ActiveNisarOverlayRouteSpec;
 #[cfg(feature = "nisar-subset-live-acceptance")]
 use super::nisar_subset::{
     normalize_nisar_subset_aoi, validate_nisar_catalogue_footprint_intersection,
@@ -314,8 +319,9 @@ impl AsfCatalogClient {
         self.resolve_route(query).map_err(route_policy_error)?;
         let plan = build_alos2_cmr_query(query, profile)?;
         let spatial_transport_mode = plan.spatial_transport_mode;
+        let descriptor = collection_descriptor(profile);
         self.search_complete(
-            profile,
+            descriptor,
             &plan,
             |item| {
                 let envelope = CmrGranuleEnvelope::try_from(item)?;
@@ -363,11 +369,18 @@ impl AsfCatalogClient {
         cancelled: &(dyn Fn() -> bool + Sync),
         progress: &dyn Fn(CatalogSearchProviderProgress),
     ) -> ProviderResult<CatalogSearchResponse> {
+        if matches!(
+            self.admission,
+            CatalogRouteAdmission::Standard(RouteUse::Production)
+        ) {
+            return self.search_nisar_combined_with_progress(query, profile, cancelled, progress);
+        }
         let query = &insar_core::clamp_catalogue_search_query(query);
         self.resolve_route(query).map_err(route_policy_error)?;
         let plan = build_nisar_rslc_query(query, profile)?;
+        let descriptor = collection_descriptor(profile);
         self.search_complete(
-            profile,
+            descriptor,
             &plan,
             |item| {
                 let envelope = CmrGranuleEnvelope::try_from(item)?;
@@ -394,6 +407,133 @@ impl AsfCatalogClient {
             cancelled,
             progress,
         )
+    }
+
+    pub fn search_nisar_active_overlay(
+        &self,
+        query: &CatalogSearchQuery,
+        spec: &ActiveNisarOverlayRouteSpec,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        progress: &dyn Fn(CatalogSearchProviderProgress),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        let query = &insar_core::clamp_catalogue_search_query(query);
+        let plan = build_nisar_rslc_query_for_active(query, spec)?;
+        let descriptor = CatalogCollectionDescriptor {
+            logical_dataset: spec.logical_dataset.clone(),
+            provider_id: spec.provider_id.clone(),
+            native_collection_id: spec.native_collection_id.clone(),
+            collection_profile_id: spec.profile_id.clone(),
+            identity_rule_id: crate::catalog::NISAR_IDENTITY_RULE_ID.to_owned(),
+            filename_rule_id: crate::catalog::NISAR_FILENAME_RULE_ID.to_owned(),
+            delivery_model: crate::catalog::CatalogDeliveryModel::ArchiveFirst,
+            production_enabled: true,
+        };
+        self.search_complete(
+            descriptor,
+            &plan,
+            |item| {
+                let envelope = CmrGranuleEnvelope::try_from(item)?;
+                match map_nisar_rslc_umm_granule_for_active(&envelope, spec) {
+                    Ok(product) => Ok(CatalogMapperOutcome::Product(product)),
+                    Err(error) if error.code == "ASF_PRODUCT_SCOPE_MISMATCH" => {
+                        Ok(CatalogMapperOutcome::ItemError(error))
+                    }
+                    Err(error) => Err(error),
+                }
+            },
+            |product| {
+                nisar_product_matches_complete_batch_filters(
+                    product,
+                    &plan.complete_batch_local_filters,
+                ) && (!plan.requires_exact_spatial_post_filter
+                    || plan.canonical_geometry.as_ref().is_some_and(|aoi| {
+                        product.footprint_geojson.as_ref().is_some_and(|footprint| {
+                            footprint_intersects_exact_catalogue_aoi(footprint, aoi)
+                        })
+                    }))
+            },
+            IntraPartDuplicatePolicy::Reject,
+            cancelled,
+            progress,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn search_nisar_combined_for_tests(
+        &self,
+        query: &CatalogSearchQuery,
+        profile: &CollectionProfile,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        self.search_nisar_combined_with_progress(query, profile, cancelled, &|_| {})
+    }
+
+    fn search_nisar_combined_with_progress(
+        &self,
+        query: &CatalogSearchQuery,
+        profile: &CollectionProfile,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        progress: &dyn Fn(CatalogSearchProviderProgress),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        let query = &insar_core::clamp_catalogue_search_query(query);
+        self.resolve_route(query).map_err(route_policy_error)?;
+        let (validated_specs, provisional_specs) =
+            super::nisar_catalog::active_nisar_rslc_tier_specs_for_combined();
+        let active_specs: Vec<ActiveNisarOverlayRouteSpec> = validated_specs
+            .into_iter()
+            .chain(provisional_specs)
+            .collect();
+        if active_specs.is_empty() {
+            return Err(ContractError::new(
+                "CATALOGUE_ROUTE_UNAVAILABLE",
+                "当前目录集合已停用",
+                Map::from_iter([(
+                    "reason".to_owned(),
+                    Value::String("all_compiled_nisar_rslc_deprecated".to_owned()),
+                )]),
+            )
+            .expect("bounded route unavailable error"));
+        }
+        let mut responses = Vec::with_capacity(active_specs.len());
+        for spec in &active_specs {
+            let plan =
+                build_nisar_rslc_query_for_collection(query, profile, &spec.native_collection_id)?;
+            let resp = self.search_complete(
+                collection_descriptor(profile),
+                &plan,
+                |item| {
+                    let envelope = CmrGranuleEnvelope::try_from(item)?;
+                    match map_nisar_rslc_umm_granule_for_active(&envelope, spec) {
+                        Ok(product) => Ok(CatalogMapperOutcome::Product(product)),
+                        Err(error) if error.code == "ASF_PRODUCT_SCOPE_MISMATCH" => {
+                            Ok(CatalogMapperOutcome::ItemError(error))
+                        }
+                        Err(error) => Err(error),
+                    }
+                },
+                |product| {
+                    nisar_product_matches_complete_batch_filters(
+                        product,
+                        &plan.complete_batch_local_filters,
+                    ) && (!plan.requires_exact_spatial_post_filter
+                        || plan.canonical_geometry.as_ref().is_some_and(|aoi| {
+                            product.footprint_geojson.as_ref().is_some_and(|footprint| {
+                                footprint_intersects_exact_catalogue_aoi(footprint, aoi)
+                            })
+                        }))
+                },
+                IntraPartDuplicatePolicy::Reject,
+                cancelled,
+                progress,
+            )?;
+            responses.push(resp);
+        }
+        let mut iter = responses.into_iter();
+        let mut acc = iter.next().expect("active_specs is non-empty");
+        for next in iter {
+            acc = merge_nisar_validated_and_provisional_responses(query, acc, next)?;
+        }
+        Ok(acc)
     }
 
     #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -475,7 +615,7 @@ impl AsfCatalogClient {
     #[allow(clippy::too_many_arguments)]
     fn search_complete(
         &self,
-        profile: &CollectionProfile,
+        collection: CatalogCollectionDescriptor,
         plan: &AsfCmrQuery,
         mapper: impl Fn(&Value) -> ProviderResult<CatalogMapperOutcome>,
         complete_batch_filter: impl Fn(&ProviderProduct) -> bool,
@@ -714,7 +854,7 @@ impl AsfCatalogClient {
             .cloned()
             .collect::<Vec<_>>();
         let response = CatalogSearchResponse {
-            collection: collection_descriptor(profile),
+            collection,
             stats: CatalogSearchStats {
                 requested_limit: finite_target,
                 matched_count: if plan.is_multi_polygon {
@@ -823,6 +963,147 @@ fn catalogue_search_complete_diagnostic(
             "elapsed_ms": stats.elapsed_ms,
         })
     );
+}
+
+fn merge_nisar_validated_and_provisional_responses(
+    query: &CatalogSearchQuery,
+    validated: CatalogSearchResponse,
+    provisional: CatalogSearchResponse,
+) -> ProviderResult<CatalogSearchResponse> {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_acq: HashSet<String> = HashSet::new();
+    let mut merged: Vec<ProviderProduct> =
+        Vec::with_capacity(validated.products.len() + provisional.products.len());
+    let mut cross_tier_dups: u64 = 0;
+
+    let val_len = validated.products.len() as u64;
+    let prov_len = provisional.products.len() as u64;
+
+    // Insert Validated products first so overlapping Provisional acquisitions always
+    // lose to the authoritative Validated version.
+    for product in validated.products.into_iter().chain(provisional.products) {
+        let acq_key = super::nisar_catalog::canonical_nisar_acquisition_key(&product.display_name);
+        let dup_id = seen_ids.contains(&product.product_id);
+        let dup_acq = acq_key.as_deref().is_some_and(|k| seen_acq.contains(k));
+        if dup_id || dup_acq {
+            cross_tier_dups = cross_tier_dups
+                .checked_add(1)
+                .ok_or_else(result_limit_error)?;
+            continue;
+        }
+        seen_ids.insert(product.product_id.clone());
+        if let Some(k) = acq_key {
+            seen_acq.insert(k);
+        }
+        merged.push(product);
+    }
+
+    merged.sort_by(|a, b| {
+        a.acquisition_datetime
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.acquisition_datetime.as_deref().unwrap_or(""))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.product_id.cmp(&b.product_id))
+    });
+
+    let val_filtered = validated
+        .stats
+        .unique_provider_product_count
+        .saturating_sub(validated.stats.exact_matched_count);
+    let prov_filtered = provisional
+        .stats
+        .unique_provider_product_count
+        .saturating_sub(provisional.stats.exact_matched_count);
+    let val_extra_matched = validated.stats.exact_matched_count.saturating_sub(val_len);
+    let prov_extra_matched = provisional
+        .stats
+        .exact_matched_count
+        .saturating_sub(prov_len);
+    let exact_matched_count = (merged.len() as u64)
+        .checked_add(val_extra_matched)
+        .and_then(|v| v.checked_add(prov_extra_matched))
+        .ok_or_else(result_limit_error)?;
+    let unique_provider_product_count = exact_matched_count
+        .checked_add(val_filtered)
+        .and_then(|v| v.checked_add(prov_filtered))
+        .ok_or_else(result_limit_error)?;
+    let exact_duplicate_record_count = validated
+        .stats
+        .exact_duplicate_record_count
+        .checked_add(provisional.stats.exact_duplicate_record_count)
+        .and_then(|v| v.checked_add(cross_tier_dups))
+        .ok_or_else(result_limit_error)?;
+    let fetched_record_count = validated
+        .stats
+        .fetched_record_count
+        .checked_add(provisional.stats.fetched_record_count)
+        .ok_or_else(result_limit_error)?;
+    let mapped_record_count = validated
+        .stats
+        .mapped_record_count
+        .checked_add(provisional.stats.mapped_record_count)
+        .ok_or_else(result_limit_error)?;
+    let profile_filtered_record_count = validated
+        .stats
+        .profile_filtered_record_count
+        .checked_add(provisional.stats.profile_filtered_record_count)
+        .ok_or_else(result_limit_error)?;
+    let request_count = validated
+        .stats
+        .request_count
+        .checked_add(provisional.stats.request_count)
+        .ok_or_else(result_limit_error)?;
+    let matched_count = match (
+        validated.stats.matched_count,
+        provisional.stats.matched_count,
+    ) {
+        (Some(a), Some(b)) => a
+            .checked_add(b)
+            .map(|sum| sum.saturating_sub(cross_tier_dups)),
+        _ => None,
+    };
+
+    let mut trimmed = false;
+    if let Some(limit) = query.result_limit {
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        if merged.len() > limit_usize {
+            merged.truncate(limit_usize);
+            trimmed = true;
+        }
+    }
+    let returned_count = merged.len() as u64;
+    let remote_exhausted =
+        validated.stats.remote_exhausted && provisional.stats.remote_exhausted && !trimmed;
+    let mut item_errors = validated.item_errors;
+    item_errors.extend(provisional.item_errors);
+
+    let mut stats = validated.stats;
+    stats.matched_count = matched_count;
+    stats.requested_limit = query.result_limit;
+    stats.request_count = request_count;
+    stats.transport_part_count = stats
+        .transport_part_count
+        .max(provisional.stats.transport_part_count);
+    stats.fetched_record_count = fetched_record_count;
+    stats.mapped_record_count = mapped_record_count;
+    stats.profile_filtered_record_count = profile_filtered_record_count;
+    stats.exact_duplicate_record_count = exact_duplicate_record_count;
+    stats.unique_provider_product_count = unique_provider_product_count;
+    stats.exact_matched_count = exact_matched_count;
+    stats.returned_count = returned_count;
+    stats.working_set_satisfied = true;
+    stats.remote_exhausted = remote_exhausted;
+    stats.truncated = false;
+    stats.validate().map_err(|_| pagination_error("stats"))?;
+
+    Ok(CatalogSearchResponse {
+        collection: validated.collection,
+        products: merged,
+        next_cursor: None,
+        stats,
+        item_errors,
+    })
 }
 
 fn nisar_product_matches_complete_batch_filters(

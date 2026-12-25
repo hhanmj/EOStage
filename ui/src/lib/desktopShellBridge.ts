@@ -273,6 +273,7 @@ export type DesktopLocalGisInspectResult =
       preview_data_url?: string | null;
       vector_geojson?: DesktopJsonObject | null;
       aoi_geometry?: DesktopJsonObject | null;
+      aoi_geometry_deferred?: boolean;
       metadata?: DesktopLocalGisMetadata;
     }
   | {
@@ -430,6 +431,102 @@ export type DesktopS1BurstSafePlanReport = {
   sbas_tracks: DesktopS1BurstSafeSbasTrackSummary[];
   requires_paired_assets: boolean;
   unparseable_burst_ids: string[];
+};
+
+export type DesktopLocalBurstSafePlanRequest = {
+  input_dir: string;
+  output_dir?: string | null;
+};
+
+export type DesktopLocalBurstSafeOrphanFile = {
+  path: string;
+  kind: string;
+  reason: string;
+};
+
+export type DesktopPlannedSafeGroupSummary = {
+  group_key: string;
+  planned_safe_name: string;
+  platform: string;
+  mission_data_take_id: number;
+  absolute_orbit: number;
+  acquisition_date: string;
+  start_time_utc: string;
+  stop_time_utc: string;
+  swaths: string[];
+  polarizations: string[];
+  burst_count: number;
+  esd_ok: boolean;
+  esd_warnings: string[];
+  already_exists: boolean;
+  existing_safe_path?: string | null;
+};
+
+export type DesktopLocalBurstSafePlanReport = {
+  input_dir: string;
+  output_dir: string;
+  discovered_pair_count: number;
+  valid_burst_count: number;
+  orphan_files: DesktopLocalBurstSafeOrphanFile[];
+  /** Orphan diagnostics dropped because the report list is bounded. */
+  orphan_files_truncated?: number;
+  planned_safe_count: number;
+  existing_safe_count: number;
+  groups: DesktopPlannedSafeGroupSummary[];
+  planning_errors: DesktopLocalBurstSafeFailedGroup[];
+  source_files_preserved: boolean;
+};
+
+export type DesktopLocalBurstSafeReconstructRequest = {
+  input_dir: string;
+  output_dir?: string | null;
+  overwrite_existing?: boolean;
+};
+
+export type DesktopReconstructedSafeDeliverable = {
+  group_key: string;
+  safe_name: string;
+  safe_dir: string;
+  platform: string;
+  mission_data_take_id: number;
+  acquisition_date: string;
+  swaths: string[];
+  polarizations: string[];
+  burst_count: number;
+  stream_count: number;
+  manifest_md5_hex: string;
+  esd_ok: boolean;
+  esd_warnings: string[];
+  overwritten_existing: boolean;
+};
+
+export type DesktopLocalBurstSafeFailedGroup = {
+  group_key: string;
+  platform?: string;
+  mission_data_take_id?: number;
+  burst_count?: number;
+  error: string;
+};
+
+/** One planned `.SAFE` group that was skipped because its target already exists. */
+export type DesktopLocalBurstSafeSkippedEntry = {
+  group_key: string;
+  safe_name: string;
+  existing_safe_dir: string;
+  reason: string;
+};
+
+export type DesktopLocalBurstSafeReconstructReport = {
+  input_dir: string;
+  output_dir: string;
+  discovered_pair_count: number;
+  orphan_files: DesktopLocalBurstSafeOrphanFile[];
+  orphan_files_truncated?: number;
+  created_safe_dirs: DesktopReconstructedSafeDeliverable[];
+  skipped_existing: DesktopLocalBurstSafeSkippedEntry[];
+  failed_groups: DesktopLocalBurstSafeFailedGroup[];
+  elapsed_ms: number;
+  source_files_preserved: boolean;
 };
 
 export type DesktopBurstAppendAssetTaskRequest = {
@@ -1545,6 +1642,8 @@ export type DesktopAsfFullSceneTaskItem = {
   release_tier: string;
   short_name: string;
   collection_concept_id?: string | null;
+  checksum_algorithm?: string | null;
+  checksum_value?: string | null;
 };
 
 export type DesktopCreateAsfFullSceneTaskRequest = {
@@ -1919,6 +2018,7 @@ export type DesktopApplicationBridge = {
   mapgisInspect?(request: any): Promise<any>;
   mapgisConvert?(request: any): Promise<any>;
   openGeodataQuery?(request: any): Promise<any>;
+  openGeodataSubmitDownloadBatch?(request: any): Promise<any>;
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;
@@ -1959,6 +2059,60 @@ export type DesktopApplicationBridge = {
     uploaded: number;
     failed: number;
     message_zh: string;
+  }>;
+  getControlPlaneStatus?(): Promise<{
+    source: string;
+    applied_revision: number;
+    last_checked_at: string | null;
+    last_updated_at: string | null;
+    source_host: string | null;
+    last_http_status: number | null;
+    last_error_code: string | null;
+    refresh_hint_seconds: number;
+    release_notice: {
+      channel: string;
+      latest_version: string;
+      recommended_version: string;
+      min_supported_version: string;
+      published_at: string;
+      severity: string | null;
+      summary_en: string | null;
+      summary_zh_cn: string | null;
+      summary_ja: string | null;
+      github_releases_url: string | null;
+      cn_mirror_url: string | null;
+      release_manifest_url: string | null;
+    } | null;
+  }>;
+  refreshControlPlane?(): Promise<{
+    outcome: string;
+    previous_revision?: number;
+    upgraded?: boolean;
+    status: {
+      source: string;
+      applied_revision: number;
+      last_checked_at: string | null;
+      last_updated_at: string | null;
+      source_host: string | null;
+      last_http_status: number | null;
+      last_error_code: string | null;
+      refresh_hint_seconds: number;
+      release_notice: {
+        channel: string;
+        latest_version: string;
+        recommended_version: string;
+        min_supported_version: string;
+        published_at: string;
+        severity: string | null;
+        summary_en: string | null;
+        summary_zh_cn: string | null;
+        summary_ja: string | null;
+        github_releases_url: string | null;
+        cn_mirror_url: string | null;
+        release_manifest_url: string | null;
+      } | null;
+    };
+    error_code: string | null;
   }>;
   checkAppUpdate?(): Promise<{
     current_version: string;
@@ -2043,6 +2197,12 @@ export type DesktopApplicationBridge = {
   planS1BurstSafe?(
     request: DesktopS1BurstSafePlanRequest,
   ): Promise<DesktopS1BurstSafePlanReport | DesktopApplicationError>;
+  planLocalS1BurstSafe?(
+    request: DesktopLocalBurstSafePlanRequest,
+  ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError>;
+  reconstructLocalS1BurstSafe?(
+    request: DesktopLocalBurstSafeReconstructRequest,
+  ): Promise<DesktopLocalBurstSafeReconstructReport | DesktopApplicationError>;
   appendBurstAssetTask(
     request: DesktopBurstAppendAssetTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
@@ -2082,6 +2242,10 @@ export type DesktopApplicationBridge = {
   readLocalFilePreview?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   openLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   revealLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  /** Reveal a host-verified output directory in the OS file manager. */
+  revealLocalDirectory?(
+    path: string,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   standaloneDem?(
     request: DesktopStandaloneDemRequest,
   ): Promise<DesktopNativeJsonResult>;
@@ -2450,6 +2614,8 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
         const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
         return computeLocalS1BurstSafePlan(request);
       },
+      planLocalS1BurstSafe: async () => unavailableApplicationError(),
+      reconstructLocalS1BurstSafe: async () => unavailableApplicationError(),
       appendBurstAssetTask: async () => unavailableApplicationError(),
       createHistoricalBurstAssetTask: async () => unavailableApplicationError(),
       workspacePrepareLocation: async () => unavailableApplicationError(),

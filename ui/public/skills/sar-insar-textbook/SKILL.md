@@ -53,3 +53,8 @@ Include in technical responses:
 1. Recommended input data stage (raw SLC, unwrapped stack, or pre-inverted Level-3 product) and explicit DEM/orbit prerequisites.
 2. Verified parameter guardrails (`Bperp`, `connCompMinArea`, `weightFunc`/`maskDataset`, LOS vs decomposed components).
 3. Grounded source-level remediation steps if diagnosing MintPy/SNAPHU failures.
+
+## Boundaries
+
+- **Auth prerequisites**: The textbook guidance needs no credentials; following its download steps requires the provider credentials named in each section, such as Earthdata or GACOS login.
+- **Out of scope**: Do not use to promise unsupported products such as continental HH Sentinel-1 acquisitions, to replace the actual InSAR processor, or to fabricate unwrapped phases.

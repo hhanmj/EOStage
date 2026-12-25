@@ -23,3 +23,8 @@ license: Apache-2.0
 | 要解决的问题 | 配方 |
 |---|---|
 | 检查训练与测试是否共享独立采样单元 | [audit-group-overlap.md](references/audit-group-overlap.md) |
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required; the evaluation design uses labels and predictions the user already holds.
+- **Out of scope**: Do not use for in-sample accuracy claims, for hyperparameter search, or for interpolating station measurements into surfaces.

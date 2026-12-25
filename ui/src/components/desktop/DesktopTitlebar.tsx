@@ -54,8 +54,9 @@ import {
   type AppUpdateCheckResultView,
   type AppUpdateDownloadProgress,
   formatReleaseDate,
+  formatUpdatePillAriaLabel,
   formatUpdatePillLabel,
-  formatUpdateProgressReadout,
+  formatUpdateProgressTooltip,
   formatVersionDisplay,
   normalizeVersionTag,
   parseReleaseChangelogSections,
@@ -610,9 +611,15 @@ export function DesktopTitlebar({
                 normalizeVersionTag(availableUpdate.latest_version))
               ? updateDownloadProgress
               : null;
-          const pillText = formatUpdatePillLabel(updateInstallBusy, matchingProgress, t);
+          const pillLabel = formatUpdatePillLabel(updateInstallBusy, matchingProgress, t);
+          const pillAriaLabel = formatUpdatePillAriaLabel(
+            updateDisplayVersion,
+            updateInstallBusy,
+            matchingProgress,
+            t,
+          );
           const pillTooltip = updateInstallBusy
-            ? formatUpdateProgressReadout(matchingProgress, t)
+            ? formatUpdateProgressTooltip(matchingProgress, t)
             : matchingInstallStatus?.kind === "error"
               ? matchingInstallStatus.text
               : undefined;
@@ -628,7 +635,7 @@ export function DesktopTitlebar({
               type="button"
               data-testid="titlebar-update-pill"
               aria-busy={updateInstallBusy}
-              aria-label={t("shell.appUpdate.pillAria", { version: updateDisplayVersion })}
+              aria-label={pillAriaLabel}
               title={pillTooltip}
               onClick={() => {
                 setUpdateHoverOpen(false);
@@ -653,7 +660,7 @@ export function DesktopTitlebar({
               ) : matchingInstallStatus?.kind === "error" ? (
                 <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
               ) : null}
-              <span>{pillText}</span>
+              <span>{pillLabel}</span>
             </button>
 
             {updateHoverOpen && (

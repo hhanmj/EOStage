@@ -54,6 +54,12 @@ import {
   isTemporarySystemDownloadPath,
 } from "@/lib/storagePathValidation";
 
+function precheckLabel(item: { file_name: string; scene_id: string }) {
+  return /^\d+\.(?:tiff?|xml)$/i.test(item.file_name)
+    ? `${item.scene_id}/${item.file_name}`
+    : truncateMiddle(item.file_name || item.scene_id, 22, 16);
+}
+
 function acquisitionSummary(
   draft: DownloadAcquisitionDraft,
   t: (key: MessageKey, values?: MessageValues) => string,
@@ -1030,7 +1036,7 @@ export function DownloadDestinationConfirmation({
               {completeExisting.map((item) => (
                 <div key={`${item.scene_id}:${item.path}`} className="flex items-center justify-between gap-2 font-mono">
                   <span className="min-w-0 truncate text-sp-text-secondary" title={item.path}>
-                    {truncateMiddle(item.file_name || item.scene_id, 22, 16)}
+                    {precheckLabel(item)}
                   </span>
                   {item.actual_bytes > 0 && (
                     <span className="shrink-0 tabular-nums text-sp-text-muted">
@@ -1089,7 +1095,7 @@ export function DownloadDestinationConfirmation({
               {corruptedOrIncomplete.map((prob) => (
                 <div key={`${prob.scene_id}:${prob.path}:${prob.reason_code}`} className="flex items-center justify-between gap-2 font-mono">
                   <span className="min-w-0 truncate text-sp-text-secondary" title={prob.path}>
-                    {truncateMiddle(prob.file_name || prob.scene_id, 22, 16)}
+                    {precheckLabel(prob)}
                   </span>
                   <span className="flex shrink-0 items-center gap-2 font-sans">
                     <span className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-sp-danger-text">

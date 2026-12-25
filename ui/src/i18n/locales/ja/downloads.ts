@@ -264,6 +264,7 @@ export const downloads: Messages["downloads"] = {
     OPTICAL_SENTINEL_2_L2A: "Sentinel-2 L2A 光学画像",
     OPTICAL_SENTINEL_2_L1C: "Sentinel-2 L1C 光学画像",
     OPTICAL_SENTINEL_3_STANDARD: "Sentinel-3 標準光学プロダクト",
+    SWOT_L2_HYDROLOGY: "SWOT L2 陸域水文",
   },
   local2Safe: {
     title: "ローカル SAFE 変換",
@@ -410,6 +411,7 @@ export const downloads: Messages["downloads"] = {
     scienceOrbitAsc: "昇交軌道",
     scienceOrbitDesc: "降交軌道",
     scienceTrack: "Track {value}",
+    sciencePass: "Pass {value}",
     scienceBands: "バンド {value}",
     scienceFullBands: "全バンド",
     sciencePlatform: "プラットフォーム {value}",
@@ -448,6 +450,10 @@ export const downloads: Messages["downloads"] = {
     retrySceneTooltip: "このシーンを再試行",
     cancelSceneAria: "{scene} をキャンセル",
     cancelSceneTooltip: "このシーンをキャンセル",
+    loadToMap: "地図に読み込む",
+    loadToMapAria: "{scene} を地図レイヤーに読み込む",
+    loadToMapTooltip: "保存済み科学ファイルを地図レイヤーに直接読み込む",
+    loadedToMapNotice: "地図レイヤーに読み込みました：{name}",
   },
   conflictCleanup: {
     summary: "古い一時ファイル {amount} 件 · {size}",

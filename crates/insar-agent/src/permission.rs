@@ -167,6 +167,7 @@ pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
                 | "geo_vector_vectorize"
                 | "hyp3_submit_jobs"
                 | "hyp3_download_job"
+                | "reconstruct_local_s1_burst_safe"
         )
 }
 

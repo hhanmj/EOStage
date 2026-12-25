@@ -40,8 +40,10 @@ pub(crate) struct SarContinuationPlan {
 }
 
 pub(crate) enum SarFirstPageOutcome {
-    Sealed(CoreServiceSnapshot),
-    StagedForContinuation(SarContinuationPlan),
+    // Both payloads are boxed so neither expected outcome dominates the size of
+    // every value of this enum.
+    Sealed(Box<CoreServiceSnapshot>),
+    StagedForContinuation(Box<SarContinuationPlan>),
 }
 
 const TERMINAL_RETENTION: Duration = Duration::from_secs(30 * 60);
@@ -785,8 +787,15 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
             };
             Some(msg.to_owned())
         }
-        ApplicationServiceError::Provider(source) if source.code == "ASF_QUERY_INVALID" => {
-            asf_query_invalid_guidance(source)
+        ApplicationServiceError::Provider(source) if source.code.starts_with("ASF") => {
+            match source.code.as_str() {
+                "ASF_TIMEOUT" => Some("ASF 检索超时，请缩小日期范围或检查网络代理后重试".into()),
+                "ASF_SERVER_ERROR" => Some("ASF 元数据服务暂时不可用，请稍后重试".into()),
+                "ASF_TRANSPORT_FAILED" => Some("无法连接 ASF，请检查网络、DNS 或代理设置".into()),
+                "ASF_RATE_LIMITED" => Some("ASF 请求过于频繁，请稍后重试".into()),
+                "ASF_QUERY_INVALID" => asf_query_invalid_guidance(source),
+                _ => None,
+            }
         }
         ApplicationServiceError::Provider(source) if source.code == "BHOONIDHI_HTTP_ERROR" => {
             source
@@ -807,6 +816,7 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
     let network = code.contains("NETWORK")
         || code.contains("TRANSPORT")
         || code.contains("TIMEOUT")
+        || code == "ASF_RATE_LIMITED"
         || code.ends_with("_SERVER_ERROR")
         || code == "CATALOGUE_HTTP_SERVER_FAILURE";
     let transient_invalid_response = matches!(
@@ -845,7 +855,7 @@ fn auxiliary_unsupported(
     if !super::valid_catalogue_opaque_id(&request.request_id) {
         return Err(invalid("request_id must be a bounded opaque identifier"));
     }
-    let registry = ResourceRegistry::embedded_ref()
+    let registry = ResourceRegistry::active()
         .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)?;
     let message_zh = match (
         registry.resource(&request.resource_id),
@@ -910,7 +920,7 @@ fn recognized_request(
             "aoi must be an authoritative Polygon or MultiPolygon",
         ));
     }
-    let registry = ResourceRegistry::embedded_ref()
+    let registry = ResourceRegistry::active()
         .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable)?;
     let resource = registry
         .resource(&request.resource_id)
@@ -937,7 +947,7 @@ fn recognized_request(
         let mut target = LEGACY_DEFAULT_TARGET;
         match search.projection_kind {
             SarSearchProjectionKind::TypedCatalogProfile => {
-                target = unified_default_target(registry, resource);
+                target = unified_default_target(&registry, resource);
                 let route = registry
                     .provider_route_candidates(&request.resource_id, CapabilityKind::Search)
                     .map_err(invalid)?
@@ -1022,7 +1032,7 @@ fn recognized_request(
         schema.validate_query_filters(&filters).map_err(invalid)?;
         Ok((
             SourceSearchMode::CatalogueIntent,
-            unified_default_target(registry, resource),
+            unified_default_target(&registry, resource),
         ))
     } else {
         Err(invalid("source has no reviewed search route"))
@@ -1349,9 +1359,9 @@ impl ApplicationService {
         let (mode, cap) = recognized_request(&request)?;
         let is_sar_mode = matches!(mode, SourceSearchMode::Sar);
         let is_optical_streaming = matches!(mode, SourceSearchMode::CatalogueIntent)
-            && ResourceRegistry::embedded_ref()
-                .ok()
-                .is_some_and(|reg| optical_primary_route_streams(reg, &request.resource_id));
+            && ResourceRegistry::active().ok().is_some_and(|reg| {
+                optical_primary_route_streams(reg.as_ref(), &request.resource_id)
+            });
         let is_progressive_mode = is_sar_mode || is_optical_streaming;
         let effective_cap = if is_sar_mode {
             cap.max(SAR_BACKGROUND_CONTINUATION_CAP)
@@ -1553,7 +1563,7 @@ impl ApplicationService {
                         })
                     }
                     SourceSearchMode::Sar => {
-                        let registry = ResourceRegistry::embedded_ref()
+                        let registry = ResourceRegistry::active()
                             .map_err(|_| ApplicationServiceError::ResourceRegistryUnavailable);
                         registry.and_then(|registry| {
                             let ResourceDescriptor::ScienceDataset { science, .. } = registry
@@ -1654,9 +1664,9 @@ impl ApplicationService {
                                             publish(update);
                                         },
                                     )? {
-                                    SarFirstPageOutcome::Sealed(snapshot) => Ok(snapshot),
+                                    SarFirstPageOutcome::Sealed(snapshot) => Ok(*snapshot),
                                     SarFirstPageOutcome::StagedForContinuation(plan) => {
-                                        sar_continuation_plan = Some(plan);
+                                        sar_continuation_plan = Some(*plan);
                                         service.core_restore(false)
                                     }
                                 }
@@ -2235,6 +2245,33 @@ mod error_tests {
         assert!(service.search_progress("done-259").is_some());
         assert!(service.search_progress("running").is_some());
         assert!(registry.progress.lock().unwrap().entries.len() <= 257);
+    }
+
+    #[test]
+    fn asf_timeout_guidance_preserves_retry_and_code() {
+        let source =
+            insar_core::ContractError::new("ASF_TIMEOUT", "timeout", serde_json::Map::new())
+                .unwrap();
+        let typed = search_error(&ApplicationServiceError::Provider(source));
+        assert_eq!(typed.code, "ASF_TIMEOUT");
+        assert!(typed.message_zh.contains("超时"));
+        assert!(typed.retryable);
+    }
+
+    #[test]
+    fn asf_rate_limited_and_transient_failures_stay_retryable() {
+        for code in [
+            "ASF_RATE_LIMITED",
+            "ASF_SERVER_ERROR",
+            "ASF_TRANSPORT_FAILED",
+        ] {
+            let source =
+                insar_core::ContractError::new(code, "fixture", serde_json::Map::new()).unwrap();
+            let typed = search_error(&ApplicationServiceError::Provider(source));
+            assert_eq!(typed.code, code);
+            assert!(typed.retryable, "{code} must stay retryable");
+            assert_ne!(typed.message_zh, "检索失败，请查看错误码与诊断");
+        }
     }
 
     #[test]

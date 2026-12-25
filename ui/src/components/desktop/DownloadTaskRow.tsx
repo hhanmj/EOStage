@@ -1,5 +1,8 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
-import React, { useState, useEffect, useId, useMemo, useRef } from "react";
+import { emitTopToast } from "../ui/TopCenterToast.tsx";
+import React, { useCallback, useState, useEffect, useId, useMemo, useRef } from "react";
+import { useVirtualList } from "../../lib/useVirtualList.ts";
+import { useSharedSecondNow } from "../../lib/sharedSecondTicker.ts";
 import {
   ChevronRight,
   HardDrive,
@@ -15,8 +18,10 @@ import {
   ArrowUpToLine,
   Trash2,
   Loader2,
+  Layers,
 } from "lucide-react";
 import { getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
+import { loadLocalGisPathToMapLayer } from "../../lib/localGisDrop.ts";
 import { useI18n, type MessageKey } from "../../i18n/index.ts";
 import { cn } from "../../lib/utils.ts";
 import { MiddleTruncateText } from "../ui/MiddleTruncateText.tsx";
@@ -28,6 +33,7 @@ import type {
 } from "../../shell/api/types.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
 import { useDelayedFlag, useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
+import { useNetworkProxyRetry } from "../../hooks/useNetworkProxyRetry.ts";
 import { isFixtureBackend } from "../../shell/api/fixture.ts";
 import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
@@ -416,7 +422,7 @@ function sceneProgressBarFill(status: TaskLifecycleStatus): string {
   }
 }
 
-export function DownloadTaskRow({
+export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   task,
   compact = false,
   canRetryFallback,
@@ -437,6 +443,7 @@ export function DownloadTaskRow({
   onOrbitAnnouncement,
   onConfigureAccount,
   onInstallRuntimeComponents,
+  mapWorkspaceId = "manual",
 }: TaskCardProps) {
   const { t } = useI18n();
   const initialEffectiveTotalBytes = resolveTaskEffectiveTotalBytes(
@@ -452,6 +459,7 @@ export function DownloadTaskRow({
   const panelId = useId();
   const [actionError, setActionError] = useState<string | null>(null);
   const [itemBusyKey, setItemBusyKey] = useState<string | null>(null);
+  const [loadingMapItemKey, setLoadingMapItemKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<boolean>(false);
   const [scenePage, setScenePage] = useState<{
     taskId: string;
@@ -466,6 +474,55 @@ export function DownloadTaskRow({
   } | null>(null);
   const [scenePageRetryVersion, setScenePageRetryVersion] = useState(0);
   const [expandRevalidateSeq, setExpandRevalidateSeq] = useState(0);
+
+  const failedTaskProxyContext = useMemo(() => {
+    if (task.status !== "failed") {
+      return { visibleError: "", rawErrorText: "", codes: [] as string[] };
+    }
+    const directError = task.error
+      ? typeof task.error === "string"
+        ? task.error.trim()
+        : task.error.message_zh?.trim() || ""
+      : "";
+    const firstFailureCode = task.failure?.codes?.[0] ?? null;
+    const summaryError =
+      task.failure?.message_zh?.trim() ||
+      (firstFailureCode ? explainErrorCode(firstFailureCode) || firstFailureCode : "") ||
+      (typeof task.failed_items_count === "number" && task.failed_items_count > 0
+        ? t("downloads.row.failedItemsSummary", { count: task.failed_items_count })
+        : "");
+    const rawCombined = directError || summaryError;
+    const visibleError =
+      stripInternalDiagnosticSuffix(rawCombined) || rawCombined;
+    const codes: string[] = [];
+    if (typeof task.error === "object" && task.error?.code) {
+      codes.push(task.error.code);
+    }
+    if (Array.isArray(task.failure?.codes)) {
+      for (const c of task.failure.codes) {
+        if (c && !codes.includes(c)) codes.push(c);
+      }
+    }
+    return { visibleError, rawErrorText: rawCombined, codes };
+  }, [task.status, task.error, task.failure, task.failed_items_count, t]);
+
+  const {
+    canSwitchToSystemProxyAndRetry,
+    switchingProxy: switchingTaskProxy,
+    switchToSystemProxyAndRetry,
+  } = useNetworkProxyRetry({
+    enabled:
+      task.status === "failed" &&
+      Boolean(onRetry) &&
+      Boolean(failedTaskProxyContext.visibleError || failedTaskProxyContext.codes.length > 0),
+    context: {
+      providerId: task.source_provider_id || task.provider || null,
+      datasetId: task.dataset || task.name || null,
+      errorText: failedTaskProxyContext.rawErrorText || failedTaskProxyContext.visibleError,
+    },
+    codes: failedTaskProxyContext.codes,
+    message: failedTaskProxyContext.rawErrorText || failedTaskProxyContext.visibleError,
+  });
   const handledExpandRevalidateSeqRef = useRef(0);
   const [settledExpandedPageKey, setSettledExpandedPageKey] = useState<string | null>(() => {
     const cached = getCachedTaskScenePage(task.task_id);
@@ -1088,14 +1145,16 @@ export function DownloadTaskRow({
   const runSceneItemAction = async (
     item: TaskSceneItem,
     action: UnifiedTaskItemAction,
+    options?: { parentPaused?: boolean },
   ) => {
-    const memberIds = eligibleMemberIdsForAction(item, action);
+    const memberIds = eligibleMemberIdsForAction(item, action, options);
     if (!onItemAction || memberIds.length === 0 || itemBusyKey) return;
     const key = `${memberIds[0]}:${action}`;
     setItemBusyKey(key);
     setActionError(null);
     try {
       for (const memberId of memberIds) {
+        const memberStatus = item.member_statuses?.[memberId] ?? item.status;
         await onItemAction(
           task,
           memberId === item.item_id
@@ -1103,7 +1162,11 @@ export function DownloadTaskRow({
             : {
                 ...item,
                 item_id: memberId,
-                status: item.member_statuses?.[memberId] ?? item.status,
+                status:
+                  options?.parentPaused &&
+                  (memberStatus === "queued" || memberStatus === "running" || memberStatus === "paused")
+                    ? "paused"
+                    : memberStatus,
               },
           action,
         );
@@ -1151,7 +1214,7 @@ export function DownloadTaskRow({
         : inlineItems;
   const isBurstTask = isSentinel1BurstTask(task, currentNisarItems);
   const displayTitle = normalizeTaskDisplayName(task, currentNisarItems);
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const providerLabel = normalizeTaskProviderLabel(task.provider, task);
   const dataChannelLabel = taskDataChannelLabel(task.data_channel);
   const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
   const showDataChannel =
@@ -1169,7 +1232,7 @@ export function DownloadTaskRow({
   });
   const liveSynthSeqRef = useRef(1_000_000_000);
   const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(0);
-  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
+  const cooldownNowMs = useSharedSecondNow(isActiveTaskForLiveRefresh && cooldownUntilMs > 0);
   const isBhoonidhiTask = useMemo(() => {
     const providerText = `${task.provider ?? ""} ${task.source_provider_id ?? ""} ${task.dataset ?? ""}`.toLowerCase();
     if (providerText.includes("bhoonidhi") || providerText.includes("isro")) return true;
@@ -1243,24 +1306,18 @@ export function DownloadTaskRow({
           typeof payload.cooldown_until_ms === "number" && payload.cooldown_until_ms > 0
             ? payload.cooldown_until_ms
             : Date.now() + remSecs * 1000;
-        setCooldownNowMs(Date.now());
         setCooldownUntilMs(untilMs);
       },
     );
   }, [isActiveTaskForLiveRefresh, isBhoonidhiTask, task.task_id]);
   useEffect(() => {
-    if (!isActiveTaskForLiveRefresh || cooldownUntilMs <= Date.now()) {
+    if (!isActiveTaskForLiveRefresh || cooldownUntilMs <= 0) {
       return;
     }
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      setCooldownNowMs(now);
-      if (cooldownUntilMs <= now) {
-        setCooldownUntilMs(0);
-      }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isActiveTaskForLiveRefresh, cooldownUntilMs]);
+    if (cooldownUntilMs <= cooldownNowMs) {
+      setCooldownUntilMs(0);
+    }
+  }, [isActiveTaskForLiveRefresh, cooldownUntilMs, cooldownNowMs]);
   const cooldownRemainingSecs =
     isActiveTaskForLiveRefresh && cooldownUntilMs > cooldownNowMs
       ? Math.max(1, Math.ceil((cooldownUntilMs - cooldownNowMs) / 1000))
@@ -1703,6 +1760,64 @@ export function DownloadTaskRow({
 
   const pauseLine = pauseReasonLine(task.pause_reason);
 
+  const expandedPanelRef = useRef<HTMLDivElement | null>(null);
+  const [expandedPanelEl, setExpandedPanelEl] = useState<HTMLDivElement | null>(null);
+  const setExpandedPanelRef = useCallback((el: HTMLDivElement | null) => {
+    expandedPanelRef.current = el;
+    setExpandedPanelEl((prev) => (prev === el ? prev : el));
+  }, []);
+  const expandedSceneItemsCount = detailExpanded && sceneItems ? sceneItems.length : 0;
+  const expandedSceneIdsCount =
+    detailExpanded && (!sceneItems || sceneItems.length === 0) && task.scene_ids
+      ? task.scene_ids.length
+      : 0;
+  const estimateExpandedSceneItemSize = useCallback(
+    (index: number) => {
+      const item = sceneItems?.[index];
+      if (!item) return 32;
+      return item.failure?.reason_zh ? 52 : 32;
+    },
+    [sceneItems],
+  );
+  const getExpandedSceneItemKey = useCallback(
+    (index: number) => {
+      const item = sceneItems?.[index];
+      if (!item) return index;
+      return item.is_burst_asset && item.burst_group_key
+        ? `scene:burst:${item.burst_group_key}`
+        : `scene:${item.item_id ?? item.scene_id}`;
+    },
+    [sceneItems],
+  );
+  const expandedSceneVirtualList = useVirtualList({
+    count: expandedSceneItemsCount,
+    getScrollElement: () => expandedPanelRef.current,
+    scrollElement: expandedPanelEl,
+    estimateSize: estimateExpandedSceneItemSize,
+    getItemKey: getExpandedSceneItemKey,
+    overscan: 6,
+    gap: 2,
+    fallbackViewportHeight: 256,
+  });
+  const estimateExpandedSceneIdSize = useCallback(() => 28, []);
+  const getExpandedSceneIdKey = useCallback(
+    (index: number) => {
+      const id = task.scene_ids?.[index];
+      return id ? `${id}-${index}` : index;
+    },
+    [task.scene_ids],
+  );
+  const expandedSceneIdsVirtualList = useVirtualList({
+    count: expandedSceneIdsCount,
+    getScrollElement: () => expandedPanelRef.current,
+    scrollElement: expandedPanelEl,
+    estimateSize: estimateExpandedSceneIdSize,
+    getItemKey: getExpandedSceneIdKey,
+    overscan: 6,
+    gap: 2,
+    fallbackViewportHeight: 256,
+  });
+
   return (
     <div
       data-task-id={task.task_id}
@@ -2015,6 +2130,20 @@ export function DownloadTaskRow({
                 <span className="min-w-0 truncate" title={visibleError}>
                   {visibleError}
                 </span>
+                {canSwitchToSystemProxyAndRetry && onRetry && (
+                  <button
+                    type="button"
+                    data-testid="task-switch-proxy-retry-btn"
+                    disabled={switchingTaskProxy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void switchToSystemProxyAndRetry(() => runAction(onRetry));
+                    }}
+                    className="shrink-0 font-semibold text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                  >
+                    {t("settings.network.switchChannelToSystemProxyAndRetry")}
+                  </button>
+                )}
                 {missingRuntimeComponents.length > 0 && onInstallRuntimeComponents && (
                   <button
                     type="button"
@@ -2186,7 +2315,7 @@ export function DownloadTaskRow({
 
       {/* 展开的分景进度面板 */}
       {detailExpanded && (
-        <div id={panelId} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
+        <div id={panelId} ref={setExpandedPanelRef} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
           <TaskConflictCleanup task={task} expanded={detailExpanded} />
           {isCurrentScenePageError && scenePageError && (
             <div
@@ -2234,7 +2363,19 @@ export function DownloadTaskRow({
             </div>
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
-              {sceneItems.map((item) => {
+              <div
+                style={{
+                  height: expandedSceneVirtualList.totalSize,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+              {expandedSceneVirtualList.virtualItems.map((vItem) => {
+                const sourceItem = sceneItems[vItem.index];
+                if (!sourceItem) return null;
+                const parentPausedTask = task.status === "paused";
+                const parentPaused = parentPausedTask && ["queued", "running", "paused"].includes(sourceItem.status);
+                const item = parentPaused ? { ...sourceItem, status: "paused" as const } : sourceItem;
                 const rawItemTotal =
                   typeof item.total_bytes === "number" && item.total_bytes > 0
                     ? item.total_bytes
@@ -2267,7 +2408,17 @@ export function DownloadTaskRow({
                     ? `scene:burst:${item.burst_group_key}`
                     : `scene:${item.item_id ?? item.scene_id}`;
                 return (
-                  <React.Fragment key={rowKey}>
+                  <div
+                    key={rowKey}
+                    ref={(el) => expandedSceneVirtualList.measureElement(vItem.index, el)}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${vItem.start}px)`,
+                    }}
+                  >
                     <div
                       role="listitem"
                       className="sp-row-compact flex flex-col gap-0.5 rounded-sp-sm px-2 py-1 text-xs transition-colors duration-fast ease-sp hover:bg-sp-hover"
@@ -2342,11 +2493,75 @@ export function DownloadTaskRow({
                         </span>
                         {!compact &&
                           !isGacosWebform &&
+                          !isIndependentOrbit &&
+                          item.status === "completed" &&
+                          typeof item.destination === "string" &&
+                          item.destination.trim().length > 0 &&
+                          /\.(?:nc|shp|geojson|json|kml|kmz|tif|tiff|img|jp2|zip)$/i.test(item.destination.trim()) &&
+                          !/\.SAFE\.zip$/i.test(item.destination.trim()) &&
+                          !/^S1[ABCD]_IW_/i.test(item.destination.trim().split(/[\\/]/).pop() || "") && (() => {
+                            const loadKey = item.item_id || item.scene_id;
+                            const isLoadingToMap = loadingMapItemKey === loadKey;
+                            const destPath = item.destination!.trim();
+                            return (
+                              <button
+                                type="button"
+                                data-testid="scene-load-to-map-btn"
+                                disabled={loadingMapItemKey !== null}
+                                onClick={() => {
+                                  setActionError(null);
+                                  setLoadingMapItemKey(loadKey);
+                                  void loadLocalGisPathToMapLayer(destPath, { workspaceId: mapWorkspaceId })
+                                    .then((res) => {
+                                      if (!res.ok) {
+                                        setActionError(res.error);
+                                        return;
+                                      }
+                                      const loadedName =
+                                        res.layer?.title ||
+                                        destPath.split(/[\\/]/).pop() ||
+                                        destPath;
+                                      const notice = t("downloads.row.loadedToMapNotice", { name: loadedName });
+                                      emitTopToast({ text: notice, tone: "success" });
+                                    })
+                                    .catch((err) => {
+                                      setActionError(err instanceof Error ? err.message : String(err));
+                                    })
+                                    .finally(() => {
+                                      setLoadingMapItemKey((cur) => (cur === loadKey ? null : cur));
+                                    });
+                                }}
+                                aria-label={t("downloads.row.loadToMapAria", { scene: item.scene_id })}
+                                title={t("downloads.row.loadToMapTooltip")}
+                                className="flex h-6 items-center gap-1 rounded-sp-sm px-1.5 text-xs text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer shrink-0"
+                              >
+                                {isLoadingToMap ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Layers className="h-3 w-3" />
+                                )}
+                                <span className="hidden sm:inline">{t("downloads.row.loadToMap")}</span>
+                              </button>
+                            );
+                          })()}
+                        {!compact &&
+                          !isGacosWebform &&
                           !independentOrbit &&
                           Boolean(item.item_id) &&
                           Boolean(onItemAction) && (() => {
-                            const canPauseItem = eligibleMemberIdsForAction(item, "pause").length > 0;
-                            const canResumeItem = eligibleMemberIdsForAction(item, "resume").length > 0;
+                            // Member eligibility decides which control shows: a queued/running
+                            // member keeps [pause], otherwise paused members keep [resume], so
+                            // [pause] and [resume] never appear together. A paused parent task
+                            // never offers [pause] and its non-terminal members resume through
+                            // the selective per-item resume path.
+                            const pauseIds = eligibleMemberIdsForAction(sourceItem, "pause", {
+                              parentPaused: parentPausedTask,
+                            });
+                            const resumeIds = eligibleMemberIdsForAction(sourceItem, "resume", {
+                              parentPaused: parentPausedTask,
+                            });
+                            const canPauseItem = task.status !== "paused" && pauseIds.length > 0;
+                            const canResumeItem = resumeIds.length > 0 && pauseIds.length === 0;
                             const canRetryItem = eligibleMemberIdsForAction(item, "retry").length > 0;
                             const canCancelItem = eligibleMemberIdsForAction(item, "cancel").length > 0;
                             if (!canPauseItem && !canResumeItem && !canRetryItem && !canCancelItem) {
@@ -2358,7 +2573,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "pause")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "pause", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.pauseSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.pauseSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
@@ -2370,7 +2585,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "resume")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "resume", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.resumeSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.resumeSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
@@ -2394,7 +2609,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "cancel")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "cancel")}
                                     aria-label={t("downloads.row.cancelSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.cancelSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"
@@ -2489,9 +2704,10 @@ export function DownloadTaskRow({
                       })()}
                     </div>
                     {orbitRowsForScene(item.scene_id)}
-                  </React.Fragment>
+                  </div>
                 );
               })}
+              </div>
               {orbitPageMessages()}
               {currentScenePage && currentScenePage.hiddenCount > 0 && (
                 <div className="pt-1 px-2 text-xs text-sp-text-muted">
@@ -2510,18 +2726,38 @@ export function DownloadTaskRow({
                   total: task.items_count || task.scene_ids.length,
                 })}
               </div>
-              {task.scene_ids.map((id) => {
-                const readableId = formatReadableSceneId(id) || id;
-                return (
-                <div key={id} className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp">
-                  <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
-                  <MiddleTruncateText
-                    text={readableId}
-                    className="font-mono text-xs flex-1 text-sp-text"
-                  />
-                </div>
-                );
-              })}
+              <div
+                style={{
+                  height: expandedSceneIdsVirtualList.totalSize,
+                  position: "relative",
+                  width: "100%",
+                }}
+              >
+                {expandedSceneIdsVirtualList.virtualItems.map((vItem) => {
+                  const id = task.scene_ids![vItem.index];
+                  if (!id) return null;
+                  const readableId = formatReadableSceneId(id) || id;
+                  return (
+                    <div
+                      key={vItem.key}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                      className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
+                      <MiddleTruncateText
+                        text={readableId}
+                        className="font-mono text-xs flex-1 text-sp-text"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
               {orbitPageMessages()}
             </>
           ) : detailExpanded &&
@@ -2551,4 +2787,4 @@ export function DownloadTaskRow({
       )}
     </div>
   );
-}
+});

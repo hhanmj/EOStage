@@ -499,7 +499,7 @@ def _emit(a, data: dict, lines: list[str]) -> None:
                 f"{f['next_run_available']}"
             )
         print(
-            f"Attribution: {data['attribution']['short']} — full notice required in "
+            f"Attribution: {data['attribution']['short']} - full notice required in "
             "products/services (see SKILL.md)"
         )
 

@@ -713,7 +713,10 @@ fn resumed_checksum_mismatch_never_promotes() {
     assert_eq!(result.outcome, DownloadOutcome::Failed);
     assert_eq!(result.failure.unwrap().code, "DL002");
     assert!(!destination.exists());
-    assert_eq!(fs::read(part_path(&destination)).unwrap(), b"abcdf");
+    // The corrupt `.part` failed the Provider checksum: it is removed
+    // immediately so a retry downloads cleanly from zero instead of
+    // repeatedly failing to finalize the same bad bytes.
+    assert!(!part_path(&destination).exists());
     let requests = server.finish();
     assert!(requests[0].to_ascii_lowercase().contains("range: bytes=2-"));
 }

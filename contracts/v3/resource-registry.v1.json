@@ -7,7 +7,7 @@
       "resource_kind": "science_dataset",
       "common": {
         "resource_id": "science.nisar.l.rslc.provisional.v1",
-        "display_name": "NISAR L-band RSLC (Provisional)",
+        "display_name": "NISAR L-band RSLC (Validated + Provisional)",
         "descriptor_version": 2,
         "lifecycle": "implemented",
         "implementation_binding_id": "asf.nisar.l.rslc.provisional.v1",
@@ -1129,12 +1129,22 @@
           ],
           "supports_flight_direction": true,
           "supports_look_direction": false,
-          "supports_relative_orbit": false,
+          "supports_relative_orbit": true,
           "supports_frame": false,
           "supports_path": false,
           "supports_burst": true,
           "frame_filter": null,
-          "track_filter": null,
+          "track_filter": {
+            "supported": true,
+            "parameter": "relativeOrbit",
+            "label": "Relative Orbit",
+            "value_type": "integer",
+            "pattern": "^[0-9]+$",
+            "minimum": 1,
+            "maximum": 175,
+            "exact_width": null,
+            "platform_limits": []
+          },
           "supported_actions": [
             {
               "action": "download",
@@ -9101,6 +9111,178 @@
         ],
         "acquisition_time_range": {
           "start": "2018-07-09T00:00:00Z",
+          "end": null
+        },
+        "sar_search": null
+      }
+    },
+    {
+      "resource_kind": "science_dataset",
+      "common": {
+        "resource_id": "science.swot.l2-hr.hydrology.v1",
+        "display_name": "SWOT Level-2 KaRIn High-Rate Land Hydrology (LakeSP / RiverSP / Raster Version D)",
+        "descriptor_version": 1,
+        "lifecycle": "implemented",
+        "implementation_binding_id": "podaac.swot.l2-hr.hydrology.v1",
+        "provider_routes": [
+          {
+            "route_id": "route.cmr.podaac.swot-l2-hr.search.v1",
+            "provider_id": "nasa.cmr.pocloud",
+            "native_collection_id": "SWOT_L2_HR_LakeSP_D,SWOT_L2_HR_RiverSP_D,SWOT_L2_HR_Raster_D",
+            "implementation_binding_id": "podaac.swot.l2-hr.hydrology.v1",
+            "lifecycle": "implemented",
+            "credential_requirement": "none",
+            "endpoint_class": "cmr_granule_search",
+            "priority": 1
+          },
+          {
+            "route_id": "route.podaac.swot-l2-hr.archive.v1",
+            "provider_id": "nasa.podaac.earthdata",
+            "native_collection_id": "SWOT_L2_HR_LakeSP_D,SWOT_L2_HR_RiverSP_D,SWOT_L2_HR_Raster_D",
+            "implementation_binding_id": "production-worker.complete.v1",
+            "lifecycle": "implemented",
+            "credential_requirement": "required",
+            "endpoint_class": "earthdata_archive",
+            "priority": 1
+          }
+        ],
+        "capabilities": [
+          {
+            "capability_id": "capability.swot.l2-hr.search.v1",
+            "kind": "search",
+            "lifecycle": "implemented",
+            "implementation_binding_id": "podaac.swot.l2-hr.hydrology.v1",
+            "provider_route_ids": [
+              "route.cmr.podaac.swot-l2-hr.search.v1"
+            ],
+            "asset_schema_id": null,
+            "delivery_profile_id": null,
+            "validation_profile_id": null,
+            "credential_requirement": "none",
+            "admission_policy_id": null,
+            "runtime_requirements": {
+              "build_capability": true,
+              "runtime_readiness": true,
+              "credential_readiness": false,
+              "admission_evidence": false,
+              "policy_permission": true
+            }
+          },
+          {
+            "capability_id": "capability.swot.l2-hr.full-archive.v1",
+            "kind": "full_archive",
+            "lifecycle": "implemented",
+            "implementation_binding_id": "production-worker.complete.v1",
+            "provider_route_ids": [
+              "route.podaac.swot-l2-hr.archive.v1"
+            ],
+            "asset_schema_id": "assets.swot.l2-hr.hydrology.v1",
+            "delivery_profile_id": "delivery.swot.l2-hr.archive.v1",
+            "validation_profile_id": "validation.swot.l2-hr.archive.v1",
+            "credential_requirement": "required",
+            "admission_policy_id": null,
+            "runtime_requirements": {
+              "build_capability": true,
+              "runtime_readiness": true,
+              "credential_readiness": true,
+              "admission_evidence": false,
+              "policy_permission": true
+            }
+          }
+        ],
+        "asset_schemas": [
+          {
+            "asset_schema_id": "assets.swot.l2-hr.hydrology.v1",
+            "roles": [
+              {
+                "role": "primary",
+                "min_count": 1,
+                "max_count": 1,
+                "media_types": [
+                  "application/zip",
+                  "application/x-netcdf4",
+                  "application/x-hdf5"
+                ]
+              },
+              {
+                "role": "browse",
+                "min_count": 0,
+                "max_count": 1,
+                "media_types": [
+                  "image/png",
+                  "image/jpeg"
+                ]
+              }
+            ]
+          }
+        ],
+        "delivery_profiles": [
+          {
+            "delivery_profile_id": "delivery.swot.l2-hr.archive.v1",
+            "model": "single_archive",
+            "supports_range": true,
+            "supports_resume": true,
+            "atomic_promotion": true
+          }
+        ],
+        "validation_profiles": [
+          {
+            "validation_profile_id": "validation.swot.l2-hr.archive.v1",
+            "rules": [
+              "expected_size",
+              "provider_identity"
+            ]
+          }
+        ],
+        "license_provenance": {
+          "license_id": "nasa-open-data",
+          "source_url": "https://podaac.jpl.nasa.gov/SWOT",
+          "citation": "NASA/CNES SWOT Level-2 KaRIn High-Rate Lake Single-Pass (SWOT_L2_HR_LakeSP_D), River Single-Pass (SWOT_L2_HR_RiverSP_D), and Water Surface Elevation Raster (SWOT_L2_HR_Raster_D) Version D Products, PO.DAAC",
+          "provenance_binding_ids": [
+            "podaac.swot.l2-hr.hydrology.v1"
+          ]
+        }
+      },
+      "science": {
+        "search_schema_id": null,
+        "catalogue_logical_dataset": null,
+        "selection_schema_id": "selection.swot.l2-hr.hydrology.v1",
+        "mission": "SWOT",
+        "platforms": [
+          "SWOT"
+        ],
+        "instrument": "KaRIn",
+        "product_family": "LAND_HYDROLOGY_L2_HR",
+        "product_variants": [
+          {
+            "variant_id": "swot.l2-hr.lakesp.d",
+            "processing_level": "L2",
+            "product_type": "SWOT_L2_HR_LakeSP_D",
+            "specification_version": "D"
+          },
+          {
+            "variant_id": "swot.l2-hr.riversp.d",
+            "processing_level": "L2",
+            "product_type": "SWOT_L2_HR_RiverSP_D",
+            "specification_version": "D"
+          },
+          {
+            "variant_id": "swot.l2-hr.raster.d",
+            "processing_level": "L2",
+            "product_type": "SWOT_L2_HR_Raster_D",
+            "specification_version": "D"
+          }
+        ],
+        "product_property_ids": [
+          "subproduct",
+          "subtype",
+          "resolution",
+          "cycle",
+          "pass",
+          "continent_code"
+        ],
+        "acquisition_time_range": {
+          "start": "2023-03-01T00:00:00Z",
           "end": null
         },
         "sar_search": null

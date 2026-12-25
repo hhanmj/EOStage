@@ -13,8 +13,10 @@ import {
   useNativeVectorDropTarget,
 } from "@/lib/vectorDropImport";
 import { SharedMapLibreView } from "@/components/map/SharedMapLibreView";
+import { GlobeCompassButton } from "@/components/map/GlobeCompassButton";
 import type { MapLibreProjectionType } from "@/lib/spatial/globeProtocol";
 import { imageCoordinates } from "@/lib/spatial/globeLayers";
+import { resetMapNorth, shouldShow3dCompass } from "@/lib/spatial/maplibreGuardrails";
 import {
   formatGeodesicArea,
   prepareGlobeGeometry,
@@ -203,6 +205,12 @@ export function AoiDrawMap({
   const machineRef = useRef<AoiDrawStateMachine>(new AoiDrawStateMachine());
   const controllerRef = useRef<AttachedAoiController | null>(null);
   const projectionRef = useRef<MapLibreProjectionType>(projection);
+  const compassNeedleRef = useRef<SVGSVGElement | null>(null);
+  const lastBearingRef = useRef(0);
+  const lastPitchRef = useRef(0);
+  const show3dCompassRef = useRef(false);
+  const [show3dCompass, setShow3dCompass] = useState(false);
+  const cleanupCameraListenersRef = useRef<(() => void) | null>(null);
   const callbacksRef = useRef({ onRectDraw, onPolygonDraw, onPointDraw });
   const imageSeqRef = useRef(0);
 
@@ -279,6 +287,34 @@ export function AoiDrawMap({
 
   const handleMapReady = useCallback((map: MapLibreMap) => {
     mapRef.current = map;
+    cleanupCameraListenersRef.current?.();
+    const syncCompass = () => {
+      const bearing = map.getBearing();
+      const pitch = map.getPitch();
+      lastBearingRef.current = bearing;
+      lastPitchRef.current = pitch;
+      if (compassNeedleRef.current) {
+        compassNeedleRef.current.style.transform = `rotate(${-bearing}deg)`;
+      }
+      const nextShow = shouldShow3dCompass({
+        globeMode: projectionRef.current === "globe",
+        bearing,
+        pitch,
+      });
+      if (show3dCompassRef.current !== nextShow) {
+        show3dCompassRef.current = nextShow;
+        setShow3dCompass(nextShow);
+      }
+    };
+    map.on("move", syncCompass as never);
+    map.on("rotate", syncCompass as never);
+    map.on("pitch", syncCompass as never);
+    cleanupCameraListenersRef.current = () => {
+      map.off?.("move", syncCompass as never);
+      map.off?.("rotate", syncCompass as never);
+      map.off?.("pitch", syncCompass as never);
+    };
+    syncCompass();
     controllerRef.current?.detach();
     controllerRef.current = attachAoiDrawController(map, machineRef.current, {
       getProjection: () => projectionRef.current,
@@ -294,6 +330,14 @@ export function AoiDrawMap({
   }, [drawActive, mode, editingVertices]);
 
   const handleMapDispose = useCallback(() => {
+    cleanupCameraListenersRef.current?.();
+    cleanupCameraListenersRef.current = null;
+    lastBearingRef.current = 0;
+    lastPitchRef.current = 0;
+    if (show3dCompassRef.current) {
+      show3dCompassRef.current = false;
+      setShow3dCompass(false);
+    }
     controllerRef.current?.detach();
     controllerRef.current = null;
     mapRef.current = null;
@@ -316,7 +360,7 @@ export function AoiDrawMap({
         {
           color: "#06b6d4",
           fillColor: "#06b6d4",
-          fillOpacity: previewOverlay?.url ? 0 : 0.14,
+          fillOpacity: 0,
         },
       );
       syncOverlayGeoJson(
@@ -326,7 +370,7 @@ export function AoiDrawMap({
         {
           color: "#2563eb",
           fillColor: "#2563eb",
-          fillOpacity: previewOverlay?.url ? 0 : 0.08,
+          fillOpacity: 0,
           dashArray: [3, 2],
         },
       );
@@ -389,7 +433,22 @@ export function AoiDrawMap({
 
   useEffect(() => {
     controllerRef.current?.setProjection(projection);
+    const nextShow = shouldShow3dCompass({
+      globeMode: projection === "globe",
+      bearing: lastBearingRef.current,
+      pitch: lastPitchRef.current,
+    });
+    if (show3dCompassRef.current !== nextShow) {
+      show3dCompassRef.current = nextShow;
+      setShow3dCompass(nextShow);
+    }
   }, [projection]);
+
+  useEffect(() => {
+    if (show3dCompass && compassNeedleRef.current) {
+      compassNeedleRef.current.style.transform = `rotate(${-lastBearingRef.current}deg)`;
+    }
+  }, [show3dCompass]);
 
   // Sync overlay vector layers when props change.
   useEffect(() => {
@@ -595,6 +654,20 @@ export function AoiDrawMap({
               实际相交范围
             </span>
           )}
+        </div>
+      )}
+
+      {projection === "globe" && show3dCompass && (
+        <div className="pointer-events-auto absolute bottom-12 right-3 z-[520]">
+          <GlobeCompassButton
+            needleRef={compassNeedleRef}
+            initialBearing={lastBearingRef.current}
+            onResetNorth={() => {
+              if (mapRef.current) resetMapNorth(mapRef.current);
+            }}
+            testId="aoi-draw-map-compass"
+            buttonClassName="h-7 w-7"
+          />
         </div>
       )}
 

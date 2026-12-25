@@ -1716,10 +1716,11 @@ export type AgentQuestionCardPayload = {
   answer_summary_zh?: string | null;
 };
 
-export type AgentWorkspaceSyncAction = "select_scene" | "toggle_preview" | "set_basemap" | "fit_bounds" | "open_panel" | "aoi_changed" | "search_updated";
+export type AgentWorkspaceSyncAction = "select_scene" | "toggle_preview" | "set_basemap" | "fit_bounds" | "open_panel" | "aoi_changed" | "search_updated" | "artifact_registered";
 
 export type AgentWorkspaceSyncPayload = {
   run_id: string;
+  session_id?: string | null;
   action: AgentWorkspaceSyncAction;
   scene_id?: string | null;
   enabled?: boolean | null;
@@ -1732,6 +1733,10 @@ export type AgentWorkspaceSyncPayload = {
   resource_id?: string | null;
   loaded_count?: number | null;
   total_count?: number | null;
+  artifact_id?: string | null;
+  artifact_kind?: string | null;
+  auto_focus?: boolean | null;
+  default_panel_tab?: string | null;
 };
 
 export type AgentExportCard = {
@@ -1824,6 +1829,14 @@ export type AgentCardSnapshot = {
   source_display_name_zh?: string | null;
   source_resource_id?: string | null;
   selected_items_preview?: AgentCardSelectedItemPreview[];
+  nisar_subset?: boolean | null;
+  nisar_subset_available?: boolean | null;
+  subset_mode?: "aoi_subset" | "full_scene" | null;
+  selected_frequency?: string | null;
+  selected_frequencies?: string[] | null;
+  selected_polarizations?: string[] | null;
+  full_scene_bytes?: number | null;
+  estimated_subset_bytes?: number | null;
 };
 
 export type AgentConfirmCard = {

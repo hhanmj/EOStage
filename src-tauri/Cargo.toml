@@ -1,6 +1,6 @@
 [package]
 name = "eostage-desktop"
-version = "0.1.3"
+version = "0.1.4"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -31,6 +31,7 @@ insar-core = { path = "../crates/insar-core" }
 insar-download = { path = "../crates/insar-download" }
 insar-gis = { path = "../crates/insar-gis" }
 insar-provider = { path = "../crates/insar-provider" }
+insar-s1-safe = { path = "../crates/insar-s1-safe" }
 keyring = "4.1.6"
 plist = "1"
 quick-xml = "0.41"
@@ -39,7 +40,8 @@ rusqlite = { version = "0.40.1", features = ["bundled", "serialize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "system-proxy"] }
+tar = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "socks", "system-proxy"] }
 tauri = { version = "=2.11.5", features = [] }
 tauri-plugin-dialog = "=2.7.2"
 thiserror = "2"

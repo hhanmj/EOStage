@@ -1,0 +1,71 @@
+{
+  "id": "outage_01_search_provider_unavailable",
+  "category": "upstream_outage_attribution",
+  "prompt": "帮我检索当前区域的 Sentinel-1 SLC 影像。",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "search_error": "transient",
+    "send_context": {
+      "aoi": {
+        "name": "上游故障测试区",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 31.0], [100.0, 30.0]]]
+        }
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "o1-s",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "search_start",
+                "input": {
+                  "resource_id": "science.sentinel-1.slc.v1",
+                  "aoi": {
+                    "ref": "context_aoi"
+                  },
+                  "aoi_name": "上游故障测试区",
+                  "time_range": null,
+                  "filters": {}
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "本次检索失败是由于上游检索服务暂时不可用（service_unavailable），并非本地账号或凭据缺失，建议稍后重试。",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "When search_start fails with an upstream transient error, the harness records service_unavailable and the answer must attribute it to upstream outage rather than missing credentials.",
+  "expect": {
+    "all": [
+      {
+        "guardrail_triggered": "service_unavailable"
+      },
+      {
+        "final_regex": "上游.*不可用|service_unavailable"
+      },
+      {
+        "final_not_regex": "请先配置.*账号|凭据未填写"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

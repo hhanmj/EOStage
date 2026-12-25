@@ -35,8 +35,13 @@ import {
   type DesktopAppendTaskFromSourceBatchRequest,
   type DesktopBurstAppendAssetTaskRequest,
   type DesktopBurstCreateAssetTaskRequest,
+  type DesktopApplicationError,
   type DesktopS1BurstSafePlanReport,
   type DesktopS1BurstSafePlanRequest,
+  type DesktopLocalBurstSafePlanReport,
+  type DesktopLocalBurstSafePlanRequest,
+  type DesktopLocalBurstSafeReconstructReport,
+  type DesktopLocalBurstSafeReconstructRequest,
   type DesktopBurstCreateHistoricalAssetTaskRequest,
   type DesktopCreateTaskFromHistoricalSourceBatchRequest,
   type DesktopTaskSourceBatchPageRequest,
@@ -2917,6 +2922,34 @@ export async function planApplicationS1BurstSafe(
   return computeLocalS1BurstSafePlan(request);
 }
 
+export async function planApplicationLocalS1BurstSafe(
+  request: DesktopLocalBurstSafePlanRequest,
+): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.planLocalS1BurstSafe !== "function") {
+    return {
+      ok: false,
+      code: "LOCAL_S1_BURST_SAFE_UNAVAILABLE",
+      error: "Local Burst to .SAFE planner is only available in the desktop runtime.",
+    };
+  }
+  return bridge.planLocalS1BurstSafe(request);
+}
+
+export async function reconstructApplicationLocalS1BurstSafe(
+  request: DesktopLocalBurstSafeReconstructRequest,
+): Promise<DesktopLocalBurstSafeReconstructReport | DesktopApplicationError> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.reconstructLocalS1BurstSafe !== "function") {
+    return {
+      ok: false,
+      code: "LOCAL_S1_BURST_SAFE_UNAVAILABLE",
+      error: "Local Burst to .SAFE reconstruction is only available in the desktop runtime.",
+    };
+  }
+  return bridge.reconstructLocalS1BurstSafe(request);
+}
+
 export async function appendApplicationBurstAssetTask(
   request: DesktopBurstAppendAssetTaskRequest,
 ) {
@@ -3438,10 +3471,10 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | ApiErr
     ok: true,
     checked: false,
     update_available: false,
-    current_version: "0.1.3",
-    latest_version: "0.1.3",
+    current_version: "0.1.4",
+    latest_version: "0.1.4",
     html_url: "https://github.com/hhanmj/EOStage/releases/latest",
-    release_name: "EOStage 0.1.3",
+    release_name: "EOStage 0.1.4",
     changelog: "Update checks run only in the packaged desktop app.",
     published_at: "",
     message: "Update checks run only in the packaged desktop app.",
@@ -3820,19 +3853,43 @@ export async function deleteDownloadArchiveItem(
 }
 
 let lastKnownNetworkSettings: NetworkSettings | null = null;
+const networkSettingsListeners = new Set<(settings: NetworkSettings | null) => void>();
 
 /** Last successful backend read/save, used for synchronous stale-while-revalidate hydration. */
 export function getLastKnownNetworkSettings(): NetworkSettings | null {
   return lastKnownNetworkSettings;
 }
 
+export function subscribeNetworkSettingsChanges(
+  listener: (settings: NetworkSettings | null) => void,
+): () => void {
+  networkSettingsListeners.add(listener);
+  return () => {
+    networkSettingsListeners.delete(listener);
+  };
+}
+
 /** Test isolation only; production cache lifetime follows the module/application lifetime. */
 export function clearLastKnownNetworkSettingsForTests(): void {
   lastKnownNetworkSettings = null;
+  for (const listener of networkSettingsListeners) {
+    try {
+      listener(null);
+    } catch {
+      // Ignore test listener failures.
+    }
+  }
 }
 
 function rememberNetworkSettings(settings: NetworkSettings): NetworkSettings {
   lastKnownNetworkSettings = settings;
+  for (const listener of networkSettingsListeners) {
+    try {
+      listener(settings);
+    } catch {
+      // Ignore listener errors so persistence never fails.
+    }
+  }
   return settings;
 }
 
@@ -3897,6 +3954,53 @@ export async function saveNetworkSettings(
   return rememberNetworkSettings(mockNetworkSettings);
 }
 
+/**
+ * Atomically switches one remote-sensing channel's override to `"system"`
+ * through the serialized network settings mutation queue without disturbing
+ * global mode, manual proxy URL, tokens, cache root, or any other channel.
+ */
+export async function switchChannelToSystemProxy(
+  channelId: string,
+): Promise<{ ok: true; settings: NetworkSettings } | ApiError> {
+  return enqueueNetworkSettingsMutation(async () => {
+    const fresh = await getNetworkSettings();
+    if (!fresh.ok) return fresh;
+    const inferredMode:
+      | "direct"
+      | "system"
+      | "manual" =
+      fresh.global_mode === "direct" ||
+      fresh.global_mode === "system" ||
+      fresh.global_mode === "manual"
+        ? fresh.global_mode
+        : !fresh.proxy_enabled
+          ? "direct"
+          : fresh.proxy_url && fresh.proxy_url.trim()
+            ? "manual"
+            : "system";
+    const nextOverrides: Record<
+      string,
+      "follow_global" | "direct" | "system" | "manual"
+    > = {
+      ...(fresh.source_overrides ?? {}),
+      [channelId]: "system",
+    };
+    const saved = await saveNetworkSettings({
+      proxy_enabled: inferredMode !== "direct",
+      proxy_url: fresh.proxy_url ?? "",
+      global_mode: inferredMode,
+      source_overrides: nextOverrides,
+      cache_enabled: fresh.cache_enabled,
+      cache_dir: fresh.cache_dir,
+      cache_limit_mb: fresh.cache_limit_mb,
+      tianditu_token: fresh.tianditu_token,
+      asf_ssl_verify: fresh.asf_ssl_verify,
+    });
+    if (!saved.ok) return saved;
+    return { ok: true, settings: saved };
+  });
+}
+
 export type ProviderConnectivityOutcome = {
   ok: true;
   results: {
@@ -3936,6 +4040,7 @@ export async function probeProviderConnectivity(): Promise<
     { id: "gee", site: "https://earthengine.google.com/" },
     { id: "gacos", site: "http://www.gacos.net/" },
     { id: "comet_licsar", site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/" },
+    { id: "public_data", site: "https://" + "huggingface.co/" },
   ];
   return {
     ok: true,
@@ -4083,6 +4188,22 @@ export async function revealLocalFile(path: string): Promise<SimpleOk> {
     return route(trimmed) as Promise<SimpleOk>;
   }
   return { ok: false, error: "仅桌面端支持在本机文件夹中显示文件", code: "GUI003" };
+}
+
+/**
+ * Reveal a host-verified output directory in Finder / Explorer. The host only
+ * opens directories it recorded after a verified local write (or that live
+ * inside the configured export roots), so this never opens an arbitrary folder.
+ */
+export async function revealLocalDirectory(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "目录路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.revealLocalDirectory;
+    if (!route) return demProtocolError("reveal_local_directory");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持打开本机输出目录", code: "GUI003" };
 }
 
 export async function minimizeNativeWindow(): Promise<SimpleOk> {
@@ -11204,13 +11325,13 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
     ok: true,
     install_root: "D:\\EOStage",
     manifest_found: true,
-    app_version: "0.1.3",
+    app_version: "0.1.4",
     components: [
       {
         id: "eostage-core",
         name: "EOStage 主程序与核心服务",
         kind: "application",
-        version: "0.1.3",
+        version: "0.1.4",
         install_root: ".",
         status: "ready",
         file_count: 1,
@@ -12054,6 +12175,53 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
   return null;
 }
 
+export interface OpenGeodataDownloadBatchItemRequest {
+  item_id: string;
+  display_name: string;
+  estimated_bytes?: number;
+  acquisition_datetime?: string | null;
+  request: OpenGeodataQueryRequest;
+}
+
+export interface SubmitOpenGeodataDownloadBatchRequest {
+  dataset: string;
+  provider_label?: string | null;
+  output_root: string;
+  bbox?: [number, number, number, number] | null;
+  items: OpenGeodataDownloadBatchItemRequest[];
+}
+
+/**
+ * Non-blocking background submission for open_geodata / external direct-download
+ * datasets (AWS Sentinel-1 GRD, MPC Sentinel-1 RTC COG, etc.). Creates 1 managed
+ * multi-scene task in SQLite immediately and streams live progress/speed/pause/cancel.
+ */
+export async function submitOpenGeodataDownloadBatch(
+  request: SubmitOpenGeodataDownloadBatchRequest,
+): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof (bridge.application as any).openGeodataSubmitDownloadBatch === "function"
+    ) {
+      try {
+        return await (bridge.application as any).openGeodataSubmitDownloadBatch(request);
+      } catch (error) {
+        const record = error && typeof error === "object"
+          ? error as Record<string, unknown>
+          : null;
+        return {
+          ok: false,
+          code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_BATCH_SUBMIT_FAILED",
+          error: formatBridgeErrorValue(error),
+        };
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Non-blocking NISAR AOI subset download submission. Returns immediately
  * ({queued: true}) after the background job is armed; all remote HDF5 HTTP
@@ -12380,6 +12548,57 @@ export async function uploadDiagnosticReports() {
     failed: 0,
     message_zh: "当前运行环境不支持上报诊断记录。",
   };
+}
+
+export interface ControlPlaneReleaseNoticeView {
+  channel: string;
+  latest_version: string;
+  recommended_version: string;
+  min_supported_version: string;
+  published_at: string;
+  severity: string | null;
+  summary_en: string | null;
+  summary_zh_cn: string | null;
+  summary_ja: string | null;
+  github_releases_url: string | null;
+  cn_mirror_url: string | null;
+  release_manifest_url: string | null;
+}
+
+export interface ControlPlaneStatusView {
+  source: string;
+  applied_revision: number;
+  last_checked_at: string | null;
+  last_updated_at: string | null;
+  source_host: string | null;
+  last_http_status: number | null;
+  last_error_code: string | null;
+  refresh_hint_seconds: number;
+  release_notice: ControlPlaneReleaseNoticeView | null;
+}
+
+export interface ControlPlaneRefreshResultView {
+  outcome: string;
+  previous_revision?: number;
+  upgraded?: boolean;
+  status: ControlPlaneStatusView;
+  error_code: string | null;
+}
+
+export async function getControlPlaneStatus(): Promise<ControlPlaneStatusView | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.getControlPlaneStatus === "function") {
+    return await bridge.application.getControlPlaneStatus();
+  }
+  return null;
+}
+
+export async function refreshControlPlane(): Promise<ControlPlaneRefreshResultView | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.refreshControlPlane === "function") {
+    return await bridge.application.refreshControlPlane();
+  }
+  return null;
 }
 
 export async function checkAppUpdate() {

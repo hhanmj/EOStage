@@ -23,6 +23,7 @@ import {
 } from "../lib/mapLayerStore";
 import {
   pushGeeMapLayer,
+  updateGeeMapLayer,
   zoomToGeeBbox,
   resetGeeLayerStoreForTest,
   setGeeSwipeState,
@@ -73,7 +74,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,BB==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, swipeRightLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true, insarMapBinding = null }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; swipeRightLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean; insarMapBinding?: InsarMapOverlayBinding | null }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, aoiGeometry = aoi, focusBoundsRequest = null, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, swipeRightLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true, insarMapBinding = null }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; aoiGeometry?: Record<string, unknown>; focusBoundsRequest?: { bbox: Bbox; nonce: number } | null; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; swipeRightLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean; insarMapBinding?: InsarMapOverlayBinding | null }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -81,7 +82,8 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
   return <div style={{ width: 1000, height: 600 }}>
     <WorkbenchMap
       isVisible={isVisible}
-      bbox={currentBbox} aoiBbox={currentBbox} aoiGeometry={aoi as any} aoiName="Test AOI"
+      bbox={currentBbox} aoiBbox={currentBbox} aoiGeometry={aoiGeometry as any} aoiName="Test AOI"
+      focusBoundsRequest={focusBoundsRequest}
       scenes={sceneList} selectedSceneId={selected}
       onSceneSelect={(id) => { setSelected(id); onSelection?.(id); }}
       geodataRasterOverlay={overlayEnabled ? overlay : null} pinnedPreviews={pinnedPreviews}
@@ -574,18 +576,18 @@ test("3D terrain source activates by default and toggles off from the layer swit
   assert.ok(view.getByTestId("map-layers-popover").className.includes("max-h-"));
 });
 
-test("3D tilt and compass controls animate pitch and reset bearing", async () => {
+test("3D tilt and compass controls animate pitch, auto-hide at north-up flat view, and reset north", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
   await act(async () => {});
   const tilt = view.getByTestId("camera-dock-tilt");
-  const compass = view.getByTestId("camera-dock-compass");
+  // Hidden at north-up flat view (bearing=0, pitch=0) for zero visual clutter
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
   assert.ok(view.getByTestId("globe-camera-dock").className.includes("right-3"));
   assert.ok(view.getByTestId("globe-camera-dock").className.includes("bottom-16"));
   assert.equal(view.getByTestId("map-toolbar").contains(tilt), false);
-  assert.equal(view.getByTestId("map-toolbar").contains(compass), false);
   assert.ok(view.getByTestId("tilt-perspective-icon"));
   assert.equal(tilt.textContent, "");
   assert.equal(tilt.getAttribute("aria-label"), "倾斜视图");
@@ -594,17 +596,59 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   assert.deepEqual(globe.state.eases.at(-1), { pitch: 55, duration: 380 });
   assert.equal(tilt.getAttribute("aria-pressed"), "true");
   assert.equal(tilt.getAttribute("aria-label"), "垂直俯视");
+  // Tilting in 3D reveals the compass button
+  assert.ok(view.getByTestId("camera-dock-compass"));
   fireEvent.click(tilt);
   assert.deepEqual(globe.state.eases.at(-1), { pitch: 0, duration: 380 });
+  // Returning flat & north-up hides the compass again
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
+  // Small noise <= 0.5 deg stays hidden
+  act(() => {
+    globe.state.bearing = 0.4;
+    globe.handlers.get("rotate")?.();
+  });
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
+  // Rotating past 0.5 deg reveals compass with live -bearing needle rotation
   act(() => {
     globe.state.bearing = 37;
     globe.handlers.get("rotate")?.();
   });
+  const compass = view.getByTestId("camera-dock-compass");
+  assert.equal(view.getByTestId("map-toolbar").contains(compass), false);
+  assert.equal(compass.getAttribute("aria-label"), "回正北方向");
+  assert.equal(compass.getAttribute("title"), "回正北方向");
   assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-37deg)");
-  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => path.getAttribute("fill")), ["#ef4444", "#94a3b8"]);
-  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => (path as SVGPathElement).style.fill), ["rgb(239, 68, 68)", "rgb(148, 163, 184)"]);
-  assert.equal(compass.querySelector("circle")?.getAttribute("fill"), "#0f172a");
-  assert.equal((compass.querySelector("circle") as SVGCircleElement).style.fill, "rgb(15, 23, 42)");
+  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => path.getAttribute("fill")), ["var(--sp-compass-north)", "var(--sp-compass-south)"]);
+  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => (path as SVGPathElement).style.fill), ["var(--sp-compass-north)", "var(--sp-compass-south)"]);
+  assert.equal(compass.querySelector("circle")?.getAttribute("fill"), "var(--sp-compass-pivot)");
+  assert.equal((compass.querySelector("circle") as SVGCircleElement).style.fill, "var(--sp-compass-pivot)");
+  // Verify dual-theme CSS tokens meet WCAG 1.4.11 (>= 3:1) in both Light (#ffffff) and Dark (#181818 / #232323)
+  const cssPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../index.css");
+  const cssText = fs.readFileSync(cssPath, "utf8");
+  const hexLuminance = (hex: string) => {
+    const rgb = [1, 3, 5].map((i) => {
+      const c = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * rgb[0]! + 0.7152 * rgb[1]! + 0.0722 * rgb[2]!;
+  };
+  const contrast = (a: string, b: string) => {
+    const [hi, lo] = [hexLuminance(a), hexLuminance(b)].sort((x, y) => y - x);
+    return (hi! + 0.05) / (lo! + 0.05);
+  };
+  assert.match(cssText, /--sp-compass-north:\s*#dc2626/);
+  assert.match(cssText, /--sp-compass-south:\s*#64748b/);
+  assert.match(cssText, /--sp-compass-pivot:\s*#0f172a/);
+  assert.match(cssText, /--sp-compass-north:\s*#ef4444/);
+  assert.match(cssText, /--sp-compass-south:\s*#94a3b8/);
+  assert.match(cssText, /--sp-compass-pivot:\s*#e2e8f0/);
+  for (const fg of ["#dc2626", "#64748b", "#0f172a"]) {
+    assert.ok(contrast(fg, "#ffffff") >= 3, `Light contrast of ${fg} on #ffffff must be >= 3:1`);
+  }
+  for (const fg of ["#ef4444", "#94a3b8", "#e2e8f0"]) {
+    assert.ok(contrast(fg, "#181818") >= 3, `Dark contrast of ${fg} on #181818 must be >= 3:1`);
+    assert.ok(contrast(fg, "#232323") >= 3, `Dark contrast of ${fg} on #232323 must be >= 3:1`);
+  }
   assert.ok(compass.className.includes("bg-sp-surface"));
   assert.ok(compass.className.includes("hover:bg-sp-surface-muted"));
   assert.ok(compass.className.includes("active:bg-sp-surface"));
@@ -613,14 +657,22 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   assert.equal(compass.className.includes("hover:bg-sp-hover"), false);
   assert.equal(compass.className.includes("bg-transparent"), false);
   assert.ok(compass.parentElement?.className.includes("bg-sp-surface"));
+  // Live subsequent heading updates rotate the needle directly via ref
+  act(() => {
+    globe.state.bearing = -22;
+    globe.handlers.get("rotate")?.();
+  });
+  assert.equal(compass.querySelector("svg")?.style.transform, "rotate(22deg)");
   fireEvent.mouseEnter(compass);
   fireEvent.mouseDown(compass);
   compass.focus();
   fireEvent.click(compass);
   fireEvent.mouseUp(compass);
-  assert.ok(compass.className.includes("bg-sp-surface"));
-  assert.equal(compass.className.includes("bg-transparent"), false);
-  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 380 });
+  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 250 });
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+  // Settled back at north-up flat view -> compass auto-hides
+  assert.equal(view.queryByTestId("camera-dock-compass"), null);
 });
 
 
@@ -3358,4 +3410,611 @@ test("InSAR reference star and queried pixel render with distinct point styles a
     ["in", ["get", "kind"], ["literal", ["insar_reference"]]],
   ]);
   assert.equal(labelLayer.paint["text-color"], "#d97706");
+test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTemplate changes on the same layer id", async () => {
+  const globe = fakeRuntime(true);
+  resetGeeLayerStoreForTest();
+  try {
+    pushGeeMapLayer(
+      {
+        id: "restyle-map-1",
+        artifactId: "restyle-map-1",
+        title: "Hefei NDVI",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
+        visMin: -0.2,
+        visMax: 0.8,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      false,
+      "manual",
+    );
+    render(<Harness globe={globe} />);
+    await waitFor(() => {
+      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
+      assert.ok(src, "initial GEE raster source must mount");
+      assert.deepEqual(src.tiles, [
+        "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
+      ]);
+    });
+
+    await act(async () => {
+      updateGeeMapLayer(
+        "restyle-map-1",
+        {
+          tileUrlTemplate:
+            "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+        },
+        "manual",
+      );
+    });
+    await waitFor(() => {
+      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
+      assert.ok(src, "restyled GEE raster source must stay mounted");
+      assert.deepEqual(src.tiles, [
+        "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
+      ]);
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+  }
+});
+
+test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppressed when live GEE XYZ tiles exist, and HUD clears legend dock", async () => {
+  const globe = fakeRuntime(true);
+  resetGeeLayerStoreForTest();
+  try {
+    pushGeeMapLayer(
+      {
+        id: "live-s2-ndvi",
+        artifactId: "live-s2-ndvi",
+        title: "NDVI (median)",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/live/tiles/{z}/{x}/{y}",
+        previewDataUrl: "data:image/png;base64,AAA",
+        visMin: -0.2,
+        visMax: 0.85,
+        palette: ["#d73027", "#1a9850"],
+        unit: "NDVI",
+      },
+      false,
+      "manual",
+    );
+    const view = render(
+      <div style={{ width: 1000, height: 600 }}>
+        <WorkbenchMap
+          isVisible
+          bbox={bbox}
+          aoiBbox={bbox}
+          aoiGeometry={aoi as any}
+          aoiName="Test AOI"
+          scenes={scenes}
+          selectedSceneId={null}
+          onSceneSelect={() => {}}
+          geodataRasterOverlay={{
+            id: "gee-composite::COPERNICUS/S2_SR_HARMONIZED",
+            label: "S2 composite",
+            bbox,
+            previewDataUrl: "data:image/png;base64,AAA",
+          }}
+          chrome="default"
+          declutter
+          layerKey="cartoLight"
+          tiandituToken=""
+          onLayerChange={() => {}}
+          drawMode="rect"
+          drawActive={false}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={fakeImageLoader}
+        />
+      </div>,
+    );
+    await waitFor(() => {
+      assert.equal(
+        view.queryByTestId("btn-toggle-geodata-raster-overlay"),
+        null,
+        "duplicate gee-composite geodata overlay chip must be suppressed when live XYZ tiles exist",
+      );
+      assert.equal(
+        globe.sources.has("globe-image-geodata-active"),
+        false,
+        "static geodata image source must not mount over live GEE XYZ tiles",
+      );
+      const panel = view.getByTestId("gee-layer-stack-panel");
+      const bottomPx = Number.parseInt(panel.parentElement?.style.bottom || "0", 10);
+      assert.ok(
+        bottomPx >= 84,
+        `GeeLayerStackHud must sit above bottom-left legend dock (>=84px), got: ${panel.parentElement?.style.bottom}`,
+      );
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+  }
+});
+
+test("AOI fill is strictly hollow (0) and scene footprints render strictly above AOI outline in both 2D and 3D with edit handles on top", async () => {
+  const globe = fakeRuntime();
+  const view = render(
+    <Harness
+      globe={globe}
+      selectedId={sceneKey}
+      drawMode="edit"
+      drawActive={true}
+    />,
+  );
+  const assertLayerStack = (label: string) => {
+    const order = globe.state.layerOrder;
+    const idx = (id: string) => {
+      const pos = order.indexOf(id);
+      assert.ok(pos >= 0, `${label}: expected layer ${id} in order ${JSON.stringify(order)}`);
+      return pos;
+    };
+    const latestAoiFillOpacity = globe.state.paints.get("globe-aoi-fill:fill-opacity")
+      ?? globe.layers.get("globe-aoi-fill")?.paint?.["fill-opacity"];
+    assert.equal(latestAoiFillOpacity, 0, `${label}: globe-aoi-fill must be hollow (fill-opacity 0)`);
+    assert.equal(globe.layers.get("globe-aoi-fill-outline")?.paint?.["line-color"], "#facc15");
+    assert.equal(
+      globe.layers.get("aoi-fill")?.paint?.["fill-opacity"],
+      0,
+      `${label}: active edit aoi-fill layer must be hollow (fill-opacity 0)`,
+    );
+    assert.ok(idx("globe-scene-fill") < idx("globe-aoi-fill"), `${label}: transparent scene-fill < aoi-fill`);
+    assert.ok(idx("globe-aoi-fill") < idx("globe-aoi-fill-outline"), `${label}: aoi-fill < aoi-outline`);
+    assert.ok(idx("globe-aoi-fill-outline") < idx("globe-hovered-halo"), `${label}: aoi-outline < hovered-halo`);
+    assert.ok(idx("globe-hovered-halo") < idx("globe-scene-fill-outline"), `${label}: hovered-halo < scene-outline`);
+    assert.ok(idx("globe-scene-fill-outline") < idx("globe-selected-fill"), `${label}: scene-outline < selected-fill`);
+    assert.ok(idx("globe-selected-fill") < idx("globe-selected-halo"), `${label}: selected-fill < selected-halo`);
+    assert.ok(idx("globe-selected-halo") < idx("globe-selected-fill-outline"), `${label}: selected-halo < selected-outline`);
+    assert.ok(idx("globe-selected-fill-outline") < idx("aoi-fill"), `${label}: selected-outline < edit aoi-fill`);
+    assert.ok(idx("aoi-fill") < idx("aoi-line"), `${label}: edit aoi-fill < aoi-line`);
+    assert.ok(idx("aoi-line") < idx("aoi-midpoints"), `${label}: edit aoi-line < aoi-midpoints`);
+    assert.ok(idx("aoi-midpoints") < idx("aoi-vertices"), `${label}: edit aoi-midpoints < aoi-vertices`);
+  };
+
+  await waitFor(() => {
+    assert.ok(globe.layers.has("globe-aoi-fill"));
+    assert.ok(globe.layers.has("globe-selected-fill-outline"));
+    assert.ok(globe.layers.has("aoi-vertices"));
+  });
+  assertLayerStack("2D mercator");
+
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await waitFor(() => assert.ok(globe.layers.has("aoi-vertices")));
+  assertLayerStack("3D globe");
+});
+
+test("3D->2D toggle auto-resets bearing/pitch to 0, honors reduced-motion, locks 2D rotation, and shares SSOT on Agent Split Map", async () => {
+  const originalMatchMedia = window.matchMedia;
+  const runScenario = async (label: string, isAgent: boolean, reducedMotion: boolean) => {
+    window.matchMedia = ((query: string) => ({
+      matches: reducedMotion && query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return false; },
+    })) as typeof window.matchMedia;
+
+    const globe = fakeRuntime();
+    const view = render(
+      isAgent ? (
+        <div style={{ width: 900, height: 600 }}>
+          <WorkbenchMap
+            declutter
+            chrome="panel"
+            verticalTopRightControls
+            fitScope="aoi-and-results"
+            mapWorkspaceId="agent"
+            bbox={bbox}
+            aoiBbox={bbox}
+            aoiName="Agent AOI"
+            scenes={scenes}
+            layerKey="osm"
+            tiandituToken=""
+            drawMode="rect"
+            drawActive={false}
+            onLayerChange={() => {}}
+            onDrawModeChange={() => {}}
+            onDrawActiveChange={() => {}}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globe.runtime}
+            globeImageLoader={fakeImageLoader}
+            globeToggleEnabled
+          />
+        </div>
+      ) : (
+        <Harness globe={globe} chrome="panel" declutter />
+      ),
+    );
+
+    const scope = within(view.container);
+    await waitFor(() => assert.ok(globe.state.map, `${label}: map must mount`));
+    await waitFor(() => assert.ok(globe.state.fits.length > 0, `${label}: initial fitBounds must run`));
+    await act(async () => {});
+
+    // 2D mode starts strictly north-up with rotation/pitch gestures disabled
+    assert.equal(globe.state.dragRotate, false, `${label}: 2D dragRotate must stay disabled`);
+    assert.equal(globe.state.touchPitch, false, `${label}: 2D touchPitch must be disabled`);
+    assert.equal(globe.state.touchRotationEnabled, false, `${label}: 2D touch rotation must be disabled`);
+    assert.equal(globe.state.keyboardRotationEnabled, false, `${label}: 2D keyboard rotation must be disabled`);
+    assert.equal(scope.queryByTestId("camera-dock-compass"), null, `${label}: compass hidden in 2D`);
+
+    // Switch 2D -> 3D: rotation/pitch enabled, compass still hidden at bearing=0, pitch=0
+    fireEvent.click(scope.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => assert.equal(scope.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+    await act(async () => {});
+    assert.equal(globe.state.touchPitch, true, `${label}: 3D touchPitch must be enabled`);
+    assert.equal(globe.state.touchRotationEnabled, true, `${label}: 3D touch rotation must be enabled`);
+    assert.equal(globe.state.keyboardRotationEnabled, true, `${label}: 3D keyboard rotation must be enabled`);
+    assert.equal(scope.queryByTestId("camera-dock-compass"), null, `${label}: compass hidden at 3D north-up flat`);
+
+    // Rotate and tilt in 3D: compass appears and needle matches -bearing
+    act(() => {
+      globe.state.isRotating = true;
+      globe.state.map.jumpTo({ bearing: 48, pitch: 52 });
+    });
+    const centerBefore = { ...globe.state.center };
+    const zoomBefore = globe.state.zoom;
+    const compass = scope.getByTestId("camera-dock-compass");
+    assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-48deg)");
+
+    // Zooming in 3D MUST preserve bearing (never auto-reset north on zoom)
+    fireEvent.click(scope.getByTestId("map-tool-btn-zoom-in"));
+    assert.equal(globe.state.bearing, 48, `${label}: 3D zoom must preserve bearing`);
+    const zoomAfterZoomIn = globe.state.zoom;
+    assert.ok(zoomAfterZoomIn > zoomBefore);
+
+    // Switch 3D -> 2D while still rotating/tilted: cancels inertia, resets bearing+pitch to 0, keeps center & zoom
+    const stopsBefore = globe.state.stops;
+    fireEvent.click(scope.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => assert.equal(scope.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+    await act(async () => {});
+    assert.ok(globe.state.stops > stopsBefore, `${label}: 3D->2D must cancel settling rotation inertia`);
+    assert.deepEqual(globe.state.eases.at(-1), {
+      bearing: 0,
+      pitch: 0,
+      duration: reducedMotion ? 0 : 250,
+    });
+    assert.equal(globe.state.bearing, 0, `${label}: 2D bearing must reset to 0`);
+    assert.equal(globe.state.pitch, 0, `${label}: 2D pitch must reset to 0`);
+    assert.equal(globe.state.zoom, zoomAfterZoomIn, `${label}: 3D->2D must preserve zoom`);
+    assert.deepEqual(globe.state.center, centerBefore, `${label}: 3D->2D must preserve center`);
+    assert.equal(globe.state.dragRotate, false, `${label}: 2D dragRotate remains disabled after switch`);
+    assert.equal(globe.state.touchPitch, false, `${label}: 2D touchPitch disabled after switch`);
+    assert.equal(globe.state.touchRotationEnabled, false, `${label}: 2D touch rotation disabled after switch`);
+    assert.equal(scope.queryByTestId("camera-dock-compass"), null, `${label}: compass hidden in 2D`);
+    view.unmount();
+  };
+
+  try {
+    await runScenario("MapWorkbench (animated)", false, false);
+    await runScenario("MapWorkbench (reduced-motion)", false, true);
+    await runScenario("AgentSplitMap (animated)", true, false);
+    await runScenario("AgentSplitMap (reduced-motion)", true, true);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
+});
+
+test("[P1-1] 250ms async 3D->2D reset survives camera focus, zoom, drag-pan interruption, and immediate 2D drawActive", async () => {
+  const globe = fakeRuntime();
+  globe.state.asyncEase = true;
+  const view = render(<Harness globe={globe} chrome="panel" declutter />);
+  await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial fit must run"));
+  await act(async () => {});
+
+  // Enter 3D globe and rotate/tilt
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await act(async () => {});
+  act(() => {
+    globe.state.map.jumpTo({ bearing: 48, pitch: 52 });
+  });
+
+  // Switch 3D -> 2D: asyncEase keeps transient bearing=48, pitch=52 while 250ms ease is in flight
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+  await act(async () => {});
+  assert.equal(globe.state.bearing, 48, "precondition: async 250ms ease is still in flight");
+  assert.equal(globe.state.pitch, 52, "precondition: async 250ms ease is still in flight");
+  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 250 });
+
+  // Race A: camera focus during the 250ms window must force bearing=0, pitch=0
+  view.rerender(<Harness globe={globe} chrome="panel" declutter currentBbox={{ west: 112, south: 31, east: 114, north: 33 }} />);
+  await waitFor(() => assert.deepEqual(globe.state.fits.at(-1)?.bounds, [[112, 31], [114, 33]]));
+  assert.equal(globe.state.fits.at(-1)?.options?.bearing, 0, "2D fitBounds during reset must lock bearing=0");
+  assert.equal(globe.state.fits.at(-1)?.options?.pitch, 0, "2D fitBounds during reset must lock pitch=0");
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+
+  // Race B: toolbar zoom during in-flight 3D->2D reset carries bearing=0, pitch=0
+  act(() => {
+    globe.state.bearing = 29;
+    globe.state.pitch = 31;
+  });
+  fireEvent.click(view.getByTestId("map-tool-btn-zoom-in"));
+  assert.equal(globe.state.eases.at(-1)?.bearing, 0, "2D stepZoom must include bearing=0 when skewed");
+  assert.equal(globe.state.eases.at(-1)?.pitch, 0, "2D stepZoom must include pitch=0 when skewed");
+  act(() => globe.settleEase());
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+
+  // Race C: canvas drag-pan interrupts reset mid-way -> moveend fallback finishes reset to bearing=0, pitch=0
+  act(() => {
+    globe.state.map.stop();
+    globe.state.bearing = 21;
+    globe.state.pitch = 23;
+    globe.emit("moveend");
+  });
+  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 250 });
+  act(() => globe.settleEase());
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+
+  // Race D: starting 2D AOI draw while residual skew remains snaps synchronously via jumpTo({ bearing: 0, pitch: 0 })
+  act(() => {
+    globe.state.bearing = 19;
+    globe.state.pitch = 17;
+  });
+  const jumpsBefore = globe.state.jumps.length;
+  fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
+  await waitFor(() => assert.ok(globe.state.jumps.length > jumpsBefore));
+  assert.deepEqual(globe.state.jumps.at(-1), { bearing: 0, pitch: 0 });
+  assert.equal(globe.state.bearing, 0);
+  assert.equal(globe.state.pitch, 0);
+});
+
+test("[P1-2] continuous 3D rotation updates compass needle via ref with zero extra WorkbenchMap React renders", async () => {
+  const globe = fakeRuntime();
+  let renderCount = 0;
+  function ProfiledHarness() {
+    const [selected, setSelected] = useState<string | null>(sceneKey);
+    const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
+    const [drawActive, setDrawActive] = useState(false);
+    return (
+      <div style={{ width: 1000, height: 600 }}>
+        <React.Profiler id="workbench-map" onRender={() => { renderCount += 1; }}>
+          <WorkbenchMap
+            bbox={bbox}
+            aoiBbox={bbox}
+            aoiGeometry={aoi as any}
+            aoiName="Test AOI"
+            scenes={scenes}
+            selectedSceneId={selected}
+            onSceneSelect={setSelected}
+            chrome="panel"
+            declutter
+            layerKey="cartoLight"
+            tiandituToken=""
+            onLayerChange={() => {}}
+            drawMode={drawMode}
+            drawActive={drawActive}
+            onDrawModeChange={setDrawMode}
+            onDrawActiveChange={setDrawActive}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globe.runtime}
+            globeImageLoader={fakeImageLoader}
+            globeToggleEnabled
+          />
+        </React.Profiler>
+      </div>
+    );
+  }
+
+  const view = render(<ProfiledHarness />);
+  await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await act(async () => {});
+
+  // First rotation past 0.5 deg reveals compass (1 expected mount render).
+  act(() => {
+    globe.state.bearing = 37;
+    globe.emit("rotate");
+  });
+  const compass = view.getByTestId("camera-dock-compass");
+  assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-37deg)");
+  await act(async () => {});
+  const settledRenders = renderCount;
+
+  // Subsequent pure bearing rotations must trigger ZERO extra React renders while needle updates every frame.
+  for (const heading of [15, -22, -85, 134.5, 42]) {
+    act(() => {
+      globe.state.bearing = heading;
+      globe.emit("move");
+      globe.emit("rotate");
+    });
+    assert.equal(compass.querySelector("svg")?.style.transform, `rotate(${-heading}deg)`);
+  }
+  assert.equal(renderCount, settledRenders, "continuous 3D rotation must cause 0 extra WorkbenchMap renders");
+});
+
+test("hidden-to-visible sync transition resizes real-canvas map BEFORE fitBounds via focusBoundsRequest and defers while 0x0 so Linzhi focus is never dropped", async () => {
+  const globe = fakeRuntime();
+  const callOrder: string[] = [];
+  const origCanvas = globe.state.canvas;
+  let canvasWidth = 0;
+  let canvasHeight = 0;
+  Object.defineProperty(origCanvas, "width", { get: () => canvasWidth, configurable: true });
+  Object.defineProperty(origCanvas, "height", { get: () => canvasHeight, configurable: true });
+  Object.defineProperty(origCanvas, "clientWidth", { get: () => canvasWidth, configurable: true });
+  Object.defineProperty(origCanvas, "clientHeight", { get: () => canvasHeight, configurable: true });
+
+  const linzhiBbox: Bbox = { west: 92.15, south: 26.86, east: 98.89, north: 30.67, crs: "EPSG:4326" };
+  const ring: number[][] = [];
+  for (let i = 0; i < 2195; i += 1) {
+    const theta = (2 * Math.PI * i) / 2195;
+    ring.push([
+      95.52 + 3.37 * Math.cos(theta),
+      28.765 + 1.905 * Math.sin(theta),
+    ]);
+  }
+  ring.push([ring[0][0], ring[0][1]]);
+  const linzhiPoly = { type: "Polygon", coordinates: [ring] };
+
+  let containerW = 0;
+  let containerH = 0;
+  const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    get() { return containerW; },
+    configurable: true,
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    get() { return containerH; },
+    configurable: true,
+  });
+
+  try {
+    const view = render(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={false}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+      />
+    );
+    await waitFor(() => assert.ok(globe.state.map, "hidden map must mount"));
+    await act(async () => {});
+
+    // Verify 2196-vertex Linzhi polygon was actually wired through Harness into globe-aoi!
+    const aoiSourceData = (globe.sources.get("globe-aoi") as any)?.data;
+    assert.equal(
+      aoiSourceData?.features?.[0]?.geometry?.coordinates?.[0]?.length,
+      2196,
+      "Harness must genuinely wire 2196-vertex linzhiPoly through to WorkbenchGlobeMap"
+    );
+
+    // Instrument resize & fitBounds order on the real-canvas fake map.
+    const rawResize = globe.state.map.resize.bind(globe.state.map);
+    globe.state.map.resize = () => {
+      callOrder.push(`resize:${containerW}x${containerH}`);
+      canvasWidth = containerW;
+      canvasHeight = containerH;
+      rawResize();
+      globe.emit("resize");
+    };
+    const rawFitBounds = globe.state.map.fitBounds.bind(globe.state.map);
+    globe.state.map.fitBounds = (bounds: any, opts: any) => {
+      callOrder.push(`fit:${canvasWidth}x${canvasHeight}`);
+      return rawFitBounds(bounds, opts);
+    };
+
+    // Case 1: Become visible while layout is STILL 0x0 with focusBoundsRequest nonce=42 -> MUST defer!
+    const fitsBeforeVisible = globe.state.fits.length;
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={true}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+        focusBoundsRequest={{ bbox: linzhiBbox, nonce: 42 }}
+      />
+    );
+    await act(async () => {});
+    assert.equal(globe.state.fits.length, fitsBeforeVisible, "must NOT fire fitBounds while real canvas is still 0x0");
+
+    // Case 2: Layout settles to 1200x800 and map emits resize -> deferred focusBoundsRequest executes!
+    act(() => {
+      containerW = 1200;
+      containerH = 800;
+      globe.state.map.resize();
+    });
+    await waitFor(() => {
+      assert.ok(globe.state.fits.length > fitsBeforeVisible, "deferred Linzhi fitBounds must fire after resize to 1200x800");
+    });
+    assert.deepEqual(
+      globe.state.fits.at(-1)?.bounds,
+      [[linzhiBbox.west, linzhiBbox.south], [linzhiBbox.east, linzhiBbox.north]]
+    );
+    assert.equal(globe.state.fits.at(-1)?.options?.bearing, 0, "2D fit must stay north-up");
+    assert.equal(globe.state.fits.at(-1)?.options?.pitch, 0, "2D fit must keep pitch=0");
+    assert.ok(
+      callOrder[0]?.startsWith("resize:1200x800"),
+      `resize must run before fitBounds, got: ${callOrder.join(" -> ")}`
+    );
+    assert.ok(
+      callOrder.some((entry) => entry === "fit:1200x800"),
+      `fitBounds must compute against 1200x800 canvas, got: ${callOrder.join(" -> ")}`
+    );
+
+    // Case 3: Keep currentBbox UNCHANGED (strictly testing focusBoundsRequest + child-before-parent effect order!)
+    // Transition hidden (stale 400x300) -> visible (1200x800) with a new focusBoundsRequest (nonce=99).
+    callOrder.length = 0;
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={false}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+      />
+    );
+    await act(async () => {});
+    canvasWidth = 400;
+    canvasHeight = 300;
+    containerW = 1200;
+    containerH = 800;
+    const unionFocusBbox: Bbox = { west: 91.8, south: 26.5, east: 99.1, north: 31.0, crs: "EPSG:4326" };
+    view.rerender(
+      <Harness
+        globe={globe}
+        chrome="panel"
+        declutter
+        isVisible={true}
+        currentBbox={linzhiBbox}
+        aoiGeometry={linzhiPoly}
+        focusBoundsRequest={{ bbox: unionFocusBbox, nonce: 99 }}
+      />
+    );
+    await waitFor(() => {
+      assert.deepEqual(
+        globe.state.fits.at(-1)?.bounds,
+        [[unionFocusBbox.west, unionFocusBbox.south], [unionFocusBbox.east, unionFocusBbox.north]]
+      );
+    });
+    assert.equal(callOrder[0], "resize:1200x800", `expected synchronous resize before fitBounds, got: ${callOrder.join(" -> ")}`);
+    assert.equal(callOrder[1], "fit:1200x800", `expected fitBounds on resized 1200x800 canvas, got: ${callOrder.join(" -> ")}`);
+
+    // Case 4: After manual pan/zoom/resize, camera must NEVER drag back to the synced AOI.
+    const fitsAfterSync = globe.state.fits.length;
+    act(() => {
+      globe.state.center = { lng: 105.0, lat: 35.0 };
+      globe.state.zoom = 5;
+      globe.emit("moveend");
+      globe.emit("resize");
+    });
+    await act(async () => {});
+    assert.equal(globe.state.fits.length, fitsAfterSync, "manual pan/zoom/resize must NOT trigger drag-back fitBounds");
+  } finally {
+    if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+    if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+  }
 });
