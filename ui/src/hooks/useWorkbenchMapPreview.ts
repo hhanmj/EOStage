@@ -31,6 +31,7 @@ import {
   bhoonidhiThumbnailAsset,
   isBhoonidhiSsarCatalogProduct,
 } from "../lib/bhoonidhiSsarCatalog";
+import { isNonGeoreferencedChartPreview } from "../lib/asfFullSceneTask";
 import { isSafeQuicklookOverlayBbox } from "../lib/spatial/globeLayers";
 import { emitTopToast } from "../components/ui/TopCenterToast";
 
@@ -78,6 +79,10 @@ export function canSceneShowMapPreview(
 ): boolean {
   if (!scene) return false;
   if (scene.scene_id.startsWith("gee-composite::") || scene.scene_id.startsWith("gee-scene::")) {
+    return false;
+  }
+  // SWOT L2 browse PNGs are opaque Matplotlib charts, not georeferenced map overlays.
+  if (isNonGeoreferencedChartPreview(scene)) {
     return false;
   }
   const bbox =
@@ -292,7 +297,11 @@ export function useWorkbenchMapPreview({
   const togglePinPreviewScene = useCallback(
     (scene: SceneRow) => {
       const id = scene.scene_id;
-      if (id.startsWith("gee-composite::") || id.startsWith("gee-scene::")) {
+      if (
+        id.startsWith("gee-composite::") ||
+        id.startsWith("gee-scene::") ||
+        isNonGeoreferencedChartPreview(scene)
+      ) {
         return;
       }
       setPinnedPreviewIds((prev) => {
@@ -379,7 +388,7 @@ export function useWorkbenchMapPreview({
   );
 
   const directSceneThumbnailUrl = useMemo(() => {
-    if (!selectedSceneObj) return null;
+    if (!selectedSceneObj || isNonGeoreferencedChartPreview(selectedSceneObj)) return null;
     return directPreviewImageUrlFor(selectedSceneObj);
   }, [selectedSceneObj]);
 
@@ -435,7 +444,7 @@ export function useWorkbenchMapPreview({
     const capturedBatchId = effectiveBatchId;
     for (const pinnedId of pinnedPreviewIds) {
       const sc = findSceneById(pinnedId);
-      if (!sc) continue;
+      if (!sc || isNonGeoreferencedChartPreview(sc)) continue;
       if (sc.scene_id.startsWith("gee-composite::") || sc.scene_id.startsWith("gee-scene::")) {
         continue;
       }
@@ -558,7 +567,7 @@ export function useWorkbenchMapPreview({
     const entries: PinnedMapPreviewEntry[] = [];
     for (const pinnedId of pinnedPreviewIds) {
       const sc = findSceneById(pinnedId);
-      if (!sc) continue;
+      if (!sc || isNonGeoreferencedChartPreview(sc)) continue;
       const bbox: Bbox | null =
         sc.footprint_bbox ??
         sc.sar_product?.footprint_bbox ??
@@ -589,6 +598,7 @@ export function useWorkbenchMapPreview({
     setResolvedSceneAssetUrl(null);
     if (explicitToggleMode) return;
     if (!selectedSceneObj || availablePreviewTileLayer) return;
+    if (isNonGeoreferencedChartPreview(selectedSceneObj)) return;
     if (selectedSceneObj.sar_product && isSentinel2L2aCatalogProduct(selectedSceneObj.sar_product) && effectiveBatchId) {
       return;
     }
@@ -656,10 +666,12 @@ export function useWorkbenchMapPreview({
 
   const latestPinned = pinnedPreviews.length > 0 ? pinnedPreviews[pinnedPreviews.length - 1] : null;
   const hasMapPreviewAvailable = explicitToggleMode
-    ? pinnedPreviewIds.size > 0
+    ? pinnedPreviews.length > 0
     : Boolean(
         availablePreviewTileLayer ||
-          (selectedScenePreviewUrl && isSafeQuicklookOverlayBbox(selectedScenePreviewBbox)),
+          (selectedScenePreviewUrl &&
+            !isNonGeoreferencedChartPreview(selectedSceneObj) &&
+            isSafeQuicklookOverlayBbox(selectedScenePreviewBbox)),
       );
   const activePreviewTileLayer = explicitToggleMode
     ? (mapPreviewEnabled ? (latestPinned?.tileLayer ?? null) : null)

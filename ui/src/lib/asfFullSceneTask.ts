@@ -121,7 +121,7 @@ function footprintSpanDegrees(
   return geojsonSpanDegrees(scene.footprint_geojson);
 }
 
-function isSwotPassVectorProduct(
+export function isSwotPassVectorProduct(
   scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata"> | null | undefined,
 ): boolean {
   if (!isSwotSceneRow(scene)) return false;
@@ -135,6 +135,58 @@ function isSwotPassVectorProduct(
     subproduct === "riversp" ||
     /^SWOT_L2_HR_(?:LakeSP|RiverSP)_/i.test(fileName)
   );
+}
+
+export function isSwotRasterProduct(
+  scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata"> | null | undefined,
+): boolean {
+  if (!isSwotSceneRow(scene)) return false;
+  if (isSwotPassVectorProduct(scene)) return false;
+  const metadata = (scene!.native_metadata ?? {}) as Record<string, unknown>;
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  const subproduct = text(metadata.subproduct).toLowerCase();
+  const fileName = text(scene!.file_name) || text(metadata.file_name) || text(scene!.scene_id);
+  return (
+    subproduct === "raster" ||
+    /^SWOT_L2_HR_Raster_/i.test(fileName) ||
+    text(metadata.resolution).length > 0
+  );
+}
+
+/**
+ * NASA PO.DAAC SWOT L2 browse PNGs are opaque white-background Matplotlib
+ * elevation charts (not georeferenced raster quicklooks). They must NEVER be
+ * draped onto MapLibre as an image overlay and instead open in a Lightbox modal.
+ */
+export function isNonGeoreferencedChartPreview(
+  scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata"> | null | undefined,
+): boolean {
+  return isSwotSceneRow(scene);
+}
+
+export type SwotScaleKind = "tile_128km" | "continental_pass_vector";
+
+export function swotScaleKind(
+  scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata"> | null | undefined,
+): SwotScaleKind | null {
+  if (isSwotPassVectorProduct(scene)) return "continental_pass_vector";
+  if (isSwotRasterProduct(scene)) return "tile_128km";
+  return null;
+}
+
+/**
+ * Returns true when a SWOT footprint spans >6° in latitude or longitude or
+ * belongs to a LakeSP/RiverSP continental-pass vector product. Used to render
+ * subtle dashed outlines and prevent jarring zoom-outs over an active AOI.
+ */
+export function isContinentalPassSpan(
+  scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata" | "footprint_bbox" | "footprint_geojson"> | null | undefined,
+): boolean {
+  if (!scene) return false;
+  if (isSwotPassVectorProduct(scene)) return true;
+  if (isContinentalPassSwotFootprint(scene)) return true;
+  const span = footprintSpanDegrees(scene);
+  return Boolean(span && (span.latSpan > 6 || span.lonSpan > 6));
 }
 
 /**

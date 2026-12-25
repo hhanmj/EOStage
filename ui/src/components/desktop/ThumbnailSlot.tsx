@@ -1,8 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ImageOff } from "lucide-react";
+import { ImageOff, Waypoints } from "lucide-react";
 import type { SceneRow } from "@/lib/bridge";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import {
+  isNonGeoreferencedChartPreview,
+  isSwotPassVectorProduct,
+  isSwotSceneRow,
+} from "@/lib/asfFullSceneTask";
 import {
   thumbnailUrlFor,
   isAllowedByCsp,
@@ -23,6 +28,7 @@ export interface ThumbnailSlotProps {
   scene?: Partial<SceneRow> | null;
   batchId?: string | null;
   className?: string;
+  onClickChartPreview?: () => void;
 }
 
 /**
@@ -38,6 +44,7 @@ export function ThumbnailSlot({
   scene,
   batchId,
   className = "",
+  onClickChartPreview,
 }: ThumbnailSlotProps) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -177,19 +184,47 @@ export function ThumbnailSlot({
   }, [url, isAllowed, isProxyable, hasScene, opticalKey, opticalPlan?.kind, batchId]);
 
   const displayUrl = url && isAllowed ? url : (proxiedUrl || opticalUrl);
+  const isChartScene = isNonGeoreferencedChartPreview(scene as SceneRow | null | undefined);
+  const isSwotVectorNoBrowse =
+    !url &&
+    (isSwotPassVectorProduct(scene as SceneRow | null | undefined) ||
+      isSwotSceneRow(scene as SceneRow | null | undefined));
   if (state === "loaded" && displayUrl) {
-    return (
+    const imgEl = (
       <img
         src={displayUrl}
         alt={t("mapWorkbench.thumbnail.quicklook")}
         loading="lazy"
         className={cn(
           "w-12 h-12 rounded-sp-sm shrink-0 select-none ring-1 ring-sp-line object-contain",
-          opticalPlan ? "bg-sp-surface-muted/40" : "bg-neutral-950/90",
+          isChartScene
+            ? "bg-white"
+            : opticalPlan
+              ? "bg-sp-surface-muted/40"
+              : "bg-neutral-950/90",
+          onClickChartPreview ? "cursor-pointer hover:ring-sp-accent transition-colors" : "",
           className
         )}
       />
     );
+    if (onClickChartPreview) {
+      return (
+        <button
+          type="button"
+          data-testid="row-thumbnail-chart-btn"
+          title={t("mapWorkbench.thumbnail.swotChartClickToInspect")}
+          aria-label={t("mapWorkbench.thumbnail.swotChartClickToInspect")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickChartPreview();
+          }}
+          className="rounded-sp-sm p-0 border-0 bg-transparent shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent cursor-pointer"
+        >
+          {imgEl}
+        </button>
+      );
+    }
+    return imgEl;
   }
 
   if (state === "pending") {
@@ -222,14 +257,17 @@ export function ThumbnailSlot({
   }
 
   const reason = placeholderReason(scene);
-  const placeholderTitle = opticalPlan?.kind === "unavailable"
-    ? opticalPlan.title
-    : reason === "blocked"
-      ? t("mapWorkbench.thumbnail.blocked")
-      : t("mapWorkbench.thumbnail.missing");
+  const placeholderTitle = isSwotVectorNoBrowse
+    ? t("mapWorkbench.thumbnail.swotVectorNoPreview")
+    : opticalPlan?.kind === "unavailable"
+      ? opticalPlan.title
+      : reason === "blocked"
+        ? t("mapWorkbench.thumbnail.blocked")
+        : t("mapWorkbench.thumbnail.missing");
 
   return (
     <div
+      data-testid={isSwotVectorNoBrowse ? "thumbnail-swot-vector-placeholder" : undefined}
       className={cn(
         "w-12 h-12 rounded-sp-sm ring-1 ring-sp-line bg-sp-card flex items-center justify-center text-xs font-semibold text-sp-text-muted select-none shrink-0",
         className
@@ -237,7 +275,11 @@ export function ThumbnailSlot({
       title={placeholderTitle}
       aria-label={placeholderTitle}
     >
-      <ImageOff className="h-4 w-4 text-sp-text-muted/70" aria-hidden="true" />
+      {isSwotVectorNoBrowse ? (
+        <Waypoints className="h-4 w-4 text-sp-accent/80" aria-hidden="true" />
+      ) : (
+        <ImageOff className="h-4 w-4 text-sp-text-muted/70" aria-hidden="true" />
+      )}
     </div>
   );
 }

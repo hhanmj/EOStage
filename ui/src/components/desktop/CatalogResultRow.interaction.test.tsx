@@ -706,3 +706,90 @@ test("Fix 2: single-click highlights scene without zooming while double-click fo
   assert.equal(focusedScenes.length, 1);
   assert.equal(focusedScenes[0].scene_id, scene.scene_id);
 });
+
+test("SWOT Raster opens non-georeferenced chart lightbox and hides map pin toggle; LakeSP shows vector scale badge and no-preview placeholder", () => {
+  cleanup();
+  const swotRasterScene: SceneRow = {
+    scene_id: "SWOT_L2_HR_Raster_100m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01",
+    file_name: "SWOT_L2_HR_Raster_100m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01.nc",
+    platform: "SWOT",
+    dataset: "science.swot.l2-hr.hydrology.v1",
+    product_type: "Raster 100m",
+    acquisition_datetime: "2026-12-17T08:53:43Z",
+    file_size_remote: 44459622,
+    thumbnail_url: "https://archive.swot.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-public/SWOT_L2_HR_Raster_100m_D/browse.png",
+    footprint_bbox: { west: 102.38, south: 22.77, east: 103.83, north: 24.1, crs: "EPSG:4326" },
+    native_metadata: {
+      subproduct: "Raster",
+      resolution: "100m",
+      cycle: 60,
+      pass: 396,
+      geometry_source: "gpolygon",
+      browse_url: "https://archive.swot.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-public/SWOT_L2_HR_Raster_100m_D/browse.png",
+      thumbnail_url: "https://archive.swot.podaac.earthdata.nasa.gov/podaac-swot-ops-cumulus-public/SWOT_L2_HR_Raster_100m_D/browse.png",
+    },
+  } as SceneRow;
+
+  const pinnedCalls: SceneRow[] = [];
+  const rasterView = render(
+    <CatalogResultRow
+      scene={swotRasterScene}
+      family="thematic"
+      onTogglePinPreview={(sc) => pinnedCalls.push(sc)}
+    />,
+  );
+
+  // Never renders the MapLibre pin preview button for SWOT Raster charts.
+  assert.equal(rasterView.queryByTestId("row-preview-toggle"), null);
+  assert.equal(rasterView.getByTestId("row-swot-scale-badge").textContent, "128km 瓦片");
+
+  // Opens clean Lightbox Modal with chart disclaimer and closes on Escape.
+  const chartBtn = rasterView.getByTestId("row-swot-chart-preview");
+  fireEvent.click(chartBtn);
+  const modal = rasterView.getByTestId("swot-chart-lightbox-modal");
+  assert.ok(modal !== null);
+  assert.ok(
+    (rasterView.getByTestId("swot-chart-lightbox-subtitle").textContent ?? "").includes("非地理配准图表"),
+  );
+  assert.equal(pinnedCalls.length, 0);
+  fireEvent.keyDown(window, { key: "Escape" });
+  assert.equal(rasterView.queryByTestId("swot-chart-lightbox-modal"), null);
+
+  // Backdrop click also closes the modal cleanly.
+  fireEvent.click(chartBtn);
+  assert.ok(rasterView.getByTestId("swot-chart-lightbox-modal") !== null);
+  fireEvent.click(rasterView.getByTestId("swot-chart-lightbox-modal"));
+  assert.equal(rasterView.queryByTestId("swot-chart-lightbox-modal"), null);
+
+  cleanup();
+
+  // SWOT LakeSP vector pass row: continental scale badge + vector no-preview icon + zero preview buttons.
+  const swotLakeSpScene: SceneRow = {
+    scene_id: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01",
+    file_name: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01.zip",
+    platform: "SWOT",
+    dataset: "science.swot.l2-hr.hydrology.v1",
+    product_type: "LakeSP (Obs)",
+    acquisition_datetime: "2026-12-17T08:50:00Z",
+    file_size_remote: 10590617,
+    footprint_bbox: { west: 98.0, south: 1.0, east: 112.0, north: 48.0, crs: "EPSG:4326" },
+    native_metadata: {
+      subproduct: "LakeSP",
+      is_continental_pass: true,
+      geometry_source: "bounding_rectangle",
+    },
+  } as SceneRow;
+
+  const lakeView = render(
+    <CatalogResultRow
+      scene={swotLakeSpScene}
+      family="thematic"
+      onTogglePinPreview={(sc) => pinnedCalls.push(sc)}
+    />,
+  );
+  assert.equal(lakeView.queryByTestId("row-preview-toggle"), null);
+  assert.equal(lakeView.queryByTestId("row-swot-chart-preview"), null);
+  assert.equal(lakeView.getByTestId("row-swot-scale-badge").textContent, "洲级过境条带（矢量）");
+  const placeholder = lakeView.getByTestId("thumbnail-swot-vector-placeholder");
+  assert.ok(placeholder.getAttribute("title")?.includes("矢量水文包"));
+});
