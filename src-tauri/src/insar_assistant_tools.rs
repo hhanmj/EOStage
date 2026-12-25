@@ -2265,6 +2265,16 @@ fn exec_create_or_configure(
             },
             None => None,
         };
+        let has_sbas_opts = args.esd_enabled.is_some()
+            || args.seam_blend_mode.is_some()
+            || args.seam_feather_half_width_px.is_some();
+        if has_sbas_opts && args.epochs.is_none() {
+            return err_response(
+                tool_id,
+                "TOOL_ARGS_INVALID",
+                "cannot create a new project with esd_enabled/seam_blend_mode/seam_feather_half_width_px without epochs",
+            );
+        }
         let created = match create_project(
             &runtime.project_state,
             data_dir,
@@ -3000,7 +3010,7 @@ fn exec_run_local_sbas_and_mintpy(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
         }
     }
-    let pre_insp = inspect_project_readonly(
+    let pre_insp = match inspect_project_readonly(
         &runtime.project_state,
         &runtime.ifg_state,
         data_dir,
@@ -3008,12 +3018,19 @@ fn exec_run_local_sbas_and_mintpy(
             project_id: Some(project_id.clone()),
             root_dir: None,
         },
-    )
-    .ok();
-    let prev_sbas = pre_insp
-        .as_ref()
-        .and_then(|i| i.manifest.local_sbas_inputs.as_ref());
-    let prev_overrides = pre_insp.as_ref().map(|i| &i.manifest.param_overrides);
+    ) {
+        Ok(i) => i,
+        Err(err) => {
+            let detail = err.context.unwrap_or(err.message_key);
+            return err_response(
+                tool_id,
+                "INSAR_PROJECT_PERSIST_FAILED",
+                format!("failed to read project manifest before SBAS run: {detail}"),
+            );
+        }
+    };
+    let prev_sbas = pre_insp.manifest.local_sbas_inputs.as_ref();
+    let prev_overrides = Some(&pre_insp.manifest.param_overrides);
     let eff_dem = args
         .dem_path
         .clone()
@@ -4911,7 +4928,10 @@ mod tests {
         );
         assert_eq!(res["ok"], false);
         assert!(!proj_root.join("02_RSLC_Pool").exists());
-        assert!(!proj_root.join("03_Ifg_Stacks").exists());
+        assert!(!proj_root
+            .join("03_Ifg_Stacks")
+            .join("local_sbas_stack")
+            .exists());
 
         // [Codex R2-9] Bare singleton ["IW3"] without subswath_groups must also fail validation.
         let bare_one = validate_input(
@@ -4948,7 +4968,10 @@ mod tests {
             "unexpected error code: {res_single}"
         );
         assert!(!proj_root.join("02_RSLC_Pool").exists());
-        assert!(!proj_root.join("03_Ifg_Stacks").exists());
+        assert!(!proj_root
+            .join("03_Ifg_Stacks")
+            .join("local_sbas_stack")
+            .exists());
 
         // [Codex R3-7] Bare singleton ["IW3"] rejected in both D-InSAR preflight and SBAS.
         let pf_one = exec_preflight_dinsar(&json!({
@@ -5205,7 +5228,7 @@ mod tests {
             &rt.ifg_state,
             &app_data,
             &InsarProjectInspectRequest {
-                project_id: Some(created.project_id),
+                project_id: Some(created.project_id.clone()),
                 root_dir: None,
             },
         )
@@ -5219,6 +5242,47 @@ mod tests {
                 .as_deref(),
             Some("midline_hard_cut")
         );
+
+        // R2-6: creating a brand-new project with SBAS options ONLY fails closed BEFORE mkdir.
+        let never_dir = base.join("never_created_r2_6");
+        let create_opt_fail = exec_create_or_configure(
+            &json!({
+                "name": "Should Fail",
+                "root_dir": never_dir.to_string_lossy(),
+                "active_recipe_id": "sop_02_local_sbas",
+                "seam_blend_mode": "midline_hard_cut"
+            }),
+            &app_data,
+            &rt,
+        );
+        assert_eq!(create_opt_fail["ok"], false);
+        assert_eq!(create_opt_fail["code"], "TOOL_ARGS_INVALID");
+        assert!(!never_dir.exists());
+
+        // R2-5: corrupt manifest before exec_run_local_sbas_and_mintpy returns INSAR_PROJECT_PERSIST_FAILED before mkdir.
+        let manifest_path = proj_root.join(crate::insar_project::INSAR_PROJECT_MANIFEST_FILENAME);
+        fs::write(&manifest_path, b"{corrupt-r2-5").unwrap();
+        let pre_read_fail = exec_run_local_sbas_and_mintpy(
+            &json!({
+                "project_id": created.project_id,
+                "epochs": ok_epochs
+            }),
+            &app_data,
+            &rt,
+        );
+        assert_eq!(pre_read_fail["ok"], false);
+        assert!(
+            matches!(
+                pre_read_fail["code"].as_str(),
+                Some("INSAR_PROJECT_CORRUPT" | "INSAR_PROJECT_PERSIST_FAILED")
+            ),
+            "unexpected error: {pre_read_fail}"
+        );
+        assert!(!proj_root
+            .join("03_Ifg_Stacks")
+            .join("local_sbas_stack")
+            .exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

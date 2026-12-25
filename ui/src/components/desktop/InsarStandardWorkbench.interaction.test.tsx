@@ -5109,3 +5109,184 @@ test("Round-1 Live QA #1: clicking insar-viewport-push-to-map-btn on SOP-02 Mint
     setInsarMintpyTestAdapterForTests(null);
   }
 });
+
+test("Round-2 SOP-02: blank row retained on DEM save/refresh (R2-3), external reorder cancels picker (R2-4), and ESD_LOW_CONFIDENCE_SKIPPED localized (R2-9)", async () => {
+  setCurrentLocale("en");
+  const { registerTestDesktopShellBridge, clearTestDesktopShellBridge } = await import(
+    "@/lib/desktopShellBridge"
+  );
+  const win = window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> };
+  const prevTauri = win.__TAURI_INTERNALS__;
+  const resolvers: Array<(val: string | null) => void> = [];
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => {
+      if (cmd !== "plugin:dialog|open") return null;
+      return new Promise<string | null>((resolve) => {
+        resolvers.push(resolve);
+      });
+    },
+  };
+  registerTestDesktopShellBridge({ kind: "tauri" } as Parameters<
+    typeof registerTestDesktopShellBridge
+  >[0]);
+
+  try {
+    const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+    const poolNode = sop02.nodes.find((n) => n.node_id === "l1_rslc_pool")!;
+    const stackNode = sop02.nodes.find((n) => n.node_id === "l2_local_ifg_stack")!;
+    const initial: LocalSbasStackInputs = {
+      epochs: [
+        { date: "20201011", tiff_path: "/d/e1.tiff", xml_path: "/d/e1.xml", eof_path: null },
+        { date: "20201104", tiff_path: "/d/e2.tiff", xml_path: "/d/e2.xml", eof_path: null },
+      ],
+      dem_path: "/d/dem1.tif",
+    };
+
+    // (R2-3) Add blank epoch -> save DEM -> same-project refresh retains blank epoch.
+    const view = render(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r2_3",
+        recipe: sop02,
+        node: poolNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+        onUpdateLocalSbasInputs: async () => true,
+        localSbasInputs: initial,
+      }),
+    );
+    fireEvent.click(view.getByTestId("insar-sbas-add-epoch-btn"));
+    assert.ok(view.getByTestId("insar-sbas-epoch-2"));
+    fireEvent.change(view.getByTestId("insar-sbas-dem-input"), {
+      target: { value: "/d/dem2.tif" },
+    });
+    fireEvent.blur(view.getByTestId("insar-sbas-dem-input"));
+    await Promise.resolve();
+    await Promise.resolve();
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r2_3",
+        recipe: sop02,
+        node: poolNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+        onUpdateLocalSbasInputs: async () => true,
+        localSbasInputs: { ...initial, dem_path: "/d/dem2.tif" },
+      }),
+    );
+    assert.ok(
+      view.getByTestId("insar-sbas-epoch-2"),
+      "R2-3: unsaved blank epoch row must survive DEM save and same-project refresh",
+    );
+
+    // (R2-4) Clean project -> open picker on epoch 0 -> external refresh reorders epochs -> picker discarded.
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r2_4",
+        recipe: sop02,
+        node: poolNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+        onUpdateLocalSbasInputs: async () => true,
+        localSbasInputs: initial,
+      }),
+    );
+    const epoch0Row = view.getByTestId("insar-sbas-epoch-0");
+    const browseBtns = Array.from(epoch0Row.querySelectorAll("button")).filter((b) =>
+      /Browse|浏览|参照/i.test(b.textContent ?? ""),
+    );
+    assert.ok(browseBtns.length >= 1, "expected browse button on epoch 0");
+    fireEvent.click(browseBtns[0]);
+    await waitFor(() => assert.equal(resolvers.length, 1));
+    // External refresh swaps epoch order before picker resolves!
+    const reordered: LocalSbasStackInputs = {
+      epochs: [initial.epochs[1], initial.epochs[0]],
+      dem_path: "/d/dem1.tif",
+    };
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r2_4",
+        recipe: sop02,
+        node: poolNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+        onUpdateLocalSbasInputs: async () => true,
+        localSbasInputs: reordered,
+      }),
+    );
+    resolvers[0]("/d/STALE_PRE_REORDER.tiff");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+      (view.getByTestId("insar-sbas-epoch-0-tiff_path") as HTMLInputElement).value,
+      "/d/e2.tiff",
+      "R2-4: external same-project refresh must discard in-flight pre-refresh picker",
+    );
+
+    // (R2-9) ESD_LOW_CONFIDENCE_SKIPPED is localized cleanly in QC warning pills.
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r2_9",
+        recipe: sop02,
+        node: stackNode,
+        activeL2Engine: "rust_local",
+        qcReport: {
+          node_id: "l2_local_ifg_stack",
+          layer: "L2",
+          status: "warn",
+          stale_due_to_override: false,
+          metrics: {},
+          warnings: ["20201011_20201104: ESD_LOW_CONFIDENCE_SKIPPED"],
+          evidence_paths: [],
+        },
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+      }),
+    );
+    fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
+    await waitFor(() => {
+      const txt = view.container.textContent ?? "";
+      assert.ok(txt.includes("ESD skipped safely due to low overlap confidence"), txt);
+      assert.ok(!txt.includes("ESD_LOW_CONFIDENCE_SKIPPED"), "raw ESD warning code must not leak");
+    });
+  } finally {
+    clearTestDesktopShellBridge();
+    if (prevTauri === undefined) {
+      delete win.__TAURI_INTERNALS__;
+    } else {
+      win.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});

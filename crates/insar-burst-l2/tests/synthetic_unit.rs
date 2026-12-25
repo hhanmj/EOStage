@@ -4354,6 +4354,101 @@ fn sbas_multi_subswath_e2e_run_resume_and_nested_eof_parity() {
     assert_eq!(rep2.resumed_pairs, 1);
     assert!(rep2.pairs[0].subswath_merge_qc.is_some());
 
+    // R2-1: Permuted subswath order (IW2 with None listed BEFORE IW3 with Some(eof)) must
+    // pre-converge epoch EOF so ZERO fallback warnings are emitted for IW2.
+    let perm_plan = preflight_local_sbas_stack(&req).expect("permuted EOF preflight");
+    assert!(
+        !perm_plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("no .EOF supplied")),
+        "unexpected annotation-orbit fallback warning: {:?}",
+        perm_plan.warnings
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sbas_preflight_rejects_disjoint_non_anchor_pair_between_non_reference_epochs() {
+    // R2-2: 3 epochs A, B, C. Anchor subswath IW2 overlaps across all 3 epochs.
+    // Non-anchor subswath IW3: A spans [91.0..92.0], B spans [91.0..91.4], C spans [91.6..92.0].
+    // B and C both overlap A (so reference checks pass), yet B and C are disjoint in IW3!
+    let base = make_temp_dir("sbas_r2_2_disjoint_bc");
+    let mk_geo = |name: &str, sw: &str, iso: &str, lon0: f64, lon1: f64| {
+        let d = base.join(name);
+        fs::create_dir_all(&d).unwrap();
+        let (t, x) = write_synthetic_burst_files(&d, "S1A", sw, "VV", iso, 32, 64, 9);
+        let xml = fs::read_to_string(&x).unwrap();
+        let patched = xml
+            .replace(
+                "<longitude>91.2</longitude>",
+                &format!("<longitude>{lon0}</longitude>"),
+            )
+            .replace(
+                "<longitude>92.0</longitude>",
+                &format!("<longitude>{lon1}</longitude>"),
+            );
+        fs::write(&x, patched).unwrap();
+        (t, x)
+    };
+    let (a2t, a2x) = mk_geo("a_iw2", "IW2", "2026-10-07T11:50:24.000000", 91.0, 92.0);
+    let (a3t, a3x) = mk_geo("a_iw3", "IW3", "2026-10-07T11:50:26.000000", 91.0, 92.0);
+    let (b2t, b2x) = mk_geo("b_iw2", "IW2", "2026-10-19T11:50:24.000000", 91.0, 92.0);
+    let (b3t, b3x) = mk_geo("b_iw3", "IW3", "2026-10-19T11:50:26.000000", 91.0, 91.4);
+    let (c2t, c2x) = mk_geo("c_iw2", "IW2", "2026-10-31T11:50:24.000000", 91.0, 92.0);
+    let (c3t, c3x) = mk_geo("c_iw3", "IW3", "2026-10-31T11:50:26.000000", 91.6, 92.0);
+    let mk_ep = |t2: PathBuf, x2: PathBuf, t3: PathBuf, x3: PathBuf| LocalEpochBurstInput {
+        date: None,
+        tiff_path: PathBuf::new(),
+        xml_path: PathBuf::new(),
+        eof_path: None,
+        burst_selector: None,
+        subswaths: vec![
+            LocalSubswathBursts {
+                subswath: "IW2".to_owned(),
+                bursts: vec![LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: t2,
+                    xml_path: x2,
+                    eof_path: None,
+                    burst_selector: None,
+                    subswaths: Vec::new(),
+                }],
+            },
+            LocalSubswathBursts {
+                subswath: "IW3".to_owned(),
+                bursts: vec![LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: t3,
+                    xml_path: x3,
+                    eof_path: None,
+                    burst_selector: None,
+                    subswaths: Vec::new(),
+                }],
+            },
+        ],
+    };
+    let req = LocalSbasStackRequest {
+        epochs: vec![
+            mk_ep(a2t, a2x, a3t, a3x),
+            mk_ep(b2t, b2x, b3t, b3x),
+            mk_ep(c2t, c2x, c3t, c3x),
+        ],
+        dem_path: None,
+        output_dir: base.join("never_created"),
+        network: LocalStackNetworkConfig {
+            k_nearest: 2, // Selects A-B, A-C, AND B-C!
+            max_temporal_baseline_days: 60.0,
+            ..LocalStackNetworkConfig::default()
+        },
+    };
+    let err = preflight_local_sbas_stack(&req).unwrap_err();
+    assert!(
+        err.to_string().contains("no geographic overlap") && err.to_string().contains("IW3"),
+        "expected pairwise IW3 disjoint error, got: {err}"
+    );
+    assert!(!base.join("never_created").exists());
     let _ = fs::remove_dir_all(&base);
 }
 

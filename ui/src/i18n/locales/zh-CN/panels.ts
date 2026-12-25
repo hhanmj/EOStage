@@ -1779,5 +1779,6 @@ layerManagerGeodataMosaic: "瓦片拼接成果",
     sbasWarningPostMergeRmseHigh: "SBAS 栈拼接后重缠绕相位 RMSE 偏高（>0.35 rad）",
     qcMetricCompletedPairs: "已完成干涉对",
     qcMetricResumedPairs: "复用缓存对",
+    burstWarningEsdLowConfSkipped: "ESD 置信度偏低，已安全跳过精配准",
   },
 } as const;

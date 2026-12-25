@@ -1325,6 +1325,25 @@ fn validate_optional_path_str(
     Ok(Some(val))
 }
 
+fn validate_optional_strict_path_str(
+    label: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>, ShellError> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    if raw_str.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_INPUT",
+            &format!("{label} contains invalid control characters."),
+        ));
+    }
+    if raw_str.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(validate_nested_subswath_path_str(label, raw_str)?))
+}
+
 fn validate_nested_subswath_path_str(label: &str, raw: &str) -> Result<String, ShellError> {
     if raw.chars().any(char::is_control) {
         return Err(shell_err(
@@ -4071,15 +4090,10 @@ pub fn update_project_recipe(
                     }
                     let mut validated_epochs = Vec::with_capacity(inp.epochs.len());
                     for (idx, ep) in inp.epochs.iter().enumerate() {
-                        let eof = match ep.eof_path.as_deref() {
-                            Some(raw) if !raw.trim().is_empty() => {
-                                Some(validate_nested_subswath_path_str(
-                                    &format!("local_sbas_inputs.epochs[{idx}].eof_path"),
-                                    raw,
-                                )?)
-                            }
-                            _ => None,
-                        };
+                        let eof = validate_optional_strict_path_str(
+                            &format!("local_sbas_inputs.epochs[{idx}].eof_path"),
+                            ep.eof_path.as_deref(),
+                        )?;
                         let date = ep
                             .date
                             .as_deref()
@@ -4142,17 +4156,12 @@ pub fn update_project_recipe(
                                         ),
                                         &b.xml_path,
                                     )?;
-                                    let beof = match b.eof_path.as_deref() {
-                                        Some(raw) if !raw.trim().is_empty() => Some(
-                                            validate_nested_subswath_path_str(
-                                                &format!(
-                                                    "local_sbas_inputs.epochs[{idx}].subswaths[{sidx}].bursts[{bidx}].eof_path"
-                                                ),
-                                                raw,
-                                            )?,
+                                    let beof = validate_optional_strict_path_str(
+                                        &format!(
+                                            "local_sbas_inputs.epochs[{idx}].subswaths[{sidx}].bursts[{bidx}].eof_path"
                                         ),
-                                        _ => None,
-                                    };
+                                        b.eof_path.as_deref(),
+                                    )?;
                                     val_bursts.push(LocalSbasSubswathBurst {
                                         tiff_path: bt,
                                         xml_path: bx,
@@ -4165,22 +4174,16 @@ pub fn update_project_recipe(
                                 });
                             }
                             val_sw.sort_by(|a, b| a.subswath.cmp(&b.subswath));
-                            let tiff = if ep.tiff_path.trim().is_empty() {
-                                String::new()
-                            } else {
-                                validate_nested_subswath_path_str(
-                                    &format!("local_sbas_inputs.epochs[{idx}].tiff_path"),
-                                    &ep.tiff_path,
-                                )?
-                            };
-                            let xml = if ep.xml_path.trim().is_empty() {
-                                String::new()
-                            } else {
-                                validate_nested_subswath_path_str(
-                                    &format!("local_sbas_inputs.epochs[{idx}].xml_path"),
-                                    &ep.xml_path,
-                                )?
-                            };
+                            let tiff = validate_optional_strict_path_str(
+                                &format!("local_sbas_inputs.epochs[{idx}].tiff_path"),
+                                Some(&ep.tiff_path),
+                            )?
+                            .unwrap_or_default();
+                            let xml = validate_optional_strict_path_str(
+                                &format!("local_sbas_inputs.epochs[{idx}].xml_path"),
+                                Some(&ep.xml_path),
+                            )?
+                            .unwrap_or_default();
                             validated_epochs.push(LocalSbasEpochInput {
                                 date,
                                 tiff_path: tiff,
@@ -4189,22 +4192,16 @@ pub fn update_project_recipe(
                                 subswaths: val_sw,
                             });
                         } else {
-                            let tiff = if ep.tiff_path.trim().is_empty() {
-                                String::new()
-                            } else {
-                                validate_nested_subswath_path_str(
-                                    &format!("local_sbas_inputs.epochs[{idx}].tiff_path"),
-                                    &ep.tiff_path,
-                                )?
-                            };
-                            let xml = if ep.xml_path.trim().is_empty() {
-                                String::new()
-                            } else {
-                                validate_nested_subswath_path_str(
-                                    &format!("local_sbas_inputs.epochs[{idx}].xml_path"),
-                                    &ep.xml_path,
-                                )?
-                            };
+                            let tiff = validate_optional_strict_path_str(
+                                &format!("local_sbas_inputs.epochs[{idx}].tiff_path"),
+                                Some(&ep.tiff_path),
+                            )?
+                            .unwrap_or_default();
+                            let xml = validate_optional_strict_path_str(
+                                &format!("local_sbas_inputs.epochs[{idx}].xml_path"),
+                                Some(&ep.xml_path),
+                            )?
+                            .unwrap_or_default();
                             if tiff.is_empty() || xml.is_empty() {
                                 return Err(shell_err(
                                     "INSAR_PROJECT_INVALID_PARAM",
@@ -4223,12 +4220,10 @@ pub fn update_project_recipe(
                             });
                         }
                     }
-                    let dem_path = match inp.dem_path.as_deref() {
-                        Some(raw) if !raw.trim().is_empty() => Some(
-                            validate_nested_subswath_path_str("local_sbas_inputs.dem_path", raw)?,
-                        ),
-                        _ => None,
-                    };
+                    let dem_path = validate_optional_strict_path_str(
+                        "local_sbas_inputs.dem_path",
+                        inp.dem_path.as_deref(),
+                    )?;
                     canonical_sbas_merge_config(
                         inp.seam_blend_mode.as_deref(),
                         inp.seam_feather_half_width_px,
@@ -7422,8 +7417,19 @@ mod tests {
                 .stale_due_to_override
         );
 
-        // Restore XML, verify exact geocode_resolution_deg sensitivity (0.00036 vs 0.0003605 -> stale).
+        // R2-8: Refresh file revision in fixture signature so ONLY geocode_resolution_deg
+        // (0.00036 vs 0.0003605) triggers staleness below!
         fs::write(&e1_iw3_x, b"v1").unwrap();
+        let mut refreshed_sig = sig.clone();
+        refreshed_sig.subswath_file_revisions.insert(
+            e1_iw3_x.to_string_lossy().into_owned(),
+            file_revision_token(&e1_iw3_x).unwrap(),
+        );
+        fs::write(
+            stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&refreshed_sig).unwrap(),
+        )
+        .unwrap();
         let mut fine_override = BTreeMap::new();
         fine_override.insert(
             "geocode_resolution_deg".to_owned(),
@@ -7540,8 +7546,40 @@ mod tests {
         );
         assert!(mixed.is_err());
 
+        // R2-7: Control-character-only optional EOF/DEM paths MUST be rejected (not trimmed to None).
+        for bad_ctrl in ["\n", "\t", "\r\n"] {
+            let ctrl_dem = update_project_recipe(
+                &state,
+                &ifg,
+                &app_data,
+                &InsarProjectUpdateRecipeRequest {
+                    project_id: Some(created.project_id.clone()),
+                    root_dir: None,
+                    active_recipe_id: None,
+                    active_l2_engine: None,
+                    param_overrides: None,
+                    linked_manifest_id: None,
+                    linked_mintpy_workspace_dir: None,
+                    local_burst_inputs: None,
+                    local_sbas_inputs: Some(Some(LocalSbasStackInputs {
+                        epochs: Vec::new(),
+                        dem_path: Some(bad_ctrl.to_owned()),
+                        esd_enabled: None,
+                        seam_blend_mode: None,
+                        seam_feather_half_width_px: None,
+                    })),
+                    aoi_summary: None,
+                },
+            );
+            assert!(
+                ctrl_dem.is_err(),
+                "expected error for dem_path={bad_ctrl:?}"
+            );
+        }
+
         // inputs == None must still compare sig.esd_enabled/merge_config_json against defaults!
-        let mut non_default_sig = sig;
+        // R2-8: Base on refreshed_sig so file revisions match and ONLY esd_enabled differs.
+        let mut non_default_sig = refreshed_sig;
         non_default_sig.esd_enabled = false;
         fs::write(
             stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),

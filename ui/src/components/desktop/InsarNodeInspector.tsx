@@ -308,6 +308,9 @@ function formatQcWarningPill(
     if (code === "MCF_FALLBACK_TO_QGFF") {
       return t("panels.insarWorkbench.burstWarningMcfFallbackPill");
     }
+    if (code === "ESD_LOW_CONFIDENCE_SKIPPED") {
+      return t("panels.insarWorkbench.burstWarningEsdLowConfSkipped");
+    }
     if (code === "SUBSWATH_SEAM_RESIDUAL_HIGH") {
       return t("panels.insarWorkbench.burstWarningSeamResidualHigh");
     }
@@ -710,6 +713,8 @@ export function InsarNodeInspector({
     if (hasIncompleteLocal) {
       return;
     }
+    sbasBrowseGenRef.current += 1;
+    sbasDraftRevRef.current += 1;
     sbasDraftRef.current = incoming;
     setSbasDraft(incoming);
   }, [projectId, localSbasInputs]);
@@ -2023,17 +2028,19 @@ export function InsarNodeInspector({
         if (hasHalfFilled || !onUpdateLocalSbasInputs) {
           return;
         }
+        const filteredEpochs = updated.epochs.filter(isCompleteEpoch);
+        const hasUnsavedLocalRows = filteredEpochs.length !== updated.epochs.length;
         const callProjectId = activeProjectIdRef.current;
         const savedRev = sbasDraftRevRef.current;
         try {
           const ok = await onUpdateLocalSbasInputs({
             ...updated,
-            epochs: updated.epochs.filter(isCompleteEpoch),
+            epochs: filteredEpochs,
           });
           if (mountedRef.current && activeProjectIdRef.current === callProjectId) {
             if (ok === false) {
               sbasDraftDirtyRef.current = true;
-            } else if (sbasDraftRevRef.current === savedRev) {
+            } else if (sbasDraftRevRef.current === savedRev && !hasUnsavedLocalRows) {
               sbasDraftDirtyRef.current = false;
             }
           }

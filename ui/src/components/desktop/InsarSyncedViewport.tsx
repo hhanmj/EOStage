@@ -409,6 +409,9 @@ export function InsarSyncedViewport({
                       if (code === "MCF_FALLBACK_TO_QGFF") {
                         return t("panels.insarWorkbench.burstWarningMcfFallback");
                       }
+                      if (code === "ESD_LOW_CONFIDENCE_SKIPPED") {
+                        return t("panels.insarWorkbench.burstWarningEsdLowConfSkipped");
+                      }
                       if (code === "SUBSWATH_SEAM_RESIDUAL_HIGH") {
                         return t("panels.insarWorkbench.burstWarningSeamResidualHigh");
                       }

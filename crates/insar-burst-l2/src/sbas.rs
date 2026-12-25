@@ -588,22 +588,48 @@ fn load_and_validate_epochs(
                 f64::NEG_INFINITY,
                 f64::NEG_INFINITY,
             ];
-            let ep_top_eof = ep.eof_path.as_ref().filter(|p| !p.as_os_str().is_empty());
-            let mut ep_effective_eof: Option<PathBuf> = ep_top_eof.cloned();
-            let mut ep_effective_eof_canon: Option<PathBuf> =
-                if let Some(p) = ep_top_eof {
+            let mut ep_effective_eof: Option<PathBuf> = None;
+            let mut ep_effective_eof_canon: Option<PathBuf> = None;
+            // R2-1: pre-scan ALL EOF candidates (epoch-level and every nested burst) BEFORE
+            // calling `load_single_epoch_burst` so every subswath gets the converged precise EOF
+            // regardless of subswath ordering (e.g., IW2 None followed by IW3 Some(eof)).
+            {
+                let mut eof_candidates: Vec<(String, &PathBuf)> = Vec::new();
+                if let Some(p) = ep.eof_path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                    eof_candidates.push((format!("epoch_{idx}"), p));
+                }
+                for sw_in in &ep.subswaths {
+                    let sw_name = sw_in.subswath.trim().to_ascii_uppercase();
+                    for (bidx, b) in sw_in.bursts.iter().enumerate() {
+                        if let Some(p) = b.eof_path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+                            eof_candidates.push((format!("epoch_{idx}_{sw_name}_burst_{bidx}"), p));
+                        }
+                    }
+                }
+                for (cand_label, p) in eof_candidates {
                     if !p.is_file() {
                         return Err(BurstL2Error::InvalidRequest(format!(
-                            "epoch_{idx} EOF does not exist: {}",
+                            "{cand_label} EOF does not exist: {}",
                             p.display()
                         )));
                     }
-                    Some(fs::canonicalize(p).map_err(|e| {
-                        BurstL2Error::io(format!("canonicalize epoch_{idx} EOF"), e)
-                    })?)
-                } else {
-                    None
-                };
+                    let canon = fs::canonicalize(p).map_err(|e| {
+                        BurstL2Error::io(format!("canonicalize {cand_label} EOF"), e)
+                    })?;
+                    if let Some(ref existing_canon) = ep_effective_eof_canon {
+                        if *existing_canon != canon {
+                            return Err(BurstL2Error::InvalidRequest(format!(
+                                "epoch_{idx} contains conflicting EOF files ({} vs {})",
+                                existing_canon.display(),
+                                canon.display()
+                            )));
+                        }
+                    } else {
+                        ep_effective_eof = Some(p.clone());
+                        ep_effective_eof_canon = Some(canon);
+                    }
+                }
+            }
 
             for sw_in in &ep.subswaths {
                 let sw_name = sw_in.subswath.trim().to_ascii_uppercase();
@@ -629,23 +655,6 @@ fn load_and_validate_epochs(
                         &mut seen_tiffs,
                         &mut warnings,
                     )?;
-                    if let Some(ref b_eof) = eff_b.eof_path {
-                        let b_eof_canon = fs::canonicalize(b_eof).map_err(|e| {
-                            BurstL2Error::io(format!("canonicalize {label} EOF"), e)
-                        })?;
-                        if let Some(ref existing_canon) = ep_effective_eof_canon {
-                            if *existing_canon != b_eof_canon {
-                                return Err(BurstL2Error::InvalidRequest(format!(
-                                    "epoch_{idx} contains conflicting EOF files ({} vs {})",
-                                    existing_canon.display(),
-                                    b_eof_canon.display()
-                                )));
-                            }
-                        } else {
-                            ep_effective_eof = Some(b_eof.clone());
-                            ep_effective_eof_canon = Some(b_eof_canon);
-                        }
-                    }
                     // Validate orbit coverage & non-zero multilooked dims for EVERY burst of EVERY subswath.
                     let burst_orb = meta.build_orbit_interpolator()?;
                     let burst_stop = meta.burst_stop_time()?;
@@ -1003,6 +1012,29 @@ fn build_network_plan(
         return Err(BurstL2Error::InvalidRequest(
             "no SBAS pairs satisfy baseline thresholds; increase max_temporal_baseline_days or max_perp_baseline_m, or enable ensure_connected_mst".to_string(),
         ));
+    }
+
+    // R2-2: Validate pairwise non-empty geographic bbox overlap for EVERY selected pair
+    // across ALL subswaths and burst positions (not just against loaded[0]).
+    if is_multi_sw {
+        for &(i, j) in &selected {
+            let m = &loaded[i];
+            let s = &loaded[j];
+            for (mg, sg) in m.subswath_groups.iter().zip(s.subswath_groups.iter()) {
+                for (bidx, (mb, sb)) in mg.bursts.iter().zip(sg.bursts.iter()).enumerate() {
+                    let ix0 = mb._bbox_wsen[0].max(sb._bbox_wsen[0]);
+                    let iy0 = mb._bbox_wsen[1].max(sb._bbox_wsen[1]);
+                    let ix1 = mb._bbox_wsen[2].min(sb._bbox_wsen[2]);
+                    let iy1 = mb._bbox_wsen[3].min(sb._bbox_wsen[3]);
+                    if !(ix1 > ix0 && iy1 > iy0) {
+                        return Err(BurstL2Error::InvalidRequest(format!(
+                            "selected pair {}_{} subswath '{}' burst_{bidx} has no geographic overlap",
+                            m.date_compact, s.date_compact, mg.subswath
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     let mut pairs = Vec::with_capacity(selected.len());
@@ -2775,12 +2807,10 @@ Unwrapping type: rust_costantini_mcf\n";
             compute_pair_signature(&ep_m, &ep_s, None, &net, &grid_changed)
         );
 
+        // R2-8: Isolate burst_selector check by capturing sig_before_sel AFTER XML mutation.
         fs::write(&f_xml, b"xml_v2_longer").unwrap();
-        assert_ne!(
-            sig_base,
-            compute_pair_signature(&ep_m, &ep_s, None, &net, &grid)
-        );
-        // Changing burst_selector on a nested multi-subswath burst must change signature.
+        let sig_before_sel = compute_pair_signature(&ep_m, &ep_s, None, &net, &grid);
+        assert_ne!(sig_base, sig_before_sel);
         let mut ep_m_sel = make_epoch(&f_tiff, &f_xml, &m_meta);
         ep_m_sel.subswath_groups[0].bursts[0].input.burst_selector = Some(BurstSelector {
             relative_burst_id: Some(42),
@@ -2790,7 +2820,7 @@ Unwrapping type: rust_costantini_mcf\n";
             subswath: None,
         });
         assert_ne!(
-            sig_base,
+            sig_before_sel,
             compute_pair_signature(&ep_m_sel, &ep_s, None, &net, &grid)
         );
         let _ = fs::remove_dir_all(&base);

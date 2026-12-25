@@ -1784,5 +1784,6 @@ layerManagerGeodataMosaic: "Tile mosaic result",
     sbasWarningPostMergeRmseHigh: "High SBAS stack post-merge re-wrapped phase RMSE (>0.35 rad)",
     qcMetricCompletedPairs: "Completed pairs",
     qcMetricResumedPairs: "Resumed pairs",
+    burstWarningEsdLowConfSkipped: "ESD skipped safely due to low overlap confidence",
   },
 };

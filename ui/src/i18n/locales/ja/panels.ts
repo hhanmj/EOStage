@@ -1781,5 +1781,6 @@ layerManagerGeodataMosaic: "タイル貼り合わせ成果",
     sbasWarningPostMergeRmseHigh: "SBAS スタックのマージ後再ラップ位相 RMSE が高いです（>0.35 rad）",
     qcMetricCompletedPairs: "完了ペア数",
     qcMetricResumedPairs: "再利用ペア数",
+    burstWarningEsdLowConfSkipped: "ESD の信頼度が低いため安全にスキップしました",
   },
 };
