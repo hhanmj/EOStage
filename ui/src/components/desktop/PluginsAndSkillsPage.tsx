@@ -33,6 +33,10 @@ import {
   Folder,
   Info,
   X,
+  ChevronDown,
+  Download,
+  FileUp,
+  Link2,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import {
@@ -40,8 +44,10 @@ import {
   localizeAgentSkillForDisplay,
   localizeSkillAuthor,
 } from "@/lib/pluginsLocale";
+import { splitFilenameMiddle } from "@/lib/filenameTruncate";
 import { cn } from "@/lib/utils";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { IntentionalMenuSurface } from "./IntentionalMenuSurface";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
@@ -955,11 +961,42 @@ export function PluginsAndSkillsPage({
     : "";
 
   // 导入/导出与通过链接添加面板状态
+  const [importExportMenuOpen, setImportExportMenuOpen] = useState(false);
+  const importExportMenuRef = useRef<HTMLDivElement | null>(null);
+  const importExportTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [importPanelOpen, setImportPanelOpen] = useState(false);
   const [importJsonText, setImportJsonText] = useState("");
   const [addSkillByUrlOpen, setAddSkillByUrlOpen] = useState(false);
   const [skillUrlInput, setSkillUrlInput] = useState("");
   const [addingSkillByUrl, setAddingSkillByUrl] = useState(false);
+
+  useEffect(() => {
+    if (!importExportMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        importExportMenuRef.current &&
+        !importExportMenuRef.current.contains(target)
+      ) {
+        setImportExportMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setImportExportMenuOpen(false);
+        importExportTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [importExportMenuOpen]);
 
   // 新建/编辑技能右侧抽屉
   const [skillModalOpen, setSkillModalOpen] = useState(false);
@@ -2885,62 +2922,130 @@ export function PluginsAndSkillsPage({
                     <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>{t("shell.pluginsPage.newSkillBtn")}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddSkillByUrlOpen((v) => !v);
-                      setImportPanelOpen(false);
-                    }}
-                    data-testid="add-skill-by-url-btn"
-                    className="inline-flex h-8 items-center gap-1 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    <span>{t("shell.pluginsPage.addByUrlBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setImportPanelOpen((v) => !v);
-                      setAddSkillByUrlOpen(false);
-                    }}
-                    data-testid="import-skills-btn"
-                    className="inline-flex h-8 items-center rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer"
-                  >
-                    {t("shell.pluginsPage.importLocalBtn")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleImportSkillFolder()}
-                    disabled={importingSkillFolder}
-                    data-testid="btn-import-skill-folder"
-                    className="inline-flex h-8 items-center gap-1 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    <span>
-                      {importingSkillFolder
-                        ? t("shell.pluginsPage.importingBtn")
-                        : t("shell.pluginsPage.importFolderBtn")}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleExportSkills}
-                    data-testid="export-skills-btn"
-                    className="inline-flex h-8 items-center rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer"
-                  >
-                    {t("shell.pluginsPage.exportCustomBtn")}
-                  </button>
+
+                  <div ref={importExportMenuRef} className="relative">
+                    <button
+                      ref={importExportTriggerRef}
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={importExportMenuOpen}
+                      data-testid="skills-import-export-menu-btn"
+                      onClick={() => setImportExportMenuOpen((v) => !v)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <span>{t("shell.pluginsPage.importExportMenuBtn")}</span>
+                      <ChevronDown
+                        className={cn(
+                          "h-3.5 w-3.5 text-sp-text-muted transition-transform duration-150",
+                          importExportMenuOpen && "rotate-180",
+                        )}
+                        strokeWidth={1.75}
+                      />
+                    </button>
+
+                    <IntentionalMenuSurface
+                      open={importExportMenuOpen}
+                      role="menu"
+                      aria-label={t("shell.pluginsPage.importExportMenuBtn")}
+                      data-testid="skills-import-export-menu"
+                      className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[216px] rounded-[10px] border border-sp-line bg-sp-surface p-1.5 shadow-sp-modal dark:bg-sp-card"
+                    >
+                      <div className="px-2.5 pt-1 pb-1 text-xs font-medium text-sp-text-muted select-none">
+                        {t("shell.pluginsPage.importMenuGroupLabel")}
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="add-skill-by-url-btn"
+                        onClick={() => {
+                          setImportExportMenuOpen(false);
+                          setAddSkillByUrlOpen((v) => !v);
+                          setImportPanelOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                      >
+                        <Link2 className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+                        <span>{t("shell.pluginsPage.addByUrlBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="import-skills-btn"
+                        onClick={() => {
+                          setImportExportMenuOpen(false);
+                          setImportPanelOpen((v) => !v);
+                          setAddSkillByUrlOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                      >
+                        <FileUp className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+                        <span>{t("shell.pluginsPage.importLocalBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={importingSkillFolder}
+                        data-testid="btn-import-skill-folder"
+                        onClick={() => {
+                          setImportExportMenuOpen(false);
+                          void handleImportSkillFolder();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+                        <span>
+                          {importingSkillFolder
+                            ? t("shell.pluginsPage.importingBtn")
+                            : t("shell.pluginsPage.importFolderBtn")}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="import-plugin-bundle-btn"
+                        title={t("shell.pluginsPage.importZipTitle")}
+                        onClick={() => {
+                          setImportExportMenuOpen(false);
+                          setPluginImportModalOpen((v) => !v);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                      >
+                        <Package className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+                        <span>{t("shell.pluginsPage.importZipBtn")}</span>
+                      </button>
+
+                      <div className="my-1 border-t border-sp-line" role="separator" />
+
+                      <div className="px-2.5 pt-0.5 pb-1 text-xs font-medium text-sp-text-muted select-none">
+                        {t("shell.pluginsPage.exportMenuGroupLabel")}
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="export-skills-btn"
+                        onClick={() => {
+                          setImportExportMenuOpen(false);
+                          handleExportSkills();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+                        <span>{t("shell.pluginsPage.exportCustomBtn")}</span>
+                      </button>
+                    </IntentionalMenuSurface>
+                  </div>
+
                   {hasLiveRegistryHost && (
                     <button
                       type="button"
                       onClick={() => void handleLoadRegistry(undefined, true)}
                       disabled={registryLoading}
                       aria-busy={registryLoading}
-                      data-testid="load-hub-skills-btn"
-                      className="inline-flex h-8 items-center gap-1 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer disabled:opacity-50"
+                      data-testid="sync-plugin-registry-btn"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
                       <RefreshCw className={cn("h-3.5 w-3.5 shrink-0", registrySpinClass)} strokeWidth={1.75} />
-                      <span>{t("shell.pluginsPage.refreshHubBtn")}</span>
+                      <span>{t("shell.pluginsPage.syncRemoteBtn")}</span>
                     </button>
                   )}
                 </div>
@@ -3155,9 +3260,12 @@ export function PluginsAndSkillsPage({
                     </div>
                   </div>
 
-                  {/* 左右双栏：外框锁定 w-[min(920px,92vw)] h-[min(640px,84vh)]，切换左侧文件仅内部滚动、零抖动 */}
-                  <div className="grid grid-cols-1 md:grid-cols-[210px_minmax(0,1fr)] flex-1 min-h-0 overflow-hidden">
-                    <div className="min-h-0 max-h-40 md:max-h-none md:h-full border-b md:border-b-0 md:border-r border-sp-line bg-sp-card/60 p-3 space-y-1 overflow-y-auto">
+                  {/* 左右双栏：外框锁定 w-[min(920px,92vw)] h-[min(640px,84vh)]，加宽左侧文件树至 268px 并对长文件名执行保留扩展名的中间截断 */}
+                  <div className="grid grid-cols-1 md:grid-cols-[268px_minmax(0,1fr)] flex-1 min-h-0 overflow-hidden">
+                    <div
+                      data-testid="inspector-file-tree"
+                      className="min-h-0 max-h-40 md:max-h-none md:h-full border-b md:border-b-0 md:border-r border-sp-line bg-sp-card/60 p-3 space-y-1 overflow-y-auto"
+                    >
                     <button
                       type="button"
                       data-testid="inspector-node-overview"
@@ -3185,62 +3293,94 @@ export function PluginsAndSkillsPage({
                           />
                           <span>{dirName}</span>
                         </div>
-                        <div className="pl-3 space-y-0.5">
-                          {dirFiles.map((df) => (
-                            <button
-                              key={df.path}
-                              type="button"
-                              data-testid={`inspector-file-${df.path}`}
-                              onClick={() =>
-                                handleSelectInspectorFile(
-                                  inspectedSkill,
-                                  df.path,
-                                )
-                              }
-                              className={cn(
-                                "flex w-full items-center gap-1.5 rounded-sp-sm px-2 py-1 text-left font-mono text-xs transition-colors cursor-pointer truncate",
-                                inspectorActiveNode === df.path
-                                  ? "bg-sp-surface text-sp-text font-semibold border border-sp-line/60"
-                                  : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",
-                              )}
-                              title={df.path}
-                            >
-                              <FileText
-                                className="h-3 w-3 text-sp-text-muted shrink-0"
-                                strokeWidth={1.75}
-                              />
-                              <span className="truncate">
-                                {df.path.slice(dirName.length + 1)}
-                              </span>
-                            </button>
-                          ))}
+                        <div className="pl-2 space-y-0.5">
+                          {dirFiles.map((df) => {
+                            const fileName = df.path.slice(dirName.length + 1);
+                            const [head, tail] = splitFilenameMiddle(fileName);
+                            return (
+                              <button
+                                key={df.path}
+                                type="button"
+                                data-testid={`inspector-file-${df.path}`}
+                                onClick={() =>
+                                  handleSelectInspectorFile(
+                                    inspectedSkill,
+                                    df.path,
+                                  )
+                                }
+                                className={cn(
+                                  "flex w-full min-w-0 items-center gap-1.5 rounded-sp-sm px-2 py-1 text-left font-mono text-xs transition-colors cursor-pointer",
+                                  inspectorActiveNode === df.path
+                                    ? "bg-sp-surface text-sp-text font-semibold border border-sp-line/60"
+                                    : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",
+                                )}
+                                title={df.path}
+                                aria-label={fileName}
+                              >
+                                <FileText
+                                  className="h-3 w-3 text-sp-text-muted shrink-0"
+                                  strokeWidth={1.75}
+                                />
+                                {tail ? (
+                                  <span className="inline-flex min-w-0 flex-1 items-baseline">
+                                    <span className="min-w-0 truncate">{head}</span>
+                                    <span
+                                      data-filename-tail="true"
+                                      className="shrink-0 whitespace-pre"
+                                    >
+                                      {tail}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="min-w-0 flex-1 truncate">{fileName}</span>
+                                )}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
                     ))}
 
                     <div className="pt-1 space-y-0.5">
-                      {inspectorFileTree.rootFiles.map((rf) => (
-                        <button
-                          key={rf.path}
-                          type="button"
-                          data-testid={`inspector-file-${rf.path}`}
-                          onClick={() =>
-                            handleSelectInspectorFile(inspectedSkill, rf.path)
-                          }
-                          className={cn(
-                            "flex w-full items-center gap-2 rounded-sp-sm px-2.5 py-1.5 text-left font-mono text-xs transition-colors cursor-pointer",
-                            inspectorActiveNode === rf.path
-                              ? "bg-sp-surface text-sp-text font-semibold border border-sp-line/60"
-                              : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",
-                          )}
-                        >
-                          <FileCode
-                            className="h-3.5 w-3.5 text-sp-text-muted shrink-0"
-                            strokeWidth={1.75}
-                          />
-                          <span className="truncate">{rf.path}</span>
-                        </button>
-                      ))}
+                      {inspectorFileTree.rootFiles.map((rf) => {
+                        const [head, tail] = splitFilenameMiddle(rf.path);
+                        return (
+                          <button
+                            key={rf.path}
+                            type="button"
+                            data-testid={`inspector-file-${rf.path}`}
+                            onClick={() =>
+                              handleSelectInspectorFile(inspectedSkill, rf.path)
+                            }
+                            className={cn(
+                              "flex w-full min-w-0 items-center gap-2 rounded-sp-sm px-2.5 py-1.5 text-left font-mono text-xs transition-colors cursor-pointer",
+                              inspectorActiveNode === rf.path
+                                ? "bg-sp-surface text-sp-text font-semibold border border-sp-line/60"
+                                : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",
+                            )}
+                            title={rf.path}
+                            aria-label={rf.path}
+                          >
+                            <FileCode
+                              className="h-3.5 w-3.5 text-sp-text-muted shrink-0"
+                              strokeWidth={1.75}
+                            />
+                            {tail ? (
+                              <span className="inline-flex min-w-0 flex-1 items-baseline">
+                                <span className="min-w-0 truncate">{head}</span>
+                                <span
+                                  data-filename-tail="true"
+                                  className="shrink-0 whitespace-pre"
+                                >
+                                  {tail}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="min-w-0 flex-1 truncate">{rf.path}</span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -3345,19 +3485,8 @@ export function PluginsAndSkillsPage({
                           )}
 
                         <div className="space-y-1.5 pt-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-medium text-sp-text-secondary">
-                              {t("shell.pluginsPage.promptContentLabel")}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleCopyPrompt(inspectedSkill)}
-                              className="inline-flex h-6 items-center rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text hover:bg-sp-hover transition-colors cursor-pointer"
-                            >
-                              {copiedSkillId === inspectedSkill.id
-                                ? t("shell.pluginsPage.copied")
-                                : t("shell.pluginsPage.copyBtn")}
-                            </button>
+                          <div className="text-xs font-medium text-sp-text-secondary">
+                            {t("shell.pluginsPage.promptContentLabel")}
                           </div>
                           <div
                             data-testid={`prompt-content-${inspectedSkill.id}`}
@@ -3471,43 +3600,10 @@ export function PluginsAndSkillsPage({
             {/* 功能模块 (Modular Extensions) — 统一单页卡片矩阵                  */}
             {/* ============================================================== */}
             <div data-testid="plugins-panel" className="space-y-3">
-              <div className="flex items-start justify-between gap-3 flex-wrap">
-                <div>
-                  <h2 className="text-base font-semibold text-sp-text">
-                    {t("shell.pluginsPage.functionalModulesHeading")}
-                  </h2>
-                </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  {hasLiveRegistryHost && (
-                    <button
-                      type="button"
-                      data-testid="sync-plugin-registry-btn"
-                      disabled={registryLoading}
-                      aria-busy={registryLoading}
-                      onClick={() => void handleLoadRegistry(undefined, true)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-card px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                    >
-                      <RefreshCw
-                        className={cn("h-3.5 w-3.5 text-sp-text-secondary shrink-0", registrySpinClass)}
-                        strokeWidth={1.75}
-                      />
-                      <span>{t("shell.pluginsPage.syncRemoteBtn")}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="import-plugin-bundle-btn"
-                    onClick={() => setPluginImportModalOpen((v) => !v)}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap shrink-0 cursor-pointer"
-                    title={t("shell.pluginsPage.importZipTitle")}
-                  >
-                    <FolderOpen
-                      className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
-                      strokeWidth={1.75}
-                    />
-                    <span>{t("shell.pluginsPage.importZipBtn")}</span>
-                  </button>
-                </div>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <h2 className="text-base font-semibold text-sp-text">
+                  {t("shell.pluginsPage.functionalModulesHeading")}
+                </h2>
               </div>
 
               <div
@@ -3682,7 +3778,7 @@ export function PluginsAndSkillsPage({
                 </ModalOverlay>
               )}
 
-              <div data-testid="plugins-unified-grid" className="sp-grid-cards-md">
+              <div data-testid="plugins-unified-grid" className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 {unifiedPlugins.map((suite) => {
                   const suiteSkills = getSuiteSkills(suite);
                   const isInstalled = installedPluginIds.has(suite.id);
@@ -3827,9 +3923,9 @@ export function PluginsAndSkillsPage({
                             type="button"
                             data-testid={`browse-install-plugin-btn-${suite.id}`}
                             onClick={() => handleInstallPlugin(suite)}
-                            className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-text px-3 text-xs font-medium text-sp-surface hover:opacity-90 cursor-pointer"
+                            className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer"
                           >
-                            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <Plus className="h-3.5 w-3.5 text-sp-text-secondary" strokeWidth={1.75} />
                             <span>{t("shell.pluginsPage.addPluginBtn")}</span>
                           </button>
                         )}
