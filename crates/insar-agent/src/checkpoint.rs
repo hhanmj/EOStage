@@ -44,7 +44,6 @@ const ATOMIC_TMP_PREFIX: &str = ".eostage_tmp_";
 const MAX_ATOMIC_TMP_ATTEMPTS: usize = 64;
 const PRE_SCRUB_SUMMARY_MAX_CHARS: usize = MAX_BRANCH_SUMMARY_CHARS * 4;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-const LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static STORE_IN_PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -90,6 +89,10 @@ pub struct CheckpointFileEntry {
     /// so large raster/SLC outputs are recorded by receipt without duplicating
     /// gigabytes into `.eostage/snapshots/objects/`.
     pub stored_in_object_store: bool,
+    /// Unix file permission bits (`mode & 0o777`) captured on Unix platforms
+    /// so executable scripts retain their mode bits across rewinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_mode: Option<u32>,
 }
 
 /// Bounded, outbound-scrubbed summary carried across a branch fork or switch.
@@ -271,42 +274,130 @@ fn store_in_process_mutex(zone_w_root: &Path) -> Arc<Mutex<()>> {
 }
 
 struct CheckpointAdvisoryLock {
-    lock_path: PathBuf,
+    lock_file: File,
 }
 
 impl CheckpointAdvisoryLock {
     fn acquire(lock_path: &Path) -> Result<Self, CheckpointError> {
+        Self::acquire_with_timeout(lock_path, LOCK_TIMEOUT)
+    }
+
+    fn acquire_with_timeout(lock_path: &Path, timeout: Duration) -> Result<Self, CheckpointError> {
         let start = Instant::now();
+        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let pid = std::process::id();
+        let token = format!("{pid}-{nanos}-{seq}");
+
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(lock_path)
-            {
-                Ok(mut fh) => {
-                    let _ = fh.write_all(format!("{}\n", std::process::id()).as_bytes());
-                    return Ok(Self {
-                        lock_path: lock_path.to_path_buf(),
-                    });
+            match fs::symlink_metadata(lock_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CheckpointError::SymlinkRejected(
+                            lock_path.display().to_string(),
+                        ));
+                    }
+                    if !meta.file_type().is_file() {
+                        return Err(CheckpointError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "checkpoint lock path is not a regular file: {}",
+                                lock_path.display()
+                            ),
+                        )));
+                    }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::symlink_metadata(lock_path) {
-                        if meta.file_type().is_symlink() {
-                            return Err(CheckpointError::SymlinkRejected(
-                                lock_path.display().to_string(),
-                            ));
-                        }
-                        if let Ok(modified) = meta.modified() {
-                            if SystemTime::now()
-                                .duration_since(modified)
-                                .is_ok_and(|age| age > LOCK_STALE_AFTER)
-                            {
-                                let _ = fs::remove_file(lock_path);
-                                continue;
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(CheckpointError::Io(err)),
+            }
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+
+            match file.try_lock() {
+                Ok(()) => {
+                    // Verify the directory entry still refers to this same regular file
+                    // (guards against external unlink/replace or symlink swap between
+                    // `open` and `try_lock`).
+                    let path_meta = match fs::symlink_metadata(lock_path) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            let _ = file.unlock();
+                            drop(file);
+                            if start.elapsed() >= timeout {
+                                return Err(CheckpointError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    format!(
+                                        "timed out waiting for checkpoint lock {}",
+                                        lock_path.display()
+                                    ),
+                                )));
                             }
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(err) => {
+                            let _ = file.unlock();
+                            return Err(CheckpointError::Io(err));
+                        }
+                    };
+                    if path_meta.file_type().is_symlink() {
+                        let _ = file.unlock();
+                        return Err(CheckpointError::SymlinkRejected(
+                            lock_path.display().to_string(),
+                        ));
+                    }
+                    if !path_meta.file_type().is_file() {
+                        let _ = file.unlock();
+                        return Err(CheckpointError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "checkpoint lock path is not a regular file: {}",
+                                lock_path.display()
+                            ),
+                        )));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let fd_meta = file.metadata()?;
+                        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+                            let _ = file.unlock();
+                            drop(file);
+                            if start.elapsed() >= timeout {
+                                return Err(CheckpointError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    format!(
+                                        "timed out waiting for checkpoint lock {}",
+                                        lock_path.display()
+                                    ),
+                                )));
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
                         }
                     }
-                    if start.elapsed() >= LOCK_TIMEOUT {
+
+                    // Record holder PID and unique per-acquisition token while holding
+                    // the OS exclusive lock.
+                    let mut locked_file = file;
+                    let _ = locked_file.set_len(0);
+                    let _ = locked_file.seek(SeekFrom::Start(0));
+                    let _ = locked_file.write_all(format!("pid={pid}\ntoken={token}\n").as_bytes());
+                    let _ = locked_file.flush();
+                    return Ok(Self {
+                        lock_file: locked_file,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    drop(file);
+                    if start.elapsed() >= timeout {
                         return Err(CheckpointError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             format!(
@@ -317,7 +408,9 @@ impl CheckpointAdvisoryLock {
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(err) => return Err(CheckpointError::Io(err)),
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(CheckpointError::Io(err));
+                }
             }
         }
     }
@@ -325,7 +418,11 @@ impl CheckpointAdvisoryLock {
 
 impl Drop for CheckpointAdvisoryLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        // Release the OS kernel lock without unlinking the persistent lock file.
+        // The OS kernel automatically releases the lock on normal drop or abrupt
+        // process crash, so live long-running scans are never evicted and Drop
+        // can never delete another holder's lock file.
+        let _ = self.lock_file.unlock();
     }
 }
 
@@ -940,31 +1037,31 @@ impl CheckpointStore {
         if !self.verify_zone_w_root(true)? {
             return Ok(manifest);
         }
-        self.walk_zone_w_dir(
-            &self.zone_w_root,
-            "",
-            &mut |rel_path, abs_path, bytes_len| {
-                let entry = if bytes_len > self.policy.max_snapshot_file_bytes {
-                    let sha256 = hash_large_file_sampled(abs_path, bytes_len)?;
-                    CheckpointFileEntry {
-                        sha256,
-                        bytes: bytes_len,
-                        stored_in_object_store: false,
-                    }
-                } else {
-                    let data = fs::read(abs_path)?;
-                    let sha256 = sha256_hex(&data);
-                    self.store_object_if_absent(&sha256, &data)?;
-                    CheckpointFileEntry {
-                        sha256,
-                        bytes: data.len() as u64,
-                        stored_in_object_store: true,
-                    }
-                };
-                manifest.insert(rel_path, entry);
-                Ok(())
-            },
-        )?;
+        self.walk_zone_w_dir(&self.zone_w_root, "", &mut |rel_path, abs_path, meta| {
+            let bytes_len = meta.len();
+            let unix_mode = capture_unix_mode(meta);
+            let entry = if bytes_len > self.policy.max_snapshot_file_bytes {
+                let sha256 = hash_large_file_sampled(abs_path, bytes_len)?;
+                CheckpointFileEntry {
+                    sha256,
+                    bytes: bytes_len,
+                    stored_in_object_store: false,
+                    unix_mode,
+                }
+            } else {
+                let data = fs::read(abs_path)?;
+                let sha256 = sha256_hex(&data);
+                self.store_object_if_absent(&sha256, &data)?;
+                CheckpointFileEntry {
+                    sha256,
+                    bytes: data.len() as u64,
+                    stored_in_object_store: true,
+                    unix_mode,
+                }
+            };
+            manifest.insert(rel_path, entry);
+            Ok(())
+        })?;
         Ok(manifest)
     }
 
@@ -973,7 +1070,7 @@ impl CheckpointStore {
         if !self.verify_zone_w_root(true)? {
             return Ok(paths);
         }
-        self.walk_zone_w_dir(&self.zone_w_root, "", &mut |rel_path, _abs_path, _len| {
+        self.walk_zone_w_dir(&self.zone_w_root, "", &mut |rel_path, _abs_path, _meta| {
             paths.insert(rel_path);
             Ok(())
         })?;
@@ -987,7 +1084,7 @@ impl CheckpointStore {
         visit_file: &mut F,
     ) -> Result<(), CheckpointError>
     where
-        F: FnMut(String, &Path, u64) -> Result<(), CheckpointError>,
+        F: FnMut(String, &Path, &fs::Metadata) -> Result<(), CheckpointError>,
     {
         let mut entries: Vec<fs::DirEntry> = Vec::new();
         for entry in fs::read_dir(dir)? {
@@ -1027,7 +1124,7 @@ impl CheckpointStore {
             } else if file_type.is_file() {
                 let normalized = self.validate_zone_w_rel_path(&rel_path)?;
                 let meta = entry.metadata()?;
-                visit_file(normalized, &path, meta.len())?;
+                visit_file(normalized, &path, &meta)?;
             }
         }
         Ok(())
@@ -1047,7 +1144,7 @@ impl CheckpointStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(CheckpointError::Io(err)),
         }
-        write_file_atomic(&path, bytes)
+        write_file_atomic(&path, bytes, None)
     }
 
     fn read_object_verified(&self, sha256: &str) -> Result<Vec<u8>, CheckpointError> {
@@ -1236,6 +1333,14 @@ impl CheckpointStore {
                     reason: format!("invalid sha256 for manifest path '{path}'"),
                 });
             }
+            if let Some(mode) = entry.unix_mode {
+                if mode > 0o777 {
+                    return Err(CheckpointError::CorruptDag {
+                        session_id: expected_session_id.to_owned(),
+                        reason: format!("invalid unix_mode '{mode:#o}' for manifest path '{path}'"),
+                    });
+                }
+            }
         }
         for path in &node.touched_paths {
             let norm =
@@ -1330,7 +1435,7 @@ impl CheckpointStore {
         self.verify_internal_path_no_symlinks(&rel)?;
         let path = self.branch_registry_path(session_id);
         let bytes = serde_json::to_vec_pretty(registry)?;
-        write_file_atomic(&path, &bytes)
+        write_file_atomic(&path, &bytes, None)
     }
 
     fn apply_touched_paths_restore(
@@ -1348,6 +1453,7 @@ impl CheckpointStore {
             rel_path: String,
             abs_path: PathBuf,
             bytes: Vec<u8>,
+            unix_mode: Option<u32>,
         }
         struct PlannedRemoval {
             rel_path: String,
@@ -1414,11 +1520,18 @@ impl CheckpointStore {
                     if unbacked_large {
                         skipped_large_paths.push(normalized);
                     } else {
+                        let effective_unix_mode = entry.unix_mode.or_else(|| {
+                            live_meta
+                                .as_ref()
+                                .filter(|m| m.file_type().is_file())
+                                .and_then(capture_unix_mode)
+                        });
                         restore_set.insert(normalized.clone());
                         planned_restores.push(PlannedRestore {
                             rel_path: normalized,
                             abs_path,
                             bytes,
+                            unix_mode: effective_unix_mode,
                         });
                     }
                 }
@@ -1527,7 +1640,7 @@ impl CheckpointStore {
         let mut restored_paths = Vec::with_capacity(planned_restores.len());
         for restore in planned_restores {
             reject_symlinks_within_root(&self.zone_w_root, &restore.rel_path)?;
-            write_file_atomic(&restore.abs_path, &restore.bytes)?;
+            write_file_atomic(&restore.abs_path, &restore.bytes, restore.unix_mode)?;
             restored_paths.push(restore.rel_path);
         }
 
@@ -2194,7 +2307,24 @@ fn hash_large_file_sampled(path: &Path, total_bytes: u64) -> Result<String, Chec
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
+fn capture_unix_mode(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn write_file_atomic(
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<(), CheckpointError> {
     let parent = target.parent().ok_or_else(|| {
         CheckpointError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -2237,6 +2367,13 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CheckpointError>
 
     let write_res = (|| -> std::io::Result<()> {
         tmp_file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            tmp_file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
         tmp_file.sync_all()?;
         Ok(())
     })();
@@ -3584,6 +3721,203 @@ mod tests {
 
         assert!(matches!(
             store.list_checkpoints("sess_utf8_tail"),
+            Err(CheckpointError::CorruptDag { .. })
+        ));
+    }
+
+    #[test]
+    fn advisory_lock_is_os_backed_never_evicts_live_holder_and_drop_preserves_replacement_lock() {
+        let zone = TempZoneW::new("codex_p1_lock_ownership");
+        let lock_path = zone.root.join("checkpoint.lock");
+
+        // 1. Acquire OS-backed lock and verify PID + unique token are written.
+        let mut guard1 =
+            CheckpointAdvisoryLock::acquire_with_timeout(&lock_path, Duration::from_millis(200))
+                .unwrap();
+        let mut guard1_text = String::new();
+        guard1.lock_file.seek(SeekFrom::Start(0)).unwrap();
+        guard1.lock_file.read_to_string(&mut guard1_text).unwrap();
+        let expected_pid_line = format!("pid={}", std::process::id());
+        assert!(guard1_text.lines().any(|l| l == expected_pid_line));
+        let token1 = guard1_text
+            .lines()
+            .find_map(|l| l.strip_prefix("token="))
+            .unwrap()
+            .to_owned();
+        assert!(!token1.is_empty());
+
+        // 2. Backdate the lock file mtime by > 30s while guard1 is still alive;
+        //    a second acquisition MUST block/timeout rather than evicting guard1.
+        let stale_time = SystemTime::now() - Duration::from_secs(120);
+        guard1.lock_file.set_modified(stale_time).unwrap();
+
+        let err =
+            CheckpointAdvisoryLock::acquire_with_timeout(&lock_path, Duration::from_millis(80))
+                .err()
+                .expect("live OS-backed lock must not be evicted even when mtime > 30s");
+        match err {
+            CheckpointError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected Io(TimedOut), got {other:?}"),
+        }
+
+        // 3. Releasing guard1 allows a new acquisition with a distinct token.
+        drop(guard1);
+        let mut guard2 =
+            CheckpointAdvisoryLock::acquire_with_timeout(&lock_path, Duration::from_millis(200))
+                .unwrap();
+        let mut guard2_text = String::new();
+        guard2.lock_file.seek(SeekFrom::Start(0)).unwrap();
+        guard2.lock_file.read_to_string(&mut guard2_text).unwrap();
+        let token2 = guard2_text
+            .lines()
+            .find_map(|l| l.strip_prefix("token="))
+            .unwrap()
+            .to_owned();
+        assert_ne!(token1, token2);
+        drop(guard2);
+
+        // 4. On Unix, if an external actor replaces the lock file at `lock_path`
+        //    with a different token while guard3 is held, dropping guard3 MUST NOT
+        //    delete or overwrite the replacement lock file.
+        #[cfg(unix)]
+        {
+            let guard3 = CheckpointAdvisoryLock::acquire_with_timeout(
+                &lock_path,
+                Duration::from_millis(200),
+            )
+            .unwrap();
+            let replacement = "pid=999999\ntoken=external-replacement-token\n";
+            fs::remove_file(&lock_path).unwrap();
+            fs::write(&lock_path, replacement).unwrap();
+            drop(guard3);
+
+            assert!(lock_path.exists());
+            assert_eq!(fs::read_to_string(&lock_path).unwrap(), replacement);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_executable_permissions_preserved_across_rewind_and_chmod_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let zone = TempZoneW::new("codex_p2_unix_exec_mode");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        zone.write("scripts/run.sh", b"#!/bin/sh\necho v1\n");
+        let script_path = zone.root.join("scripts/run.sh");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        zone.write("notes.txt", b"plain text\n");
+        let notes_path = zone.root.join("notes.txt");
+        fs::set_permissions(&notes_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cp1 = store
+            .capture_checkpoint(base_req("sess_unix_mode", 1))
+            .unwrap();
+        assert_eq!(cp1.zone_w_manifest["scripts/run.sh"].unix_mode, Some(0o755));
+        assert_eq!(cp1.zone_w_manifest["notes.txt"].unix_mode, Some(0o644));
+
+        // Case 1: Deleted executable script in cp2 restores with exact 0o755 on rewind to cp1.
+        fs::remove_file(&script_path).unwrap();
+        let _cp2 = store
+            .capture_checkpoint(base_req("sess_unix_mode", 2))
+            .unwrap();
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_unix_mode".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("scripts/run.sh"), "#!/bin/sh\necho v1\n");
+        let restored_mode = fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(restored_mode, 0o755);
+        assert_ne!(restored_mode & 0o111, 0);
+
+        // Case 2: Modified content + stripped executable bit (0o644) restores to 0o755 on rewind.
+        zone.write("scripts/run.sh", b"#!/bin/sh\necho v2\n");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let cp3 = store
+            .capture_checkpoint(base_req("sess_unix_mode", 3))
+            .unwrap();
+        assert_eq!(cp3.zone_w_manifest["scripts/run.sh"].unix_mode, Some(0o644));
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_unix_mode".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("scripts/run.sh"), "#!/bin/sh\necho v1\n");
+        assert_eq!(
+            fs::metadata(&script_path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Case 3: Chmod-only change (identical bytes, 0o755 -> 0o644) is tracked in touched_paths
+        //         and restored to 0o755 on rewind.
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let cp4 = store
+            .capture_checkpoint(base_req("sess_unix_mode", 4))
+            .unwrap();
+        assert!(cp4.touched_paths.contains(&"scripts/run.sh".to_owned()));
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_unix_mode".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&script_path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Case 4: Same-checkpoint FilesOnly restore when live content already matches preserves 0o755.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_unix_mode".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::FilesOnly,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&script_path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Case 5: Legacy manifest entry without `unix_mode` deserializes cleanly, while
+        //         tampered special bits (e.g., setuid 0o4755) are rejected on load.
+        let legacy_json = r#"{"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","bytes":10,"stored_in_object_store":true}"#;
+        let legacy_entry: CheckpointFileEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_entry.unix_mode, None);
+
+        let ledger_path = store.session_ledger_path("sess_unix_mode");
+        let raw_ledger = fs::read_to_string(&ledger_path).unwrap();
+        let tampered = raw_ledger.replacen("\"unix_mode\":493", "\"unix_mode\":2541", 1);
+        assert_ne!(tampered, raw_ledger);
+        fs::write(&ledger_path, tampered).unwrap();
+        assert!(matches!(
+            store.list_checkpoints("sess_unix_mode"),
             Err(CheckpointError::CorruptDag { .. })
         ));
     }
