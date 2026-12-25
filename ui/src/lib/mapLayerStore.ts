@@ -1,6 +1,20 @@
 import type { Bbox } from "./bridge.ts";
+import {
+  clearUnpinned as clearRegistryUnpinned,
+  copyWorkspaceTo as copyRegistryWorkspaceTo,
+  migrateWorkspace as migrateRegistryWorkspace,
+  registerLayer as registerRegistryLayer,
+  removeLayer as removeRegistryLayer,
+  resetMapLayerRegistryForTest,
+  resetWorkspace as resetRegistryWorkspace,
+  setSwipeState as setRegistrySwipeState,
+  truncateWorkspaceFromSeq as truncateRegistryWorkspaceFromSeq,
+  updateLayer as updateRegistryLayer,
+} from "./mapLayers/mapLayerRegistry.ts";
+import { legacyCloudLayerToRegistryInput } from "./mapLayers/legacyAdapters.ts";
+import type { MapWorkspaceId } from "./mapLayers/types.ts";
 
-export type MapWorkspaceId = "manual" | "agent" | "agent:draft" | `agent:${string}`;
+export type { MapWorkspaceId };
 
 export type MapLayerGroup = "overlay" | "vector";
 
@@ -136,7 +150,7 @@ export interface CloudMapLayerItem {
   title: string;
   datasetId: string;
   operation: string;
-  sourceKind?: "gee" | "local_raster" | "local_vector";
+  sourceKind?: "gee" | "local_raster" | "local_vector" | "geo_compute";
   localPath?: string | null;
   aoiGeometry?: Record<string, unknown> | null;
   aoiGeometryDeferred?: boolean;
@@ -1056,6 +1070,14 @@ export function pushWorkspaceCloudLayer(
     opacity: clamp(input.opacity ?? 0.88, 0, 1),
     pinned: input.pinned ?? false,
   });
+  registerRegistryLayer(
+    workspaceId,
+    legacyCloudLayerToRegistryInput({
+      ...nextLayer,
+      tileUrlTemplate: nextLayer.tileUrlTemplate ?? null,
+    }),
+    { autoZoom, placeOnTop: true },
+  );
   updateWorkspace(workspaceId, (current) => {
     const filtered = current.cloud.layers.filter((item) => item.id !== nextLayer.id);
     const layers = [nextLayer, ...filtered];
@@ -1086,6 +1108,28 @@ export function setWorkspaceCloudSwipePair(
 ): void {
   const clonedBefore = deepCloneCloudLayer(beforeLayer);
   const clonedAfter = deepCloneCloudLayer(afterLayer);
+  registerRegistryLayer(
+    workspaceId,
+    legacyCloudLayerToRegistryInput({
+      ...clonedBefore,
+      tileUrlTemplate: clonedBefore.tileUrlTemplate ?? null,
+    }),
+    { autoZoom: false, placeOnTop: true },
+  );
+  registerRegistryLayer(
+    workspaceId,
+    legacyCloudLayerToRegistryInput({
+      ...clonedAfter,
+      tileUrlTemplate: clonedAfter.tileUrlTemplate ?? null,
+    }),
+    { autoZoom, placeOnTop: true },
+  );
+  setRegistrySwipeState(workspaceId, {
+    enabled: true,
+    positionPct: 50,
+    leftLayerId: clonedBefore.id,
+    rightLayerId: clonedAfter.id,
+  });
   updateWorkspace(workspaceId, (current) => {
     const rest = current.cloud.layers.filter(
       (l) => l.id !== clonedBefore.id && l.id !== clonedAfter.id,
@@ -1121,6 +1165,21 @@ export function updateWorkspaceCloudLayer(
   >,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
+  updateRegistryLayer(workspaceId, id, {
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
+    ...(patch.visible !== undefined ? { visible: patch.visible } : {}),
+    ...(patch.opacity !== undefined ? { opacity: patch.opacity } : {}),
+    ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+    ...(patch.visMin !== undefined || patch.visMax !== undefined || patch.palette !== undefined
+      ? {
+          style: {
+            ...(patch.visMin !== undefined ? { visMin: patch.visMin } : {}),
+            ...(patch.visMax !== undefined ? { visMax: patch.visMax } : {}),
+            ...(patch.palette !== undefined ? { palette: [...patch.palette] } : {}),
+          },
+        }
+      : {}),
+  });
   updateWorkspace(workspaceId, (current) => {
     let changed = false;
     const nextLayers = current.cloud.layers.map((layer) => {
@@ -1148,6 +1207,7 @@ export function removeWorkspaceCloudLayer(
   id: string,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
+  removeRegistryLayer(workspaceId, id);
   updateWorkspace(workspaceId, (current) => {
     const nextLayers = current.cloud.layers.filter((layer) => layer.id !== id);
     if (nextLayers.length === current.cloud.layers.length) return null;
@@ -1165,6 +1225,7 @@ export function removeWorkspaceCloudLayer(
 export function clearUnpinnedWorkspaceCloudLayers(
   workspaceId: MapWorkspaceId = "manual",
 ): void {
+  clearRegistryUnpinned(workspaceId);
   updateWorkspace(workspaceId, (current) => {
     const kept = current.cloud.layers.filter((layer) => layer.pinned);
     if (kept.length === current.cloud.layers.length) return null;
@@ -1183,6 +1244,7 @@ export function setWorkspaceCloudSwipeState(
   patch: Partial<CloudSwipeState>,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
+  let finalSwipe: CloudSwipeState | null = null;
   updateWorkspace(workspaceId, (current) => {
     const merged: CloudSwipeState = {
       ...current.cloud.swipe,
@@ -1203,6 +1265,7 @@ export function setWorkspaceCloudSwipeState(
       merged.leftLayerId = merged.leftLayerId ?? swipeableLayers[1].id;
       merged.rightLayerId = merged.rightLayerId ?? swipeableLayers[0].id;
     }
+    finalSwipe = merged;
     return {
       ...current,
       cloud: {
@@ -1211,6 +1274,9 @@ export function setWorkspaceCloudSwipeState(
       },
     };
   });
+  if (finalSwipe) {
+    setRegistrySwipeState(workspaceId, finalSwipe);
+  }
 }
 
 export function zoomToWorkspaceCloudBbox(
@@ -1230,6 +1296,7 @@ export function zoomToWorkspaceCloudBbox(
 }
 
 export function resetWorkspaceCloudLayers(workspaceId: MapWorkspaceId): void {
+  resetRegistryWorkspace(workspaceId);
   if (!storeSnapshot.workspaces[workspaceId]) return;
   updateWorkspace(workspaceId, (current) => ({
     ...current,
@@ -1242,6 +1309,7 @@ export function migrateWorkspaceCloudLayers(
   toWorkspaceId: MapWorkspaceId,
 ): void {
   if (fromWorkspaceId === toWorkspaceId) return;
+  migrateRegistryWorkspace(fromWorkspaceId, toWorkspaceId);
   const src = getWorkspaceCloudSnapshot(fromWorkspaceId);
   if (src.layers.length === 0) return;
   const clonedSrcLayers = src.layers.map(deepCloneCloudLayer);
@@ -1265,7 +1333,13 @@ export function migrateWorkspaceCloudLayers(
       },
     };
   });
-  resetWorkspaceCloudLayers(fromWorkspaceId);
+  // Clear only the legacy cloud bucket of fromWorkspaceId (registry already migrated atomically)
+  if (storeSnapshot.workspaces[fromWorkspaceId]) {
+    updateWorkspace(fromWorkspaceId, (current) => ({
+      ...current,
+      cloud: createEmptyCloudSnapshot(),
+    }));
+  }
 }
 
 /**
@@ -1306,6 +1380,7 @@ export function copyWorkspaceCloudLayersToManual(
   sourceWorkspaceId: MapWorkspaceId,
 ): number {
   if (sourceWorkspaceId === "manual") return 0;
+  copyRegistryWorkspaceTo(sourceWorkspaceId, "manual", { clearTurnSeq: true });
   const src = getWorkspaceCloudSnapshot(sourceWorkspaceId);
   if (src.layers.length === 0) return 0;
   const clonedLayers: CloudMapLayerItem[] = src.layers.map((layer) => {
@@ -1353,8 +1428,8 @@ export function copyWorkspaceCloudLayersToManual(
 }
 
 /**
- * Atomic turn-revert rollback for session-scoped cloud layers:
- * Removes all cloud layers in `workspaceId` whose `createdAtEventSeq >= beforeSeq`
+ * Atomic turn-revert rollback for session-scoped layers across ALL sourceKinds:
+ * Removes all layers in `workspaceId` whose `createdAtEventSeq / agentTurnSeq >= beforeSeq`
  * and clears any dangling swipe references pointing to removed layers.
  */
 export function truncateWorkspaceCloudLayersFromSeq(
@@ -1362,25 +1437,30 @@ export function truncateWorkspaceCloudLayersFromSeq(
   beforeSeq: number,
 ): string[] {
   if (!Number.isFinite(beforeSeq) || beforeSeq <= 0) return [];
-  const removedIds: string[] = [];
+  const registryRemoved = truncateRegistryWorkspaceFromSeq(workspaceId, beforeSeq);
+  const removedSet = new Set<string>(registryRemoved);
   updateWorkspace(workspaceId, (current) => {
     const kept: CloudMapLayerItem[] = [];
+    let cloudRemoved = false;
     for (const layer of current.cloud.layers) {
       if (
         typeof layer.createdAtEventSeq === "number" &&
         Number.isFinite(layer.createdAtEventSeq) &&
         layer.createdAtEventSeq >= beforeSeq
       ) {
-        removedIds.push(layer.id);
+        removedSet.add(layer.id);
+        cloudRemoved = true;
       } else {
         kept.push(layer);
       }
     }
-    if (removedIds.length === 0) return null;
-    const removedSet = new Set(removedIds);
+    if (!cloudRemoved && removedSet.size === 0) return null;
     const nextLayersById: Record<string, MapLayerRecord> = {};
     for (const [id, rec] of Object.entries(current.layersById)) {
-      if (rec.source.geeLayerId && removedSet.has(rec.source.geeLayerId)) {
+      if (
+        removedSet.has(id) ||
+        (rec.source.geeLayerId && removedSet.has(rec.source.geeLayerId))
+      ) {
         continue;
       }
       nextLayersById[id] = rec;
@@ -1398,14 +1478,16 @@ export function truncateWorkspaceCloudLayersFromSeq(
       },
     };
   });
-  return removedIds;
+  return Array.from(removedSet);
 }
 
 export function resetWorkspaceLayers(workspaceId: MapWorkspaceId): void {
+  resetRegistryWorkspace(workspaceId);
   updateWorkspace(workspaceId, () => createEmptyWorkspace(workspaceId));
 }
 
 export function resetMapLayerStoreForTest(): void {
+  resetMapLayerRegistryForTest();
   storeSnapshot = {
     schemaVersion: 1,
     workspaces: {

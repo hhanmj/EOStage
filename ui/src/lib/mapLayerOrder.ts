@@ -1,3 +1,9 @@
+/**
+ * @deprecated Legacy Leaflet pane z-index constants.
+ * New MapLibre GL JS layers MUST use the 8-anchor stack in
+ * `ui/src/lib/spatial/mapLayerAnchors.ts` and `MapLayerReconciler`
+ * (`ui/src/lib/spatial/mapLayerReconciler.ts`).
+ */
 export const MAP_TILE_Z_INDEX = {
   base: 0,
   imageAnnotation: 10,

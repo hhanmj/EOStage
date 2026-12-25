@@ -17,6 +17,7 @@ import {
 import type { Bbox } from "@/lib/bridge";
 import { getCurrentLocale, translate, useI18n } from "@/i18n";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import { getLayerSourceBadgeKind } from "@/lib/mapLayers/legacyAdapters";
 import { cn } from "@/lib/utils";
 import {
   GEE_PALETTE_PRESETS,
@@ -320,7 +321,7 @@ export function GeeLayerStackHud({
     (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
   );
   const hasLocalLayers = layers.some(
-    (l) => l.sourceKind === "local_raster" || l.sourceKind === "local_vector"
+    (l) => getLayerSourceBadgeKind(l) !== "gee_cloud"
   );
   const swipeBadgesTopClass =
     hasTopSplitHeader && hasControlledPin && onClearSwipe ? "top-24" : "top-14";
@@ -555,6 +556,13 @@ export function GeeLayerStackHud({
                 const isPeriodLayer = layer.operation === "before" || layer.operation === "after";
                 const isLeft = swipe.enabled && swipe.leftLayerId === layer.id;
                 const isRight = swipe.enabled && swipe.rightLayerId === layer.id;
+                const sourceBadgeKind = getLayerSourceBadgeKind(layer);
+                const sourceBadgeLabel =
+                  sourceBadgeKind === "local_file"
+                    ? t("mapWorkbench.gee.sourceBadgeLocalFile")
+                    : sourceBadgeKind === "geo_compute"
+                      ? t("mapWorkbench.gee.sourceBadgeGeoCompute")
+                      : t("mapWorkbench.gee.sourceBadgeGeeCloud");
                 const gradientCss =
                   layer.palette && layer.palette.length >= 2
                     ? `linear-gradient(to right, ${layer.palette.join(", ")})`
@@ -590,6 +598,17 @@ export function GeeLayerStackHud({
                         title={formatCleanSwipeLayerTitle(layer.title)}
                       >
                         {formatCleanSwipeLayerTitle(layer.title)}
+                      </span>
+                      <span
+                        data-testid={`gee-layer-source-badge-${layer.id}`}
+                        className={cn(
+                          "shrink-0 rounded-full border px-2 py-1 text-xs font-semibold leading-none",
+                          sourceBadgeKind === "gee_cloud"
+                            ? "border-sp-accent/30 bg-sp-accent/10 text-sp-accent"
+                            : "border-sp-line bg-sp-surface-muted text-sp-text-secondary"
+                        )}
+                      >
+                        {sourceBadgeLabel}
                       </span>
                       {layer.artifactId && layer.tileUrlTemplate && !isPeriodLayer && (
                         <button
