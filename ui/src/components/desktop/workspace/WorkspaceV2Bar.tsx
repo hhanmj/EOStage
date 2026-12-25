@@ -9,10 +9,12 @@ import {
   Settings2,
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
+import { subscribeDesktopHostEvent } from "../../../lib/desktopHostEvents.ts";
 import {
   getCachedActiveWorkspaceId,
   getCachedWorkspaceDetail,
   getCachedWorkspaceList,
+  middleTruncatePath,
   workspaceV2GetDetail,
   workspaceV2List,
   workspaceV2SelectActive,
@@ -43,19 +45,26 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
   const [mountsOpen, setMountsOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const reqSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     try {
       const list = await workspaceV2List(false);
+      if (reqId !== reqSeqRef.current) return;
       setWorkspaces(list);
       const activeSummary = list.find((item) => item.active) ?? list[0] ?? null;
       if (activeSummary) {
         const detail = await workspaceV2GetDetail(activeSummary.workspace.workspace_id);
+        if (reqId !== reqSeqRef.current) return;
         setActiveDetail(detail);
         onActiveWorkspaceChange?.(detail);
+      } else {
+        setActiveDetail(null);
       }
       setError(null);
     } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
       setError(
         t("agent.workspaceV2.loadError", {
           error: err instanceof Error ? err.message : String(err),
@@ -68,6 +77,26 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
     void refresh();
   }, [refresh]);
 
+  // Subscribe to backend `agent:workspace-sync` host event and in-app custom event.
+  useEffect(() => {
+    const handleLocalSync = () => {
+      void refresh();
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("agent:workspace-sync", handleLocalSync);
+    }
+    const unlistenHost = subscribeDesktopHostEvent("agent:workspace-sync", () => {
+      void refresh();
+    });
+
+    return () => {
+      unlistenHost();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("agent:workspace-sync", handleLocalSync);
+      }
+    };
+  }, [refresh]);
+
   useEffect(() => {
     if (!menuOpen) return;
     const handleOutside = (event: MouseEvent) => {
@@ -75,20 +104,33 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
         setMenuOpen(false);
       }
     };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
     document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, [menuOpen]);
 
   const handleSelectWorkspace = async (workspaceId: string) => {
     setMenuOpen(false);
+    const reqId = ++reqSeqRef.current;
     try {
       const detail = await workspaceV2SelectActive(workspaceId);
+      if (reqId !== reqSeqRef.current) return;
       setActiveDetail(detail);
       onActiveWorkspaceChange?.(detail);
       const list = await workspaceV2List(false);
+      if (reqId !== reqSeqRef.current) return;
       setWorkspaces(list);
       setError(null);
     } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
       setError(
         t("agent.workspaceV2.loadError", {
           error: err instanceof Error ? err.message : String(err),
@@ -108,7 +150,11 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
   const aoiName = activeDetail?.spatial_context?.aoi_name?.trim() || "";
 
   return (
-    <div ref={containerRef} className="relative inline-flex items-center gap-1.5" data-testid="workspace-v2-bar">
+    <div
+      ref={containerRef}
+      className="relative inline-flex items-center gap-1.5"
+      data-testid="workspace-v2-bar"
+    >
       <button
         type="button"
         onClick={() => setMenuOpen((v) => !v)}
@@ -147,7 +193,7 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
 
       {menuOpen && (
         <div
-          className="absolute left-0 top-full z-40 mt-1.5 w-72 rounded-card border border-sp-line bg-sp-surface p-1.5 shadow-sp-lg"
+          className="absolute left-0 top-full z-40 mt-1.5 w-72 rounded-sp-card border border-sp-line bg-sp-surface p-1.5 shadow-sp-overlay"
           data-testid="workspace-v2-popover"
         >
           <div className="px-2 py-1 text-xs font-medium text-sp-text-muted">
@@ -173,8 +219,11 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
                       {item.workspace.name}
                     </div>
                     {item.workspace.root_dir && (
-                      <div className="truncate font-mono text-xs text-sp-text-muted">
-                        {item.workspace.root_dir}
+                      <div
+                        title={item.workspace.root_dir}
+                        className="truncate font-mono text-xs text-sp-text-muted"
+                      >
+                        {middleTruncatePath(item.workspace.root_dir, 36)}
                       </div>
                     )}
                   </div>
@@ -225,7 +274,7 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
         onCreated={(detail) => {
           setActiveDetail(detail);
           onActiveWorkspaceChange?.(detail);
-          void workspaceV2List(false).then(setWorkspaces).catch(() => {});
+          void refresh();
         }}
       />
 
@@ -237,6 +286,10 @@ export function WorkspaceV2Bar({ onActiveWorkspaceChange }: WorkspaceV2BarProps)
           setActiveDetail(detail);
           onActiveWorkspaceChange?.(detail);
           void workspaceV2List(false).then(setWorkspaces).catch(() => {});
+        }}
+        onRemovedOrArchived={() => {
+          setMountsOpen(false);
+          void refresh();
         }}
       />
     </div>

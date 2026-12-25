@@ -1,23 +1,31 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
+  Archive,
   CheckCircle2,
   FolderLock,
   FolderOpen,
   HardDrive,
+  Layers,
   Plus,
   RefreshCw,
+  Save,
   Trash2,
-  AlertTriangle,
   X,
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
 import {
+  middleTruncatePath,
   validateMountAlias,
+  workspaceV2Archive,
+  workspaceV2Delete,
+  workspaceV2GetDetail,
   workspaceV2MountRemove,
   workspaceV2MountUpsert,
   workspaceV2PickDirectory,
+  workspaceV2SpatialSave,
   workspaceV2SyncManifest,
-  workspaceV2GetDetail,
+  workspaceV2Update,
 } from "../../../lib/workspaceComputeBridge.ts";
 import type { WorkspaceDetailView } from "../../../shell/api/workspaceComputeTypes.ts";
 
@@ -26,6 +34,7 @@ export interface WorkspaceMountManagerProps {
   detail: WorkspaceDetailView | null;
   onClose: () => void;
   onUpdated: (detail: WorkspaceDetailView) => void;
+  onRemovedOrArchived?: () => void;
 }
 
 export function WorkspaceMountManager({
@@ -33,18 +42,44 @@ export function WorkspaceMountManager({
   detail,
   onClose,
   onUpdated,
+  onRemovedOrArchived,
 }: WorkspaceMountManagerProps) {
   const [alias, setAlias] = useState("");
+  const [aliasTouched, setAliasTouched] = useState(false);
   const [uriOrPath, setUriOrPath] = useState("");
   const [mediaHint, setMediaHint] = useState("");
+  const [editName, setEditName] = useState("");
+  const [editAoiName, setEditAoiName] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open || !detail) return;
+    setEditName(detail.workspace.name);
+    setEditAoiName(detail.spatial_context?.aoi_name ?? "");
+    setConfirmDelete(false);
+    setAliasTouched(false);
+    setError(null);
+  }, [open, detail?.workspace.workspace_id, detail?.workspace.name, detail?.spatial_context?.aoi_name]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
+
   const aliasValidation = useMemo(() => {
-    if (!alias) return null;
+    if (!aliasTouched || !alias) return null;
     return validateMountAlias(alias);
-  }, [alias]);
+  }, [alias, aliasTouched]);
 
   if (!open || !detail) return null;
 
@@ -80,6 +115,7 @@ export function WorkspaceMountManager({
 
   const handleAddMount = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAliasTouched(true);
     const errCode = validateMountAlias(alias);
     if (errCode === "empty") {
       setError(t("agent.workspaceV2.aliasEmptyError"));
@@ -107,6 +143,7 @@ export function WorkspaceMountManager({
       });
       const refreshed = await workspaceV2GetDetail(detail.workspace.workspace_id);
       setAlias("");
+      setAliasTouched(false);
       setUriOrPath("");
       setMediaHint("");
       onUpdated(refreshed);
@@ -156,6 +193,94 @@ export function WorkspaceMountManager({
     }
   };
 
+  const handleSaveName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = editName.trim();
+    if (!trimmed || trimmed === detail.workspace.name || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await workspaceV2Update({
+        workspace_id: detail.workspace.workspace_id,
+        name: trimmed,
+      });
+      onUpdated(updated);
+    } catch (err) {
+      setError(
+        t("agent.workspaceV2.updateError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveSpatial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = editAoiName.trim();
+    if (!trimmed || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await workspaceV2SpatialSave(detail.workspace.workspace_id, {
+        aoi_name: trimmed,
+      });
+      const refreshed = await workspaceV2GetDetail(detail.workspace.workspace_id);
+      onUpdated(refreshed);
+    } catch (err) {
+      setError(
+        t("agent.workspaceV2.updateError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleArchiveWorkspace = async () => {
+    if (busy || detail.workspace.is_default) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await workspaceV2Archive(detail.workspace.workspace_id, true);
+      onRemovedOrArchived?.();
+    } catch (err) {
+      setError(
+        t("agent.workspaceV2.archiveError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteWorkspace = async () => {
+    if (busy || detail.workspace.is_default) return;
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await workspaceV2Delete(detail.workspace.workspace_id);
+      onRemovedOrArchived?.();
+    } catch (err) {
+      setError(
+        t("agent.workspaceV2.deleteError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rootDisplay = detail.workspace.root_dir || detail.workspace.scratch_root;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-sp-canvas/70 p-4"
@@ -163,8 +288,11 @@ export function WorkspaceMountManager({
       aria-modal="true"
       aria-label={t("agent.workspaceV2.mountsTitle")}
       data-testid="workspace-v2-mount-manager"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-modal border border-sp-line bg-sp-surface shadow-sp-lg">
+      <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-sp-modal border border-sp-line bg-sp-surface shadow-sp-modal">
         <div className="flex items-center justify-between border-b border-sp-line px-5 py-4">
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold text-sp-text">
@@ -186,7 +314,7 @@ export function WorkspaceMountManager({
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {/* Zone W Writable Root + workspace.toml Sync */}
-          <section className="rounded-card border border-sp-line bg-sp-card p-3.5">
+          <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sp-text">
                 <HardDrive className="h-3.5 w-3.5 text-sp-accent" />
@@ -223,12 +351,18 @@ export function WorkspaceMountManager({
                 </button>
               </div>
             </div>
-            <div className="mt-2 truncate font-mono text-xs text-sp-text-secondary">
-              {detail.workspace.root_dir || detail.workspace.scratch_root}
+            <div
+              title={rootDisplay}
+              className="mt-2 truncate font-mono text-xs text-sp-text-secondary"
+            >
+              {middleTruncatePath(rootDisplay)}
             </div>
             {detail.manifest_path && (
-              <div className="mt-1 truncate font-mono text-xs text-sp-text-muted">
-                {detail.manifest_path}
+              <div
+                title={detail.manifest_path}
+                className="mt-1 truncate font-mono text-xs text-sp-text-muted"
+              >
+                {middleTruncatePath(detail.manifest_path)}
               </div>
             )}
           </section>
@@ -246,54 +380,60 @@ export function WorkspaceMountManager({
             </div>
 
             {roMounts.length === 0 ? (
-              <div className="rounded-card border border-dashed border-sp-line bg-sp-card/50 px-3.5 py-3 text-xs text-sp-text-muted">
+              <div className="rounded-sp-card border border-dashed border-sp-line bg-sp-card/50 px-3.5 py-3 text-xs text-sp-text-muted">
                 {t("agent.workspaceV2.noMounts")}
               </div>
             ) : (
               <ul className="space-y-2" data-testid="workspace-v2-ro-mounts-list">
-                {roMounts.map((item) => (
-                  <li
-                    key={item.mount.mount_id}
-                    className="flex items-start justify-between gap-3 rounded-card border border-sp-line bg-sp-card px-3.5 py-2.5"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-sp-text">
-                          {item.mount.alias}
-                        </span>
-                        {item.mount.media_hint && (
-                          <span className="rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-secondary">
-                            {item.mount.media_hint}
-                          </span>
-                        )}
-                        <span
-                          className={`inline-flex items-center gap-1 text-xs ${
-                            item.exists_on_disk
-                              ? "text-sp-success-text"
-                              : "text-sp-warning-text"
-                          }`}
-                        >
-                          {item.exists_on_disk
-                            ? t("agent.workspaceV2.mountExists")
-                            : t("agent.workspaceV2.mountMissing")}
-                        </span>
-                      </div>
-                      <div className="mt-1 truncate font-mono text-xs text-sp-text-muted">
-                        {item.resolved_local_path || item.mount.uri}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveMount(item.mount.alias)}
-                      disabled={busy}
-                      aria-label={t("agent.workspaceV2.mountRemoveBtn")}
-                      title={t("agent.workspaceV2.mountRemoveBtn")}
-                      className="rounded-sp-sm p-1.5 text-sp-text-muted transition-colors hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50"
+                {roMounts.map((item) => {
+                  const fullPath = item.resolved_local_path || item.mount.uri;
+                  return (
+                    <li
+                      key={item.mount.mount_id}
+                      className="flex items-start justify-between gap-3 rounded-sp-card border border-sp-line bg-sp-card px-3.5 py-2.5"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </li>
-                ))}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-sp-text">
+                            {item.mount.alias}
+                          </span>
+                          {item.mount.media_hint && (
+                            <span className="rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-secondary">
+                              {item.mount.media_hint}
+                            </span>
+                          )}
+                          <span
+                            className={`inline-flex items-center gap-1 text-xs ${
+                              item.exists_on_disk
+                                ? "text-sp-success-text"
+                                : "text-sp-warning-text"
+                            }`}
+                          >
+                            {item.exists_on_disk
+                              ? t("agent.workspaceV2.mountExists")
+                              : t("agent.workspaceV2.mountMissing")}
+                          </span>
+                        </div>
+                        <div
+                          title={fullPath}
+                          className="mt-1 truncate font-mono text-xs text-sp-text-muted"
+                        >
+                          {middleTruncatePath(fullPath)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveMount(item.mount.alias)}
+                        disabled={busy}
+                        aria-label={t("agent.workspaceV2.mountRemoveBtn")}
+                        title={t("agent.workspaceV2.mountRemoveBtn")}
+                        className="rounded-sp-sm p-1.5 text-sp-text-muted transition-colors hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -301,7 +441,7 @@ export function WorkspaceMountManager({
           {/* Add Read-Only Mount Form */}
           <form
             onSubmit={handleAddMount}
-            className="space-y-3 rounded-card border border-sp-line bg-sp-card p-3.5"
+            className="space-y-3 rounded-sp-card border border-sp-line bg-sp-card p-3.5"
           >
             <div className="text-xs font-semibold text-sp-text">
               {t("agent.workspaceV2.addMountTitle")}
@@ -319,6 +459,7 @@ export function WorkspaceMountManager({
                   type="text"
                   value={alias}
                   onChange={(e) => setAlias(e.target.value)}
+                  onBlur={() => setAliasTouched(true)}
                   placeholder={t("agent.workspaceV2.mountAliasPlaceholder")}
                   className="w-full rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 font-mono text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
                 />
@@ -381,13 +522,91 @@ export function WorkspaceMountManager({
               <button
                 type="submit"
                 disabled={!canAdd}
-                className="inline-flex items-center gap-1.5 rounded-sp-md bg-sp-accent px-3 py-1.5 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-sp-md bg-sp-accent-fill px-3 py-1.5 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
                 {t("agent.workspaceV2.mountAddBtn")}
               </button>
             </div>
           </form>
+
+          {/* Workspace Metadata, Spatial Context & Lifecycle */}
+          <section className="space-y-3 rounded-sp-card border border-sp-line bg-sp-card p-3.5">
+            <div className="text-xs font-semibold text-sp-text">
+              {t("agent.workspaceV2.editWorkspaceHeading")}
+            </div>
+
+            <form onSubmit={handleSaveName} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                aria-label={t("agent.workspaceV2.nameLabel")}
+                data-testid="workspace-v2-edit-name-input"
+                className="min-w-0 flex-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs text-sp-text focus:border-sp-accent focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={busy || !editName.trim() || editName.trim() === detail.workspace.name}
+                data-testid="workspace-v2-save-name-btn"
+                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+              >
+                <Save className="h-3 w-3" />
+                {t("agent.workspaceV2.saveWorkspaceBtn")}
+              </button>
+            </form>
+
+            <form onSubmit={handleSaveSpatial} className="flex items-center gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Layers className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-sp-text-muted" />
+                <input
+                  type="text"
+                  value={editAoiName}
+                  onChange={(e) => setEditAoiName(e.target.value)}
+                  placeholder={t("agent.workspaceV2.aoiPlaceholder")}
+                  aria-label={t("agent.workspaceV2.spatialHeading")}
+                  data-testid="workspace-v2-edit-aoi-input"
+                  className="w-full rounded-sp-md border border-sp-line bg-sp-surface py-1.5 pl-8 pr-2.5 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy || !editAoiName.trim()}
+                data-testid="workspace-v2-save-aoi-btn"
+                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+              >
+                <Save className="h-3 w-3" />
+                {t("agent.workspaceV2.saveSpatialBtn")}
+              </button>
+            </form>
+
+            {!detail.workspace.is_default && (
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-sp-line pt-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleArchiveWorkspace()}
+                  disabled={busy}
+                  data-testid="workspace-v2-archive-btn"
+                  className="inline-flex items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text-secondary transition-colors hover:bg-sp-hover hover:text-sp-text disabled:opacity-50"
+                >
+                  <Archive className="h-3.5 w-3.5" />
+                  {t("agent.workspaceV2.archiveWorkspaceBtn")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteWorkspace()}
+                  disabled={busy}
+                  data-testid="workspace-v2-delete-btn"
+                  className="inline-flex items-center gap-1 rounded-sp-md border border-sp-danger-text/30 bg-sp-danger-bg px-2.5 py-1.5 text-xs font-medium text-sp-danger-text transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {confirmDelete
+                    ? t("agent.workspaceV2.confirmDeleteBtn")
+                    : t("agent.workspaceV2.deleteWorkspaceBtn")}
+                </button>
+              </div>
+            )}
+          </section>
 
           {error && (
             <div className="rounded-sp-md border border-sp-danger-text/30 bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text">

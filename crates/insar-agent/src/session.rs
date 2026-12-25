@@ -2773,6 +2773,61 @@ fn export_card_payload(summary: Option<&Value>) -> Option<Value> {
     }))
 }
 
+/// Bounded structured `geo_compute` card payload attached to `tool_round` events
+/// when `tool_id == "geo_compute"` finishes, so the desktop UI renders `<GeoComputeCard>`
+/// directly from live stream events.
+fn geo_compute_card_payload(tool_id: &str, summary: Option<&Value>) -> Option<Value> {
+    if tool_id != "geo_compute" {
+        return None;
+    }
+    let summary = summary?;
+    let run_id = summary.get("run_id").and_then(Value::as_str)?;
+    let workspace_id = summary.get("workspace_id").and_then(Value::as_str)?;
+    let status = summary.get("status").and_then(Value::as_str)?;
+    let script = summary.get("script")?.as_object()?;
+    let artifacts = summary.get("artifacts")?.as_array()?;
+    let bound_log = |raw: &str| -> String {
+        const MAX_LOG_CHARS: usize = 16_384;
+        if raw.chars().count() <= MAX_LOG_CHARS {
+            raw.to_owned()
+        } else {
+            let mut out: String = raw.chars().take(MAX_LOG_CHARS).collect();
+            out.push_str("\n...[truncated]");
+            out
+        }
+    };
+    let logs = summary.get("logs").and_then(Value::as_object).map(|l| {
+        json!({
+            "stdout": l.get("stdout").and_then(Value::as_str).map(bound_log).unwrap_or_default(),
+            "stderr": l.get("stderr").and_then(Value::as_str).map(bound_log).unwrap_or_default(),
+            "truncated": l.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+            "complete": l.get("complete").and_then(Value::as_bool).unwrap_or(true),
+            "full_log_rel_path": l.get("full_log_rel_path").cloned().unwrap_or(Value::Null),
+        })
+    }).unwrap_or_else(|| {
+        json!({
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "complete": true,
+            "full_log_rel_path": Value::Null,
+        })
+    });
+    Some(json!({
+        "run_id": run_id,
+        "workspace_id": workspace_id,
+        "target_id": summary.get("target_id").and_then(Value::as_str).unwrap_or("local"),
+        "status": status,
+        "exit_code": summary.get("exit_code").and_then(Value::as_i64).unwrap_or(0),
+        "duration_ms": summary.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+        "script": Value::Object(script.clone()),
+        "env_fingerprint": summary.get("env_fingerprint").cloned().unwrap_or(Value::Null),
+        "logs": logs,
+        "artifacts": Value::Array(artifacts.clone()),
+        "lineage_entry_id": summary.get("lineage_entry_id").and_then(Value::as_str).unwrap_or(""),
+    }))
+}
+
 /// Why a tool call the model made was not carried out (L4 r7 P1-2): a read
 /// tool called directly, or an approved plan step. Like `PlanRefusal`, the
 /// model gets the reason and what to fix, and the run record a `tool_denied`
@@ -8604,6 +8659,11 @@ where
                         {
                             obj.insert("remote_contacted".into(), Value::Bool(rc));
                         }
+                    }
+                }
+                if let Some(geo_out) = geo_compute_card_payload(&call.name, summary) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("geo_compute_output".into(), geo_out);
                     }
                 }
             }

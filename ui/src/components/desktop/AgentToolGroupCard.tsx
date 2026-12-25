@@ -271,6 +271,22 @@ export function AgentToolGroupCard({
           rawRound.result_count === 0)
     );
 
+  const collapsedGeoComputeOutputs = !isExpanded
+    ? rawRounds
+        .map((rawRound) => {
+          const rawRec = rawRound as Record<string, unknown> | undefined;
+          return (
+            parseGeoComputeOutput(rawRec?.geo_compute_output) ??
+            parseGeoComputeOutput(rawRec?.output) ??
+            parseGeoComputeOutput(rawRec?.result) ??
+            parseGeoComputeOutput(rawRec?.output_summary)
+          );
+        })
+        .filter(
+          (out): out is NonNullable<ReturnType<typeof parseGeoComputeOutput>> => Boolean(out)
+        )
+    : [];
+
   return (
     <div
       data-testid="agent-tool-group-card"
@@ -452,6 +468,7 @@ export function AgentToolGroupCard({
                   ? rawRec.output_summary.trim()
                   : null);
               const geoComputeOutput =
+                parseGeoComputeOutput(rawRec?.geo_compute_output) ??
                 parseGeoComputeOutput(rawRec?.output) ??
                 parseGeoComputeOutput(rawRec?.result) ??
                 parseGeoComputeOutput(outputSummary);
@@ -636,7 +653,7 @@ export function AgentToolGroupCard({
 
                     <CollapsiblePanel
                       open={Boolean(
-                        isRowDetailOpen &&
+                        (isRowDetailOpen || Boolean(geoComputeOutput)) &&
                           (inputSummary ||
                             outputSummary ||
                             geoComputeOutput ||
@@ -723,6 +740,17 @@ export function AgentToolGroupCard({
           </div>
         </div>
       </CollapsiblePanel>
+      {collapsedGeoComputeOutputs.length > 0 && (
+        <div className="mt-1 space-y-2">
+          {collapsedGeoComputeOutputs.map((out) => (
+            <GeoComputeCard
+              key={`${out.workspace_id}:${out.run_id}`}
+              output={out}
+              onOpenLineage={onOpenLineage}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

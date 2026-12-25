@@ -154,7 +154,8 @@ export type GeoComputeArtifactQuicklook = {
 
 export type GeoComputeArtifact = {
   rel_path: string;
-  uri: string;
+  uri?: string;
+  workspace_id?: string;
   kind: string;
   size_bytes: number;
   sha256: string;
@@ -207,7 +208,7 @@ export type LineageOutputRef = {
 };
 
 export type LineageEntry = {
-  schema_version: string;
+  schema_version: number;
   lineage_entry_id: string;
   run_id: string;
   workspace_id: string;
@@ -267,6 +268,13 @@ export type ReproScriptExportView = {
   embedded_source: boolean;
 };
 
+export type ReproScriptSaveResult = {
+  ok: boolean;
+  cancelled: boolean;
+  destination: string | null;
+  bytes_written: number;
+};
+
 export type SteerChannel = "steer" | "aside" | "follow_up";
 
 export type SteerItem = {
@@ -298,10 +306,10 @@ export type CompactionStatusEvent = {
   error_code?: string | null;
 };
 
+/** Exact Rust wire struct `insar_agent::history::PinnedConstraint`. */
 export type PinnedConstraint = {
-  constraint_id: string;
-  kind: string;
-  label: string;
-  value_json: string;
+  id: string;
+  text: string;
+  scope?: string;
   created_at?: string;
 };

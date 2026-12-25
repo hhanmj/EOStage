@@ -14565,6 +14565,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleSelectWorkspace = useCallback(
     async (workspaceId: string) => {
+      const agent = getDesktopShellBridge()?.agent;
+      if (agent?.workspaceV2SelectActive) {
+        await agent.workspaceV2SelectActive(workspaceId).catch(() => {});
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("agent:workspace-sync"));
+        }
+      }
       const wsSessions = paletteSessions.filter((s) => s.workspace_id === workspaceId);
       if (wsSessions.length > 0) {
         const latest = [...wsSessions].sort((a, b) =>
@@ -14573,7 +14580,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         handleOpenSessionFromNav(latest.session_id);
         return;
       }
-      const agent = getDesktopShellBridge()?.agent;
       if (agent?.sessionsCreate) {
         try {
           const created = await agent.sessionsCreate(null, workspaceId);

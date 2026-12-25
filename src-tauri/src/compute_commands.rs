@@ -72,6 +72,14 @@ pub struct ReproScriptExportView {
     pub embedded_source: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproScriptSaveResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub destination: Option<String>,
+    pub bytes_written: u64,
+}
+
 fn compute_err(code: &'static str, detail: impl Into<String>) -> ShellError {
     let mut err = ShellError::with_code(code, "compute.error");
     err.context = Some(detail.into());
@@ -880,6 +888,72 @@ pub async fn compute_export_repro_script(
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn compute_save_repro_script(
+    window: WebviewWindow,
+    workspace_id: String,
+    run_id: String,
+) -> Result<ReproScriptSaveResult, ShellError> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let app_for_export = app.clone();
+    let repro = tauri::async_runtime::spawn_blocking(move || {
+        let (root, scratch) = app_for_export
+            .state::<AgentHostState>()
+            .application()
+            .with_store(|store| resolve_workspace_root_and_scratch(store, &workspace_id))
+            .map_err(agent_error)??;
+        export_repro_script_core(&workspace_id, &root, &scratch, &run_id)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    let suggested_name = repro.filename.clone();
+    let app_for_dialog = app.clone();
+    let window_for_dialog = window.clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_parent(&window_for_dialog)
+            .set_file_name(&suggested_name)
+            .add_filter("Python", &["py"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
+
+    let Some(destination_fp) = chosen else {
+        return Ok(ReproScriptSaveResult {
+            ok: true,
+            cancelled: true,
+            destination: None,
+            bytes_written: 0,
+        });
+    };
+    let destination = destination_fp
+        .into_path()
+        .map_err(|err| compute_err("COMPUTE_SAVE_INVALID_DESTINATION", err.to_string()))?;
+    let bytes = repro.python_script.into_bytes();
+    let bytes_written = bytes.len() as u64;
+    let dest_display = destination.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::write(&destination, &bytes)
+            .map_err(|err| compute_err("COMPUTE_SAVE_FAILED", err.to_string()))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    Ok(ReproScriptSaveResult {
+        ok: true,
+        cancelled: false,
+        destination: Some(dest_display),
+        bytes_written,
+    })
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ import { GeoLineageDrawer } from "./compute/GeoLineageDrawer";
 import {
   agentRunSteer,
   agentRunSteerClear,
+  agentRunSteerList,
   agentRunSteerWithdraw,
 } from "@/lib/workspaceComputeBridge";
 import {
@@ -3489,6 +3490,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const [steerQueueItems, setSteerQueueItems] = useState<SteerItem[]>([]);
+  const steerQueueItemsRef = useRef<SteerItem[]>([]);
+  steerQueueItemsRef.current = steerQueueItems;
+  const steerReqSeqRef = useRef(0);
   const appliedSteerIds = useMemo(() => extractAppliedSteerIds(events), [events]);
   const visibleSteerQueue = useMemo(
     () =>
@@ -3504,16 +3508,32 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [events]
   );
   useEffect(() => {
-    if (!activeRunId) setSteerQueueItems([]);
-  }, [activeRunId]);
+    const reqId = ++steerReqSeqRef.current;
+    setSteerQueueItems([]);
+    if (!activeSessionId || !activeRunId) return;
+    void agentRunSteerList(activeSessionId, activeRunId)
+      .then((items) => {
+        if (reqId !== steerReqSeqRef.current) return;
+        if (activeSessionIdRef.current !== activeSessionId) return;
+        setSteerQueueItems(items);
+      })
+      .catch(() => {
+        // ignore if run already finished
+      });
+  }, [activeSessionId, activeRunId]);
   const handleEnqueueSteer = useCallback(
     async (channel: SteerChannel, text: string) => {
       const sid = activeSessionIdRef.current;
-      if (!sid || !activeRunId) return;
+      const rid = activeRunId;
+      if (!sid || !rid) return;
+      const reqId = steerReqSeqRef.current;
       const optimisticId = `opt-${Date.now()}`;
       try {
-        const item = await agentRunSteer(sid, activeRunId, channel, text, optimisticId);
-        setSteerQueueItems((prev) => [...prev, item]);
+        const item = await agentRunSteer(sid, rid, channel, text, optimisticId);
+        if (reqId !== steerReqSeqRef.current || activeSessionIdRef.current !== sid) return;
+        setSteerQueueItems((prev) =>
+          prev.some((existing) => existing.steer_id === item.steer_id) ? prev : [...prev, item]
+        );
       } catch (err) {
         setActionError(
           t("agent.steerQueue.enqueueError", {
@@ -3527,9 +3547,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const handleWithdrawSteer = useCallback(
     async (steerId: string) => {
       const sid = activeSessionIdRef.current;
-      if (!sid || !activeRunId) return;
+      const rid = activeRunId;
+      if (!sid || !rid) return;
+      const reqId = steerReqSeqRef.current;
       try {
-        await agentRunSteerWithdraw(sid, activeRunId, steerId);
+        await agentRunSteerWithdraw(sid, rid, steerId);
+        if (reqId !== steerReqSeqRef.current || activeSessionIdRef.current !== sid) return;
         setSteerQueueItems((prev) => prev.filter((item) => item.steer_id !== steerId));
       } catch {
         // ignore if already consumed
@@ -3539,9 +3562,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
   const handleClearSteerQueue = useCallback(async () => {
     const sid = activeSessionIdRef.current;
-    if (!sid || !activeRunId) return;
+    const rid = activeRunId;
+    if (!sid || !rid) return;
+    const reqId = steerReqSeqRef.current;
     try {
-      await agentRunSteerClear(sid, activeRunId);
+      await agentRunSteerClear(sid, rid);
+      if (reqId !== steerReqSeqRef.current || activeSessionIdRef.current !== sid) return;
       setSteerQueueItems([]);
     } catch {
       // ignore if already cleared
@@ -4478,16 +4504,54 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 return next;
               });
             }
-            setActiveRunId(null);
             liveDeltaStore.setImmediate(null);
             runThinkingStartedAtCache.delete(activeRunId);
             invalidateSubscriptionQuotaCache(resolvedChId);
-            const updatedRuns = await bridge.agent!.runsList(activeSessionId);
+            const hasPendingFollowUp =
+              page.events.some((e) => String((e as { kind?: unknown }).kind) === "steer_follow_up_ready") ||
+              steerQueueItemsRef.current.some((item) => item.channel === "follow_up");
+            let updatedRuns = await bridge.agent!.runsList(activeSessionId);
+            let chainedRun = updatedRuns.find(
+              (r) => r.status === "running" && r.run_id !== activeRunId
+            );
+            if (!chainedRun && hasPendingFollowUp && terminalEvent.kind === "conclusion") {
+              for (const delayMs of [150, 300]) {
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+                if (
+                  pollEpoch !== streamEpochRef.current ||
+                  !sessionGuard.stillCurrent(token)
+                ) {
+                  break;
+                }
+                updatedRuns = await bridge.agent!.runsList(activeSessionId);
+                chainedRun = updatedRuns.find(
+                  (r) => r.status === "running" && r.run_id !== activeRunId
+                );
+                if (chainedRun) break;
+              }
+            }
             if (
               pollEpoch === streamEpochRef.current &&
               sessionGuard.stillCurrent(token)
             ) {
               setRuns(updatedRuns);
+              if (chainedRun) {
+                setActiveRunId(chainedRun.run_id);
+                const nextReqId = ++steerReqSeqRef.current;
+                void agentRunSteerList(activeSessionId, chainedRun.run_id)
+                  .then((remaining) => {
+                    if (
+                      nextReqId !== steerReqSeqRef.current ||
+                      activeSessionIdRef.current !== activeSessionId
+                    ) {
+                      return;
+                    }
+                    setSteerQueueItems(remaining);
+                  })
+                  .catch(() => {});
+              } else {
+                setActiveRunId(null);
+              }
             }
           }
         } else if (checkRunsWhenIdle) {
@@ -8927,6 +8991,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   void handleFocusScenesOnMap({ preferGeeLayerZoom: true })
                                 }
                               />
+                            </div>
+                          );
+                        }
+
+                        case "steer_applied": {
+                          const chLabel =
+                            item.channel === "aside"
+                              ? t("agent.steerQueue.channelAside")
+                              : item.channel === "follow_up"
+                                ? t("agent.steerQueue.channelFollowUp")
+                                : t("agent.steerQueue.channelSteer");
+                          return (
+                            <div
+                              key={idx}
+                              id={`eo-stream-item-${idx}`}
+                              data-testid="eo-steer-applied-item"
+                              className="flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-card/70 px-3 py-1.5 text-xs text-sp-text-secondary"
+                            >
+                              <span className="shrink-0 rounded-full bg-sp-hover px-2 py-0.5 font-medium text-sp-accent">
+                                {t("agent.steerQueue.appliedTimelineLabel", { channel: chLabel })}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate text-sp-text select-text">
+                                {item.text}
+                              </span>
                             </div>
                           );
                         }

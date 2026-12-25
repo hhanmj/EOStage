@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -12,6 +12,7 @@ import { t } from "../../../i18n/index.ts";
 import {
   computeExportReproScript,
   computeReadWorkspaceLineage,
+  middleTruncatePath,
 } from "../../../lib/workspaceComputeBridge.ts";
 import type { WorkspaceLineageView } from "../../../shell/api/workspaceComputeTypes.ts";
 
@@ -29,25 +30,31 @@ export function GeoComputeLineagePanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exportingRunId, setExportingRunId] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     if (!workspaceId) {
       setLineage(null);
+      setError(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     setError(null);
     try {
       const view = await computeReadWorkspaceLineage(workspaceId, 20);
+      if (reqId !== reqSeqRef.current) return;
       setLineage(view);
     } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
     } finally {
-      setLoading(false);
+      if (reqId === reqSeqRef.current) setLoading(false);
     }
   }, [workspaceId]);
 
@@ -153,8 +160,11 @@ export function GeoComputeLineagePanel({
                     onClick={() => onOpenLineageDrawer(workspaceId, entry.run_id)}
                     className="min-w-0 flex-1 text-left"
                   >
-                    <div className="truncate font-mono text-xs font-medium text-sp-text">
-                      {entry.script.rel_path}
+                    <div
+                      title={entry.script.rel_path}
+                      className="truncate font-mono text-xs font-medium text-sp-text"
+                    >
+                      {middleTruncatePath(entry.script.rel_path, 38)}
                     </div>
                     <div className="truncate font-mono text-xs text-sp-text-muted">
                       {entry.run_id} · {t("agent.geoCompute.exitCode", { code: entry.exit_code })}

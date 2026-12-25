@@ -44,6 +44,18 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const canSubmit = name.trim().length > 0 && rootDir.trim().length > 0 && !submitting;
@@ -75,9 +87,7 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
         name: name.trim(),
         root_dir: rootDir.trim(),
         initial_conda_env: selectedEnv || null,
-        initial_spatial: aoiName.trim()
-          ? { aoi_name: aoiName.trim() }
-          : null,
+        initial_spatial: aoiName.trim() ? { aoi_name: aoiName.trim() } : null,
       });
       const activeDetail = await workspaceV2SelectActive(created.workspace.workspace_id);
       setName("");
@@ -110,8 +120,11 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
       aria-modal="true"
       aria-label={t("agent.workspaceV2.createTitle")}
       data-testid="workspace-v2-create-modal"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="w-full max-w-lg rounded-modal border border-sp-line bg-sp-surface shadow-sp-lg">
+      <div className="w-full max-w-lg rounded-sp-modal border border-sp-line bg-sp-surface shadow-sp-modal">
         <div className="flex items-start justify-between border-b border-sp-line px-5 py-4">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-sp-text">
@@ -199,7 +212,7 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
               <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
             </button>
             {envMenuOpen && (
-              <div className="absolute left-0 right-0 z-10 mt-1 max-h-44 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-surface p-1 shadow-sp-md">
+              <div className="absolute left-0 right-0 z-10 mt-1 max-h-44 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-surface p-1 shadow-sp-overlay">
                 <button
                   type="button"
                   onClick={() => {
@@ -275,7 +288,7 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
             <button
               type="submit"
               disabled={!canSubmit}
-              className="rounded-sp-md bg-sp-accent px-3.5 py-1.5 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-sp-md bg-sp-accent-fill px-3.5 py-1.5 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting
                 ? t("agent.workspaceV2.creating")

@@ -44,6 +44,7 @@ import type {
   LineageVerifyView,
   QuicklookDataUrlView,
   ReproScriptExportView,
+  ReproScriptSaveResult,
   SteerChannel,
   SteerItem,
   PinnedConstraint,
@@ -231,6 +232,7 @@ export type DesktopAgentBridge = {
   computeVerifyLineageChain?(workspaceId: string): Promise<LineageVerifyView>;
   computeReadQuicklookDataUrl?(workspaceId: string, pngRelPath: string): Promise<QuicklookDataUrlView>;
   computeExportReproScript?(workspaceId: string, runId: string): Promise<ReproScriptExportView>;
+  computeSaveReproScript?(workspaceId: string, runId: string): Promise<ReproScriptSaveResult>;
   runSteer?(sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null): Promise<SteerItem>;
   runSteerEnqueue?(sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null): Promise<SteerItem>;
   runSteerList?(sessionId: string, runId: string, channel?: SteerChannel | null): Promise<SteerItem[]>;

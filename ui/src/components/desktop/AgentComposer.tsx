@@ -1595,6 +1595,7 @@ export function AgentComposer({
             {/* Right: Pulse HUD (minimal circle or pro inline pills) + Model Picker + Single Circular Send Button */}
             <div className="flex flex-nowrap items-center justify-end gap-1.5 ml-auto min-w-0 flex-1">
               <AgentContextHud
+                sessionId={sessionId}
                 runs={contextRuns}
                 events={contextEvents}
                 draftText={value}

@@ -8,6 +8,7 @@ import {
   resetWorkspaceComputeMockState,
   workspaceV2Create,
   workspaceV2GetDetail,
+  workspaceV2SelectActive,
 } from "../../../lib/workspaceComputeBridge.ts";
 import { WorkspaceCreateModal } from "./WorkspaceCreateModal.tsx";
 import { WorkspaceMountManager } from "./WorkspaceMountManager.tsx";
@@ -18,19 +19,25 @@ test.afterEach(() => {
   resetWorkspaceComputeMockState();
 });
 
-test("WorkspaceCreateModal previews slug and creates & switches workspace", async () => {
+test("WorkspaceCreateModal previews slug, closes on Escape, and creates & switches workspace", async () => {
   let createdName = "";
+  let closedCount = 0;
   const { getByLabelText, getByTestId, getByRole } = render(
     <I18nProvider>
       <WorkspaceCreateModal
         open={true}
-        onClose={() => {}}
+        onClose={() => {
+          closedCount += 1;
+        }}
         onCreated={(detail) => {
           createdName = detail.workspace.name;
         }}
       />
     </I18nProvider>,
   );
+
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(closedCount, 1);
 
   const nameInput = getByLabelText(/Workspace Name|工作区名称|ワークスペース名/i);
   const rootInput = getByLabelText(/Local Root|本地根目录|ローカルルート/i);
@@ -47,14 +54,15 @@ test("WorkspaceCreateModal previews slug and creates & switches workspace", asyn
   });
 });
 
-test("WorkspaceMountManager blocks reserved scratch alias and adds/removes Zone R mounts", async () => {
+test("WorkspaceMountManager defers alias error until blur, allows numeric-start alias, and supports workspace actions", async () => {
   const created = await workspaceV2Create({
     name: "Mount Test",
     root_dir: "/tmp/mount-test",
   });
   let latestDetail = created;
+  let removedOrArchived = false;
 
-  const { getByLabelText, getByTestId, getByRole, rerender } = render(
+  const { getByLabelText, getByTestId, queryByTestId, getByRole, rerender } = render(
     <I18nProvider>
       <WorkspaceMountManager
         open={true}
@@ -63,6 +71,9 @@ test("WorkspaceMountManager blocks reserved scratch alias and adds/removes Zone 
         onUpdated={(d) => {
           latestDetail = d;
         }}
+        onRemovedOrArchived={() => {
+          removedOrArchived = true;
+        }}
       />
     </I18nProvider>,
   );
@@ -70,16 +81,20 @@ test("WorkspaceMountManager blocks reserved scratch alias and adds/removes Zone 
   const aliasInput = getByLabelText(/Mount Alias|挂载别名|マウント別名/i);
   const pathInput = getByLabelText(/Directory Path|目录路径|ディレクトリパス/i);
 
+  // Typing reserved alias should not flash error until onBlur or submit
   fireEvent.change(aliasInput, { target: { value: "scratch" } });
+  assert.equal(queryByTestId("workspace-v2-alias-error"), null);
+  fireEvent.blur(aliasInput);
   assert.ok(getByTestId("workspace-v2-alias-error"));
 
-  fireEvent.change(aliasInput, { target: { value: "dem_ro" } });
+  // Numeric-start alias matches Rust ^[A-Za-z0-9_-]{1,64}$
+  fireEvent.change(aliasInput, { target: { value: "2026_dem_ro" } });
   fireEvent.change(pathInput, { target: { value: "/tmp/dem-archive" } });
   fireEvent.click(getByRole("button", { name: /Add Mount|添加挂载|マウント追加/i }));
 
   await waitFor(() => {
     assert.equal(latestDetail.mounts.length, 1);
-    assert.equal(latestDetail.mounts[0].mount.alias, "dem_ro");
+    assert.equal(latestDetail.mounts[0].mount.alias, "2026_dem_ro");
     assert.equal(latestDetail.mounts[0].zone, "R");
   });
 
@@ -92,15 +107,41 @@ test("WorkspaceMountManager blocks reserved scratch alias and adds/removes Zone 
         onUpdated={(d) => {
           latestDetail = d;
         }}
+        onRemovedOrArchived={() => {
+          removedOrArchived = true;
+        }}
       />
     </I18nProvider>,
   );
 
-  assert.ok(getByTestId("workspace-v2-ro-mounts-list").textContent?.includes("dem_ro"));
+  assert.ok(getByTestId("workspace-v2-ro-mounts-list").textContent?.includes("2026_dem_ro"));
   assert.ok(getByTestId("workspace-v2-manifest-badge"));
+
+  // Rename workspace & save AOI name
+  fireEvent.change(getByTestId("workspace-v2-edit-name-input"), {
+    target: { value: "Mount Test Renamed" },
+  });
+  fireEvent.click(getByTestId("workspace-v2-save-name-btn"));
+  await waitFor(() => {
+    assert.equal(latestDetail.workspace.name, "Mount Test Renamed");
+  });
+
+  fireEvent.change(getByTestId("workspace-v2-edit-aoi-input"), {
+    target: { value: "Minjiang Upper Basin" },
+  });
+  fireEvent.click(getByTestId("workspace-v2-save-aoi-btn"));
+  await waitFor(() => {
+    assert.equal(latestDetail.spatial_context?.aoi_name, "Minjiang Upper Basin");
+  });
+
+  // Archive workspace
+  fireEvent.click(getByTestId("workspace-v2-archive-btn"));
+  await waitFor(() => {
+    assert.equal(removedOrArchived, true);
+  });
 });
 
-test("WorkspaceV2Bar displays active workspace and AOI badge", async () => {
+test("WorkspaceV2Bar displays active workspace and refreshes on agent:workspace-sync", async () => {
   const created = await workspaceV2Create({
     name: "AOI Project",
     root_dir: "/tmp/aoi-project",
@@ -117,5 +158,13 @@ test("WorkspaceV2Bar displays active workspace and AOI badge", async () => {
 
   await waitFor(() => {
     assert.ok(getByTestId("workspace-v2-bar").textContent?.includes("Default Workspace"));
+  });
+
+  await workspaceV2SelectActive(created.workspace.workspace_id);
+  window.dispatchEvent(new Event("agent:workspace-sync"));
+
+  await waitFor(() => {
+    assert.ok(getByTestId("workspace-v2-bar").textContent?.includes("AOI Project"));
+    assert.ok(getByTestId("workspace-v2-aoi-badge").textContent?.includes("Minjiang Valley"));
   });
 });

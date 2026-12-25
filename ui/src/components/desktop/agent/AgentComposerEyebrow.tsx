@@ -249,14 +249,40 @@ export function AgentComposerEyebrow({
             )}
 
             {isRunning && onEnqueueSteer && (
-              <form onSubmit={handleSteerSubmit} className="flex items-center gap-1.5">
+              <form onSubmit={handleSteerSubmit} className="flex flex-wrap items-center gap-1.5">
+                <div
+                  className="inline-flex shrink-0 items-center rounded-sp-sm border border-sp-line bg-sp-surface p-0.5"
+                  role="group"
+                  aria-label={t("agent.steerQueue.barLabel")}
+                >
+                  {(["steer", "aside", "follow_up"] as const).map((ch) => (
+                    <button
+                      key={ch}
+                      type="button"
+                      data-testid={`btn-steer-channel-${ch}`}
+                      aria-pressed={steerChannel === ch}
+                      onClick={() => setSteerChannel(ch)}
+                      className={cn(
+                        "rounded-sp-xs px-1.5 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+                        steerChannel === ch
+                          ? "bg-sp-hover text-sp-accent"
+                          : "text-sp-text-secondary hover:text-sp-text"
+                      )}
+                    >
+                      {steerChannelLabel(ch)}
+                    </button>
+                  ))}
+                </div>
                 <button
                   type="button"
                   data-testid="btn-toggle-steer-channel"
                   onClick={() =>
-                    setSteerChannel((prev) => (prev === "steer" ? "follow_up" : "steer"))
+                    setSteerChannel((prev) =>
+                      prev === "steer" ? "aside" : prev === "aside" ? "follow_up" : "steer"
+                    )
                   }
-                  className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs font-medium text-sp-text-secondary transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  className="sr-only"
+                  tabIndex={-1}
                 >
                   {steerChannelLabel(steerChannel)}
                 </button>
@@ -272,7 +298,7 @@ export function AgentComposerEyebrow({
                   type="submit"
                   data-testid="btn-submit-steer-queue"
                   disabled={!steerDraft.trim() || submittingSteer}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm bg-sp-accent px-2.5 py-1 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm bg-sp-accent-fill px-2.5 py-1 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <SendHorizontal className="h-3 w-3" />
                   <span>{t("agent.steerQueue.sendSteer")}</span>

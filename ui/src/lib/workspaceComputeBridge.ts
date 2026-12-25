@@ -2,10 +2,11 @@
  * Cache-first facade & clean non-Tauri browser/mock fallback for Workspace V2,
  * GeoCompute Provenance/Lineage, SteerQueue, and Pinned Constraints.
  *
- * When running inside Tauri (or with a registered test desktop bridge that
- * implements the corresponding method), calls route directly to the Rust IPC
- * backend. In non-Tauri unit/browser mode, deterministic in-memory state is
- * used so UI components and interaction tests run without Tauri.
+ * When running inside Tauri (`bridge.kind === "tauri"`), calls route strictly to
+ * the Rust IPC backend and fail closed on errors or missing handlers (never
+ * silently falling back to `mockStore`). In non-Tauri unit/browser mode,
+ * deterministic in-memory state is used so UI components and interaction tests
+ * run without Tauri.
  */
 
 import { getDesktopShellBridge } from "./desktopShellBridge.ts";
@@ -26,35 +27,129 @@ import type {
   LineageVerifyView,
   QuicklookDataUrlView,
   ReproScriptExportView,
+  ReproScriptSaveResult,
   SteerChannel,
   SteerItem,
   PinnedConstraint,
   LineageEntry,
 } from "../shell/api/workspaceComputeTypes.ts";
 
-function tryGetAgentBridge(): DesktopAgentBridge | null {
+function resolveBridgeState(): { isTauri: boolean; agent: DesktopAgentBridge | null } {
   try {
-    return getDesktopShellBridge().agent ?? null;
+    const bridge = getDesktopShellBridge();
+    return {
+      isTauri: bridge.kind === "tauri",
+      agent: bridge.agent ?? null,
+    };
   } catch {
-    return null;
+    return { isTauri: false, agent: null };
   }
 }
 
-export function slugifyWorkspaceName(name: string): string {
-  const cleaned = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff\u3040-\u30ff]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return cleaned || "workspace";
+function assertNotTauriFallback(isTauri: boolean, methodName: string): void {
+  if (isTauri) {
+    throw new Error(`Tauri desktop bridge method unavailable: ${methodName}`);
+  }
 }
 
-export function validateMountAlias(alias: string): "empty" | "reserved_scratch" | "invalid_chars" | null {
+/**
+ * Deterministic 8-hex fallback hash for non-ASCII workspace names, mirroring
+ * Rust `derive_slug` (`ws-<8 hex>` when no ASCII alphanumerics exist).
+ */
+function fnv1aHex8(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * Mirrors Rust `workspace_commands::derive_slug` (ASCII alphanumeric lowercase,
+ * non-ASCII-alphanumeric runs collapsed to `-`, max 80 chars, `ws-<8hex>` fallback).
+ */
+export function slugifyWorkspaceName(name: string): string {
+  let slug = "";
+  let prevDash = false;
+  for (const ch of name.trim()) {
+    if (/^[A-Za-z0-9]$/.test(ch)) {
+      slug += ch.toLowerCase();
+      prevDash = false;
+    } else if (!prevDash && slug.length > 0) {
+      slug += "-";
+      prevDash = true;
+    }
+  }
+  const trimmed = slug.replace(/^-+|-+$/g, "");
+  if (!trimmed) {
+    return `ws-${fnv1aHex8(name)}`;
+  }
+  if (trimmed.length > 80) {
+    return trimmed.slice(0, 80).replace(/-+$/g, "");
+  }
+  return trimmed;
+}
+
+/**
+ * Mirrors Rust `workspace_commands::validate_mount_alias_input`:
+ * `^[A-Za-z0-9_-]{1,64}$`, excluding case-insensitive `"scratch"`.
+ */
+export function validateMountAlias(
+  alias: string,
+): "empty" | "reserved_scratch" | "invalid_chars" | null {
   const trimmed = alias.trim();
   if (!trimmed) return "empty";
+  if (trimmed.length > 64 || !/^[A-Za-z0-9_-]{1,64}$/.test(trimmed)) {
+    return "invalid_chars";
+  }
   if (trimmed.toLowerCase() === "scratch") return "reserved_scratch";
-  if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(trimmed)) return "invalid_chars";
   return null;
+}
+
+/**
+ * Middle-truncates long file paths while preserving both prefix and leaf filename.
+ */
+export function middleTruncatePath(raw: string, maxLen = 52): string {
+  if (!raw || raw.length <= maxLen) return raw;
+  const keepStart = Math.max(10, Math.floor((maxLen - 1) * 0.42));
+  const keepEnd = Math.max(12, maxLen - 1 - keepStart);
+  return `${raw.slice(0, keepStart)}…${raw.slice(raw.length - keepEnd)}`;
+}
+
+function buildMockSpatialContext(
+  workspaceId: string,
+  spatial: WorkspaceSpatialUpdatePayload,
+  now: string,
+): WorkspaceSpatialContext {
+  const extra: Record<string, unknown> = {};
+  if (spatial.preferred_crs && spatial.preferred_crs.trim()) {
+    extra.preferred_crs = spatial.preferred_crs.trim();
+  }
+  return {
+    workspace_id: workspaceId,
+    aoi_name: spatial.aoi_name,
+    aoi_bbox_json: spatial.bbox_wgs84
+      ? JSON.stringify({
+          west: spatial.bbox_wgs84[0],
+          south: spatial.bbox_wgs84[1],
+          east: spatial.bbox_wgs84[2],
+          north: spatial.bbox_wgs84[3],
+          crs: "EPSG:4326",
+        })
+      : null,
+    aoi_geometry_json: spatial.aoi_geometry_json ?? null,
+    time_range_json: spatial.time_range
+      ? JSON.stringify({
+          start: spatial.time_range[0].trim(),
+          end: spatial.time_range[1].trim(),
+        })
+      : null,
+    active_basemap: spatial.active_basemap ?? "osm",
+    viewport_json: spatial.viewport_json ?? null,
+    extra_context_json: JSON.stringify(extra),
+    updated_at: now,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +261,7 @@ function updateCacheFromDetail(detail: WorkspaceDetailView): void {
 // ---------------------------------------------------------------------------
 
 export async function workspaceV2List(includeArchived = false): Promise<WorkspaceSummaryView[]> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2List) {
     const list = await agent.workspaceV2List(includeArchived);
     cachedWorkspaceList = list;
@@ -174,6 +269,7 @@ export async function workspaceV2List(includeArchived = false): Promise<Workspac
     if (active) cachedActiveWorkspaceId = active.workspace.workspace_id;
     return list;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2List");
   const items = Array.from(mockStore.workspaces.values())
     .filter((d) => includeArchived || !d.workspace.archived)
     .map(toSummary);
@@ -182,12 +278,13 @@ export async function workspaceV2List(includeArchived = false): Promise<Workspac
 }
 
 export async function workspaceV2GetDetail(workspaceId: string): Promise<WorkspaceDetailView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2GetDetail) {
     const detail = await agent.workspaceV2GetDetail(workspaceId);
     updateCacheFromDetail(detail);
     return detail;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2GetDetail");
   const found = mockStore.workspaces.get(workspaceId);
   if (!found) {
     throw new Error(`Workspace not found: ${workspaceId}`);
@@ -201,13 +298,14 @@ export async function workspaceV2GetDetail(workspaceId: string): Promise<Workspa
 }
 
 export async function workspaceV2Create(payload: WorkspaceCreatePayload): Promise<WorkspaceDetailView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2Create) {
     const detail = await agent.workspaceV2Create(payload);
     updateCacheFromDetail(detail);
     cachedWorkspaceList = null;
     return detail;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2Create");
   const now = new Date().toISOString();
   const id = `ws-${mockStore.seq++}`;
   const slug = slugifyWorkspaceName(payload.name);
@@ -243,21 +341,7 @@ export async function workspaceV2Create(payload: WorkspaceCreatePayload): Promis
     zone: (m.access_mode ?? "read_only_mount") === "scratch_root" ? "W" : "R",
   }));
   const spatial: WorkspaceSpatialContext | null = payload.initial_spatial
-    ? {
-        workspace_id: id,
-        aoi_name: payload.initial_spatial.aoi_name,
-        aoi_bbox_json: payload.initial_spatial.bbox_wgs84
-          ? JSON.stringify(payload.initial_spatial.bbox_wgs84)
-          : null,
-        aoi_geometry_json: payload.initial_spatial.aoi_geometry_json ?? null,
-        time_range_json: payload.initial_spatial.time_range
-          ? JSON.stringify(payload.initial_spatial.time_range)
-          : null,
-        active_basemap: payload.initial_spatial.active_basemap ?? "osm",
-        viewport_json: payload.initial_spatial.viewport_json ?? null,
-        extra_context_json: "{}",
-        updated_at: now,
-      }
+    ? buildMockSpatialContext(id, payload.initial_spatial, now)
     : null;
   const detail: WorkspaceDetailView = {
     workspace: record,
@@ -277,20 +361,23 @@ export async function workspaceV2Create(payload: WorkspaceCreatePayload): Promis
 }
 
 export async function workspaceV2Update(payload: WorkspaceUpdatePayload): Promise<WorkspaceDetailView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2Update) {
     const detail = await agent.workspaceV2Update(payload);
     updateCacheFromDetail(detail);
     cachedWorkspaceList = null;
     return detail;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2Update");
   const existing = mockStore.workspaces.get(payload.workspace_id);
   if (!existing) throw new Error(`Workspace not found: ${payload.workspace_id}`);
+  const nextName = payload.name?.trim() || existing.workspace.name;
   const updated: WorkspaceDetailView = {
     ...existing,
     workspace: {
       ...existing.workspace,
-      name: payload.name ?? existing.workspace.name,
+      name: nextName,
+      slug: payload.name ? slugifyWorkspaceName(nextName) : existing.workspace.slug,
       default_target_id: payload.default_target_id ?? existing.workspace.default_target_id,
       updated_at: new Date().toISOString(),
     },
@@ -302,13 +389,14 @@ export async function workspaceV2Update(payload: WorkspaceUpdatePayload): Promis
 }
 
 export async function workspaceV2Archive(workspaceId: string, archived = true): Promise<WorkspaceRecord> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2Archive) {
     const rec = await agent.workspaceV2Archive(workspaceId, archived);
     cachedWorkspaceList = null;
     cachedWorkspaceDetails.delete(workspaceId);
     return rec;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2Archive");
   const existing = mockStore.workspaces.get(workspaceId);
   if (!existing) throw new Error(`Workspace not found: ${workspaceId}`);
   const rec: WorkspaceRecord = { ...existing.workspace, archived };
@@ -318,26 +406,28 @@ export async function workspaceV2Archive(workspaceId: string, archived = true): 
 }
 
 export async function workspaceV2Delete(workspaceId: string): Promise<void> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2Delete) {
     await agent.workspaceV2Delete(workspaceId);
     cachedWorkspaceList = null;
     cachedWorkspaceDetails.delete(workspaceId);
     return;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2Delete");
   mockStore.workspaces.delete(workspaceId);
   cachedWorkspaceList = null;
   cachedWorkspaceDetails.delete(workspaceId);
 }
 
 export async function workspaceV2SelectActive(workspaceId: string): Promise<WorkspaceDetailView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2SelectActive) {
     const detail = await agent.workspaceV2SelectActive(workspaceId);
     updateCacheFromDetail(detail);
     cachedWorkspaceList = null;
     return detail;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2SelectActive");
   const existing = mockStore.workspaces.get(workspaceId);
   if (!existing) throw new Error(`Workspace not found: ${workspaceId}`);
   mockStore.activeWorkspaceId = workspaceId;
@@ -351,26 +441,31 @@ export async function workspaceV2SelectActive(workspaceId: string): Promise<Work
 }
 
 export async function workspaceV2MountsList(workspaceId: string): Promise<WorkspaceDataMountView[]> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2MountsList) {
     return agent.workspaceV2MountsList(workspaceId);
   }
+  assertNotTauriFallback(isTauri, "workspaceV2MountsList");
   return mockStore.workspaces.get(workspaceId)?.mounts ?? [];
 }
 
 export async function workspaceV2MountUpsert(
   payload: WorkspaceMountUpsertPayload,
 ): Promise<WorkspaceDataMountView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2MountUpsert) {
     const view = await agent.workspaceV2MountUpsert(payload);
     cachedWorkspaceDetails.delete(payload.workspace_id);
     cachedWorkspaceList = null;
     return view;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2MountUpsert");
   const aliasErr = validateMountAlias(payload.alias);
   if (aliasErr === "reserved_scratch") {
     throw new Error("Alias 'scratch' is reserved for Zone W.");
+  }
+  if (aliasErr === "invalid_chars" || aliasErr === "empty") {
+    throw new Error("Mount alias must match ^[A-Za-z0-9_-]{1,64}$.");
   }
   const existing = mockStore.workspaces.get(payload.workspace_id);
   if (!existing) throw new Error(`Workspace not found: ${payload.workspace_id}`);
@@ -404,13 +499,14 @@ export async function workspaceV2MountRemove(
   workspaceId: string,
   aliasOrMountId: string,
 ): Promise<boolean> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2MountRemove) {
     const removed = await agent.workspaceV2MountRemove(workspaceId, aliasOrMountId);
     cachedWorkspaceDetails.delete(workspaceId);
     cachedWorkspaceList = null;
     return removed;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2MountRemove");
   const existing = mockStore.workspaces.get(workspaceId);
   if (!existing) return false;
   const nextMounts = existing.mounts.filter(
@@ -427,26 +523,17 @@ export async function workspaceV2SpatialSave(
   workspaceId: string,
   spatial: WorkspaceSpatialUpdatePayload,
 ): Promise<WorkspaceSpatialContext> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2SpatialSave) {
     const saved = await agent.workspaceV2SpatialSave(workspaceId, spatial);
     cachedWorkspaceDetails.delete(workspaceId);
     cachedWorkspaceList = null;
     return saved;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2SpatialSave");
   const existing = mockStore.workspaces.get(workspaceId);
   if (!existing) throw new Error(`Workspace not found: ${workspaceId}`);
-  const ctx: WorkspaceSpatialContext = {
-    workspace_id: workspaceId,
-    aoi_name: spatial.aoi_name,
-    aoi_bbox_json: spatial.bbox_wgs84 ? JSON.stringify(spatial.bbox_wgs84) : null,
-    aoi_geometry_json: spatial.aoi_geometry_json ?? null,
-    time_range_json: spatial.time_range ? JSON.stringify(spatial.time_range) : null,
-    active_basemap: spatial.active_basemap ?? "osm",
-    viewport_json: spatial.viewport_json ?? null,
-    extra_context_json: "{}",
-    updated_at: new Date().toISOString(),
-  };
+  const ctx = buildMockSpatialContext(workspaceId, spatial, new Date().toISOString());
   mockStore.workspaces.set(workspaceId, { ...existing, spatial_context: ctx });
   cachedWorkspaceDetails.delete(workspaceId);
   cachedWorkspaceList = null;
@@ -454,13 +541,14 @@ export async function workspaceV2SpatialSave(
 }
 
 export async function workspaceV2SyncManifest(workspaceId: string): Promise<WorkspaceDetailView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2SyncManifest) {
     const detail = await agent.workspaceV2SyncManifest(workspaceId);
     updateCacheFromDetail(detail);
     cachedWorkspaceList = null;
     return detail;
   }
+  assertNotTauriFallback(isTauri, "workspaceV2SyncManifest");
   const existing = mockStore.workspaces.get(workspaceId);
   if (!existing) throw new Error(`Workspace not found: ${workspaceId}`);
   const synced: WorkspaceDetailView = { ...existing, manifest_synced: true };
@@ -471,10 +559,11 @@ export async function workspaceV2SyncManifest(workspaceId: string): Promise<Work
 }
 
 export async function workspaceV2ListPythonEnvs(workspaceId?: string | null): Promise<PythonEnvView[]> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2ListPythonEnvs) {
     return agent.workspaceV2ListPythonEnvs(workspaceId ?? null);
   }
+  assertNotTauriFallback(isTauri, "workspaceV2ListPythonEnvs");
   const detail = workspaceId ? mockStore.workspaces.get(workspaceId) : undefined;
   return (
     detail?.detected_python_envs ?? [
@@ -487,10 +576,11 @@ export async function workspaceV2PickDirectory(
   title?: string | null,
   defaultPath?: string | null,
 ): Promise<string | null> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2PickDirectory) {
     return agent.workspaceV2PickDirectory(title ?? null, defaultPath ?? null);
   }
+  assertNotTauriFallback(isTauri, "workspaceV2PickDirectory");
   return defaultPath ?? null;
 }
 
@@ -502,10 +592,11 @@ export async function computeReadRunManifest(
   workspaceId: string,
   runId: string,
 ): Promise<RunManifestView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.computeReadRunManifest) {
     return agent.computeReadRunManifest(workspaceId, runId);
   }
+  assertNotTauriFallback(isTauri, "computeReadRunManifest");
   const entries = mockStore.lineageByWorkspace.get(workspaceId) ?? [];
   const entry = entries.find((e) => e.run_id === runId) ?? null;
   if (!entry) {
@@ -525,10 +616,11 @@ export async function computeReadWorkspaceLineage(
   workspaceId: string,
   limit?: number | null,
 ): Promise<WorkspaceLineageView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.computeReadWorkspaceLineage) {
     return agent.computeReadWorkspaceLineage(workspaceId, limit ?? null);
   }
+  assertNotTauriFallback(isTauri, "computeReadWorkspaceLineage");
   const entries = mockStore.lineageByWorkspace.get(workspaceId) ?? [];
   const sliced = typeof limit === "number" && limit > 0 ? entries.slice(-limit) : entries;
   return {
@@ -541,10 +633,11 @@ export async function computeReadWorkspaceLineage(
 }
 
 export async function computeVerifyLineageChain(workspaceId: string): Promise<LineageVerifyView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.computeVerifyLineageChain) {
     return agent.computeVerifyLineageChain(workspaceId);
   }
+  assertNotTauriFallback(isTauri, "computeVerifyLineageChain");
   const entries = mockStore.lineageByWorkspace.get(workspaceId) ?? [];
   return {
     workspace_id: workspaceId,
@@ -558,10 +651,11 @@ export async function computeReadQuicklookDataUrl(
   workspaceId: string,
   pngRelPath: string,
 ): Promise<QuicklookDataUrlView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.computeReadQuicklookDataUrl) {
     return agent.computeReadQuicklookDataUrl(workspaceId, pngRelPath);
   }
+  assertNotTauriFallback(isTauri, "computeReadQuicklookDataUrl");
   throw new Error(`Quicklook unavailable in browser mode: ${pngRelPath}`);
 }
 
@@ -569,10 +663,11 @@ export async function computeExportReproScript(
   workspaceId: string,
   runId: string,
 ): Promise<ReproScriptExportView> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.computeExportReproScript) {
     return agent.computeExportReproScript(workspaceId, runId);
   }
+  assertNotTauriFallback(isTauri, "computeExportReproScript");
   const entries = mockStore.lineageByWorkspace.get(workspaceId) ?? [];
   const entry = entries.find((e) => e.run_id === runId);
   if (!entry) {
@@ -588,6 +683,24 @@ export async function computeExportReproScript(
   };
 }
 
+export async function computeSaveReproScript(
+  workspaceId: string,
+  runId: string,
+): Promise<ReproScriptSaveResult> {
+  const { isTauri, agent } = resolveBridgeState();
+  if (agent?.computeSaveReproScript) {
+    return agent.computeSaveReproScript(workspaceId, runId);
+  }
+  assertNotTauriFallback(isTauri, "computeSaveReproScript");
+  const exported = await computeExportReproScript(workspaceId, runId);
+  return {
+    ok: true,
+    cancelled: false,
+    destination: exported.filename,
+    bytes_written: exported.python_script.length,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // SteerQueue & Pinned Constraints API
 // ---------------------------------------------------------------------------
@@ -599,10 +712,11 @@ export async function agentRunSteer(
   text: string,
   optimisticId?: string | null,
 ): Promise<SteerItem> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.runSteer) {
     return agent.runSteer(sessionId, runId, channel, text, optimisticId ?? null);
   }
+  assertNotTauriFallback(isTauri, "runSteer");
   const key = `${sessionId}:${runId}`;
   const item: SteerItem = {
     steer_id: `steer-${mockStore.seq++}`,
@@ -621,10 +735,11 @@ export async function agentRunSteerList(
   runId: string,
   channel?: SteerChannel | null,
 ): Promise<SteerItem[]> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.runSteerList) {
     return agent.runSteerList(sessionId, runId, channel ?? null);
   }
+  assertNotTauriFallback(isTauri, "runSteerList");
   const key = `${sessionId}:${runId}`;
   const list = mockStore.steerByRun.get(key) ?? [];
   return channel ? list.filter((item) => item.channel === channel) : list;
@@ -635,10 +750,11 @@ export async function agentRunSteerWithdraw(
   runId: string,
   steerId: string,
 ): Promise<boolean> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.runSteerWithdraw) {
     return agent.runSteerWithdraw(sessionId, runId, steerId);
   }
+  assertNotTauriFallback(isTauri, "runSteerWithdraw");
   const key = `${sessionId}:${runId}`;
   const list = mockStore.steerByRun.get(key) ?? [];
   const next = list.filter((item) => item.steer_id !== steerId);
@@ -651,10 +767,11 @@ export async function agentRunSteerClear(
   runId: string,
   channel?: SteerChannel | null,
 ): Promise<number> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.runSteerClear) {
     return agent.runSteerClear(sessionId, runId, channel ?? null);
   }
+  assertNotTauriFallback(isTauri, "runSteerClear");
   const key = `${sessionId}:${runId}`;
   const list = mockStore.steerByRun.get(key) ?? [];
   if (!channel) {
@@ -669,10 +786,11 @@ export async function agentRunSteerClear(
 export async function agentSessionPinnedConstraintsList(
   sessionId: string,
 ): Promise<PinnedConstraint[]> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.sessionPinnedConstraintsList) {
     return agent.sessionPinnedConstraintsList(sessionId);
   }
+  assertNotTauriFallback(isTauri, "sessionPinnedConstraintsList");
   return mockStore.constraintsBySession.get(sessionId) ?? [];
 }
 
@@ -680,12 +798,19 @@ export async function agentSessionPinnedConstraintsUpsert(
   sessionId: string,
   constraint: PinnedConstraint,
 ): Promise<PinnedConstraint[]> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
+  const normalized: PinnedConstraint = {
+    id: constraint.id.trim(),
+    text: constraint.text.trim(),
+    scope: constraint.scope?.trim() || "session",
+    created_at: constraint.created_at || new Date().toISOString(),
+  };
   if (agent?.sessionPinnedConstraintsUpsert) {
-    return agent.sessionPinnedConstraintsUpsert(sessionId, constraint);
+    return agent.sessionPinnedConstraintsUpsert(sessionId, normalized);
   }
+  assertNotTauriFallback(isTauri, "sessionPinnedConstraintsUpsert");
   const list = mockStore.constraintsBySession.get(sessionId) ?? [];
-  const next = [...list.filter((c) => c.constraint_id !== constraint.constraint_id), constraint];
+  const next = [...list.filter((c) => c.id !== normalized.id), normalized];
   mockStore.constraintsBySession.set(sessionId, next);
   return next;
 }
@@ -694,12 +819,13 @@ export async function agentSessionPinnedConstraintsRemove(
   sessionId: string,
   constraintId: string,
 ): Promise<PinnedConstraint[]> {
-  const agent = tryGetAgentBridge();
+  const { isTauri, agent } = resolveBridgeState();
   if (agent?.sessionPinnedConstraintsRemove) {
     return agent.sessionPinnedConstraintsRemove(sessionId, constraintId);
   }
+  assertNotTauriFallback(isTauri, "sessionPinnedConstraintsRemove");
   const list = mockStore.constraintsBySession.get(sessionId) ?? [];
-  const next = list.filter((c) => c.constraint_id !== constraintId);
+  const next = list.filter((c) => c.id !== constraintId);
   mockStore.constraintsBySession.set(sessionId, next);
   return next;
 }

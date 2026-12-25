@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -15,7 +15,9 @@ import {
   computeExportReproScript,
   computeReadRunManifest,
   computeReadWorkspaceLineage,
+  computeSaveReproScript,
   computeVerifyLineageChain,
+  middleTruncatePath,
 } from "../../../lib/workspaceComputeBridge.ts";
 import type {
   LineageVerifyView,
@@ -45,58 +47,88 @@ export function GeoLineageDrawer({
   const [loading, setLoading] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
-  const loadLineage = useCallback(async () => {
-    if (!workspaceId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const view = await computeReadWorkspaceLineage(workspaceId, 50);
-      setLineage(view);
-      const targetRun =
-        initialRunId ||
-        selectedRunId ||
-        (view.entries.length > 0 ? view.entries[view.entries.length - 1].run_id : null);
-      setSelectedRunId(targetRun);
-      if (targetRun) {
-        const man = await computeReadRunManifest(workspaceId, targetRun);
-        setManifest(man);
-      } else {
+  const loadLineage = useCallback(
+    async (preferredRunId: string | null) => {
+      if (!workspaceId) return;
+      const reqId = ++reqSeqRef.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const view = await computeReadWorkspaceLineage(workspaceId, 50);
+        if (reqId !== reqSeqRef.current) return;
+        setLineage(view);
+        const targetRun =
+          preferredRunId ||
+          (view.entries.length > 0 ? view.entries[view.entries.length - 1].run_id : null);
+        setSelectedRunId(targetRun);
+        if (targetRun) {
+          const man = await computeReadRunManifest(workspaceId, targetRun);
+          if (reqId !== reqSeqRef.current) return;
+          setManifest(man);
+        } else {
+          setManifest(null);
+        }
+      } catch (err) {
+        if (reqId !== reqSeqRef.current) return;
+        setError(
+          t("agent.geoCompute.failClosedError", {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
         setManifest(null);
+      } finally {
+        if (reqId === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
-    } catch (err) {
-      setError(
-        t("agent.geoCompute.failClosedError", {
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-      setManifest(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [workspaceId, initialRunId, selectedRunId]);
+    },
+    [workspaceId],
+  );
 
   useEffect(() => {
     if (!open || !workspaceId) return;
+    setLineage(null);
+    setManifest(null);
     setRepro(null);
     setVerifyView(null);
-    if (initialRunId) setSelectedRunId(initialRunId);
-    void loadLineage();
-  }, [open, workspaceId, initialRunId]);
+    setSavedPath(null);
+    setSelectedRunId(initialRunId ?? null);
+    void loadLineage(initialRunId ?? null);
+  }, [open, workspaceId, initialRunId, loadLineage]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
   const handleSelectRun = async (runId: string) => {
     if (!workspaceId) return;
+    const reqId = ++reqSeqRef.current;
     setSelectedRunId(runId);
     setRepro(null);
+    setSavedPath(null);
     setError(null);
     try {
       const man = await computeReadRunManifest(workspaceId, runId);
+      if (reqId !== reqSeqRef.current) return;
       setManifest(man);
     } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
@@ -108,37 +140,44 @@ export function GeoLineageDrawer({
 
   const handleVerifyChain = async () => {
     if (!workspaceId) return;
+    const reqId = ++reqSeqRef.current;
     setVerifying(true);
     setError(null);
     try {
       const res = await computeVerifyLineageChain(workspaceId);
+      if (reqId !== reqSeqRef.current) return;
       setVerifyView(res);
     } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
     } finally {
-      setVerifying(false);
+      if (reqId === reqSeqRef.current) setVerifying(false);
     }
   };
 
   const handleExportRepro = async () => {
     if (!workspaceId || !selectedRunId) return;
+    const reqId = ++reqSeqRef.current;
     setExporting(true);
+    setSavedPath(null);
     setError(null);
     try {
       const exported = await computeExportReproScript(workspaceId, selectedRunId);
+      if (reqId !== reqSeqRef.current) return;
       setRepro(exported);
     } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
     } finally {
-      setExporting(false);
+      if (reqId === reqSeqRef.current) setExporting(false);
     }
   };
 
@@ -155,16 +194,27 @@ export function GeoLineageDrawer({
     }
   };
 
-  const handleDownloadScript = () => {
-    if (!scriptText) return;
-    const filename = repro?.filename || `repro_${selectedRunId ?? "run"}.py`;
-    const blob = new Blob([scriptText], { type: "text/x-python;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleSaveScriptNative = async () => {
+    if (!workspaceId || !selectedRunId) return;
+    const reqId = ++reqSeqRef.current;
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await computeSaveReproScript(workspaceId, selectedRunId);
+      if (reqId !== reqSeqRef.current) return;
+      if (!res.cancelled && res.destination) {
+        setSavedPath(res.destination);
+      }
+    } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
+      setError(
+        t("agent.geoCompute.failClosedError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      if (reqId === reqSeqRef.current) setSaving(false);
+    }
   };
 
   const chainVerified =
@@ -183,8 +233,11 @@ export function GeoLineageDrawer({
       aria-modal="true"
       aria-label={t("agent.geoCompute.drawerTitle")}
       data-testid="geo-lineage-drawer"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="flex h-full w-full max-w-2xl flex-col border-l border-sp-line bg-sp-surface shadow-sp-lg">
+      <div className="flex h-full w-full max-w-2xl flex-col border-l border-sp-line bg-sp-surface shadow-sp-modal">
         <div className="flex items-start justify-between border-b border-sp-line px-5 py-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -209,13 +262,13 @@ export function GeoLineageDrawer({
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {!workspaceId ? (
-            <div className="rounded-card border border-sp-line bg-sp-card p-4 text-xs text-sp-text-muted">
+            <div className="rounded-sp-card border border-sp-line bg-sp-card p-4 text-xs text-sp-text-muted">
               {t("agent.geoCompute.noWorkspaceSelected")}
             </div>
           ) : (
             <>
               {/* Chain Verification Banner */}
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-sp-line bg-sp-card px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-sp-card border border-sp-line bg-sp-card px-3.5 py-2.5">
                 <div className="flex items-center gap-2">
                   <span
                     className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
@@ -290,7 +343,7 @@ export function GeoLineageDrawer({
               )}
 
               {!loading && lineage && lineage.entries.length === 0 && !error && (
-                <div className="rounded-card border border-dashed border-sp-line bg-sp-card/50 p-4 text-xs text-sp-text-muted">
+                <div className="rounded-sp-card border border-dashed border-sp-line bg-sp-card/50 p-4 text-xs text-sp-text-muted">
                   {t("agent.geoCompute.noLineageEntries")}
                 </div>
               )}
@@ -298,13 +351,14 @@ export function GeoLineageDrawer({
               {/* Active Entry Details */}
               {activeEntry && (
                 <div className="space-y-3">
-                  <section className="rounded-card border border-sp-line bg-sp-card p-3.5">
+                  <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5">
                     <div className="text-xs font-semibold text-sp-text">
                       {t("agent.geoCompute.executionHeading")}
                     </div>
                     <div className="mt-2 space-y-1 font-mono text-xs text-sp-text-secondary">
-                      <div className="truncate">
-                        {activeEntry.script.rel_path} · sha256:{activeEntry.script.sha256.slice(0, 12)}
+                      <div title={activeEntry.script.rel_path} className="truncate">
+                        {middleTruncatePath(activeEntry.script.rel_path)} · sha256:
+                        {activeEntry.script.sha256.slice(0, 12)}
                       </div>
                       <div>
                         {t("agent.geoCompute.envBadge", {
@@ -317,14 +371,18 @@ export function GeoLineageDrawer({
                   </section>
 
                   {activeEntry.inputs.length > 0 && (
-                    <section className="rounded-card border border-sp-line bg-sp-card p-3.5">
+                    <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5">
                       <div className="text-xs font-semibold text-sp-text">
                         {t("agent.geoCompute.inputsHeading")}
                       </div>
                       <ul className="mt-2 space-y-1 font-mono text-xs text-sp-text-secondary">
                         {activeEntry.inputs.map((inp) => (
-                          <li key={`${inp.alias}:${inp.uri}`} className="truncate">
-                            [{inp.access}] {inp.alias}: {inp.uri}
+                          <li
+                            key={`${inp.alias}:${inp.uri}`}
+                            title={inp.uri}
+                            className="truncate"
+                          >
+                            [{inp.access}] {inp.alias}: {middleTruncatePath(inp.uri)}
                           </li>
                         ))}
                       </ul>
@@ -332,14 +390,18 @@ export function GeoLineageDrawer({
                   )}
 
                   {activeEntry.outputs.length > 0 && (
-                    <section className="rounded-card border border-sp-line bg-sp-card p-3.5">
+                    <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5">
                       <div className="text-xs font-semibold text-sp-text">
                         {t("agent.geoCompute.outputsHeading")}
                       </div>
                       <ul className="mt-2 space-y-1 font-mono text-xs text-sp-text-secondary">
                         {activeEntry.outputs.map((out) => (
-                          <li key={`${out.rel_path}:${out.sha256}`} className="truncate">
-                            {out.rel_path} · sha256:{out.sha256.slice(0, 12)}
+                          <li
+                            key={`${out.rel_path}:${out.sha256}`}
+                            title={out.rel_path}
+                            className="truncate"
+                          >
+                            {middleTruncatePath(out.rel_path)} · sha256:{out.sha256.slice(0, 12)}
                           </li>
                         ))}
                       </ul>
@@ -350,7 +412,7 @@ export function GeoLineageDrawer({
 
               {/* Standalone Repro Script */}
               {selectedRunId && (
-                <section className="rounded-card border border-sp-line bg-sp-card p-3.5">
+                <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sp-text">
                       <FileCode2 className="h-3.5 w-3.5 text-sp-accent" />
@@ -362,7 +424,7 @@ export function GeoLineageDrawer({
                         onClick={() => void handleExportRepro()}
                         disabled={exporting}
                         data-testid="geo-lineage-export-repro-btn"
-                        className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-accent px-2.5 py-1 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-accent-fill px-2.5 py-1 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
                       >
                         <FileCode2 className="h-3 w-3" />
                         {exporting
@@ -387,16 +449,32 @@ export function GeoLineageDrawer({
                           </button>
                           <button
                             type="button"
-                            onClick={handleDownloadScript}
-                            className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
+                            onClick={() => void handleSaveScriptNative()}
+                            disabled={saving}
+                            data-testid="geo-lineage-save-repro-btn"
+                            className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
                           >
                             <Download className="h-3 w-3" />
-                            {t("agent.geoCompute.downloadReproBtn")}
+                            {saving
+                              ? t("agent.geoCompute.savingReproBtn")
+                              : t("agent.geoCompute.downloadReproBtn")}
                           </button>
                         </>
                       )}
                     </div>
                   </div>
+
+                  {savedPath && (
+                    <div
+                      className="mt-2 rounded-sp-sm border border-sp-line bg-sp-success-bg px-2.5 py-1.5 font-mono text-xs text-sp-success-text"
+                      data-testid="geo-lineage-saved-notice"
+                      title={savedPath}
+                    >
+                      {t("agent.geoCompute.savedReproNotice", {
+                        path: middleTruncatePath(savedPath),
+                      })}
+                    </div>
+                  )}
 
                   {scriptText && (
                     <pre

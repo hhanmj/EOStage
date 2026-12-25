@@ -10,7 +10,10 @@ import {
   type DesktopShellBridge,
 } from "../../../lib/desktopShellBridge.ts";
 import { resetWorkspaceComputeMockState } from "../../../lib/workspaceComputeBridge.ts";
+import { classifyStreamEvents } from "../../../shell/api/agentStreamLogic.ts";
+import type { AgentStreamEvent } from "../../../shell/api/agentBridgeTypes.ts";
 import type { GeoComputeOutput, LineageEntry } from "../../../shell/api/workspaceComputeTypes.ts";
+import { AgentToolGroupCard } from "../AgentToolGroupCard.tsx";
 import { GeoComputeCard } from "./GeoComputeCard.tsx";
 import { GeoLineageDrawer } from "./GeoLineageDrawer.tsx";
 
@@ -64,7 +67,7 @@ const SAMPLE_OUTPUT: GeoComputeOutput = {
 };
 
 const SAMPLE_ENTRY: LineageEntry = {
-  schema_version: "1",
+  schema_version: 1,
   lineage_entry_id: "lin-01",
   run_id: "run-geo-01",
   workspace_id: "ws-geo",
@@ -80,12 +83,78 @@ const SAMPLE_ENTRY: LineageEntry = {
   prev_entry_sha256: "000000",
 };
 
-test("GeoComputeCard renders health metrics, 0.0 != NoData badge, warnings, and offline PNG quicklook", async () => {
+test("Live Rust tool_round event reaches GeoComputeCard through classifyStreamEvents and AgentToolGroupCard", async () => {
   registerTestDesktopShellBridge({
     kind: "tauri",
     agent: {
       computeReadQuicklookDataUrl: async () => ({
-        data_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        data_url:
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        width: 1,
+        height: 1,
+        size_bytes: 67,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  // Actual wire shape emitted by crates/insar-agent/src/session.rs for tool_round
+  const rustWireEvents = [
+    {
+      seq: 1,
+      kind: "tool_round",
+      payload: {
+        run_id: "agent-run-1",
+        call_id: "call-geo-1",
+        tool_id: "geo_compute",
+        status: "running",
+        summary: "Running geo_compute",
+      },
+    },
+    {
+      seq: 2,
+      kind: "tool_round",
+      payload: {
+        run_id: "agent-run-1",
+        call_id: "call-geo-1",
+        tool_id: "geo_compute",
+        status: "done",
+        summary: "geo_compute succeeded (1 artifact)",
+        duration_ms: 1420,
+        geo_compute_output: SAMPLE_OUTPUT,
+      },
+    },
+  ] as unknown as AgentStreamEvent[];
+
+  const streamItems = classifyStreamEvents(rustWireEvents);
+  const toolGroup = streamItems.find((item) => item.kind === "tool_group");
+  assert.ok(toolGroup && toolGroup.kind === "tool_group");
+
+  let openedLineage: { wsId: string; runId: string } | null = null;
+  const { getByTestId, getByRole } = render(
+    <I18nProvider>
+      <AgentToolGroupCard
+        item={toolGroup}
+        onOpenLineage={(wsId, runId) => {
+          openedLineage = { wsId, runId };
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  // GeoComputeCard must auto-render live without manual panel expansion
+  const card = getByTestId("geo-compute-card");
+  assert.ok(card.textContent?.includes("94.2%"));
+  fireEvent.click(getByRole("button", { name: /Lineage & Repro|谱系与复现脚本|来歴と再現スクリプト/i }));
+  assert.deepEqual(openedLineage, { wsId: "ws-geo", runId: "run-geo-01" });
+});
+
+test("GeoComputeCard renders health metrics, 0.0 != NoData badge, warnings, and validates strict base64 PNG", async () => {
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadQuicklookDataUrl: async () => ({
+        data_url:
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
         width: 1,
         height: 1,
         size_bytes: 67,
@@ -116,9 +185,37 @@ test("GeoComputeCard renders health metrics, 0.0 != NoData badge, warnings, and 
 
   fireEvent.click(getByRole("button", { name: /Lineage & Repro|谱系与复现脚本|来歴と再現スクリプト/i }));
   assert.equal(openedRunId, "run-geo-01");
+
+  // Invalid base64 charset must be rejected and never rendered into <img>
+  cleanup();
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadQuicklookDataUrl: async () => ({
+        data_url: "data:image/png;base64,not!!valid<svg>",
+        width: 1,
+        height: 1,
+        size_bytes: 16,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  const badRender = render(
+    <I18nProvider>
+      <GeoComputeCard output={SAMPLE_OUTPUT} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(badRender.queryByTestId("geo-compute-quicklook-img"), null);
+    assert.match(badRender.getByTestId("geo-compute-card").textContent ?? "", /Invalid quicklook|无效的离线 PNG|無効なオフライン PNG/);
+  });
 });
 
-test("GeoLineageDrawer verifies chain, exports repro script, and fails closed on errors", async () => {
+test("GeoLineageDrawer verifies chain, saves repro natively (zero <a download>), closes on Escape, and fails closed", async () => {
+  let saveCalledWith: { wsId: string; runId: string } | null = null;
+  let closedCount = 0;
+
   registerTestDesktopShellBridge({
     kind: "tauri",
     agent: {
@@ -145,12 +242,28 @@ test("GeoLineageDrawer verifies chain, exports repro script, and fails closed on
         script_sha256: "abcdef1234567890",
         embedded_source: true,
       }),
+      computeSaveReproScript: async (wsId, runId) => {
+        saveCalledWith = { wsId, runId };
+        return {
+          ok: true,
+          cancelled: false,
+          destination: "/tmp/repro_run-geo-01.py",
+          bytes_written: 56,
+        };
+      },
     },
   } as unknown as DesktopShellBridge);
 
-  const { getByTestId } = render(
+  const { getByTestId, container } = render(
     <I18nProvider>
-      <GeoLineageDrawer open={true} workspaceId="ws-geo" initialRunId="run-geo-01" onClose={() => {}} />
+      <GeoLineageDrawer
+        open={true}
+        workspaceId="ws-geo"
+        initialRunId="run-geo-01"
+        onClose={() => {
+          closedCount += 1;
+        }}
+      />
     </I18nProvider>,
   );
 
@@ -162,6 +275,18 @@ test("GeoLineageDrawer verifies chain, exports repro script, and fails closed on
   await waitFor(() => {
     assert.match(getByTestId("geo-lineage-repro-code").textContent ?? "", /exported standalone repro/);
   });
+
+  // Zero <a download> anchors anywhere in drawer
+  assert.equal(container.querySelectorAll("a[download]").length, 0);
+
+  fireEvent.click(getByTestId("geo-lineage-save-repro-btn"));
+  await waitFor(() => {
+    assert.deepEqual(saveCalledWith, { wsId: "ws-geo", runId: "run-geo-01" });
+    assert.match(getByTestId("geo-lineage-saved-notice").textContent ?? "", /repro_run-geo-01\.py/);
+  });
+
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(closedCount, 1);
 
   cleanup();
   registerTestDesktopShellBridge({

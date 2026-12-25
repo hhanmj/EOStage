@@ -12,11 +12,16 @@ import {
   XCircle,
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
-import { computeReadQuicklookDataUrl } from "../../../lib/workspaceComputeBridge.ts";
+import {
+  computeReadQuicklookDataUrl,
+  middleTruncatePath,
+} from "../../../lib/workspaceComputeBridge.ts";
 import type {
   GeoComputeArtifact,
   GeoComputeOutput,
 } from "../../../shell/api/workspaceComputeTypes.ts";
+
+const STRICT_PNG_DATA_URL_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
 
 export function parseGeoComputeOutput(raw: unknown): GeoComputeOutput | null {
   let obj: unknown = raw;
@@ -81,8 +86,8 @@ function ArtifactQuicklookPreview({
     void computeReadQuicklookDataUrl(workspaceId, pngRelPath)
       .then((res) => {
         if (!active) return;
-        if (!res.data_url || !res.data_url.startsWith("data:image/png;base64,")) {
-          setError("Invalid offline PNG data URL");
+        if (!res.data_url || !STRICT_PNG_DATA_URL_RE.test(res.data_url)) {
+          setError(t("agent.geoCompute.quicklookInvalidDataUrl"));
           setDataUrl(null);
         } else {
           setDataUrl(res.data_url);
@@ -111,7 +116,9 @@ function ArtifactQuicklookPreview({
   if (error || !dataUrl) {
     return (
       <div className="mt-2 rounded-sp-sm border border-sp-warning-text/30 bg-sp-warning-bg px-2.5 py-1.5 text-xs text-sp-warning-text">
-        {t("agent.geoCompute.quicklookError", { error: error ?? "unavailable" })}
+        {t("agent.geoCompute.quicklookError", {
+          error: error ?? t("agent.geoCompute.quicklookUnavailable"),
+        })}
       </div>
     );
   }
@@ -146,8 +153,11 @@ function ArtifactRow({
   return (
     <div className="rounded-sp-md border border-sp-line bg-sp-surface p-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="truncate font-mono text-xs font-medium text-sp-text">
-          {artifact.rel_path}
+        <span
+          title={artifact.rel_path}
+          className="truncate font-mono text-xs font-medium text-sp-text"
+        >
+          {middleTruncatePath(artifact.rel_path)}
         </span>
         <span className="rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs text-sp-text-secondary">
           {artifact.kind}
@@ -257,7 +267,7 @@ export function GeoComputeCard({ output, onOpenLineage }: GeoComputeCardProps) {
 
   return (
     <div
-      className="rounded-card border border-sp-line bg-sp-card p-3.5"
+      className="rounded-sp-card border border-sp-line bg-sp-card p-3.5"
       data-testid="geo-compute-card"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -295,9 +305,12 @@ export function GeoComputeCard({ output, onOpenLineage }: GeoComputeCardProps) {
       </div>
 
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-sp-text-secondary">
-        <span className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs">
+        <span
+          title={output.script.rel_path}
+          className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs"
+        >
           <FileCode2 className="h-3 w-3 text-sp-text-muted" />
-          {output.script.rel_path}
+          {middleTruncatePath(output.script.rel_path)}
         </span>
         {output.env_fingerprint && (
           <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-muted">

@@ -2819,6 +2819,7 @@ fn run_desktop_with_application_service(
             compute_commands::compute_verify_lineage_chain,
             compute_commands::compute_read_quicklook_data_url,
             compute_commands::compute_export_repro_script,
+            compute_commands::compute_save_repro_script,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,

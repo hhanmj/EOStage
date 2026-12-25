@@ -9,8 +9,13 @@
  */
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Archive, Gauge, Database, Loader2 } from "lucide-react";
-import type { CompactionStatusEvent } from "@/shell/api/workspaceComputeTypes";
+import { AlertTriangle, Archive, Gauge, Database, Loader2, Pin, Plus, X } from "lucide-react";
+import type { CompactionStatusEvent, PinnedConstraint } from "@/shell/api/workspaceComputeTypes";
+import {
+  agentSessionPinnedConstraintsList,
+  agentSessionPinnedConstraintsRemove,
+  agentSessionPinnedConstraintsUpsert,
+} from "@/lib/workspaceComputeBridge";
 import { cn } from "@/lib/utils";
 import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import {
@@ -27,6 +32,7 @@ import {
 export type PulseTabId = "activity" | "usage" | "context";
 
 export interface AgentContextHudProps {
+  sessionId?: string | null;
   runs?: readonly ContextTelemetryRunSummary[];
   events?: readonly ContextTelemetryEventLike[];
   draftText?: string;
@@ -157,6 +163,7 @@ function LegendRow({
 }
 
 export function AgentContextHud({
+  sessionId = null,
   runs = [],
   events = [],
   draftText = "",
@@ -173,9 +180,84 @@ export function AgentContextHud({
   const [hoveredTab, setHoveredTab] = useState<PulseTabId | null>(null);
   const [pinnedTab, setPinnedTab] = useState<PulseTabId | null>(null);
   const [autoCompactFlash, setAutoCompactFlash] = useState(false);
+  const [pinnedConstraints, setPinnedConstraints] = useState<PinnedConstraint[]>([]);
+  const [newConstraintText, setNewConstraintText] = useState("");
+  const [constraintsBusy, setConstraintsBusy] = useState(false);
+  const [constraintsError, setConstraintsError] = useState<string | null>(null);
+  const constraintsReqSeqRef = useRef(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const prevContextTokensRef = useRef<number>(0);
+
+  // Load pinned session constraints keyed by sessionId with monotonic generation guard.
+  useEffect(() => {
+    const reqId = ++constraintsReqSeqRef.current;
+    setPinnedConstraints([]);
+    setConstraintsError(null);
+    if (!sessionId) return;
+    void agentSessionPinnedConstraintsList(sessionId)
+      .then((list) => {
+        if (reqId !== constraintsReqSeqRef.current) return;
+        setPinnedConstraints(list);
+      })
+      .catch((err) => {
+        if (reqId !== constraintsReqSeqRef.current) return;
+        setConstraintsError(
+          t("agent.compaction.pinnedConstraintError", {
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      });
+  }, [sessionId, t]);
+
+  const handleAddConstraint = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = newConstraintText.trim();
+    if (!sessionId || !text || constraintsBusy) return;
+    const reqId = ++constraintsReqSeqRef.current;
+    setConstraintsBusy(true);
+    setConstraintsError(null);
+    try {
+      const updated = await agentSessionPinnedConstraintsUpsert(sessionId, {
+        id: `pin-${Date.now().toString(36)}`,
+        text,
+        scope: "session",
+      });
+      if (reqId !== constraintsReqSeqRef.current) return;
+      setPinnedConstraints(updated);
+      setNewConstraintText("");
+    } catch (err) {
+      if (reqId !== constraintsReqSeqRef.current) return;
+      setConstraintsError(
+        t("agent.compaction.pinnedConstraintError", {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    } finally {
+      if (reqId === constraintsReqSeqRef.current) setConstraintsBusy(false);
+    }
+  };
+
+  const handleRemoveConstraint = async (constraintId: string) => {
+    if (!sessionId || constraintsBusy) return;
+    const reqId = ++constraintsReqSeqRef.current;
+    setConstraintsBusy(true);
+    setConstraintsError(null);
+    try {
+      const updated = await agentSessionPinnedConstraintsRemove(sessionId, constraintId);
+      if (reqId !== constraintsReqSeqRef.current) return;
+      setPinnedConstraints(updated);
+    } catch (err) {
+      if (reqId !== constraintsReqSeqRef.current) return;
+      setConstraintsError(
+        t("agent.compaction.pinnedConstraintError", {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    } finally {
+      if (reqId === constraintsReqSeqRef.current) setConstraintsBusy(false);
+    }
+  };
   const [popoverOffset, setPopoverOffset] = useState<{ shiftX: number; maxWidth: number | null }>({
     shiftX: 0,
     maxWidth: null,
@@ -841,6 +923,72 @@ export function AgentContextHud({
                       <div className="text-xs text-sp-danger-text">
                         {t("agent.compaction.errorCode", { code: compactionStatus.error_code })}
                       </div>
+                    )}
+                  </div>
+                )}
+                {sessionId && (
+                  <div
+                    data-testid="agent-pinned-constraints-section"
+                    className="mt-2 space-y-1.5 border-t border-sp-line pt-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-medium text-sp-text-secondary">
+                      <span className="inline-flex items-center gap-1">
+                        <Pin className="h-3 w-3 text-sp-accent" />
+                        {t("agent.compaction.pinnedConstraintsHeading")}
+                      </span>
+                      <span className="font-mono text-sp-text-muted">
+                        {pinnedConstraints.length}
+                      </span>
+                    </div>
+                    {pinnedConstraints.length === 0 ? (
+                      <div className="text-xs text-sp-text-muted">
+                        {t("agent.compaction.pinnedConstraintsEmpty")}
+                      </div>
+                    ) : (
+                      <ul className="max-h-28 space-y-1 overflow-y-auto">
+                        {pinnedConstraints.map((c) => (
+                          <li
+                            key={c.id}
+                            data-testid="agent-pinned-constraint-item"
+                            className="flex items-start justify-between gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs text-sp-text dark:bg-sp-card"
+                          >
+                            <span className="min-w-0 flex-1 break-words select-text">{c.text}</span>
+                            <button
+                              type="button"
+                              data-testid={`btn-remove-pinned-constraint-${c.id}`}
+                              disabled={constraintsBusy}
+                              onClick={() => void handleRemoveConstraint(c.id)}
+                              aria-label={t("agent.compaction.removeConstraintBtn")}
+                              title={t("agent.compaction.removeConstraintBtn")}
+                              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sp-xs text-sp-text-muted hover:bg-sp-hover hover:text-sp-danger-text cursor-pointer disabled:opacity-50"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <form onSubmit={handleAddConstraint} className="flex items-center gap-1">
+                      <input
+                        type="text"
+                        data-testid="input-pinned-constraint"
+                        value={newConstraintText}
+                        onChange={(e) => setNewConstraintText(e.target.value)}
+                        placeholder={t("agent.compaction.pinnedConstraintPlaceholder")}
+                        className="min-w-0 flex-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none dark:bg-sp-card"
+                      />
+                      <button
+                        type="submit"
+                        data-testid="btn-add-pinned-constraint"
+                        disabled={!newConstraintText.trim() || constraintsBusy}
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded-sp-sm bg-sp-accent-fill px-2 py-1 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>{t("agent.compaction.pinConstraintBtn")}</span>
+                      </button>
+                    </form>
+                    {constraintsError && (
+                      <div className="text-xs text-sp-danger-text">{constraintsError}</div>
                     )}
                   </div>
                 )}
