@@ -889,34 +889,14 @@ fn native_dem_download_with_progress(
             native_dem_download_sources(&dataset, &provider, bbox)?
         }
     };
-    let current_proxy_policy = current_dem_proxy_policy(store_path, payload);
-    let proxy_enabled = payload
-        .get("proxy_enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let proxy_url = payload
-        .get("proxy_url")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let mut builder = reqwest::blocking::Client::builder()
+    // Product-owned tasks read the saved route once at execution start;
+    // legacy frozen snapshots retain their recorded route.
+    let effective_proxy_policy = resolve_effective_dem_proxy_policy(store_path, payload)?;
+    let builder = reqwest::blocking::Client::builder()
         .user_agent(format!("EOStage/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(120));
-    if let Some(policy) = current_proxy_policy {
-        // Product-owned tasks read the saved route once at execution start.
-        // The resulting client and every socket it opens remain pinned.
-        builder = insar_provider::network_proxy::blocking_builder_with_proxy(builder, policy);
-    } else if !proxy_enabled {
-        // Legacy frozen snapshots retain their recorded route.
-        // Explicit Direct mode bypasses any ambient system proxy.
-        builder = builder.no_proxy();
-    } else if !proxy_url.is_empty() {
-        builder = builder
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(proxy_url).map_err(|_| {
-                "NATIVE_DEM_PROXY_INVALID: product proxy URL is invalid".to_owned()
-            })?);
-    }
+    let builder =
+        insar_provider::network_proxy::blocking_builder_with_proxy(builder, effective_proxy_policy);
     let client = builder
         .build()
         .map_err(|_| "NATIVE_DEM_HTTP_UNAVAILABLE: native HTTP client unavailable".to_owned())?;
@@ -973,9 +953,10 @@ fn native_dem_download_with_progress(
             bytes
         } else {
             let _ = std::fs::remove_file(&source_path);
-            match download_native_dem_geotiff(
+            match download_native_dem_geotiff_with_proxy(
                 engine,
                 &client,
+                effective_proxy_policy,
                 earthdata_auth.as_ref(),
                 &source.url,
                 &source_path,
@@ -2540,10 +2521,304 @@ fn parse_http_content_range(value: &str) -> Option<(u64, u64, u64)> {
     (start <= end && end < total).then_some((start, end, total))
 }
 
+const NATIVE_DEM_SEGMENT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+fn resolve_effective_dem_proxy_policy(
+    store_path: Option<&Path>,
+    payload: &serde_json::Value,
+) -> Result<insar_core::ProxyPolicy, String> {
+    if let Some(policy) = current_dem_proxy_policy(store_path, payload) {
+        return Ok(policy);
+    }
+    let proxy_enabled = payload
+        .get("proxy_enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if !proxy_enabled {
+        return Ok(insar_core::ProxyPolicy::Direct);
+    }
+    let proxy_url = payload
+        .get("proxy_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !proxy_url.is_empty() {
+        return insar_core::ManualProxy::from_url(proxy_url)
+            .map(insar_core::ProxyPolicy::Manual)
+            .map_err(|_| "NATIVE_DEM_PROXY_INVALID: product proxy URL is invalid".to_owned());
+    }
+    Ok(insar_core::ProxyPolicy::System)
+}
+
+fn native_dem_uses_direct_transfer(provider: &str) -> bool {
+    matches!(
+        provider,
+        "COPERNICUS_AWS" | "NISAR_DEM_ASF" | "FABDEM_PUBLIC" | "GEM15_PUBLIC"
+    )
+}
+
+fn native_dem_domain_profile(provider: &str) -> Option<insar_download::DomainProfile> {
+    match provider {
+        "COPERNICUS_AWS" => Some(insar_download::DomainProfile::AwsOpenData),
+        "NISAR_DEM_ASF" => Some(insar_download::DomainProfile::AsfEarthdata),
+        "FABDEM_PUBLIC" => Some(insar_download::DomainProfile::FabdemPublic),
+        "GEM15_PUBLIC" => Some(insar_download::DomainProfile::Gem15Gcs),
+        _ => None,
+    }
+}
+
+fn native_dem_https_host(url: &reqwest::Url) -> Option<&str> {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return None;
+    }
+    url.host_str()
+}
+
+fn native_dem_hop0_url_allowed(provider: &str, url: &reqwest::Url) -> bool {
+    let Some(host) = native_dem_https_host(url) else {
+        return false;
+    };
+    match provider {
+        "COPERNICUS_AWS" => {
+            host.eq_ignore_ascii_case("copernicus-dem-30m.s3.eu-central-1.amazonaws.com")
+                || host.eq_ignore_ascii_case("copernicus-dem-90m.s3.eu-central-1.amazonaws.com")
+        }
+        "NISAR_DEM_ASF" => host.eq_ignore_ascii_case("nisar.asf.earthdatacloud.nasa.gov"),
+        "FABDEM_PUBLIC" => host.eq_ignore_ascii_case("huggingface.co"),
+        "GEM15_PUBLIC" => host.eq_ignore_ascii_case("storage.googleapis.com"),
+        _ => false,
+    }
+}
+
+fn native_dem_redirect_url_allowed(provider: &str, url: &reqwest::Url) -> bool {
+    let Some(host) = native_dem_https_host(url) else {
+        return false;
+    };
+    match provider {
+        "COPERNICUS_AWS" => {
+            native_dem_hop0_url_allowed(provider, url)
+                || insar_core::dns_name_matches(host, "amazonaws.com")
+        }
+        "NISAR_DEM_ASF" => {
+            native_dem_hop0_url_allowed(provider, url)
+                || insar_core::dns_name_matches(host, "earthdatacloud.nasa.gov")
+                || insar_core::dns_name_matches(host, "earthdata.nasa.gov")
+                || insar_core::dns_name_matches(host, "asf.alaska.edu")
+                || insar_core::dns_name_matches(host, "cloudfront.net")
+                || insar_core::dns_name_matches(host, "amazonaws.com")
+        }
+        "FABDEM_PUBLIC" => {
+            native_dem_hop0_url_allowed(provider, url)
+                || insar_core::dns_name_matches(host, "huggingface.co")
+                || insar_core::dns_name_matches(host, "hf.co")
+                || insar_core::dns_name_matches(host, "xethub.hf.co")
+                || insar_core::dns_name_matches(host, "cloudfront.net")
+                || insar_core::dns_name_matches(host, "amazonaws.com")
+        }
+        "GEM15_PUBLIC" => {
+            native_dem_hop0_url_allowed(provider, url)
+                || insar_core::dns_name_matches(host, "storage.googleapis.com")
+                || insar_core::dns_name_matches(host, "googleusercontent.com")
+        }
+        _ => false,
+    }
+}
+
+fn native_dem_direct_transfer_ids(provider: &str, destination: &Path) -> (String, String) {
+    let task_id = format!("native-dem-{}", provider.to_ascii_lowercase());
+    let item_id = destination
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("dem-tile")
+        .to_owned();
+    (task_id, item_id)
+}
+
+fn validate_native_dem_geotiff_file(
+    engine: &LazyNativeGisEngine,
+    path: &Path,
+) -> Result<(), String> {
+    let mut header = [0_u8; 4];
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        format!("NATIVE_DEM_OUTPUT_UNAVAILABLE: could not read downloaded DEM file: {error}")
+    })?;
+    let header_len = std::io::Read::read(&mut file, &mut header).map_err(|error| {
+        format!("NATIVE_DEM_OUTPUT_UNAVAILABLE: could not read downloaded DEM header: {error}")
+    })?;
+    drop(file);
+    let valid_tiff = header_len >= 4
+        && (matches!(header, [b'I', b'I', 42 | 43, 0])
+            || matches!(header, [b'M', b'M', 0, 42 | 43]));
+    if !valid_tiff {
+        return Err("NATIVE_DEM_INVALID_RASTER: provider response is not a GeoTIFF".to_owned());
+    }
+    if engine.is_discovered() {
+        engine
+            .inspect_dem(path)
+            .map(|_| ())
+            .map_err(|error| format!("{}: {}", error.code().as_str(), error))
+    } else {
+        validate_raw_geotiff_structure(path).map(|_| ())
+    }
+}
+
+fn map_native_dem_direct_transfer_error(
+    provider: &str,
+    err: insar_download::DirectTransferError,
+) -> String {
+    if err.paused || err.cancelled {
+        return "NATIVE_DEM_INTERRUPTED: task paused or cancelled".to_owned();
+    }
+    if err.code == "VALIDATION_FAILED" {
+        return err.reason_zh;
+    }
+    if err.code == "PAYLOAD_TOO_LARGE" {
+        return "NATIVE_DEM_SIZE_LIMIT: provider response exceeds the remaining task bound"
+            .to_owned();
+    }
+    match err.http_status {
+        Some(401 | 403) => {
+            if provider == "NISAR_DEM_ASF" {
+                return format!(
+                    "NATIVE_DEM_CREDENTIAL_REQUIRED: Earthdata session is required for {provider} DEM tiles"
+                );
+            }
+            if provider == "GEM15_PUBLIC" {
+                return "NATIVE_DEM_PROVIDER_FAILED: Google Cloud Storage denied the GEM-15 tile request".to_owned();
+            }
+            return format!(
+                "NATIVE_DEM_PROVIDER_FAILED: {provider} denied the tile request (HTTP {})",
+                err.http_status.unwrap_or(403)
+            );
+        }
+        Some(404) => {
+            if provider == "NISAR_DEM_ASF" {
+                return "NATIVE_DEM_PROVIDER_FAILED: NISAR DEM tile was not found (HTTP 404)"
+                    .to_owned();
+            }
+            if provider == "FABDEM_PUBLIC" {
+                return "NATIVE_DEM_TILE_NOT_FOUND_404: FABDEM land tile absent (ocean cell)"
+                    .to_owned();
+            }
+            if provider == "GEM15_PUBLIC" {
+                return "NATIVE_DEM_TILE_NOT_FOUND_404: GEM-15 v1 tile absent (outside coverage or ocean; Mainland China/Russia/Mongolia/Greenland/Antarctica are excluded in v1)"
+                    .to_owned();
+            }
+            return "NATIVE_DEM_PROVIDER_FAILED: provider returned HTTP 404".to_owned();
+        }
+        Some(status) if (400..500).contains(&status) && status != 429 => {
+            return format!("NATIVE_DEM_PROVIDER_FAILED: provider returned HTTP {status}");
+        }
+        _ => {}
+    }
+    match err.code.as_str() {
+        "SSRF_REJECTED_URL" | "INVALID_URL" | "SYMLINK_REJECTED" | "INVALID_REQUEST" => {
+            format!("NATIVE_DEM_PROVIDER_FAILED: {}", err.reason_zh)
+        }
+        "PROMOTE_FAILED" | "CREATE_DIR_FAILED" | "INVALID_DESTINATION" => {
+            format!("NATIVE_DEM_OUTPUT_UNAVAILABLE: {}", err.reason_zh)
+        }
+        _ => format!("NATIVE_DEM_NETWORK_FAILED: {}", err.reason_zh),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_native_dem_geotiff_via_facade(
+    engine: &LazyNativeGisEngine,
+    proxy_policy: insar_core::ProxyPolicy,
+    earthdata_auth: Option<&insar_download::TransferAuth>,
+    url: &str,
+    destination: &Path,
+    provider: &str,
+    remaining_bytes: u64,
+    interrupted: &(dyn Fn() -> bool + Sync),
+    progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
+) -> Result<u64, String> {
+    let (task_id, item_id) = native_dem_direct_transfer_ids(provider, destination);
+    let provider_hop0 = provider.to_owned();
+    let provider_redirect = provider.to_owned();
+    let req = insar_download::DirectTransferRequest::new(
+        task_id,
+        item_id,
+        url,
+        destination.to_path_buf(),
+    )
+    .with_max_bytes(Some(remaining_bytes))
+    .with_domain_profile(native_dem_domain_profile(provider))
+    .with_proxy_policy(proxy_policy)
+    .with_segment_threshold_bytes(Some(NATIVE_DEM_SEGMENT_THRESHOLD_BYTES))
+    .with_strict_part_context(true)
+    .with_allow_loopback(cfg!(test))
+    .with_probe_unknown_size_for_segmented(true)
+    .with_host_allowlist(Some(std::sync::Arc::new(move |candidate| {
+        native_dem_hop0_url_allowed(&provider_hop0, candidate)
+    })))
+    .with_redirect_host_allowlist(Some(std::sync::Arc::new(move |candidate| {
+        native_dem_redirect_url_allowed(&provider_redirect, candidate)
+    })));
+
+    let default_auth = insar_download::TransferAuth::None;
+    let auth = earthdata_auth.unwrap_or(&default_auth);
+    let mut body_started = false;
+    let mut network_received = 0_u64;
+    let result = insar_download::DirectTransferFacade::global().transfer_validated(
+        &req,
+        auth,
+        &|| false,
+        interrupted,
+        &mut |p| {
+            if !body_started {
+                body_started = true;
+                progress(insar_application_service::DemTransferEvent::BodyStarted);
+            }
+            if p.delta_bytes > 0 {
+                network_received = network_received.saturating_add(p.delta_bytes);
+                progress(insar_application_service::DemTransferEvent::BytesReceived(
+                    network_received,
+                ));
+            }
+        },
+        |staged| validate_native_dem_geotiff_file(engine, staged),
+    );
+    if body_started {
+        progress(insar_application_service::DemTransferEvent::BodyStopped);
+    }
+    match result {
+        Ok(done) => Ok(done.bytes_written),
+        Err(err) => Err(map_native_dem_direct_transfer_error(provider, err)),
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn download_native_dem_geotiff(
     engine: &LazyNativeGisEngine,
     client: &reqwest::blocking::Client,
+    earthdata_auth: Option<&insar_download::TransferAuth>,
+    url: &str,
+    destination: &Path,
+    policy: NativeDemTransferPolicy<'_>,
+    interrupted: &(dyn Fn() -> bool + Sync),
+    progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
+) -> Result<u64, String> {
+    download_native_dem_geotiff_with_proxy(
+        engine,
+        client,
+        insar_core::ProxyPolicy::Direct,
+        earthdata_auth,
+        url,
+        destination,
+        policy,
+        interrupted,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_native_dem_geotiff_with_proxy(
+    engine: &LazyNativeGisEngine,
+    client: &reqwest::blocking::Client,
+    proxy_policy: insar_core::ProxyPolicy,
     earthdata_auth: Option<&insar_download::TransferAuth>,
     url: &str,
     destination: &Path,
@@ -2560,6 +2835,19 @@ fn download_native_dem_geotiff(
     }
     if remaining_bytes == 0 {
         return Err("NATIVE_DEM_SIZE_LIMIT: DEM source tiles exceed the task bound".to_owned());
+    }
+    if native_dem_uses_direct_transfer(provider) {
+        return download_native_dem_geotiff_via_facade(
+            engine,
+            proxy_policy,
+            earthdata_auth,
+            url,
+            destination,
+            provider,
+            remaining_bytes,
+            interrupted,
+            progress,
+        );
     }
     let temporary = destination.with_file_name(format!(
         ".{}.download.part",

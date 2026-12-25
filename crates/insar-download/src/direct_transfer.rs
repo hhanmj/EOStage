@@ -635,7 +635,7 @@ impl DirectTransferFacade {
                     TransferUpdate::BodyStopped { .. } | TransferUpdate::StallReconnect { .. } => {}
                 },
             );
-            if pending_delta > 0 && matches!(res.outcome, DownloadOutcome::Completed) {
+            if pending_delta > 0 {
                 progress(DirectTransferProgress {
                     bytes_completed: prev_bytes,
                     delta_bytes: pending_delta,

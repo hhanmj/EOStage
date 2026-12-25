@@ -243,9 +243,12 @@ fn aws_pause_preserves_a_validated_part_and_resumes_with_range_and_if_range() {
         },
     );
     assert!(first.unwrap_err().starts_with("NATIVE_DEM_INTERRUPTED:"));
-    let temporary = destination.with_file_name(".tile.tif.download.part");
-    assert_eq!(std::fs::metadata(&temporary).unwrap().len(), 8);
-    assert!(native_dem_resume_metadata_path(&temporary).is_file());
+    let (task_id, item_id) = native_dem_direct_transfer_ids("COPERNICUS_AWS", &destination);
+    let staging = insar_download::deterministic_staging_path_for(&destination, &task_id, &item_id);
+    let part = insar_download::part_path(&staging);
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), 8);
+    let part_meta = PathBuf::from(format!("{}.meta.json", part.display()));
+    assert!(part_meta.is_file());
 
     paused.store(false, Ordering::Release);
     let resumed = download_native_dem_geotiff(
@@ -268,6 +271,8 @@ fn aws_pause_preserves_a_validated_part_and_resumes_with_range_and_if_range() {
         "synthetic truncated TIFF must fail structural validation even without native GIS"
     );
     assert!(!destination.exists());
+    assert!(!staging.exists());
+    assert!(!part.exists());
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -320,5 +325,574 @@ fn opentopography_pause_discards_non_resumable_partial_response() {
         .with_file_name(".tile.tif.download.part")
         .exists());
     server.join().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn build_valid_geotiff_fixture(width: u32, height: u32) -> Vec<u8> {
+    let pixel_bytes = (width as usize) * (height as usize) * 2;
+    let ifd_offset: u32 = 8;
+    let entry_count: u16 = 11;
+    let extra_start: u32 = ifd_offset + 2 + u32::from(entry_count) * 12 + 4;
+    let scale_offset = extra_start;
+    let tiepoint_offset = scale_offset + 3 * 8;
+    let geokey_offset = tiepoint_offset + 6 * 8;
+    let pixel_offset = geokey_offset + 12 * 2;
+
+    let mut out = Vec::with_capacity(pixel_offset as usize + pixel_bytes);
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&ifd_offset.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+
+    let push_entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, value: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&value.to_le_bytes());
+    };
+    push_entry(&mut out, 256, 4, 1, width);
+    push_entry(&mut out, 257, 4, 1, height);
+    push_entry(&mut out, 258, 3, 1, 16);
+    push_entry(&mut out, 259, 3, 1, 1);
+    push_entry(&mut out, 273, 4, 1, pixel_offset);
+    push_entry(&mut out, 277, 3, 1, 1);
+    push_entry(&mut out, 278, 4, 1, height);
+    push_entry(&mut out, 279, 4, 1, pixel_bytes as u32);
+    push_entry(&mut out, 33550, 12, 3, scale_offset);
+    push_entry(&mut out, 33922, 12, 6, tiepoint_offset);
+    push_entry(&mut out, 34735, 3, 12, geokey_offset);
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    for val in [1.0_f64 / 3600.0, 1.0_f64 / 3600.0, 0.0_f64] {
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    for val in [0.0_f64, 0.0, 0.0, 100.0, 31.0, 0.0] {
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    let geokeys: [u16; 12] = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326];
+    for key in geokeys {
+        out.extend_from_slice(&key.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), pixel_offset as usize);
+    for idx in 0..((width as usize) * (height as usize)) {
+        let sample = ((idx.wrapping_mul(37) ^ (idx >> 5)) & 0x1FFF) as u16 + 100;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn parse_http_range_header(req_text: &str, total: usize) -> Option<(usize, usize)> {
+    for line in req_text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("range: bytes=") {
+            let (s, e) = rest.trim().split_once('-')?;
+            let start = s.parse::<usize>().ok()?;
+            let end = if e.is_empty() {
+                total.checked_sub(1)?
+            } else {
+                e.parse::<usize>().ok()?.min(total.checked_sub(1)?)
+            };
+            if start <= end && start < total {
+                return Some((start, end));
+            }
+        }
+    }
+    None
+}
+
+fn test_url(scheme: &str, host: &str, path: &str) -> reqwest::Url {
+    reqwest::Url::parse(&format!("{scheme}://{host}{path}")).unwrap()
+}
+
+#[test]
+fn synthetic_geotiff_fixtures_pass_raw_structure_validation() {
+    let root = std::env::temp_dir().join(format!("insar-dem-fixture-valid-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, w, h) in [("small.tif", 64, 64), ("bench.tif", 2048, 1152)] {
+        let bytes = build_valid_geotiff_fixture(w, h);
+        let path = root.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        validate_native_dem_geotiff_file(&LazyNativeGisEngine::unavailable(), &path)
+            .unwrap_or_else(|e| panic!("fixture {name} failed validation: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn map_native_dem_direct_transfer_error_preserves_provider_error_codes() {
+    let make_err = |code: &str, reason: &str, status: Option<u16>, paused: bool| {
+        insar_download::DirectTransferError {
+            code: code.to_owned(),
+            reason_zh: reason.to_owned(),
+            retryable: false,
+            cancelled: false,
+            paused,
+            http_status: status,
+            bytes_written: 0,
+        }
+    };
+    assert!(map_native_dem_direct_transfer_error(
+        "COPERNICUS_AWS",
+        make_err("PAUSED", "paused", None, true)
+    )
+    .starts_with("NATIVE_DEM_INTERRUPTED:"));
+    assert_eq!(
+        map_native_dem_direct_transfer_error(
+            "COPERNICUS_AWS",
+            make_err(
+                "VALIDATION_FAILED",
+                "NATIVE_DEM_INVALID_RASTER: bad tiff",
+                None,
+                false
+            )
+        ),
+        "NATIVE_DEM_INVALID_RASTER: bad tiff"
+    );
+    assert!(map_native_dem_direct_transfer_error(
+        "COPERNICUS_AWS",
+        make_err("PAYLOAD_TOO_LARGE", "too large", None, false)
+    )
+    .starts_with("NATIVE_DEM_SIZE_LIMIT:"));
+    assert!(map_native_dem_direct_transfer_error(
+        "NISAR_DEM_ASF",
+        make_err("HTTP_401", "unauthorized", Some(401), false)
+    )
+    .starts_with("NATIVE_DEM_CREDENTIAL_REQUIRED:"));
+    assert!(map_native_dem_direct_transfer_error(
+        "FABDEM_PUBLIC",
+        make_err("HTTP_404", "not found", Some(404), false)
+    )
+    .starts_with("NATIVE_DEM_TILE_NOT_FOUND_404:"));
+    assert!(map_native_dem_direct_transfer_error(
+        "GEM15_PUBLIC",
+        make_err("HTTP_404", "not found", Some(404), false)
+    )
+    .starts_with("NATIVE_DEM_TILE_NOT_FOUND_404:"));
+    assert!(map_native_dem_direct_transfer_error(
+        "NISAR_DEM_ASF",
+        make_err("HTTP_404", "not found", Some(404), false)
+    )
+    .starts_with("NATIVE_DEM_PROVIDER_FAILED:"));
+    assert!(map_native_dem_direct_transfer_error(
+        "COPERNICUS_AWS",
+        make_err("SSRF_REJECTED_URL", "blocked", None, false)
+    )
+    .starts_with("NATIVE_DEM_PROVIDER_FAILED:"));
+    assert!(map_native_dem_direct_transfer_error(
+        "COPERNICUS_AWS",
+        make_err("PROMOTE_FAILED", "io error", None, false)
+    )
+    .starts_with("NATIVE_DEM_OUTPUT_UNAVAILABLE:"));
+    assert!(map_native_dem_direct_transfer_error(
+        "COPERNICUS_AWS",
+        make_err("NETWORK_IO", "connection reset", None, false)
+    )
+    .starts_with("NATIVE_DEM_NETWORK_FAILED:"));
+}
+
+#[test]
+fn accelerated_dem_providers_map_to_expected_profiles_and_allowlists() {
+    for provider in [
+        "COPERNICUS_AWS",
+        "NISAR_DEM_ASF",
+        "FABDEM_PUBLIC",
+        "GEM15_PUBLIC",
+    ] {
+        assert!(native_dem_uses_direct_transfer(provider));
+        assert!(native_dem_domain_profile(provider).is_some());
+    }
+    for provider in ["OPENTOPOGRAPHY", "EARTHDATA", "LPDAAC", "ASF"] {
+        assert!(!native_dem_uses_direct_transfer(provider));
+        assert!(native_dem_domain_profile(provider).is_none());
+    }
+
+    assert_eq!(
+        native_dem_domain_profile("COPERNICUS_AWS"),
+        Some(insar_download::DomainProfile::AwsOpenData)
+    );
+    assert_eq!(
+        native_dem_domain_profile("NISAR_DEM_ASF"),
+        Some(insar_download::DomainProfile::AsfEarthdata)
+    );
+    assert_eq!(
+        native_dem_domain_profile("FABDEM_PUBLIC"),
+        Some(insar_download::DomainProfile::FabdemPublic)
+    );
+    assert_eq!(
+        native_dem_domain_profile("GEM15_PUBLIC"),
+        Some(insar_download::DomainProfile::Gem15Gcs)
+    );
+
+    // COPERNICUS_AWS: Hop-0 restricted to official S3 buckets; redirect allows amazonaws.com.
+    assert!(native_dem_hop0_url_allowed(
+        "COPERNICUS_AWS",
+        &test_url(
+            "https",
+            "copernicus-dem-30m.s3.eu-central-1.amazonaws.com",
+            "/tile.tif"
+        )
+    ));
+    assert!(native_dem_hop0_url_allowed(
+        "COPERNICUS_AWS",
+        &test_url(
+            "https",
+            "copernicus-dem-90m.s3.eu-central-1.amazonaws.com",
+            "/tile.tif"
+        )
+    ));
+    assert!(!native_dem_hop0_url_allowed(
+        "COPERNICUS_AWS",
+        &test_url(
+            "http",
+            "copernicus-dem-30m.s3.eu-central-1.amazonaws.com",
+            "/tile.tif"
+        )
+    ));
+    assert!(!native_dem_hop0_url_allowed(
+        "COPERNICUS_AWS",
+        &test_url("https", "untrusted-bucket.s3.amazonaws.com", "/tile.tif")
+    ));
+    assert!(native_dem_redirect_url_allowed(
+        "COPERNICUS_AWS",
+        &test_url(
+            "https",
+            "s3.eu-central-1.amazonaws.com",
+            "/copernicus-dem-30m/tile.tif"
+        )
+    ));
+    assert!(!native_dem_redirect_url_allowed(
+        "COPERNICUS_AWS",
+        &test_url("https", "untrusted.example.test", "/tile.tif")
+    ));
+
+    // NISAR_DEM_ASF: Hop-0 restricted to nisar.asf.earthdatacloud.nasa.gov; redirects allow EDL/CDN.
+    assert!(native_dem_hop0_url_allowed(
+        "NISAR_DEM_ASF",
+        &test_url("https", "nisar.asf.earthdatacloud.nasa.gov", "/tile.tif")
+    ));
+    assert!(!native_dem_hop0_url_allowed(
+        "NISAR_DEM_ASF",
+        &test_url("https", "d1234.cloudfront.net", "/tile.tif")
+    ));
+    assert!(native_dem_redirect_url_allowed(
+        "NISAR_DEM_ASF",
+        &test_url("https", "urs.earthdata.nasa.gov", "/oauth/authorize")
+    ));
+    assert!(native_dem_redirect_url_allowed(
+        "NISAR_DEM_ASF",
+        &test_url("https", "d1234.cloudfront.net", "/tile.tif")
+    ));
+    assert!(!native_dem_redirect_url_allowed(
+        "NISAR_DEM_ASF",
+        &test_url("https", "untrusted.example.test", "/tile.tif")
+    ));
+
+    // FABDEM_PUBLIC: Hop-0 huggingface.co; redirects allow hf.co / xethub / cloudfront / s3.
+    assert!(native_dem_hop0_url_allowed(
+        "FABDEM_PUBLIC",
+        &test_url(
+            "https",
+            "huggingface.co",
+            "/buckets/links-ads/fabdem/resolve/tiles/a.tif"
+        )
+    ));
+    assert!(!native_dem_hop0_url_allowed(
+        "FABDEM_PUBLIC",
+        &test_url("https", "cas-bridge.xethub.hf.co", "/obj")
+    ));
+    assert!(native_dem_redirect_url_allowed(
+        "FABDEM_PUBLIC",
+        &test_url("https", "cas-bridge.xethub.hf.co", "/obj")
+    ));
+    assert!(!native_dem_redirect_url_allowed(
+        "FABDEM_PUBLIC",
+        &test_url("https", "untrusted.example.test", "/obj")
+    ));
+
+    // GEM15_PUBLIC: Hop-0 storage.googleapis.com; redirects allow googleusercontent.com.
+    assert!(native_dem_hop0_url_allowed(
+        "GEM15_PUBLIC",
+        &test_url(
+            "https",
+            "storage.googleapis.com",
+            "/climate-and-sustainability/gem-15/a.tif"
+        )
+    ));
+    assert!(!native_dem_hop0_url_allowed(
+        "GEM15_PUBLIC",
+        &test_url("https", "storage.googleusercontent.com", "/a.tif")
+    ));
+    assert!(native_dem_redirect_url_allowed(
+        "GEM15_PUBLIC",
+        &test_url("https", "storage.googleusercontent.com", "/a.tif")
+    ));
+    assert!(!native_dem_redirect_url_allowed(
+        "GEM15_PUBLIC",
+        &test_url("https", "untrusted.example.test", "/a.tif")
+    ));
+}
+
+#[test]
+fn resolve_effective_dem_proxy_policy_handles_channels_and_legacy_modes() {
+    assert_eq!(
+        resolve_dem_channel_from_payload(&serde_json::json!({ "provider": "COPERNICUS_AWS" })),
+        insar_core::NetworkSourceChannel::Dem
+    );
+    assert_eq!(
+        resolve_dem_channel_from_payload(&serde_json::json!({ "provider": "NISAR_DEM_ASF" })),
+        insar_core::NetworkSourceChannel::Earthdata
+    );
+    assert_eq!(
+        resolve_dem_channel_from_payload(&serde_json::json!({ "provider": "FABDEM_PUBLIC" })),
+        insar_core::NetworkSourceChannel::PublicData
+    );
+    assert_eq!(
+        resolve_dem_channel_from_payload(&serde_json::json!({ "provider": "GEM15_PUBLIC" })),
+        insar_core::NetworkSourceChannel::Gee
+    );
+
+    assert_eq!(
+        resolve_effective_dem_proxy_policy(
+            None,
+            &serde_json::json!({ "proxy_enabled": false, "proxy_url": "" })
+        )
+        .unwrap(),
+        insar_core::ProxyPolicy::Direct
+    );
+    assert_eq!(
+        resolve_effective_dem_proxy_policy(
+            None,
+            &serde_json::json!({ "proxy_enabled": true, "proxy_url": "" })
+        )
+        .unwrap(),
+        insar_core::ProxyPolicy::System
+    );
+    let proxy_addr = format!("http://{}:7890", "127.0.0.1");
+    let manual = resolve_effective_dem_proxy_policy(
+        None,
+        &serde_json::json!({ "proxy_enabled": true, "proxy_url": proxy_addr }),
+    )
+    .unwrap();
+    assert!(matches!(manual, insar_core::ProxyPolicy::Manual(_)));
+
+    let invalid = resolve_effective_dem_proxy_policy(
+        None,
+        &serde_json::json!({ "proxy_enabled": true, "proxy_url": "not-a-valid-proxy-url" }),
+    );
+    assert!(invalid
+        .unwrap_err()
+        .starts_with("NATIVE_DEM_PROXY_INVALID:"));
+}
+
+#[test]
+fn accelerated_dem_range_unsupported_200_falls_back_cleanly_with_sha256_parity() {
+    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(64, 64));
+    let expected_sha = sha256_hex_bytes(&fixture);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = fixture.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut req_buf = [0_u8; 4096];
+        assert!(stream.read(&mut req_buf).unwrap() > 0);
+        // Deliberately ignore Range header and return HTTP 200 without Accept-Ranges.
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let root = std::env::temp_dir().join(format!(
+        "insar-dem-200-fallback-{}-{}",
+        std::process::id(),
+        address.port()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let destination = root.join("tile-200.tif");
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut events = Vec::new();
+    let bytes = download_native_dem_geotiff(
+        &LazyNativeGisEngine::unavailable(),
+        &client,
+        None,
+        &format!("http://{address}/tile.tif"),
+        &destination,
+        NativeDemTransferPolicy {
+            provider: "COPERNICUS_AWS",
+            remaining_bytes: 16 * 1024 * 1024,
+        },
+        &|| false,
+        &mut |ev| events.push(ev),
+    )
+    .expect("HTTP 200 fallback must succeed cleanly");
+
+    server.join().unwrap();
+    assert_eq!(bytes, fixture.len() as u64);
+    assert_eq!(events.first(), Some(&DemTransferEvent::BodyStarted));
+    assert_eq!(events.last(), Some(&DemTransferEvent::BodyStopped));
+    let actual_bytes = std::fs::read(&destination).unwrap();
+    assert_eq!(sha256_hex_bytes(&actual_bytes), expected_sha);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn accelerated_dem_high_rtt_loopback_ab_benchmark_achieves_4x_speedup_and_sha256_parity() {
+    // 2048 x 1152 x 2 bytes ~= 4.5 MiB valid uncompressed GeoTIFF (> 4 MiB segment threshold).
+    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(2048, 1152));
+    assert!(
+        fixture.len() as u64 > NATIVE_DEM_SEGMENT_THRESHOLD_BYTES,
+        "fixture must exceed 4 MiB segmented threshold"
+    );
+    let expected_sha = sha256_hex_bytes(&fixture);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let data_server = fixture.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = data_server.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let mut buf = [0_u8; 4096];
+                        let n = match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let total = payload.len();
+                        let (status_line, start, end) =
+                            if let Some((s, e)) = parse_http_range_header(&req_text, total) {
+                                ("HTTP/1.1 206 Partial Content", s, e)
+                            } else {
+                                ("HTTP/1.1 200 OK", 0, total - 1)
+                            };
+                        let slice = &payload[start..=end];
+                        let mut headers = format!(
+                            "{status_line}\r\nAccept-Ranges: bytes\r\nETag: \"cog-bench-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            slice.len()
+                        );
+                        if status_line.contains("206") {
+                            headers.push_str(&format!(
+                                "Content-Range: bytes {start}-{end}/{total}\r\n"
+                            ));
+                        }
+                        headers.push_str("\r\n");
+                        if stream.write_all(headers.as_bytes()).is_err() {
+                            return;
+                        }
+                        // Simulate high-RTT per-chunk pacing (256 KiB chunks, 25 ms each).
+                        // A single-stream 4.5 MiB transfer takes ~18 * 25ms ~= 450ms;
+                        // 8 concurrent Range segments complete in ~3 * 25ms ~= 75ms (>= 4x speedup).
+                        const CHUNK_SIZE: usize = 256 * 1024;
+                        let is_probe = slice.len() <= 1;
+                        for chunk in slice.chunks(CHUNK_SIZE) {
+                            if !is_probe {
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            if stream.write_all(chunk).is_err() {
+                                return;
+                            }
+                        }
+                        let _ = stream.flush();
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let url = format!("http://{address}/copernicus-tile.tif");
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    // Baseline A: single-stream HTTP GET.
+    let baseline_start = std::time::Instant::now();
+    let baseline_bytes = client.get(&url).send().unwrap().bytes().unwrap();
+    let baseline_elapsed = baseline_start.elapsed();
+    assert_eq!(baseline_bytes.len(), fixture.len());
+    assert_eq!(sha256_hex_bytes(&baseline_bytes), expected_sha);
+
+    // Accelerated B: DirectTransferFacade multi-segment Range path via COPERNICUS_AWS.
+    let root = std::env::temp_dir().join(format!(
+        "insar-dem-bench-{}-{}",
+        std::process::id(),
+        address.port()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let destination = root.join("copernicus-tile.tif");
+    let mut events = Vec::new();
+    let accel_start = std::time::Instant::now();
+    let written = download_native_dem_geotiff(
+        &LazyNativeGisEngine::unavailable(),
+        &client,
+        None,
+        &url,
+        &destination,
+        NativeDemTransferPolicy {
+            provider: "COPERNICUS_AWS",
+            remaining_bytes: 64 * 1024 * 1024,
+        },
+        &|| false,
+        &mut |ev| events.push(ev),
+    )
+    .expect("accelerated DEM download must succeed");
+    let accel_elapsed = accel_start.elapsed();
+
+    stop.store(true, Ordering::Release);
+    server_handle.join().unwrap();
+
+    assert_eq!(written, fixture.len() as u64);
+    assert_eq!(events.first(), Some(&DemTransferEvent::BodyStarted));
+    assert_eq!(events.last(), Some(&DemTransferEvent::BodyStopped));
+    assert!(events
+        .iter()
+        .any(|ev| matches!(ev, DemTransferEvent::BytesReceived(n) if *n > 0)));
+    let actual = std::fs::read(&destination).unwrap();
+    assert_eq!(sha256_hex_bytes(&actual), expected_sha);
+
+    let speedup = baseline_elapsed.as_secs_f64() / accel_elapsed.as_secs_f64().max(0.001);
+    assert!(
+        speedup >= 4.0,
+        "expected >= 4.0x speedup over single-stream baseline (baseline={baseline_elapsed:?}, accel={accel_elapsed:?}, speedup={speedup:.2}x)"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
