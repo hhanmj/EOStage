@@ -12,8 +12,10 @@ use super::writer_baseline::{
     EDGE_CHUNK_BASELINE, EDGE_CHUNK_LAYOUT,
 };
 use super::*;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::nisar_science_transfer_v2::final_digest_view_for_test;
 use crate::nisar_science_transfer_v2::{
-    completed_material_hash_ledger, final_digest_view_for_test, material_digest_hook_for_test,
+    completed_material_hash_ledger, material_digest_hook_for_test,
     NisarSubsetScienceRangeExecutorV2, NisarSubsetScienceTransferErrorV2 as ScienceError,
 };
 use crate::nisar_subset_writer::tests::writer_with_anchor;
@@ -108,6 +110,7 @@ impl Case {
         )
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     fn anchor_state(&self) -> Option<String> {
         let text = fs::read_to_string(&self.anchor_path).ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;

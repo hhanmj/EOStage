@@ -204,6 +204,7 @@ pub fn preflight_check_bundle_path(app_bundle: &Path) -> Result<PathBuf, MacosUp
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
 fn is_path_on_readonly_fs(dir: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
