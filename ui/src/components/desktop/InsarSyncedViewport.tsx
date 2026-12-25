@@ -767,6 +767,7 @@ export function InsarSyncedViewport({
           <InsarModeQualityCard
             verdict={modeQuality}
             variant="flat"
+            compact={logDrawerExpanded}
             onInterpretResults={onInterpretResults}
           />
         )}

@@ -183,3 +183,21 @@ test("flat quality card renders single-row spatial and stable RMS without border
     view.unmount();
   }
 });
+
+test("compact flat quality card renders only single-row header without clipped metrics list", () => {
+  const view = render(
+    React.createElement(InsarModeQualityCard, {
+      verdict: RISK_VERDICT,
+      variant: "flat",
+      compact: true,
+    }),
+  );
+  try {
+    assert.ok(view.getByTestId("insar-mode-quality-badge"));
+    assert.ok(view.getByTestId("insar-mode-quality-reasons-toggle"));
+    assert.equal(view.queryByTestId("insar-step04-stable-rms"), null);
+    assert.equal(view.queryByTestId("insar-mode-quality-reasons"), null);
+  } finally {
+    view.unmount();
+  }
+});

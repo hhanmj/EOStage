@@ -115,6 +115,7 @@ export interface InsarModeQualityCardProps {
   verdict: InsarModeQualityVerdict | null;
   onInterpretResults?: () => void;
   variant?: "card" | "flat";
+  compact?: boolean;
   spatialRms?: { before: number; after: number } | null;
 }
 
@@ -122,6 +123,7 @@ export function InsarModeQualityCard({
   verdict,
   onInterpretResults,
   variant = "card",
+  compact = false,
   spatialRms = null,
 }: InsarModeQualityCardProps) {
   const { t } = useI18n();
@@ -188,63 +190,65 @@ export function InsarModeQualityCard({
           </div>
         </div>
 
-        <dl className="divide-y divide-sp-divider/60 text-xs tabular-nums">
-          {spatialRms && (
+        {!compact && (
+          <dl className="divide-y divide-sp-divider/60 text-xs tabular-nums">
+            {spatialRms && (
+              <div
+                data-testid="insar-step04-spatial-rms"
+                className="flex items-baseline justify-between gap-3 py-1.5"
+              >
+                <dt className="text-sp-text-muted shrink-0">
+                  {t("panels.hyp3.pipelineInspectorRmsDeltaLabel")}
+                </dt>
+                <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+                  {spatialRms.before.toFixed(2)} → {spatialRms.after.toFixed(2)} mm
+                </dd>
+              </div>
+            )}
             <div
-              data-testid="insar-step04-spatial-rms"
+              data-testid="insar-step04-stable-rms"
               className="flex items-baseline justify-between gap-3 py-1.5"
             >
               <dt className="text-sp-text-muted shrink-0">
-                {t("panels.hyp3.pipelineInspectorRmsDeltaLabel")}
+                {t("panels.hyp3.inversionModeQualityStableRms")}
               </dt>
-              <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
-                {spatialRms.before.toFixed(2)} → {spatialRms.after.toFixed(2)} mm
+              <dd
+                className="whitespace-nowrap font-mono text-xs text-sp-text text-right"
+                title={`P95 ${formatNumber(stable?.no_p95_mm)} → ${formatNumber(stable?.corrected_p95_mm)} mm`}
+              >
+                {formatNumber(stable?.no_median_mm)} → {formatNumber(stable?.corrected_median_mm)} mm
               </dd>
             </div>
-          )}
-          <div
-            data-testid="insar-step04-stable-rms"
-            className="flex items-baseline justify-between gap-3 py-1.5"
-          >
-            <dt className="text-sp-text-muted shrink-0">
-              {t("panels.hyp3.inversionModeQualityStableRms")}
-            </dt>
-            <dd
-              className="whitespace-nowrap font-mono text-xs text-sp-text text-right"
-              title={`P95 ${formatNumber(stable?.no_p95_mm)} → ${formatNumber(stable?.corrected_p95_mm)} mm`}
-            >
-              {formatNumber(stable?.no_median_mm)} → {formatNumber(stable?.corrected_median_mm)} mm
-            </dd>
-          </div>
-          <div className="flex items-baseline justify-between gap-3 py-1.5">
-            <dt className="text-sp-text-muted shrink-0">
-              {t("panels.hyp3.inversionModeQualityDem")}
-            </dt>
-            <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
-              {formatNumber(dem?.no, 3)} → {formatNumber(dem?.corrected, 3)}
-            </dd>
-          </div>
-          <div className="flex items-baseline justify-between gap-3 py-1.5">
-            <dt className="text-sp-text-muted shrink-0">
-              {t("panels.hyp3.inversionModeQualitySignal")}
-            </dt>
-            <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
-              {signal?.verification_status !== "VERIFIED"
-                ? t("panels.hyp3.inversionModeQualitySignalUnverified")
-                : formatPercent(signal?.retention_ratio)}
-            </dd>
-          </div>
-          <div className="flex items-baseline justify-between gap-3 py-1.5">
-            <dt className="text-sp-text-muted shrink-0">
-              {t("panels.hyp3.inversionModeQualityValid")}
-            </dt>
-            <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
-              {formatPixelCount(valid?.no)} → {formatPixelCount(valid?.corrected)} ({formatPercent(valid?.retention_ratio)})
-            </dd>
-          </div>
-        </dl>
+            <div className="flex items-baseline justify-between gap-3 py-1.5">
+              <dt className="text-sp-text-muted shrink-0">
+                {t("panels.hyp3.inversionModeQualityDem")}
+              </dt>
+              <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+                {formatNumber(dem?.no, 3)} → {formatNumber(dem?.corrected, 3)}
+              </dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-3 py-1.5">
+              <dt className="text-sp-text-muted shrink-0">
+                {t("panels.hyp3.inversionModeQualitySignal")}
+              </dt>
+              <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+                {signal?.verification_status !== "VERIFIED"
+                  ? t("panels.hyp3.inversionModeQualitySignalUnverified")
+                  : formatPercent(signal?.retention_ratio)}
+              </dd>
+            </div>
+            <div className="flex items-baseline justify-between gap-3 py-1.5">
+              <dt className="text-sp-text-muted shrink-0">
+                {t("panels.hyp3.inversionModeQualityValid")}
+              </dt>
+              <dd className="whitespace-nowrap font-mono text-xs text-sp-text text-right">
+                {formatPixelCount(valid?.no)} → {formatPixelCount(valid?.corrected)} ({formatPercent(valid?.retention_ratio)})
+              </dd>
+            </div>
+          </dl>
+        )}
 
-        {showReasons && verdict.reasons.length > 0 && (
+        {!compact && showReasons && verdict.reasons.length > 0 && (
           <div
             data-testid="insar-mode-quality-reasons"
             className="space-y-1.5 border-t border-sp-divider pt-2 text-xs text-sp-text-secondary"

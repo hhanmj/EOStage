@@ -705,7 +705,7 @@ export function InsarNodeInspector({
                 onUpdateParam(key, Math.min(1, Math.max(0, parsed)));
               }
             }}
-            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums"
+            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
           />
         </div>
       );
@@ -845,7 +845,7 @@ export function InsarNodeInspector({
                 onUpdateParam(key, parsed);
               }
             }}
-            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums"
+            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
           />
         </div>
       );
@@ -1094,7 +1094,7 @@ export function InsarNodeInspector({
                 onUpdateParam(key, parsed);
               }
             }}
-            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums"
+            className="eo-settings-input h-8 w-full font-mono text-xs tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
           />
         </div>
       );
