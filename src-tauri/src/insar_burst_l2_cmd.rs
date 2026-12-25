@@ -184,6 +184,12 @@ pub(crate) fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf
             &format!("{label} must be a non-empty path without control characters."),
         ));
     }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(shell_err(
+            "INSAR_L2_UNSAFE_PATH",
+            &format!("{label} must not use UNC or device path prefixes."),
+        ));
+    }
     let path = PathBuf::from(trimmed);
     if !path.is_absolute() {
         return Err(shell_err(
@@ -574,7 +580,66 @@ fn build_multi_subswath_request(
     }
 }
 
-fn derive_multi_subswath_slug(
+use sha2::{Digest, Sha256};
+
+/// Canonical collision-free slug shared by desktop IPC and Zhiwei assistant for
+/// multi-subswath (`IW1+IW2+IW3`) outputs.
+pub(crate) fn derive_multi_subswath_slug(
+    groups: &[SubswathBurstGroup],
+    master_date: &str,
+    secondary_date: &str,
+    polarization: &str,
+) -> String {
+    let mut sorted: Vec<&SubswathBurstGroup> = groups.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.subswath
+            .trim()
+            .to_ascii_uppercase()
+            .cmp(&b.subswath.trim().to_ascii_uppercase())
+    });
+    let sw_label: Vec<String> = sorted
+        .iter()
+        .map(|g| g.subswath.trim().to_ascii_uppercase())
+        .collect();
+    let mut hasher = Sha256::new();
+    for grp in &sorted {
+        hasher.update(grp.subswath.trim().to_ascii_uppercase().as_bytes());
+        hasher.update(b"\0");
+        let mut pair_keys: Vec<String> = grp
+            .pairs
+            .iter()
+            .map(|p| {
+                let mf = Path::new(p.master_tiff.trim())
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let sf = Path::new(p.secondary_tiff.trim())
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("{mf}|{sf}")
+            })
+            .collect();
+        pair_keys.sort();
+        for k in pair_keys {
+            hasher.update(k.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+    let digest = hasher.finalize();
+    let hash8 = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    sanitize_slug(&format!(
+        "{master_date}_{secondary_date}_{}_{}_sw{}_{hash8}",
+        polarization.trim().to_ascii_uppercase(),
+        sw_label.join("_"),
+        sorted.len(),
+    ))
+}
+
+pub(crate) fn derive_multi_subswath_slug_from_groups(
     groups: &[(String, Vec<BurstPairPaths>)],
 ) -> Result<String, ShellError> {
     let first = groups
@@ -595,14 +660,27 @@ fn derive_multi_subswath_slug(
                 &format!("Secondary burst metadata error: {e}"),
             )
         })?;
-    let sw_label: Vec<&str> = groups.iter().map(|(n, _)| n.as_str()).collect();
-    Ok(sanitize_slug(&format!(
-        "{}_{}_{}_sw{}",
-        m_meta.acquisition_date_compact(),
-        s_meta.acquisition_date_compact(),
-        sw_label.join("_"),
-        groups.len(),
-    )))
+    let sig_groups: Vec<SubswathBurstGroup> = groups
+        .iter()
+        .map(|(sw, pairs)| SubswathBurstGroup {
+            subswath: sw.clone(),
+            pairs: pairs
+                .iter()
+                .map(|p| BurstPairInputPaths {
+                    master_tiff: p.master_tiff.to_string_lossy().into_owned(),
+                    master_xml: p.master_xml.to_string_lossy().into_owned(),
+                    secondary_tiff: p.secondary_tiff.to_string_lossy().into_owned(),
+                    secondary_xml: p.secondary_xml.to_string_lossy().into_owned(),
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(derive_multi_subswath_slug(
+        &sig_groups,
+        &m_meta.acquisition_date_compact(),
+        &s_meta.acquisition_date_compact(),
+        m_meta.polarization.as_str(),
+    ))
 }
 
 /// Performs read-only preflight validation of a local Sentinel-1 burst pair.
@@ -621,7 +699,10 @@ pub fn preflight_local_burst_ifg(
 
     let total_bursts = 1 + req.extra_burst_pairs.len();
     let (pair_slug, rslc_slug) = if is_multi_sw {
-        (derive_multi_subswath_slug(&validated_sw)?, String::new())
+        (
+            derive_multi_subswath_slug_from_groups(&validated_sw)?,
+            String::new(),
+        )
     } else {
         derive_output_slugs(
             &master_xml,
@@ -827,7 +908,10 @@ pub fn run_local_burst_ifg(
     let _run_guard = try_claim_dinsar_run(&project_id)?;
     let total_bursts = 1 + req.extra_burst_pairs.len();
     let (pair_slug, rslc_slug) = if is_multi_sw {
-        (derive_multi_subswath_slug(&validated_sw)?, String::new())
+        (
+            derive_multi_subswath_slug_from_groups(&validated_sw)?,
+            String::new(),
+        )
     } else {
         derive_output_slugs(
             &master_xml,
@@ -917,8 +1001,17 @@ pub fn run_local_burst_ifg(
         unwrap_method: Some(burst_req.unwrap.method.as_str().to_owned()),
         unwrap_coherence_threshold: burst_req.unwrap.coherence_threshold,
         unwrap_min_component_pixels: burst_req.unwrap.min_component_pixels,
-        geocode_enabled: burst_req.geocode.enabled,
-        geocode_resolution_deg: burst_req.geocode.resolution_deg,
+        geocode_enabled: if is_multi_sw {
+            true
+        } else {
+            burst_req.geocode.enabled
+        },
+        geocode_resolution_deg: if is_multi_sw {
+            req.geocode_resolution_deg
+                .unwrap_or(DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG)
+        } else {
+            burst_req.geocode.resolution_deg
+        },
         extra_burst_pairs: req
             .extra_burst_pairs
             .iter()
@@ -929,23 +1022,27 @@ pub fn run_local_burst_ifg(
                 secondary_xml: p.secondary_xml.trim().to_owned(),
             })
             .collect(),
-        subswath_groups: req
-            .subswath_groups
-            .iter()
-            .map(|g| SubswathBurstGroup {
-                subswath: g.subswath.trim().to_ascii_uppercase(),
-                pairs: g
-                    .pairs
-                    .iter()
-                    .map(|p| BurstPairInputPaths {
-                        master_tiff: p.master_tiff.trim().to_owned(),
-                        master_xml: p.master_xml.trim().to_owned(),
-                        secondary_tiff: p.secondary_tiff.trim().to_owned(),
-                        secondary_xml: p.secondary_xml.trim().to_owned(),
-                    })
-                    .collect(),
-            })
-            .collect(),
+        subswath_groups: {
+            let mut g_sig: Vec<SubswathBurstGroup> = req
+                .subswath_groups
+                .iter()
+                .map(|g| SubswathBurstGroup {
+                    subswath: g.subswath.trim().to_ascii_uppercase(),
+                    pairs: g
+                        .pairs
+                        .iter()
+                        .map(|p| BurstPairInputPaths {
+                            master_tiff: p.master_tiff.trim().to_owned(),
+                            master_xml: p.master_xml.trim().to_owned(),
+                            secondary_tiff: p.secondary_tiff.trim().to_owned(),
+                            secondary_xml: p.secondary_xml.trim().to_owned(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            g_sig.sort_by(|a, b| a.subswath.cmp(&b.subswath));
+            g_sig
+        },
         esd_enabled: req.esd_enabled.unwrap_or(true),
     };
     write_run_signature_atomic(&result.output_dir, &canon_root, &sig)?;
@@ -1781,9 +1878,33 @@ mod tests {
             },
             SubswathBurstGroup {
                 subswath: "IW4".to_owned(),
-                pairs: vec![one],
+                pairs: vec![one.clone()],
             },
         ])
         .is_err());
+        assert!(validate_input_file_path("unc", "\\\\server\\share\\a.tiff").is_err());
+        assert!(validate_input_file_path("dev", "//server/share/a.tiff").is_err());
+
+        let groups = vec![
+            SubswathBurstGroup {
+                subswath: "IW2".to_owned(),
+                pairs: vec![one.clone()],
+            },
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![one.clone()],
+            },
+        ];
+        let slug_vv = derive_multi_subswath_slug(&groups, "20250105", "20250117", "VV");
+        let slug_hh = derive_multi_subswath_slug(&groups, "20250105", "20250117", "HH");
+        assert!(slug_vv.contains("_VV_IW1_IW2_sw2_"));
+        assert!(slug_hh.contains("_HH_IW1_IW2_sw2_"));
+        assert_ne!(slug_vv, slug_hh);
+        let mut rev = groups.clone();
+        rev.reverse();
+        assert_eq!(
+            slug_vv,
+            derive_multi_subswath_slug(&rev, "20250105", "20250117", "VV")
+        );
     }
 }

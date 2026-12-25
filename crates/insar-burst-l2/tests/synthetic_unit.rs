@@ -20,9 +20,13 @@ use insar_burst_l2::xml_meta::{
     AzimuthFmRate, BurstPhysicsMeta, DcEstimate, GeoGridPoint, GeoGridTable,
 };
 use insar_burst_l2::{
-    merge_geocoded_subswaths, phase_to_los_mm, preflight_burst_pair, run_single_burst_dinsar,
-    wrap_principal, GeocodedProduct, SeamBlendMode, SubswathMergeConfig, TargetGrid,
-    DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+    merge_geocoded_subswath_inputs, merge_geocoded_subswaths, phase_to_los_mm,
+    preflight_burst_pair, preflight_local_sbas_stack, preflight_multi_subswath_pair,
+    run_multi_subswath_dinsar, run_single_burst_dinsar, unwrap_phase_2d, wrap_principal,
+    BurstPairPaths, GeocodedProduct, GeocodedSubswathInput, LocalEpochBurstInput,
+    LocalSbasStackRequest, LocalStackNetworkConfig, LocalSubswathBursts, MultiSubswathIfgRequest,
+    SeamBlendMode, SubswathBurstPairInput, SubswathMergeConfig, TargetGrid, UnwrapConfig,
+    UnwrapMethod, DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
 };
 use insar_s1_safe::tiff_io::{MeasurementTiffSpec, MeasurementTiffWriter};
 use insar_s1_safe::types::{PassDirection, Platform, Polarization, Subswath, UtcTimestamp};
@@ -3724,4 +3728,597 @@ fn merge_geocoded_subswaths_emits_low_overlap_and_high_residual_warnings() {
         .warnings
         .contains(&"SUBSWATH_SEAM_RESIDUAL_HIGH".to_string()));
     assert!(qc.seams[0].post_align_residual_rad.abs() > 0.35);
+    assert!(
+        !qc.seams[0].aligned_ok,
+        "low-overlap seam must fail closed as aligned_ok=false"
+    );
+    assert_eq!(qc.seams[0].applied_integer_cycles, 0);
+}
+
+#[test]
+fn real_unwrap_subswaths_with_distinct_ref_wrapped_phase_merge_with_zero_subcycle_error() {
+    // [Codex M1 / Dingri proof] Two subswaths unwrapped independently with very different
+    // reference pixels (hence different fractional reference wrapped phases) must align to
+    // < 0.05 rad residual using strict integer-cycle shifts (allow_subcycle_bias = false)!
+    let w = 80usize;
+    let h = 24usize;
+    let wl = 0.055_465_76_f64;
+    let res = DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG;
+    let true_phase = |r: usize, c: usize| -> f64 { 0.16 * (c as f64) + 0.09 * (r as f64) - 2.3 };
+    let make_wrapped_and_coh = |c0: usize, c1: usize| -> (Vec<f32>, Vec<f32>) {
+        let lw = c1 - c0;
+        let mut wrap = vec![f32::NAN; lw * h];
+        let mut coh = vec![f32::NAN; lw * h];
+        for r in 0..h {
+            for lc in 0..lw {
+                let c = c0 + lc;
+                wrap[r * lw + lc] = wrap_principal(true_phase(r, c)) as f32;
+                coh[r * lw + lc] = 0.88;
+            }
+        }
+        (wrap, coh)
+    };
+
+    // IW1 covers cols 0..48 (ref at [2, 3]), IW2 covers cols 30..80 (ref at [15, 25] -> global [15, 55]).
+    let (w1, c1) = make_wrapped_and_coh(0, 48);
+    let (w2, c2) = make_wrapped_and_coh(30, 80);
+    let (u1, _, _) = unwrap_phase_2d(
+        48,
+        h,
+        &w1,
+        &c1,
+        wl,
+        &UnwrapConfig {
+            method: UnwrapMethod::QualityGuided,
+            reference_pixel: Some([2, 3]),
+            ..UnwrapConfig::default()
+        },
+    )
+    .expect("unwrap IW1");
+    let (u2, _, _) = unwrap_phase_2d(
+        50,
+        h,
+        &w2,
+        &c2,
+        wl,
+        &UnwrapConfig {
+            method: UnwrapMethod::QualityGuided,
+            reference_pixel: Some([15, 25]),
+            ..UnwrapConfig::default()
+        },
+    )
+    .expect("unwrap IW2");
+    assert!(
+        (wrap_principal(u1.reference_wrapped_phase_rad - u2.reference_wrapped_phase_rad)).abs()
+            > 0.8,
+        "test fixture must have meaningfully different fractional ref wrapped phases"
+    );
+
+    let grid = TargetGrid {
+        west_deg: 87.0,
+        north_deg: 28.0,
+        width: w,
+        height: h,
+        resolution_deg: res,
+    };
+    let cc1: Vec<u8> = u1.conn_comp.iter().map(|&v| v as u8).collect();
+    let cc2: Vec<u8> = u2.conn_comp.iter().map(|&v| v as u8).collect();
+    let (merged, qc) = merge_geocoded_subswath_inputs(
+        &[
+            GeocodedSubswathInput {
+                subswath: "IW1",
+                grid,
+                row_offset: 0,
+                col_offset: 0,
+                local_height: h,
+                local_width: 48,
+                unwrapped_phase: &u1.unwrapped_phase,
+                wrapped_phase: &w1,
+                coherence: &c1,
+                conn_comp: Some(&cc1),
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: u1.reference_wrapped_phase_rad,
+                inside_pixel_count: (48 * h) as u64,
+                dem_fallback_count: 0,
+            },
+            GeocodedSubswathInput {
+                subswath: "IW2",
+                grid,
+                row_offset: 0,
+                col_offset: 30,
+                local_height: h,
+                local_width: 50,
+                unwrapped_phase: &u2.unwrapped_phase,
+                wrapped_phase: &w2,
+                coherence: &c2,
+                conn_comp: Some(&cc2),
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: u2.reference_wrapped_phase_rad,
+                inside_pixel_count: (50 * h) as u64,
+                dem_fallback_count: 0,
+            },
+        ],
+        wl,
+        &SubswathMergeConfig::default(),
+    )
+    .expect("merge real-unwrapped subswaths");
+
+    assert!(
+        qc.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        qc.warnings
+    );
+    assert!(qc.seams[0].aligned_ok);
+    assert!(
+        qc.seams[0].post_align_residual_rad.abs() < 0.05,
+        "expected < 0.05 rad residual, got {}",
+        qc.seams[0].post_align_residual_rad
+    );
+    assert!(!qc.seams[0].used_subcycle_bias);
+    assert!(merged.conn_comp.as_ref().unwrap().iter().all(|&v| v == 1));
+    // Anchor is IW2 (50 > 48 px): merged phase at IW2's reference pixel (row 15, col 55) must be ~0!
+    assert!(
+        merged.unwrapped_phase[15 * w + 55].abs() < 1e-4,
+        "merged mosaic must stay zeroed at anchor ref pixel"
+    );
+}
+
+#[test]
+fn merge_subswath_inputs_rejects_short_conn_comp_and_keeps_low_overlap_unaligned() {
+    let grid = TargetGrid {
+        west_deg: 87.0,
+        north_deg: 28.0,
+        width: 20,
+        height: 10,
+        resolution_deg: 0.001,
+    };
+    let good_u = vec![0.0f32; 200];
+    let good_w = vec![0.0f32; 200];
+    let good_c = vec![0.9f32; 200];
+    let short_cc = vec![1u8; 50];
+    // [Codex m3] Short optional conn_comp buffer must fail closed without panic.
+    assert!(merge_geocoded_subswath_inputs(
+        &[
+            GeocodedSubswathInput {
+                subswath: "IW1",
+                grid,
+                row_offset: 0,
+                col_offset: 0,
+                local_height: 10,
+                local_width: 20,
+                unwrapped_phase: &good_u,
+                wrapped_phase: &good_w,
+                coherence: &good_c,
+                conn_comp: Some(&short_cc),
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 0.0,
+                inside_pixel_count: 200,
+                dem_fallback_count: 0,
+            },
+            GeocodedSubswathInput {
+                subswath: "IW2",
+                grid,
+                row_offset: 0,
+                col_offset: 0,
+                local_height: 10,
+                local_width: 20,
+                unwrapped_phase: &good_u,
+                wrapped_phase: &good_w,
+                coherence: &good_c,
+                conn_comp: None,
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 0.0,
+                inside_pixel_count: 200,
+                dem_fallback_count: 0,
+            },
+        ],
+        0.05546576,
+        &SubswathMergeConfig::default(),
+    )
+    .is_err());
+
+    // [Carbon M-1] 1 <= hi_count < min_overlap_pixels must set aligned_ok=false, keep secondary cc >= 2, and NOT feather!
+    let mut u1 = vec![f32::NAN; 10 * 12];
+    let mut w1 = vec![f32::NAN; 10 * 12];
+    let mut c1 = vec![f32::NAN; 10 * 12];
+    let mut cc1 = vec![0u8; 10 * 12];
+    for r in 0..10 {
+        for lc in 0..12 {
+            u1[r * 12 + lc] = 10.0; // Deliberately huge offset vs IW2=0.0
+            w1[r * 12 + lc] = 0.0;
+            c1[r * 12 + lc] = 0.85;
+            cc1[r * 12 + lc] = 1;
+        }
+    }
+    let mut u2 = vec![f32::NAN; 10 * 10];
+    let mut w2 = vec![f32::NAN; 10 * 10];
+    let mut c2 = vec![f32::NAN; 10 * 10];
+    let mut cc2 = vec![0u8; 10 * 10];
+    for r in 0..10 {
+        for lc in 0..10 {
+            u2[r * 10 + lc] = 0.0;
+            w2[r * 10 + lc] = 0.0;
+            c2[r * 10 + lc] = 0.85;
+            cc2[r * 10 + lc] = 1;
+        }
+    }
+    let (m, qc) = merge_geocoded_subswath_inputs(
+        &[
+            GeocodedSubswathInput {
+                subswath: "IW1",
+                grid,
+                row_offset: 0,
+                col_offset: 0,
+                local_height: 10,
+                local_width: 12,
+                unwrapped_phase: &u1,
+                wrapped_phase: &w1,
+                coherence: &c1,
+                conn_comp: Some(&cc1),
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 0.0,
+                inside_pixel_count: 120,
+                dem_fallback_count: 0,
+            },
+            GeocodedSubswathInput {
+                subswath: "IW2",
+                grid,
+                row_offset: 0,
+                col_offset: 10,
+                local_height: 10,
+                local_width: 10,
+                unwrapped_phase: &u2,
+                wrapped_phase: &w2,
+                coherence: &c2,
+                conn_comp: Some(&cc2),
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 0.0,
+                inside_pixel_count: 100,
+                dem_fallback_count: 0,
+            },
+        ],
+        0.05546576,
+        &SubswathMergeConfig {
+            min_overlap_pixels: 50, // actual overlap = 20 px
+            blend_mode: SeamBlendMode::CosineFeather { half_width_px: 6 },
+            ..SubswathMergeConfig::default()
+        },
+    )
+    .expect("low-overlap merge");
+    assert!(!qc.seams[0].aligned_ok);
+    assert!(qc
+        .warnings
+        .contains(&"SUBSWATH_LOW_OVERLAP_COHERENCE".to_string()));
+    // Anchor is IW1 (120 px > 100 px): IW2 stays unaligned -> cc >= 2 on non-overlap col 15, and
+    // NO linear feathering produces intermediate values strictly between 0.0 and 10.0!
+    assert!(m.conn_comp.as_ref().unwrap()[5 * 20 + 15] >= 2);
+    for &u in &m.unwrapped_phase {
+        assert!(
+            !u.is_finite() || (u - 0.0).abs() < 1e-4 || (u - 10.0).abs() < 1e-4,
+            "unaligned low-overlap seam must hard-cut without feathering, found {u}"
+        );
+    }
+}
+
+#[test]
+fn sbas_load_and_validate_rejects_non_empty_subswaths_fail_closed() {
+    let base = make_temp_dir("sbas_sw_reject");
+    let (mt, mx) = write_synthetic_burst_files(
+        &base,
+        "S1A",
+        "IW1",
+        "VV",
+        "2026-10-19T11:50:24.000000",
+        32,
+        64,
+        5,
+    );
+    let req = LocalSbasStackRequest {
+        epochs: vec![
+            LocalEpochBurstInput {
+                date: None,
+                tiff_path: mt.clone(),
+                xml_path: mx.clone(),
+                eof_path: None,
+                burst_selector: None,
+                subswaths: vec![LocalSubswathBursts {
+                    subswath: "IW1".to_string(),
+                    bursts: Vec::new(),
+                }],
+            },
+            LocalEpochBurstInput {
+                date: None,
+                tiff_path: mt,
+                xml_path: mx,
+                eof_path: None,
+                burst_selector: None,
+                subswaths: Vec::new(),
+            },
+        ],
+        dem_path: None,
+        output_dir: base.join("out"),
+        network: LocalStackNetworkConfig::default(),
+    };
+    let err = preflight_local_sbas_stack(&req).unwrap_err();
+    assert!(
+        err.to_string().contains("Multi-subswath local SBAS")
+            || err.to_string().contains("multi-subswath local SBAS"),
+        "unexpected error: {err}"
+    );
+    assert!(!base.join("out").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn multi_subswath_preflight_rejects_date_mismatch_and_e2e_synthetic_disk_outputs() {
+    let base = make_temp_dir("ms_e2e");
+    let d1 = base.join("iw1_m");
+    let d2 = base.join("iw1_s");
+    let d3 = base.join("iw2_m");
+    let d4 = base.join("iw2_s");
+    let d5 = base.join("iw2_s_bad_date");
+    for d in [&d1, &d2, &d3, &d4, &d5] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let (m1t, m1x) = write_synthetic_burst_files(
+        &d1,
+        "S1A",
+        "IW1",
+        "VV",
+        "2026-10-19T11:50:24.000000",
+        32,
+        64,
+        9,
+    );
+    let (s1t, s1x) = write_synthetic_burst_files(
+        &d2,
+        "S1A",
+        "IW1",
+        "VV",
+        "2026-10-31T11:50:24.000000",
+        32,
+        64,
+        9,
+    );
+    let (m2t, m2x) = write_synthetic_burst_files(
+        &d3,
+        "S1A",
+        "IW2",
+        "VV",
+        "2026-10-19T11:50:26.000000",
+        32,
+        64,
+        9,
+    );
+    let (s2t, s2x) = write_synthetic_burst_files(
+        &d4,
+        "S1A",
+        "IW2",
+        "VV",
+        "2026-10-31T11:50:26.000000",
+        32,
+        64,
+        9,
+    );
+    let (s2bt, s2bx) = write_synthetic_burst_files(
+        &d5,
+        "S1A",
+        "IW2",
+        "VV",
+        "2026-11-12T11:50:26.000000",
+        32,
+        64,
+        9,
+    );
+
+    let bad_req = MultiSubswathIfgRequest {
+        subswaths: vec![
+            SubswathBurstPairInput {
+                subswath: "IW1".to_string(),
+                pairs: vec![BurstPairPaths {
+                    master_tiff: m1t.clone(),
+                    master_xml: m1x.clone(),
+                    secondary_tiff: s1t.clone(),
+                    secondary_xml: s1x.clone(),
+                    master_burst_selector: None,
+                    secondary_burst_selector: None,
+                }],
+            },
+            SubswathBurstPairInput {
+                subswath: "IW2".to_string(),
+                pairs: vec![BurstPairPaths {
+                    master_tiff: m2t.clone(),
+                    master_xml: m2x.clone(),
+                    secondary_tiff: s2bt,
+                    secondary_xml: s2bx,
+                    master_burst_selector: None,
+                    secondary_burst_selector: None,
+                }],
+            },
+        ],
+        master_eof: None,
+        secondary_eof: None,
+        dem_path: None,
+        output_dir: base.join("should_not_exist"),
+        multilook_range: 4,
+        multilook_azimuth: 2,
+        coherence_window_range: None,
+        coherence_window_azimuth: None,
+        geometry_mode: insar_burst_l2::GeometryMode::default(),
+        sinc_window: SincWindow::default(),
+        allow_zero_temporal_baseline: false,
+        overwrite: true,
+        include_preview_legend: false,
+        goldstein: insar_burst_l2::GoldsteinConfig::default(),
+        unwrap: UnwrapConfig::default(),
+        geocode: insar_burst_l2::GeocodeConfig {
+            enabled: true,
+            resolution_deg: 0.01,
+            export_mintpy_geometry: true,
+            target_grid: None,
+        },
+        esd: insar_burst_l2::EsdConfig::default(),
+        merge: SubswathMergeConfig::default(),
+        export_mintpy_compat: false,
+        mintpy_pair_dir: None,
+    };
+    let date_err = preflight_multi_subswath_pair(&bad_req).unwrap_err();
+    assert!(
+        date_err.to_string().contains("secondary date"),
+        "got: {date_err}"
+    );
+    assert!(!base.join("should_not_exist").exists());
+
+    // Valid IW1+IW2 duplicate burst inside multi-burst subswath must fail preflight.
+    let mut dup_mb = bad_req.clone();
+    dup_mb.subswaths[1].pairs = vec![
+        BurstPairPaths {
+            master_tiff: m2t.clone(),
+            master_xml: m2x.clone(),
+            secondary_tiff: s2t.clone(),
+            secondary_xml: s2x.clone(),
+            master_burst_selector: None,
+            secondary_burst_selector: None,
+        },
+        BurstPairPaths {
+            master_tiff: m2t.clone(),
+            master_xml: m2x.clone(),
+            secondary_tiff: s2t.clone(),
+            secondary_xml: s2x.clone(),
+            master_burst_selector: None,
+            secondary_burst_selector: None,
+        },
+    ];
+    let dup_err = preflight_multi_subswath_pair(&dup_mb).unwrap_err();
+    assert!(
+        dup_err.to_string().contains("duplicate master burst TIFF"),
+        "got: {dup_err}"
+    );
+
+    // Now write matching geometry real-phase IW1+IW2 fixtures and run full run_multi_subswath_dinsar to disk.
+    let (m_meta, s_meta) = make_synthetic_pair_meta(45.0, 0.0, 32, 64);
+    let m_orb = m_meta.build_orbit_interpolator().unwrap();
+    let s_orb = s_meta.build_orbit_interpolator().unwrap();
+    let mut iw1_m = m_meta.clone();
+    iw1_m.subswath = Subswath::IW1;
+    let mut iw1_s = s_meta.clone();
+    iw1_s.subswath = Subswath::IW1;
+    let mut iw2_m = m_meta.clone();
+    iw2_m.subswath = Subswath::IW2;
+    let mut iw2_s = s_meta.clone();
+    iw2_s.subswath = Subswath::IW2;
+    let e2e_dir = base.join("e2e_real");
+    let mp_dir = base.join("mintpy_pair");
+    fs::create_dir_all(&e2e_dir).unwrap();
+    for (name, mm, sm) in [("iw1", &iw1_m, &iw1_s), ("iw2", &iw2_m, &iw2_s)] {
+        let sub = e2e_dir.join(name);
+        fs::create_dir_all(&sub).unwrap();
+        let mt = sub.join("m.tiff");
+        let mx = sub.join("m.xml");
+        let st = sub.join("s.tiff");
+        let sx = sub.join("s.xml");
+        write_meta_xml(&mx, mm);
+        write_meta_xml(&sx, sm);
+        let spec = MeasurementTiffSpec::new(64, 32);
+        let mut mw =
+            MeasurementTiffWriter::new(BufWriter::new(File::create(&mt).unwrap()), &spec).unwrap();
+        let mut sw =
+            MeasurementTiffWriter::new(BufWriter::new(File::create(&st).unwrap()), &spec).unwrap();
+        let lut = TwoStageGeometryLut::build(mm, &m_orb, sm, &s_orb, 0.0, 100.0).unwrap();
+        let _ = lut;
+        for r in 0..32 {
+            let mut mb = Vec::with_capacity(64 * 4);
+            let mut sb = Vec::with_capacity(64 * 4);
+            for c in 0..64 {
+                let phi = 0.05 * (c as f64) + 0.03 * (r as f64);
+                let amp = 800.0_f64;
+                let mre = (amp * phi.cos()).round() as i16;
+                let mim = (amp * phi.sin()).round() as i16;
+                mb.extend_from_slice(&mre.to_le_bytes());
+                mb.extend_from_slice(&mim.to_le_bytes());
+                sb.extend_from_slice(&mre.to_le_bytes());
+                sb.extend_from_slice(&mim.to_le_bytes());
+            }
+            mw.write_row(&mb).unwrap();
+            sw.write_row(&sb).unwrap();
+        }
+        mw.finish().unwrap();
+        sw.finish().unwrap();
+    }
+    let out_dir = e2e_dir.join("out");
+    let ok_req = MultiSubswathIfgRequest {
+        subswaths: vec![
+            SubswathBurstPairInput {
+                subswath: "IW1".to_string(),
+                pairs: vec![BurstPairPaths {
+                    master_tiff: e2e_dir.join("iw1/m.tiff"),
+                    master_xml: e2e_dir.join("iw1/m.xml"),
+                    secondary_tiff: e2e_dir.join("iw1/s.tiff"),
+                    secondary_xml: e2e_dir.join("iw1/s.xml"),
+                    master_burst_selector: None,
+                    secondary_burst_selector: None,
+                }],
+            },
+            SubswathBurstPairInput {
+                subswath: "IW2".to_string(),
+                pairs: vec![BurstPairPaths {
+                    master_tiff: e2e_dir.join("iw2/m.tiff"),
+                    master_xml: e2e_dir.join("iw2/m.xml"),
+                    secondary_tiff: e2e_dir.join("iw2/s.tiff"),
+                    secondary_xml: e2e_dir.join("iw2/s.xml"),
+                    master_burst_selector: None,
+                    secondary_burst_selector: None,
+                }],
+            },
+        ],
+        master_eof: None,
+        secondary_eof: None,
+        dem_path: None,
+        output_dir: out_dir.clone(),
+        multilook_range: 4,
+        multilook_azimuth: 2,
+        coherence_window_range: None,
+        coherence_window_azimuth: None,
+        geometry_mode: insar_burst_l2::GeometryMode::default(),
+        sinc_window: SincWindow::default(),
+        allow_zero_temporal_baseline: false,
+        overwrite: true,
+        include_preview_legend: false,
+        goldstein: insar_burst_l2::GoldsteinConfig::default(),
+        unwrap: UnwrapConfig::default(),
+        geocode: insar_burst_l2::GeocodeConfig {
+            enabled: true,
+            resolution_deg: 0.01,
+            export_mintpy_geometry: true,
+            target_grid: None,
+        },
+        esd: insar_burst_l2::EsdConfig::default(),
+        merge: SubswathMergeConfig {
+            min_overlap_pixels: 1,
+            ..SubswathMergeConfig::default()
+        },
+        export_mintpy_compat: true,
+        mintpy_pair_dir: Some(mp_dir.clone()),
+    };
+    let res = run_multi_subswath_dinsar(&ok_req, None).expect("e2e run_multi_subswath_dinsar");
+    assert!(out_dir.join("burst_ifg_qc.json").is_file());
+    assert!(out_dir.join("los_displacement_wgs84.tif").is_file());
+    assert!(out_dir.join("wrapped_phase_wgs84.tif").is_file());
+    assert!(mp_dir.exists(), "MintPy compat pair dir must be written");
+    let mqc = res.qc_report.subswath_merge_qc.expect("subswath_merge_qc");
+    assert_eq!(mqc.total_burst_count, 2);
+    assert_eq!(mqc.subswaths, vec!["IW1", "IW2"]);
+    let _ = fs::remove_dir_all(&base);
 }

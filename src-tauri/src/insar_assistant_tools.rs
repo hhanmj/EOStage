@@ -37,9 +37,9 @@ use sha2::{Digest, Sha256};
 use crate::hyp3::validate_output_dir;
 use crate::ifg_manifest::IfgManifestRuntimeState;
 use crate::insar_burst_l2_cmd::{
-    build_sbas_engine_request, derive_output_slugs, resolve_contained_output_dir,
-    try_claim_dinsar_run, try_claim_sbas_run, write_run_signature_atomic,
-    write_sbas_signature_atomic, CancelGuard, LocalSbasStackIpcRequest,
+    build_sbas_engine_request, derive_multi_subswath_slug_from_groups, derive_output_slugs,
+    resolve_contained_output_dir, try_claim_dinsar_run, try_claim_sbas_run,
+    write_run_signature_atomic, write_sbas_signature_atomic, CancelGuard, LocalSbasStackIpcRequest,
 };
 use crate::insar_mintpy::{
     reject_symlinked_mintpy_subtrees, run_pipeline, InsarMintpyRuntimeState,
@@ -549,7 +549,36 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                             "dem_path": { "type": "string" },
                             "master_eof": { "type": "string" },
                             "secondary_eof": { "type": "string" },
-                            "esd_enabled": { "type": "boolean" }
+                            "esd_enabled": { "type": "boolean" },
+                            "subswath_groups": {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 3,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "subswath": { "type": "string", "enum": ["IW1", "IW2", "IW3"] },
+                                        "pairs": {
+                                            "type": "array",
+                                            "minItems": 1,
+                                            "maxItems": 9,
+                                            "items": {
+                                                "type": "object",
+                                                "additionalProperties": false,
+                                                "properties": {
+                                                    "master_tiff": { "type": "string" },
+                                                    "master_xml": { "type": "string" },
+                                                    "secondary_tiff": { "type": "string" },
+                                                    "secondary_xml": { "type": "string" }
+                                                },
+                                                "required": ["master_tiff", "master_xml", "secondary_tiff", "secondary_xml"]
+                                            }
+                                        }
+                                    },
+                                    "required": ["subswath", "pairs"]
+                                }
+                            }
                         }
                     },
                     "epochs": { "type": "array", "maxItems": 64, "items": { "type": "object", "additionalProperties": false, "properties": { "date": { "type": "string" }, "tiff_path": { "type": "string" }, "xml_path": { "type": "string" }, "eof_path": { "type": "string" } }, "required": ["tiff_path", "xml_path"] } },
@@ -1131,6 +1160,18 @@ pub fn validate_input(tool_id: &str, input: &Value) -> Option<Value> {
         "insar_project_create_or_configure" => {
             parse_args::<ProjectCreateOrConfigureArgs>(tool_id, input).and_then(|a| {
                 validate_subswaths(tool_id, a.subswaths.as_deref(), true)?;
+                let has_lbi_sw = a
+                    .local_burst_inputs
+                    .as_ref()
+                    .and_then(|lbi| lbi.subswath_groups.as_ref())
+                    .is_some_and(|g| g.len() >= 2);
+                if a.subswaths.as_deref().is_some_and(|s| s.len() >= 2) && !has_lbi_sw {
+                    return Err(err_response(
+                        tool_id,
+                        "TOOL_ARGS_INVALID",
+                        "provide local_burst_inputs.subswath_groups (2-3 subswaths with burst paths) when passing multi-subswath `subswaths`",
+                    ));
+                }
                 if let Some(ref rd) = a.root_dir {
                     validate_project_root_dir_pre_approval(tool_id, rd)?;
                 }
@@ -2048,6 +2089,20 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
         Ok(a) => a,
         Err(e) => return e,
     };
+    let unwrap_method = match args.unwrap_method.as_deref() {
+        Some(raw) => match UnwrapMethod::parse(raw) {
+            Ok(m) => m,
+            Err(e) => return err_response(tool_id, "TOOL_ARGS_INVALID", e),
+        },
+        None => UnwrapMethod::Mcf,
+    };
+    if args.subswath_groups.is_none() && args.subswaths.as_deref().is_some_and(|s| s.len() >= 2) {
+        return err_response(
+            tool_id,
+            "TOOL_ARGS_INVALID",
+            "provide subswath_groups with burst paths for each subswath (IW1/IW2/IW3) to run multi-subswath merging",
+        );
+    }
     let (project_id, canon_root) = match resolve_canonical_project_root(
         &runtime.project_state,
         data_dir,
@@ -2063,6 +2118,176 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
     let master_xml = PathBuf::from(args.master_xml.trim());
     let secondary_tiff = PathBuf::from(args.secondary_tiff.trim());
     let secondary_xml = PathBuf::from(args.secondary_xml.trim());
+    let unwrap_cfg = UnwrapConfig {
+        method: unwrap_method,
+        coherence_threshold: args.coherence_threshold.unwrap_or(0.25),
+        ..UnwrapConfig::default()
+    };
+
+    if let Some(groups) = args.subswath_groups {
+        if let Err(err) = validate_subswath_groups_arg(tool_id, Some(&groups)) {
+            return err;
+        }
+        let mut sorted_groups: Vec<(String, Vec<BurstPairPaths>)> = groups
+            .into_iter()
+            .map(|g| {
+                (
+                    g.subswath.trim().to_ascii_uppercase(),
+                    g.pairs
+                        .into_iter()
+                        .map(|p| BurstPairPaths {
+                            master_tiff: PathBuf::from(p.master_tiff.trim()),
+                            master_xml: PathBuf::from(p.master_xml.trim()),
+                            secondary_tiff: PathBuf::from(p.secondary_tiff.trim()),
+                            secondary_xml: PathBuf::from(p.secondary_xml.trim()),
+                            master_burst_selector: None,
+                            secondary_burst_selector: None,
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        sorted_groups.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let ms_slug = match derive_multi_subswath_slug_from_groups(&sorted_groups) {
+            Ok(s) => s,
+            Err(err) => {
+                return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+            }
+        };
+        let virtual_out = canon_root.join("03_Ifg_Stacks").join(&ms_slug);
+        let ms_groups_sig: Vec<SubswathBurstGroup> = sorted_groups
+            .iter()
+            .map(|(sw, pairs)| SubswathBurstGroup {
+                subswath: sw.clone(),
+                pairs: pairs
+                    .iter()
+                    .map(|p| BurstPairInputPaths {
+                        master_tiff: p.master_tiff.to_string_lossy().into_owned(),
+                        master_xml: p.master_xml.to_string_lossy().into_owned(),
+                        secondary_tiff: p.secondary_tiff.to_string_lossy().into_owned(),
+                        secondary_xml: p.secondary_xml.to_string_lossy().into_owned(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut ms_req = MultiSubswathIfgRequest {
+            subswaths: sorted_groups
+                .into_iter()
+                .map(|(subswath, pairs)| SubswathBurstPairInput { subswath, pairs })
+                .collect(),
+            master_eof: args.master_eof.as_deref().map(|s| PathBuf::from(s.trim())),
+            secondary_eof: args
+                .secondary_eof
+                .as_deref()
+                .map(|s| PathBuf::from(s.trim())),
+            dem_path: args.dem_path.as_deref().map(|s| PathBuf::from(s.trim())),
+            output_dir: virtual_out,
+            multilook_range: args.multilook_range.unwrap_or(10),
+            multilook_azimuth: args.multilook_azimuth.unwrap_or(2),
+            coherence_window_range: None,
+            coherence_window_azimuth: None,
+            geometry_mode: insar_burst_l2::GeometryMode::default(),
+            sinc_window: insar_burst_l2::SincWindow::default(),
+            allow_zero_temporal_baseline: false,
+            overwrite: true,
+            include_preview_legend: false,
+            goldstein: insar_burst_l2::GoldsteinConfig::default(),
+            unwrap: unwrap_cfg,
+            geocode: GeocodeConfig {
+                enabled: true,
+                resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+                export_mintpy_geometry: true,
+                target_grid: None,
+            },
+            esd: EsdConfig::default(),
+            merge: SubswathMergeConfig::default(),
+            export_mintpy_compat: false,
+            mintpy_pair_dir: None,
+        };
+        // Validate strictly read-only BEFORE creating ANY directory (never 02_RSLC_Pool!).
+        if let Err(e) = preflight_multi_subswath_pair(&ms_req) {
+            return err_response(tool_id, "INSAR_L2_PREFLIGHT_FAILED", e);
+        }
+        let _run_guard = match try_claim_dinsar_run(&project_id) {
+            Ok(g) => g,
+            Err(err) => {
+                return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+            }
+        };
+        let ms_out =
+            match resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &ms_slug, true) {
+                Ok(p) => p,
+                Err(err) => {
+                    return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+                }
+            };
+        ms_req.output_dir = ms_out;
+        return match run_multi_subswath_dinsar(&ms_req, None) {
+            Ok(res) => {
+                let sig = LocalBurstRunSignature {
+                    master_tiff: args.master_tiff.trim().to_owned(),
+                    master_xml: args.master_xml.trim().to_owned(),
+                    secondary_tiff: args.secondary_tiff.trim().to_owned(),
+                    secondary_xml: args.secondary_xml.trim().to_owned(),
+                    dem_path: args
+                        .dem_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    master_eof: args
+                        .master_eof
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    secondary_eof: args
+                        .secondary_eof
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    multilook_range: ms_req.multilook_range,
+                    multilook_azimuth: ms_req.multilook_azimuth,
+                    write_rslc: false,
+                    goldstein_enabled: ms_req.goldstein.enabled,
+                    goldstein_alpha_mode: "adaptive".to_owned(),
+                    goldstein_alpha: 0.5,
+                    unwrap_method: Some(ms_req.unwrap.method.as_str().to_owned()),
+                    unwrap_coherence_threshold: ms_req.unwrap.coherence_threshold,
+                    unwrap_min_component_pixels: ms_req.unwrap.min_component_pixels,
+                    geocode_enabled: true,
+                    geocode_resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+                    extra_burst_pairs: Vec::new(),
+                    subswath_groups: ms_groups_sig,
+                    esd_enabled: true,
+                };
+                if let Err(err) = write_run_signature_atomic(&res.output_dir, &canon_root, &sig) {
+                    return err_response(
+                        tool_id,
+                        &err.code,
+                        err.context.unwrap_or(err.message_key),
+                    );
+                }
+                runtime.emit_project_updated(&project_id, "local_dinsar_done", None);
+                runtime.emit_map_overlay_ready(
+                    &project_id,
+                    "local_burst_dinsar",
+                    "los_displacement",
+                    None,
+                );
+                json!({
+                    "ok": true,
+                    "tool_id": tool_id,
+                    "project_id": project_id,
+                    "pair_slug": ms_slug,
+                    "qc_report": res.qc_report,
+                })
+            }
+            Err(e) => err_response(tool_id, "INSAR_L2_RUN_FAILED", e),
+        };
+    }
+
     let (pair_slug, rslc_slug) = match derive_output_slugs(
         &master_xml,
         &master_tiff,
@@ -2095,13 +2320,6 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
-    let unwrap_method = match args.unwrap_method.as_deref() {
-        Some(raw) => match UnwrapMethod::parse(raw) {
-            Ok(m) => m,
-            Err(e) => return err_response(tool_id, "TOOL_ARGS_INVALID", e),
-        },
-        None => UnwrapMethod::Mcf,
-    };
     let mut req = BurstIfgRequest::new(
         master_tiff,
         master_xml,
@@ -2120,161 +2338,7 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
     req.write_rslc = true;
     req.rslc_output_dir = Some(rslc_dir);
     req.include_preview_legend = false;
-    req.unwrap = UnwrapConfig {
-        method: unwrap_method,
-        coherence_threshold: args.coherence_threshold.unwrap_or(0.25),
-        ..UnwrapConfig::default()
-    };
-    if let Some(groups) = args.subswath_groups {
-        let sw_labels: Vec<String> = {
-            let mut s: Vec<String> = groups
-                .iter()
-                .map(|g| g.subswath.trim().to_ascii_uppercase())
-                .collect();
-            s.sort();
-            s
-        };
-        let ms_slug = format!("{pair_slug}_{}_sw{}", sw_labels.join("_"), sw_labels.len());
-        let ms_out =
-            match resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &ms_slug, true) {
-                Ok(p) => p,
-                Err(err) => {
-                    return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
-                }
-            };
-        let ms_groups_sig: Vec<SubswathBurstGroup> = groups
-            .iter()
-            .map(|g| SubswathBurstGroup {
-                subswath: g.subswath.trim().to_ascii_uppercase(),
-                pairs: g
-                    .pairs
-                    .iter()
-                    .map(|p| BurstPairInputPaths {
-                        master_tiff: p.master_tiff.trim().to_owned(),
-                        master_xml: p.master_xml.trim().to_owned(),
-                        secondary_tiff: p.secondary_tiff.trim().to_owned(),
-                        secondary_xml: p.secondary_xml.trim().to_owned(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let ms_req = MultiSubswathIfgRequest {
-            subswaths: groups
-                .into_iter()
-                .map(|g| SubswathBurstPairInput {
-                    subswath: g.subswath.trim().to_ascii_uppercase(),
-                    pairs: g
-                        .pairs
-                        .into_iter()
-                        .map(|p| BurstPairPaths {
-                            master_tiff: PathBuf::from(p.master_tiff.trim()),
-                            master_xml: PathBuf::from(p.master_xml.trim()),
-                            secondary_tiff: PathBuf::from(p.secondary_tiff.trim()),
-                            secondary_xml: PathBuf::from(p.secondary_xml.trim()),
-                            master_burst_selector: None,
-                            secondary_burst_selector: None,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            master_eof: req.master_eof.clone(),
-            secondary_eof: req.secondary_eof.clone(),
-            dem_path: req.dem_path.clone(),
-            output_dir: ms_out,
-            multilook_range: req.multilook_range,
-            multilook_azimuth: req.multilook_azimuth,
-            coherence_window_range: None,
-            coherence_window_azimuth: None,
-            geometry_mode: insar_burst_l2::GeometryMode::default(),
-            sinc_window: insar_burst_l2::SincWindow::default(),
-            allow_zero_temporal_baseline: false,
-            overwrite: true,
-            include_preview_legend: false,
-            goldstein: req.goldstein,
-            unwrap: req.unwrap,
-            geocode: GeocodeConfig {
-                enabled: true,
-                resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
-                export_mintpy_geometry: true,
-                target_grid: None,
-            },
-            esd: EsdConfig::default(),
-            merge: SubswathMergeConfig::default(),
-            export_mintpy_compat: false,
-            mintpy_pair_dir: None,
-        };
-        return match run_multi_subswath_dinsar(&ms_req, None) {
-            Ok(res) => {
-                let sig = LocalBurstRunSignature {
-                    master_tiff: args.master_tiff.trim().to_owned(),
-                    master_xml: args.master_xml.trim().to_owned(),
-                    secondary_tiff: args.secondary_tiff.trim().to_owned(),
-                    secondary_xml: args.secondary_xml.trim().to_owned(),
-                    dem_path: args
-                        .dem_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    master_eof: args
-                        .master_eof
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    secondary_eof: args
-                        .secondary_eof
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    multilook_range: req.multilook_range,
-                    multilook_azimuth: req.multilook_azimuth,
-                    write_rslc: false,
-                    goldstein_enabled: req.goldstein.enabled,
-                    goldstein_alpha_mode: "adaptive".to_owned(),
-                    goldstein_alpha: 0.5,
-                    unwrap_method: Some(req.unwrap.method.as_str().to_owned()),
-                    unwrap_coherence_threshold: req.unwrap.coherence_threshold,
-                    unwrap_min_component_pixels: req.unwrap.min_component_pixels,
-                    geocode_enabled: true,
-                    geocode_resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
-                    extra_burst_pairs: Vec::new(),
-                    subswath_groups: ms_groups_sig,
-                    esd_enabled: true,
-                };
-                if let Err(err) = write_run_signature_atomic(&res.output_dir, &canon_root, &sig) {
-                    return err_response(
-                        tool_id,
-                        &err.code,
-                        err.context.unwrap_or(err.message_key),
-                    );
-                }
-                runtime.emit_project_updated(&project_id, "local_dinsar_done", None);
-                runtime.emit_map_overlay_ready(
-                    &project_id,
-                    "local_burst_dinsar",
-                    "los_displacement",
-                    None,
-                );
-                json!({
-                    "ok": true,
-                    "tool_id": tool_id,
-                    "project_id": project_id,
-                    "pair_slug": ms_slug,
-                    "qc_report": res.qc_report,
-                })
-            }
-            Err(e) => err_response(tool_id, "INSAR_L2_RUN_FAILED", e),
-        };
-    }
-    if args.subswaths.as_deref().is_some_and(|s| s.len() >= 2) {
-        return err_response(
-            tool_id,
-            "TOOL_ARGS_INVALID",
-            "provide subswath_groups with burst paths for each subswath (IW1/IW2/IW3) to run multi-subswath merging",
-        );
-    }
+    req.unwrap = unwrap_cfg;
     match run_single_burst_dinsar(&req, None) {
         Ok(res) => {
             let sig = LocalBurstRunSignature {
@@ -4056,5 +4120,73 @@ mod tests {
         let codes: Vec<&str> = diag.findings.iter().map(|f| f.code.as_str()).collect();
         assert!(codes.contains(&"INSAR_SUBSWATH_SEAM_RESIDUAL_HIGH"));
         assert!(codes.contains(&"INSAR_SUBSWATH_LOW_OVERLAP_COHERENCE"));
+    }
+
+    #[test]
+    fn create_or_configure_schema_exposes_subswath_groups_and_rejects_bare_subswaths() {
+        let tools = extension_tools();
+        let cfg = tools
+            .iter()
+            .find(|t| t.name == "insar_project_create_or_configure")
+            .expect("tool exists");
+        assert!(
+            cfg.parameters["properties"]["local_burst_inputs"]["properties"]
+                .get("subswath_groups")
+                .is_some()
+        );
+
+        let bare = validate_input(
+            "insar_project_create_or_configure",
+            &json!({
+                "project_id": "proj-1",
+                "subswaths": ["IW1", "IW2"]
+            }),
+        )
+        .expect("bare multi-subswath without local_burst_inputs.subswath_groups must fail");
+        assert!(bare["error"].as_str().unwrap().contains("subswath_groups"));
+
+        let base = temp_dir("run_ms_no_mkdir");
+        let app_data = base.join("app");
+        let proj_root = base.join("proj");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&proj_root).unwrap();
+        let rt = InsarAssistantRuntime::default();
+        let created = create_project(
+            &rt.project_state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "ms-nomkdir".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let dummy = proj_root.join("m.tiff");
+        let dummy_x = proj_root.join("m.xml");
+        fs::write(&dummy, b"x").unwrap();
+        fs::write(&dummy_x, b"<x/>").unwrap();
+        // Remove scaffolded dirs so this strictly proves exec_run_local_dinsar creates none.
+        let _ = fs::remove_dir_all(proj_root.join("02_RSLC_Pool"));
+        let _ = fs::remove_dir_all(proj_root.join("03_Ifg_Stacks"));
+        let res = exec_run_local_dinsar(
+            &json!({
+                "project_id": created.project_id,
+                "master_tiff": dummy.to_string_lossy(),
+                "master_xml": dummy_x.to_string_lossy(),
+                "secondary_tiff": dummy.to_string_lossy(),
+                "secondary_xml": dummy_x.to_string_lossy(),
+                "subswaths": ["IW1", "IW2"]
+            }),
+            &app_data,
+            &rt,
+        );
+        assert_eq!(res["ok"], false);
+        assert!(!proj_root.join("02_RSLC_Pool").exists());
+        assert!(!proj_root.join("03_Ifg_Stacks").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

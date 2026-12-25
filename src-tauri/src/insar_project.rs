@@ -1286,16 +1286,68 @@ fn validate_optional_path_str(
     label: &str,
     raw: Option<&str>,
 ) -> Result<Option<String>, ShellError> {
-    let Some(val) = opt_trimmed(raw) else {
+    let Some(raw_str) = raw else {
         return Ok(None);
     };
-    if val.chars().any(char::is_control) {
+    if raw_str.chars().any(char::is_control) {
         return Err(shell_err(
             "INSAR_PROJECT_INVALID_INPUT",
             &format!("{label} contains invalid control characters."),
         ));
     }
+    let Some(val) = opt_trimmed(Some(raw_str)) else {
+        return Ok(None);
+    };
     Ok(Some(val))
+}
+
+fn validate_nested_subswath_path_str(label: &str, raw: &str) -> Result<String, ShellError> {
+    if raw.chars().any(char::is_control) {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_INPUT",
+            &format!("{label} contains invalid control characters."),
+        ));
+    }
+    let val = raw.trim();
+    if val.is_empty() {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_PARAM",
+            &format!("{label} must not be empty."),
+        ));
+    }
+    if val.starts_with("\\\\") || val.starts_with("//") {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_PARAM",
+            &format!("{label} must not use UNC or device path prefixes."),
+        ));
+    }
+    let path = Path::new(val);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(shell_err(
+            "INSAR_PROJECT_INVALID_PARAM",
+            &format!("{label} must not contain parent traversal segments (`..`)."),
+        ));
+    }
+    let mut accum = PathBuf::new();
+    for comp in path.components() {
+        accum.push(comp.as_os_str());
+        if let Ok(md) = fs::symlink_metadata(&accum) {
+            if md.file_type().is_symlink() {
+                #[cfg(target_os = "macos")]
+                {
+                    let s = accum.to_string_lossy();
+                    if matches!(s.as_ref(), "/var" | "/tmp" | "/etc") {
+                        continue;
+                    }
+                }
+                return Err(shell_err(
+                    "INSAR_PROJECT_INVALID_PARAM",
+                    &format!("{label} must not reference or traverse a symlink."),
+                ));
+            }
+        }
+    }
+    Ok(val.to_owned())
 }
 
 fn scan_bucket_dir(
@@ -1982,7 +2034,18 @@ fn compute_sop01_stale_flags(
         .map(|i| i.extra_burst_pairs.as_slice())
         .unwrap_or(&[]);
     let cur_sw_groups = inputs.map(|i| i.subswath_groups.as_slice()).unwrap_or(&[]);
+    let is_multi_sw = cur_sw_groups.len() >= 2;
+    let has_explicit_geo_res = manifest
+        .param_overrides
+        .contains_key("geocode_resolution_deg");
+    let cur_geo_en = if is_multi_sw { true } else { cur_geo_en };
+    let cur_geo_res = if is_multi_sw && !has_explicit_geo_res {
+        insar_burst_l2::DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG
+    } else {
+        cur_geo_res
+    };
     let cur_esd_en = inputs.map(|i| i.esd_enabled).unwrap_or(true);
+    let has_multi_burst = !cur_extra.is_empty() || cur_sw_groups.iter().any(|g| g.pairs.len() > 1);
 
     if let Some(ref sig) = bqc.signature {
         let extra_matches = cur_extra.len() == sig.extra_burst_pairs.len()
@@ -1995,10 +2058,24 @@ fn compute_sop01_stale_flags(
                         && a.secondary_tiff.trim() == b.secondary_tiff.trim()
                         && a.secondary_xml.trim() == b.secondary_xml.trim()
                 });
-        let sw_groups_match = cur_sw_groups.len() == sig.subswath_groups.len()
-            && cur_sw_groups
+        let mut cur_sw_sorted: Vec<&SubswathBurstGroup> = cur_sw_groups.iter().collect();
+        cur_sw_sorted.sort_by(|a, b| {
+            a.subswath
+                .trim()
+                .to_ascii_uppercase()
+                .cmp(&b.subswath.trim().to_ascii_uppercase())
+        });
+        let mut sig_sw_sorted: Vec<&SubswathBurstGroup> = sig.subswath_groups.iter().collect();
+        sig_sw_sorted.sort_by(|a, b| {
+            a.subswath
+                .trim()
+                .to_ascii_uppercase()
+                .cmp(&b.subswath.trim().to_ascii_uppercase())
+        });
+        let sw_groups_match = cur_sw_sorted.len() == sig_sw_sorted.len()
+            && cur_sw_sorted
                 .iter()
-                .zip(sig.subswath_groups.iter())
+                .zip(sig_sw_sorted.iter())
                 .all(|(ga, gb)| {
                     ga.subswath.trim().eq_ignore_ascii_case(gb.subswath.trim())
                         && ga.pairs.len() == gb.pairs.len()
@@ -2027,7 +2104,7 @@ fn compute_sop01_stale_flags(
             || cur_ml_rg != sig.multilook_range
             || cur_ml_az != sig.multilook_azimuth
             || eff_write_rslc != sig.write_rslc
-            || (!cur_extra.is_empty() && cur_esd_en != sig.esd_enabled)
+            || (has_multi_burst && cur_esd_en != sig.esd_enabled)
             || cur_gold_en != sig.goldstein_enabled
             || cur_gold_mode != sig.goldstein_alpha_mode
             || (cur_gold_mode == "fixed" && (cur_gold_alpha - sig.goldstein_alpha).abs() > 1e-6);
@@ -3663,11 +3740,11 @@ pub fn update_project_recipe(
                         out
                     },
                     subswath_groups: {
-                        if inp.subswath_groups.len() > 3 {
+                        if inp.subswath_groups.len() == 1 || inp.subswath_groups.len() > 3 {
                             return Err(shell_err(
                                 "INSAR_PROJECT_INVALID_PARAM",
                                 &format!(
-                                    "At most 3 subswath groups (IW1/IW2/IW3) are supported (got {}).",
+                                    "subswath_groups must be empty or contain 2 to 3 distinct subswaths (IW1/IW2/IW3), got {}.",
                                     inp.subswath_groups.len()
                                 ),
                             ));
@@ -3702,36 +3779,22 @@ pub fn update_project_recipe(
                             }
                             let mut pairs_out = Vec::with_capacity(grp.pairs.len());
                             for (pidx, p) in grp.pairs.iter().enumerate() {
-                                let mt = validate_optional_path_str(
+                                let mt = validate_nested_subswath_path_str(
                                     &format!("local_burst_inputs.subswath_groups[{gidx}].pairs[{pidx}].master_tiff"),
-                                    Some(p.master_tiff.as_str()),
-                                )?
-                                .unwrap_or_default();
-                                let mx = validate_optional_path_str(
+                                    p.master_tiff.as_str(),
+                                )?;
+                                let mx = validate_nested_subswath_path_str(
                                     &format!("local_burst_inputs.subswath_groups[{gidx}].pairs[{pidx}].master_xml"),
-                                    Some(p.master_xml.as_str()),
-                                )?
-                                .unwrap_or_default();
-                                let st = validate_optional_path_str(
+                                    p.master_xml.as_str(),
+                                )?;
+                                let st = validate_nested_subswath_path_str(
                                     &format!("local_burst_inputs.subswath_groups[{gidx}].pairs[{pidx}].secondary_tiff"),
-                                    Some(p.secondary_tiff.as_str()),
-                                )?
-                                .unwrap_or_default();
-                                let sx = validate_optional_path_str(
+                                    p.secondary_tiff.as_str(),
+                                )?;
+                                let sx = validate_nested_subswath_path_str(
                                     &format!("local_burst_inputs.subswath_groups[{gidx}].pairs[{pidx}].secondary_xml"),
-                                    Some(p.secondary_xml.as_str()),
-                                )?
-                                .unwrap_or_default();
-                                if mt.is_empty() || mx.is_empty() || st.is_empty() || sx.is_empty()
-                                {
-                                    return Err(shell_err(
-                                        "INSAR_PROJECT_INVALID_PARAM",
-                                        &format!(
-                                            "Subswath `{sw_name}` pair #{} must have all 4 file paths specified.",
-                                            pidx + 1
-                                        ),
-                                    ));
-                                }
+                                    p.secondary_xml.as_str(),
+                                )?;
                                 pairs_out.push(BurstPairInputPaths {
                                     master_tiff: mt,
                                     master_xml: mx,
@@ -3744,6 +3807,7 @@ pub fn update_project_recipe(
                                 pairs: pairs_out,
                             });
                         }
+                        groups_out.sort_by(|a, b| a.subswath.cmp(&b.subswath));
                         groups_out
                     },
                     esd_enabled: inp.esd_enabled,
@@ -7809,6 +7873,303 @@ mod tests {
             .warnings
             .contains(&"SUBSWATH_SEAM_RESIDUAL_HIGH".to_owned()));
         assert!(geo.metrics.contains_key("subswath_merge_qc"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subswath_groups_default_res_00036_no_false_stale_esd_stale_and_strict_path_guards() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_sw_r1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app_data = base.join("app");
+        let proj_root = base.join("proj");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&proj_root).unwrap();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::default();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "sw-r1".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let p1 = BurstPairInputPaths {
+            master_tiff: "/tmp/iw1_m1.tiff".to_owned(),
+            master_xml: "/tmp/iw1_m1.xml".to_owned(),
+            secondary_tiff: "/tmp/iw1_s1.tiff".to_owned(),
+            secondary_xml: "/tmp/iw1_s1.xml".to_owned(),
+        };
+        let p2 = BurstPairInputPaths {
+            master_tiff: "/tmp/iw1_m2.tiff".to_owned(),
+            master_xml: "/tmp/iw1_m2.xml".to_owned(),
+            secondary_tiff: "/tmp/iw1_s2.tiff".to_owned(),
+            secondary_xml: "/tmp/iw1_s2.xml".to_owned(),
+        };
+        let p_iw2 = BurstPairInputPaths {
+            master_tiff: "/tmp/iw2_m1.tiff".to_owned(),
+            master_xml: "/tmp/iw2_m1.xml".to_owned(),
+            secondary_tiff: "/tmp/iw2_s1.tiff".to_owned(),
+            secondary_xml: "/tmp/iw2_s1.xml".to_owned(),
+        };
+
+        // len == 1 must be rejected.
+        assert!(update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(LocalBurstPairInputs {
+                    subswath_groups: vec![SubswathBurstGroup {
+                        subswath: "IW1".to_owned(),
+                        pairs: vec![p1.clone()],
+                    }],
+                    ..LocalBurstPairInputs::default()
+                })),
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .is_err());
+
+        // UNC prefix and `..` traversal must be rejected.
+        for bad_path in ["\\\\server\\share\\a.tiff", "/tmp/../etc/passwd"] {
+            let mut bad_p = p1.clone();
+            bad_p.master_tiff = bad_path.to_owned();
+            assert!(update_project_recipe(
+                &state,
+                &ifg,
+                &app_data,
+                &InsarProjectUpdateRecipeRequest {
+                    project_id: Some(created.project_id.clone()),
+                    root_dir: None,
+                    active_recipe_id: None,
+                    active_l2_engine: None,
+                    param_overrides: None,
+                    linked_manifest_id: None,
+                    linked_mintpy_workspace_dir: None,
+                    local_burst_inputs: Some(Some(LocalBurstPairInputs {
+                        subswath_groups: vec![
+                            SubswathBurstGroup {
+                                subswath: "IW1".to_owned(),
+                                pairs: vec![bad_p],
+                            },
+                            SubswathBurstGroup {
+                                subswath: "IW2".to_owned(),
+                                pairs: vec![p_iw2.clone()],
+                            },
+                        ],
+                        ..LocalBurstPairInputs::default()
+                    })),
+                    local_sbas_inputs: None,
+                    aoi_summary: None,
+                },
+            )
+            .is_err());
+        }
+
+        // Save in reverse order [IW2, IW1] -> canonically sorted to [IW1, IW2].
+        let saved = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(LocalBurstPairInputs {
+                    master_tiff: Some(p1.master_tiff.clone()),
+                    master_xml: Some(p1.master_xml.clone()),
+                    secondary_tiff: Some(p1.secondary_tiff.clone()),
+                    secondary_xml: Some(p1.secondary_xml.clone()),
+                    dem_path: None,
+                    master_eof: None,
+                    secondary_eof: None,
+                    extra_burst_pairs: Vec::new(),
+                    subswath_groups: vec![
+                        SubswathBurstGroup {
+                            subswath: "IW2".to_owned(),
+                            pairs: vec![p_iw2.clone()],
+                        },
+                        SubswathBurstGroup {
+                            subswath: "IW1".to_owned(),
+                            pairs: vec![p1.clone(), p2.clone()],
+                        },
+                    ],
+                    esd_enabled: true,
+                })),
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let saved_sw = &saved
+            .manifest
+            .local_burst_inputs
+            .as_ref()
+            .unwrap()
+            .subswath_groups;
+        assert_eq!(saved_sw[0].subswath, "IW1");
+        assert_eq!(saved_sw[1].subswath, "IW2");
+
+        // Write matching run signature with unified multi-subswath 0.00036 deg default -> NOT stale!
+        let pair_dir = proj_root
+            .join("03_Ifg_Stacks")
+            .join("20250105_20250117_VV_IW1_IW2_sw2_00001111");
+        fs::create_dir_all(&pair_dir).unwrap();
+        let sig = LocalBurstRunSignature {
+            master_tiff: p1.master_tiff.clone(),
+            master_xml: p1.master_xml.clone(),
+            secondary_tiff: p1.secondary_tiff.clone(),
+            secondary_xml: p1.secondary_xml.clone(),
+            dem_path: None,
+            master_eof: None,
+            secondary_eof: None,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            write_rslc: false,
+            goldstein_enabled: true,
+            goldstein_alpha_mode: "adaptive".to_owned(),
+            goldstein_alpha: 0.5,
+            unwrap_method: Some("mcf".to_owned()),
+            unwrap_coherence_threshold: 0.25,
+            unwrap_min_component_pixels: 64,
+            geocode_enabled: true,
+            geocode_resolution_deg: insar_burst_l2::DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+            extra_burst_pairs: Vec::new(),
+            subswath_groups: saved_sw.clone(),
+            esd_enabled: true,
+        };
+        fs::write(
+            pair_dir.join(L2_RUN_SIGNATURE_FILENAME),
+            serde_json::to_vec(&sig).unwrap(),
+        )
+        .unwrap();
+        let qc = serde_json::json!({
+            "schema_version": 3,
+            "master_burst_id": "m",
+            "secondary_burst_id": "s",
+            "platform": "S1A",
+            "subswath": "IW1_IW2",
+            "polarization": "VV",
+            "pass_direction": "DESCENDING",
+            "master_date": "20250105",
+            "secondary_date": "20250117",
+            "radar_wavelength_m": 0.05546576,
+            "multilook": [10, 2],
+            "coherence_window": [10, 2],
+            "output_shape": [100, 200],
+            "footprint_wgs84_bbox": [87.0, 28.0, 88.0, 29.0],
+            "temporal_baseline_days": 12.0,
+            "perp_baseline_m": 15.0,
+            "parallel_baseline_m": 5.0,
+            "master_orbit_source": "eof",
+            "secondary_orbit_source": "eof",
+            "dem_source": "external_geotiff",
+            "dem_coverage_ratio": 1.0,
+            "mean_range_offset_px": 0.0,
+            "mean_azimuth_offset_px": 0.0,
+            "coreg_lut_max_residual_px": 0.001,
+            "warnings": [],
+            "valid_pixel_ratio": 0.9,
+            "mean_coherence": 0.72,
+            "median_coherence": 0.75,
+            "p90_coherence": 0.88,
+            "goldstein_enabled": true,
+            "goldstein_mean_alpha": 0.4,
+            "geocode_qc": {
+                "crs_epsg": 4326,
+                "width": 200,
+                "height": 100,
+                "resolution_deg": 0.00036,
+                "wgs84_bbox": [87.0, 28.0, 88.0, 29.0],
+                "valid_pixel_ratio": 0.9,
+                "dem_fallback_ratio": 0.0
+            },
+            "elapsed_ms_by_stage": {},
+            "total_elapsed_ms": 1200,
+            "artifacts": []
+        });
+        fs::write(
+            pair_dir.join("burst_ifg_qc.json"),
+            serde_json::to_vec(&qc).unwrap(),
+        )
+        .unwrap();
+
+        let insp_fresh = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let geo_fresh = insp_fresh
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l3_dinsar_geocode_qc")
+            .unwrap();
+        assert!(
+            !geo_fresh.stale_due_to_override,
+            "multi-subswath 0.00036 deg default must NOT trigger false STALE"
+        );
+
+        // Flipping esd_enabled when a subswath has >1 burst MUST mark coreg stale!
+        let mut flipped = saved.manifest.local_burst_inputs.clone().unwrap();
+        flipped.esd_enabled = false;
+        let insp_esd = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                active_recipe_id: None,
+                active_l2_engine: None,
+                param_overrides: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                local_burst_inputs: Some(Some(flipped)),
+                local_sbas_inputs: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let coreg_esd = insp_esd
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_coreg_ifg")
+            .unwrap();
+        assert!(
+            coreg_esd.stale_due_to_override,
+            "nested multi-burst esd_enabled toggle must mark coreg STALE"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -17,8 +17,8 @@ use crate::esd::{
     EsdConfig, EsdQcReport, ESD_CONVERGENCE_PX,
 };
 use crate::geocode::{
-    geocode_to_wgs84, geocode_to_wgs84_with_geometry, write_geocoded_geotiffs,
-    write_mercator_overlay_pngs, GeocodeConfig, GeocodedProduct, RadarLayers,
+    geocode_to_wgs84, geocode_to_wgs84_cropped, write_geocoded_geotiffs,
+    write_mercator_overlay_pngs, CroppedGeocodedProduct, GeocodeConfig, RadarLayers,
 };
 use crate::geometry::{compute_baselines, TwoStageGeometryLut};
 use crate::goldstein::{apply_goldstein_filter, GoldsteinConfig};
@@ -838,6 +838,7 @@ pub fn run_multi_burst_dinsar(
             re_wrapped_rmse_rad: prod.re_wrapped_rmse_rad,
             reference_pixel: prod.reference_pixel,
             reference_latlon: [ref_lat, ref_lon],
+            reference_wrapped_phase_rad: prod.reference_wrapped_phase_rad,
             los_min_mm: prod.los_min_mm,
             los_max_mm: prod.los_max_mm,
             los_mean_mm: prod.los_mean_mm,
@@ -1299,16 +1300,20 @@ pub(crate) struct SubswathGeocodedOutput {
     pub secondary_meta: BurstPhysicsMeta,
     pub master_orbit: OrbitInterpolator,
     pub secondary_orbit: OrbitInterpolator,
-    pub geocoded: GeocodedProduct,
+    pub cropped: CroppedGeocodedProduct,
     pub unwrap_qc: Option<UnwrapQcReport>,
     pub esd_qc: Option<EsdQcReport>,
     pub dem_source: String,
-    pub dem_coverage_ratio: f64,
+    pub dem_used_pixels: u64,
+    pub dem_checked_pixels: u64,
     pub mean_range_offset_px: f64,
     pub mean_azimuth_offset_px: f64,
+    pub offset_count: u64,
     pub coreg_lut_max_residual_px: f64,
     pub goldstein_mean_alpha: f64,
     pub coherence_window: [usize; 2],
+    pub valid_radar_pixels: usize,
+    pub reference_wrapped_phase_rad: f64,
     pub warnings: Vec<String>,
 }
 
@@ -1500,13 +1505,19 @@ pub(crate) fn compute_subswath_geocoded(
             re_wrapped_rmse_rad: up.re_wrapped_rmse_rad,
             reference_pixel: up.reference_pixel,
             reference_latlon: [ref_lat, ref_lon],
+            reference_wrapped_phase_rad: up.reference_wrapped_phase_rad,
             los_min_mm: up.los_min_mm,
             los_max_mm: up.los_max_mm,
             los_mean_mm: up.los_mean_mm,
             los_p98_abs_mm: up.los_p98_abs_mm,
         };
+        let valid_radar_pixels = valid_mask.iter().filter(|&&b| b).count();
+        let ref_wrap = up.reference_wrapped_phase_rad;
+        let target_grid = req.geocode.target_grid.ok_or_else(|| {
+            BurstL2Error::InvalidRequest("multi-subswath geocode requires target_grid".to_string())
+        })?;
         emit("geocode", 0.88, "Geocoding onto union TargetGrid");
-        let geocoded = geocode_to_wgs84_with_geometry(
+        let cropped = geocode_to_wgs84_cropped(
             &m_meta,
             &m_orbit,
             shared_dem,
@@ -1516,33 +1527,41 @@ pub(crate) fn compute_subswath_geocoded(
                 height: ifg.height,
                 multilook_range: ml_rg,
                 multilook_azimuth: ml_az,
-                los_displacement_mm: &up.los_displacement_mm,
+                los_displacement_mm: &[],
                 unwrapped_phase: &up.unwrapped_phase,
                 wrapped_phase: phase_for_unwrap,
                 coherence: &ifg.coherence,
             },
             Some(&up.conn_comp),
-            &req.geocode,
+            &target_grid,
+            true,
         )?;
+        let (dem_used_pixels, dem_checked_pixels) = if shared_dem.is_some() {
+            let checked = valid_radar_pixels as u64;
+            let used = ((checked as f64) * ifg.dem_coverage_ratio).round() as u64;
+            (used, checked)
+        } else {
+            (0, 0)
+        };
         return Ok(SubswathGeocodedOutput {
             master_meta: m_meta,
             secondary_meta: s_meta,
             master_orbit: m_orbit,
             secondary_orbit: s_orbit,
-            geocoded,
+            cropped,
             unwrap_qc: Some(unwrap_qc),
             esd_qc: None,
             dem_source,
-            dem_coverage_ratio: if shared_dem.is_some() {
-                ifg.dem_coverage_ratio
-            } else {
-                0.0
-            },
+            dem_used_pixels,
+            dem_checked_pixels,
             mean_range_offset_px: ifg.mean_range_offset_px,
             mean_azimuth_offset_px: ifg.mean_azimuth_offset_px,
+            offset_count: valid_radar_pixels as u64,
             coreg_lut_max_residual_px: ifg.coreg_lut_max_residual_px,
             goldstein_mean_alpha,
             coherence_window: [coh_win_rg, coh_win_az],
+            valid_radar_pixels,
+            reference_wrapped_phase_rad: ref_wrap,
             warnings,
         });
     }
@@ -1924,13 +1943,19 @@ pub(crate) fn compute_subswath_geocoded(
         re_wrapped_rmse_rad: up.re_wrapped_rmse_rad,
         reference_pixel: up.reference_pixel,
         reference_latlon: [ref_lat, ref_lon],
+        reference_wrapped_phase_rad: up.reference_wrapped_phase_rad,
         los_min_mm: up.los_min_mm,
         los_max_mm: up.los_max_mm,
         los_mean_mm: up.los_mean_mm,
         los_p98_abs_mm: up.los_p98_abs_mm,
     };
+    let valid_radar_pixels = valid_mask.iter().filter(|&&b| b).count();
+    let ref_wrap = up.reference_wrapped_phase_rad;
+    let target_grid = req.geocode.target_grid.ok_or_else(|| {
+        BurstL2Error::InvalidRequest("multi-subswath geocode requires target_grid".to_string())
+    })?;
     emit("geocode", 0.88, "Geocoding onto union TargetGrid");
-    let geocoded = geocode_to_wgs84_with_geometry(
+    let cropped = geocode_to_wgs84_cropped(
         &stitched_meta,
         &stitched_orbit,
         shared_dem,
@@ -1940,13 +1965,14 @@ pub(crate) fn compute_subswath_geocoded(
             height: out_h,
             multilook_range: ml_rg,
             multilook_azimuth: ml_az,
-            los_displacement_mm: &up.los_displacement_mm,
+            los_displacement_mm: &[],
             unwrapped_phase: &up.unwrapped_phase,
             wrapped_phase: phase_for_unwrap,
             coherence: &coherence,
         },
         Some(&up.conn_comp),
-        &req.geocode,
+        &target_grid,
+        true,
     )?;
 
     Ok(SubswathGeocodedOutput {
@@ -1954,7 +1980,7 @@ pub(crate) fn compute_subswath_geocoded(
         secondary_meta: sec_meta,
         master_orbit: stitched_orbit,
         secondary_orbit: sec_orbit,
-        geocoded,
+        cropped,
         unwrap_qc: Some(unwrap_qc),
         esd_qc: Some(EsdQcReport {
             burst_count: k_count,
@@ -1966,7 +1992,8 @@ pub(crate) fn compute_subswath_geocoded(
             warnings: esd_warnings,
         }),
         dem_source,
-        dem_coverage_ratio,
+        dem_used_pixels: if shared_dem.is_some() { dem_used } else { 0 },
+        dem_checked_pixels: if shared_dem.is_some() { dem_checked } else { 0 },
         mean_range_offset_px: if off_count > 0 {
             rg_off_sum / off_count as f64
         } else {
@@ -1977,9 +2004,12 @@ pub(crate) fn compute_subswath_geocoded(
         } else {
             0.0
         },
+        offset_count: off_count,
         coreg_lut_max_residual_px: max_lut_res,
         goldstein_mean_alpha,
         coherence_window: [coh_win_rg, coh_win_az],
+        valid_radar_pixels,
+        reference_wrapped_phase_rad: ref_wrap,
         warnings,
     })
 }

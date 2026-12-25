@@ -3915,6 +3915,7 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
       effectiveParams: {},
       onUpdateParam: () => undefined,
       onResetSopDefaults: () => undefined,
+      onPreflightLocalBurst: async () => undefined,
       localBurstInputs: manifest.local_burst_inputs,
     }),
   );
@@ -3934,6 +3935,58 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
     );
   });
 
+  // [Carbon B-1] Smart prefill: primary is IW2 -> IW2 prefilled, IW1 & IW3 initialized empty!
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW2-pair-0-master_tiff") as HTMLInputElement).value,
+    "/tmp/iw2_m.tiff",
+  );
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+    "",
+  );
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW3-pair-0-master_tiff") as HTMLInputElement).value,
+    "",
+  );
+  // [Codex M4] Empty/partial group pair shows inline validation error and disables Save/Preflight.
+  assert.ok(view.getByTestId("insar-subswath-validation-error"));
+  assert.equal(
+    (view.getByTestId("insar-burst-preflight-btn") as HTMLButtonElement).disabled,
+    true,
+  );
+  // [Codex m1] Dirty burstDraft survives same-project inspection refresh!
+  fireEvent.change(view.getByTestId("insar-subswath-IW1-pair-0-master_tiff"), {
+    target: { value: "/tmp/iw1_m.tiff" },
+  });
+  view.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sw_test",
+      recipe: sop01,
+      node: rslcNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l1_rslc_select",
+        layer: "L1",
+        status: "pending",
+        stale_due_to_override: false,
+        metrics: {},
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onPreflightLocalBurst: async () => undefined,
+      localBurstInputs: { ...manifest.local_burst_inputs, dem_path: "/tmp/refreshed.dem" },
+    }),
+  );
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+    "/tmp/iw1_m.tiff",
+  );
+
   view.rerender(
     React.createElement(InsarNodeInspector, {
       projectId: "proj_sw_test",
@@ -3949,7 +4002,15 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
           subswath_merge_qc: {
             anchor_subswath: "IW2",
             subswaths: ["IW1", "IW2", "IW3"],
-            seams: [{ target_subswath: "IW1", post_align_residual_rad: 0.42 }],
+            total_burst_count: 9,
+            blend_mode: { kind: "cosine_feather", half_width_px: 6 },
+            seams: [
+              {
+                target_subswath: "IW1",
+                post_align_residual_rad: 0.42,
+                overlap_pixels_high_coh: 320,
+              },
+            ],
           },
         },
         warnings: ["SUBSWATH_SEAM_RESIDUAL_HIGH", "SUBSWATH_LOW_OVERLAP_COHERENCE"],
@@ -3960,6 +4021,7 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
       effectiveParams: {},
       onUpdateParam: () => undefined,
       onResetSopDefaults: () => undefined,
+      onPreflightLocalBurst: async () => undefined,
       localBurstInputs: manifest.local_burst_inputs,
     }),
   );
@@ -3967,9 +4029,56 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
   fireEvent.click(view.getByText("QC Gate"));
 
   await waitFor(() => {
+    assert.ok(view.getByTestId("insar-qc-subswath-summary"));
     assert.match(view.container.textContent ?? "", /IW1\+IW2\+IW3/);
     assert.match(view.container.textContent ?? "", /0\.420 rad/);
     assert.match(view.container.textContent ?? "", /High subswath seam residual/);
     assert.match(view.container.textContent ?? "", /Insufficient high-coherence overlap pixels/);
+    assert.doesNotMatch(view.container.textContent ?? "", /SUBSWATH_SEAM_RESIDUAL_HIGH/);
+  });
+
+  // [Live-QA Polish #1] Viewport warning banner localizes seam warnings (zero raw UPPER_SNAKE_CASE).
+  const { InsarSyncedViewport } = await import("./InsarSyncedViewport");
+  const vp = render(
+    React.createElement(InsarSyncedViewport, {
+      activeNodeId: "l3_dinsar_geocode_qc",
+      activeRecipeId: "sop_01_local_dinsar",
+      compareMode: false,
+      runs: [],
+      selectedCompareRunIds: [],
+      scenes: [],
+      pairingNetwork: null,
+      linkedStack: null,
+      jobsPanelNode: null,
+      hasResults: false,
+      resultMeta: null,
+      logs: [],
+      workspaceDir: null,
+      onOpenClassicStep: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      localBurstQcReport: {
+        node_id: "l3_dinsar_geocode_qc",
+        layer: "L3",
+        status: "warn",
+        stale_due_to_override: false,
+        metrics: {
+          subswath: "IW1_IW2_IW3",
+          polarization: "VV",
+          temporal_baseline_days: 12,
+          perp_baseline_m: 15,
+          mean_coherence: 0.72,
+          valid_pixel_ratio: 0.9,
+        },
+        warnings: ["SUBSWATH_SEAM_RESIDUAL_HIGH", "SUBSWATH_LOW_OVERLAP_COHERENCE"],
+        evidence_paths: [],
+      },
+    }),
+  );
+  await waitFor(() => {
+    const warnBox = vp.getByTestId("insar-burst-warnings").textContent ?? "";
+    assert.match(warnBox, /High subswath seam residual/);
+    assert.match(warnBox, /Insufficient high-coherence overlap pixels/);
+    assert.doesNotMatch(warnBox, /SUBSWATH_SEAM_RESIDUAL_HIGH/);
+    assert.doesNotMatch(warnBox, /SUBSWATH_LOW_OVERLAP_COHERENCE/);
   });
 });

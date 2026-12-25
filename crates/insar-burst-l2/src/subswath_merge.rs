@@ -1,9 +1,11 @@
 //! Pure-Rust cross-subswath (`IW1 + IW2 + IW3`) seamless full-frame stitching
-//! in the WGS84/LOS domain using anchor-outward median integer-cycle alignment,
-//! unit-complex wrapped-phase blending, and MintPy `prep_hyp3`-compatible export.
+//! in the WGS84/LOS domain using wrapped-phase-congruent anchor-outward median
+//! integer-cycle alignment, cropped-window memory management, unit-complex
+//! wrapped-phase blending, and MintPy `prep_hyp3`-compatible export.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic_io;
 use crate::dem::{DemSubgrid, GeoTiffDem};
 use crate::error::BurstL2Error;
+use crate::esd::{detect_burst_overlap, EsdQcReport};
 use crate::geocode::{
     format_hyp3_compat_stem, write_geocoded_geotiffs, write_mercator_overlay_pngs,
     write_mintpy_hyp3_compat_pair, GeocodeConfig, GeocodedProduct, MintpyPairMetadata, TargetGrid,
@@ -34,6 +37,8 @@ use crate::xml_meta::BurstPhysicsMeta;
 
 const TWO_PI: f64 = 2.0 * PI;
 const GRID_TOL: f64 = 1e-10;
+/// Maximum allowed start-time spread across IW1/IW2/IW3 of the same Sentinel-1 pass.
+const MAX_SUBSWATH_TIME_SPREAD_S: f64 = 120.0;
 
 fn default_true() -> bool {
     true
@@ -102,7 +107,8 @@ pub struct SubswathMergeConfig {
     pub min_overlap_pixels: usize,
     #[serde(default)]
     pub blend_mode: SeamBlendMode,
-    /// When `false` (default, physically strict), applies pure integer `2*pi*k` shifts only.
+    /// When `false` (default, physically strict), applies pure integer `2*pi*k` shifts only
+    /// after restoring wrapped-phase congruence via each subswath's `reference_wrapped_phase_rad`.
     #[serde(default)]
     pub allow_subcycle_bias: bool,
     #[serde(default = "default_residual_warn_rad")]
@@ -171,6 +177,8 @@ pub struct SubswathSeamQc {
 pub struct SubswathMergeQcReport {
     pub anchor_subswath: String,
     pub subswaths: Vec<String>,
+    #[serde(default)]
+    pub total_burst_count: usize,
     pub blend_mode: SeamBlendMode,
     pub allow_subcycle_bias: bool,
     pub seams: Vec<SubswathSeamQc>,
@@ -184,6 +192,29 @@ pub struct SubswathMergeQcReport {
 pub struct SubswathBurstPairInput {
     pub subswath: String,
     pub pairs: Vec<BurstPairPaths>,
+}
+
+/// Borrowed geocoded subswath cropped to its local bounding-box window on a shared
+/// full-frame `TargetGrid`, carrying `reference_wrapped_phase_rad` so strict integer-cycle
+/// alignment preserves exact wrapped-phase congruence across independently unwrapped subswaths.
+#[derive(Debug, Clone)]
+pub struct GeocodedSubswathInput<'a> {
+    pub subswath: &'a str,
+    pub grid: TargetGrid,
+    pub row_offset: usize,
+    pub col_offset: usize,
+    pub local_height: usize,
+    pub local_width: usize,
+    pub unwrapped_phase: &'a [f32],
+    pub wrapped_phase: &'a [f32],
+    pub coherence: &'a [f32],
+    pub conn_comp: Option<&'a [u8]>,
+    pub dem_hae_m: Option<&'a [f32]>,
+    pub lv_theta_rad: Option<&'a [f32]>,
+    pub lv_phi_rad: Option<&'a [f32]>,
+    pub reference_wrapped_phase_rad: f64,
+    pub inside_pixel_count: u64,
+    pub dem_fallback_count: u64,
 }
 
 /// Request specification for full-frame multi-subswath (`IW1+IW2+IW3`) TOPS D-InSAR.
@@ -254,6 +285,20 @@ fn median_sorted(sorted: &[f64]) -> f64 {
     }
 }
 
+#[inline]
+fn crop_index(inp: &GeocodedSubswathInput<'_>, gr: usize, gc: usize) -> Option<usize> {
+    if gr < inp.row_offset || gc < inp.col_offset {
+        return None;
+    }
+    let lr = gr - inp.row_offset;
+    let lc = gc - inp.col_offset;
+    if lr >= inp.local_height || lc >= inp.local_width {
+        return None;
+    }
+    Some(lr * inp.local_width + lc)
+}
+
+#[inline]
 fn is_primary_cc(cc: Option<&[u8]>, idx: usize) -> bool {
     match cc {
         Some(arr) => arr[idx] == 1,
@@ -261,25 +306,131 @@ fn is_primary_cc(cc: Option<&[u8]>, idx: usize) -> bool {
     }
 }
 
-fn is_valid_phase_pixel(prod: &GeocodedProduct, idx: usize) -> bool {
-    prod.wrapped_phase[idx].is_finite()
-        || prod.unwrapped_phase[idx].is_finite()
-        || prod.coherence[idx].is_finite()
+#[inline]
+fn is_valid_crop_pixel(inp: &GeocodedSubswathInput<'_>, idx: usize) -> bool {
+    inp.wrapped_phase[idx].is_finite()
+        || inp.unwrapped_phase[idx].is_finite()
+        || inp.coherence[idx].is_finite()
 }
 
-/// Computes horizontal distance from each valid pixel to the nearest interior invalid
-/// pixel on its row. Grid borders (`col == 0` / `col == w - 1`) are treated as open
-/// exterior boundaries so only overlap seam edges receive small distances.
-fn compute_horizontal_interior_distance(prod: &GeocodedProduct) -> Vec<u32> {
-    let w = prod.width;
-    let h = prod.height;
-    let open = (w.max(h) as u32).saturating_add(16);
-    let mut dist = vec![0u32; w * h];
-    dist.par_chunks_mut(w).enumerate().for_each(|(r, drow)| {
-        let base = r * w;
-        let mut cur = open;
-        for (c, cell) in drow.iter_mut().enumerate().take(w) {
-            if is_valid_phase_pixel(prod, base + c) {
+fn validate_cropped_input(
+    inp: &GeocodedSubswathInput<'_>,
+    expected_grid: &TargetGrid,
+) -> Result<(), BurstL2Error> {
+    inp.grid.validate()?;
+    if inp.grid.width != expected_grid.width || inp.grid.height != expected_grid.height {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "subswath grid dimension mismatch: '{}' is {}x{}, expected {}x{}",
+            inp.subswath,
+            inp.grid.width,
+            inp.grid.height,
+            expected_grid.width,
+            expected_grid.height
+        )));
+    }
+    if (inp.grid.west_deg - expected_grid.west_deg).abs() > GRID_TOL
+        || (inp.grid.north_deg - expected_grid.north_deg).abs() > GRID_TOL
+        || (inp.grid.resolution_deg - expected_grid.resolution_deg).abs() > GRID_TOL
+    {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "subswath geo-transform mismatch on '{}'",
+            inp.subswath
+        )));
+    }
+    if !inp.reference_wrapped_phase_rad.is_finite() {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "non-finite reference_wrapped_phase_rad on '{}'",
+            inp.subswath
+        )));
+    }
+    let row_end = inp
+        .row_offset
+        .checked_add(inp.local_height)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("subswath crop row_end".to_string()))?;
+    let col_end = inp
+        .col_offset
+        .checked_add(inp.local_width)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("subswath crop col_end".to_string()))?;
+    if row_end > expected_grid.height || col_end > expected_grid.width {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "subswath '{}' crop window ({}..{}, {}..{}) exceeds grid {}x{}",
+            inp.subswath,
+            inp.row_offset,
+            row_end,
+            inp.col_offset,
+            col_end,
+            expected_grid.height,
+            expected_grid.width
+        )));
+    }
+    let local_total = inp
+        .local_width
+        .checked_mul(inp.local_height)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("subswath crop pixel count".to_string()))?;
+    if inp.unwrapped_phase.len() != local_total
+        || inp.wrapped_phase.len() != local_total
+        || inp.coherence.len() != local_total
+    {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "subswath '{}' primary raster buffer length does not match {}x{} ({local_total})",
+            inp.subswath, inp.local_height, inp.local_width
+        )));
+    }
+    if let Some(cc) = inp.conn_comp {
+        if cc.len() != local_total {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "subswath '{}' conn_comp length ({}) does not match {local_total}",
+                inp.subswath,
+                cc.len()
+            )));
+        }
+    }
+    if let Some(dem) = inp.dem_hae_m {
+        if dem.len() != local_total {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "subswath '{}' dem_hae_m length ({}) does not match {local_total}",
+                inp.subswath,
+                dem.len()
+            )));
+        }
+    }
+    if let Some(th) = inp.lv_theta_rad {
+        if th.len() != local_total {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "subswath '{}' lv_theta_rad length ({}) does not match {local_total}",
+                inp.subswath,
+                th.len()
+            )));
+        }
+    }
+    if let Some(ph) = inp.lv_phi_rad {
+        if ph.len() != local_total {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "subswath '{}' lv_phi_rad length ({}) does not match {local_total}",
+                inp.subswath,
+                ph.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Computes horizontal distance from each valid pixel inside a cropped subswath buffer
+/// to the nearest invalid pixel on its row. Exterior full-grid borders (`col == 0` /
+/// `col == grid.width - 1`) are treated as open boundaries so only interior seam edges
+/// receive small distances.
+fn compute_horizontal_interior_distance_cropped(inp: &GeocodedSubswathInput<'_>) -> Vec<u32> {
+    let lw = inp.local_width;
+    let lh = inp.local_height;
+    let open = (inp.grid.width.max(inp.grid.height) as u32).saturating_add(16);
+    let touches_left_border = inp.col_offset == 0;
+    let touches_right_border = inp.col_offset + lw == inp.grid.width;
+    let mut dist = vec![0u32; lw * lh];
+    dist.par_chunks_mut(lw).enumerate().for_each(|(lr, drow)| {
+        let base = lr * lw;
+        let mut cur = if touches_left_border { open } else { 0 };
+        for (lc, cell) in drow.iter_mut().enumerate().take(lw) {
+            if is_valid_crop_pixel(inp, base + lc) {
                 cur = cur.saturating_add(1).min(open);
                 *cell = cur;
             } else {
@@ -287,9 +438,9 @@ fn compute_horizontal_interior_distance(prod: &GeocodedProduct) -> Vec<u32> {
                 *cell = 0;
             }
         }
-        cur = open;
-        for (c, cell) in drow.iter_mut().enumerate().take(w).rev() {
-            if is_valid_phase_pixel(prod, base + c) {
+        cur = if touches_right_border { open } else { 0 };
+        for (lc, cell) in drow.iter_mut().enumerate().take(lw).rev() {
+            if is_valid_crop_pixel(inp, base + lc) {
                 cur = cur.saturating_add(1).min(open);
                 *cell = (*cell).min(cur);
             } else {
@@ -301,45 +452,6 @@ fn compute_horizontal_interior_distance(prod: &GeocodedProduct) -> Vec<u32> {
     dist
 }
 
-fn validate_same_grid(
-    anchor: &GeocodedProduct,
-    other: &GeocodedProduct,
-    anchor_name: &str,
-    other_name: &str,
-) -> Result<(), BurstL2Error> {
-    if anchor.width != other.width || anchor.height != other.height {
-        return Err(BurstL2Error::InvalidRequest(format!(
-            "subswath grid dimension mismatch: {anchor_name} is {}x{}, {other_name} is {}x{}",
-            anchor.width, anchor.height, other.width, other.height
-        )));
-    }
-    if (anchor.west_deg - other.west_deg).abs() > GRID_TOL
-        || (anchor.north_deg - other.north_deg).abs() > GRID_TOL
-        || (anchor.resolution_deg - other.resolution_deg).abs() > GRID_TOL
-    {
-        return Err(BurstL2Error::InvalidRequest(format!(
-            "subswath geo-transform mismatch between {anchor_name} and {other_name}"
-        )));
-    }
-    let expected = anchor
-        .width
-        .checked_mul(anchor.height)
-        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("merged grid pixel count".to_string()))?;
-    if anchor.unwrapped_phase.len() != expected
-        || anchor.wrapped_phase.len() != expected
-        || anchor.coherence.len() != expected
-        || other.unwrapped_phase.len() != expected
-        || other.wrapped_phase.len() != expected
-        || other.coherence.len() != expected
-    {
-        return Err(BurstL2Error::InvalidRequest(
-            "GeocodedProduct layer buffer length mismatch".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// Blends two continuous scalar samples (`a`, `b`) using normalized weights `(wa, wb)`.
 #[inline]
 fn blend_scalar(a: f32, b: f32, wa: f64, wb: f64) -> f32 {
     match (a.is_finite(), b.is_finite()) {
@@ -350,8 +462,6 @@ fn blend_scalar(a: f32, b: f32, wa: f64, wb: f64) -> f32 {
     }
 }
 
-/// Blends two cyclic wrapped phases (`[-pi, pi]`) via unit complex vector averaging
-/// so `-pi/+pi` wrap boundaries never introduce spurious 0-rad jumps.
 #[inline]
 fn blend_wrapped_phase(a: f32, b: f32, wa: f64, wb: f64) -> f32 {
     match (a.is_finite(), b.is_finite()) {
@@ -377,6 +487,19 @@ fn blend_wrapped_phase(a: f32, b: f32, wa: f64, wb: f64) -> f32 {
 }
 
 #[inline]
+fn midline_hard_cut(da: u32, db: u32, coh_a: f32, coh_b: f32) -> (f64, f64) {
+    if da > db {
+        (1.0, 0.0)
+    } else if db > da {
+        (0.0, 1.0)
+    } else if coh_a.is_finite() && (!coh_b.is_finite() || coh_a >= coh_b) {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    }
+}
+
+#[inline]
 fn seam_pair_weights(
     da: u32,
     db: u32,
@@ -393,28 +516,10 @@ fn seam_pair_weights(
         return (0.0, 1.0);
     }
     match blend_mode {
-        SeamBlendMode::MidlineHardCut => {
-            if da > db {
-                (1.0, 0.0)
-            } else if db > da {
-                (0.0, 1.0)
-            } else if coh_a.is_finite() && (!coh_b.is_finite() || coh_a >= coh_b) {
-                (1.0, 0.0)
-            } else {
-                (0.0, 1.0)
-            }
-        }
+        SeamBlendMode::MidlineHardCut => midline_hard_cut(da, db, coh_a, coh_b),
         SeamBlendMode::CosineFeather { half_width_px } => {
             if half_width_px == 0 {
-                if da > db {
-                    (1.0, 0.0)
-                } else if db > da {
-                    (0.0, 1.0)
-                } else if coh_a.is_finite() && (!coh_b.is_finite() || coh_a >= coh_b) {
-                    (1.0, 0.0)
-                } else {
-                    (0.0, 1.0)
-                }
+                midline_hard_cut(da, db, coh_a, coh_b)
             } else {
                 let diff = (db as f64) - (da as f64);
                 let t = (diff / (2.0 * half_width_px as f64) + 0.5).clamp(0.0, 1.0);
@@ -425,11 +530,55 @@ fn seam_pair_weights(
     }
 }
 
-/// Aligns and merges 2 or 3 geocoded subswaths (`IW1`, `IW2`, `IW3`) projected onto an
-/// identical WGS84 `TargetGrid`. Uses anchor-outward topology (`IW2` when all 3 are present,
-/// otherwise the subswath with the most valid high-coherence primary-component pixels).
+/// Aligns and merges 2 or 3 full-grid `GeocodedProduct` subswaths (`IW1`, `IW2`, `IW3`).
+/// For memory-efficient cropped multi-subswath merging with wrapped-phase congruence,
+/// call `merge_geocoded_subswath_inputs`.
 pub fn merge_geocoded_subswaths(
     subswaths: &[(&str, &GeocodedProduct)],
+    wavelength_m: f64,
+    cfg: &SubswathMergeConfig,
+) -> Result<(GeocodedProduct, SubswathMergeQcReport), BurstL2Error> {
+    let mut inputs = Vec::with_capacity(subswaths.len());
+    for &(name, prod) in subswaths {
+        let grid = TargetGrid {
+            west_deg: prod.west_deg,
+            north_deg: prod.north_deg,
+            width: prod.width,
+            height: prod.height,
+            resolution_deg: prod.resolution_deg,
+        };
+        let inside_px = prod.width.checked_mul(prod.height).unwrap_or(0) as u64;
+        let fallback_px = ((inside_px as f64) * prod.dem_fallback_ratio).round() as u64;
+        inputs.push(GeocodedSubswathInput {
+            subswath: name,
+            grid,
+            row_offset: 0,
+            col_offset: 0,
+            local_height: prod.height,
+            local_width: prod.width,
+            unwrapped_phase: &prod.unwrapped_phase,
+            wrapped_phase: &prod.wrapped_phase,
+            coherence: &prod.coherence,
+            conn_comp: prod.conn_comp.as_deref(),
+            dem_hae_m: prod.dem_hae_m.as_deref(),
+            lv_theta_rad: prod.lv_theta_rad.as_deref(),
+            lv_phi_rad: prod.lv_phi_rad.as_deref(),
+            reference_wrapped_phase_rad: 0.0,
+            inside_pixel_count: inside_px,
+            dem_fallback_count: fallback_px,
+        });
+    }
+    merge_geocoded_subswath_inputs(&inputs, wavelength_m, cfg)
+}
+
+/// Aligns and merges 2 or 3 cropped `GeocodedSubswathInput` buffers projected onto an
+/// identical WGS84 `TargetGrid`. Restores wrapped-phase congruence via each subswath's
+/// `reference_wrapped_phase_rad`, applies strict anchor-outward integer-cycle alignment
+/// (`IW2` when all 3 are present), refuses to feather or unify `conn_comp == 1` across
+/// low-overlap (`hi_count < min_overlap_pixels`) seams, re-references the final mosaic ONCE
+/// to the anchor's reference wrapped phase, and recomputes `los_displacement_mm`.
+pub fn merge_geocoded_subswath_inputs(
+    subswaths: &[GeocodedSubswathInput<'_>],
     wavelength_m: f64,
     cfg: &SubswathMergeConfig,
 ) -> Result<(GeocodedProduct, SubswathMergeQcReport), BurstL2Error> {
@@ -441,49 +590,51 @@ pub fn merge_geocoded_subswaths(
     }
     if !(2..=3).contains(&subswaths.len()) {
         return Err(BurstL2Error::InvalidRequest(format!(
-            "merge_geocoded_subswaths requires 2 or 3 subswaths, got {}",
+            "merge_geocoded_subswath_inputs requires 2 or 3 subswaths, got {}",
             subswaths.len()
         )));
     }
 
     // Validate distinct names and sort canonically (IW1 < IW2 < IW3) for determinism.
-    let mut ordered: Vec<(u8, &str, &GeocodedProduct)> = Vec::with_capacity(subswaths.len());
+    let mut ordered: Vec<(u8, &GeocodedSubswathInput<'_>)> = Vec::with_capacity(subswaths.len());
     let mut seen = BTreeSet::new();
-    for &(name, prod) in subswaths {
-        let rank = subswath_rank(name)?;
+    for inp in subswaths {
+        let rank = subswath_rank(inp.subswath)?;
         if !seen.insert(rank) {
             return Err(BurstL2Error::InvalidRequest(format!(
-                "duplicate subswath '{name}' in merge_geocoded_subswaths"
+                "duplicate subswath '{}' in merge_geocoded_subswath_inputs",
+                inp.subswath
             )));
         }
-        ordered.push((rank, name, prod));
+        ordered.push((rank, inp));
     }
-    ordered.sort_by_key(|(rank, _, _)| *rank);
+    ordered.sort_by_key(|(rank, _)| *rank);
 
-    let first_prod = ordered[0].2;
-    let w = first_prod.width;
-    let h = first_prod.height;
+    let grid = ordered[0].1.grid;
+    grid.validate()?;
+    let w = grid.width;
+    let h = grid.height;
     let total = w
         .checked_mul(h)
         .ok_or_else(|| BurstL2Error::ArithmeticOverflow("merged grid pixel count".to_string()))?;
-    for i in 1..ordered.len() {
-        validate_same_grid(first_prod, ordered[i].2, ordered[0].1, ordered[i].1)?;
+    for &(_, inp) in &ordered {
+        validate_cropped_input(inp, &grid)?;
     }
 
     // Select anchor: IW2 when IW1+IW2+IW3 are all present, else max high-coh primary pixels.
     let anchor_idx = if ordered.len() == 3 {
-        1usize // canonical sorted order is [IW1, IW2, IW3]
+        1usize // canonical order is [IW1, IW2, IW3]
     } else {
         let mut best_i = 0usize;
         let mut best_count = 0usize;
-        for (i, (_, _, prod)) in ordered.iter().enumerate() {
-            let cc = prod.conn_comp.as_deref();
-            let count = (0..total)
+        for (i, &(_, inp)) in ordered.iter().enumerate() {
+            let local_total = inp.local_width * inp.local_height;
+            let count = (0..local_total)
                 .filter(|&p| {
-                    prod.unwrapped_phase[p].is_finite()
-                        && prod.coherence[p].is_finite()
-                        && (prod.coherence[p] as f64) >= cfg.min_overlap_coherence
-                        && is_primary_cc(cc, p)
+                    inp.unwrapped_phase[p].is_finite()
+                        && inp.coherence[p].is_finite()
+                        && (inp.coherence[p] as f64) >= cfg.min_overlap_coherence
+                        && is_primary_cc(inp.conn_comp, p)
                 })
                 .count();
             if count > best_count {
@@ -494,41 +645,58 @@ pub fn merge_geocoded_subswaths(
         best_i
     };
 
-    let anchor_name = ordered[anchor_idx].1;
-    let anchor_prod = ordered[anchor_idx].2;
-    let anchor_cc = anchor_prod.conn_comp.as_deref();
+    let anchor_inp = ordered[anchor_idx].1;
+    let anchor_name = anchor_inp.subswath;
+    let anchor_ref_wrap = anchor_inp.reference_wrapped_phase_rad;
 
-    // Anchor-outward integer-cycle alignment (each non-anchor aligns directly to anchor).
+    // Anchor-outward wrapped-phase-congruent integer-cycle alignment.
+    // `congruent_shift[i]` maps subswath i's zero-referenced phase into the anchor's
+    // reference frame: `u_aligned = (u_raw + ref_wrap_i - 2*pi*dk) - anchor_ref_wrap`.
     let mut shifts_rad = vec![0.0f64; ordered.len()];
     let mut aligned_ok = vec![false; ordered.len()];
     aligned_ok[anchor_idx] = true;
     let mut seams = Vec::with_capacity(ordered.len() - 1);
     let mut all_warnings = Vec::new();
 
-    for (i, &(_, target_name, target_prod)) in ordered.iter().enumerate() {
+    for (i, &(_, target_inp)) in ordered.iter().enumerate() {
         if i == anchor_idx {
             continue;
         }
-        let target_cc = target_prod.conn_comp.as_deref();
+        let target_ref_wrap = target_inp.reference_wrapped_phase_rad;
+        let r0 = anchor_inp.row_offset.max(target_inp.row_offset);
+        let r1 = (anchor_inp.row_offset + anchor_inp.local_height)
+            .min(target_inp.row_offset + target_inp.local_height);
+        let c0 = anchor_inp.col_offset.max(target_inp.col_offset);
+        let c1 = (anchor_inp.col_offset + anchor_inp.local_width)
+            .min(target_inp.col_offset + target_inp.local_width);
+
         let mut overlap_total = 0usize;
         let mut diffs: Vec<f64> = Vec::new();
-        for p in 0..total {
-            let ua = anchor_prod.unwrapped_phase[p];
-            let ub = target_prod.unwrapped_phase[p];
-            if !(ua.is_finite() && ub.is_finite()) {
-                continue;
-            }
-            overlap_total += 1;
-            let ca = anchor_prod.coherence[p];
-            let cb = target_prod.coherence[p];
-            if ca.is_finite()
-                && cb.is_finite()
-                && (ca as f64) >= cfg.min_overlap_coherence
-                && (cb as f64) >= cfg.min_overlap_coherence
-                && is_primary_cc(anchor_cc, p)
-                && is_primary_cc(target_cc, p)
-            {
-                diffs.push((ub as f64) - (ua as f64));
+        for gr in r0..r1 {
+            let a_row = (gr - anchor_inp.row_offset) * anchor_inp.local_width;
+            let b_row = (gr - target_inp.row_offset) * target_inp.local_width;
+            for gc in c0..c1 {
+                let pa = a_row + (gc - anchor_inp.col_offset);
+                let pb = b_row + (gc - target_inp.col_offset);
+                let ua = anchor_inp.unwrapped_phase[pa];
+                let ub = target_inp.unwrapped_phase[pb];
+                if !(ua.is_finite() && ub.is_finite()) {
+                    continue;
+                }
+                overlap_total += 1;
+                let ca = anchor_inp.coherence[pa];
+                let cb = target_inp.coherence[pb];
+                if ca.is_finite()
+                    && cb.is_finite()
+                    && (ca as f64) >= cfg.min_overlap_coherence
+                    && (cb as f64) >= cfg.min_overlap_coherence
+                    && is_primary_cc(anchor_inp.conn_comp, pa)
+                    && is_primary_cc(target_inp.conn_comp, pb)
+                {
+                    let ua_cong = (ua as f64) + anchor_ref_wrap;
+                    let ub_cong = (ub as f64) + target_ref_wrap;
+                    diffs.push(ub_cong - ua_cong);
+                }
             }
         }
 
@@ -544,7 +712,7 @@ pub fn merge_geocoded_subswaths(
             }
             seams.push(SubswathSeamQc {
                 anchor_subswath: anchor_name.to_string(),
-                target_subswath: target_name.to_string(),
+                target_subswath: target_inp.subswath.to_string(),
                 overlap_pixels_total: overlap_total,
                 overlap_pixels_high_coh: 0,
                 median_diff_rad: 0.0,
@@ -572,7 +740,8 @@ pub fn merge_geocoded_subswaths(
         abs_devs.sort_by(|a, b| a.total_cmp(b));
         let mad = median_sorted(&abs_devs);
 
-        if hi_count < cfg.min_overlap_pixels {
+        let low_overlap = hi_count < cfg.min_overlap_pixels;
+        if low_overlap {
             seam_warnings.push("SUBSWATH_LOW_OVERLAP_COHERENCE".to_string());
             if !all_warnings
                 .iter()
@@ -591,24 +760,32 @@ pub fn merge_geocoded_subswaths(
             }
         }
 
-        shifts_rad[i] = applied_shift;
-        aligned_ok[i] = true;
+        // [Carbon M-1] On low-overlap seams (< min_overlap_pixels), do NOT mark aligned_ok,
+        // keep target primary component separate (>= 2), and disable linear feathering across
+        // the seam so untrusted integer-cycle offsets cannot corrupt neighboring pixels.
+        if low_overlap {
+            shifts_rad[i] = 0.0;
+            aligned_ok[i] = false;
+        } else {
+            shifts_rad[i] = applied_shift;
+            aligned_ok[i] = true;
+        }
         seams.push(SubswathSeamQc {
             anchor_subswath: anchor_name.to_string(),
-            target_subswath: target_name.to_string(),
+            target_subswath: target_inp.subswath.to_string(),
             overlap_pixels_total: overlap_total,
             overlap_pixels_high_coh: hi_count,
             median_diff_rad: med,
-            applied_integer_cycles: delta_k,
-            applied_shift_rad: applied_shift,
-            post_align_residual_rad: if cfg.allow_subcycle_bias {
+            applied_integer_cycles: if low_overlap { 0 } else { delta_k },
+            applied_shift_rad: if low_overlap { 0.0 } else { applied_shift },
+            post_align_residual_rad: if cfg.allow_subcycle_bias && !low_overlap {
                 0.0
             } else {
                 residual
             },
             post_align_mad_rad: mad,
-            used_subcycle_bias: cfg.allow_subcycle_bias,
-            aligned_ok: true,
+            used_subcycle_bias: cfg.allow_subcycle_bias && !low_overlap,
+            aligned_ok: !low_overlap,
             warnings: seam_warnings,
         });
     }
@@ -616,15 +793,13 @@ pub fn merge_geocoded_subswaths(
     // Precompute deterministic secondary connected-component remapping into 2..=255.
     let mut secondary_cc_map: BTreeMap<(usize, u8), u8> = BTreeMap::new();
     let mut next_cc_label: u8 = 2;
-    let has_geom = ordered.iter().any(|(_, _, p)| {
-        p.conn_comp.is_some()
-            || p.dem_hae_m.is_some()
-            || p.lv_theta_rad.is_some()
-            || p.lv_phi_rad.is_some()
-    });
-    if has_geom {
-        for (i, (_, _, prod)) in ordered.iter().enumerate() {
-            if let Some(ref cc) = prod.conn_comp {
+    let has_cc = ordered.iter().any(|(_, p)| p.conn_comp.is_some());
+    let has_dem = ordered.iter().any(|(_, p)| p.dem_hae_m.is_some());
+    let has_theta = ordered.iter().any(|(_, p)| p.lv_theta_rad.is_some());
+    let has_phi = ordered.iter().any(|(_, p)| p.lv_phi_rad.is_some());
+    if has_cc {
+        for (i, &(_, inp)) in ordered.iter().enumerate() {
+            if let Some(cc) = inp.conn_comp {
                 for &lbl in cc {
                     if lbl == 0 {
                         continue;
@@ -643,17 +818,12 @@ pub fn merge_geocoded_subswaths(
         }
     }
 
-    // Compute horizontal interior-edge distance fields per subswath.
+    // Compute horizontal interior-edge distance fields per cropped subswath.
     let dists: Vec<Vec<u32>> = ordered
         .iter()
-        .map(|(_, _, prod)| compute_horizontal_interior_distance(prod))
+        .map(|(_, inp)| compute_horizontal_interior_distance_cropped(inp))
         .collect();
-
     let n_sw = ordered.len();
-    let has_dem = ordered.iter().any(|(_, _, p)| p.dem_hae_m.is_some());
-    let has_theta = ordered.iter().any(|(_, _, p)| p.lv_theta_rad.is_some());
-    let has_phi = ordered.iter().any(|(_, _, p)| p.lv_phi_rad.is_some());
-    let has_cc = ordered.iter().any(|(_, _, p)| p.conn_comp.is_some());
 
     struct MergedRow {
         los: Vec<f32>,
@@ -667,10 +837,24 @@ pub fn merge_geocoded_subswaths(
         valid: u64,
     }
 
+    // Transform helper: restores wrapped-phase congruence, applies strict integer-cycle shift,
+    // and re-references ONCE to the anchor's reference wrapped phase.
+    let align_unw = |sw_idx: usize, raw_u: f32| -> f32 {
+        if !raw_u.is_finite() {
+            return f32::NAN;
+        }
+        let ref_w = ordered[sw_idx].1.reference_wrapped_phase_rad;
+        if aligned_ok[sw_idx] {
+            (((raw_u as f64) + ref_w - shifts_rad[sw_idx]) - anchor_ref_wrap) as f32
+        } else {
+            // Unaligned low-overlap subswath stays in its own independent frame (cc >= 2).
+            raw_u
+        }
+    };
+
     let rows: Vec<MergedRow> = (0..h)
         .into_par_iter()
-        .map(|r| {
-            let base = r * w;
+        .map(|gr| {
             let mut los = vec![f32::NAN; w];
             let mut unw = vec![f32::NAN; w];
             let mut wrap = vec![f32::NAN; w];
@@ -693,15 +877,15 @@ pub fn merge_geocoded_subswaths(
             };
             let mut valid_row = 0u64;
 
-            for c in 0..w {
-                let p = base + c;
-                // Collect valid subswaths at this pixel in canonical order.
-                let mut valid_indices = [0usize; 3];
+            for gc in 0..w {
+                let mut valid_entries = [(0usize, 0usize); 3];
                 let mut nv = 0usize;
-                for (i, &(_, _, prod)) in ordered.iter().enumerate().take(n_sw) {
-                    if is_valid_phase_pixel(prod, p) {
-                        valid_indices[nv] = i;
-                        nv += 1;
+                for (i, &(_, inp)) in ordered.iter().enumerate().take(n_sw) {
+                    if let Some(lp) = crop_index(inp, gr, gc) {
+                        if is_valid_crop_pixel(inp, lp) {
+                            valid_entries[nv] = (i, lp);
+                            nv += 1;
+                        }
                     }
                 }
                 if nv == 0 {
@@ -710,41 +894,36 @@ pub fn merge_geocoded_subswaths(
                 valid_row += 1;
 
                 if nv == 1 {
-                    let i = valid_indices[0];
-                    let prod = ordered[i].2;
-                    let u_raw = prod.unwrapped_phase[p];
-                    let u_val = if u_raw.is_finite() {
-                        (u_raw as f64 - shifts_rad[i]) as f32
-                    } else {
-                        f32::NAN
-                    };
-                    unw[c] = u_val;
-                    los[c] = if u_val.is_finite() {
+                    let (i, lp) = valid_entries[0];
+                    let inp = ordered[i].1;
+                    let u_val = align_unw(i, inp.unwrapped_phase[lp]);
+                    unw[gc] = u_val;
+                    los[gc] = if u_val.is_finite() {
                         phase_to_los_mm(u_val as f64, wavelength_m) as f32
                     } else {
                         f32::NAN
                     };
-                    wrap[c] = prod.wrapped_phase[p];
-                    coh[c] = prod.coherence[p];
+                    wrap[gc] = inp.wrapped_phase[lp];
+                    coh[gc] = inp.coherence[lp];
                     if has_dem {
-                        if let Some(ref arr) = prod.dem_hae_m {
-                            dem_h[c] = arr[p];
+                        if let Some(arr) = inp.dem_hae_m {
+                            dem_h[gc] = arr[lp];
                         }
                     }
                     if has_theta {
-                        if let Some(ref arr) = prod.lv_theta_rad {
-                            lv_theta[c] = arr[p];
+                        if let Some(arr) = inp.lv_theta_rad {
+                            lv_theta[gc] = arr[lp];
                         }
                     }
                     if has_phi {
-                        if let Some(ref arr) = prod.lv_phi_rad {
-                            lv_phi[c] = arr[p];
+                        if let Some(arr) = inp.lv_phi_rad {
+                            lv_phi[gc] = arr[lp];
                         }
                     }
                     if has_cc {
-                        if let Some(ref arr) = prod.conn_comp {
-                            let raw_lbl = arr[p];
-                            cc[c] = if raw_lbl == 0 {
+                        if let Some(arr) = inp.conn_comp {
+                            let raw_lbl = arr[lp];
+                            cc[gc] = if raw_lbl == 0 {
                                 0
                             } else if raw_lbl == 1 && aligned_ok[i] {
                                 1
@@ -757,78 +936,80 @@ pub fn merge_geocoded_subswaths(
                 }
 
                 // 2 or 3 overlapping valid subswaths: pick top 2 by interior distance (tie: coherence).
-                let mut idx_a = valid_indices[0];
-                let mut idx_b = valid_indices[1];
+                let (mut ia, mut la) = valid_entries[0];
+                let (mut ib, mut lb) = valid_entries[1];
                 if nv == 3 {
-                    let mut best = [valid_indices[0], valid_indices[1], valid_indices[2]];
-                    best.sort_by(|&x, &y| {
-                        dists[y][p].cmp(&dists[x][p]).then_with(|| {
-                            ordered[y].2.coherence[p].total_cmp(&ordered[x].2.coherence[p])
+                    let mut best = valid_entries;
+                    best.sort_by(|&(xi, xp), &(yi, yp)| {
+                        dists[yi][yp].cmp(&dists[xi][xp]).then_with(|| {
+                            ordered[yi].1.coherence[yp].total_cmp(&ordered[xi].1.coherence[xp])
                         })
                     });
-                    idx_a = best[0];
-                    idx_b = best[1];
-                    // Keep canonical order (idx_a < idx_b) so seam weights are strictly symmetric.
-                    if idx_a > idx_b {
-                        std::mem::swap(&mut idx_a, &mut idx_b);
+                    ia = best[0].0;
+                    la = best[0].1;
+                    ib = best[1].0;
+                    lb = best[1].1;
+                    if ia > ib {
+                        std::mem::swap(&mut ia, &mut ib);
+                        std::mem::swap(&mut la, &mut lb);
                     }
                 }
 
-                let pa = ordered[idx_a].2;
-                let pb = ordered[idx_b].2;
-                let prim_a = aligned_ok[idx_a] && is_primary_cc(pa.conn_comp.as_deref(), p);
-                let prim_b = aligned_ok[idx_b] && is_primary_cc(pb.conn_comp.as_deref(), p);
+                let pa = ordered[ia].1;
+                let pb = ordered[ib].1;
+                let prim_a = aligned_ok[ia] && is_primary_cc(pa.conn_comp, la);
+                let prim_b = aligned_ok[ib] && is_primary_cc(pb.conn_comp, lb);
+
+                // Forbid linear feathering of unwrapped phase whenever either side is unaligned.
+                let effective_blend = if aligned_ok[ia] && aligned_ok[ib] {
+                    cfg.blend_mode
+                } else {
+                    SeamBlendMode::MidlineHardCut
+                };
                 let (wa, wb) = seam_pair_weights(
-                    dists[idx_a][p],
-                    dists[idx_b][p],
-                    pa.coherence[p],
-                    pb.coherence[p],
+                    dists[ia][la],
+                    dists[ib][lb],
+                    pa.coherence[la],
+                    pb.coherence[lb],
                     prim_a,
                     prim_b,
-                    cfg.blend_mode,
+                    effective_blend,
                 );
 
-                let ua = if pa.unwrapped_phase[p].is_finite() {
-                    (pa.unwrapped_phase[p] as f64 - shifts_rad[idx_a]) as f32
-                } else {
-                    f32::NAN
-                };
-                let ub = if pb.unwrapped_phase[p].is_finite() {
-                    (pb.unwrapped_phase[p] as f64 - shifts_rad[idx_b]) as f32
-                } else {
-                    f32::NAN
-                };
+                let ua = align_unw(ia, pa.unwrapped_phase[la]);
+                let ub = align_unw(ib, pb.unwrapped_phase[lb]);
                 let u_merged = blend_scalar(ua, ub, wa, wb);
-                unw[c] = u_merged;
-                los[c] = if u_merged.is_finite() {
+                unw[gc] = u_merged;
+                los[gc] = if u_merged.is_finite() {
                     phase_to_los_mm(u_merged as f64, wavelength_m) as f32
                 } else {
                     f32::NAN
                 };
-                wrap[c] = blend_wrapped_phase(pa.wrapped_phase[p], pb.wrapped_phase[p], wa, wb);
-                coh[c] = blend_scalar(pa.coherence[p], pb.coherence[p], wa, wb);
+                wrap[gc] = blend_wrapped_phase(pa.wrapped_phase[la], pb.wrapped_phase[lb], wa, wb);
+                coh[gc] = blend_scalar(pa.coherence[la], pb.coherence[lb], wa, wb);
                 if has_dem {
-                    let da = pa.dem_hae_m.as_deref().map(|a| a[p]).unwrap_or(f32::NAN);
-                    let db = pb.dem_hae_m.as_deref().map(|a| a[p]).unwrap_or(f32::NAN);
-                    dem_h[c] = blend_scalar(da, db, wa, wb);
+                    let da = pa.dem_hae_m.map(|a| a[la]).unwrap_or(f32::NAN);
+                    let db = pb.dem_hae_m.map(|a| a[lb]).unwrap_or(f32::NAN);
+                    dem_h[gc] = blend_scalar(da, db, wa, wb);
                 }
                 if has_theta {
-                    let ta = pa.lv_theta_rad.as_deref().map(|a| a[p]).unwrap_or(f32::NAN);
-                    let tb = pb.lv_theta_rad.as_deref().map(|a| a[p]).unwrap_or(f32::NAN);
-                    lv_theta[c] = blend_scalar(ta, tb, wa, wb);
+                    let ta = pa.lv_theta_rad.map(|a| a[la]).unwrap_or(f32::NAN);
+                    let tb = pb.lv_theta_rad.map(|a| a[lb]).unwrap_or(f32::NAN);
+                    lv_theta[gc] = blend_scalar(ta, tb, wa, wb);
                 }
                 if has_phi {
-                    let fa = pa.lv_phi_rad.as_deref().map(|a| a[p]).unwrap_or(f32::NAN);
-                    let fb = pb.lv_phi_rad.as_deref().map(|a| a[p]).unwrap_or(f32::NAN);
-                    lv_phi[c] = blend_wrapped_phase(fa, fb, wa, wb);
+                    let fa = pa.lv_phi_rad.map(|a| a[la]).unwrap_or(f32::NAN);
+                    let fb = pb.lv_phi_rad.map(|a| a[lb]).unwrap_or(f32::NAN);
+                    lv_phi[gc] = blend_wrapped_phase(fa, fb, wa, wb);
                 }
                 if has_cc {
                     if prim_a || prim_b {
-                        cc[c] = 1;
+                        cc[gc] = 1;
                     } else {
-                        let (dom_i, dom_p) = if wa >= wb { (idx_a, pa) } else { (idx_b, pb) };
-                        let raw_lbl = dom_p.conn_comp.as_deref().map(|a| a[p]).unwrap_or(0);
-                        cc[c] = if raw_lbl == 0 {
+                        let (dom_i, dom_p, dom_lp) =
+                            if wa >= wb { (ia, pa, la) } else { (ib, pb, lb) };
+                        let raw_lbl = dom_p.conn_comp.map(|a| a[dom_lp]).unwrap_or(0);
+                        cc[gc] = if raw_lbl == 0 {
                             0
                         } else {
                             secondary_cc_map
@@ -889,20 +1070,22 @@ pub fn merge_geocoded_subswaths(
     } else {
         0.0
     };
-    let dem_fallback_ratio = ordered
-        .iter()
-        .map(|(_, _, p)| p.dem_fallback_ratio)
-        .sum::<f64>()
-        / (n_sw as f64);
+    let total_inside: u64 = ordered.iter().map(|(_, p)| p.inside_pixel_count).sum();
+    let total_fallback: u64 = ordered.iter().map(|(_, p)| p.dem_fallback_count).sum();
+    let dem_fallback_ratio = if total_inside > 0 {
+        total_fallback as f64 / total_inside as f64
+    } else {
+        0.0
+    };
 
     let merged = GeocodedProduct {
         width: w,
         height: h,
-        west_deg: first_prod.west_deg,
-        south_deg: first_prod.south_deg,
-        east_deg: first_prod.east_deg,
-        north_deg: first_prod.north_deg,
-        resolution_deg: first_prod.resolution_deg,
+        west_deg: grid.west_deg,
+        south_deg: grid.south_deg(),
+        east_deg: grid.east_deg(),
+        north_deg: grid.north_deg,
+        resolution_deg: grid.resolution_deg,
         los_displacement_mm,
         unwrapped_phase,
         wrapped_phase,
@@ -917,7 +1100,11 @@ pub fn merge_geocoded_subswaths(
 
     let qc = SubswathMergeQcReport {
         anchor_subswath: anchor_name.to_string(),
-        subswaths: ordered.iter().map(|(_, n, _)| (*n).to_string()).collect(),
+        subswaths: ordered
+            .iter()
+            .map(|(_, p)| p.subswath.to_string())
+            .collect(),
+        total_burst_count: 0, // Populated by run_multi_subswath_dinsar
         blend_mode: cfg.blend_mode,
         allow_subcycle_bias: cfg.allow_subcycle_bias,
         seams,
@@ -1007,10 +1194,15 @@ pub fn preflight_multi_subswath_pair(
     let mut union_bboxes = Vec::new();
     let mut ref_plan: Option<PreflightPlan> = None;
     let mut merged_warnings = Vec::new();
-    let mut ref_meta: Option<(String, String, String)> = None;
+    let mut ref_meta: Option<(String, String, String, String, String, i64, i64)> = None;
 
     for (_rank, sw_name, pairs) in &ordered_sw {
         let mut sw_m_bboxes = Vec::with_capacity(pairs.len());
+        let mut sw_metas: Vec<(BurstPhysicsMeta, BurstPhysicsMeta)> =
+            Vec::with_capacity(pairs.len());
+        let mut seen_m_tiffs = BTreeSet::new();
+        let mut seen_s_tiffs = BTreeSet::new();
+
         for pair in pairs {
             let mut single = crate::types::BurstIfgRequest::new(
                 pair.master_tiff.clone(),
@@ -1045,7 +1237,30 @@ pub fn preflight_multi_subswath_pair(
                     v.master_meta.subswath.as_str()
                 )));
             }
-            if let Some((ref plat, ref pol, ref pass)) = ref_meta {
+            if pairs.len() >= 2 {
+                let cm = fs::canonicalize(&pair.master_tiff)
+                    .map_err(|e| BurstL2Error::io("canonicalize master burst TIFF", e))?;
+                let cs = fs::canonicalize(&pair.secondary_tiff)
+                    .map_err(|e| BurstL2Error::io("canonicalize secondary burst TIFF", e))?;
+                if !seen_m_tiffs.insert(cm.clone()) {
+                    return Err(BurstL2Error::InvalidRequest(format!(
+                        "duplicate master burst TIFF in subswath '{sw_name}': {}",
+                        cm.display()
+                    )));
+                }
+                if !seen_s_tiffs.insert(cs.clone()) {
+                    return Err(BurstL2Error::InvalidRequest(format!(
+                        "duplicate secondary burst TIFF in subswath '{sw_name}': {}",
+                        cs.display()
+                    )));
+                }
+            }
+
+            let m_date = v.master_meta.acquisition_date_compact();
+            let s_date = v.secondary_meta.acquisition_date_compact();
+            let m_us = v.master_meta.burst_start_time.epoch_micros();
+            let s_us = v.secondary_meta.burst_start_time.epoch_micros();
+            if let Some((ref plat, ref pol, ref pass, ref rmd, ref rsd, rm_us, rs_us)) = ref_meta {
                 if v.master_meta.platform.as_str() != plat {
                     return Err(BurstL2Error::IncompatiblePair {
                         field: "subswath_platform".to_string(),
@@ -1067,11 +1282,32 @@ pub fn preflight_multi_subswath_pair(
                         secondary: v.master_meta.pass_direction.as_str().to_string(),
                     });
                 }
+                if m_date != *rmd {
+                    return Err(BurstL2Error::InvalidRequest(format!(
+                        "subswath '{sw_name}' master date ({m_date}) does not match reference ({rmd})"
+                    )));
+                }
+                if s_date != *rsd {
+                    return Err(BurstL2Error::InvalidRequest(format!(
+                        "subswath '{sw_name}' secondary date ({s_date}) does not match reference ({rsd})"
+                    )));
+                }
+                let dm_s = ((m_us - rm_us).abs() as f64) * 1e-6;
+                let ds_s = ((s_us - rs_us).abs() as f64) * 1e-6;
+                if dm_s > MAX_SUBSWATH_TIME_SPREAD_S || ds_s > MAX_SUBSWATH_TIME_SPREAD_S {
+                    return Err(BurstL2Error::InvalidRequest(format!(
+                        "subswath '{sw_name}' acquisition timestamps deviate from reference pass (dm={dm_s:.1}s, ds={ds_s:.1}s > {MAX_SUBSWATH_TIME_SPREAD_S:.0}s)"
+                    )));
+                }
             } else {
                 ref_meta = Some((
                     v.master_meta.platform.as_str().to_string(),
                     v.master_meta.polarization.as_str().to_string(),
                     v.master_meta.pass_direction.as_str().to_string(),
+                    m_date,
+                    s_date,
+                    m_us,
+                    s_us,
                 ));
             }
             let (bb, _) = v.master_meta.geogrid.burst_bounds(
@@ -1086,6 +1322,16 @@ pub fn preflight_multi_subswath_pair(
             }
             if ref_plan.is_none() {
                 ref_plan = Some(v.plan);
+            }
+            sw_metas.push((v.master_meta, v.secondary_meta));
+        }
+
+        // Validate intra-subswath consecutive burst overlap for multi-burst subswaths.
+        if sw_metas.len() >= 2 {
+            sw_metas.sort_by_key(|(m, _)| m.burst_start_time);
+            for w in sw_metas.windows(2) {
+                let _ = detect_burst_overlap(&w[0].0, &w[1].0)?;
+                let _ = detect_burst_overlap(&w[0].1, &w[1].1)?;
             }
         }
         union_bboxes.extend(sw_m_bboxes);
@@ -1102,10 +1348,10 @@ pub fn preflight_multi_subswath_pair(
 }
 
 /// Runs pure-Rust multi-subswath (`IW1+IW2+IW3`) TOPS D-InSAR sequentially per subswath
-/// (dropping full-resolution complex arrays between subswaths to keep peak RSS bounded),
-/// geocodes onto one shared union `TargetGrid`, merges via anchor-outward integer-cycle
-/// alignment, and atomically commits GeoTIFFs, MapLibre overlays, previews, QC manifest,
-/// and optional MintPy `prep_hyp3`-compatible outputs.
+/// (keeping only each subswath's cropped WGS84 window in memory to keep peak RSS <= 4 GiB),
+/// restores wrapped-phase congruence before anchor-outward integer-cycle alignment,
+/// re-references ONCE to the anchor reference wrapped phase, and atomically commits
+/// GeoTIFFs, MapLibre overlays, previews, honest QC manifest, and optional MintPy outputs.
 pub fn run_multi_subswath_dinsar(
     req: &MultiSubswathIfgRequest,
     progress: Option<&dyn Fn(StageProgress)>,
@@ -1131,7 +1377,6 @@ pub fn run_multi_subswath_dinsar(
     let _plan = preflight_multi_subswath_pair(req)?;
     let ordered_sw = canonicalize_request_subswaths(req)?;
 
-    // Gather all burst bboxes and validate DEM once for shared reuse across subswaths.
     let mut union_bboxes = Vec::new();
     for (_rank, _sw_name, pairs) in &ordered_sw {
         for pair in pairs {
@@ -1163,9 +1408,9 @@ pub fn run_multi_subswath_dinsar(
     };
     stage_ms.insert("preflight".to_string(), t0.elapsed().as_millis() as u64);
 
-    // Run each subswath sequentially, releasing full-res complex arrays after each finishes.
     let n_sw = ordered_sw.len();
-    let mut geocoded_list: Vec<(String, GeocodedProduct)> = Vec::with_capacity(n_sw);
+    let mut solved_crops: Vec<(String, crate::geocode::CroppedGeocodedProduct, f64)> =
+        Vec::with_capacity(n_sw);
     let mut all_warnings: Vec<String> = Vec::new();
     let mut rep_meta: Option<BurstPhysicsMeta> = None;
     let mut rep_sec_meta: Option<BurstPhysicsMeta> = None;
@@ -1176,21 +1421,31 @@ pub fn run_multi_subswath_dinsar(
     } else {
         "none".to_string()
     };
-    let mut rg_off_sum = 0.0f64;
-    let mut az_off_sum = 0.0f64;
+
+    // Honest weighted QC accumulators across ALL subswaths.
+    let mut rg_off_wsum = 0.0f64;
+    let mut az_off_wsum = 0.0f64;
+    let mut off_wtotal = 0u64;
+    let mut dem_used_total = 0u64;
+    let mut dem_checked_total = 0u64;
     let mut lut_res_max = 0.0f64;
-    let mut dem_cov_sum = 0.0f64;
-    let mut gold_alpha_sum = 0.0f64;
+    let mut gold_alpha_wsum = 0.0f64;
+    let mut valid_radar_total = 0usize;
+    let mut total_residues = 0u64;
+    let mut rewrap_sq_wsum = 0.0f64;
+    let mut rewrap_wtotal = 0f64;
     let mut total_bursts = 0usize;
-    let mut rep_esd_qc = None;
+    let mut rep_esd_qc: Option<EsdQcReport> = None;
     let mut rep_unwrap_method = req.unwrap.method;
     let mut rep_unwrapper_name = "mcf".to_string();
     let mut rep_ref_latlon = [0.0f64, 0.0f64];
+    let mut rep_ref_wrapped_rad = 0.0f64;
     let mut rep_coh_win = [
         req.coherence_window_range.unwrap_or(req.multilook_range),
         req.coherence_window_azimuth
             .unwrap_or(req.multilook_azimuth),
     ];
+    let mut unwrap_qc_by_sw: BTreeMap<String, UnwrapQcReport> = BTreeMap::new();
 
     let t_sw = Instant::now();
     for (idx, (_rank, sw_name, pairs)) in ordered_sw.into_iter().enumerate() {
@@ -1224,11 +1479,14 @@ pub fn run_multi_subswath_dinsar(
         )?;
         dem_source = solved.dem_source;
         rep_coh_win = solved.coherence_window;
-        rg_off_sum += solved.mean_range_offset_px;
-        az_off_sum += solved.mean_azimuth_offset_px;
+        rg_off_wsum += solved.mean_range_offset_px * (solved.offset_count as f64);
+        az_off_wsum += solved.mean_azimuth_offset_px * (solved.offset_count as f64);
+        off_wtotal += solved.offset_count;
+        dem_used_total += solved.dem_used_pixels;
+        dem_checked_total += solved.dem_checked_pixels;
         lut_res_max = lut_res_max.max(solved.coreg_lut_max_residual_px);
-        dem_cov_sum += solved.dem_coverage_ratio;
-        gold_alpha_sum += solved.goldstein_mean_alpha;
+        gold_alpha_wsum += solved.goldstein_mean_alpha * (solved.valid_radar_pixels as f64);
+        valid_radar_total += solved.valid_radar_pixels;
         for w in solved.warnings {
             if !all_warnings.contains(&w) {
                 all_warnings.push(w);
@@ -1240,11 +1498,11 @@ pub fn run_multi_subswath_dinsar(
             }
         }
         if let Some(uqc) = solved.unwrap_qc {
-            if sw_name == "IW2" || rep_meta.is_none() {
-                rep_unwrap_method = uqc.unwrap_method;
-                rep_unwrapper_name = uqc.unwrapper;
-                rep_ref_latlon = uqc.reference_latlon;
-            }
+            total_residues += uqc.residue_count;
+            let unw_px = (solved.valid_radar_pixels as f64) * uqc.unwrapped_valid_ratio.max(0.0);
+            rewrap_sq_wsum += uqc.re_wrapped_rmse_rad * uqc.re_wrapped_rmse_rad * unw_px;
+            rewrap_wtotal += unw_px;
+            unwrap_qc_by_sw.insert(sw_name.clone(), uqc);
         }
         if sw_name == "IW2" || rep_meta.is_none() {
             rep_meta = Some(solved.master_meta);
@@ -1252,7 +1510,7 @@ pub fn run_multi_subswath_dinsar(
             rep_orbit = Some(solved.master_orbit);
             rep_sec_orbit = Some(solved.secondary_orbit);
         }
-        geocoded_list.push((sw_name, solved.geocoded));
+        solved_crops.push((sw_name, solved.cropped, solved.reference_wrapped_phase_rad));
     }
     stage_ms.insert("subswaths".to_string(), t_sw.elapsed().as_millis() as u64);
 
@@ -1273,14 +1531,45 @@ pub fn run_multi_subswath_dinsar(
     emit(
         "merge_subswaths",
         0.78,
-        "Aligning and blending cross-subswath seams (anchor-outward)",
+        "Aligning and blending cross-subswath seams (anchor-outward, wrapped-phase congruent)",
     );
     let t_merge = Instant::now();
-    let refs: Vec<(&str, &GeocodedProduct)> =
-        geocoded_list.iter().map(|(n, p)| (n.as_str(), p)).collect();
-    let (merged_geo, merge_qc) = merge_geocoded_subswaths(&refs, wavelength_m, &req.merge)?;
-    drop(refs);
-    drop(geocoded_list);
+    let inputs: Vec<GeocodedSubswathInput<'_>> = solved_crops
+        .iter()
+        .map(|(name, crop, ref_w)| GeocodedSubswathInput {
+            subswath: name.as_str(),
+            grid: crop.grid,
+            row_offset: crop.row_offset,
+            col_offset: crop.col_offset,
+            local_height: crop.local_height,
+            local_width: crop.local_width,
+            unwrapped_phase: &crop.unwrapped_phase,
+            wrapped_phase: &crop.wrapped_phase,
+            coherence: &crop.coherence,
+            conn_comp: crop.conn_comp.as_deref(),
+            dem_hae_m: crop.dem_hae_m.as_deref(),
+            lv_theta_rad: crop.lv_theta_rad.as_deref(),
+            lv_phi_rad: crop.lv_phi_rad.as_deref(),
+            reference_wrapped_phase_rad: *ref_w,
+            inside_pixel_count: crop.inside_pixel_count,
+            dem_fallback_count: crop.dem_fallback_count,
+        })
+        .collect();
+    let (merged_geo, mut merge_qc) =
+        merge_geocoded_subswath_inputs(&inputs, wavelength_m, &req.merge)?;
+    drop(inputs);
+    drop(solved_crops);
+
+    merge_qc.total_burst_count = total_bursts;
+    if let Some(anchor_uqc) = unwrap_qc_by_sw.get(&merge_qc.anchor_subswath) {
+        rep_unwrap_method = anchor_uqc.unwrap_method;
+        rep_unwrapper_name = anchor_uqc.unwrapper.clone();
+        rep_ref_latlon = anchor_uqc.reference_latlon;
+        rep_ref_wrapped_rad = anchor_uqc.reference_wrapped_phase_rad;
+    }
+    if let Some(ref mut eqc) = rep_esd_qc {
+        eqc.burst_count = total_bursts;
+    }
     for w in &merge_qc.warnings {
         if !all_warnings.contains(w) {
             all_warnings.push(w.clone());
@@ -1291,7 +1580,15 @@ pub fn run_multi_subswath_dinsar(
         t_merge.elapsed().as_millis() as u64,
     );
 
-    // Compute aggregate statistics on merged WGS84 rasters.
+    // Derive anchor's actual [row, col] reference pixel on the merged WGS84 grid.
+    let ref_row = (((merged_geo.north_deg - rep_ref_latlon[0]) / merged_geo.resolution_deg)
+        .floor()
+        .clamp(0.0, merged_geo.height.saturating_sub(1) as f64)) as usize;
+    let ref_col = (((rep_ref_latlon[1] - merged_geo.west_deg) / merged_geo.resolution_deg)
+        .floor()
+        .clamp(0.0, merged_geo.width.saturating_sub(1) as f64)) as usize;
+
+    // Aggregate statistics on merged WGS84 rasters.
     let mut coh_valid: Vec<f32> = merged_geo
         .coherence
         .iter()
@@ -1355,6 +1652,16 @@ pub fn run_multi_subswath_dinsar(
     } else {
         0.0
     };
+    let residue_density = if valid_radar_total > 0 {
+        total_residues as f64 / (valid_radar_total as f64)
+    } else {
+        0.0
+    };
+    let re_wrapped_rmse_rad = if rewrap_wtotal > 0.0 {
+        (rewrap_sq_wsum / rewrap_wtotal).sqrt()
+    } else {
+        0.0
+    };
 
     // Stage outputs atomically.
     emit(
@@ -1388,7 +1695,6 @@ pub fn run_multi_subswath_dinsar(
     write_geocoded_geotiffs(sdir, &merged_geo)?;
     write_mercator_overlay_pngs(sdir, &merged_geo, los_p98_abs_mm)?;
 
-    // Also mirror canonical WGS84 Float32 TIFF names so every downstream consumer works seamlessly.
     write_wgs84_float32_geotiff(
         &sdir.join(wrapped_name),
         merged_geo.width,
@@ -1581,9 +1887,21 @@ pub fn run_multi_subswath_dinsar(
         master_orbit_source: rep_m.orbit_source.clone(),
         secondary_orbit_source: rep_s.orbit_source.clone(),
         dem_source,
-        dem_coverage_ratio: dem_cov_sum / (n_sw as f64),
-        mean_range_offset_px: rg_off_sum / (n_sw as f64),
-        mean_azimuth_offset_px: az_off_sum / (n_sw as f64),
+        dem_coverage_ratio: if dem_checked_total > 0 {
+            dem_used_total as f64 / dem_checked_total as f64
+        } else {
+            0.0
+        },
+        mean_range_offset_px: if off_wtotal > 0 {
+            rg_off_wsum / off_wtotal as f64
+        } else {
+            0.0
+        },
+        mean_azimuth_offset_px: if off_wtotal > 0 {
+            az_off_wsum / off_wtotal as f64
+        } else {
+            0.0
+        },
         coreg_lut_max_residual_px: lut_res_max,
         warnings: all_warnings,
         valid_pixel_ratio: merged_geo.valid_pixel_ratio,
@@ -1591,18 +1909,23 @@ pub fn run_multi_subswath_dinsar(
         median_coherence,
         p90_coherence,
         goldstein_enabled: req.goldstein.enabled,
-        goldstein_mean_alpha: gold_alpha_sum / (n_sw as f64),
+        goldstein_mean_alpha: if valid_radar_total > 0 {
+            gold_alpha_wsum / valid_radar_total as f64
+        } else {
+            0.0
+        },
         unwrap_qc: Some(UnwrapQcReport {
             unwrapper: rep_unwrapper_name,
             unwrap_method: rep_unwrap_method,
             unwrapped_valid_ratio,
-            residue_count: 0,
-            residue_density: 0.0,
+            residue_count: total_residues,
+            residue_density,
             connected_components: cc_max,
             main_component_ratio,
-            re_wrapped_rmse_rad: 0.0,
-            reference_pixel: [0, 0],
+            re_wrapped_rmse_rad,
+            reference_pixel: [ref_row, ref_col],
             reference_latlon: rep_ref_latlon,
+            reference_wrapped_phase_rad: rep_ref_wrapped_rad,
             los_min_mm,
             los_max_mm,
             los_mean_mm,

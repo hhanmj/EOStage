@@ -410,13 +410,17 @@ export function InsarSyncedViewport({
                         ? t("panels.insarWorkbench.burstWarningNoDem")
                         : w === "MCF_FALLBACK_TO_QGFF"
                           ? t("panels.insarWorkbench.burstWarningMcfFallback")
-                          : w === "PARTIAL_DEM_COVERAGE"
-                          ? demCoverageRatio !== null
-                            ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
-                                pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,
-                              })
-                            : t("panels.insarWorkbench.burstWarningPartialDem")
-                          : w}
+                          : w === "SUBSWATH_SEAM_RESIDUAL_HIGH"
+                            ? t("panels.insarWorkbench.burstWarningSeamResidualHigh")
+                            : w === "SUBSWATH_LOW_OVERLAP_COHERENCE"
+                              ? t("panels.insarWorkbench.burstWarningSeamLowOverlap")
+                              : w === "PARTIAL_DEM_COVERAGE"
+                                ? demCoverageRatio !== null
+                                  ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
+                                      pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,
+                                    })
+                                  : t("panels.insarWorkbench.burstWarningPartialDem")
+                                : w}
                     </p>
                   ))}
                 </div>

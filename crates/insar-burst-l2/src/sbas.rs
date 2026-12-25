@@ -359,6 +359,11 @@ fn load_and_validate_epochs(
     let mut loaded: Vec<LoadedEpoch> = Vec::with_capacity(req.epochs.len());
     let mut seen_tiffs: BTreeSet<PathBuf> = BTreeSet::new();
     for (idx, ep) in req.epochs.iter().enumerate() {
+        if !ep.subswaths.is_empty() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "epoch {idx} specifies non-empty subswaths: multi-subswath local SBAS is not supported in Phase 3A; use single-subswath epochs for SBAS or multi-subswath D-InSAR"
+            )));
+        }
         if !ep.tiff_path.is_file() {
             return Err(BurstL2Error::InvalidRequest(format!(
                 "epoch {idx} TIFF does not exist: {}",
