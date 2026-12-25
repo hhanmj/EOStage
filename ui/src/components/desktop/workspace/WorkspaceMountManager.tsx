@@ -69,7 +69,7 @@ export function WorkspaceMountManager({
     setEditName(detail.workspace.name);
     setEditAoiName(detail.spatial_context?.aoi_name ?? "");
     setEnvs(detail.detected_python_envs ?? []);
-    setSelectedEnv("");
+    setSelectedEnv(detail.conda_env ?? "");
     setEnvMenuOpen(false);
     setConfirmDelete(false);
     setAliasTouched(false);
@@ -90,6 +90,7 @@ export function WorkspaceMountManager({
     detail?.workspace.workspace_id,
     detail?.workspace.name,
     detail?.spatial_context?.aoi_name,
+    detail?.conda_env,
   ]);
 
   useEffect(() => {

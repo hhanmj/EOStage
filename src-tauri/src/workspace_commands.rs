@@ -70,6 +70,8 @@ pub struct WorkspaceDetailView {
     pub mounts: Vec<WorkspaceDataMountView>,
     pub spatial_context: Option<WorkspaceSpatialContext>,
     pub detected_python_envs: Vec<PythonEnvView>,
+    #[serde(default)]
+    pub conda_env: Option<String>,
     pub manifest_path: Option<String>,
     pub manifest_synced: bool,
     pub active: bool,
@@ -1115,6 +1117,18 @@ fn build_detail_view(
         .get_workspace_spatial_context(workspace_id)
         .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
     let manifest_synced = check_manifest_in_sync(&ws);
+    let conda_env = ws
+        .root_dir
+        .as_deref()
+        .and_then(|root_dir| {
+            let root_path = Path::new(root_dir);
+            validate_manifest_path_confinement(root_path).ok()?;
+            read_workspace_manifest(root_path).ok().flatten()
+        })
+        .and_then(|(manifest, _)| manifest.compute_local)
+        .and_then(|local| local.conda_env)
+        .map(|env| env.trim().to_owned())
+        .filter(|env| !env.is_empty());
     let manifest_path = ws.root_dir.as_deref().map(|r| {
         Path::new(r)
             .join(WORKSPACE_MANIFEST_REL_PATH)
@@ -1143,6 +1157,7 @@ fn build_detail_view(
         mounts,
         spatial_context,
         detected_python_envs,
+        conda_env,
         manifest_path,
         manifest_synced,
         active,
@@ -2528,7 +2543,40 @@ mod tests {
                 .and_then(|c| c.conda_env.as_deref()),
             Some("insar-py311")
         );
+        assert_eq!(conda_detail.conda_env.as_deref(), Some("insar-py311"));
         assert!(conda_detail.manifest_synced);
+        let fetched_conda = build_detail_view(
+            &mut store,
+            Some(&store_dir),
+            &conda_detail.workspace.workspace_id,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fetched_conda.conda_env.as_deref(), Some("insar-py311"));
+        let updated_conda = update_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceUpdatePayload {
+                workspace_id: conda_detail.workspace.workspace_id.clone(),
+                name: None,
+                default_target_id: None,
+                conda_env: Some("geo-py312".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated_conda.conda_env.as_deref(), Some("geo-py312"));
+        let cleared_conda = update_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceUpdatePayload {
+                workspace_id: conda_detail.workspace.workspace_id.clone(),
+                name: None,
+                default_target_id: None,
+                conda_env: Some("".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_conda.conda_env, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

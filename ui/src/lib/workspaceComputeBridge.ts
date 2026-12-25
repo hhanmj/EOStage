@@ -214,6 +214,7 @@ function createDefaultMockStore(): MockStore {
       { kind: "conda", name: "eostage-geo", python_version: "3.11.9", package_count: 84 },
       { kind: "venv", name: "system-python", python_version: "3.12.2", package_count: 42 },
     ],
+    conda_env: null,
     manifest_path: "/tmp/eostage-workspace-default/.eostage/workspace.toml",
     manifest_synced: true,
     active: true,
@@ -350,6 +351,7 @@ export async function workspaceV2Create(payload: WorkspaceCreatePayload): Promis
     detected_python_envs: [
       { kind: "conda", name: payload.initial_conda_env ?? "eostage-geo", python_version: "3.11.9", package_count: 84 },
     ],
+    conda_env: payload.initial_conda_env?.trim() || null,
     manifest_path: `${rootDir}/.eostage/workspace.toml`,
     manifest_synced: true,
     active: false,
@@ -372,8 +374,13 @@ export async function workspaceV2Update(payload: WorkspaceUpdatePayload): Promis
   const existing = mockStore.workspaces.get(payload.workspace_id);
   if (!existing) throw new Error(`Workspace not found: ${payload.workspace_id}`);
   const nextName = payload.name?.trim() || existing.workspace.name;
+  const nextCondaEnv =
+    payload.conda_env !== undefined
+      ? payload.conda_env?.trim() || null
+      : (existing.conda_env ?? null);
   const updated: WorkspaceDetailView = {
     ...existing,
+    conda_env: nextCondaEnv,
     workspace: {
       ...existing.workspace,
       name: nextName,

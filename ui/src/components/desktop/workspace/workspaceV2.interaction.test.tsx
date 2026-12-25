@@ -144,6 +144,42 @@ test("WorkspaceMountManager defers alias error until blur, allows numeric-start 
   fireEvent.click(condaOption!);
   fireEvent.click(getByTestId("workspace-v2-save-env-btn"));
   await waitFor(() => {
+    assert.equal(latestDetail.conda_env, "eostage-geo");
+    assert.ok(getByTestId("workspace-v2-env-trigger").textContent?.includes("eostage-geo"));
+  });
+
+  // Close and reopen modal: persisted conda_env must be pre-selected
+  rerender(
+    <I18nProvider>
+      <WorkspaceMountManager
+        open={false}
+        detail={latestDetail}
+        onClose={() => {}}
+        onUpdated={(d) => {
+          latestDetail = d;
+        }}
+        onRemovedOrArchived={() => {
+          removedOrArchived = true;
+        }}
+      />
+    </I18nProvider>,
+  );
+  rerender(
+    <I18nProvider>
+      <WorkspaceMountManager
+        open={true}
+        detail={latestDetail}
+        onClose={() => {}}
+        onUpdated={(d) => {
+          latestDetail = d;
+        }}
+        onRemovedOrArchived={() => {
+          removedOrArchived = true;
+        }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
     assert.ok(getByTestId("workspace-v2-env-trigger").textContent?.includes("eostage-geo"));
   });
 

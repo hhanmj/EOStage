@@ -10901,6 +10901,33 @@ where
         self.session_create_in(title, None)
     }
 
+    /// Validates that `workspace_id` refers to either a legacy v1 workspace
+    /// (`agent/workspaces.json`) or a non-archived SQLite v47 Workspace V2 record.
+    fn validate_session_workspace(&self, workspace_id: &str) -> Result<(), HostError> {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() || trimmed != workspace_id {
+            return Err(HostError::Invalid);
+        }
+        if self.workspace(workspace_id).is_ok() {
+            return Ok(());
+        }
+        let exists_v2 = self
+            .service
+            .with_store(|store| {
+                store
+                    .get_workspace(workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| !w.archived)
+            })
+            .unwrap_or(false);
+        if exists_v2 {
+            Ok(())
+        } else {
+            Err(HostError::NotFound)
+        }
+    }
+
     /// Creates a session, filed under `workspace_id` when one is given.
     pub fn session_create_in(
         &self,
@@ -10912,7 +10939,7 @@ where
             .and_then(session_title)
             .unwrap_or_else(|| "新会话".to_owned());
         if let Some(id) = workspace_id.as_deref() {
-            self.workspace(id)?;
+            self.validate_session_workspace(id)?;
         }
         let _files = lock(&self.files);
         let session_id = self.new_id("session");
@@ -10992,7 +11019,7 @@ where
         workspace_id: Option<&str>,
     ) -> Result<SessionSummary, HostError> {
         if let Some(id) = workspace_id {
-            self.workspace(id)?;
+            self.validate_session_workspace(id)?;
         }
         self.update_session(session_id, |summary| {
             summary.workspace_id = workspace_id.map(str::to_owned);
@@ -18088,10 +18115,12 @@ where
                         );
                     } else if let Some(geo_out) = geo_compute_card_payload(tool_id, Some(&summary))
                     {
-                        let geo_is_error = matches!(
-                            geo_out.get("status").and_then(Value::as_str),
-                            Some("failed" | "timed_out" | "cancelled")
-                        );
+                        let (geo_round_status, geo_is_error) =
+                            match geo_out.get("status").and_then(Value::as_str) {
+                                Some("cancelled") => ("cancelled", true),
+                                Some("failed" | "timed_out") => ("failed", true),
+                                _ => ("done", false),
+                            };
                         let _ = self.append_event_for_run(
                             &session_id,
                             session_epoch,
@@ -18101,7 +18130,7 @@ where
                                 "run_id": run_id,
                                 "call_id": format!("{plan_id}-{index}"),
                                 "tool_id": tool_id,
-                                "status": if geo_is_error { "error" } else { "done" },
+                                "status": geo_round_status,
                                 "is_error": geo_is_error,
                                 "summary_zh": summary_zh(tool_id, &summary),
                                 "geo_compute_output": geo_out,

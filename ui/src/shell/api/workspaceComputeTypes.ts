@@ -74,6 +74,7 @@ export type WorkspaceDetailView = {
   mounts: WorkspaceDataMountView[];
   spatial_context: WorkspaceSpatialContext | null;
   detected_python_envs: PythonEnvView[];
+  conda_env?: string | null;
   manifest_path: string | null;
   manifest_synced: boolean;
   active: boolean;

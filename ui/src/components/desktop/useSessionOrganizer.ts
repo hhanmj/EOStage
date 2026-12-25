@@ -5,7 +5,18 @@ import type {
   AgentSessionExportFormat,
 } from "../../lib/generated/v3-contracts.ts";
 import type { DesktopAgentBridge } from "../../shell/api/agentBridgeTypes.ts";
+import type { WorkspaceDetailView, WorkspaceSummaryView } from "../../shell/api/workspaceComputeTypes.ts";
 import { getDesktopShellBridge, isTauriDesktopHost } from "../../lib/desktopShellBridge";
+import { subscribeDesktopHostEvent } from "../../lib/desktopHostEvents";
+import {
+  slugifyWorkspaceName,
+  workspaceV2Archive,
+  workspaceV2Create,
+  workspaceV2List,
+  workspaceV2MountUpsert,
+  workspaceV2PickDirectory,
+  workspaceV2Update,
+} from "../../lib/workspaceComputeBridge";
 import {
   SESSION_ORGANIZE_ERRORS,
   detachWorkspaceSessions,
@@ -14,6 +25,30 @@ import {
   replaceSession,
 } from "../../shell/api/sessionOrganize.ts";
 import { completeLongWork, failLongWork, startLongWork } from "../../lib/longWorkRegistry.ts";
+
+function mapWorkspaceV2Summary(item: WorkspaceSummaryView): AgentWorkspace {
+  return {
+    workspace_id: item.workspace.workspace_id,
+    name: item.workspace.name,
+    folder: item.workspace.root_dir ?? item.workspace.scratch_root ?? null,
+    created_at: item.workspace.created_at,
+  };
+}
+
+function mapWorkspaceV2Detail(detail: WorkspaceDetailView): AgentWorkspace {
+  return {
+    workspace_id: detail.workspace.workspace_id,
+    name: detail.workspace.name,
+    folder: detail.workspace.root_dir ?? detail.workspace.scratch_root ?? null,
+    created_at: detail.workspace.created_at,
+  };
+}
+
+function dispatchWorkspaceSync(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("agent:workspace-sync"));
+  }
+}
 
 export interface InlineMutationStatus {
   state: "idle" | "saving" | "saved" | "error";
@@ -163,13 +198,13 @@ export function useSessionOrganizer({
         setLoadError(false);
       }
       try {
-        const [list, spaces] = await Promise.all([
+        const [list, spacesV2] = await Promise.all([
           agent.sessionsList(includeArchived ? { includeArchived: true } : undefined),
-          agent.workspacesList().catch(() => null),
+          workspaceV2List(false).catch(() => null),
         ]);
         if (!mounted.current) return;
         setSessions(list);
-        if (spaces) setWorkspaces(spaces);
+        if (spacesV2) setWorkspaces(spacesV2.map(mapWorkspaceV2Summary));
         setLoadError(false);
       } catch {
         if (mounted.current && !quiet) setLoadError(true);
@@ -198,9 +233,23 @@ export function useSessionOrganizer({
 
   useEffect(() => {
     if (!enabled) return;
-    return subscribeInternal((sourceId) => {
+    const handleWorkspaceSync = () => {
+      void load(true);
+    };
+    const unsubSessions = subscribeInternal((sourceId) => {
       if (sourceId !== instanceId.current) void load(true);
     });
+    const unsubHostWorkspace = subscribeDesktopHostEvent("agent:workspace-sync", handleWorkspaceSync);
+    if (typeof window !== "undefined") {
+      window.addEventListener("agent:workspace-sync", handleWorkspaceSync);
+    }
+    return () => {
+      unsubSessions();
+      unsubHostWorkspace();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("agent:workspace-sync", handleWorkspaceSync);
+      }
+    };
   }, [enabled, load]);
 
   const changed = useCallback(() => emitSessionsChanged(instanceId.current), []);
@@ -395,50 +444,56 @@ export function useSessionOrganizer({
 
   const createWorkspace = useCallback(
     async (name: string) => {
-      const res = await run<AgentWorkspace>(SESSION_ORGANIZE_ERRORS.workspaceCreate, (a) =>
-        a.workspacesCreate(name)
-      );
+      if (!shellBridge()?.agent) return null;
+      let pickedDir: string | null = null;
+      try {
+        pickedDir = await workspaceV2PickDirectory("选择工作区根目录");
+      } catch {
+        showNote("error", SESSION_ORGANIZE_ERRORS.workspaceCreate);
+        return null;
+      }
+      if (!pickedDir || pickedDir.trim().length === 0) return null;
+      const res = await run<AgentWorkspace>(SESSION_ORGANIZE_ERRORS.workspaceCreate, async () => {
+        const detail = await workspaceV2Create({ name, root_dir: pickedDir!.trim() });
+        return mapWorkspaceV2Detail(detail);
+      });
       if (!res.ok) return null;
       replaceWorkspace(res.value);
       changed();
+      dispatchWorkspaceSync();
       return res.value;
     },
-    [run, replaceWorkspace, changed]
+    [run, replaceWorkspace, changed, showNote]
   );
 
-  const updateWorkspace = useCallback(
-    async (workspaceId: string, change: { name?: string; folder?: string | null }): Promise<boolean> => {
+  const renameWorkspace = useCallback(
+    async (workspaceId: string, name: string): Promise<boolean> => {
       clearSavedTimer();
       const prevWorkspace = workspacesRef.current.find((w) => w.workspace_id === workspaceId);
       setFailedRename(null);
       setInlineMutation({ state: "saving" });
       if (prevWorkspace) {
-        replaceWorkspace({
-          ...prevWorkspace,
-          ...(typeof change.name === "string" ? { name: change.name } : {}),
-          ...(change.folder !== undefined ? { folder: change.folder } : {}),
-        });
+        replaceWorkspace({ ...prevWorkspace, name });
       }
-      const res = await run<AgentWorkspace>(SESSION_ORGANIZE_ERRORS.workspaceUpdate, (a) =>
-        a.workspacesUpdate(workspaceId, change)
-      );
+      const res = await run<AgentWorkspace>(SESSION_ORGANIZE_ERRORS.workspaceUpdate, async () => {
+        const detail = await workspaceV2Update({ workspace_id: workspaceId, name });
+        return mapWorkspaceV2Detail(detail);
+      });
       if (!res.ok) {
         if (mounted.current && prevWorkspace) {
           replaceWorkspace(prevWorkspace);
         }
         if (mounted.current) {
-          if (typeof change.name === "string") {
-            setFailedRename({
-              kind: "workspace",
-              targetId: workspaceId,
-              draft: change.name,
-            });
-          }
+          setFailedRename({
+            kind: "workspace",
+            targetId: workspaceId,
+            draft: name,
+          });
           setInlineMutation({
             state: "error",
             errorMessage: SESSION_ORGANIZE_ERRORS.workspaceUpdate,
             retry: () => {
-              void updateWorkspace(workspaceId, change);
+              void renameWorkspace(workspaceId, name);
             },
           });
         }
@@ -447,45 +502,59 @@ export function useSessionOrganizer({
       if (!mounted.current) return true;
       replaceWorkspace(res.value);
       changed();
+      dispatchWorkspaceSync();
       markMutationSaved();
       return true;
     },
     [clearSavedTimer, run, replaceWorkspace, changed, markMutationSaved]
   );
 
-  const renameWorkspace = useCallback(
-    (workspaceId: string, name: string) => updateWorkspace(workspaceId, { name }),
-    [updateWorkspace]
-  );
-  const unbindWorkspaceFolder = useCallback(
-    (workspaceId: string) => updateWorkspace(workspaceId, { folder: null }),
-    [updateWorkspace]
-  );
   const pickWorkspaceFolder = useCallback(
     async (workspaceId: string) => {
-      const bridge = shellBridge();
-      if (!bridge) return false;
+      if (!shellBridge()?.agent) return false;
       try {
-        const picked = await bridge.dialog.pickDirectory("选择工作区文件夹");
-        if (!picked || !picked.ok || !picked.path || picked.path.trim().length === 0) return false;
-        return updateWorkspace(workspaceId, { folder: picked.path });
+        const pickedDir = await workspaceV2PickDirectory("选择数据挂载目录");
+        if (!pickedDir || pickedDir.trim().length === 0) return false;
+        const trimmed = pickedDir.trim();
+        const leaf = trimmed.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "data";
+        let alias = slugifyWorkspaceName(leaf).slice(0, 64);
+        if (!alias || alias.toLowerCase() === "scratch") alias = "data-mount";
+        await workspaceV2MountUpsert({
+          workspace_id: workspaceId,
+          alias,
+          uri_or_path: trimmed,
+          access_mode: "read_only_mount",
+        });
+        changed();
+        dispatchWorkspaceSync();
+        markMutationSaved();
+        return true;
       } catch {
         showNote("error", SESSION_ORGANIZE_ERRORS.workspaceUpdate);
         return false;
       }
     },
-    [updateWorkspace, showNote]
+    [changed, markMutationSaved, showNote]
+  );
+
+  const unbindWorkspaceFolder = useCallback(
+    async (_workspaceId: string) => {
+      showNote("ok", "请在工作区挂载管理中调整只读数据挂载");
+      return false;
+    },
+    [showNote]
   );
 
   const deleteWorkspace = useCallback(
     async (workspaceId: string) => {
-      const res = await run<void>(SESSION_ORGANIZE_ERRORS.workspaceDelete, (a) =>
-        a.workspacesDelete(workspaceId)
-      );
+      const res = await run<void>(SESSION_ORGANIZE_ERRORS.workspaceDelete, async () => {
+        await workspaceV2Archive(workspaceId, true);
+      });
       if (!res.ok) return false;
       setWorkspaces((prev) => prev.filter((w) => w.workspace_id !== workspaceId));
       setSessions((prev) => detachWorkspaceSessions(prev, workspaceId));
       changed();
+      dispatchWorkspaceSync();
       return true;
     },
     [run, changed]
