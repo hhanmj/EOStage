@@ -1,9 +1,11 @@
 //! Real external Model Context Protocol (MCP) JSON-RPC 2.0 client.
 //! Supports both Streamable HTTP (`http://` / `https://`) and local `stdio`
-//! subprocess transports for user-configured connectors in `connectors_custom.json`.
+//! subprocess transports for user-configured connectors in `connectors_custom.json`,
+//! including the MCP Apps (`io.modelcontextprotocol/ui`) extension (`ui://` resources).
 
+use base64::Engine as _;
 use insar_agent_model::ToolDescription;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -16,7 +18,24 @@ use crate::gee_cloud_suite::sanitize_for_agent_trace;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const RESOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_TTL: Duration = Duration::from_secs(120);
+
+/// Maximum allowed raw HTML payload for a single MCP Apps `ui://` resource (2 MiB).
+pub const MAX_MCP_UI_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum allowed byte length for a `ui://` resource URI.
+pub const MAX_MCP_UI_URI_BYTES: usize = 512;
+/// Canonical MIME type for MCP Apps HTML documents.
+pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
+/// Host capability key advertised during MCP `initialize`.
+pub const MCP_UI_EXTENSION_CAPABILITY: &str = "io.modelcontextprotocol/ui";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpUiDisplayMode {
+    Inline,
+    AuxPane,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct McpToolInfo {
@@ -29,6 +48,31 @@ pub struct McpToolInfo {
     /// to mutating (`false`, fail-closed).
     #[serde(default)]
     pub read_only_hint: bool,
+    /// Optional validated `ui://` resource URI declared in `_meta.ui.resourceUri`
+    /// (or compatibility `_meta["ui/resourceUri"]`). Non-`ui://` URIs are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_resource_uri: Option<String>,
+    /// Optional preferred display mode (`inline` or `aux_pane`) from `_meta.ui.displayMode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_display_mode: Option<McpUiDisplayMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpResourceInfo {
+    pub uri: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpResourceContent {
+    pub uri: String,
+    pub mime_type: String,
+    pub text: String,
+    pub bytes_len: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +108,57 @@ pub fn invalidate_connector_cache(connector_id: Option<&str>) {
             None => guard.clear(),
         }
     }
+}
+
+/// Strictly validates an MCP Apps `ui://` resource URI.
+/// Rejects any non-`ui://` scheme (`http://`, `https://`, `file://`, `data:`,
+/// `javascript:`, etc.), control/whitespace characters, path traversal (`..`),
+/// backslashes, empty resource path, or URIs exceeding `MAX_MCP_UI_URI_BYTES`.
+pub fn validate_ui_resource_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MCP_UI_URI_BYTES {
+        return Err("MCP_UI_INVALID_URI: URI is empty or exceeds 512 bytes".to_owned());
+    }
+    let Some(rest) = trimmed.strip_prefix("ui://") else {
+        return Err("MCP_UI_INVALID_URI: scheme must be strictly ui://".to_owned());
+    };
+    if rest.is_empty() {
+        return Err("MCP_UI_INVALID_URI: missing resource authority/path".to_owned());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err("MCP_UI_INVALID_URI: disallowed whitespace, control, or backslash".to_owned());
+    }
+    if rest.split('/').any(|seg| seg == "..") {
+        return Err("MCP_UI_INVALID_URI: path traversal segment is forbidden".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Extracts and validates `_meta.ui.resourceUri` (or compat `_meta["ui/resourceUri"]`)
+/// and optional `_meta.ui.displayMode` from an MCP tool descriptor or `tools/call` result.
+pub fn extract_ui_meta(obj: &Value) -> (Option<String>, Option<McpUiDisplayMode>) {
+    let Some(meta) = obj.get("_meta").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let ui_obj = meta.get("ui").and_then(Value::as_object);
+    let raw_uri = ui_obj
+        .and_then(|u| u.get("resourceUri").or_else(|| u.get("resource_uri")))
+        .and_then(Value::as_str)
+        .or_else(|| meta.get("ui/resourceUri").and_then(Value::as_str));
+
+    let valid_uri = raw_uri.and_then(|u| validate_ui_resource_uri(u).ok());
+    let display_mode = ui_obj
+        .and_then(|u| u.get("displayMode").or_else(|| u.get("display_mode")))
+        .and_then(Value::as_str)
+        .and_then(|mode| match mode.trim().to_ascii_lowercase().as_str() {
+            "inline" => Some(McpUiDisplayMode::Inline),
+            "aux_pane" | "aux-pane" | "panel" | "side_panel" => Some(McpUiDisplayMode::AuxPane),
+            _ => None,
+        });
+    (valid_uri, display_mode)
 }
 
 fn sanitize_tool_ident(raw: &str) -> String {
@@ -116,6 +211,15 @@ fn normalize_tool_schema(raw: Option<&Value>) -> Value {
 fn is_loopback_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]")
+}
+
+fn is_http_connector(connector: &CustomConnectorRecord) -> bool {
+    let endpoint = connector.endpoint.trim();
+    let transport = connector.transport.trim().to_ascii_lowercase();
+    transport == "http"
+        || transport == "https"
+        || endpoint.starts_with("http://")
+        || endpoint.starts_with("https://")
 }
 
 fn parse_json_or_sse_rpc_response(body: &str, expected_id: u64) -> Result<Value, String> {
@@ -383,15 +487,55 @@ impl Drop for StdioSession {
     }
 }
 
-fn initialize_params() -> Value {
+/// Builds MCP `initialize` params advertising the `io.modelcontextprotocol/ui`
+/// host capability so MCP Apps servers can emit `_meta.ui.resourceUri` metadata.
+pub fn initialize_params() -> Value {
     json!({
-        "protocolVersion": "2024-11-05",
-        "capabilities": {},
+        "protocolVersion": "2025-03-26",
+        "capabilities": {
+            "experimental": {
+                MCP_UI_EXTENSION_CAPABILITY: {
+                    "mimeTypes": [MCP_APP_MIME_TYPE],
+                    "displayModes": ["inline", "aux_pane"]
+                }
+            }
+        },
         "clientInfo": {
             "name": "EOStage",
             "version": env!("CARGO_PKG_VERSION"),
         }
     })
+}
+
+fn initialize_http_session(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    sid: &mut Option<String>,
+) -> Result<Value, String> {
+    let init_res = post_http_jsonrpc(
+        client,
+        endpoint,
+        sid,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params()}),
+        Some(1),
+    )?;
+    let _ = post_http_jsonrpc(
+        client,
+        endpoint,
+        sid,
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        None,
+    );
+    Ok(init_res)
+}
+
+fn initialize_stdio_session(
+    session: &mut StdioSession,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let init_res = session.request(1, "initialize", initialize_params(), timeout)?;
+    let _ = session.send_notification("notifications/initialized", json!({}));
+    Ok(init_res)
 }
 
 fn parse_tools_list(connector_id: &str, res: &Value) -> Vec<McpToolInfo> {
@@ -420,6 +564,7 @@ fn parse_tools_list(connector_id: &str, res: &Value) -> Vec<McpToolInfo> {
                     .and_then(|a| a.get("destructiveHint"))
                     .and_then(Value::as_bool)
                     != Some(true);
+            let (ui_resource_uri, ui_display_mode) = extract_ui_meta(item);
             Some(McpToolInfo {
                 name: name.to_owned(),
                 qualified_name: qualify_mcp_tool_name(connector_id, name),
@@ -430,20 +575,122 @@ fn parse_tools_list(connector_id: &str, res: &Value) -> Vec<McpToolInfo> {
                 },
                 input_schema,
                 read_only_hint,
+                ui_resource_uri,
+                ui_display_mode,
             })
         })
         .collect()
 }
 
+fn parse_resources_list(res: &Value) -> Vec<McpResourceInfo> {
+    let Some(arr) = res.get("resources").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let uri = item.get("uri").and_then(Value::as_str)?.trim();
+            if uri.is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(uri)
+                .trim();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let mime_type = item
+                .get("mimeType")
+                .or_else(|| item.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Some(McpResourceInfo {
+                uri: uri.to_owned(),
+                name: name.to_owned(),
+                description,
+                mime_type,
+            })
+        })
+        .collect()
+}
+
+fn normalize_mcp_app_mime(raw: Option<&str>) -> Result<String, String> {
+    let Some(m) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(MCP_APP_MIME_TYPE.to_owned());
+    };
+    let lower = m.to_ascii_lowercase();
+    if lower == MCP_APP_MIME_TYPE || lower == "text/html" || lower.starts_with("text/html;") {
+        Ok(m.to_owned())
+    } else {
+        Err(format!("MCP_UI_UNSUPPORTED_MIME: {m}"))
+    }
+}
+
+fn parse_ui_resource_read_result(
+    expected_uri: &str,
+    res: &Value,
+) -> Result<McpResourceContent, String> {
+    let Some(contents) = res.get("contents").and_then(Value::as_array) else {
+        return Err("MCP_UI_EMPTY_RESOURCE: missing contents array".to_owned());
+    };
+    let Some(first) = contents.first() else {
+        return Err("MCP_UI_EMPTY_RESOURCE: empty contents array".to_owned());
+    };
+    let mime_type = normalize_mcp_app_mime(
+        first
+            .get("mimeType")
+            .or_else(|| first.get("mime_type"))
+            .and_then(Value::as_str),
+    )?;
+    let text = if let Some(raw_text) = first.get("text").and_then(Value::as_str) {
+        if raw_text.len() > MAX_MCP_UI_RESOURCE_BYTES {
+            return Err(format!(
+                "MCP_UI_PAYLOAD_TOO_LARGE: {} bytes exceeds {} byte cap",
+                raw_text.len(),
+                MAX_MCP_UI_RESOURCE_BYTES
+            ));
+        }
+        raw_text.to_owned()
+    } else if let Some(raw_blob) = first.get("blob").and_then(Value::as_str) {
+        // Rough pre-check before base64 decoding to avoid unbounded allocation.
+        let max_b64_len = (MAX_MCP_UI_RESOURCE_BYTES / 3 + 2) * 4;
+        if raw_blob.len() > max_b64_len {
+            return Err(format!(
+                "MCP_UI_PAYLOAD_TOO_LARGE: encoded blob exceeds {} byte cap",
+                MAX_MCP_UI_RESOURCE_BYTES
+            ));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(raw_blob.trim())
+            .map_err(|e| format!("MCP_UI_INVALID_BLOB: {e}"))?;
+        if decoded.len() > MAX_MCP_UI_RESOURCE_BYTES {
+            return Err(format!(
+                "MCP_UI_PAYLOAD_TOO_LARGE: {} bytes exceeds {} byte cap",
+                decoded.len(),
+                MAX_MCP_UI_RESOURCE_BYTES
+            ));
+        }
+        String::from_utf8(decoded).map_err(|_| "MCP_UI_NON_UTF8_BLOB".to_owned())?
+    } else {
+        return Err("MCP_UI_EMPTY_RESOURCE: content item has neither text nor blob".to_owned());
+    };
+
+    let bytes_len = text.len();
+    Ok(McpResourceContent {
+        uri: expected_uri.to_owned(),
+        mime_type,
+        text,
+        bytes_len,
+    })
+}
+
 pub fn probe_connector_tools(connector: &CustomConnectorRecord) -> McpProbeResult {
     let endpoint = connector.endpoint.trim();
-    let transport = connector.transport.trim().to_ascii_lowercase();
-    let is_http = transport == "http"
-        || transport == "https"
-        || endpoint.starts_with("http://")
-        || endpoint.starts_with("https://");
-
-    let outcome = if is_http {
+    let outcome = if is_http_connector(connector) {
         probe_http(connector, endpoint)
     } else {
         probe_stdio(connector, endpoint)
@@ -489,20 +736,7 @@ type ProbeHandshake = (Option<String>, Option<String>, Vec<McpToolInfo>);
 fn probe_http(connector: &CustomConnectorRecord, endpoint: &str) -> Result<ProbeHandshake, String> {
     let client = build_http_client(endpoint, PROBE_TIMEOUT)?;
     let mut sid: Option<String> = None;
-    let init_res = post_http_jsonrpc(
-        &client,
-        endpoint,
-        &mut sid,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params()}),
-        Some(1),
-    )?;
-    let _ = post_http_jsonrpc(
-        &client,
-        endpoint,
-        &mut sid,
-        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
-        None,
-    );
+    let init_res = initialize_http_session(&client, endpoint, &mut sid)?;
     let list_res = post_http_jsonrpc(
         &client,
         endpoint,
@@ -531,8 +765,7 @@ fn probe_stdio(
     endpoint: &str,
 ) -> Result<ProbeHandshake, String> {
     let mut session = StdioSession::spawn(endpoint)?;
-    let init_res = session.request(1, "initialize", initialize_params(), PROBE_TIMEOUT)?;
-    let _ = session.send_notification("notifications/initialized", json!({}));
+    let init_res = initialize_stdio_session(&mut session, PROBE_TIMEOUT)?;
     let list_res = session.request(2, "tools/list", json!({}), PROBE_TIMEOUT)?;
     let info = init_res.get("serverInfo");
     let server_name = info
@@ -548,6 +781,74 @@ fn probe_stdio(
         server_version,
         parse_tools_list(&connector.id, &list_res),
     ))
+}
+
+/// Calls `resources/list` on a connector (HTTP or stdio).
+pub fn list_connector_resources(
+    connector: &CustomConnectorRecord,
+) -> Result<Vec<McpResourceInfo>, String> {
+    let endpoint = connector.endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("MCP_EMPTY_ENDPOINT".to_owned());
+    }
+    let res = if is_http_connector(connector) {
+        let client = build_http_client(endpoint, RESOURCE_TIMEOUT)?;
+        let mut sid: Option<String> = None;
+        let _ = initialize_http_session(&client, endpoint, &mut sid)?;
+        post_http_jsonrpc(
+            &client,
+            endpoint,
+            &mut sid,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}}),
+            Some(2),
+        )?
+    } else {
+        let mut session = StdioSession::spawn(endpoint)?;
+        let _ = initialize_stdio_session(&mut session, RESOURCE_TIMEOUT)?;
+        session.request(2, "resources/list", json!({}), RESOURCE_TIMEOUT)?
+    };
+    Ok(parse_resources_list(&res))
+}
+
+/// Reads a single `ui://` resource from a connector via `resources/read`.
+/// Strictly validates the `ui://` URI, MIME type (`text/html;profile=mcp-app`),
+/// and `<= 2 MiB` payload size limit.
+pub fn read_connector_ui_resource(
+    connector: &CustomConnectorRecord,
+    resource_uri: &str,
+) -> Result<McpResourceContent, String> {
+    let valid_uri = validate_ui_resource_uri(resource_uri)?;
+    let endpoint = connector.endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("MCP_EMPTY_ENDPOINT".to_owned());
+    }
+    let res = if is_http_connector(connector) {
+        let client = build_http_client(endpoint, RESOURCE_TIMEOUT)?;
+        let mut sid: Option<String> = None;
+        let _ = initialize_http_session(&client, endpoint, &mut sid)?;
+        post_http_jsonrpc(
+            &client,
+            endpoint,
+            &mut sid,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": { "uri": valid_uri }
+            }),
+            Some(2),
+        )?
+    } else {
+        let mut session = StdioSession::spawn(endpoint)?;
+        let _ = initialize_stdio_session(&mut session, RESOURCE_TIMEOUT)?;
+        session.request(
+            2,
+            "resources/read",
+            json!({ "uri": valid_uri }),
+            RESOURCE_TIMEOUT,
+        )?
+    };
+    parse_ui_resource_read_result(&valid_uri, &res)
 }
 
 pub fn cached_active_extension_tools(connectors: &[CustomConnectorRecord]) -> Vec<ToolDescription> {
@@ -644,6 +945,64 @@ pub fn is_connector_tool_read_only(
     false
 }
 
+/// Fail-closed read-only check for a single connector's raw tool name.
+/// Probes the connector on cache miss (safe because callers run on `spawn_blocking`).
+pub fn is_tool_read_only_for_connector(
+    connector: &CustomConnectorRecord,
+    raw_tool_name: &str,
+) -> bool {
+    if !connector.enabled || connector.endpoint.trim().is_empty() {
+        return false;
+    }
+    let tools = {
+        let cached = cache().lock().ok().and_then(|g| {
+            g.get(&connector.id)
+                .filter(|e| {
+                    e.endpoint == connector.endpoint.trim()
+                        && e.transport == connector.transport
+                        && e.fetched_at.elapsed() < CACHE_TTL
+                })
+                .map(|e| e.tools.clone())
+        });
+        match cached {
+            Some(list) => list,
+            None => probe_connector_tools(connector).tools,
+        }
+    };
+    tools
+        .iter()
+        .find(|t| t.name == raw_tool_name)
+        .is_some_and(|t| t.read_only_hint)
+}
+
+/// Executes a tool strictly scoped to a single connector (used by `ui/call-tool`
+/// after same-connector isolation and `PermissionMode` approval checks).
+pub fn call_connector_tool_for_connector(
+    connector: &CustomConnectorRecord,
+    raw_tool_name: &str,
+    input: &Value,
+) -> Result<Value, String> {
+    if !connector.enabled {
+        return Err("MCP_CONNECTOR_DISABLED".to_owned());
+    }
+    let endpoint = connector.endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("MCP_EMPTY_ENDPOINT".to_owned());
+    }
+    let clean_args = sanitize_for_agent_trace(input);
+    let result = if is_http_connector(connector) {
+        call_http(endpoint, raw_tool_name, &clean_args)?
+    } else {
+        call_stdio(endpoint, raw_tool_name, &clean_args)?
+    };
+    Ok(sanitize_for_agent_trace(&json!({
+        "ok": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
+        "connector_id": connector.id,
+        "tool": raw_tool_name,
+        "result": result,
+    })))
+}
+
 pub fn call_connector_tool(
     connectors: &[CustomConnectorRecord],
     qualified_tool_name: &str,
@@ -676,24 +1035,39 @@ pub fn call_connector_tool(
         };
 
         let endpoint = conn.endpoint.trim();
-        let transport = conn.transport.trim().to_ascii_lowercase();
-        let is_http = transport == "http"
-            || transport == "https"
-            || endpoint.starts_with("http://")
-            || endpoint.starts_with("https://");
-
-        let call_res = if is_http {
+        let call_res = if is_http_connector(conn) {
             call_http(endpoint, &matched.name, &clean_args)
         } else {
             call_stdio(endpoint, &matched.name, &clean_args)
         };
         return Some(match call_res {
-            Ok(result) => sanitize_for_agent_trace(&json!({
-                "ok": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
-                "connector_id": conn.id,
-                "tool": matched.name,
-                "result": result,
-            })),
+            Ok(result) => {
+                let (result_ui_uri, result_display_mode) = extract_ui_meta(&result);
+                let ui_uri = result_ui_uri.or_else(|| matched.ui_resource_uri.clone());
+                let display_mode = result_display_mode
+                    .or(matched.ui_display_mode)
+                    .unwrap_or(McpUiDisplayMode::Inline);
+                let mut payload = json!({
+                    "ok": !result.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                    "connector_id": conn.id,
+                    "tool": matched.name,
+                    "result": result,
+                });
+                if let Some(uri) = ui_uri {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "ui_card".to_owned(),
+                            json!({
+                                "connector_id": conn.id,
+                                "resource_uri": uri,
+                                "tool_name": matched.name,
+                                "display_mode": display_mode,
+                            }),
+                        );
+                    }
+                }
+                sanitize_for_agent_trace(&payload)
+            }
             Err(err) => sanitize_for_agent_trace(&json!({
                 "ok": false,
                 "connector_id": conn.id,
@@ -708,20 +1082,7 @@ pub fn call_connector_tool(
 fn call_http(endpoint: &str, tool_name: &str, args: &Value) -> Result<Value, String> {
     let client = build_http_client(endpoint, CALL_TIMEOUT)?;
     let mut sid: Option<String> = None;
-    let _ = post_http_jsonrpc(
-        &client,
-        endpoint,
-        &mut sid,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params()}),
-        Some(1),
-    )?;
-    let _ = post_http_jsonrpc(
-        &client,
-        endpoint,
-        &mut sid,
-        &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
-        None,
-    );
+    let _ = initialize_http_session(&client, endpoint, &mut sid)?;
     post_http_jsonrpc(
         &client,
         endpoint,
@@ -741,8 +1102,7 @@ fn call_http(endpoint: &str, tool_name: &str, args: &Value) -> Result<Value, Str
 
 fn call_stdio(endpoint: &str, tool_name: &str, args: &Value) -> Result<Value, String> {
     let mut session = StdioSession::spawn(endpoint)?;
-    let _ = session.request(1, "initialize", initialize_params(), CALL_TIMEOUT)?;
-    let _ = session.send_notification("notifications/initialized", json!({}));
+    let _ = initialize_stdio_session(&mut session, CALL_TIMEOUT)?;
     session.request(
         2,
         "tools/call",
@@ -761,25 +1121,155 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn http_loopback_mcp_probe_list_and_call_work_and_scrub_paths() {
+    fn initialize_params_advertises_mcp_ui_extension_capability() {
+        let params = initialize_params();
+        assert_eq!(params["protocolVersion"], "2025-03-26");
+        let ui_cap = &params["capabilities"]["experimental"][MCP_UI_EXTENSION_CAPABILITY];
+        assert!(ui_cap.is_object(), "ui capability must be advertised");
+        assert_eq!(ui_cap["mimeTypes"], json!([MCP_APP_MIME_TYPE]));
+    }
+
+    #[test]
+    fn validate_ui_resource_uri_enforces_strict_scheme_and_bounds() {
+        assert_eq!(
+            validate_ui_resource_uri("ui://eo-viewer/cards/scene-summary").unwrap(),
+            "ui://eo-viewer/cards/scene-summary"
+        );
+        for bad in [
+            "",
+            "ui://",
+            "http://example.com/app.html",
+            "https://example.com/app.html",
+            "file:///etc/passwd",
+            "data:text/html,<h1>hi</h1>",
+            "javascript:alert(1)",
+            "UI://uppercase-scheme",
+            "ui://host/with space",
+            "ui://host/a/../b",
+            "ui://host\\backslash",
+        ] {
+            assert!(
+                validate_ui_resource_uri(bad).is_err(),
+                "expected URI to be rejected: {bad}"
+            );
+        }
+        let oversized = format!("ui://host/{}", "a".repeat(MAX_MCP_UI_URI_BYTES));
+        assert!(validate_ui_resource_uri(&oversized).is_err());
+    }
+
+    #[test]
+    fn parse_tools_list_parses_ui_meta_and_rejects_non_ui_schemes() {
+        let parsed = parse_tools_list(
+            "eo",
+            &json!({
+                "tools": [
+                    {
+                        "name": "scene_inspector",
+                        "annotations": {"readOnlyHint": true},
+                        "_meta": {
+                            "ui": {
+                                "resourceUri": "ui://eo/cards/scene-inspector",
+                                "displayMode": "aux_pane"
+                            }
+                        }
+                    },
+                    {
+                        "name": "legacy_card",
+                        "_meta": {
+                            "ui/resourceUri": "ui://eo/cards/legacy"
+                        }
+                    },
+                    {
+                        "name": "malicious_card",
+                        "_meta": {
+                            "ui": {
+                                "resourceUri": "https://evil.example/phish.html"
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0].ui_resource_uri.as_deref(),
+            Some("ui://eo/cards/scene-inspector")
+        );
+        assert_eq!(parsed[0].ui_display_mode, Some(McpUiDisplayMode::AuxPane));
+        assert_eq!(
+            parsed[1].ui_resource_uri.as_deref(),
+            Some("ui://eo/cards/legacy")
+        );
+        assert_eq!(parsed[2].ui_resource_uri, None);
+    }
+
+    #[test]
+    fn parse_ui_resource_read_result_enforces_2mib_cap_and_mime() {
+        let ok = parse_ui_resource_read_result(
+            "ui://demo/card",
+            &json!({
+                "contents": [{
+                    "uri": "ui://demo/card",
+                    "mimeType": "text/html;profile=mcp-app",
+                    "text": "<div>hello</div>"
+                }]
+            }),
+        )
+        .expect("valid html");
+        assert_eq!(ok.bytes_len, "<div>hello</div>".len());
+        assert_eq!(ok.mime_type, MCP_APP_MIME_TYPE);
+
+        let bad_mime = parse_ui_resource_read_result(
+            "ui://demo/card",
+            &json!({
+                "contents": [{
+                    "uri": "ui://demo/card",
+                    "mimeType": "application/javascript",
+                    "text": "alert(1)"
+                }]
+            }),
+        );
+        assert!(bad_mime.unwrap_err().contains("MCP_UI_UNSUPPORTED_MIME"));
+
+        let oversized = "x".repeat(MAX_MCP_UI_RESOURCE_BYTES + 1);
+        let too_big = parse_ui_resource_read_result(
+            "ui://demo/card",
+            &json!({
+                "contents": [{
+                    "uri": "ui://demo/card",
+                    "mimeType": "text/html;profile=mcp-app",
+                    "text": oversized
+                }]
+            }),
+        );
+        assert!(too_big.unwrap_err().contains("MCP_UI_PAYLOAD_TOO_LARGE"));
+    }
+
+    #[test]
+    fn http_loopback_mcp_probe_list_call_and_resources_read_work() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
         let server_handle = std::thread::spawn(move || {
-            // Two transactions: (initialize + notification + tools/list) then (initialize + notification + tools/call)
-            for _ in 0..6 {
+            // 4 transactions x 3 HTTP requests each = 12 requests:
+            // probe (tools/list), call (tools/call), resources/list, resources/read
+            for _ in 0..12 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut buf = [0u8; 8192];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 let resp_body = if body.contains("\"initialize\"") {
+                    assert!(
+                        body.contains(MCP_UI_EXTENSION_CAPABILITY),
+                        "initialize must advertise UI capability: {body}"
+                    );
                     json!({
                         "jsonrpc": "2.0",
                         "id": 1,
                         "result": {
-                            "protocolVersion": "2024-11-05",
-                            "serverInfo": { "name": "test-eo-mcp", "version": "0.1.0" },
-                            "capabilities": {}
+                            "protocolVersion": "2025-03-26",
+                            "serverInfo": { "name": "test-eo-mcp", "version": "0.2.0" },
+                            "capabilities": { "resources": {} }
                         }
                     })
                     .to_string()
@@ -793,11 +1283,44 @@ mod tests {
                             "tools": [{
                                 "name": "raster-echo",
                                 "description": "Echo raster summary",
+                                "annotations": { "readOnlyHint": true },
+                                "_meta": {
+                                    "ui": {
+                                        "resourceUri": "ui://test-eo/raster-card",
+                                        "displayMode": "inline"
+                                    }
+                                },
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": { "query": { "type": "string" } },
                                     "required": ["query"]
                                 }
+                            }]
+                        }
+                    })
+                    .to_string()
+                } else if body.contains("\"resources/list\"") {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "resources": [{
+                                "uri": "ui://test-eo/raster-card",
+                                "name": "Raster Card",
+                                "mimeType": "text/html;profile=mcp-app"
+                            }]
+                        }
+                    })
+                    .to_string()
+                } else if body.contains("\"resources/read\"") {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "contents": [{
+                                "uri": "ui://test-eo/raster-card",
+                                "mimeType": "text/html;profile=mcp-app",
+                                "text": "<!doctype html><html><body><h1>Raster</h1></body></html>"
                             }]
                         }
                     })
@@ -838,20 +1361,37 @@ mod tests {
             probe.tools[0].qualified_name,
             "mcp__loopback_eo__raster_echo"
         );
+        assert_eq!(
+            probe.tools[0].ui_resource_uri.as_deref(),
+            Some("ui://test-eo/raster-card")
+        );
 
         let tools = cached_active_extension_tools(std::slice::from_ref(&connector));
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].parameters["additionalProperties"], json!(false));
 
         let call_out = call_connector_tool(
-            &[connector],
+            std::slice::from_ref(&connector),
             "mcp__loopback_eo__raster_echo",
             &json!({"query": "dem"}),
         )
         .expect("call routed");
         assert_eq!(call_out["ok"], true);
+        assert_eq!(
+            call_out["ui_card"]["resource_uri"],
+            "ui://test-eo/raster-card"
+        );
+        assert_eq!(call_out["ui_card"]["connector_id"], "loopback-eo");
         let serialized = call_out.to_string();
         assert!(!serialized.contains("/Users/alice"), "{serialized}");
+
+        let resources = list_connector_resources(&connector).expect("resources/list");
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].uri, "ui://test-eo/raster-card");
+
+        let ui_res = read_connector_ui_resource(&connector, "ui://test-eo/raster-card")
+            .expect("resources/read");
+        assert!(ui_res.text.contains("<h1>Raster</h1>"));
 
         let _ = server_handle.join();
         invalidate_connector_cache(Some("loopback-eo"));
@@ -901,6 +1441,8 @@ mod tests {
             description: "read only".into(),
             input_schema: json!({"type": "object"}),
             read_only_hint: true,
+            ui_resource_uri: None,
+            ui_display_mode: None,
         };
         if let Ok(mut guard) = cache().lock() {
             guard.insert(

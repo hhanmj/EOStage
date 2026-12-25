@@ -492,3 +492,55 @@ fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
     assert!(commands.contains("crate::gee_cloud_suite::remove_session_gee_artifact("));
     assert!(gee_mod.contains("pub fn remove_session_gee_artifact("));
 }
+
+#[test]
+fn mcp_apps_commands_are_typed_registered_and_permission_gated() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    let mcp_apps = include_str!("../src/mcp_apps.rs");
+    let tauri_conf = include_str!("../tauri.conf.json");
+
+    for command in [
+        "application_mcp_list_resources",
+        "application_mcp_read_ui_resource",
+        "application_mcp_app_call_tool",
+        "application_mcp_app_approve_tool",
+    ] {
+        assert!(
+            commands.contains(&format!("pub async fn {command}")),
+            "{command} must expose a typed Tauri boundary"
+        );
+        assert!(
+            shell.contains(&format!("commands::{command}")),
+            "{command} must be registered in the one Tauri host"
+        );
+    }
+
+    assert!(
+        shell.contains(".manage(mcp_apps::McpAppHostState::default())"),
+        "McpAppHostState must be managed by the Tauri host"
+    );
+    assert!(
+        commands.contains("permission_mode_get("),
+        "ui/call-tool command must read the session PermissionMode"
+    );
+    assert!(
+        mcp_apps.contains("decide_with_cap_and_taint("),
+        "MCP Apps host must route ui/call-tool through EOStage PermissionMode"
+    );
+    assert!(
+        mcp_apps.contains("MCP_APP_CROSS_CONNECTOR_DENIED"),
+        "MCP Apps host must enforce same-connector isolation"
+    );
+    assert!(
+        tauri_conf.contains("\"frame-src\": [\"'self'\"]")
+            && tauri_conf.contains("\"child-src\": [\"'self'\"]"),
+        "tauri.conf.json must enable self-only srcdoc framing"
+    );
+    assert!(
+        tauri_conf.contains("\"object-src\": [\"'none'\"]")
+            && tauri_conf.contains("\"form-action\": [\"'none'\"]")
+            && tauri_conf.contains("\"frame-ancestors\": [\"'none'\"]"),
+        "tauri.conf.json must preserve strict CSP restrictions"
+    );
+}

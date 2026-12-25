@@ -114,8 +114,8 @@
           "https://s3.amazonaws.com"
         ],
         "object-src": ["'none'"],
-        "frame-src": ["'none'"],
-        "child-src": ["'none'"],
+        "frame-src": ["'self'"],
+        "child-src": ["'self'"],
         "form-action": ["'none'"],
         "base-uri": ["'self'"],
         "frame-ancestors": ["'none'"]

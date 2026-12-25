@@ -6844,6 +6844,8 @@ pub async fn application_custom_connector_save(
             ShellError::application_service_with_context("V3_CONNECTOR_SAVE_FAILED", err)
         })?;
         crate::mcp_client::invalidate_connector_cache(None);
+        app.state::<crate::mcp_apps::McpAppHostState>()
+            .invalidate_cache(None);
         crate::application::inspect_plugins_status_at(&app_data, &rt_plugins).map_err(|err| {
             ShellError::application_service_with_context("V3_PLUGINS_STATUS_FAILED", err)
         })
@@ -6873,6 +6875,8 @@ pub async fn application_custom_connector_delete(
             ShellError::application_service_with_context("V3_CONNECTOR_DELETE_FAILED", err)
         })?;
         crate::mcp_client::invalidate_connector_cache(Some(&connector_id));
+        app.state::<crate::mcp_apps::McpAppHostState>()
+            .invalidate_cache(Some(&connector_id));
         crate::application::inspect_plugins_status_at(&app_data, &rt_plugins).map_err(|err| {
             ShellError::application_service_with_context("V3_PLUGINS_STATUS_FAILED", err)
         })
@@ -6908,7 +6912,164 @@ pub async fn application_custom_connector_probe_tools(
             ShellError::application_service_with_context(code, err)
         })?;
         crate::mcp_client::invalidate_connector_cache(Some(&connector.id));
+        app.state::<crate::mcp_apps::McpAppHostState>()
+            .invalidate_cache(Some(&connector.id));
         Ok(crate::mcp_client::probe_connector_tools(&connector))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_mcp_list_resources(
+    window: tauri::WebviewWindow,
+    connector_id: String,
+) -> Result<Vec<crate::mcp_client::McpResourceInfo>, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
+        let connector = crate::application::resolve_connector_for_probe_at(
+            &app_data,
+            &rt_plugins,
+            &connector_id,
+        )
+        .map_err(|err| {
+            let code = if err.starts_with("PLUGIN_DISABLED:") {
+                "PLUGIN_DISABLED"
+            } else {
+                "V3_CONNECTOR_NOT_FOUND"
+            };
+            ShellError::application_service_with_context(code, err)
+        })?;
+        crate::mcp_client::list_connector_resources(&connector).map_err(|err| {
+            ShellError::application_service_with_context("MCP_RESOURCES_LIST_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_mcp_read_ui_resource(
+    window: tauri::WebviewWindow,
+    connector_id: String,
+    resource_uri: String,
+    session_id: Option<String>,
+) -> Result<crate::mcp_apps::McpUiResourceMountResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
+        let connector = crate::application::resolve_connector_for_probe_at(
+            &app_data,
+            &rt_plugins,
+            &connector_id,
+        )
+        .map_err(|err| {
+            let code = if err.starts_with("PLUGIN_DISABLED:") {
+                "PLUGIN_DISABLED"
+            } else {
+                "V3_CONNECTOR_NOT_FOUND"
+            };
+            ShellError::application_service_with_context(code, err)
+        })?;
+        let host_state = app.state::<crate::mcp_apps::McpAppHostState>();
+        host_state
+            .mount_ui_resource(&connector, &resource_uri, session_id)
+            .map_err(|err| {
+                ShellError::application_service_with_context("MCP_UI_RESOURCE_READ_FAILED", err)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_mcp_app_call_tool(
+    window: tauri::WebviewWindow,
+    mount_token: String,
+    connector_id: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+    session_id: Option<String>,
+) -> Result<crate::mcp_apps::McpAppCallToolResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
+        let connector = crate::application::resolve_connector_for_probe_at(
+            &app_data,
+            &rt_plugins,
+            &connector_id,
+        )
+        .map_err(|err| {
+            let code = if err.starts_with("PLUGIN_DISABLED:") {
+                "PLUGIN_DISABLED"
+            } else {
+                "V3_CONNECTOR_NOT_FOUND"
+            };
+            ShellError::application_service_with_context(code, err)
+        })?;
+        let permission_mode = app
+            .state::<AgentHostState>()
+            .host()
+            .ok()
+            .and_then(|h| h.permission_mode_get(session_id.as_deref()).ok())
+            .map(|view| view.effective)
+            .unwrap_or(insar_agent::permission::PermissionMode::ConfirmChanges);
+        let host_state = app.state::<crate::mcp_apps::McpAppHostState>();
+        host_state
+            .request_ui_tool_call(
+                &mount_token,
+                &connector_id,
+                &tool_name,
+                arguments,
+                permission_mode,
+                &connector,
+            )
+            .map_err(|err| {
+                ShellError::application_service_with_context("MCP_APP_CALL_TOOL_FAILED", err)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_mcp_app_approve_tool(
+    window: tauri::WebviewWindow,
+    approval_id: String,
+    approved: bool,
+) -> Result<crate::mcp_apps::McpAppCallToolResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
+        let host_state = app.state::<crate::mcp_apps::McpAppHostState>();
+        host_state
+            .resolve_ui_tool_approval(&approval_id, approved, |cid| {
+                crate::application::resolve_connector_for_probe_at(&app_data, &rt_plugins, cid)
+            })
+            .map_err(|err| {
+                ShellError::application_service_with_context("MCP_APP_APPROVE_TOOL_FAILED", err)
+            })
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -11670,6 +11831,87 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(application_custom_connector_probe_tools(
                 window.clone(),
                 arg_connector_id,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_mcp_list_resources" => {
+            let arg_connector_id: String = extract_cdp_arg(args, "connector_id", "connectorId")?;
+            match tauri::async_runtime::block_on(application_mcp_list_resources(
+                window.clone(),
+                arg_connector_id,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_mcp_read_ui_resource" => {
+            let arg_connector_id: String = extract_cdp_arg(args, "connector_id", "connectorId")?;
+            let arg_resource_uri: String = extract_cdp_arg(args, "resource_uri", "resourceUri")?;
+            let arg_session_id: Option<String> = args
+                .get("session_id")
+                .or_else(|| args.get("sessionId"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            match tauri::async_runtime::block_on(application_mcp_read_ui_resource(
+                window.clone(),
+                arg_connector_id,
+                arg_resource_uri,
+                arg_session_id,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_mcp_app_call_tool" => {
+            let arg_mount_token: String = extract_cdp_arg(args, "mount_token", "mountToken")?;
+            let arg_connector_id: String = extract_cdp_arg(args, "connector_id", "connectorId")?;
+            let arg_tool_name: String = extract_cdp_arg(args, "tool_name", "toolName")?;
+            let arg_arguments: serde_json::Value = args
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let arg_session_id: Option<String> = args
+                .get("session_id")
+                .or_else(|| args.get("sessionId"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            match tauri::async_runtime::block_on(application_mcp_app_call_tool(
+                window.clone(),
+                arg_mount_token,
+                arg_connector_id,
+                arg_tool_name,
+                arg_arguments,
+                arg_session_id,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_mcp_app_approve_tool" => {
+            let arg_approval_id: String = extract_cdp_arg(args, "approval_id", "approvalId")?;
+            let arg_approved: bool = extract_cdp_arg(args, "approved", "approved")?;
+            match tauri::async_runtime::block_on(application_mcp_app_approve_tool(
+                window.clone(),
+                arg_approval_id,
+                arg_approved,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

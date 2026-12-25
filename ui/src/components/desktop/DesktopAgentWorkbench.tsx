@@ -68,6 +68,7 @@ import {
   EyeOff,
   LocateFixed,
   ChevronUp,
+  Blocks,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -215,6 +216,9 @@ import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
 import { AgentExportedFileResults } from "./ExportedFileCard";
 import { ArtifactFilesPanel } from "./artifacts/ArtifactFilesPanel";
+import { McpAppFrame } from "./mcp/McpAppFrame";
+import { McpAuxPaneHost } from "./mcp/McpAuxPaneHost";
+import { extractMcpUiCardsFromToolRounds } from "@/lib/mcpAppBridge";
 import { AgentStatusBadge } from "./agent/agentStatusPresentation";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
@@ -262,6 +266,11 @@ import {
   resolvePanelOpen,
   resolvePanelMode,
   resolvePanelTab,
+  isAuxPanelTab,
+  makeAuxPanelTabId,
+  openAuxPaneTab,
+  touchAuxPaneTab,
+  closeAuxPaneTab,
   PANEL_BUTTON_TRANSITION_MS,
   PANEL_DRAG_TRANSITION_MS,
   PANEL_MIN_WIDTH,
@@ -270,6 +279,8 @@ import {
   resolvePanelDragGesture,
   type PanelTransitionSource,
   type PanelTab,
+  type AuxPanelTabId,
+  type McpAuxPaneDescriptor,
   type PanelOpenIntent,
 } from "@/shell/api/agentPanelLogic";
 import { prefersReducedMotion } from "@/lib/springDropdownMotion";
@@ -1710,6 +1721,7 @@ export function DesktopAgentWorkbench({
     return "map";
   });
   const [filesPanelSelectedPath, setFilesPanelSelectedPath] = useState<string | null>(null);
+  const [auxPaneTabs, setAuxPaneTabs] = useState<McpAuxPaneDescriptor[]>([]);
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
   const [hydratedBatchTotalCount, setHydratedBatchTotalCount] = useState<number | null>(null);
@@ -1901,6 +1913,43 @@ export function DesktopAgentWorkbench({
       onPanelOpenChange?.(true);
     },
     [onPanelOpenChange]
+  );
+
+  const handleOpenAuxPane = useCallback(
+    (descriptor: {
+      connectorId: string;
+      resourceUri: string;
+      title: string;
+      toolName?: string;
+    }) => {
+      const tabId = makeAuxPanelTabId(descriptor.connectorId, descriptor.resourceUri);
+      setAuxPaneTabs((prev) =>
+        openAuxPaneTab(prev, {
+          id: tabId,
+          connectorId: descriptor.connectorId,
+          resourceUri: descriptor.resourceUri,
+          title: descriptor.title,
+          toolName: descriptor.toolName,
+        })
+      );
+      setPanelTab(tabId);
+      setDragPanelCollapsed(false);
+      setPanelIntent("aux-pane");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+    },
+    [onPanelOpenChange]
+  );
+
+  const handleCloseAuxPane = useCallback(
+    (tabId: AuxPanelTabId) => {
+      const outcome = closeAuxPaneTab(auxPaneTabs, tabId, panelTab);
+      setAuxPaneTabs(outcome.tabs);
+      if (outcome.nextTab !== panelTab) {
+        setPanelTab(outcome.nextTab);
+      }
+    },
+    [auxPaneTabs, panelTab]
   );
 
   const handleDrawRectAction = useCallback(() => {
@@ -2095,6 +2144,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (prevLiveDeltaSessionIdRef.current !== activeSessionId) {
       prevLiveDeltaSessionIdRef.current = activeSessionId;
       liveDeltaStore.setImmediate(null);
+      setAuxPaneTabs([]);
+      setPanelTab((prev) => (isAuxPanelTab(prev) ? "map" : prev));
     }
   }, [activeSessionId, liveDeltaStore]);
   const [agentResultsSortState, setAgentResultsSortState] = useState<SortState | null>(null);
@@ -6999,6 +7050,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
               } else if (nextTab === "map") {
                 setPanelTab("map");
                 setDockMode((prev) => (prev === "full" ? "split" : prev));
+              } else if (isAuxPanelTab(nextTab)) {
+                setAuxPaneTabs((prev) => touchAuxPaneTab(prev, nextTab));
+                setPanelTab(nextTab);
               } else {
                 setPanelTab(nextTab);
               }
@@ -7013,6 +7067,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
             taskTitle={t("agent.workbench.tasksTitle", { count: agentTasks.length })}
             taskLabel={t("agent.workbench.workAndResults", { count: sessionTaskCount })}
             filesLabel={t("agent.filesPanel.tabLabel")}
+            auxTabs={auxPaneTabs}
+            onCloseAuxTab={handleCloseAuxPane}
+            closeAuxTabLabel={t("agent.mcpApps.closeAuxPane")}
           />
 
           {panelMode === "docked" ? (
@@ -7631,6 +7688,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
               selectedPath={filesPanelSelectedPath}
               onSelectPath={setFilesPanelSelectedPath}
             />
+          )}
+
+          {auxPaneTabs.length > 0 && (
+            <div
+              className={cn(
+                "flex-1 min-h-0 flex-col overflow-hidden pt-14",
+                isAuxPanelTab(panelTab) ? "flex" : "hidden"
+              )}
+            >
+              <McpAuxPaneHost
+                tabs={auxPaneTabs}
+                activeTabId={isAuxPanelTab(panelTab) ? panelTab : null}
+                visible={isAuxPanelTab(panelTab)}
+                sessionId={activeSessionId}
+                onCloseTab={handleCloseAuxPane}
+              />
+            </div>
           )}
         </div>
       </aside>
@@ -8350,6 +8424,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               )
                             : null;
                           const focusTarget = extractToolGroupFocusTarget(item, events);
+                          const mcpUiCards = extractMcpUiCardsFromToolRounds(item.rounds);
 
                           return (
                             <div
@@ -8371,6 +8446,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 }
                                 onViewOnMap={() => void handleFocusScenesOnMap(focusTarget)}
                               />
+
+                              {mcpUiCards.length > 0 && (
+                                <div className="flex flex-col gap-2 w-full">
+                                  {mcpUiCards.map((card) => (
+                                    <McpAppFrame
+                                      key={`${card.connectorId}::${card.resourceUri}`}
+                                      connectorId={card.connectorId}
+                                      resourceUri={card.resourceUri}
+                                      title={card.title}
+                                      toolName={card.toolName}
+                                      sessionId={activeSessionId}
+                                      mode="inline"
+                                      onOpenInAuxPane={handleOpenAuxPane}
+                                    />
+                                  ))}
+                                </div>
+                              )}
 
                               {!foldMeta && searchCard && (
                                 <div
@@ -9322,6 +9414,9 @@ interface AdaptivePanelPillNavbarProps {
   taskTitle: string;
   taskLabel: string;
   filesLabel: string;
+  auxTabs?: readonly McpAuxPaneDescriptor[];
+  onCloseAuxTab?: (tabId: AuxPanelTabId) => void;
+  closeAuxTabLabel?: string;
 }
 
 function AdaptivePanelPillNavbar({
@@ -9332,68 +9427,87 @@ function AdaptivePanelPillNavbar({
   taskTitle,
   taskLabel,
   filesLabel,
+  auxTabs = [],
+  onCloseAuxTab,
+  closeAuxTabLabel = "Close",
 }: AdaptivePanelPillNavbarProps) {
   const [hoveredTab, setHoveredTab] = useState<PanelTab | null>(null);
   const [focusedTab, setFocusedTab] = useState<PanelTab | null>(null);
   const navRef = useRef<HTMLDivElement | null>(null);
-  const tabRefs = useRef<Record<PanelTab, HTMLButtonElement | null>>({
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({
     map: null,
     results: null,
     task: null,
     files: null,
   });
-  const labelRefs = useRef<Record<PanelTab, HTMLSpanElement | null>>({
+  const labelRefs = useRef<Record<string, HTMLSpanElement | null>>({
     map: null,
     results: null,
     task: null,
     files: null,
   });
 
-  const [labelWidths, setLabelWidths] = useState<Record<PanelTab, number>>({
+  const [labelWidths, setLabelWidths] = useState<Record<string, number>>({
     map: 28,
     results: 64,
     task: 76,
     files: 36,
   });
 
-  const items = useMemo(
-    () =>
-      [
-        {
-          key: "map" as const,
-          icon: MapIcon,
-          label: mapLabel,
-          title: mapLabel,
-          ariaLabel: mapLabel,
-        },
-        {
-          key: "results" as const,
-          icon: List,
-          label: resultsLabel,
-          title: resultsLabel,
-          ariaLabel: resultsLabel,
-        },
-        {
-          key: "task" as const,
-          icon: ClipboardList,
-          label: taskLabel,
-          title: taskTitle,
-          ariaLabel: taskLabel,
-        },
-        {
-          key: "files" as const,
-          icon: FolderOpen,
-          label: filesLabel,
-          title: filesLabel,
-          ariaLabel: filesLabel,
-        },
-      ] as const,
-    [mapLabel, resultsLabel, taskTitle, taskLabel, filesLabel]
-  );
+  const items = useMemo(() => {
+    const base: Array<{
+      key: PanelTab;
+      icon: typeof MapIcon;
+      label: string;
+      title: string;
+      ariaLabel: string;
+      auxId?: AuxPanelTabId;
+    }> = [
+      {
+        key: "map",
+        icon: MapIcon,
+        label: mapLabel,
+        title: mapLabel,
+        ariaLabel: mapLabel,
+      },
+      {
+        key: "results",
+        icon: List,
+        label: resultsLabel,
+        title: resultsLabel,
+        ariaLabel: resultsLabel,
+      },
+      {
+        key: "task",
+        icon: ClipboardList,
+        label: taskLabel,
+        title: taskTitle,
+        ariaLabel: taskLabel,
+      },
+      {
+        key: "files",
+        icon: FolderOpen,
+        label: filesLabel,
+        title: filesLabel,
+        ariaLabel: filesLabel,
+      },
+    ];
+    for (const aux of auxTabs) {
+      base.push({
+        key: aux.id,
+        icon: Blocks,
+        label: aux.title,
+        title: `${aux.title} (${aux.connectorId})`,
+        ariaLabel: aux.title,
+        auxId: aux.id,
+      });
+    }
+    return base;
+  }, [mapLabel, resultsLabel, taskTitle, taskLabel, filesLabel, auxTabs]);
 
   useEffect(() => {
     const measureLabels = () => {
-      const next: Record<PanelTab, number> = {
+      const next: Record<string, number> = {
         map: 28,
         results: 64,
         task: 76,
@@ -9404,17 +9518,17 @@ function AdaptivePanelPillNavbar({
         if (el && el.scrollWidth > 0) {
           next[item.key] = Math.ceil(el.scrollWidth) + 2;
         } else {
-          next[item.key] = Math.max(24, item.label.length * 11 + 4);
+          next[item.key] = Math.min(140, Math.max(24, item.label.length * 10 + (item.auxId ? 20 : 4)));
         }
       }
-      setLabelWidths((prev) =>
-        prev.map === next.map &&
-        prev.results === next.results &&
-        prev.task === next.task &&
-        prev.files === next.files
-          ? prev
-          : next
-      );
+      setLabelWidths((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(next);
+        if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+          return prev;
+        }
+        return next;
+      });
     };
     measureLabels();
     let rafId: number | null = null;
@@ -9436,14 +9550,14 @@ function AdaptivePanelPillNavbar({
     const BTN_CLOSED_W = 34; // 左右 padding 10px*2 + 图标 14px
     const LABEL_GAP = 6;
     let left = NAV_PAD;
-    let width = BTN_CLOSED_W + LABEL_GAP + labelWidths[panelTab];
+    let width = BTN_CLOSED_W + LABEL_GAP + (labelWidths[panelTab] ?? 64);
     for (const item of items) {
       const expanded =
         item.key === panelTab ||
         hoveredTab === item.key ||
         focusedTab === item.key;
       const itemW = expanded
-        ? BTN_CLOSED_W + LABEL_GAP + labelWidths[item.key]
+        ? BTN_CLOSED_W + LABEL_GAP + (labelWidths[item.key] ?? 64)
         : BTN_CLOSED_W;
       if (item.key === panelTab) {
         width = itemW;
@@ -9477,6 +9591,7 @@ function AdaptivePanelPillNavbar({
         const Icon = item.icon;
         const isActive = panelTab === item.key;
         const isExpanded = isActive || hoveredTab === item.key || focusedTab === item.key;
+        const measuredW = labelWidths[item.key] ?? 64;
         return (
           <button
             key={item.key}
@@ -9504,7 +9619,7 @@ function AdaptivePanelPillNavbar({
               data-testid={`agent-panel-tab-label-wrap-${item.key}`}
               style={
                 {
-                  "--sp-pill-label-w": `${labelWidths[item.key]}px`,
+                  "--sp-pill-label-w": `${measuredW}px`,
                 } as React.CSSProperties
               }
               className={cn(
@@ -9516,9 +9631,25 @@ function AdaptivePanelPillNavbar({
                 ref={(el) => {
                   labelRefs.current[item.key] = el;
                 }}
-                className="sp-adaptive-pill-label whitespace-nowrap"
+                className="sp-adaptive-pill-label inline-flex items-center gap-1 whitespace-nowrap"
               >
-                {item.label}
+                <span className="max-w-[108px] truncate">{item.label}</span>
+                {item.auxId && onCloseAuxTab && (
+                  <span
+                    role="button"
+                    tabIndex={-1}
+                    data-testid={`agent-panel-tab-close-${item.auxId}`}
+                    aria-label={closeAuxTabLabel}
+                    title={closeAuxTabLabel}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onCloseAuxTab(item.auxId!);
+                    }}
+                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/15"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </span>
+                )}
               </span>
             </span>
           </button>
