@@ -38,8 +38,11 @@ pub fn normalize_doi(raw: &str) -> String {
             }
         }
     }
-    let stripped = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("doi:") {
-        &trimmed[4..]
+    let stripped = if trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("doi:"))
+    {
+        trimmed.get(4..).unwrap_or("")
     } else {
         trimmed
     };
@@ -152,6 +155,20 @@ fn extract_figshare_url_article_id(segments: &[&str]) -> Option<String> {
         .any(|seg| *seg == "files" || *seg == "collections")
     {
         return None;
+    }
+    if pos > 0 && segments[pos - 1] == "v2" {
+        return match tail {
+            [id] => extract_exact_digits(id),
+            [id, "versions", ver] => {
+                extract_exact_digits(ver)?;
+                extract_exact_digits(id)
+            }
+            _ => None,
+        };
+    }
+    if let [id, "versions", ver] = tail {
+        extract_exact_digits(ver)?;
+        return extract_exact_digits(id);
     }
     match tail.len() {
         0 => None,
@@ -1307,12 +1324,38 @@ mod tests {
                 article_id: "24681357".to_owned()
             }
         );
+        let api_versioned = mk_url(
+            "https",
+            "api.figshare.com",
+            "/v2/articles/24681357/versions/2",
+        );
+        assert_eq!(
+            resolve_repo_target(&api_versioned, None).expect("figshare api versioned"),
+            ResolvedRepoTarget::Figshare {
+                article_id: "24681357".to_owned()
+            }
+        );
+        let api_invalid_version = mk_url(
+            "https",
+            "api.figshare.com",
+            "/v2/articles/24681357/versions/latest",
+        );
+        assert!(resolve_repo_target(&api_invalid_version, None).is_err());
 
         // Non-article paths (/collections/, /files/) are rejected
         let collection = mk_url("https", "figshare.com", "/collections/my_collection/987654");
         assert!(resolve_repo_target(&collection, None).is_err());
         let file_dl = mk_url("https", "ndownloader.figshare.com", "/files/555111");
         assert!(resolve_repo_target(&file_dl, None).is_err());
+
+        // Multi-byte UTF-8 / CJK inputs never panic on char boundaries and return clean errors
+        for non_ascii in ["开放科学", "哨兵1号", "aäö", "开放科学数据集"] {
+            assert_eq!(normalize_doi(non_ascii), non_ascii.to_ascii_lowercase());
+            assert!(matches!(
+                resolve_repo_target(non_ascii, None),
+                Err(OpenScienceError::UnsupportedRepository(_))
+            ));
+        }
 
         // DOI normalization edge cases
         assert_eq!(
