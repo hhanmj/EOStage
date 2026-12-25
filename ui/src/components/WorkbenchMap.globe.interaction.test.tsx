@@ -3410,6 +3410,8 @@ test("InSAR reference star and queried pixel render with distinct point styles a
     ["in", ["get", "kind"], ["literal", ["insar_reference"]]],
   ]);
   assert.equal(labelLayer.paint["text-color"], "#d97706");
+});
+
 test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTemplate changes on the same layer id", async () => {
   const globe = fakeRuntime(true);
   resetGeeLayerStoreForTest();

@@ -1723,7 +1723,7 @@ fn read_back_f32_tiff(bytes: &[u8]) -> (Vec<u16>, Vec<f32>) {
             off + bc,
             bytes.len()
         );
-        for chunk in bytes[off..off + bc].chunks_exact(4) {
+        for chunk in bytes[off..off + bc].as_chunks::<4>().0 {
             out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
     }

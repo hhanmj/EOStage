@@ -97,6 +97,8 @@ export interface AgentModelPickerProps {
   preferVision?: boolean;
   /** When true, never overwrite GLOBAL_MODEL_SESSION_KEY (__global__) on selection changes. */
   isolateGlobal?: boolean;
+  /** Optional width constraint override for the trigger wrapper. */
+  maxWidthClassName?: string;
 }
 
 export function AgentModelPicker({
@@ -109,6 +111,7 @@ export function AgentModelPicker({
   onChange,
   preferVision = false,
   isolateGlobal = false,
+  maxWidthClassName,
 }: AgentModelPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -1199,9 +1202,10 @@ export function AgentModelPicker({
       ref={containerRef}
       className={cn(
         "relative min-w-0 shrink",
-        compact
-          ? "max-w-[210px]"
-          : "max-w-[130px] @min-[480px]:max-w-[180px] @min-[680px]:max-w-[220px]"
+        maxWidthClassName ??
+          (compact
+            ? "max-w-[104px] @min-[620px]:max-w-[132px] @min-[760px]:max-w-[168px]"
+            : "max-w-[130px] @min-[480px]:max-w-[180px] @min-[680px]:max-w-[220px]")
       )}
     >
       <button

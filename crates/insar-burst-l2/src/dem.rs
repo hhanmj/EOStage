@@ -1387,14 +1387,23 @@ fn read_u64_tag<R: Read + Seek>(
     let bytes = read_tag_raw_bytes(r, entry, order)?;
     let out = match entry.field_type {
         3 => bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| read_u16(c, order) as u64)
             .collect(),
         4 => bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| read_u32(c, order) as u64)
             .collect(),
-        16 | 18 => bytes.chunks_exact(8).map(|c| read_u64(c, order)).collect(),
+        16 | 18 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| read_u64(c, order))
+            .collect(),
         other => {
             return Err(BurstL2Error::DemDecode(format!(
                 "expected integer type for tag {tag}, got {other}"
@@ -1416,10 +1425,17 @@ fn read_f64_tag<R: Read + Seek>(
     let bytes = read_tag_raw_bytes(r, entry, order)?;
     let out = match entry.field_type {
         11 => bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| read_f32(c, order) as f64)
             .collect(),
-        12 => bytes.chunks_exact(8).map(|c| read_f64(c, order)).collect(),
+        12 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| read_f64(c, order))
+            .collect(),
         other => {
             return Err(BurstL2Error::DemDecode(format!(
                 "expected floating-point type for tag {tag}, got {other}"

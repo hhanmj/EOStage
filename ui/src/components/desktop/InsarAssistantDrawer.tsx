@@ -1773,6 +1773,7 @@ export function InsarAssistantDrawer({
                 ready={channelReadiness.ready}
                 compact
                 isolateGlobal
+                maxWidthClassName="max-w-[210px]"
                 onChange={handleModelChange}
                 onGoSettings={onOpenModelSettings}
               />

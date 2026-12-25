@@ -1600,11 +1600,7 @@ fn solve_region_ssp(
         }
     }
 
-    if balanced_ground && ground_supply != 0 {
-        return false;
-    }
-
-    true
+    !(balanced_ground && ground_supply != 0)
 }
 
 /// Coarsens remaining residual supply onto an `m x m` macro dual grid, solves

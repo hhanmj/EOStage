@@ -2128,7 +2128,6 @@ export function WorkbenchGlobeMap({
     if (hasPendingFocus && focusBoundsRequest) {
       lastFocusSeqRef.current = focusToken;
       if (validBbox(fitBbox)) lastFitSigRef.current = bboxSignature(fitBbox);
-      if (!resizeSuspended) map.resize?.();
       applyCameraFocus(map, focusBoundsRequest.bbox);
       return;
     }
@@ -2136,7 +2135,7 @@ export function WorkbenchGlobeMap({
       lastFitSigRef.current = fitSig;
       applyCameraFocus(map, fitBbox);
     }
-  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, resizeSuspended, styleVersion, resizeFocusTick, applyCameraFocus]);
+  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, resizeFocusTick, applyCameraFocus]);
 
   return (
     <SharedMapLibreView

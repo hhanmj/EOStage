@@ -74,7 +74,7 @@ pub fn read_cint16_burst_tiff(
     let mut data = Vec::with_capacity(height * width);
     let mut rows_read = 0usize;
     while reader.read_next_row(&mut row_buf)? {
-        for chunk in row_buf.chunks_exact(4) {
+        for chunk in row_buf.as_chunks::<4>().0 {
             let re = i16::from_le_bytes([chunk[0], chunk[1]]);
             let im = i16::from_le_bytes([chunk[2], chunk[3]]);
             data.push([re, im]);

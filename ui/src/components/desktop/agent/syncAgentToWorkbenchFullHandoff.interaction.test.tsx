@@ -300,6 +300,7 @@ function createFakeGlobeRuntime() {
       layers.set(layer.id, { ...layer, paint: { ...(layer.paint ?? {}) }, layout: { ...(layer.layout ?? {}) } });
     },
     removeLayer: (id: string) => layers.delete(id),
+    moveLayer() {},
     setPaintProperty(layerId: string, prop: string, value: unknown) {
       paintHistory.push({ layerId, prop, value });
       const l = layers.get(layerId);
