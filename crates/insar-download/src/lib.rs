@@ -60,6 +60,7 @@ mod nisar_planning_v2;
 pub mod nisar_rslc_concat;
 mod nisar_science_root;
 mod nisar_ssar_hdf5_validation;
+pub mod presigned_cache;
 mod redirect_policy;
 mod resolved_part_checkpoint;
 // Task 2 intentionally stops before the production execution route consumes this layer.
@@ -257,9 +258,12 @@ pub use execution_policy_registry::{
 };
 pub use file_core::{
     finalize_part, inspect_destination, inspect_destination_verified, inspect_resolved_destination,
-    open_part_for_transfer, part_completed_bytes, part_path, plan_download_target,
-    plan_sar_catalog_target, read_exact_at, DownloadFileError, FilePreparation,
-    PartVerificationContext, ResolvedPartContext,
+    open_part_for_transfer, open_part_preallocated_for_segmented,
+    open_part_preallocated_for_segmented_with_caps, part_completed_bytes, part_path,
+    plan_download_target, plan_sar_catalog_target, probe_volume_capabilities, read_exact_at,
+    required_ssd_staging_bytes, DiskStagingMode, DownloadFileError, FilePreparation,
+    FilesystemKind, PartVerificationContext, ResolvedPartContext, VolumeCapabilities,
+    EXFAT_STAGING_HEADROOM_FLOOR_BYTES,
 };
 // The canonical read-only structural probe (local-reuse D3), reused by the
 // application-service download precheck so integrity has one source of truth.
@@ -359,6 +363,12 @@ pub use nisar_subset_writer::{
     NisarSubsetVerifiedSelectedScienceV2, NisarSubsetWriteError, NisarSubsetWriteResultV1,
     OfflineNisarSubsetWriter,
 };
+pub use presigned_cache::{
+    is_third_party_object_storage_host, parse_presigned_url_expiry,
+    should_strip_credentials_on_redirect, CachedPresignedUrl, PresignedCacheKey, PresignedUrlCache,
+    ResignResolveResult, ResignWaveOutcome, CONSERVATIVE_DEFAULT_TTL, EARLY_EXPIRY_MARGIN,
+    MAX_PRESIGNED_TTL,
+};
 #[cfg(feature = "nisar-subset-live-acceptance")]
 #[doc(hidden)]
 pub use production_worker::NisarSubsetV2BodyInterruptionHook;
@@ -408,7 +418,9 @@ pub use transfer_engine_prefs::{
     MAX_DOWNLOAD_SPEED_KIB_S_LIMIT, TRANSFER_ENGINE_PREFS_FILENAME,
 };
 pub use transfer_tuning::{
-    global_bandwidth_limiter, global_host_concurrency_tracker, AcquireOutcome, BandwidthLimiter,
-    HostConcurrencyTracker, RelativeSpeedConfig, DEFAULT_MIN_SPLIT_CHUNK_BYTES,
+    full_jitter_exponential_backoff, global_bandwidth_limiter, global_host_concurrency_tracker,
+    parse_retry_after_or_reset_headers, AcquireOutcome, BandwidthLimiter, CooldownWaitOutcome,
+    DomainConcurrencyConfig, DomainConnectionPermit, DomainProfile, HostConcurrencyTracker,
+    PermitWaitOutcome, RelativeSpeedConfig, DEFAULT_MIN_SPLIT_CHUNK_BYTES,
     DEFAULT_RESUME_OVERLAP_BYTES,
 };

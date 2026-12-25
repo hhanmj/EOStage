@@ -1000,6 +1000,61 @@ impl ResolvedAsset {
         }
     }
 
+    /// Computes a non-plaintext SHA-256 fingerprint over host policy, authorization,
+    /// custom headers, and cookies so presigned URL cache scopes never collide across
+    /// distinct accounts, tokens, or cookie sessions.
+    pub(crate) fn credential_fingerprint_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        let feed_len_str = |h: &mut Sha256, tag: &[u8], s: &str| {
+            h.update(tag);
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        };
+        let policy_tag = format!("{:?}", self.host_policy);
+        feed_len_str(&mut hasher, b"P", &policy_tag);
+        match self.authorization.as_ref() {
+            None => {
+                hasher.update(b"A0");
+            }
+            Some(ResolvedAuthorization::Bearer(token)) => {
+                feed_len_str(&mut hasher, b"A1", token.expose());
+            }
+            Some(ResolvedAuthorization::Basic { username, password }) => {
+                feed_len_str(&mut hasher, b"A2U", username.expose());
+                feed_len_str(&mut hasher, b"A2P", password.expose());
+            }
+        }
+        let mut headers: Vec<(String, &str)> = self
+            .headers
+            .iter()
+            .map(|h| (h.name.to_ascii_lowercase(), h.value.expose()))
+            .collect();
+        headers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for (name, val) in headers {
+            feed_len_str(&mut hasher, b"HN", &name);
+            feed_len_str(&mut hasher, b"HV", val);
+        }
+        let mut cookies: Vec<(&str, &str)> = self
+            .cookies
+            .iter()
+            .map(|c| (c.name.as_str(), c.value.expose()))
+            .collect();
+        cookies.sort_unstable();
+        for (name, val) in cookies {
+            feed_len_str(&mut hasher, b"CN", name);
+            feed_len_str(&mut hasher, b"CV", val);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+
     pub(crate) fn requires_earthdata_session(&self) -> bool {
         let production_host = self.host_policy == Some(ResolvedHostPolicy::EarthdataAsfV1);
         #[cfg(test)]
@@ -1562,5 +1617,44 @@ mod tests {
                 "unsafe loopback fixture URL was approved: {href}"
             );
         }
+    }
+
+    #[test]
+    fn resolved_asset_credential_fingerprint_isolates_jwt_and_cookie_sessions() {
+        let url = "https://datapool.asf.alaska.edu/SLC/S1A.zip";
+        let anon = ResolvedAsset::new(url, ResolvedMethod::Get).unwrap();
+        let mut jwt_a = ResolvedAsset::new(url, ResolvedMethod::Get).unwrap();
+        jwt_a
+            .set_bearer_authorization_for_test("jwt-token-account-a")
+            .unwrap();
+        let mut jwt_b = ResolvedAsset::new(url, ResolvedMethod::Get).unwrap();
+        jwt_b
+            .set_bearer_authorization_for_test("jwt-token-account-b")
+            .unwrap();
+        assert_ne!(
+            jwt_a.credential_fingerprint_sha256(),
+            jwt_b.credential_fingerprint_sha256()
+        );
+        assert_ne!(
+            jwt_a.credential_fingerprint_sha256(),
+            anon.credential_fingerprint_sha256()
+        );
+
+        let mut cookie_a = ResolvedAsset::new(url, ResolvedMethod::Get).unwrap();
+        cookie_a.insert_cookie("asf-urs", "session-a").unwrap();
+        let mut cookie_b = ResolvedAsset::new(url, ResolvedMethod::Get).unwrap();
+        cookie_b.insert_cookie("asf-urs", "session-b").unwrap();
+        assert_ne!(
+            cookie_a.credential_fingerprint_sha256(),
+            cookie_b.credential_fingerprint_sha256()
+        );
+        assert_ne!(
+            cookie_a.credential_fingerprint_sha256(),
+            anon.credential_fingerprint_sha256()
+        );
+        assert_eq!(cookie_a.credential_fingerprint_sha256().len(), 64);
+        assert!(!cookie_a
+            .credential_fingerprint_sha256()
+            .contains("session-a"));
     }
 }

@@ -119,6 +119,10 @@ impl TransferEnginePrefs {
             // ISRO Bhoonidhi APISIX enforces 2 requests/minute per IP on `/download`;
             // keep full-file downloads single-stream so segments do not burn the quota.
             base.min(1)
+        } else if lower.contains("cdse") || lower.contains("copernicus") {
+            // Copernicus CDSE enforces a 4-connection account limit; keep per-file
+            // segmentation capped at 2 so concurrent tasks do not breach the ceiling.
+            base.min(2)
         } else {
             base
         }
