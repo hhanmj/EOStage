@@ -343,6 +343,12 @@ fn validate_cropped_input(
             inp.subswath
         )));
     }
+    if inp.local_width == 0 || inp.local_height == 0 {
+        return Err(BurstL2Error::InvalidRequest(format!(
+            "subswath '{}' crop window has zero extent ({}x{})",
+            inp.subswath, inp.local_height, inp.local_width
+        )));
+    }
     let row_end = inp
         .row_offset
         .checked_add(inp.local_height)
@@ -422,6 +428,9 @@ fn validate_cropped_input(
 fn compute_horizontal_interior_distance_cropped(inp: &GeocodedSubswathInput<'_>) -> Vec<u32> {
     let lw = inp.local_width;
     let lh = inp.local_height;
+    if lw == 0 || lh == 0 {
+        return Vec::new();
+    }
     let open = (inp.grid.width.max(inp.grid.height) as u32).saturating_add(16);
     let touches_left_border = inp.col_offset == 0;
     let touches_right_border = inp.col_offset + lw == inp.grid.width;
@@ -838,16 +847,19 @@ pub fn merge_geocoded_subswath_inputs(
     }
 
     // Transform helper: restores wrapped-phase congruence, applies strict integer-cycle shift,
-    // and re-references ONCE to the anchor's reference wrapped phase.
-    let align_unw = |sw_idx: usize, raw_u: f32| -> f32 {
+    // and re-references ONCE to the anchor's reference wrapped phase ONLY for primary-component
+    // pixels (`conn_comp == 1`). Secondary components (`conn_comp >= 2`) keep their own local
+    // reference frame untouched.
+    let align_unw = |sw_idx: usize, raw_u: f32, raw_cc: Option<u8>| -> f32 {
         if !raw_u.is_finite() {
             return f32::NAN;
         }
+        let is_primary = raw_cc.is_none_or(|c| c == 1);
         let ref_w = ordered[sw_idx].1.reference_wrapped_phase_rad;
-        if aligned_ok[sw_idx] {
+        if aligned_ok[sw_idx] && is_primary {
             (((raw_u as f64) + ref_w - shifts_rad[sw_idx]) - anchor_ref_wrap) as f32
         } else {
-            // Unaligned low-overlap subswath stays in its own independent frame (cc >= 2).
+            // Unaligned low-overlap subswath or secondary component stays in its own frame.
             raw_u
         }
     };
@@ -896,7 +908,8 @@ pub fn merge_geocoded_subswath_inputs(
                 if nv == 1 {
                     let (i, lp) = valid_entries[0];
                     let inp = ordered[i].1;
-                    let u_val = align_unw(i, inp.unwrapped_phase[lp]);
+                    let raw_cc = inp.conn_comp.map(|arr| arr[lp]);
+                    let u_val = align_unw(i, inp.unwrapped_phase[lp], raw_cc);
                     unw[gc] = u_val;
                     los[gc] = if u_val.is_finite() {
                         phase_to_los_mm(u_val as f64, wavelength_m) as f32
@@ -960,8 +973,9 @@ pub fn merge_geocoded_subswath_inputs(
                 let prim_a = aligned_ok[ia] && is_primary_cc(pa.conn_comp, la);
                 let prim_b = aligned_ok[ib] && is_primary_cc(pb.conn_comp, lb);
 
-                // Forbid linear feathering of unwrapped phase whenever either side is unaligned.
-                let effective_blend = if aligned_ok[ia] && aligned_ok[ib] {
+                // Forbid linear feathering of unwrapped phase whenever either side is unaligned
+                // OR either pixel belongs to a secondary connected component (conn_comp != 1).
+                let effective_blend = if aligned_ok[ia] && aligned_ok[ib] && prim_a && prim_b {
                     cfg.blend_mode
                 } else {
                     SeamBlendMode::MidlineHardCut
@@ -976,8 +990,8 @@ pub fn merge_geocoded_subswath_inputs(
                     effective_blend,
                 );
 
-                let ua = align_unw(ia, pa.unwrapped_phase[la]);
-                let ub = align_unw(ib, pb.unwrapped_phase[lb]);
+                let ua = align_unw(ia, pa.unwrapped_phase[la], pa.conn_comp.map(|arr| arr[la]));
+                let ub = align_unw(ib, pb.unwrapped_phase[lb], pb.conn_comp.map(|arr| arr[lb]));
                 let u_merged = blend_scalar(ua, ub, wa, wb);
                 unw[gc] = u_merged;
                 los[gc] = if u_merged.is_finite() {
@@ -1657,11 +1671,38 @@ pub fn run_multi_subswath_dinsar(
     } else {
         0.0
     };
-    let re_wrapped_rmse_rad = if rewrap_wtotal > 0.0 {
+    let pre_geocode_weighted_rmse = if rewrap_wtotal > 0.0 {
         (rewrap_sq_wsum / rewrap_wtotal).sqrt()
     } else {
         0.0
     };
+    let mut post_sq_sum = 0.0f64;
+    let mut post_n = 0u64;
+    for idx in 0..total_px {
+        let is_prim = merged_geo
+            .conn_comp
+            .as_deref()
+            .is_none_or(|cc| cc[idx] == 1);
+        if !is_prim {
+            continue;
+        }
+        let u = merged_geo.unwrapped_phase[idx];
+        let w = merged_geo.wrapped_phase[idx];
+        if u.is_finite() && w.is_finite() {
+            let mut d = (((u as f64) + rep_ref_wrapped_rad) - (w as f64)).rem_euclid(TWO_PI);
+            if d > PI {
+                d -= TWO_PI;
+            }
+            post_sq_sum += d * d;
+            post_n += 1;
+        }
+    }
+    let post_merge_primary_rmse = if post_n > 0 {
+        (post_sq_sum / (post_n as f64)).sqrt()
+    } else {
+        0.0
+    };
+    let re_wrapped_rmse_rad = pre_geocode_weighted_rmse.max(post_merge_primary_rmse);
 
     // Stage outputs atomically.
     emit(

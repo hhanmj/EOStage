@@ -125,8 +125,17 @@ function localizeAssetDisplay(
           parent,
         );
       const pairMatch = /^(\d{8})_(\d{8})_(IW[123]|EW[1-5])(?:_.*)?$/i.exec(parent);
-      const compactParent = multiSwMatch
-        ? `${multiSwMatch[1]}→${multiSwMatch[2]} · ${multiSwMatch[3].toUpperCase().replace(/_/g, "+")}`
+      const compactMultiSw = multiSwMatch
+        ? (() => {
+            const parts = multiSwMatch[3].toUpperCase().split("_");
+            if (parts.length === 3 && parts[0] === "IW1" && parts[1] === "IW2" && parts[2] === "IW3") {
+              return "IW1/2/3";
+            }
+            return parts.join("+");
+          })()
+        : null;
+      const compactParent = multiSwMatch && compactMultiSw
+        ? `${multiSwMatch[1]}→${multiSwMatch[2]} · ${compactMultiSw}`
         : pairMatch
           ? `${pairMatch[1]}→${pairMatch[2]} · ${pairMatch[3].toUpperCase()}`
           : parent;

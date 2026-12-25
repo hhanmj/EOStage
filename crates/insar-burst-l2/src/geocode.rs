@@ -808,6 +808,34 @@ pub fn geocode_to_wgs84_cropped(
     target_grid: &TargetGrid,
     export_mintpy_geometry: bool,
 ) -> Result<CroppedGeocodedProduct, BurstL2Error> {
+    geocode_to_wgs84_cropped_congruent(
+        meta,
+        orbit,
+        dem,
+        shared_subgrid,
+        layers,
+        conn_comp_radar,
+        target_grid,
+        export_mintpy_geometry,
+        None,
+    )
+}
+
+/// Cropped backward WGS84 geocoding that preserves exact `mod 2*pi` congruence between
+/// `unwrapped_phase` and `wrapped_phase` whenever `reference_wrapped_phase_rad` is supplied
+/// and all 4 bilinear neighbors belong to the finite primary connected component (`conn_comp == 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn geocode_to_wgs84_cropped_congruent(
+    meta: &BurstPhysicsMeta,
+    orbit: &OrbitInterpolator,
+    dem: Option<&GeoTiffDem>,
+    shared_subgrid: Option<&DemSubgrid>,
+    layers: &RadarLayers<'_>,
+    conn_comp_radar: Option<&[u32]>,
+    target_grid: &TargetGrid,
+    export_mintpy_geometry: bool,
+    reference_wrapped_phase_rad: Option<f64>,
+) -> Result<CroppedGeocodedProduct, BurstL2Error> {
     target_grid.validate()?;
     let expected = layers
         .width
@@ -987,22 +1015,34 @@ pub fn geocode_to_wgs84_cropped(
                 }
                 let l_ml = (line_full + 0.5) / ml_az - 0.5;
                 let s_ml = (sample_full + 0.5) / ml_rg - 0.5;
-                let w_val = sample_phase_unit_bilinear(
-                    layers.wrapped_phase,
-                    layers.width,
-                    layers.height,
-                    l_ml,
-                    s_ml,
-                );
-                let c_val = sample_scalar_bilinear(
-                    layers.coherence,
-                    layers.width,
-                    layers.height,
-                    l_ml,
-                    s_ml,
-                );
                 let u_val = sample_scalar_bilinear(
                     layers.unwrapped_phase,
+                    layers.width,
+                    layers.height,
+                    l_ml,
+                    s_ml,
+                );
+                let w_val = match reference_wrapped_phase_rad {
+                    Some(ref_w) if ref_w.is_finite() => sample_phase_congruent_bilinear(
+                        layers.wrapped_phase,
+                        layers.unwrapped_phase,
+                        conn_comp_radar,
+                        layers.width,
+                        layers.height,
+                        l_ml,
+                        s_ml,
+                        ref_w,
+                    ),
+                    _ => sample_phase_unit_bilinear(
+                        layers.wrapped_phase,
+                        layers.width,
+                        layers.height,
+                        l_ml,
+                        s_ml,
+                    ),
+                };
+                let c_val = sample_scalar_bilinear(
+                    layers.coherence,
                     layers.width,
                     layers.height,
                     l_ml,
@@ -1524,6 +1564,79 @@ pub fn sample_scalar_bilinear(
     } else {
         f32::NAN
     }
+}
+
+/// Wraps any finite angle in radians into `(-pi, pi]`.
+#[inline]
+fn wrap_to_pi(rad: f64) -> f64 {
+    let w =
+        (rad + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+    if w <= -std::f64::consts::PI {
+        std::f64::consts::PI
+    } else {
+        w
+    }
+}
+
+/// Bilinearly interpolates wrapped phase with exact `mod 2*pi` congruence to
+/// `unwrapped_phase` when all 4 contributing neighbors have finite unwrapped phase
+/// and belong to the primary connected component (`conn_comp == 1`). Falls back to
+/// complex unit-vector interpolation when unwrap is NaN or crosses a component boundary.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_phase_congruent_bilinear(
+    wrapped: &[f32],
+    unwrapped: &[f32],
+    conn_comp_radar: Option<&[u32]>,
+    width: usize,
+    height: usize,
+    row: f64,
+    col: f64,
+    reference_wrapped_phase_rad: f64,
+) -> f32 {
+    if width == 0
+        || height == 0
+        || !row.is_finite()
+        || !col.is_finite()
+        || !reference_wrapped_phase_rad.is_finite()
+        || row < -0.5
+        || col < -0.5
+        || row > (height as f64) - 0.5
+        || col > (width as f64) - 0.5
+    {
+        return f32::NAN;
+    }
+    let r_clamped = row.clamp(0.0, (height - 1) as f64);
+    let c_clamped = col.clamp(0.0, (width - 1) as f64);
+    let r0 = r_clamped.floor() as usize;
+    let c0 = c_clamped.floor() as usize;
+    let r1 = (r0 + 1).min(height - 1);
+    let c1 = (c0 + 1).min(width - 1);
+    let fr = r_clamped - (r0 as f64);
+    let fc = c_clamped - (c0 as f64);
+
+    let idxs = [
+        r0 * width + c0,
+        r0 * width + c1,
+        r1 * width + c0,
+        r1 * width + c1,
+    ];
+    let weights = [
+        (1.0 - fr) * (1.0 - fc),
+        (1.0 - fr) * fc,
+        fr * (1.0 - fc),
+        fr * fc,
+    ];
+    let all_primary_unw = idxs
+        .iter()
+        .all(|&idx| unwrapped[idx].is_finite() && conn_comp_radar.is_none_or(|cc| cc[idx] == 1));
+    if all_primary_unw {
+        let mut interp_unw = 0.0f64;
+        for (&idx, &w) in idxs.iter().zip(weights.iter()) {
+            interp_unw += (unwrapped[idx] as f64) * w;
+        }
+        return wrap_to_pi(interp_unw + reference_wrapped_phase_rad) as f32;
+    }
+    sample_phase_unit_bilinear(wrapped, width, height, row, col)
 }
 
 /// Complex unit-vector bilinear interpolation for cyclic wrapped phase (`[-pi, +pi]`),

@@ -585,8 +585,25 @@ export function InsarStandardWorkbenchView({
   }, [canCallProjectApi]);
 
   const handleUpdateLocalBurstInputs = useCallback(
-    async (inputs: LocalBurstPairInputs) => {
-      if (!canCallProjectApi || !inspection) return;
+    async (inputs: LocalBurstPairInputs): Promise<boolean> => {
+      if (!canCallProjectApi || !inspection) return false;
+      const groups = inputs.subswath_groups ?? [];
+      if (
+        groups.length === 1 ||
+        groups.some(
+          (g) =>
+            g.pairs.length === 0 ||
+            g.pairs.some(
+              (p) =>
+                !p.master_tiff.trim() ||
+                !p.master_xml.trim() ||
+                !p.secondary_tiff.trim() ||
+                !p.secondary_xml.trim(),
+            ),
+        )
+      ) {
+        return false;
+      }
       const targetProjectId = inspection.manifest.project_id;
       try {
         const next = await updateInsarProjectRecipe({
@@ -596,11 +613,13 @@ export function InsarStandardWorkbenchView({
         if (activeProjectIdRef.current === targetProjectId) {
           applyInspection(next);
         }
+        return true;
       } catch (err) {
         emitTopToast({
           tone: "danger",
           text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
         });
+        return false;
       }
     },
     [applyInspection, canCallProjectApi, inspection, t],
@@ -1659,7 +1678,7 @@ export function InsarStandardWorkbenchView({
                 : undefined
             }
             localBurstInputs={inspection?.manifest.local_burst_inputs ?? null}
-            onUpdateLocalBurstInputs={(inp) => void handleUpdateLocalBurstInputs(inp)}
+            onUpdateLocalBurstInputs={(inp) => handleUpdateLocalBurstInputs(inp)}
             onPreflightLocalBurst={handlePreflightLocalBurst}
             localBurstPreflightResult={activeBurstPreflightResult}
             localBurstPreflightError={activeBurstPreflightError}

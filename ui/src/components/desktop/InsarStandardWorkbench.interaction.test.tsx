@@ -4008,7 +4008,7 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
               {
                 target_subswath: "IW1",
                 post_align_residual_rad: 0.42,
-                overlap_pixels_high_coh: 320,
+                overlap_pixels_high_coh: 48117,
               },
             ],
           },
@@ -4032,6 +4032,7 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
     assert.ok(view.getByTestId("insar-qc-subswath-summary"));
     assert.match(view.container.textContent ?? "", /IW1\+IW2\+IW3/);
     assert.match(view.container.textContent ?? "", /0\.420 rad/);
+    assert.match(view.container.textContent ?? "", /48,117 px/);
     assert.match(view.container.textContent ?? "", /High subswath seam residual/);
     assert.match(view.container.textContent ?? "", /Insufficient high-coherence overlap pixels/);
     assert.doesNotMatch(view.container.textContent ?? "", /SUBSWATH_SEAM_RESIDUAL_HIGH/);
@@ -4081,4 +4082,262 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
     assert.doesNotMatch(warnBox, /SUBSWATH_SEAM_RESIDUAL_HIGH/);
     assert.doesNotMatch(warnBox, /SUBSWATH_LOW_OVERLAP_COHERENCE/);
   });
+});
+
+test("Round-2: deferred nested picker isolation, failed save keeps dirty draft, invalid groups block DEM save/ESD toggle, and IW1/2/3 subtitle", async () => {
+  setCurrentLocale("en");
+  const { registerTestDesktopShellBridge, clearTestDesktopShellBridge } = await import(
+    "@/lib/desktopShellBridge"
+  );
+  const { InsarAssetExplorer } = await import("./InsarAssetExplorer");
+
+  let resolvePick!: (val: string | null) => void;
+  const pickPromise = new Promise<string | null>((resolve) => {
+    resolvePick = resolve;
+  });
+  const prevTauri = (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+  (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => (cmd === "plugin:dialog|open" ? pickPromise : null),
+  };
+  registerTestDesktopShellBridge({ kind: "tauri" } as Parameters<
+    typeof registerTestDesktopShellBridge
+  >[0]);
+
+  try {
+    const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+    const rslcNode = sop01.nodes.find((n) => n.node_id === "l1_rslc_select")!;
+    const demNode = sop01.nodes.find((n) => n.node_id === "l1_dem_orbit")!;
+    const coregNode = sop01.nodes.find((n) => n.node_id === "l2_local_coreg_ifg")!;
+
+    let saveCalls = 0;
+    const makePair = (p: string) => ({
+      master_tiff: p ? `${p}_m.tiff` : "",
+      master_xml: p ? `${p}_m.xml` : "",
+      secondary_tiff: p ? `${p}_s.tiff` : "",
+      secondary_xml: p ? `${p}_s.xml` : "",
+    });
+    const inputsA = {
+      master_tiff: "/tmp/projA_m.tiff",
+      master_xml: "/tmp/projA_m.xml",
+      secondary_tiff: "/tmp/projA_s.tiff",
+      secondary_xml: "/tmp/projA_s.xml",
+      extra_burst_pairs: [],
+      subswath_groups: [
+        { subswath: "IW1", pairs: [makePair("/tmp/a_iw1"), makePair("/tmp/a_iw1_2")] },
+        { subswath: "IW2", pairs: [makePair("/tmp/a_iw2")] },
+      ],
+      esd_enabled: true,
+    };
+    const inputsB = {
+      master_tiff: "/tmp/projB_m.tiff",
+      master_xml: "/tmp/projB_m.xml",
+      secondary_tiff: "/tmp/projB_s.tiff",
+      secondary_xml: "/tmp/projB_s.xml",
+      extra_burst_pairs: [],
+      subswath_groups: [
+        { subswath: "IW1", pairs: [makePair("/tmp/b_iw1")] },
+        { subswath: "IW2", pairs: [makePair("/tmp/b_iw2")] },
+      ],
+      esd_enabled: true,
+    };
+
+    const view = render(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_A",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          saveCalls += 1;
+          return false; // Simulate failed save
+        },
+        localBurstInputs: inputsA,
+      }),
+    );
+
+    // [Codex R2-4] Open nested file picker on project A, switch to project B mid-flight, then resolve.
+    fireEvent.click(view.getByTestId("insar-subswath-IW1-pair-0-browse-master_tiff"));
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_B",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          saveCalls += 1;
+          return false;
+        },
+        localBurstInputs: inputsB,
+      }),
+    );
+    resolvePick("/tmp/STALE_FROM_PROJECT_A.tiff");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+      (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/b_iw1_m.tiff",
+      "stale picker resolution from project A must not inject into project B",
+    );
+
+    // [Codex R2-11] Failed Save keeps burstDraft dirty across same-project refresh.
+    fireEvent.change(view.getByTestId("insar-subswath-IW1-pair-0-master_tiff"), {
+      target: { value: "/tmp/b_unsaved_edit.tiff" },
+    });
+    fireEvent.click(view.getByTestId("insar-burst-save-inputs-btn"));
+    await waitFor(() => {
+      assert.equal(saveCalls, 1);
+    });
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_B",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => false,
+        localBurstInputs: { ...inputsB, dem_path: "/tmp/refresh.dem" },
+      }),
+    );
+    assert.equal(
+      (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/b_unsaved_edit.tiff",
+      "dirty draft must survive same-project refresh after failed save",
+    );
+
+    // [Carbon m-1] Invalid subswath_groups disables DEM save button and ESD toggle, emitting 0 RPCs.
+    const invalidInputs = {
+      ...inputsA,
+      subswath_groups: [
+        { subswath: "IW1", pairs: [makePair(""), makePair("/tmp/a_iw1_2")] },
+        { subswath: "IW2", pairs: [makePair("/tmp/a_iw2")] },
+      ],
+    };
+    let blockedRpcCalls = 0;
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_C",
+        recipe: sop01,
+        node: demNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          blockedRpcCalls += 1;
+          return true;
+        },
+        localBurstInputs: invalidInputs,
+      }),
+    );
+    const demSaveBtn = view.getByTestId("insar-burst-save-dem-btn") as HTMLButtonElement;
+    assert.equal(demSaveBtn.disabled, true);
+    fireEvent.click(demSaveBtn);
+    assert.equal(blockedRpcCalls, 0);
+
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_C",
+        recipe: sop01,
+        node: coregNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          blockedRpcCalls += 1;
+          return true;
+        },
+        localBurstInputs: invalidInputs,
+      }),
+    );
+    const esdToggle = view.getByTestId("insar-burst-esd-toggle") as HTMLInputElement;
+    assert.equal(esdToggle.disabled, true);
+    fireEvent.click(esdToggle);
+    assert.equal(blockedRpcCalls, 0);
+
+    // [Visual Polish] InsarAssetExplorer renders compact IW1/2/3 for 3-subswath contiguous folder.
+    const ae = render(
+      React.createElement(InsarAssetExplorer, {
+        open: true,
+        onClose: () => undefined,
+        manifest: null,
+        availableRecipes: BUILTIN_RECIPES,
+        availableStacks: [],
+        selectedAssetId: null,
+        onSelectAsset: () => undefined,
+        compareMode: false,
+        onToggleCompareMode: () => undefined,
+        selectedCompareRunIds: [],
+        onToggleCompareRunId: () => undefined,
+        onOpenProjectDir: () => undefined,
+        onCreateProject: async () => undefined,
+        onAdoptProject: async () => undefined,
+        createDialogOpen: false,
+        onSetCreateDialogOpen: () => undefined,
+        assets: {
+          project_root: "/tmp/proj",
+          scanned_at: "2026-12-25T00:00:00Z",
+          total_entries_scanned: 1,
+          truncated: false,
+          buckets: [
+            {
+              bucket_key: "03_ifg_stacks",
+              dir_name: "03_Ifg_Stacks",
+              dir_path: "/tmp/proj/03_Ifg_Stacks",
+              exists_on_disk: true,
+              empty_reason: null,
+              truncated: false,
+              items: [
+                {
+                  asset_id: "asset_ms_1",
+                  bucket: "03_ifg_stacks",
+                  rel_path:
+                    "03_Ifg_Stacks/20250105_20250117_VV_IW1_IW2_IW3_sw3_a1b2c3d4/los_displacement_wgs84.tif",
+                  label:
+                    "20250105_20250117_VV_IW1_IW2_IW3_sw3_a1b2c3d4/los_displacement_wgs84.tif",
+                  kind: "file",
+                  size_bytes: 1024,
+                  modified_at: "2026-12-25T00:00:00Z",
+                  producer_node_id: "l3_dinsar_geocode_qc",
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    await waitFor(() => {
+      assert.match(ae.container.textContent ?? "", /20250105→20250117 · IW1\/2\/3/);
+    });
+  } finally {
+    clearTestDesktopShellBridge();
+    if (prevTauri === undefined) {
+      delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+    } else {
+      (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
 });

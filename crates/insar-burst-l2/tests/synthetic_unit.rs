@@ -4322,3 +4322,218 @@ fn multi_subswath_preflight_rejects_date_mismatch_and_e2e_synthetic_disk_outputs
     assert_eq!(mqc.subswaths, vec!["IW1", "IW2"]);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn merge_zero_width_crop_fails_closed_without_panic() {
+    let grid = TargetGrid {
+        west_deg: 87.0,
+        north_deg: 28.0,
+        width: 24,
+        height: 16,
+        resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+    };
+    let ok_buf = vec![0.0f32; 12 * 16];
+    let ok_coh = vec![0.9f32; 12 * 16];
+    let empty: Vec<f32> = Vec::new();
+    let err = merge_geocoded_subswath_inputs(
+        &[
+            GeocodedSubswathInput {
+                subswath: "IW1",
+                grid,
+                row_offset: 0,
+                col_offset: 0,
+                local_height: 16,
+                local_width: 0,
+                unwrapped_phase: &empty,
+                wrapped_phase: &empty,
+                coherence: &empty,
+                conn_comp: None,
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 0.0,
+                inside_pixel_count: 0,
+                dem_fallback_count: 0,
+            },
+            GeocodedSubswathInput {
+                subswath: "IW2",
+                grid,
+                row_offset: 0,
+                col_offset: 12,
+                local_height: 16,
+                local_width: 12,
+                unwrapped_phase: &ok_buf,
+                wrapped_phase: &ok_buf,
+                coherence: &ok_coh,
+                conn_comp: None,
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 0.0,
+                inside_pixel_count: 192,
+                dem_fallback_count: 0,
+            },
+        ],
+        0.055_465_76,
+        &SubswathMergeConfig::default(),
+    )
+    .err()
+    .expect("zero-width crop must fail closed");
+    assert!(
+        matches!(err, BurstL2Error::InvalidRequest(_)),
+        "expected InvalidRequest, got: {err}"
+    );
+}
+
+#[test]
+fn congruent_bilinear_phase_and_secondary_component_isolation() {
+    // [Codex R2-1] Neighbors 0 and 2 rad at weight 0.25 must yield exact 0.5 rad (mod 2*pi),
+    // NOT unit-vector chord-biased atan2(0.25*sin(2), 0.75 + 0.25*cos(2)) ~= 0.328 rad.
+    let unwrapped = [0.0f32, 2.0, 0.0, 2.0];
+    let wrapped = [0.0f32, 2.0, 0.0, 2.0];
+    let cc = [1u32, 1, 1, 1];
+    let ref_w = 0.75f64;
+    let w_val = insar_burst_l2::sample_phase_congruent_bilinear(
+        &wrapped,
+        &unwrapped,
+        Some(&cc),
+        2,
+        2,
+        0.0,
+        0.25,
+        ref_w,
+    );
+    let expected = 0.5 + ref_w;
+    assert!(
+        ((w_val as f64) - expected).abs() < 1e-5,
+        "expected exact congruent phase {expected}, got {w_val}"
+    );
+
+    // [Codex R2-2] Overlapping secondary components (conn_comp == 2) must keep their own
+    // local reference frame and MUST NOT receive primary shifts or linear feather blending.
+    let w = 24usize;
+    let h = 8usize;
+    let grid = TargetGrid {
+        west_deg: 87.0,
+        north_deg: 28.0,
+        width: w,
+        height: h,
+        resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+    };
+    let n = 16 * h;
+    let mut u1 = vec![0.0f32; n];
+    let mut u2 = vec![0.0f32; n];
+    let wr1 = vec![0.0f32; n];
+    let wr2 = vec![0.0f32; n];
+    let coh = vec![0.95f32; n];
+    let mut cc1 = vec![1u8; n];
+    let mut cc2 = vec![1u8; n];
+    for r in 0..h {
+        for lc in 0..16 {
+            let idx = r * 16 + lc;
+            if r >= 5 {
+                // Distinct local secondary-component values that must never be shifted/feathered.
+                cc1[idx] = 2;
+                cc2[idx] = 2;
+                u1[idx] = 1.25;
+                u2[idx] = -3.75;
+            } else {
+                // Primary component differs by exact +1 cycle (+2*pi).
+                u1[idx] = 0.0;
+                u2[idx] = (2.0 * std::f64::consts::PI) as f32;
+            }
+        }
+    }
+    let (merged, qc) = merge_geocoded_subswath_inputs(
+        &[
+            GeocodedSubswathInput {
+                subswath: "IW1",
+                grid,
+                row_offset: 0,
+                col_offset: 0,
+                local_height: h,
+                local_width: 16,
+                unwrapped_phase: &u1,
+                wrapped_phase: &wr1,
+                coherence: &coh,
+                conn_comp: Some(&cc1),
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 0.4,
+                inside_pixel_count: n as u64,
+                dem_fallback_count: 0,
+            },
+            GeocodedSubswathInput {
+                subswath: "IW2",
+                grid,
+                row_offset: 0,
+                col_offset: 8,
+                local_height: h,
+                local_width: 16,
+                unwrapped_phase: &u2,
+                wrapped_phase: &wr2,
+                coherence: &coh,
+                conn_comp: Some(&cc2),
+                dem_hae_m: None,
+                lv_theta_rad: None,
+                lv_phi_rad: None,
+                reference_wrapped_phase_rad: 1.1,
+                inside_pixel_count: n as u64,
+                dem_fallback_count: 0,
+            },
+        ],
+        0.055_465_76,
+        &SubswathMergeConfig {
+            min_overlap_pixels: 8,
+            blend_mode: SeamBlendMode::CosineFeather { half_width_px: 4 },
+            ..SubswathMergeConfig::default()
+        },
+    )
+    .expect("merge with secondary components");
+    assert!(qc.seams[0].aligned_ok);
+    let m_cc = merged.conn_comp.as_ref().unwrap();
+    for r in 5..h {
+        for gc in 8..16 {
+            let u = merged.unwrapped_phase[r * w + gc];
+            let lbl = m_cc[r * w + gc];
+            assert!(lbl >= 2, "secondary label must stay >= 2, got {lbl}");
+            assert!(
+                (u - 1.25).abs() < 1e-5 || (u - (-3.75)).abs() < 1e-5,
+                "secondary pixel ({r},{gc}) was shifted or feathered to {u}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_burst_interferogram_exports_full_res_dem_denominators() {
+    let (m_meta, s_meta) = make_synthetic_pair_meta(45.0, 0.0, 24, 48);
+    let m_orb = m_meta.build_orbit_interpolator().unwrap();
+    let s_orb = s_meta.build_orbit_interpolator().unwrap();
+    let m_slc = vec![[100i16, 0i16]; 24 * 48];
+    let s_slc = vec![[100i16, 0i16]; 24 * 48];
+    let lut = TwoStageGeometryLut::build(&m_meta, &m_orb, &s_meta, &s_orb, 0.0, 100.0).unwrap();
+    let cfg = insar_burst_l2::IfgKernelConfig {
+        multilook_range: 4,
+        multilook_azimuth: 2,
+        coherence_window_range: 4,
+        coherence_window_azimuth: 2,
+        geometry_mode: insar_burst_l2::GeometryMode::default(),
+        sinc_window: SincWindow::default(),
+        capture_rslc: false,
+        azimuth_offset_correction_px: 0.0,
+    };
+    let ifg = insar_burst_l2::compute_interferogram(
+        &m_slc, &s_slc, &m_meta, &m_orb, &s_meta, &s_orb, &lut, None, cfg,
+    )
+    .expect("compute_interferogram");
+    // Full-res checked count must be strictly larger than multilooked pixel count (12 * 12 = 144).
+    assert!(
+        ifg.dem_checked_pixels > (ifg.width * ifg.height) as u64,
+        "expected full-res dem_checked_pixels ({}) > multilooked ({})",
+        ifg.dem_checked_pixels,
+        ifg.width * ifg.height
+    );
+    assert_eq!(ifg.dem_used_pixels, 0);
+}

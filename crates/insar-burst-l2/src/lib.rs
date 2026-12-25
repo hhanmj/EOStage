@@ -44,11 +44,12 @@ pub use esd::{
 pub use fft2d::{fft_1d_inplace, fft_2d_inplace};
 pub use geocode::{
     compute_los_enu_angles, compute_spacecraft_heading_deg, format_hyp3_compat_stem,
-    geocode_to_wgs84, geocode_to_wgs84_cropped, geocode_to_wgs84_with_geometry,
-    sample_label_nearest, sample_phase_unit_bilinear, sample_scalar_bilinear,
-    validate_hyp3_compat_polarization, write_geocoded_geotiffs, write_mercator_overlay_pngs,
-    write_mintpy_hyp3_compat_pair, CroppedGeocodedProduct, GeocodeConfig, GeocodeQcReport,
-    GeocodedProduct, MintpyPairMetadata, RadarLayers, TargetGrid, DEFAULT_GEOCODE_RESOLUTION_DEG,
+    geocode_to_wgs84, geocode_to_wgs84_cropped, geocode_to_wgs84_cropped_congruent,
+    geocode_to_wgs84_with_geometry, sample_label_nearest, sample_phase_congruent_bilinear,
+    sample_phase_unit_bilinear, sample_scalar_bilinear, validate_hyp3_compat_polarization,
+    write_geocoded_geotiffs, write_mercator_overlay_pngs, write_mintpy_hyp3_compat_pair,
+    CroppedGeocodedProduct, GeocodeConfig, GeocodeQcReport, GeocodedProduct, MintpyPairMetadata,
+    RadarLayers, TargetGrid, DEFAULT_GEOCODE_RESOLUTION_DEG,
     DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG, MAX_GEOCODE_PIXELS,
 };
 pub use geometry::{

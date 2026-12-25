@@ -17,7 +17,7 @@ use crate::esd::{
     EsdConfig, EsdQcReport, ESD_CONVERGENCE_PX,
 };
 use crate::geocode::{
-    geocode_to_wgs84, geocode_to_wgs84_cropped, write_geocoded_geotiffs,
+    geocode_to_wgs84, geocode_to_wgs84_cropped_congruent, write_geocoded_geotiffs,
     write_mercator_overlay_pngs, CroppedGeocodedProduct, GeocodeConfig, RadarLayers,
 };
 use crate::geometry::{compute_baselines, TwoStageGeometryLut};
@@ -1517,7 +1517,7 @@ pub(crate) fn compute_subswath_geocoded(
             BurstL2Error::InvalidRequest("multi-subswath geocode requires target_grid".to_string())
         })?;
         emit("geocode", 0.88, "Geocoding onto union TargetGrid");
-        let cropped = geocode_to_wgs84_cropped(
+        let cropped = geocode_to_wgs84_cropped_congruent(
             &m_meta,
             &m_orbit,
             shared_dem,
@@ -1535,11 +1535,10 @@ pub(crate) fn compute_subswath_geocoded(
             Some(&up.conn_comp),
             &target_grid,
             true,
+            Some(ref_wrap),
         )?;
         let (dem_used_pixels, dem_checked_pixels) = if shared_dem.is_some() {
-            let checked = valid_radar_pixels as u64;
-            let used = ((checked as f64) * ifg.dem_coverage_ratio).round() as u64;
-            (used, checked)
+            (ifg.dem_used_pixels, ifg.dem_checked_pixels)
         } else {
             (0, 0)
         };
@@ -1955,7 +1954,7 @@ pub(crate) fn compute_subswath_geocoded(
         BurstL2Error::InvalidRequest("multi-subswath geocode requires target_grid".to_string())
     })?;
     emit("geocode", 0.88, "Geocoding onto union TargetGrid");
-    let cropped = geocode_to_wgs84_cropped(
+    let cropped = geocode_to_wgs84_cropped_congruent(
         &stitched_meta,
         &stitched_orbit,
         shared_dem,
@@ -1973,6 +1972,7 @@ pub(crate) fn compute_subswath_geocoded(
         Some(&up.conn_comp),
         &target_grid,
         true,
+        Some(ref_wrap),
     )?;
 
     Ok(SubswathGeocodedOutput {

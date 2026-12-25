@@ -28,7 +28,7 @@ use insar_burst_l2::{
     run_multi_subswath_dinsar, run_single_burst_dinsar, BurstIfgRequest, BurstPairPaths, EsdConfig,
     GeocodeConfig, LocalEpochBurstInput, LocalSbasStackRequest, LocalStackNetworkConfig,
     MultiSubswathIfgRequest, SubswathBurstPairInput, SubswathMergeConfig, UnwrapConfig,
-    UnwrapMethod, DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+    UnwrapMethod, DEFAULT_GEOCODE_RESOLUTION_DEG, DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1165,11 +1165,11 @@ pub fn validate_input(tool_id: &str, input: &Value) -> Option<Value> {
                     .as_ref()
                     .and_then(|lbi| lbi.subswath_groups.as_ref())
                     .is_some_and(|g| g.len() >= 2);
-                if a.subswaths.as_deref().is_some_and(|s| s.len() >= 2) && !has_lbi_sw {
+                if a.subswaths.as_deref().is_some_and(|s| !s.is_empty()) && !has_lbi_sw {
                     return Err(err_response(
                         tool_id,
                         "TOOL_ARGS_INVALID",
-                        "provide local_burst_inputs.subswath_groups (2-3 subswaths with burst paths) when passing multi-subswath `subswaths`",
+                        "provide local_burst_inputs.subswath_groups (2-3 subswaths with burst paths) when passing `subswaths`",
                     ));
                 }
                 if let Some(ref rd) = a.root_dir {
@@ -2096,7 +2096,7 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
         },
         None => UnwrapMethod::Mcf,
     };
-    if args.subswath_groups.is_none() && args.subswaths.as_deref().is_some_and(|s| s.len() >= 2) {
+    if args.subswath_groups.is_none() && args.subswaths.as_deref().is_some_and(|s| !s.is_empty()) {
         return err_response(
             tool_id,
             "TOOL_ARGS_INVALID",
@@ -2114,6 +2114,26 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
+    let existing_manifest = inspect_project_readonly(
+        &runtime.project_state,
+        &runtime.ifg_state,
+        data_dir,
+        &InsarProjectInspectRequest {
+            project_id: Some(project_id.clone()),
+            root_dir: None,
+        },
+    )
+    .ok()
+    .map(|i| i.manifest);
+    let override_geo_res = existing_manifest
+        .as_ref()
+        .and_then(|m| m.param_overrides.get("geocode_resolution_deg"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let manifest_esd_enabled = existing_manifest
+        .as_ref()
+        .and_then(|m| m.local_burst_inputs.as_ref())
+        .map(|i| i.esd_enabled);
     let master_tiff = PathBuf::from(args.master_tiff.trim());
     let master_xml = PathBuf::from(args.master_xml.trim());
     let secondary_tiff = PathBuf::from(args.secondary_tiff.trim());
@@ -2170,6 +2190,8 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
                     .collect(),
             })
             .collect();
+        let ms_geo_res = override_geo_res.unwrap_or(DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG);
+        let ms_esd_enabled = manifest_esd_enabled.unwrap_or(true);
         let mut ms_req = MultiSubswathIfgRequest {
             subswaths: sorted_groups
                 .into_iter()
@@ -2195,11 +2217,14 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
             unwrap: unwrap_cfg,
             geocode: GeocodeConfig {
                 enabled: true,
-                resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+                resolution_deg: ms_geo_res,
                 export_mintpy_geometry: true,
                 target_grid: None,
             },
-            esd: EsdConfig::default(),
+            esd: EsdConfig {
+                enabled: ms_esd_enabled,
+                ..EsdConfig::default()
+            },
             merge: SubswathMergeConfig::default(),
             export_mintpy_compat: false,
             mintpy_pair_dir: None,
@@ -2257,10 +2282,10 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
                     unwrap_coherence_threshold: ms_req.unwrap.coherence_threshold,
                     unwrap_min_component_pixels: ms_req.unwrap.min_component_pixels,
                     geocode_enabled: true,
-                    geocode_resolution_deg: DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+                    geocode_resolution_deg: ms_geo_res,
                     extra_burst_pairs: Vec::new(),
-                    subswath_groups: ms_groups_sig,
-                    esd_enabled: true,
+                    subswath_groups: ms_groups_sig.clone(),
+                    esd_enabled: ms_esd_enabled,
                 };
                 if let Err(err) = write_run_signature_atomic(&res.output_dir, &canon_root, &sig) {
                     return err_response(
@@ -2268,6 +2293,33 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
                         &err.code,
                         err.context.unwrap_or(err.message_key),
                     );
+                }
+                if let Some(mut cur_lbi) = existing_manifest.and_then(|m| m.local_burst_inputs) {
+                    cur_lbi.subswath_groups = ms_groups_sig;
+                    cur_lbi.esd_enabled = ms_esd_enabled;
+                    if let Err(err) = update_project_recipe(
+                        &runtime.project_state,
+                        &runtime.ifg_state,
+                        data_dir,
+                        &InsarProjectUpdateRecipeRequest {
+                            project_id: Some(project_id.clone()),
+                            root_dir: None,
+                            active_recipe_id: None,
+                            active_l2_engine: None,
+                            param_overrides: None,
+                            linked_manifest_id: None,
+                            linked_mintpy_workspace_dir: None,
+                            local_burst_inputs: Some(Some(cur_lbi)),
+                            local_sbas_inputs: None,
+                            aoi_summary: None,
+                        },
+                    ) {
+                        return err_response(
+                            tool_id,
+                            &err.code,
+                            err.context.unwrap_or(err.message_key),
+                        );
+                    }
                 }
                 runtime.emit_project_updated(&project_id, "local_dinsar_done", None);
                 runtime.emit_map_overlay_ready(
@@ -2300,6 +2352,30 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
+    let single_geo_res = override_geo_res.unwrap_or(DEFAULT_GEOCODE_RESOLUTION_DEG);
+    let mut req = BurstIfgRequest::new(
+        master_tiff,
+        master_xml,
+        secondary_tiff,
+        secondary_xml,
+        canon_root.join("03_Ifg_Stacks").join(&pair_slug),
+    );
+    req.master_eof = args.master_eof.as_deref().map(|s| PathBuf::from(s.trim()));
+    req.secondary_eof = args
+        .secondary_eof
+        .as_deref()
+        .map(|s| PathBuf::from(s.trim()));
+    req.dem_path = args.dem_path.as_deref().map(|s| PathBuf::from(s.trim()));
+    req.multilook_range = args.multilook_range.unwrap_or(10);
+    req.multilook_azimuth = args.multilook_azimuth.unwrap_or(2);
+    req.write_rslc = true;
+    req.include_preview_legend = false;
+    req.unwrap = unwrap_cfg;
+    req.geocode.resolution_deg = single_geo_res;
+    // Validate strictly read-only BEFORE creating 03_Ifg_Stacks or 02_RSLC_Pool.
+    if let Err(e) = preflight_burst_pair(&req) {
+        return err_response(tool_id, "INSAR_L2_PREFLIGHT_FAILED", e);
+    }
     let _run_guard = match try_claim_dinsar_run(&project_id) {
         Ok(g) => g,
         Err(err) => {
@@ -2320,25 +2396,8 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
-    let mut req = BurstIfgRequest::new(
-        master_tiff,
-        master_xml,
-        secondary_tiff,
-        secondary_xml,
-        out_dir,
-    );
-    req.master_eof = args.master_eof.as_deref().map(|s| PathBuf::from(s.trim()));
-    req.secondary_eof = args
-        .secondary_eof
-        .as_deref()
-        .map(|s| PathBuf::from(s.trim()));
-    req.dem_path = args.dem_path.as_deref().map(|s| PathBuf::from(s.trim()));
-    req.multilook_range = args.multilook_range.unwrap_or(10);
-    req.multilook_azimuth = args.multilook_azimuth.unwrap_or(2);
-    req.write_rslc = true;
+    req.output_dir = out_dir;
     req.rslc_output_dir = Some(rslc_dir);
-    req.include_preview_legend = false;
-    req.unwrap = unwrap_cfg;
     match run_single_burst_dinsar(&req, None) {
         Ok(res) => {
             let sig = LocalBurstRunSignature {
@@ -4185,6 +4244,43 @@ mod tests {
             &rt,
         );
         assert_eq!(res["ok"], false);
+        assert!(!proj_root.join("02_RSLC_Pool").exists());
+        assert!(!proj_root.join("03_Ifg_Stacks").exists());
+
+        // [Codex R2-9] Bare singleton ["IW3"] without subswath_groups must also fail validation.
+        let bare_one = validate_input(
+            "insar_project_create_or_configure",
+            &json!({
+                "project_id": "proj-1",
+                "subswaths": ["IW3"]
+            }),
+        )
+        .expect("bare singleton subswaths without local_burst_inputs.subswath_groups must fail");
+        assert!(bare_one["error"]
+            .as_str()
+            .unwrap()
+            .contains("subswath_groups"));
+
+        // [Codex R2-10] Invalid single-subswath exec_run_local_dinsar creates neither bucket.
+        let res_single = exec_run_local_dinsar(
+            &json!({
+                "project_id": created.project_id,
+                "master_tiff": dummy.to_string_lossy(),
+                "master_xml": dummy_x.to_string_lossy(),
+                "secondary_tiff": dummy.to_string_lossy(),
+                "secondary_xml": dummy_x.to_string_lossy()
+            }),
+            &app_data,
+            &rt,
+        );
+        assert_eq!(res_single["ok"], false);
+        assert!(
+            matches!(
+                res_single["code"].as_str(),
+                Some("INSAR_L2_PREFLIGHT_FAILED" | "INSAR_L2_XML_PARSE_FAILED")
+            ),
+            "unexpected error code: {res_single}"
+        );
         assert!(!proj_root.join("02_RSLC_Pool").exists());
         assert!(!proj_root.join("03_Ifg_Stacks").exists());
         let _ = fs::remove_dir_all(&base);

@@ -30,6 +30,8 @@ pub struct InterferogramProduct {
     pub mean_range_offset_px: f64,
     pub mean_azimuth_offset_px: f64,
     pub dem_coverage_ratio: f64,
+    pub dem_used_pixels: u64,
+    pub dem_checked_pixels: u64,
     pub coreg_lut_max_residual_px: f64,
     /// Optional full-resolution flattened coregistered secondary RSLC (`m_lines * m_samples`).
     pub rslc_flat: Option<Vec<Complex32>>,
@@ -813,6 +815,8 @@ pub fn compute_interferogram(
         mean_range_offset_px,
         mean_azimuth_offset_px,
         dem_coverage_ratio,
+        dem_used_pixels: dem_used,
+        dem_checked_pixels: dem_checked,
         coreg_lut_max_residual_px,
         rslc_flat,
         rslc_amplitude_scale,

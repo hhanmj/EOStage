@@ -602,6 +602,8 @@ pub(crate) fn derive_multi_subswath_slug(
         .map(|g| g.subswath.trim().to_ascii_uppercase())
         .collect();
     let mut hasher = Sha256::new();
+    hasher.update(polarization.trim().to_ascii_uppercase().as_bytes());
+    hasher.update(b"\0");
     for grp in &sorted {
         hasher.update(grp.subswath.trim().to_ascii_uppercase().as_bytes());
         hasher.update(b"\0");
@@ -609,15 +611,14 @@ pub(crate) fn derive_multi_subswath_slug(
             .pairs
             .iter()
             .map(|p| {
-                let mf = Path::new(p.master_tiff.trim())
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let sf = Path::new(p.secondary_tiff.trim())
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                format!("{mf}|{sf}")
+                let norm = |s: &str| s.trim().replace('\\', "/");
+                format!(
+                    "{}|{}|{}|{}",
+                    norm(&p.master_tiff),
+                    norm(&p.master_xml),
+                    norm(&p.secondary_tiff),
+                    norm(&p.secondary_xml),
+                )
             })
             .collect();
         pair_keys.sort();
@@ -1905,6 +1906,77 @@ mod tests {
         assert_eq!(
             slug_vv,
             derive_multi_subswath_slug(&rev, "20250105", "20250117", "VV")
+        );
+
+        // [Codex R2-3] Same basenames in different directories must produce distinct slugs.
+        let dir_a = vec![
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "/dirA/m.tiff".to_owned(),
+                    master_xml: "/dirA/m.xml".to_owned(),
+                    secondary_tiff: "/dirA/s.tiff".to_owned(),
+                    secondary_xml: "/dirA/s.xml".to_owned(),
+                }],
+            },
+            SubswathBurstGroup {
+                subswath: "IW2".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "/dirA/m2.tiff".to_owned(),
+                    master_xml: "/dirA/m2.xml".to_owned(),
+                    secondary_tiff: "/dirA/s2.tiff".to_owned(),
+                    secondary_xml: "/dirA/s2.xml".to_owned(),
+                }],
+            },
+        ];
+        let dir_b = vec![
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "/dirB/m.tiff".to_owned(),
+                    master_xml: "/dirB/m.xml".to_owned(),
+                    secondary_tiff: "/dirB/s.tiff".to_owned(),
+                    secondary_xml: "/dirB/s.xml".to_owned(),
+                }],
+            },
+            SubswathBurstGroup {
+                subswath: "IW2".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "/dirB/m2.tiff".to_owned(),
+                    master_xml: "/dirB/m2.xml".to_owned(),
+                    secondary_tiff: "/dirB/s2.tiff".to_owned(),
+                    secondary_xml: "/dirB/s2.xml".to_owned(),
+                }],
+            },
+        ];
+        assert_ne!(
+            derive_multi_subswath_slug(&dir_a, "20250105", "20250117", "VV"),
+            derive_multi_subswath_slug(&dir_b, "20250105", "20250117", "VV"),
+        );
+        // Backslash vs forward-slash normalization yields identical slug.
+        let dir_a_bs = vec![
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "\\dirA\\m.tiff".to_owned(),
+                    master_xml: "\\dirA\\m.xml".to_owned(),
+                    secondary_tiff: "\\dirA\\s.tiff".to_owned(),
+                    secondary_xml: "\\dirA\\s.xml".to_owned(),
+                }],
+            },
+            SubswathBurstGroup {
+                subswath: "IW2".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "\\dirA\\m2.tiff".to_owned(),
+                    master_xml: "\\dirA\\m2.xml".to_owned(),
+                    secondary_tiff: "\\dirA\\s2.tiff".to_owned(),
+                    secondary_xml: "\\dirA\\s2.xml".to_owned(),
+                }],
+            },
+        ];
+        assert_eq!(
+            derive_multi_subswath_slug(&dir_a, "20250105", "20250117", "VV"),
+            derive_multi_subswath_slug(&dir_a_bs, "20250105", "20250117", "VV"),
         );
     }
 }

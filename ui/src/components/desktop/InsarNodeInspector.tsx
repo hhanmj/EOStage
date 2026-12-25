@@ -62,7 +62,7 @@ export interface InsarNodeInspectorProps {
   onVerifyBoundStack?: () => void;
   onPrepareBoundWorkspace?: () => void;
   localBurstInputs?: LocalBurstPairInputs | null;
-  onUpdateLocalBurstInputs?: (inputs: LocalBurstPairInputs) => void;
+  onUpdateLocalBurstInputs?: (inputs: LocalBurstPairInputs) => Promise<boolean | void> | void;
   onPreflightLocalBurst?: (inputs: LocalBurstPairInputs) => Promise<void> | void;
   localBurstPreflightResult?: LocalBurstPreflightResponse | null;
   localBurstPreflightError?: string | null;
@@ -545,8 +545,12 @@ export function InsarNodeInspector({
   const [workspaceDraft, setWorkspaceDraft] = useState<string>(linkedWorkspaceDir ?? "");
   const [copiedVerdictId, setCopiedVerdictId] = useState(false);
   const [burstDraft, setBurstDraft] = useState<LocalBurstPairInputs>(localBurstInputs ?? {});
+  const burstDraftRef = useRef<LocalBurstPairInputs>(localBurstInputs ?? {});
   const burstDraftDirtyRef = useRef<boolean>(false);
   const prevBurstProjectIdRef = useRef<string | null | undefined>(projectId);
+  const mountedRef = useRef<boolean>(true);
+  const activeProjectIdRef = useRef<string | null | undefined>(projectId);
+  const browseGenRef = useRef<number>(0);
   const [sbasDraft, setSbasDraft] = useState<LocalSbasStackInputs>(
     localSbasInputs ?? { epochs: [], dem_path: null },
   );
@@ -556,20 +560,38 @@ export function InsarNodeInspector({
   const prevSbasProjectIdRef = useRef<string | null | undefined>(projectId);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      browseGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeProjectIdRef.current = projectId;
+  }, [projectId]);
+
+  useEffect(() => {
     setWorkspaceDraft(linkedWorkspaceDir ?? "");
   }, [linkedWorkspaceDir]);
 
   useEffect(() => {
     if (prevBurstProjectIdRef.current !== projectId) {
       prevBurstProjectIdRef.current = projectId;
+      activeProjectIdRef.current = projectId;
+      browseGenRef.current += 1;
       burstDraftDirtyRef.current = false;
-      setBurstDraft(localBurstInputs ?? {});
+      const incoming = localBurstInputs ?? {};
+      burstDraftRef.current = incoming;
+      setBurstDraft(incoming);
       return;
     }
     if (burstDraftDirtyRef.current) {
       return;
     }
-    setBurstDraft(localBurstInputs ?? {});
+    const incoming = localBurstInputs ?? {};
+    burstDraftRef.current = incoming;
+    setBurstDraft(incoming);
   }, [projectId, localBurstInputs]);
 
   useEffect(() => {
@@ -601,6 +623,7 @@ export function InsarNodeInspector({
 
   const updateBurstDraft = (next: LocalBurstPairInputs) => {
     burstDraftDirtyRef.current = true;
+    burstDraftRef.current = next;
     setBurstDraft(next);
   };
 
@@ -609,15 +632,97 @@ export function InsarNodeInspector({
     updateBurstDraft(next);
   };
 
+  const hasInvalidSubswathGroups = (draft: LocalBurstPairInputs): boolean => {
+    const groups = draft.subswath_groups ?? [];
+    if (groups.length === 1) return true;
+    return groups.some(
+      (g) =>
+        g.pairs.length === 0 ||
+        g.pairs.some(
+          (p) =>
+            !p.master_tiff.trim() ||
+            !p.master_xml.trim() ||
+            !p.secondary_tiff.trim() ||
+            !p.secondary_xml.trim(),
+        ),
+    );
+  };
+
+  const persistBurstInputs = async (next: LocalBurstPairInputs): Promise<void> => {
+    if (!onUpdateLocalBurstInputs) return;
+    if (hasInvalidSubswathGroups(next)) {
+      burstDraftDirtyRef.current = true;
+      return;
+    }
+    const callProjectId = activeProjectIdRef.current;
+    try {
+      const ok = await onUpdateLocalBurstInputs(next);
+      if (mountedRef.current && activeProjectIdRef.current === callProjectId) {
+        burstDraftDirtyRef.current = ok === false;
+      }
+    } catch {
+      if (mountedRef.current && activeProjectIdRef.current === callProjectId) {
+        burstDraftDirtyRef.current = true;
+      }
+    }
+  };
+
   const browseBurstFile = async (key: BurstStringPathKey, extensions: string[]) => {
     if (!isTauriDesktopHost()) return;
+    const startProjectId = activeProjectIdRef.current;
+    const startGen = browseGenRef.current;
     const picked = await pickLocalBurstFilePath(extensions);
-    if (picked) {
-      const next: LocalBurstPairInputs = { ...burstDraft, [key]: picked };
-      burstDraftDirtyRef.current = false;
-      setBurstDraft(next);
-      onUpdateLocalBurstInputs?.(next);
+    if (
+      !picked ||
+      !mountedRef.current ||
+      activeProjectIdRef.current !== startProjectId ||
+      browseGenRef.current !== startGen
+    ) {
+      return;
     }
+    const nextDraft: LocalBurstPairInputs = { ...burstDraftRef.current, [key]: picked };
+    burstDraftDirtyRef.current = true;
+    burstDraftRef.current = nextDraft;
+    setBurstDraft(nextDraft);
+    if (!hasInvalidSubswathGroups(nextDraft)) {
+      await persistBurstInputs(nextDraft);
+    }
+  };
+
+  const browseSubswathBurstFile = async (
+    subswath: string,
+    pairIdx: number,
+    fieldKey: "master_tiff" | "master_xml" | "secondary_tiff" | "secondary_xml",
+    extensions: string[],
+  ) => {
+    if (!isTauriDesktopHost()) return;
+    const startProjectId = activeProjectIdRef.current;
+    const startGen = browseGenRef.current;
+    const picked = await pickLocalBurstFilePath(extensions);
+    if (
+      !picked ||
+      !mountedRef.current ||
+      activeProjectIdRef.current !== startProjectId ||
+      browseGenRef.current !== startGen
+    ) {
+      return;
+    }
+    burstDraftDirtyRef.current = true;
+    setBurstDraft((prev) => {
+      const groups = prev.subswath_groups ?? [];
+      const idx = groups.findIndex((g) => g.subswath === subswath);
+      if (idx < 0 || pairIdx < 0 || pairIdx >= groups[idx].pairs.length) {
+        return prev;
+      }
+      const nextGroups = groups.slice();
+      const targetGrp = nextGroups[idx];
+      const nextPairs = targetGrp.pairs.slice();
+      nextPairs[pairIdx] = { ...nextPairs[pairIdx], [fieldKey]: picked };
+      nextGroups[idx] = { ...targetGrp, pairs: nextPairs };
+      const nextDraft = { ...prev, subswath_groups: nextGroups };
+      burstDraftRef.current = nextDraft;
+      return nextDraft;
+    });
   };
 
   const detectPrimarySubswath = (): "IW1" | "IW2" | "IW3" | null => {
@@ -1570,17 +1675,9 @@ export function InsarNodeInspector({
                           <button
                             type="button"
                             data-testid={`insar-subswath-${grp.subswath}-pair-${pIdx}-browse-${fieldKey}`}
-                            onClick={() => {
-                              if (!isTauriDesktopHost()) return;
-                              void pickLocalBurstFilePath([...exts]).then((picked) => {
-                                if (!picked) return;
-                                const next = (burstDraft.subswath_groups ?? []).slice();
-                                const nextPairs = grp.pairs.slice();
-                                nextPairs[pIdx] = { ...pair, [fieldKey]: picked };
-                                next[gIdx] = { ...grp, pairs: nextPairs };
-                                updateBurstDraft({ ...burstDraft, subswath_groups: next });
-                              });
-                            }}
+                            onClick={() =>
+                              void browseSubswathBurstFile(grp.subswath, pIdx, fieldKey, [...exts])
+                            }
                             className="eo-settings-btn-secondary h-7 px-1.5 text-xs shrink-0"
                           >
                             {t("panels.insarWorkbench.burstBrowseFileBtn")}
@@ -1615,8 +1712,7 @@ export function InsarNodeInspector({
                   data-testid="insar-burst-save-inputs-btn"
                   disabled={Boolean(extraPairValidationError || subswathGroupsValidationError)}
                   onClick={() => {
-                    burstDraftDirtyRef.current = false;
-                    onUpdateLocalBurstInputs(burstDraft);
+                    void persistBurstInputs(burstDraft);
                   }}
                   className="eo-settings-btn-secondary h-7 px-2.5 text-xs disabled:opacity-45"
                 >
@@ -1688,8 +1784,9 @@ export function InsarNodeInspector({
               <button
                 type="button"
                 data-testid="insar-burst-save-dem-btn"
-                onClick={() => onUpdateLocalBurstInputs(burstDraft)}
-                className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+                disabled={Boolean(subswathGroupsValidationError)}
+                onClick={() => void persistBurstInputs(burstDraft)}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs disabled:opacity-45"
               >
                 {t("panels.insarWorkbench.burstSaveInputsBtn")}
               </button>
@@ -1725,16 +1822,19 @@ export function InsarNodeInspector({
                 <input
                   type="checkbox"
                   data-testid="insar-burst-esd-toggle"
+                  disabled={Boolean(subswathGroupsValidationError)}
                   checked={burstDraft.esd_enabled ?? true}
                   onChange={(e) => {
                     const next: LocalBurstPairInputs = {
                       ...burstDraft,
                       esd_enabled: e.target.checked,
                     };
-                    setBurstDraft(next);
-                    onUpdateLocalBurstInputs?.(next);
+                    updateBurstDraft(next);
+                    if (!hasInvalidSubswathGroups(next)) {
+                      void persistBurstInputs(next);
+                    }
                   }}
-                  className="h-3.5 w-3.5 accent-sp-accent-fill"
+                  className="h-3.5 w-3.5 accent-sp-accent-fill disabled:opacity-45"
                 />
                 <span>{t("panels.insarWorkbench.burstEsdEnabledLabel")}</span>
               </label>
@@ -2436,7 +2536,7 @@ export function InsarNodeInspector({
                     <div className="flex items-center justify-between gap-2 text-sp-text-muted">
                       <span>{t("panels.insarWorkbench.subswathSummaryResidualOverlap")}</span>
                       <span className="font-mono text-sp-text">
-                        {`${maxRes.toFixed(3)} rad · ${minOvl} px`}
+                        {`${maxRes.toFixed(3)} rad · ${minOvl.toLocaleString("en-US")} px`}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-sp-text-muted">
