@@ -1265,3 +1265,371 @@ fn multitile_dem_size_limit_abort_enforces_concurrent_budget_and_cleans_all_resi
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn multitile_dem_retry_restart_from_zero_does_not_trip_size_limit() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Two valid GeoTIFF tiles (~33 KiB each). The retained total (2 * tile_len)
+    // fits comfortably below `cap`, while `tile_1` is truncated at 75% without a
+    // strong ETag and restarts from byte 0 so cumulative network traffic
+    // (`tile_len + truncated_len + tile_len`) exceeds `cap`.
+    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(128, 128));
+    let expected_sha = sha256_hex_bytes(&fixture);
+    let tile_len = fixture.len() as u64;
+    let truncated_len = (fixture.len() * 3) / 4;
+    let cap = tile_len * 2 + 4096;
+    assert!(tile_len * 2 < cap);
+    assert!(tile_len * 2 + (truncated_len as u64) > cap);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let data_server = fixture.clone();
+    let tile_1_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let tile_1_attempts_srv = tile_1_attempts.clone();
+    let tile_1_restarted_from_zero = std::sync::Arc::new(AtomicBool::new(false));
+    let tile_1_restarted_srv = tile_1_restarted_from_zero.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = data_server.clone();
+                    let attempts = tile_1_attempts_srv.clone();
+                    let restarted = tile_1_restarted_srv.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let mut buf = [0_u8; 4096];
+                        let Ok(n) = stream.read(&mut buf) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let total = payload.len();
+
+                        if path.contains("/tile_1.tif") {
+                            let attempt = attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                            if attempt == 1 {
+                                // Truncate mid-body without ETag so strict_part_context
+                                // discards the partial attempt and restarts from byte 0.
+                                // Pause >200ms before the final byte so DirectTransferFacade's
+                                // progress throttle deterministically flushes attempt 1 bytes.
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                                );
+                                if stream.write_all(header.as_bytes()).is_ok() {
+                                    let _ = stream.write_all(&payload[..truncated_len - 1]);
+                                    let _ = stream.flush();
+                                    std::thread::sleep(Duration::from_millis(220));
+                                    let _ = stream
+                                        .write_all(&payload[truncated_len - 1..truncated_len]);
+                                    let _ = stream.flush();
+                                }
+                                return;
+                            }
+                            let range_value = req_text.lines().find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("range")
+                                    .then(|| value.trim().to_ascii_lowercase())
+                            });
+                            // A clean restart from byte 0 sends either no Range header or the
+                            // initial `bytes=0-0` unknown-size discovery probe, never a non-zero
+                            // resume offset.
+                            if matches!(range_value.as_deref(), None | Some("bytes=0-0")) {
+                                restarted.store(true, Ordering::Release);
+                            }
+                        }
+
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        if stream.write_all(header.as_bytes()).is_ok() {
+                            let _ = stream.write_all(&payload);
+                            let _ = stream.flush();
+                        }
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!(
+        "insar-dem-retry-budget-{}-{}",
+        std::process::id(),
+        addr.port()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let source_root = root.join(".dem.source-tiles");
+    std::fs::create_dir_all(&source_root).unwrap();
+
+    let sources = vec![
+        NativeDemDownloadSource {
+            id: "tile_0".to_owned(),
+            url: format!("http://{addr}/tile_0.tif"),
+        },
+        NativeDemDownloadSource {
+            id: "tile_1".to_owned(),
+            url: format!("http://{addr}/tile_1.tif"),
+        },
+    ];
+
+    let mut events = Vec::new();
+    let paths = download_native_dem_tiles_concurrent_with_limit(
+        &LazyNativeGisEngine::unavailable(),
+        insar_core::ProxyPolicy::Direct,
+        None,
+        "COPERNICUS_AWS",
+        Some("task-retry-budget"),
+        &sources,
+        &source_root,
+        cap,
+        &|| false,
+        &mut |ev| events.push(ev),
+    )
+    .expect("restarted tile whose retained size fits below cap must succeed");
+
+    stop.store(true, Ordering::Release);
+    server_handle.join().unwrap();
+
+    assert_eq!(
+        tile_1_attempts.load(Ordering::Acquire),
+        2,
+        "tile_1 must perform exactly 2 attempts (1 truncated + 1 fresh restart)"
+    );
+    assert!(
+        tile_1_restarted_from_zero.load(Ordering::Acquire),
+        "tile_1 retry without strong ETag must restart cleanly from byte 0"
+    );
+    assert_eq!(paths.len(), 2);
+    for path in &paths {
+        assert!(path.is_file(), "completed tile must remain intact on disk");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(sha256_hex_bytes(&bytes), expected_sha);
+    }
+
+    assert_eq!(events.first(), Some(&DemTransferEvent::BodyStarted));
+    assert_eq!(events.last(), Some(&DemTransferEvent::BodyStopped));
+    let mut prev_bytes = 0_u64;
+    for ev in &events {
+        if let DemTransferEvent::BytesReceived(n) = *ev {
+            assert!(
+                n > prev_bytes,
+                "cumulative network progress must remain strictly increasing across restarts"
+            );
+            prev_bytes = n;
+        }
+    }
+    assert!(
+        prev_bytes > cap,
+        "cumulative network bytes ({prev_bytes}) must exceed cap ({cap}) while retained bytes stay below cap"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn multitile_dem_oversized_retained_tiles_after_retry_still_trigger_size_limit() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Complementary negative check: after `tile_0` completes and `tile_1`
+    // truncates and restarts from byte 0 (so retained bytes for those two tiles
+    // stay below `cap`), `tile_2` pushing retained bytes over `cap` must still
+    // trip NATIVE_DEM_SIZE_LIMIT and remove all residue (including already
+    // committed tiles).
+    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(128, 128));
+    let tile_len = fixture.len() as u64;
+    let truncated_len = (fixture.len() * 3) / 4;
+    let cap = tile_len * 2 + (tile_len / 2);
+    assert!(tile_len * 2 < cap && tile_len * 3 > cap);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let data_server = fixture.clone();
+    let tile_1_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let tile_1_attempts_srv = tile_1_attempts.clone();
+    let tile_1_retry_done = std::sync::Arc::new(AtomicBool::new(false));
+    let tile_1_retry_done_srv = tile_1_retry_done.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = data_server.clone();
+                    let attempts = tile_1_attempts_srv.clone();
+                    let retry_done = tile_1_retry_done_srv.clone();
+                    let stop_worker = stop_server.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let mut buf = [0_u8; 4096];
+                        let Ok(n) = stream.read(&mut buf) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let total = payload.len();
+
+                        if path.contains("/tile_1.tif") {
+                            let attempt = attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                            if attempt == 1 {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                                );
+                                if stream.write_all(header.as_bytes()).is_ok() {
+                                    let _ = stream.write_all(&payload[..truncated_len]);
+                                    let _ = stream.flush();
+                                }
+                                return;
+                            }
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            if stream.write_all(header.as_bytes()).is_ok() {
+                                let _ = stream.write_all(&payload);
+                                let _ = stream.flush();
+                            }
+                            retry_done.store(true, Ordering::Release);
+                            return;
+                        }
+
+                        if path.contains("/tile_2.tif") {
+                            // Hold `tile_2`'s response headers until `tile_1` has retried
+                            // and committed so all 3 workers start concurrently with
+                            // `remaining == cap` and the shared TileBudgetReservation is
+                            // what enforces the post-retry retained budget.
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            while !retry_done.load(Ordering::Acquire)
+                                && !stop_worker.load(Ordering::Acquire)
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            if stream.write_all(header.as_bytes()).is_ok() {
+                                for chunk in payload.chunks(4096) {
+                                    if stream.write_all(chunk).is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush();
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                            }
+                            return;
+                        }
+
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        if stream.write_all(header.as_bytes()).is_ok() {
+                            let _ = stream.write_all(&payload);
+                            let _ = stream.flush();
+                        }
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!(
+        "insar-dem-oversized-after-retry-{}-{}",
+        std::process::id(),
+        addr.port()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let source_root = root.join(".dem.source-tiles");
+    std::fs::create_dir_all(&source_root).unwrap();
+
+    let sources = vec![
+        NativeDemDownloadSource {
+            id: "tile_0".to_owned(),
+            url: format!("http://{addr}/tile_0.tif"),
+        },
+        NativeDemDownloadSource {
+            id: "tile_1".to_owned(),
+            url: format!("http://{addr}/tile_1.tif"),
+        },
+        NativeDemDownloadSource {
+            id: "tile_2".to_owned(),
+            url: format!("http://{addr}/tile_2.tif"),
+        },
+    ];
+
+    let err = download_native_dem_tiles_concurrent_with_limit(
+        &LazyNativeGisEngine::unavailable(),
+        insar_core::ProxyPolicy::Direct,
+        None,
+        "COPERNICUS_AWS",
+        Some("task-oversized-after-retry"),
+        &sources,
+        &source_root,
+        cap,
+        &|| false,
+        &mut |_| {},
+    )
+    .expect_err("genuinely oversized retained tiles after a retry must abort");
+
+    stop.store(true, Ordering::Release);
+    server_handle.join().unwrap();
+
+    assert_eq!(
+        tile_1_attempts.load(Ordering::Acquire),
+        2,
+        "tile_1 must complete its restart-from-zero retry before tile_2 trips the retained budget"
+    );
+    assert!(
+        err.starts_with("NATIVE_DEM_SIZE_LIMIT:"),
+        "expected NATIVE_DEM_SIZE_LIMIT error, got: {err}"
+    );
+    if source_root.exists() {
+        let leftovers: Vec<String> = std::fs::read_dir(&source_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "size-limit abort must leave zero residue (including already committed tiles), found: {leftovers:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -2775,7 +2775,7 @@ fn download_native_dem_geotiff_via_facade_raw(
     task_id: Option<&str>,
     remaining_bytes: u64,
     interrupted: &(dyn Fn() -> bool + Sync),
-    on_progress: &mut dyn FnMut(u64, Option<u64>),
+    on_progress: &mut dyn FnMut(&insar_download::DirectTransferProgress),
 ) -> Result<u64, String> {
     let (transfer_task_id, item_id) =
         native_dem_direct_transfer_ids(provider, task_id, destination);
@@ -2812,7 +2812,7 @@ fn download_native_dem_geotiff_via_facade_raw(
         auth,
         interrupted,
         &|| false,
-        &mut |p| on_progress(p.delta_bytes, p.total_bytes),
+        &mut |p| on_progress(&p),
         |staged| validate_native_dem_geotiff_file(engine, staged),
     );
     match result {
@@ -2846,13 +2846,13 @@ fn download_native_dem_geotiff_via_facade(
         task_id,
         remaining_bytes,
         interrupted,
-        &mut |delta, _total_bytes| {
+        &mut |p| {
             if !body_started {
                 body_started = true;
                 progress(insar_application_service::DemTransferEvent::BodyStarted);
             }
-            if delta > 0 {
-                network_received = network_received.saturating_add(delta);
+            if p.delta_bytes > 0 {
+                network_received = network_received.saturating_add(p.delta_bytes);
                 progress(insar_application_service::DemTransferEvent::BytesReceived(
                     network_received,
                 ));
@@ -2919,6 +2919,58 @@ fn download_native_dem_tiles_concurrent_with_limit(
         }
     }
 
+    /// Tracks one in-flight tile's retained/reserved contribution to the shared
+    /// task size budget. Adjusts downward on transfer restarts (e.g. retry from
+    /// byte 0 after truncation without a strong ETag) and releases automatically
+    /// on 404, error, or panic so discarded retry traffic never trips the limit.
+    struct TileBudgetReservation<'a> {
+        shared_budget: &'a AtomicU64,
+        current: u64,
+    }
+
+    impl<'a> TileBudgetReservation<'a> {
+        fn new(shared_budget: &'a AtomicU64) -> Self {
+            Self {
+                shared_budget,
+                current: 0,
+            }
+        }
+
+        fn set(&mut self, next: u64) -> Option<u64> {
+            if next > self.current {
+                let delta = next - self.current;
+                self.current = next;
+                Some(
+                    self.shared_budget
+                        .fetch_add(delta, Ordering::AcqRel)
+                        .saturating_add(delta),
+                )
+            } else if next < self.current {
+                let delta = self.current - next;
+                self.current = next;
+                self.shared_budget.fetch_sub(delta, Ordering::AcqRel);
+                None
+            } else {
+                None
+            }
+        }
+
+        fn commit(mut self, final_bytes: u64) -> Option<u64> {
+            let increased_total = self.set(final_bytes);
+            self.current = 0;
+            increased_total
+        }
+    }
+
+    impl Drop for TileBudgetReservation<'_> {
+        fn drop(&mut self) {
+            if self.current > 0 {
+                self.shared_budget.fetch_sub(self.current, Ordering::AcqRel);
+                self.current = 0;
+            }
+        }
+    }
+
     if interrupted() {
         return Err("NATIVE_DEM_INTERRUPTED: task paused or cancelled".to_owned());
     }
@@ -2930,9 +2982,9 @@ fn download_native_dem_tiles_concurrent_with_limit(
     let sibling_abort = AtomicBool::new(false);
     let size_limit_aborted = AtomicBool::new(false);
     let first_error: Mutex<Option<String>> = Mutex::new(None);
-    let reserved_bytes = AtomicU64::new(0);
-    let accounted_bytes = AtomicU64::new(0);
-    let live_bytes = AtomicU64::new(0);
+    // Tracks total retained/reserved bytes across completed on-disk tiles and
+    // current in-flight tile reservations (separate from cumulative network bytes).
+    let retained_budget_bytes = AtomicU64::new(0);
     let (progress_tx, progress_rx) = std::sync::mpsc::channel::<u64>();
 
     let mut body_started = false;
@@ -2947,9 +2999,7 @@ fn download_native_dem_tiles_concurrent_with_limit(
             let sibling_abort = &sibling_abort;
             let size_limit_aborted = &size_limit_aborted;
             let first_error = &first_error;
-            let reserved_bytes = &reserved_bytes;
-            let accounted_bytes = &accounted_bytes;
-            let live_bytes = &live_bytes;
+            let retained_budget_bytes = &retained_budget_bytes;
             scope.spawn(move || {
                 let _panic_guard = WorkerPanicAbortGuard(sibling_abort);
                 let worker_interrupted = || interrupted() || sibling_abort.load(Ordering::Acquire);
@@ -3000,19 +3050,10 @@ fn download_native_dem_tiles_concurrent_with_limit(
                             }
                         });
                     if let Some(bytes) = cached_bytes {
-                        let reserved = reserved_bytes
+                        let total = retained_budget_bytes
                             .fetch_add(bytes, Ordering::AcqRel)
                             .saturating_add(bytes);
-                        let total = accounted_bytes
-                            .fetch_add(bytes, Ordering::AcqRel)
-                            .saturating_add(bytes);
-                        let live = live_bytes
-                            .fetch_add(bytes, Ordering::AcqRel)
-                            .saturating_add(bytes);
-                        if reserved > max_total_bytes
-                            || total > max_total_bytes
-                            || live > max_total_bytes
-                        {
+                        if total > max_total_bytes {
                             record_size_limit();
                             break;
                         }
@@ -3024,17 +3065,13 @@ fn download_native_dem_tiles_concurrent_with_limit(
                     }
 
                     let _ = std::fs::remove_file(&source_path);
-                    let used = reserved_bytes
-                        .load(Ordering::Acquire)
-                        .max(accounted_bytes.load(Ordering::Acquire))
-                        .max(live_bytes.load(Ordering::Acquire));
+                    let used = retained_budget_bytes.load(Ordering::Acquire);
                     let remaining = max_total_bytes.saturating_sub(used);
                     if remaining == 0 {
                         record_size_limit();
                         break;
                     }
-                    let mut tile_reserved = 0_u64;
-                    let mut tile_streamed = 0_u64;
+                    let mut reservation = TileBudgetReservation::new(retained_budget_bytes);
                     match download_native_dem_geotiff_via_facade_raw(
                         engine,
                         proxy_policy,
@@ -3045,63 +3082,22 @@ fn download_native_dem_tiles_concurrent_with_limit(
                         task_id,
                         remaining,
                         &worker_interrupted,
-                        &mut |delta, declared_total| {
-                            if let Some(declared) = declared_total {
-                                if declared > tile_reserved {
-                                    let extra = declared.saturating_sub(tile_reserved);
-                                    let new_reserved = reserved_bytes
-                                        .fetch_add(extra, Ordering::AcqRel)
-                                        .saturating_add(extra);
-                                    tile_reserved = declared;
-                                    if new_reserved > max_total_bytes {
-                                        record_size_limit();
-                                    }
-                                }
-                            }
-                            if delta > 0 {
-                                tile_streamed = tile_streamed.saturating_add(delta);
-                                if tile_streamed > tile_reserved {
-                                    let extra = tile_streamed.saturating_sub(tile_reserved);
-                                    let new_reserved = reserved_bytes
-                                        .fetch_add(extra, Ordering::AcqRel)
-                                        .saturating_add(extra);
-                                    tile_reserved = tile_streamed;
-                                    if new_reserved > max_total_bytes {
-                                        record_size_limit();
-                                    }
-                                }
-                                let live = live_bytes
-                                    .fetch_add(delta, Ordering::AcqRel)
-                                    .saturating_add(delta);
-                                if live > max_total_bytes {
+                        &mut |p| {
+                            let target = p.bytes_completed.max(p.total_bytes.unwrap_or(0));
+                            if let Some(new_total) = reservation.set(target) {
+                                if new_total > max_total_bytes {
                                     record_size_limit();
                                 }
                             }
-                            let _ = tx.send(delta);
+                            let _ = tx.send(p.delta_bytes);
                         },
                     ) {
                         Ok(tile_bytes) => {
-                            if tile_bytes > tile_reserved {
-                                let extra = tile_bytes.saturating_sub(tile_reserved);
-                                let new_reserved = reserved_bytes
-                                    .fetch_add(extra, Ordering::AcqRel)
-                                    .saturating_add(extra);
-                                if new_reserved > max_total_bytes {
+                            if let Some(new_total) = reservation.commit(tile_bytes) {
+                                if new_total > max_total_bytes {
                                     record_size_limit();
                                     break;
                                 }
-                            } else if tile_reserved > tile_bytes {
-                                reserved_bytes.fetch_sub(
-                                    tile_reserved.saturating_sub(tile_bytes),
-                                    Ordering::AcqRel,
-                                );
-                            }
-                            let total = accounted_bytes
-                                .fetch_add(tile_bytes, Ordering::AcqRel)
-                                .saturating_add(tile_bytes);
-                            if total > max_total_bytes {
-                                record_size_limit();
-                                break;
                             }
                             let mut slots = tile_slots
                                 .lock()
@@ -3112,13 +3108,12 @@ fn download_native_dem_tiles_concurrent_with_limit(
                             if matches!(provider, "FABDEM_PUBLIC" | "GEM15_PUBLIC")
                                 && error.starts_with("NATIVE_DEM_TILE_NOT_FOUND_404:") =>
                         {
-                            if tile_reserved > 0 {
-                                reserved_bytes.fetch_sub(tile_reserved, Ordering::AcqRel);
-                            }
+                            drop(reservation);
                             let _ = std::fs::remove_file(&source_path);
                             continue;
                         }
                         Err(error) => {
+                            drop(reservation);
                             if error.starts_with("NATIVE_DEM_SIZE_LIMIT:") {
                                 record_size_limit();
                             } else if !sibling_abort.load(Ordering::Acquire) || !interrupted() {
