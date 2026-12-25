@@ -284,6 +284,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_mcp_read_ui_resource",
         "application_mcp_app_call_tool",
         "application_mcp_app_approve_tool",
+        "application_mcp_app_unmount",
         "application_custom_skill_save",
         "application_custom_skill_delete",
         "application_install_custom_skill_from_url",

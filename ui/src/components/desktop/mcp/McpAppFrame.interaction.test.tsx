@@ -4,7 +4,12 @@ import test, { afterEach } from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { I18nProvider } from "@/i18n";
-import type { McpUiResourceMountResponse } from "@/lib/mcpAppBridge";
+import {
+  extractMcpUiCardsFromToolRounds,
+  type McpAppCallToolResponse,
+  type McpUiResourceMountResponse,
+} from "@/lib/mcpAppBridge";
+import { classifyStreamEvents } from "@/shell/api/agentStreamLogic";
 import { McpAppFrame } from "./McpAppFrame";
 import { McpAuxPaneHost } from "./McpAuxPaneHost";
 
@@ -19,11 +24,11 @@ function makeMount(overrides?: Partial<McpUiResourceMountResponse>): McpUiResour
     connector_id: "eo-viz",
     resource_uri: "ui://eo-viz/coherence-chart",
     mime_type: "text/html;profile=mcp-app",
-    html: "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"></head><body><div>Chart</div></body></html>",
-    csp: "default-src 'none'; script-src 'unsafe-inline' 'nonce-0123456789abcdef0123456789abcdef'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'none'",
+    html: "<!DOCTYPE html><head><meta charset=\"utf-8\" /><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'\"></head><body><div>Chart</div></body>",
+    csp: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'",
     nonce: SAMPLE_NONCE,
     mount_token: "mount-tok-1",
-    cached: false,
+    from_cache: false,
     ...overrides,
   };
 }
@@ -53,6 +58,7 @@ function dispatchIframeMessage(source: unknown, data: unknown): void {
 
 test("McpAppFrame enforces strict iframe sandbox without allow-same-origin and clamps height 80..720px", async () => {
   const mount = makeMount();
+  const unmountedTokens: string[] = [];
   const view = render(
     <I18nProvider initialLocale="en">
       <McpAppFrame
@@ -60,6 +66,9 @@ test("McpAppFrame enforces strict iframe sandbox without allow-same-origin and c
         resourceUri={mount.resource_uri}
         title="Coherence Inspector"
         preloadedMount={mount}
+        onUnmountOverride={(tok) => {
+          unmountedTokens.push(tok);
+        }}
       />
     </I18nProvider>,
   );
@@ -139,11 +148,16 @@ test("McpAppFrame enforces strict iframe sandbox without allow-same-origin and c
   await waitFor(() => {
     assert.equal(iframe.style.height, "720px");
   });
+
+  // Unmounting cleans up the Rust mount session token
+  view.unmount();
+  assert.deepEqual(unmountedTokens, ["mount-tok-1"]);
 });
 
-test("McpAppFrame gates mutating ui/call-tool behind PermissionMode approval banner", async () => {
+test("McpAppFrame queues concurrent mutating ui/call-tool approvals FIFO without overwriting", async () => {
   const mount = makeMount();
   const approvedCalls: Array<{ id: string; approved: boolean }> = [];
+  let seq = 0;
 
   const view = render(
     <I18nProvider initialLocale="zh-CN">
@@ -152,24 +166,32 @@ test("McpAppFrame gates mutating ui/call-tool behind PermissionMode approval ban
         resourceUri={mount.resource_uri}
         title="Coherence Inspector"
         preloadedMount={mount}
-        onCallToolOverride={async () => ({
-          status: "approval_required",
-          approval_id: "appr-42",
-          verdict: "ask",
-          reason: "mutating tool requires explicit approval",
-        })}
-        onApproveToolOverride={async (approvalId, approved) => {
+        approvalSettlementMs={0}
+        onCallToolOverride={async (_mountToken, cid, toolName): Promise<McpAppCallToolResponse> => {
+          seq += 1;
+          return {
+            status: "approval_required",
+            connector_id: cid,
+            tool_name: toolName,
+            approval_id: `appr-${seq}`,
+            reason: "TOOL_REQUIRES_CONFIRM",
+          };
+        }}
+        onApproveToolOverride={async (approvalId, approved): Promise<McpAppCallToolResponse> => {
           approvedCalls.push({ id: approvalId, approved });
           return approved
             ? {
                 status: "executed",
-                verdict: "allow",
-                result: { ok: true, exported: "coh.tif" },
+                connector_id: mount.connector_id,
+                tool_name: approvalId === "appr-1" ? "export_geotiff" : "delete_scene",
+                result: { ok: true, id: approvalId },
               }
             : {
-                status: "denied",
-                verdict: "deny",
-                reason: "User denied",
+                status: "rejected",
+                connector_id: mount.connector_id,
+                tool_name: "delete_scene",
+                approval_id: approvalId,
+                reason: "USER_REJECTED",
               };
         }}
       />
@@ -179,7 +201,7 @@ test("McpAppFrame gates mutating ui/call-tool behind PermissionMode approval ban
   const iframe = view.getByTestId("mcp-app-iframe") as HTMLIFrameElement;
   const { fakeWin, posted } = attachFakeIframeWindow(iframe);
 
-  // Trigger mutating tool call from iframe
+  // Fire TWO concurrent mutating tool calls from the iframe
   dispatchIframeMessage(fakeWin, {
     jsonrpc: "2.0",
     id: 10,
@@ -187,22 +209,78 @@ test("McpAppFrame gates mutating ui/call-tool behind PermissionMode approval ban
     nonce: SAMPLE_NONCE,
     params: { name: "export_geotiff", arguments: { band: "coh" } },
   });
-
-  await waitFor(() => {
-    assert.ok(view.queryByTestId("mcp-app-approval-banner") !== null);
+  dispatchIframeMessage(fakeWin, {
+    jsonrpc: "2.0",
+    id: 11,
+    method: "ui/call-tool",
+    nonce: SAMPLE_NONCE,
+    params: { name: "delete_scene", arguments: { id: "s-9" } },
   });
 
-  // Approve tool call
+  // First approval remains active while second is queued (+1 badge)
+  await waitFor(() => {
+    const banner = view.getByTestId("mcp-app-approval-banner");
+    assert.equal(banner.getAttribute("data-approval-id"), "appr-1");
+    assert.equal(banner.getAttribute("data-queue-length"), "2");
+  });
+
+  // Approve first call
   fireEvent.click(view.getByTestId("mcp-app-approval-allow"));
   await waitFor(() => {
-    assert.equal(approvedCalls.length, 1);
-    assert.deepEqual(approvedCalls[0], { id: "appr-42", approved: true });
-    assert.equal(posted.length, 1);
+    const banner = view.getByTestId("mcp-app-approval-banner");
+    assert.equal(banner.getAttribute("data-approval-id"), "appr-2");
+    assert.equal(banner.getAttribute("data-queue-length"), "1");
   });
 
-  const rpcReply = posted[0] as { id: number; result?: Record<string, unknown> };
-  assert.equal(rpcReply.id, 10);
-  assert.deepEqual(rpcReply.result, { ok: true, exported: "coh.tif" });
+  // Reject second call
+  fireEvent.click(view.getByTestId("mcp-app-approval-deny"));
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("mcp-app-approval-banner"), null);
+    assert.equal(posted.length, 2);
+  });
+
+  assert.deepEqual(approvedCalls, [
+    { id: "appr-1", approved: true },
+    { id: "appr-2", approved: false },
+  ]);
+  const firstReply = posted[0] as { id: number; result?: Record<string, unknown> };
+  const secondReply = posted[1] as { id: number; error?: { code: number; message: string } };
+  assert.equal(firstReply.id, 10);
+  assert.deepEqual(firstReply.result, { ok: true, id: "appr-1" });
+  assert.equal(secondReply.id, 11);
+  assert.equal(secondReply.error?.message, "USER_REJECTED");
+});
+
+test("classifyStreamEvents preserves ui_card end-to-end into extractMcpUiCardsFromToolRounds including aux_pane", () => {
+  const items = classifyStreamEvents([
+    {
+      seq: 1,
+      ts: "2026-12-25T00:00:00Z",
+      kind: "tool_round",
+      payload: {
+        run_id: "run-1",
+        call_id: "call-1",
+        tool_id: "mcp__eo_viz__render_chart",
+        status: "done",
+        ui_card: {
+          connector_id: "eo-viz",
+          resource_uri: "ui://eo-viz/coherence-chart",
+          tool_name: "render_chart",
+          display_mode: "aux_pane",
+        },
+      },
+    },
+  ]);
+
+  assert.equal(items.length, 1);
+  assert.equal(items[0].kind, "tool_group");
+  if (items[0].kind === "tool_group") {
+    const cards = extractMcpUiCardsFromToolRounds(items[0].rounds);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].connectorId, "eo-viz");
+    assert.equal(cards[0].resourceUri, "ui://eo-viz/coherence-chart");
+    assert.equal(cards[0].displayMode, "aux_pane");
+  }
 });
 
 test("McpAuxPaneHost keeps inactive aux tabs hidden-mounted and shows active tab", () => {

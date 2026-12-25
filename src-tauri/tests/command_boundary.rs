@@ -505,6 +505,7 @@ fn mcp_apps_commands_are_typed_registered_and_permission_gated() {
         "application_mcp_read_ui_resource",
         "application_mcp_app_call_tool",
         "application_mcp_app_approve_tool",
+        "application_mcp_app_unmount",
     ] {
         assert!(
             commands.contains(&format!("pub async fn {command}")),

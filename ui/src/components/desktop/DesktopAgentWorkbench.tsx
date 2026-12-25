@@ -6643,6 +6643,38 @@ function saveStoredSessionDraft(key: string, value: string): void {
   classifiedItemsRef.current = classifiedItems;
   const handleEditResendTurnRef = useRef(handleEditResendTurn);
   handleEditResendTurnRef.current = handleEditResendTurn;
+  const handleSendTextRef = useRef(handleSendText);
+  handleSendTextRef.current = handleSendText;
+
+  const handleMcpAppSendMessage = useCallback((text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    void handleSendTextRef.current(trimmed);
+  }, []);
+
+  // Auto-route MCP App cards with displayMode === "aux_pane" into the right aux pane once per session.
+  const autoOpenedAuxCardsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    autoOpenedAuxCardsRef.current.clear();
+  }, [activeSessionId]);
+  useEffect(() => {
+    for (const item of classifiedItems) {
+      if (item.kind !== "tool_group") continue;
+      const cards = extractMcpUiCardsFromToolRounds(item.rounds);
+      for (const card of cards) {
+        if (card.displayMode !== "aux_pane") continue;
+        const key = `${activeSessionId ?? ""}::${card.connectorId}::${card.resourceUri}`;
+        if (autoOpenedAuxCardsRef.current.has(key)) continue;
+        autoOpenedAuxCardsRef.current.add(key);
+        handleOpenAuxPane({
+          connectorId: card.connectorId,
+          resourceUri: card.resourceUri,
+          title: card.title || card.toolName,
+          toolName: card.toolName,
+        });
+      }
+    }
+  }, [activeSessionId, classifiedItems, handleOpenAuxPane]);
 
   // 重试指定运行（或最后一轮用户提问）
   const handleRetryTurn = useCallback(async (runId?: string) => {
@@ -7703,6 +7735,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 visible={isAuxPanelTab(panelTab)}
                 sessionId={activeSessionId}
                 onCloseTab={handleCloseAuxPane}
+                onSendMessage={handleMcpAppSendMessage}
               />
             </div>
           )}
@@ -8449,18 +8482,43 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
                               {mcpUiCards.length > 0 && (
                                 <div className="flex flex-col gap-2 w-full">
-                                  {mcpUiCards.map((card) => (
-                                    <McpAppFrame
-                                      key={`${card.connectorId}::${card.resourceUri}`}
-                                      connectorId={card.connectorId}
-                                      resourceUri={card.resourceUri}
-                                      title={card.title}
-                                      toolName={card.toolName}
-                                      sessionId={activeSessionId}
-                                      mode="inline"
-                                      onOpenInAuxPane={handleOpenAuxPane}
-                                    />
-                                  ))}
+                                  {mcpUiCards.map((card) =>
+                                    card.displayMode === "aux_pane" ? (
+                                      <button
+                                        key={`${card.connectorId}::${card.resourceUri}`}
+                                        type="button"
+                                        data-testid="mcp-app-aux-card-chip"
+                                        onClick={() =>
+                                          handleOpenAuxPane({
+                                            connectorId: card.connectorId,
+                                            resourceUri: card.resourceUri,
+                                            title: card.title || card.toolName,
+                                            toolName: card.toolName,
+                                          })
+                                        }
+                                        className="flex items-center justify-between gap-2 rounded-sp-card border border-sp-line bg-sp-card px-3 py-2 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+                                      >
+                                        <span className="truncate font-semibold">
+                                          {card.title || card.toolName}
+                                        </span>
+                                        <span className="shrink-0 text-sp-accent">
+                                          {t("agent.mcpApps.openInAuxPane")}
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <McpAppFrame
+                                        key={`${card.connectorId}::${card.resourceUri}`}
+                                        connectorId={card.connectorId}
+                                        resourceUri={card.resourceUri}
+                                        title={card.title}
+                                        toolName={card.toolName}
+                                        sessionId={activeSessionId}
+                                        mode="inline"
+                                        onOpenInAuxPane={handleOpenAuxPane}
+                                        onSendMessage={handleMcpAppSendMessage}
+                                      />
+                                    )
+                                  )}
                                 </div>
                               )}
 
@@ -9645,7 +9703,7 @@ function AdaptivePanelPillNavbar({
                       ev.stopPropagation();
                       onCloseAuxTab(item.auxId!);
                     }}
-                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/15"
+                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-sp-hover"
                   >
                     <X className="h-2.5 w-2.5" />
                   </span>

@@ -2010,6 +2010,7 @@ export type DesktopApplicationBridge = {
     sessionId?: string | null
   ): Promise<any>;
   mcpAppApproveTool?(approvalId: string, approved: boolean): Promise<any>;
+  mcpAppUnmount?(mountToken: string): Promise<boolean>;
   saveCustomSkill?(skill: any): Promise<any>;
   deleteCustomSkill?(skillId: string): Promise<any>;
   installCustomSkillFromUrl?(url: string, fallbackName?: string | null): Promise<any>;

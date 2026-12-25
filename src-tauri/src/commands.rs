@@ -7064,12 +7064,27 @@ pub async fn application_mcp_app_approve_tool(
         })?;
         let host_state = app.state::<crate::mcp_apps::McpAppHostState>();
         host_state
-            .resolve_ui_tool_approval(&approval_id, approved, |cid| {
+            .resolve_ui_tool_approval(&approval_id, approved, Some(app_data.as_path()), |cid| {
                 crate::application::resolve_connector_for_probe_at(&app_data, &rt_plugins, cid)
             })
             .map_err(|err| {
                 ShellError::application_service_with_context("MCP_APP_APPROVE_TOOL_FAILED", err)
             })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_mcp_app_unmount(
+    window: tauri::WebviewWindow,
+    mount_token: String,
+) -> Result<bool, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let host_state = app.state::<crate::mcp_apps::McpAppHostState>();
+        Ok(host_state.unmount_ui_resource(&mount_token))
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?

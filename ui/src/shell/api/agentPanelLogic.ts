@@ -16,6 +16,17 @@ export const PANEL_COLLAPSE_THRESHOLD = PANEL_MIN_WIDTH / 2; // 180px: 过半自
 export const PANEL_BUTTON_TRANSITION_MS = 260;
 export const PANEL_DRAG_TRANSITION_MS = 220;
 export const AUX_PANE_MAX_TABS = 4;
+export const AUX_PANE_TITLE_MAX_LEN = 40;
+
+export function sanitizeAuxPaneTitle(raw: string): string {
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "MCP App";
+  if (cleaned.length <= AUX_PANE_TITLE_MAX_LEN) return cleaned;
+  return `${cleaned.slice(0, AUX_PANE_TITLE_MAX_LEN - 3).trimEnd()}...`;
+}
 
 export interface McpAuxPaneDescriptor {
   id: AuxPanelTabId;
@@ -41,20 +52,22 @@ export function makeAuxPanelTabId(connectorId: string, resourceUri: string): Aux
 }
 
 /**
- * Opens or focuses an MCP App `aux_pane` tab with bounded LRU eviction (`<= 4` tabs).
+ * Opens or focuses an MCP App `aux_pane` tab with bounded LRU eviction (`<= 4` tabs)
+ * and 40-character sanitized tab title clamping.
  */
 export function openAuxPaneTab(
   tabs: readonly McpAuxPaneDescriptor[],
   incoming: Omit<McpAuxPaneDescriptor, "lastAccessedAt">,
   nowMs: number = Date.now()
 ): McpAuxPaneDescriptor[] {
+  const safeTitle = sanitizeAuxPaneTitle(incoming.title);
   const existingIdx = tabs.findIndex((t) => t.id === incoming.id);
   if (existingIdx !== -1) {
     return tabs.map((t, idx) =>
       idx === existingIdx
         ? {
             ...t,
-            title: incoming.title || t.title,
+            title: incoming.title.trim() ? safeTitle : t.title,
             toolName: incoming.toolName ?? t.toolName,
             lastAccessedAt: nowMs,
           }
@@ -74,6 +87,7 @@ export function openAuxPaneTab(
   }
   next.push({
     ...incoming,
+    title: safeTitle,
     lastAccessedAt: nowMs,
   });
   return next;

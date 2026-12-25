@@ -93,8 +93,9 @@ export function clampMcpAppHeight(raw: unknown): number {
 }
 
 /**
- * Strictly validates that a `ui://` URI uses the allowed scheme and has no
- * control characters, whitespace, or traversal segments.
+ * Strictly validates that a `ui://` URI uses the allowed scheme, has a non-empty
+ * authority (rejecting `ui:///...`), and has no control characters, whitespace,
+ * backslashes, dot/traversal segments, or percent-encoded traversal/control bytes.
  */
 export function isValidMcpUiUri(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
@@ -104,7 +105,37 @@ export function isValidMcpUiUri(raw: unknown): raw is string {
   }
   if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) return false;
   const rest = trimmed.slice(5);
-  if (rest.split("/").some((seg) => seg === "..")) return false;
+  const authorityEnd = rest.search(/[/?#]/);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+  if (
+    !authority ||
+    authority === "." ||
+    authority === ".." ||
+    authority.includes("%") ||
+    authority.includes("@")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "%") {
+      if (i + 2 >= trimmed.length) return false;
+      const hex = trimmed.slice(i + 1, i + 3);
+      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return false;
+      const decoded = parseInt(hex, 16);
+      if (
+        decoded <= 0x1f ||
+        decoded === 0x7f ||
+        decoded === 0x2e ||
+        decoded === 0x2f ||
+        decoded === 0x5c
+      ) {
+        return false;
+      }
+      i += 2;
+    }
+  }
+  const pathOnly = rest.split(/[?#]/, 1)[0] ?? rest;
+  if (pathOnly.split("/").some((seg) => seg === "." || seg === "..")) return false;
   return true;
 }
 
@@ -127,13 +158,19 @@ export function formatMcpCardTitle(resourceUri: string, toolName?: string): stri
 /**
  * Builds Light/Dark EOStage `sp-*` theme variables to synchronize into a sandboxed
  * MCP App iframe via `ui/initialize` and `ui/notifications/theme-changed`.
+ * Reads computed styles from `.sp-modern` (where EOStage scopes `--sp-*` variables)
+ * with fallback to `document.documentElement`.
  */
 export function buildMcpThemeTokens(isDark: boolean): McpThemeTokens {
+  const styleEl =
+    typeof document !== "undefined"
+      ? (document.querySelector(".sp-modern") ?? document.documentElement)
+      : null;
+  const computed =
+    styleEl && typeof window !== "undefined" ? window.getComputedStyle(styleEl) : null;
   const readVar = (name: string, fallback: string): string => {
-    if (typeof window === "undefined" || typeof document === "undefined") {
-      return fallback;
-    }
-    const val = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    if (!computed) return fallback;
+    const val = computed.getPropertyValue(name).trim();
     return val || fallback;
   };
 
@@ -142,14 +179,20 @@ export function buildMcpThemeTokens(isDark: boolean): McpThemeTokens {
     theme,
     colorScheme: theme,
     variables: {
-      "--sp-surface": readVar("--sp-surface", isDark ? "#111318" : "#ffffff"),
-      "--sp-surface-raised": readVar("--sp-surface-raised", isDark ? "#181b22" : "#f8fafc"),
-      "--sp-text": readVar("--sp-text", isDark ? "#f1f5f9" : "#0f172a"),
-      "--sp-text-secondary": readVar("--sp-text-secondary", isDark ? "#94a3b8" : "#475569"),
-      "--sp-line": readVar("--sp-line", isDark ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.10)"),
-      "--sp-accent": readVar("--sp-accent", isDark ? "#38bdf8" : "#0284c7"),
-      "--sp-accent-strong": readVar("--sp-accent-strong", isDark ? "#7dd3fc" : "#0369a1"),
-      "--sp-hover": readVar("--sp-hover", isDark ? "rgba(255,255,255,0.06)" : "rgba(15,23,42,0.04)"),
+      "--sp-canvas": readVar("--sp-canvas", isDark ? "#0f1115" : "#ffffff"),
+      "--sp-surface": readVar("--sp-surface", isDark ? "#161920" : "#ffffff"),
+      "--sp-surface-muted": readVar("--sp-surface-muted", isDark ? "#1d212a" : "#f9f9f9"),
+      "--sp-card": readVar("--sp-card", isDark ? "#1b1f27" : "#f9f9f9"),
+      "--sp-elevated": readVar("--sp-elevated", isDark ? "#222733" : "#ffffff"),
+      "--sp-text": readVar("--sp-text", isDark ? "#f1f5f9" : "#0d0d0d"),
+      "--sp-text-secondary": readVar("--sp-text-secondary", isDark ? "#a3adc2" : "#424242"),
+      "--sp-text-muted": readVar("--sp-text-muted", isDark ? "#7c869b" : "#6e6e6e"),
+      "--sp-line": readVar("--sp-line", isDark ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.14)"),
+      "--sp-accent": readVar("--sp-accent", isDark ? "#38bdf8" : "#007aff"),
+      "--sp-accent-strong": readVar("--sp-accent-strong", isDark ? "#f8fafc" : "#0d0d0d"),
+      "--sp-accent-fill": readVar("--sp-accent-fill", isDark ? "#0284c7" : "#0066d6"),
+      "--sp-accent-ink": readVar("--sp-accent-ink", "#ffffff"),
+      "--sp-hover": readVar("--sp-hover", isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)"),
     },
   };
 }
@@ -197,7 +240,11 @@ export interface McpBridgeHostCallbacks {
   postToIframe: (payload: unknown) => void;
   onResize: (clampedHeightPx: number) => void;
   onCallTool: (toolName: string, args: Record<string, unknown>) => Promise<McpAppCallToolResponse>;
-  onToggleAuxPane?: (open: boolean, title?: string) => void;
+  onToggleAuxPane?: (
+    open: boolean,
+    title?: string,
+    options?: { action: "open" | "close" | "toggle"; resourceUri?: string },
+  ) => void;
   onSendMessage?: (text: string) => void;
 }
 
@@ -305,10 +352,23 @@ export function createMcpAppHostMessageHandler(
       }
 
       case "ui/toggle-aux-pane": {
-        const open = params.open !== false;
+        const rawAction = typeof params.action === "string" ? params.action.trim().toLowerCase() : "";
+        const action: "open" | "close" | "toggle" =
+          rawAction === "open" || rawAction === "close" || rawAction === "toggle"
+            ? rawAction
+            : params.open === false
+              ? "close"
+              : "open";
+        const open = action !== "close";
         const title = typeof params.title === "string" ? params.title.trim() : undefined;
-        callbacks.onToggleAuxPane?.(open, title);
-        sendResult(msg.id, { ok: true, open });
+        const rawResourceUri =
+          typeof params.resourceUri === "string" ? params.resourceUri.trim() : undefined;
+        if (rawResourceUri !== undefined && !isValidMcpUiUri(rawResourceUri)) {
+          sendError(msg.id ?? null, -32602, "MCP_UI_INVALID_URI");
+          return true;
+        }
+        callbacks.onToggleAuxPane?.(open, title, { action, resourceUri: rawResourceUri });
+        sendResult(msg.id, { ok: true, open, action, ...(rawResourceUri ? { resourceUri: rawResourceUri } : {}) });
         return true;
       }
 

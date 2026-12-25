@@ -2533,6 +2533,7 @@ fn run_desktop_with_application_service(
             commands::application_mcp_read_ui_resource,
             commands::application_mcp_app_call_tool,
             commands::application_mcp_app_approve_tool,
+            commands::application_mcp_app_unmount,
             commands::application_custom_skill_save,
             commands::application_custom_skill_delete,
             commands::application_install_custom_skill_from_url,

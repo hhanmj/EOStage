@@ -21,6 +21,8 @@ import {
   type McpUiResourceMountResponse,
 } from "@/lib/mcpAppBridge";
 
+const APPROVAL_SETTLEMENT_MS = 250;
+
 export interface McpAppFrameProps {
   connectorId: string;
   resourceUri: string;
@@ -42,6 +44,10 @@ export interface McpAppFrameProps {
     approvalId: string,
     approved: boolean,
   ) => Promise<McpAppCallToolResponse>;
+  /** Optional unmount hook override (for tests). */
+  onUnmountOverride?: (mountToken: string) => Promise<boolean> | void;
+  /** Optional click-settlement delay override in ms (defaults to 250ms). */
+  approvalSettlementMs?: number;
   onOpenInAuxPane?: (descriptor: {
     connectorId: string;
     resourceUri: string;
@@ -80,6 +86,8 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
   preloadedMount = null,
   onCallToolOverride,
   onApproveToolOverride,
+  onUnmountOverride,
+  approvalSettlementMs = APPROVAL_SETTLEMENT_MS,
   onOpenInAuxPane,
   onCloseAuxPane,
   onSendMessage,
@@ -93,22 +101,85 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const rafResizeRef = useRef<number | null>(null);
+  const activeMountTokenRef = useRef<string | null>(preloadedMount?.mount_token ?? null);
+  const approvalQueueRef = useRef<PendingApprovalPrompt[]>([]);
   const [mount, setMount] = useState<McpUiResourceMountResponse | null>(preloadedMount);
   const [loading, setLoading] = useState<boolean>(!preloadedMount);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
   const [heightPx, setHeightPx] = useState<number>(MCP_APP_DEFAULT_HEIGHT_PX);
-  const [pendingApproval, setPendingApproval] = useState<PendingApprovalPrompt | null>(null);
+  const [approvalQueue, setApprovalQueue] = useState<PendingApprovalPrompt[]>([]);
   const [approvalBusy, setApprovalBusy] = useState<boolean>(false);
+  const [approvalSettled, setApprovalSettled] = useState<boolean>(false);
+
+  const currentApproval = approvalQueue[0] ?? null;
+
+  useEffect(() => {
+    approvalQueueRef.current = approvalQueue;
+  }, [approvalQueue]);
+
+  // Click-settlement guard whenever the active approval prompt changes (prevents clickjacking)
+  useEffect(() => {
+    if (!currentApproval) {
+      setApprovalSettled(false);
+      return;
+    }
+    if (approvalSettlementMs <= 0) {
+      setApprovalSettled(true);
+      return;
+    }
+    setApprovalSettled(false);
+    const timer = setTimeout(() => {
+      setApprovalSettled(true);
+    }, approvalSettlementMs);
+    return () => clearTimeout(timer);
+  }, [currentApproval?.approvalId, approvalSettlementMs]);
+
+  const unmountRustSession = useCallback(
+    (token: string | null) => {
+      if (!token) return;
+      if (onUnmountOverride) {
+        void Promise.resolve(onUnmountOverride(token)).catch(() => {});
+        return;
+      }
+      try {
+        const bridge = getDesktopShellBridge();
+        if (bridge?.application?.mcpAppUnmount) {
+          void bridge.application.mcpAppUnmount(token).catch(() => {});
+        }
+      } catch {
+        // Ignore when running outside a registered Tauri shell (e.g. unit/jsdom tests)
+      }
+    },
+    [onUnmountOverride],
+  );
+
+  // Destroy active Rust mount session and reject queued approval promises on unmount
+  useEffect(() => {
+    return () => {
+      const token = activeMountTokenRef.current;
+      activeMountTokenRef.current = null;
+      unmountRustSession(token);
+      for (const item of approvalQueueRef.current) {
+        item.reject(new Error("MCP_APP_UNMOUNTED"));
+      }
+      approvalQueueRef.current = [];
+    };
+  }, [unmountRustSession]);
 
   // Keep preloadedMount synced if provided by caller
   useEffect(() => {
     if (preloadedMount) {
+      const prev = activeMountTokenRef.current;
+      if (prev && prev !== preloadedMount.mount_token) {
+        unmountRustSession(prev);
+      }
+      activeMountTokenRef.current = preloadedMount.mount_token;
       setMount(preloadedMount);
       setLoading(false);
       setError(null);
     }
-  }, [preloadedMount]);
+  }, [preloadedMount, unmountRustSession]);
 
   // Fetch sanitized + CSP-wrapped HTML + per-mount 128-bit nonce from Rust host
   useEffect(() => {
@@ -128,10 +199,17 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
           resourceUri,
           sessionId,
         )) as McpUiResourceMountResponse;
-        if (!cancelled) {
-          setMount(res);
-          setLoading(false);
+        if (cancelled) {
+          unmountRustSession(res.mount_token);
+          return;
         }
+        const prev = activeMountTokenRef.current;
+        if (prev && prev !== res.mount_token) {
+          unmountRustSession(prev);
+        }
+        activeMountTokenRef.current = res.mount_token;
+        setMount(res);
+        setLoading(false);
       } catch (err) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -145,7 +223,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [connectorId, preloadedMount, reloadNonce, resourceUri, sessionId]);
+  }, [connectorId, preloadedMount, reloadNonce, resourceUri, sessionId, unmountRustSession]);
 
   const scheduleHeightUpdate = useCallback((nextRawHeight: number) => {
     const clamped = clampMcpAppHeight(nextRawHeight);
@@ -217,7 +295,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
         return response;
       }
 
-      // Pause the JSON-RPC call until the user explicitly approves or denies in the banner
+      // Enqueue FIFO approval prompt so concurrent calls never overwrite an active prompt
       const approvalId = response.approval_id;
       const argsPreview = (() => {
         try {
@@ -229,14 +307,17 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
       })();
 
       return await new Promise<McpAppCallToolResponse>((resolve, reject) => {
-        setPendingApproval({
-          approvalId,
-          connectorId: mount.connector_id,
-          toolName: requestedToolName,
-          argsPreview,
-          resolve,
-          reject,
-        });
+        setApprovalQueue((prev) => [
+          ...prev,
+          {
+            approvalId,
+            connectorId: mount.connector_id,
+            toolName: requestedToolName,
+            argsPreview,
+            resolve,
+            reject,
+          },
+        ]);
       });
     },
     [mount, onCallToolOverride, sessionId],
@@ -244,8 +325,8 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
 
   const resolvePendingApproval = useCallback(
     async (approved: boolean) => {
-      if (!pendingApproval || approvalBusy) return;
-      const current = pendingApproval;
+      if (!currentApproval || approvalBusy || !approvalSettled) return;
+      const current = currentApproval;
       setApprovalBusy(true);
       try {
         let outcome: McpAppCallToolResponse;
@@ -261,17 +342,17 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
             approved,
           )) as McpAppCallToolResponse;
         }
-        setPendingApproval(null);
+        setApprovalQueue((prev) => prev.filter((item) => item.approvalId !== current.approvalId));
         current.resolve(outcome);
       } catch (err) {
         const errorObj = err instanceof Error ? err : new Error(String(err));
-        setPendingApproval(null);
+        setApprovalQueue((prev) => prev.filter((item) => item.approvalId !== current.approvalId));
         current.reject(errorObj);
       } finally {
         setApprovalBusy(false);
       }
     },
-    [approvalBusy, onApproveToolOverride, pendingApproval],
+    [approvalBusy, approvalSettled, currentApproval, onApproveToolOverride],
   );
 
   // Strict event.source + 128-bit nonce bidirectional JSON-RPC 2.0 listener
@@ -286,16 +367,18 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
       postToIframe,
       onResize: scheduleHeightUpdate,
       onCallTool: handleCallTool,
-      onToggleAuxPane: (open, requestedTitle) => {
-        if (open) {
+      onToggleAuxPane: (open, requestedTitle, opts) => {
+        const action = opts?.action ?? (open ? "open" : "close");
+        const targetUri = opts?.resourceUri || mount.resource_uri;
+        if (action === "close" || (action === "toggle" && mode === "aux_pane")) {
+          onCloseAuxPane?.();
+        } else {
           onOpenInAuxPane?.({
             connectorId: mount.connector_id,
-            resourceUri: mount.resource_uri,
+            resourceUri: targetUri,
             title: requestedTitle || displayTitle,
             toolName,
           });
-        } else {
-          onCloseAuxPane?.();
         }
       },
       onSendMessage,
@@ -312,6 +395,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
     displayTitle,
     handleCallTool,
     locale,
+    mode,
     mount,
     onCloseAuxPane,
     onOpenInAuxPane,
@@ -321,9 +405,9 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
     toolName,
   ]);
 
-  // Automatic Light/Dark sp-* theme sync into the mounted iframe
+  // Automatic Light/Dark sp-* theme + locale sync into the mounted iframe
   useEffect(() => {
-    if (!mount || typeof document === "undefined" || typeof MutationObserver === "undefined") {
+    if (!mount || typeof document === "undefined") {
       return;
     }
     const pushTheme = () => {
@@ -331,16 +415,27 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
         jsonrpc: "2.0",
         method: "ui/notifications/theme-changed",
         nonce: mount.nonce,
-        params: { theme: buildMcpThemeTokens(isDocumentDark()) },
+        params: { theme: buildMcpThemeTokens(isDocumentDark()), locale },
       });
     };
+    pushTheme();
+    if (typeof MutationObserver === "undefined") {
+      return;
+    }
     const observer = new MutationObserver(pushTheme);
     observer.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["class", "data-theme"],
     });
+    const spModern = document.querySelector(".sp-modern");
+    if (spModern && spModern !== document.documentElement) {
+      observer.observe(spModern, {
+        attributes: true,
+        attributeFilter: ["class", "data-theme"],
+      });
+    }
     return () => observer.disconnect();
-  }, [mount, postToIframe]);
+  }, [locale, mount, postToIframe]);
 
   const isAux = mode === "aux_pane";
 
@@ -351,19 +446,19 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
       data-resource-uri={resourceUri}
       data-mode={mode}
       className={cn(
-        "flex flex-col overflow-hidden rounded-xl border border-sp-line bg-sp-surface-raised shadow-xs",
-        isAux ? "h-full w-full rounded-none border-0 shadow-none" : "w-full my-1.5",
+        "flex flex-col overflow-hidden rounded-sp-card border border-sp-line bg-sp-card shadow-card",
+        isAux ? "h-full w-full rounded-none border-0 shadow-none" : "w-full my-2",
         className,
       )}
     >
       {/* Header bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-3 py-1.5 text-xs">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-3 py-2 text-xs">
+        <div className="flex min-w-0 items-center gap-2">
           <Blocks className="h-3.5 w-3.5 shrink-0 text-sp-accent" strokeWidth={2} />
-          <span className="truncate font-medium text-sp-text" title={displayTitle}>
+          <span className="truncate font-semibold text-sp-text" title={displayTitle}>
             {displayTitle}
           </span>
-          <span className="shrink-0 rounded-full border border-sp-line bg-sp-hover px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary">
+          <span className="shrink-0 rounded-full border border-sp-line bg-sp-surface-muted px-2 py-0.5 text-xs text-sp-text-secondary">
             {connectorId}
           </span>
         </div>
@@ -376,7 +471,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
               onClick={() => setReloadNonce((n) => n + 1)}
               title={t("agent.mcpApps.reload")}
               aria-label={t("agent.mcpApps.reload")}
-              className="flex h-6 w-6 items-center justify-center rounded-md text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+              className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               <RefreshCw className="h-3 w-3" />
             </button>
@@ -395,7 +490,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
               }
               title={t("agent.mcpApps.openInAuxPane")}
               aria-label={t("agent.mcpApps.openInAuxPane")}
-              className="flex h-6 w-6 items-center justify-center rounded-md text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+              className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               <PanelRightOpen className="h-3.5 w-3.5" />
             </button>
@@ -407,7 +502,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
               onClick={onCloseAuxPane}
               title={t("agent.mcpApps.closeAuxPane")}
               aria-label={t("agent.mcpApps.closeAuxPane")}
-              className="flex h-6 w-6 items-center justify-center rounded-md text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+              className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -415,36 +510,46 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
         </div>
       </div>
 
-      {/* PermissionMode approval banner for mutating ui/call-tool requests */}
-      {pendingApproval && (
+      {/* PermissionMode approval banner (FIFO queued with click-settlement guard) */}
+      {currentApproval && (
         <div
           data-testid="mcp-app-approval-banner"
-          className="flex flex-col gap-2 border-b border-sp-line bg-sp-hover px-3 py-2 text-xs"
+          data-approval-id={currentApproval.approvalId}
+          data-queue-length={approvalQueue.length}
+          className="flex flex-col gap-2 border-b border-sp-line bg-sp-surface-muted px-3 py-2 text-xs"
         >
           <div className="flex items-start gap-2">
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-sp-accent" />
             <div className="min-w-0 flex-1">
-              <div className="font-medium text-sp-text">
-                {t("agent.mcpApps.approvalTitle")}
+              <div className="flex items-center gap-2 font-semibold text-sp-text">
+                <span>{t("agent.mcpApps.approvalTitle")}</span>
+                {approvalQueue.length > 1 && (
+                  <span
+                    data-testid="mcp-app-approval-queue-badge"
+                    className="rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-muted"
+                  >
+                    +{approvalQueue.length - 1}
+                  </span>
+                )}
               </div>
-              <div className="mt-0.5 text-sp-text-secondary">
+              <div className="mt-1 text-sp-text-secondary">
                 {t("agent.mcpApps.approvalDesc", {
-                  connector: pendingApproval.connectorId,
-                  tool: pendingApproval.toolName,
+                  connector: currentApproval.connectorId,
+                  tool: currentApproval.toolName,
                 })}
               </div>
-              <code className="mt-1 block truncate rounded bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line">
-                {pendingApproval.argsPreview}
+              <code className="mt-1 block truncate rounded-sp-sm bg-sp-surface px-2 py-1 font-mono text-xs text-sp-text-secondary border border-sp-line">
+                {currentApproval.argsPreview}
               </code>
             </div>
           </div>
-          <div className="flex items-center justify-end gap-1.5">
+          <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               data-testid="mcp-app-approval-deny"
-              disabled={approvalBusy}
+              disabled={approvalBusy || !approvalSettled}
               onClick={() => void resolvePendingApproval(false)}
-              className="inline-flex items-center gap-1 rounded-md border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50"
             >
               <X className="h-3 w-3" />
               {t("agent.mcpApps.denyBtn")}
@@ -452,9 +557,9 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
             <button
               type="button"
               data-testid="mcp-app-approval-allow"
-              disabled={approvalBusy}
+              disabled={approvalBusy || !approvalSettled}
               onClick={() => void resolvePendingApproval(true)}
-              className="inline-flex items-center gap-1 rounded-md bg-sp-accent px-2.5 py-1 text-xs font-medium text-white hover:opacity-90 cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-accent px-3 py-1 text-xs font-semibold text-sp-accent-ink hover:opacity-90 cursor-pointer disabled:opacity-50"
             >
               <Check className="h-3 w-3" />
               {t("agent.mcpApps.approveBtn")}
@@ -479,14 +584,14 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
           data-testid="mcp-app-error"
           className="flex flex-col items-start gap-2 bg-sp-surface p-3 text-xs text-sp-text-secondary"
         >
-          <div className="flex items-center gap-1.5 text-sp-text">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+          <div className="flex items-center gap-2 text-sp-text">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sp-warning-text" />
             <span>{t("agent.mcpApps.loadFailed", { error })}</span>
           </div>
           <button
             type="button"
             onClick={() => setReloadNonce((n) => n + 1)}
-            className="rounded-md border border-sp-line bg-sp-surface-raised px-2 py-1 text-xs text-sp-text hover:bg-sp-hover cursor-pointer"
+            className="rounded-sp-sm border border-sp-line bg-sp-elevated px-2 py-1 text-xs text-sp-text hover:bg-sp-hover cursor-pointer"
           >
             {t("agent.mcpApps.retry")}
           </button>

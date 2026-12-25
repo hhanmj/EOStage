@@ -8,7 +8,7 @@ use insar_agent_model::ToolDescription;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,12 +23,19 @@ const CACHE_TTL: Duration = Duration::from_secs(120);
 
 /// Maximum allowed raw HTML payload for a single MCP Apps `ui://` resource (2 MiB).
 pub const MAX_MCP_UI_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+/// Hard wire-byte ceiling enforced BEFORE heap/JSON allocation for HTTP and stdio RPC responses (4 MiB).
+pub const MAX_MCP_RPC_WIRE_BYTES: usize = 4 * 1024 * 1024;
+/// Bounded stdio reader channel depth to prevent unbounded background buffering.
+const STDIO_CHANNEL_BOUND: usize = 64;
 /// Maximum allowed byte length for a `ui://` resource URI.
 pub const MAX_MCP_UI_URI_BYTES: usize = 512;
 /// Canonical MIME type for MCP Apps HTML documents.
 pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 /// Host capability key advertised during MCP `initialize`.
 pub const MCP_UI_EXTENSION_CAPABILITY: &str = "io.modelcontextprotocol/ui";
+/// Primary and fallback MCP protocol versions for `initialize`.
+pub const MCP_PROTOCOL_VERSION_PRIMARY: &str = "2025-03-26";
+pub const MCP_PROTOCOL_VERSION_FALLBACK: &str = "2024-11-05";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,10 +117,26 @@ pub fn invalidate_connector_cache(connector_id: Option<&str>) {
     }
 }
 
+#[cfg(test)]
+pub fn seed_test_connector_tools(connector: &CustomConnectorRecord, tools: Vec<McpToolInfo>) {
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(
+            connector.id.clone(),
+            CachedToolsEntry {
+                endpoint: connector.endpoint.trim().to_owned(),
+                transport: connector.transport.clone(),
+                fetched_at: Instant::now(),
+                tools,
+            },
+        );
+    }
+}
+
 /// Strictly validates an MCP Apps `ui://` resource URI.
 /// Rejects any non-`ui://` scheme (`http://`, `https://`, `file://`, `data:`,
-/// `javascript:`, etc.), control/whitespace characters, path traversal (`..`),
-/// backslashes, empty resource path, or URIs exceeding `MAX_MCP_UI_URI_BYTES`.
+/// `javascript:`, etc.), empty authority (`ui:///...`), control/whitespace characters,
+/// backslashes, dot/traversal segments (`.` / `..`), percent-encoded traversal or control
+/// bytes (`%2e`, `%2f`, `%5c`, `%00`, `%0d`, `%0a`), or URIs exceeding `MAX_MCP_UI_URI_BYTES`.
 pub fn validate_ui_resource_uri(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_MCP_UI_URI_BYTES {
@@ -131,7 +154,50 @@ pub fn validate_ui_resource_uri(raw: &str) -> Result<String, String> {
     {
         return Err("MCP_UI_INVALID_URI: disallowed whitespace, control, or backslash".to_owned());
     }
-    if rest.split('/').any(|seg| seg == "..") {
+    // Require a non-empty authority immediately following `ui://` (reject `ui:///...`, `ui://?x`, `ui://#x`).
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority == "."
+        || authority == ".."
+        || authority.contains('%')
+        || authority.contains('@')
+    {
+        return Err("MCP_UI_INVALID_URI: invalid or empty resource authority".to_owned());
+    }
+    // Reject malformed percent encodings and any percent-encoded traversal/separator/control bytes.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("MCP_UI_INVALID_URI: truncated percent-encoding".to_owned());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err("MCP_UI_INVALID_URI: invalid percent-encoding".to_owned());
+            };
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded <= 0x1f
+                || decoded == 0x7f
+                || decoded == b'.'
+                || decoded == b'/'
+                || decoded == b'\\'
+            {
+                return Err(
+                    "MCP_UI_INVALID_URI: percent-encoded traversal or control byte is forbidden"
+                        .to_owned(),
+                );
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    // Reject `.` or `..` segments in the path component.
+    let path_only = rest.split(['?', '#']).next().unwrap_or(rest);
+    if path_only.split('/').any(|seg| seg == "." || seg == "..") {
         return Err("MCP_UI_INVALID_URI: path traversal segment is forbidden".to_owned());
     }
     Ok(trimmed.to_owned())
@@ -283,6 +349,71 @@ fn parse_json_or_sse_rpc_response(body: &str, expected_id: u64) -> Result<Value,
     last_candidate.unwrap_or_else(|| Err("MCP_UNPARSABLE_RESPONSE".to_owned()))
 }
 
+/// Reads at most `max_bytes` from `reader` before allocating a full `String` or parsing JSON.
+/// If the stream produces `max_bytes + 1` bytes, stops immediately and returns `MCP_UI_PAYLOAD_TOO_LARGE`.
+fn read_bounded_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| insar_agent::history::outbound_text(&format!("MCP_READ_ERROR: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "MCP_UI_PAYLOAD_TOO_LARGE: wire payload exceeds {max_bytes} byte ceiling"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads a single newline-delimited UTF-8 line from `reader`, enforcing `max_bytes` BEFORE
+/// allocating an unbounded line buffer.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("MCP_STDIO_READ_ERROR: {e}"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let line = String::from_utf8(buf).map_err(|_| "MCP_STDIO_INVALID_UTF8".to_owned())?;
+            return Ok(Some(line));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let to_copy = &available[..pos];
+            let trimmed_len = if to_copy.ends_with(b"\r") {
+                to_copy.len() - 1
+            } else {
+                to_copy.len()
+            };
+            if buf.len().saturating_add(trimmed_len) > max_bytes {
+                reader.consume(pos + 1);
+                return Err(format!(
+                    "MCP_UI_PAYLOAD_TOO_LARGE: stdio line exceeds {max_bytes} byte ceiling"
+                ));
+            }
+            buf.extend_from_slice(&to_copy[..trimmed_len]);
+            reader.consume(pos + 1);
+            let line = String::from_utf8(buf).map_err(|_| "MCP_STDIO_INVALID_UTF8".to_owned())?;
+            return Ok(Some(line));
+        }
+        let avail_len = available.len();
+        if buf.len().saturating_add(avail_len) > max_bytes {
+            reader.consume(avail_len);
+            return Err(format!(
+                "MCP_UI_PAYLOAD_TOO_LARGE: stdio line exceeds {max_bytes} byte ceiling"
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
 fn post_http_jsonrpc(
     client: &reqwest::blocking::Client,
     endpoint: &str,
@@ -313,7 +444,8 @@ fn post_http_jsonrpc(
     }
     let status = resp.status();
     if !status.is_success() {
-        let txt = resp.text().unwrap_or_default();
+        let err_bytes = read_bounded_bytes(resp, 4096).unwrap_or_default();
+        let txt = String::from_utf8_lossy(&err_bytes);
         return Err(insar_agent::history::outbound_text(&format!(
             "MCP HTTP {status}: {}",
             txt.chars().take(240).collect::<String>()
@@ -322,9 +454,15 @@ fn post_http_jsonrpc(
     let Some(id) = expected_id else {
         return Ok(Value::Null);
     };
-    let text = resp
-        .text()
-        .map_err(|e| insar_agent::history::outbound_text(&format!("MCP_HTTP_READ_ERROR: {e}")))?;
+    if let Some(content_len) = resp.content_length() {
+        if content_len > MAX_MCP_RPC_WIRE_BYTES as u64 {
+            return Err(format!(
+                "MCP_UI_PAYLOAD_TOO_LARGE: HTTP Content-Length {content_len} exceeds {MAX_MCP_RPC_WIRE_BYTES} byte ceiling"
+            ));
+        }
+    }
+    let raw_bytes = read_bounded_bytes(resp, MAX_MCP_RPC_WIRE_BYTES)?;
+    let text = String::from_utf8(raw_bytes).map_err(|_| "MCP_HTTP_INVALID_UTF8".to_owned())?;
     parse_json_or_sse_rpc_response(&text, id)
 }
 
@@ -385,7 +523,7 @@ fn parse_shell_command_words(cmd: &str) -> Vec<String> {
 struct StdioSession {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
-    rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<Result<String, String>>,
 }
 
 impl StdioSession {
@@ -413,17 +551,21 @@ impl StdioSession {
             .stdout
             .take()
             .ok_or_else(|| "MCP_STDIO_NO_STDOUT".to_owned())?;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(STDIO_CHANNEL_BOUND);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        if tx.send(l).is_err() {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_bounded_line(&mut reader, MAX_MCP_RPC_WIRE_BYTES) {
+                    Ok(Some(line)) => {
+                        if tx.send(Ok(line)).is_err() {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
                 }
             }
         });
@@ -457,7 +599,7 @@ impl StdioSession {
             let line = self
                 .rx
                 .recv_timeout(remaining)
-                .map_err(|_| "MCP_STDIO_TIMEOUT".to_owned())?;
+                .map_err(|_| "MCP_STDIO_TIMEOUT".to_owned())??;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -487,11 +629,11 @@ impl Drop for StdioSession {
     }
 }
 
-/// Builds MCP `initialize` params advertising the `io.modelcontextprotocol/ui`
-/// host capability so MCP Apps servers can emit `_meta.ui.resourceUri` metadata.
-pub fn initialize_params() -> Value {
+/// Builds MCP `initialize` params for a specific protocol version advertising the
+/// `io.modelcontextprotocol/ui` host capability.
+pub fn initialize_params_with_version(protocol_version: &str) -> Value {
     json!({
-        "protocolVersion": "2025-03-26",
+        "protocolVersion": protocol_version,
         "capabilities": {
             "experimental": {
                 MCP_UI_EXTENSION_CAPABILITY: {
@@ -507,18 +649,42 @@ pub fn initialize_params() -> Value {
     })
 }
 
+/// Builds MCP `initialize` params advertising the `io.modelcontextprotocol/ui`
+/// host capability so MCP Apps servers can emit `_meta.ui.resourceUri` metadata.
+pub fn initialize_params() -> Value {
+    initialize_params_with_version(MCP_PROTOCOL_VERSION_PRIMARY)
+}
+
+fn is_protocol_version_negotiation_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("protocol")
+        || lower.contains("version")
+        || lower.contains("unsupported")
+        || lower.contains("-32602")
+}
+
 fn initialize_http_session(
     client: &reqwest::blocking::Client,
     endpoint: &str,
     sid: &mut Option<String>,
 ) -> Result<Value, String> {
-    let init_res = post_http_jsonrpc(
+    let init_res = match post_http_jsonrpc(
         client,
         endpoint,
         sid,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params()}),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params_with_version(MCP_PROTOCOL_VERSION_PRIMARY)}),
         Some(1),
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(err) if is_protocol_version_negotiation_error(&err) => post_http_jsonrpc(
+            client,
+            endpoint,
+            sid,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params_with_version(MCP_PROTOCOL_VERSION_FALLBACK)}),
+            Some(1),
+        )?,
+        Err(err) => return Err(err),
+    };
     let _ = post_http_jsonrpc(
         client,
         endpoint,
@@ -533,7 +699,21 @@ fn initialize_stdio_session(
     session: &mut StdioSession,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let init_res = session.request(1, "initialize", initialize_params(), timeout)?;
+    let init_res = match session.request(
+        1,
+        "initialize",
+        initialize_params_with_version(MCP_PROTOCOL_VERSION_PRIMARY),
+        timeout,
+    ) {
+        Ok(res) => res,
+        Err(err) if is_protocol_version_negotiation_error(&err) => session.request(
+            1,
+            "initialize",
+            initialize_params_with_version(MCP_PROTOCOL_VERSION_FALLBACK),
+            timeout,
+        )?,
+        Err(err) => return Err(err),
+    };
     let _ = session.send_notification("notifications/initialized", json!({}));
     Ok(init_res)
 }
@@ -618,16 +798,51 @@ fn parse_resources_list(res: &Value) -> Vec<McpResourceInfo> {
         .collect()
 }
 
+/// Strictly requires `text/html;profile=mcp-app` (case-insensitive media type and
+/// `profile=mcp-app` parameter, optional quotes/whitespace and `charset=utf-8`).
+/// Rejects missing/empty MIME types, bare `text/html`, and any other profile.
 fn normalize_mcp_app_mime(raw: Option<&str>) -> Result<String, String> {
     let Some(m) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(MCP_APP_MIME_TYPE.to_owned());
+        return Err(
+            "MCP_UI_UNSUPPORTED_MIME: missing mimeType (expected text/html;profile=mcp-app)"
+                .to_owned(),
+        );
     };
-    let lower = m.to_ascii_lowercase();
-    if lower == MCP_APP_MIME_TYPE || lower == "text/html" || lower.starts_with("text/html;") {
-        Ok(m.to_owned())
-    } else {
-        Err(format!("MCP_UI_UNSUPPORTED_MIME: {m}"))
+    let mut parts = m.split(';');
+    let media_type = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if media_type != "text/html" {
+        return Err(format!("MCP_UI_UNSUPPORTED_MIME: {m}"));
     }
+    let mut has_mcp_app_profile = false;
+    for param in parts {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            return Err(format!("MCP_UI_UNSUPPORTED_MIME: {m}"));
+        };
+        let k = key.trim().to_ascii_lowercase();
+        let v = val
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_ascii_lowercase();
+        if k == "profile" {
+            if v == "mcp-app" {
+                has_mcp_app_profile = true;
+            } else {
+                return Err(format!("MCP_UI_UNSUPPORTED_MIME: {m}"));
+            }
+        }
+    }
+    if !has_mcp_app_profile {
+        return Err(format!(
+            "MCP_UI_UNSUPPORTED_MIME: missing profile=mcp-app parameter in '{m}'"
+        ));
+    }
+    Ok(MCP_APP_MIME_TYPE.to_owned())
 }
 
 fn parse_ui_resource_read_result(
@@ -787,6 +1002,9 @@ fn probe_stdio(
 pub fn list_connector_resources(
     connector: &CustomConnectorRecord,
 ) -> Result<Vec<McpResourceInfo>, String> {
+    if !connector.enabled {
+        return Err("MCP_CONNECTOR_DISABLED".to_owned());
+    }
     let endpoint = connector.endpoint.trim();
     if endpoint.is_empty() {
         return Err("MCP_EMPTY_ENDPOINT".to_owned());
@@ -817,6 +1035,9 @@ pub fn read_connector_ui_resource(
     connector: &CustomConnectorRecord,
     resource_uri: &str,
 ) -> Result<McpResourceContent, String> {
+    if !connector.enabled {
+        return Err("MCP_CONNECTOR_DISABLED".to_owned());
+    }
     let valid_uri = validate_ui_resource_uri(resource_uri)?;
     let endpoint = connector.endpoint.trim();
     if endpoint.is_empty() {
@@ -945,29 +1166,55 @@ pub fn is_connector_tool_read_only(
     false
 }
 
+/// Returns the connector's declared `tools/list` (from fresh cache or a live probe).
+fn resolve_connector_tools_list(
+    connector: &CustomConnectorRecord,
+) -> Result<Vec<McpToolInfo>, String> {
+    if !connector.enabled {
+        return Err("MCP_CONNECTOR_DISABLED".to_owned());
+    }
+    if connector.endpoint.trim().is_empty() {
+        return Err("MCP_EMPTY_ENDPOINT".to_owned());
+    }
+    let cached = cache().lock().ok().and_then(|g| {
+        g.get(&connector.id)
+            .filter(|e| {
+                e.endpoint == connector.endpoint.trim()
+                    && e.transport == connector.transport
+                    && e.fetched_at.elapsed() < CACHE_TTL
+            })
+            .map(|e| e.tools.clone())
+    });
+    if let Some(list) = cached {
+        return Ok(list);
+    }
+    let probed = probe_connector_tools(connector);
+    if !probed.ok {
+        return Err(format!(
+            "MCP_TOOLS_PROBE_FAILED: {}",
+            probed.error.unwrap_or_else(|| "unknown error".to_owned())
+        ));
+    }
+    Ok(probed.tools)
+}
+
+/// Verifies that `raw_tool_name` is explicitly declared in the connector's `tools/list`.
+pub fn is_tool_declared_for_connector(
+    connector: &CustomConnectorRecord,
+    raw_tool_name: &str,
+) -> Result<bool, String> {
+    let tools = resolve_connector_tools_list(connector)?;
+    Ok(tools.iter().any(|t| t.name == raw_tool_name))
+}
+
 /// Fail-closed read-only check for a single connector's raw tool name.
 /// Probes the connector on cache miss (safe because callers run on `spawn_blocking`).
 pub fn is_tool_read_only_for_connector(
     connector: &CustomConnectorRecord,
     raw_tool_name: &str,
 ) -> bool {
-    if !connector.enabled || connector.endpoint.trim().is_empty() {
+    let Ok(tools) = resolve_connector_tools_list(connector) else {
         return false;
-    }
-    let tools = {
-        let cached = cache().lock().ok().and_then(|g| {
-            g.get(&connector.id)
-                .filter(|e| {
-                    e.endpoint == connector.endpoint.trim()
-                        && e.transport == connector.transport
-                        && e.fetched_at.elapsed() < CACHE_TTL
-                })
-                .map(|e| e.tools.clone())
-        });
-        match cached {
-            Some(list) => list,
-            None => probe_connector_tools(connector).tools,
-        }
     };
     tools
         .iter()
@@ -1492,5 +1739,83 @@ mod tests {
         }));
 
         invalidate_connector_cache(Some(&conn.id));
+    }
+
+    #[test]
+    fn bounded_wire_readers_reject_oversized_payloads_before_allocation() {
+        // HTTP bounded byte reader accepts exact ceiling and rejects ceiling + 1.
+        let exact = vec![b'x'; 64];
+        assert_eq!(read_bounded_bytes(exact.as_slice(), 64).unwrap().len(), 64);
+        let over = std::io::repeat(b'x'); // Infinite stream proves we stop at max_bytes + 1!
+        let err = read_bounded_bytes(over, 128).unwrap_err();
+        assert!(err.contains("MCP_UI_PAYLOAD_TOO_LARGE"));
+
+        // Stdio bounded line reader stops immediately on an infinite line without newline.
+        let mut inf_reader = BufReader::new(std::io::repeat(b'A'));
+        let line_err = read_bounded_line(&mut inf_reader, 128).unwrap_err();
+        assert!(line_err.contains("MCP_UI_PAYLOAD_TOO_LARGE"));
+
+        // Normal newline-delimited lines pass cleanly.
+        let mut normal = BufReader::new(&b"{\"ok\":true}\r\n{\"n\":2}\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut normal, 128).unwrap().as_deref(),
+            Some("{\"ok\":true}")
+        );
+        assert_eq!(
+            read_bounded_line(&mut normal, 128).unwrap().as_deref(),
+            Some("{\"n\":2}")
+        );
+        assert_eq!(read_bounded_line(&mut normal, 128).unwrap(), None);
+    }
+
+    #[test]
+    fn strict_mcp_app_mime_and_uri_validation_rejects_bypass_vectors() {
+        // Strict profile=mcp-app MIME checks
+        assert!(normalize_mcp_app_mime(Some("text/html;profile=mcp-app")).is_ok());
+        assert!(
+            normalize_mcp_app_mime(Some("TEXT/HTML; profile=\"mcp-app\"; charset=utf-8")).is_ok()
+        );
+        assert!(normalize_mcp_app_mime(None).is_err());
+        assert!(normalize_mcp_app_mime(Some("")).is_err());
+        assert!(normalize_mcp_app_mime(Some("text/html")).is_err());
+        assert!(normalize_mcp_app_mime(Some("text/html; charset=utf-8")).is_err());
+        assert!(normalize_mcp_app_mime(Some("text/html; profile=other")).is_err());
+        assert!(normalize_mcp_app_mime(Some("application/javascript")).is_err());
+
+        // Strict ui:// URI validation (authority + percent-encoded traversal/control bytes)
+        assert!(validate_ui_resource_uri("ui://eo-viz/coherence-chart").is_ok());
+        for bad in [
+            "ui:///etc/passwd",
+            "ui://",
+            "ui://?x=1",
+            "ui://a/./b",
+            "ui://a/../b",
+            "ui://a/%2e%2e/b",
+            "ui://a/%2E/b",
+            "ui://a/%2f/b",
+            "ui://a/%5c/b",
+            "ui://a/%00",
+            "ui://a/%0d%0a",
+            "ui://a/%zz",
+            "ui://a\\b",
+            "https://example.com/app",
+        ] {
+            assert!(
+                validate_ui_resource_uri(bad).is_err(),
+                "expected URI to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_protocol_version_fallback_params() {
+        let primary = initialize_params();
+        assert_eq!(primary["protocolVersion"], MCP_PROTOCOL_VERSION_PRIMARY);
+        let fallback = initialize_params_with_version(MCP_PROTOCOL_VERSION_FALLBACK);
+        assert_eq!(fallback["protocolVersion"], "2024-11-05");
+        assert!(is_protocol_version_negotiation_error(
+            "Unsupported protocolVersion"
+        ));
+        assert!(!is_protocol_version_negotiation_error("connection refused"));
     }
 }

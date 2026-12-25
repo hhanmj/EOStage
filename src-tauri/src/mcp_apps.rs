@@ -10,8 +10,10 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
+use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::application::CustomConnectorRecord;
 use crate::mcp_client::{self, McpResourceContent, MAX_MCP_UI_RESOURCE_BYTES, MCP_APP_MIME_TYPE};
@@ -24,6 +26,10 @@ pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 pub const RATE_LIMIT_MAX_CALLS_PER_WINDOW: usize = 20;
 pub const RATE_LIMIT_MAX_CONCURRENT: usize = 4;
 pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
+pub const MAX_PENDING_APPROVALS_TOTAL: usize = 64;
+pub const MAX_PENDING_APPROVALS_PER_MOUNT: usize = 4;
+pub const MAX_UI_TOOL_ARGUMENTS_BYTES: usize = 64 * 1024;
+const MAX_AUDIT_LOG_ENTRIES: usize = 256;
 
 /// Built-in EOStage tool names that an MCP App `ui/call-tool` must NEVER be
 /// allowed to invoke (strict same-connector isolation).
@@ -90,41 +96,145 @@ pub fn generate_nonce_hex_128() -> Result<String, String> {
     Ok(out)
 }
 
-/// Builds the strict Content-Security-Policy header injected into every MCP App
-/// `srcdoc` document. External network access (`connect-src 'none'`), framing
-/// (`frame-src 'none'`, `frame-ancestors 'none'`), form posts (`form-action 'none'`),
-/// and `<base>` overrides (`base-uri 'none'`) are unconditionally blocked.
-pub fn build_mcp_app_csp(nonce: &str) -> String {
-    format!(
-        "default-src 'none'; script-src 'unsafe-inline' 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
-    )
+/// Builds the strict Content-Security-Policy `<meta>` directive injected at byte 0
+/// of every MCP App `srcdoc` document.
+///
+/// Per CSP2/3 §6.6.2, `script-src` uses `'unsafe-inline'` WITHOUT `'nonce-...'` so
+/// legitimate third-party MCP App inline scripts execute inside the opaque-origin
+/// sandboxed iframe while external scripts, network requests (`connect-src 'none'`),
+/// form submissions (`form-action 'none'`), nested frames (`frame-src 'none'`),
+/// and `<base>` overrides (`base-uri 'none'`) remain unconditionally blocked.
+/// `frame-ancestors` is intentionally omitted because `<meta>` CSP ignores it.
+pub fn build_mcp_app_csp() -> String {
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'".to_owned()
 }
 
-/// Strips dangerous `<base ...>`, `</base>`, `<meta http-equiv="refresh" ...>`,
-/// and `<meta http-equiv="Content-Security-Policy..." ...>` tags from raw HTML
-/// without corrupting surrounding markup.
-pub fn strip_dangerous_html_tags(raw_html: &str) -> String {
-    let mut out = String::with_capacity(raw_html.len());
-    let bytes = raw_html.as_bytes();
+/// HTML5 RAWTEXT/RCDATA elements whose contents must be copied verbatim until
+/// their matching closing tag so embedded `<meta>`/`<base>` text in JS/CSS/title
+/// is never misparsed as markup.
+const RAWTEXT_ELEMENTS: &[&str] = &[
+    "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes",
+];
+
+fn is_html_tag_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b'/' || b == b'>'
+}
+
+/// Decodes HTML5 decimal/hex character references and common ASCII named entities
+/// so entity-obfuscated attribute names/values (e.g. `http&#x2d;equiv`) cannot
+/// bypass sanitization.
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(tag_end) = find_html_tag_end(raw_html, i) {
-                let tag_slice = &raw_html[i..=tag_end];
-                if should_strip_tag(tag_slice) {
-                    i = tag_end + 1;
-                    continue;
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = input[i + 1..].find(';') {
+                let entity = &input[i + 1..i + 1 + semi_rel];
+                if !entity.is_empty() && entity.len() <= 16 {
+                    let decoded: Option<char> = if let Some(hex) = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = entity.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        match entity.to_ascii_lowercase().as_str() {
+                            "amp" => Some('&'),
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            "colon" => Some(':'),
+                            "hyphen" | "dash" => Some('-'),
+                            "tab" => Some('\t'),
+                            "newline" => Some('\n'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(ch) = decoded {
+                        if ch != '\0' {
+                            out.push(ch);
+                        }
+                        i += semi_rel + 2;
+                        continue;
+                    }
                 }
-                out.push_str(tag_slice);
-                i = tag_end + 1;
-                continue;
             }
         }
-        let ch = raw_html[i..].chars().next().unwrap();
+        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
     out
+}
+
+/// Parses HTML attributes from the portion of a start tag after the tag name.
+fn parse_html_attributes(attr_src: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = attr_src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let raw_name = &attr_src[name_start..i];
+        let norm_name: String = decode_html_entities(raw_name)
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val = &attr_src[val_start..i];
+                if i < bytes.len() && bytes[i] == q {
+                    i += 1;
+                }
+                decode_html_entities(val)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                decode_html_entities(&attr_src[val_start..i])
+            }
+        } else {
+            String::new()
+        };
+        attrs.push((norm_name, value));
+    }
+    attrs
 }
 
 fn find_html_tag_end(src: &str, start: usize) -> Option<usize> {
@@ -152,75 +262,141 @@ fn find_html_tag_end(src: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn should_strip_tag(tag_slice: &str) -> bool {
-    let inner = tag_slice
-        .trim_start_matches('<')
-        .trim_end_matches('>')
-        .trim();
-    if inner.is_empty() {
-        return false;
-    }
-    let lower = inner.to_ascii_lowercase();
-    let is_closing = lower.starts_with('/');
-    let after_slash = if is_closing {
-        lower[1..].trim_start()
-    } else {
-        lower.as_str()
-    };
-    let tag_name: String = after_slash
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
-        .collect();
-
-    if tag_name == "base" {
-        return true;
-    }
-    if !is_closing && tag_name == "meta" {
-        if let Some(val) = extract_attr_value_lower(&lower, "http-equiv") {
-            let norm = val.trim();
-            if norm == "refresh"
-                || norm == "content-security-policy"
-                || norm == "content-security-policy-report-only"
+/// Finds the end byte index (inclusive of `>`) of the matching closing tag for a
+/// RAWTEXT element (e.g. `</script>`), respecting tag name boundaries.
+fn find_rawtext_close_end(src: &str, from: usize, tag_name: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let target = tag_name.as_bytes();
+    let mut i = from;
+    while i + 2 + target.len() <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let name_start = i + 2;
+            let name_end = name_start + target.len();
+            if bytes[name_start..name_end].eq_ignore_ascii_case(target)
+                && (name_end == bytes.len() || is_html_tag_boundary(bytes[name_end]))
             {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn extract_attr_value_lower(lower_tag_inner: &str, attr_name: &str) -> Option<String> {
-    let bytes = lower_tag_inner.as_bytes();
-    let mut pos = 0usize;
-    while let Some(found) = lower_tag_inner[pos..].find(attr_name) {
-        let abs = pos + found;
-        let before_ok = abs == 0 || bytes[abs - 1].is_ascii_whitespace() || bytes[abs - 1] == b'/';
-        let after_idx = abs + attr_name.len();
-        if before_ok && after_idx < bytes.len() {
-            let rest = lower_tag_inner[after_idx..].trim_start();
-            if let Some(after_eq) = rest.strip_prefix('=') {
-                let val_start = after_eq.trim_start();
-                if let Some(q) = val_start.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                    let after_q = &val_start[1..];
-                    if let Some(end_q) = after_q.find(q) {
-                        return Some(after_q[..end_q].to_owned());
-                    }
-                } else {
-                    let token: String = val_start
-                        .chars()
-                        .take_while(|c| !c.is_whitespace() && *c != '/' && *c != '>')
-                        .collect();
-                    return Some(token);
+                if let Some(end) = bytes[name_end..].iter().position(|&b| b == b'>') {
+                    return Some(name_end + end);
                 }
+                return Some(bytes.len() - 1);
             }
         }
-        pos = abs + attr_name.len();
+        i += 1;
     }
     None
 }
 
-/// Sanitizes raw MCP App HTML and injects the strict CSP `<meta>` tag and
-/// 128-bit per-mount nonce metadata.
+/// HTML5-aware sanitizer that removes NUL bytes, `<!DOCTYPE ...>`, `<base>`/`</base>`,
+/// ALL `<meta http-equiv=...>` tags, and spoofed `<meta name="eostage-mcp-nonce">` tags
+/// while preserving HTML comments (`<!-- ... -->`) and RAWTEXT elements (`<script>`,
+/// `<style>`, `<textarea>`, `<title>`, etc.) verbatim.
+pub fn strip_dangerous_html_tags(raw_html: &str) -> String {
+    // Strip NUL bytes up front so `<me\0ta ...>` cannot evade tag tokenization.
+    let cleaned_storage: String;
+    let src = if raw_html.as_bytes().contains(&0) {
+        cleaned_storage = raw_html.replace('\0', "");
+        cleaned_storage.as_str()
+    } else {
+        raw_html
+    };
+
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // 1. HTML comment: `<!-- ... -->` (preserve verbatim; tags inside comments are inert)
+            if src[i..].starts_with("<!--") {
+                let end = src[i + 4..]
+                    .find("-->")
+                    .map(|rel| i + 4 + rel + 3)
+                    .unwrap_or(bytes.len());
+                out.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+
+            // 2. Markup declaration (`<!DOCTYPE ...>`, CDATA, bogus comment)
+            if i + 1 < bytes.len() && bytes[i + 1] == b'!' {
+                let end = find_html_tag_end(src, i)
+                    .map(|e| e + 1)
+                    .unwrap_or(bytes.len());
+                let decl = &src[i..end];
+                let is_doctype = decl.len() >= 9 && decl[..9].eq_ignore_ascii_case("<!doctype");
+                if !is_doctype {
+                    out.push_str(decl);
+                }
+                i = end;
+                continue;
+            }
+
+            // 3. Start or end tag (`<tag ...>` or `</tag>`)
+            if i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/') {
+                if let Some(tag_end) = find_html_tag_end(src, i) {
+                    let tag_slice = &src[i..=tag_end];
+                    let is_closing = bytes[i + 1] == b'/';
+                    let mut name_start = if is_closing { i + 2 } else { i + 1 };
+                    while name_start < tag_end && bytes[name_start].is_ascii_whitespace() {
+                        name_start += 1;
+                    }
+                    let mut name_end = name_start;
+                    while name_end < tag_end && !is_html_tag_boundary(bytes[name_end]) {
+                        name_end += 1;
+                    }
+                    let tag_name = src[name_start..name_end].to_ascii_lowercase();
+                    let attr_src = if name_end < tag_end {
+                        &src[name_end..tag_end]
+                    } else {
+                        ""
+                    };
+
+                    // Strip all `<base>` / `</base>` tags.
+                    if tag_name == "base" {
+                        i = tag_end + 1;
+                        continue;
+                    }
+
+                    // Strip ALL `<meta http-equiv=...>` tags and spoofed nonce `<meta>` tags.
+                    if !is_closing && tag_name == "meta" {
+                        let attrs = parse_html_attributes(attr_src);
+                        let has_http_equiv = attrs.iter().any(|(k, _)| k == "http-equiv");
+                        let spoofs_nonce = attrs.iter().any(|(k, v)| {
+                            k == "name" && v.trim().eq_ignore_ascii_case("eostage-mcp-nonce")
+                        });
+                        if has_http_equiv || spoofs_nonce {
+                            i = tag_end + 1;
+                            continue;
+                        }
+                    }
+
+                    out.push_str(tag_slice);
+                    i = tag_end + 1;
+
+                    // If this is a non-self-closing RAWTEXT start tag, copy verbatim through its close tag.
+                    let self_closing = tag_slice.ends_with("/>");
+                    if !is_closing && !self_closing && RAWTEXT_ELEMENTS.contains(&tag_name.as_str())
+                    {
+                        let close_end = find_rawtext_close_end(src, i, &tag_name)
+                            .map(|e| e + 1)
+                            .unwrap_or(bytes.len());
+                        out.push_str(&src[i..close_end]);
+                        i = close_end;
+                    }
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Sanitizes raw MCP App HTML and unconditionally prepends EOStage's authoritative
+/// `<!DOCTYPE html><head><meta http-equiv="Content-Security-Policy" ...>...</head>`
+/// preamble at byte 0 so `<header>`, `<!-- <head> -->`, or malformed markup can never
+/// displace the CSP outside `<head>`.
 pub fn sanitize_and_wrap_mcp_app_html(
     raw_html: &str,
     nonce: &str,
@@ -236,44 +412,14 @@ pub fn sanitize_and_wrap_mcp_app_html(
         return Err("MCP_APP_INVALID_NONCE".to_owned());
     }
     let stripped = strip_dangerous_html_tags(raw_html);
-    let csp = build_mcp_app_csp(nonce);
-    let injected_head = format!(
-        "<meta charset=\"utf-8\" />\n<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\" />\n<meta name=\"eostage-mcp-nonce\" content=\"{nonce}\" />\n<script nonce=\"{nonce}\">Object.defineProperty(window,\"__EOSTAGE_MCP_NONCE__\",{{value:\"{nonce}\",writable:false,configurable:false}});</script>"
+    let csp = build_mcp_app_csp();
+    let preamble = format!(
+        "<!DOCTYPE html><head><meta charset=\"utf-8\" /><meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\" /><meta name=\"eostage-mcp-nonce\" content=\"{nonce}\" /><script>(function(){{try{{Object.defineProperty(window,\"__EOSTAGE_MCP_NONCE__\",{{value:\"{nonce}\",writable:false,configurable:false}});}}catch(_){{window.__EOSTAGE_MCP_NONCE__=\"{nonce}\";}}}})();</script></head>"
     );
-
-    let lower = stripped.to_ascii_lowercase();
-    let wrapped = if let Some(head_pos) = lower.find("<head") {
-        if let Some(head_end) = find_html_tag_end(&stripped, head_pos) {
-            let mut buf = String::with_capacity(stripped.len() + injected_head.len() + 2);
-            buf.push_str(&stripped[..=head_end]);
-            buf.push('\n');
-            buf.push_str(&injected_head);
-            buf.push('\n');
-            buf.push_str(&stripped[head_end + 1..]);
-            buf
-        } else {
-            format!(
-                "<!DOCTYPE html><html><head>{injected_head}</head><body>{stripped}</body></html>"
-            )
-        }
-    } else if let Some(html_pos) = lower.find("<html") {
-        if let Some(html_end) = find_html_tag_end(&stripped, html_pos) {
-            let mut buf = String::with_capacity(stripped.len() + injected_head.len() + 16);
-            buf.push_str(&stripped[..=html_end]);
-            buf.push_str("\n<head>\n");
-            buf.push_str(&injected_head);
-            buf.push_str("\n</head>\n");
-            buf.push_str(&stripped[html_end + 1..]);
-            buf
-        } else {
-            format!(
-                "<!DOCTYPE html><html><head>{injected_head}</head><body>{stripped}</body></html>"
-            )
-        }
-    } else {
-        format!("<!DOCTYPE html><html><head>{injected_head}</head><body>{stripped}</body></html>")
-    };
-
+    let mut wrapped = String::with_capacity(preamble.len() + stripped.len() + 1);
+    wrapped.push_str(&preamble);
+    wrapped.push('\n');
+    wrapped.push_str(&stripped);
     Ok((wrapped, csp))
 }
 
@@ -474,11 +620,27 @@ struct PendingUiToolApproval {
     created_at: Instant,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpAppToolAuditEntry {
+    pub timestamp_ms: u64,
+    pub approval_id: String,
+    pub connector_id: String,
+    pub tool_name: String,
+    pub mount_token_prefix: String,
+    pub approved: bool,
+    pub status: McpAppCallStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct McpAppHostInner {
     cache: McpUiResourceCache,
     mounts: HashMap<String, McpAppMountSession>,
     pending_approvals: HashMap<String, PendingUiToolApproval>,
+    /// Rate-limit windows keyed by `(connector_id, resource_uri)` so remounting cannot bypass limits.
+    resource_rate_limits: HashMap<(String, String), VecDeque<Instant>>,
+    audit_log: VecDeque<McpAppToolAuditEntry>,
 }
 
 /// Managed Tauri state for the MCP Apps host runtime.
@@ -496,6 +658,9 @@ impl McpAppHostState {
         resource_uri: &str,
         session_id: Option<String>,
     ) -> Result<McpUiResourceMountResponse, String> {
+        if !connector.enabled {
+            return Err("MCP_CONNECTOR_DISABLED".to_owned());
+        }
         let valid_uri = mcp_client::validate_ui_resource_uri(resource_uri)?;
         let now = Instant::now();
 
@@ -585,40 +750,80 @@ impl McpAppHostState {
         permission_mode: PermissionMode,
         connector: &CustomConnectorRecord,
     ) -> Result<McpAppCallToolResponse, String> {
+        if !connector.enabled {
+            return Err("MCP_CONNECTOR_DISABLED".to_owned());
+        }
+        let args_bytes = serde_json::to_vec(&arguments)
+            .map_err(|_| "MCP_APP_INVALID_ARGS".to_owned())?
+            .len();
+        if args_bytes > MAX_UI_TOOL_ARGUMENTS_BYTES {
+            return Err(format!(
+                "MCP_APP_ARGS_TOO_LARGE: {args_bytes} bytes exceeds {MAX_UI_TOOL_ARGUMENTS_BYTES} byte cap"
+            ));
+        }
         let now = Instant::now();
         let raw_tool_name = {
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| "MCP_APP_STATE_LOCK_ERROR".to_owned())?;
-            let Some(mount) = guard.mounts.get_mut(mount_token) else {
-                return Err("MCP_APP_UNKNOWN_MOUNT_TOKEN".to_owned());
+            let (mount_connector_id, mount_resource_uri) = {
+                let Some(mount) = guard.mounts.get_mut(mount_token) else {
+                    return Err("MCP_APP_UNKNOWN_MOUNT_TOKEN".to_owned());
+                };
+                let normalized = validate_same_connector_tool_call(
+                    &mount.connector_id,
+                    requested_connector_id,
+                    requested_tool_name,
+                )?;
+                if connector.id != mount.connector_id {
+                    return Err("MCP_APP_CROSS_CONNECTOR_DENIED".to_owned());
+                }
+                mount.last_used = now;
+                while mount
+                    .call_timestamps
+                    .front()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) >= RATE_LIMIT_WINDOW)
+                {
+                    mount.call_timestamps.pop_front();
+                }
+                if mount.call_timestamps.len() >= RATE_LIMIT_MAX_CALLS_PER_WINDOW {
+                    return Err("MCP_APP_RATE_LIMITED".to_owned());
+                }
+                if mount.in_flight >= RATE_LIMIT_MAX_CONCURRENT {
+                    return Err("MCP_APP_CONCURRENCY_LIMITED".to_owned());
+                }
+                let res_uri = mount.resource_uri.clone();
+                (normalized, res_uri)
             };
-            let normalized = validate_same_connector_tool_call(
-                &mount.connector_id,
-                requested_connector_id,
-                requested_tool_name,
-            )?;
-            if connector.id != mount.connector_id {
-                return Err("MCP_APP_CROSS_CONNECTOR_DENIED".to_owned());
-            }
-            mount.last_used = now;
-            while mount
-                .call_timestamps
+
+            // Also enforce rate-limit window keyed by (connector_id, resource_uri) so
+            // remounting the same card cannot reset the rate limit.
+            let rl_key = (connector.id.clone(), mount_resource_uri);
+            let res_window = guard.resource_rate_limits.entry(rl_key).or_default();
+            while res_window
                 .front()
                 .is_some_and(|ts| now.saturating_duration_since(*ts) >= RATE_LIMIT_WINDOW)
             {
-                mount.call_timestamps.pop_front();
+                res_window.pop_front();
             }
-            if mount.call_timestamps.len() >= RATE_LIMIT_MAX_CALLS_PER_WINDOW {
+            if res_window.len() >= RATE_LIMIT_MAX_CALLS_PER_WINDOW {
                 return Err("MCP_APP_RATE_LIMITED".to_owned());
             }
-            if mount.in_flight >= RATE_LIMIT_MAX_CONCURRENT {
-                return Err("MCP_APP_CONCURRENCY_LIMITED".to_owned());
+            res_window.push_back(now);
+            if let Some(mount) = guard.mounts.get_mut(mount_token) {
+                mount.call_timestamps.push_back(now);
             }
-            mount.call_timestamps.push_back(now);
-            normalized
+            mount_connector_id
         };
+
+        // Verify the tool is explicitly declared in the connector's `tools/list`.
+        if !mcp_client::is_tool_declared_for_connector(connector, &raw_tool_name)? {
+            return Err(format!(
+                "MCP_APP_UNDECLARED_TOOL: tool '{raw_tool_name}' is not declared by connector '{}'",
+                connector.id
+            ));
+        }
 
         let is_read_only = mcp_client::is_tool_read_only_for_connector(connector, &raw_tool_name);
         let verdict = evaluate_ui_tool_permission(permission_mode, is_read_only);
@@ -644,6 +849,16 @@ impl McpAppHostState {
                 guard
                     .pending_approvals
                     .retain(|_, p| now.saturating_duration_since(p.created_at) < APPROVAL_TTL);
+                let per_mount_count = guard
+                    .pending_approvals
+                    .values()
+                    .filter(|p| p.mount_token == mount_token)
+                    .count();
+                if per_mount_count >= MAX_PENDING_APPROVALS_PER_MOUNT
+                    || guard.pending_approvals.len() >= MAX_PENDING_APPROVALS_TOTAL
+                {
+                    return Err("MCP_APP_APPROVAL_QUEUE_FULL".to_owned());
+                }
                 guard.pending_approvals.insert(
                     approval_id.clone(),
                     PendingUiToolApproval {
@@ -666,11 +881,13 @@ impl McpAppHostState {
         }
     }
 
-    /// Resolves a previously gated `ui/call-tool` approval after explicit user action.
+    /// Resolves a previously gated `ui/call-tool` approval after explicit user action
+    /// and records a structured approval/denial audit entry.
     pub fn resolve_ui_tool_approval<F>(
         &self,
         approval_id: &str,
         approved: bool,
+        audit_dir: Option<&Path>,
         resolve_connector: F,
     ) -> Result<McpAppCallToolResponse, String>
     where
@@ -692,23 +909,126 @@ impl McpAppHostState {
         };
 
         if !approved {
-            return Ok(McpAppCallToolResponse {
+            let resp = McpAppCallToolResponse {
                 status: McpAppCallStatus::Rejected,
-                connector_id: pending.connector_id,
-                tool_name: pending.tool_name,
+                connector_id: pending.connector_id.clone(),
+                tool_name: pending.tool_name.clone(),
                 approval_id: Some(approval_id.to_owned()),
                 reason: Some("USER_REJECTED".to_owned()),
                 result: None,
-            });
+            };
+            self.record_audit_entry(
+                audit_dir,
+                approval_id,
+                &pending,
+                false,
+                resp.status.clone(),
+                resp.reason.clone(),
+            );
+            return Ok(resp);
         }
 
         let connector = resolve_connector(&pending.connector_id)?;
-        self.execute_with_inflight_guard(
+        if !connector.enabled {
+            self.record_audit_entry(
+                audit_dir,
+                approval_id,
+                &pending,
+                true,
+                McpAppCallStatus::Rejected,
+                Some("MCP_CONNECTOR_DISABLED".to_owned()),
+            );
+            return Err("MCP_CONNECTOR_DISABLED".to_owned());
+        }
+        let outcome = self.execute_with_inflight_guard(
             &pending.mount_token,
             &connector,
             &pending.tool_name,
             &pending.arguments,
-        )
+        );
+        match &outcome {
+            Ok(resp) => self.record_audit_entry(
+                audit_dir,
+                approval_id,
+                &pending,
+                true,
+                resp.status.clone(),
+                resp.reason.clone(),
+            ),
+            Err(err) => self.record_audit_entry(
+                audit_dir,
+                approval_id,
+                &pending,
+                true,
+                McpAppCallStatus::Rejected,
+                Some(err.clone()),
+            ),
+        }
+        outcome
+    }
+
+    fn record_audit_entry(
+        &self,
+        audit_dir: Option<&Path>,
+        approval_id: &str,
+        pending: &PendingUiToolApproval,
+        approved: bool,
+        status: McpAppCallStatus,
+        reason: Option<String>,
+    ) {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mount_token_prefix: String = pending.mount_token.chars().take(8).collect();
+        let entry = McpAppToolAuditEntry {
+            timestamp_ms,
+            approval_id: approval_id.to_owned(),
+            connector_id: pending.connector_id.clone(),
+            tool_name: pending.tool_name.clone(),
+            mount_token_prefix,
+            approved,
+            status,
+            reason,
+        };
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.audit_log.len() >= MAX_AUDIT_LOG_ENTRIES {
+                guard.audit_log.pop_front();
+            }
+            guard.audit_log.push_back(entry.clone());
+        }
+        if let Some(dir) = audit_dir {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                let path = dir.join("mcp_app_audit.jsonl");
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn recent_audit_entries(&self) -> Vec<McpAppToolAuditEntry> {
+        self.inner
+            .lock()
+            .map(|g| g.audit_log.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Destroys a mounted MCP App session and clears its pending approvals.
+    pub fn unmount_ui_resource(&self, mount_token: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let removed = guard.mounts.remove(mount_token).is_some();
+        guard
+            .pending_approvals
+            .retain(|_, p| p.mount_token != mount_token);
+        removed
     }
 
     fn execute_with_inflight_guard(
@@ -723,12 +1043,17 @@ impl McpAppHostState {
                 .inner
                 .lock()
                 .map_err(|_| "MCP_APP_STATE_LOCK_ERROR".to_owned())?;
-            if let Some(mount) = guard.mounts.get_mut(mount_token) {
-                if mount.in_flight >= RATE_LIMIT_MAX_CONCURRENT {
-                    return Err("MCP_APP_CONCURRENCY_LIMITED".to_owned());
-                }
-                mount.in_flight += 1;
+            let Some(mount) = guard.mounts.get_mut(mount_token) else {
+                // Fail closed if the mount was unmounted, revoked, or LRU-evicted.
+                return Err("MCP_APP_MOUNT_EXPIRED".to_owned());
+            };
+            if mount.connector_id != connector.id {
+                return Err("MCP_APP_CROSS_CONNECTOR_DENIED".to_owned());
             }
+            if mount.in_flight >= RATE_LIMIT_MAX_CONCURRENT {
+                return Err("MCP_APP_CONCURRENCY_LIMITED".to_owned());
+            }
+            mount.in_flight += 1;
         }
 
         let call_outcome =
@@ -751,9 +1076,21 @@ impl McpAppHostState {
         })
     }
 
+    /// Invalidates cached `ui://` resources AND revokes matching active mounts and
+    /// pending approvals whenever a connector is edited, disabled, or deleted.
     pub fn invalidate_cache(&self, connector_id: Option<&str>) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.cache.invalidate_connector(connector_id);
+            match connector_id {
+                Some(cid) => {
+                    guard.mounts.retain(|_, m| m.connector_id != cid);
+                    guard.pending_approvals.retain(|_, p| p.connector_id != cid);
+                }
+                None => {
+                    guard.mounts.clear();
+                    guard.pending_approvals.clear();
+                }
+            }
         }
     }
 }
@@ -773,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_and_wrap_strips_dangerous_tags_and_injects_strict_csp() {
+    fn sanitize_and_wrap_strips_dangerous_tags_and_injects_byte0_csp() {
         let nonce = "0123456789abcdef0123456789abcdef";
         let raw = r#"<!DOCTYPE html>
 <html>
@@ -787,19 +1124,55 @@ mod tests {
 </html>"#;
 
         let (wrapped, csp) = sanitize_and_wrap_mcp_app_html(raw, nonce).expect("wrap");
+        assert!(wrapped.starts_with("<!DOCTYPE html><head><meta charset=\"utf-8\" /><meta http-equiv=\"Content-Security-Policy\" content=\""));
         assert!(!wrapped.to_ascii_lowercase().contains("<base"));
         assert!(!wrapped
             .to_ascii_lowercase()
             .contains("http-equiv=\"refresh\""));
         assert!(!wrapped.contains("unsafe-eval"));
         assert!(csp.contains("default-src 'none'"));
-        assert!(csp.contains(&format!("'nonce-{nonce}'")));
+        assert!(csp.contains("script-src 'unsafe-inline'"));
+        assert!(
+            !csp.contains("'nonce-"),
+            "CSP2/3 §6.6.2: nonce must not cancel unsafe-inline"
+        );
+        assert!(
+            !csp.contains("frame-ancestors"),
+            "frame-ancestors is ignored in meta CSP"
+        );
         assert!(csp.contains("connect-src 'none'"));
         assert!(csp.contains("form-action 'none'"));
-        assert!(csp.contains("frame-ancestors 'none'"));
         assert!(wrapped.contains(&csp));
         assert!(wrapped.contains("__EOSTAGE_MCP_NONCE__"));
         assert!(wrapped.contains("<div id=\"app\">ok</div>"));
+    }
+
+    #[test]
+    fn sanitize_and_wrap_defeats_adversarial_html5_decoy_and_obfuscation_vectors() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        // 1. <header> decoy + <!-- <head> --> comment decoy must NEVER displace byte-0 CSP
+        let decoy = "<!-- <head> --><header><h1>Banner</h1></header><main>body</main>";
+        let (wrapped, _csp) = sanitize_and_wrap_mcp_app_html(decoy, nonce).expect("decoy");
+        assert!(wrapped.starts_with("<!DOCTYPE html><head><meta charset=\"utf-8\" /><meta http-equiv=\"Content-Security-Policy\""));
+        assert!(wrapped.contains("<header><h1>Banner</h1></header>"));
+
+        // 2. Mixed-case, whitespace/newlines around '=', HTML entity obfuscation, NUL injection, and <base>
+        let adversarial =
+            "<me\0ta http\0-equiv\t=\n\"refresh\" content=\"0;url=https://evil.test\">\
+             <META http&#x2d;equiv='Content-Security-Policy' content='default-src *'>\
+             <meta\n&#104;ttp-equiv=set-cookie content=a=b>\
+             <BaSe\n href=\"https://evil.test/\" />\
+             <meta name=\"eostage-mcp-nonce\" content=\"deadbeef\">\
+             <script>const x = '<meta http-equiv=\"refresh\">';</script>";
+        let (wrapped2, _csp2) = sanitize_and_wrap_mcp_app_html(adversarial, nonce).expect("adv");
+        assert!(!wrapped2.contains('\0'));
+        assert!(!wrapped2.contains("https://evil.test"));
+        assert!(!wrapped2.contains("default-src *"));
+        assert!(!wrapped2.contains("set-cookie"));
+        assert!(!wrapped2.contains("deadbeef"));
+        // RAWTEXT <script> content is preserved intact!
+        assert!(wrapped2.contains("const x = '<meta http-equiv=\"refresh\">';"));
     }
 
     #[test]
@@ -929,6 +1302,19 @@ mod tests {
             );
         }
 
+        mcp_client::seed_test_connector_tools(
+            &conn,
+            vec![mcp_client::McpToolInfo {
+                name: "mutate_scene".into(),
+                qualified_name: "mcp__test_conn__mutate_scene".into(),
+                description: "mutate".into(),
+                input_schema: json!({"type": "object"}),
+                read_only_hint: false,
+                ui_resource_uri: None,
+                ui_display_mode: None,
+            }],
+        );
+
         // Cross-connector call is rejected immediately
         let cross_err = host
             .request_ui_tool_call(
@@ -941,6 +1327,34 @@ mod tests {
             )
             .unwrap_err();
         assert!(cross_err.contains("MCP_APP_CROSS_CONNECTOR_DENIED"));
+
+        // Undeclared tool not in connector's tools/list is rejected
+        let undeclared_err = host
+            .request_ui_tool_call(
+                &mount_token,
+                "test-conn",
+                "secret_undeclared_tool",
+                json!({}),
+                PermissionMode::FullAccess,
+                &conn,
+            )
+            .unwrap_err();
+        assert!(undeclared_err.contains("MCP_APP_UNDECLARED_TOOL"));
+
+        // Disabled connector is rejected
+        let mut disabled_conn = conn.clone();
+        disabled_conn.enabled = false;
+        let disabled_err = host
+            .request_ui_tool_call(
+                &mount_token,
+                "test-conn",
+                "mutate_scene",
+                json!({}),
+                PermissionMode::FullAccess,
+                &disabled_conn,
+            )
+            .unwrap_err();
+        assert!(disabled_err.contains("MCP_CONNECTOR_DISABLED"));
 
         // Unannotated tool in same connector requires approval (never bypasses PermissionMode)
         let resp = host
@@ -956,15 +1370,106 @@ mod tests {
         assert_eq!(resp.status, McpAppCallStatus::ApprovalRequired);
         let approval_id = resp.approval_id.expect("approval id issued");
 
-        // User rejects -> Rejected status, no tool executed
+        // User rejects -> Rejected status, audit entry recorded, no tool executed
         let rejected = host
-            .resolve_ui_tool_approval(&approval_id, false, |_| Ok(conn.clone()))
+            .resolve_ui_tool_approval(&approval_id, false, None, |_| Ok(conn.clone()))
             .expect("rejected");
         assert_eq!(rejected.status, McpAppCallStatus::Rejected);
+        let audits = host.recent_audit_entries();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].approval_id, approval_id);
+        assert!(!audits[0].approved);
 
         // Reusing the same approval_id fails
         assert!(host
-            .resolve_ui_tool_approval(&approval_id, true, |_| Ok(conn.clone()))
+            .resolve_ui_tool_approval(&approval_id, true, None, |_| Ok(conn.clone()))
             .is_err());
+
+        // Unmounting destroys the mount session and fails closed on evicted mounts
+        assert!(host.unmount_ui_resource(&mount_token));
+        assert!(!host.unmount_ui_resource(&mount_token));
+        let expired_err = host
+            .execute_with_inflight_guard(&mount_token, &conn, "mutate_scene", &json!({}))
+            .unwrap_err();
+        assert!(expired_err.contains("MCP_APP_MOUNT_EXPIRED"));
+
+        mcp_client::invalidate_connector_cache(Some(&conn.id));
+    }
+
+    #[test]
+    fn invalidate_cache_revokes_mounts_and_pending_approvals_and_caps_queue() {
+        let host = McpAppHostState::default();
+        let conn = CustomConnectorRecord {
+            id: "revoke-conn".into(),
+            name: "Revoke".into(),
+            transport: "stdio".into(),
+            endpoint: "unused-stdio-cmd".into(),
+            description: "test".into(),
+            enabled: true,
+        };
+        mcp_client::seed_test_connector_tools(
+            &conn,
+            vec![mcp_client::McpToolInfo {
+                name: "mutate".into(),
+                qualified_name: "mcp__revoke_conn__mutate".into(),
+                description: "mutate".into(),
+                input_schema: json!({"type": "object"}),
+                read_only_hint: false,
+                ui_resource_uri: None,
+                ui_display_mode: None,
+            }],
+        );
+        let mount_token = generate_nonce_hex_128().unwrap();
+        {
+            let mut guard = host.inner.lock().unwrap();
+            guard.mounts.insert(
+                mount_token.clone(),
+                McpAppMountSession {
+                    connector_id: conn.id.clone(),
+                    resource_uri: "ui://revoke-conn/card".into(),
+                    session_id: None,
+                    last_used: Instant::now(),
+                    call_timestamps: VecDeque::new(),
+                    in_flight: 0,
+                },
+            );
+        }
+
+        // Fill per-mount approval queue to MAX_PENDING_APPROVALS_PER_MOUNT
+        let mut last_id = String::new();
+        for _ in 0..MAX_PENDING_APPROVALS_PER_MOUNT {
+            let r = host
+                .request_ui_tool_call(
+                    &mount_token,
+                    "revoke-conn",
+                    "mutate",
+                    json!({}),
+                    PermissionMode::ConfirmChanges,
+                    &conn,
+                )
+                .expect("queued");
+            last_id = r.approval_id.unwrap();
+        }
+        // Next concurrent approval exceeds per-mount cap
+        let full_err = host
+            .request_ui_tool_call(
+                &mount_token,
+                "revoke-conn",
+                "mutate",
+                json!({}),
+                PermissionMode::ConfirmChanges,
+                &conn,
+            )
+            .unwrap_err();
+        assert!(full_err.contains("MCP_APP_APPROVAL_QUEUE_FULL"));
+
+        // Connector revocation clears both mount AND pending approvals
+        host.invalidate_cache(Some("revoke-conn"));
+        assert!(host
+            .resolve_ui_tool_approval(&last_id, true, None, |_| Ok(conn.clone()))
+            .is_err());
+        assert!(!host.unmount_ui_resource(&mount_token));
+
+        mcp_client::invalidate_connector_cache(Some(&conn.id));
     }
 }
