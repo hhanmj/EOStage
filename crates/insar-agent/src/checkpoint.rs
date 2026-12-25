@@ -5,22 +5,26 @@
 //! - Content-addressed blobs: `.eostage/snapshots/objects/<sha256[0..2]>/<sha256>`
 //! - Append-only session DAG ledger: `.eostage/snapshots/sessions/<session_id>.jsonl`
 //! - Branch head registry: `.eostage/snapshots/branches/<session_id>.json`
+//! - Advisory concurrency lock: `.eostage/snapshots/checkpoint.lock`
 //!
 //! No external `git` binary is required, and external read-only mounts (Zone R)
 //! are never inspected or modified.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::history;
+use crate::outbound;
 use crate::session;
 
 /// Default branch name for new sessions.
@@ -36,8 +40,14 @@ const MAX_IDENT_BYTES: usize = 128;
 const MAX_REL_PATH_BYTES: usize = 2_048;
 const LARGE_FILE_SAMPLE_BYTES: usize = 64 * 1024;
 const INTERNAL_EOSTAGE_DIR: &str = ".eostage";
+const ATOMIC_TMP_PREFIX: &str = ".eostage_tmp_";
+const MAX_ATOMIC_TMP_ATTEMPTS: usize = 64;
+const PRE_SCRUB_SUMMARY_MAX_CHARS: usize = MAX_BRANCH_SUMMARY_CHARS * 4;
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static STORE_IN_PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
 /// Error returned by [`CheckpointStore`] operations.
 #[derive(Debug, Error)]
@@ -117,12 +127,14 @@ pub struct CheckpointNode {
 #[serde(rename_all = "snake_case")]
 pub enum RewindMode {
     /// Move the active branch head pointer and restore only `touched_paths`
-    /// along the DAG path between the current head and the target checkpoint.
+    /// along the DAG path between the current disk state and the target
+    /// checkpoint.
     ConversationAndFiles,
     /// Move the active branch head pointer without touching files on disk.
     ConversationOnly,
-    /// Restore only `touched_paths` along the DAG path between the current head
-    /// and the target checkpoint without moving the branch head pointer.
+    /// Restore only `touched_paths` along the DAG path between the current
+    /// disk state and the target checkpoint without moving the branch head
+    /// pointer.
     FilesOnly,
     /// Create a new named branch rooted at the target checkpoint without
     /// mutating the original branch, optionally materializing touched files.
@@ -214,19 +226,107 @@ pub struct RewindRequest {
 struct BranchRegistry {
     #[serde(default)]
     branches: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    materialized_checkpoint_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     branch_summaries: BTreeMap<String, BranchSummaryEntry>,
 }
 
 /// Scrubs local paths/secrets via [`history::outbound_text`] and caps the
-/// summary UTF-8-safely at [`MAX_BRANCH_SUMMARY_CHARS`] characters.
+/// summary UTF-8-safely at [`MAX_BRANCH_SUMMARY_CHARS`] characters without
+/// splitting a trailing `[local-reference]` redaction marker.
 pub fn sanitize_branch_summary(raw: &str) -> String {
-    let scrubbed = history::outbound_text(raw.trim());
+    let trimmed_raw = raw.trim();
+    let bounded_raw: String = trimmed_raw
+        .chars()
+        .take(PRE_SCRUB_SUMMARY_MAX_CHARS)
+        .collect();
+    let scrubbed = history::outbound_text(&bounded_raw);
     let trimmed = scrubbed.trim();
-    if trimmed.chars().count() <= MAX_BRANCH_SUMMARY_CHARS {
-        return trimmed.to_owned();
+    truncate_preserving_redaction_marker(trimmed, MAX_BRANCH_SUMMARY_CHARS)
+}
+
+fn truncate_preserving_redaction_marker(text: &str, max_chars: usize) -> String {
+    let mut char_iter = text.char_indices();
+    let Some((cut_byte, _)) = char_iter.nth(max_chars) else {
+        return text.to_owned();
+    };
+    let mut end = cut_byte;
+    let marker = outbound::TEXT_MARKER;
+    if let Some(open_idx) = text[..cut_byte].rfind('[') {
+        if text[open_idx..].starts_with(marker) && open_idx + marker.len() > cut_byte {
+            end = open_idx;
+        }
     }
-    trimmed.chars().take(MAX_BRANCH_SUMMARY_CHARS).collect()
+    text[..end].trim_end().to_owned()
+}
+
+fn store_in_process_mutex(zone_w_root: &Path) -> Arc<Mutex<()>> {
+    let key = fs::canonicalize(zone_w_root).unwrap_or_else(|_| zone_w_root.to_path_buf());
+    let map_mutex = STORE_IN_PROCESS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+struct CheckpointAdvisoryLock {
+    lock_path: PathBuf,
+}
+
+impl CheckpointAdvisoryLock {
+    fn acquire(lock_path: &Path) -> Result<Self, CheckpointError> {
+        let start = Instant::now();
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+            {
+                Ok(mut fh) => {
+                    let _ = fh.write_all(format!("{}\n", std::process::id()).as_bytes());
+                    return Ok(Self {
+                        lock_path: lock_path.to_path_buf(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::symlink_metadata(lock_path) {
+                        if meta.file_type().is_symlink() {
+                            return Err(CheckpointError::SymlinkRejected(
+                                lock_path.display().to_string(),
+                            ));
+                        }
+                        if let Ok(modified) = meta.modified() {
+                            if SystemTime::now()
+                                .duration_since(modified)
+                                .is_ok_and(|age| age > LOCK_STALE_AFTER)
+                            {
+                                let _ = fs::remove_file(lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if start.elapsed() >= LOCK_TIMEOUT {
+                        return Err(CheckpointError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "timed out waiting for checkpoint lock {}",
+                                lock_path.display()
+                            ),
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(CheckpointError::Io(err)),
+            }
+        }
+    }
+}
+
+impl Drop for CheckpointAdvisoryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
 }
 
 /// Pure-Rust content-addressed Zone W checkpoint store and branch DAG manager.
@@ -255,12 +355,14 @@ impl CheckpointStore {
 
     /// Captures a Zone W snapshot, stores deduplicated objects for files within
     /// `max_snapshot_file_bytes`, appends a [`CheckpointNode`] to the session
-    /// DAG ledger, and advances the branch head pointer.
+    /// DAG ledger, and advances the branch head pointer and materialized disk
+    /// checkpoint pointer.
     pub fn capture_checkpoint(
         &self,
         req: CaptureCheckpointRequest,
     ) -> Result<CheckpointNode, CheckpointError> {
         validate_simple_id("session_id", &req.session_id)?;
+        validate_run_id(&req.run_id)?;
         let branch_name = match req.branch_name.as_deref() {
             Some(raw) => {
                 validate_branch_name(raw)?;
@@ -268,6 +370,15 @@ impl CheckpointStore {
             }
             None => DEFAULT_BRANCH_NAME.to_owned(),
         };
+        let lineage_head_sha256 =
+            validate_optional_sha256("lineage_head_sha256", req.lineage_head_sha256.as_deref())?;
+
+        self.ensure_zone_w_root_ready()?;
+        let in_proc_mutex = store_in_process_mutex(&self.zone_w_root);
+        let _in_proc_guard = in_proc_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_guard = self.acquire_advisory_lock()?;
 
         let existing_nodes = self.load_session_nodes(&req.session_id)?;
         if existing_nodes.len() >= self.policy.max_checkpoints_per_session {
@@ -291,7 +402,20 @@ impl CheckpointStore {
                 }
                 Some(pid)
             }
-            None => registry.branches.get(&branch_name).cloned(),
+            None => match registry.branches.get(&branch_name).cloned() {
+                Some(pid) => {
+                    if !by_id.contains_key(pid.as_str()) {
+                        return Err(CheckpointError::CorruptDag {
+                            session_id: req.session_id,
+                            reason: format!(
+                                "branch '{branch_name}' head '{pid}' not found in session ledger"
+                            ),
+                        });
+                    }
+                    Some(pid)
+                }
+                None => None,
+            },
         };
 
         let checkpoint_id = match req.checkpoint_id {
@@ -305,11 +429,18 @@ impl CheckpointStore {
             None => next_checkpoint_id(&existing_nodes),
         };
 
+        if parent_checkpoint_id.as_deref() == Some(checkpoint_id.as_str()) {
+            return Err(CheckpointError::CorruptDag {
+                session_id: req.session_id,
+                reason: format!("self-referential parent checkpoint '{checkpoint_id}'"),
+            });
+        }
+
         let mut explicit_set: Option<BTreeSet<String>> = None;
         if let Some(raw_paths) = req.explicit_touched_paths {
             let mut validated = BTreeSet::new();
             for raw in raw_paths {
-                let norm = normalize_relative_path(&raw)?;
+                let norm = self.validate_zone_w_rel_path(&raw)?;
                 reject_symlinks_within_root(&self.zone_w_root, &norm)?;
                 validated.insert(norm);
             }
@@ -337,13 +468,11 @@ impl CheckpointStore {
 
         let branch_summary = match req.branch_summary {
             Some(entry) => Some(sanitize_branch_summary_entry(entry)?),
-            None => registry.branch_summaries.get(&branch_name).cloned(),
+            None => match registry.branch_summaries.get(&branch_name).cloned() {
+                Some(entry) => Some(sanitize_branch_summary_entry(entry)?),
+                None => None,
+            },
         };
-
-        let lineage_head_sha256 = req
-            .lineage_head_sha256
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
 
         let node = CheckpointNode {
             checkpoint_id: checkpoint_id.clone(),
@@ -361,7 +490,8 @@ impl CheckpointStore {
         };
 
         self.append_session_node(&req.session_id, &node)?;
-        registry.branches.insert(branch_name, checkpoint_id);
+        registry.branches.insert(branch_name, checkpoint_id.clone());
+        registry.materialized_checkpoint_id = Some(checkpoint_id);
         self.save_branch_registry(&req.session_id, &registry)?;
 
         Ok(node)
@@ -373,6 +503,9 @@ impl CheckpointStore {
         session_id: &str,
     ) -> Result<Vec<CheckpointNode>, CheckpointError> {
         validate_simple_id("session_id", session_id)?;
+        if !self.verify_zone_w_root(true)? {
+            return Ok(Vec::new());
+        }
         self.load_session_nodes(session_id)
     }
 
@@ -382,6 +515,9 @@ impl CheckpointStore {
         session_id: &str,
     ) -> Result<BTreeMap<String, String>, CheckpointError> {
         validate_simple_id("session_id", session_id)?;
+        if !self.verify_zone_w_root(true)? {
+            return Ok(BTreeMap::new());
+        }
         Ok(self.load_branch_registry(session_id)?.branches)
     }
 
@@ -393,10 +529,17 @@ impl CheckpointStore {
     ) -> Result<Option<BranchSummaryEntry>, CheckpointError> {
         validate_simple_id("session_id", session_id)?;
         validate_branch_name(branch_name)?;
-        Ok(self
+        if !self.verify_zone_w_root(true)? {
+            return Ok(None);
+        }
+        match self
             .load_branch_registry(session_id)?
             .branch_summaries
-            .remove(branch_name))
+            .remove(branch_name)
+        {
+            Some(entry) => Ok(Some(sanitize_branch_summary_entry(entry)?)),
+            None => Ok(None),
+        }
     }
 
     /// Returns the ancestor chain starting at `checkpoint_id` and walking back
@@ -408,6 +551,12 @@ impl CheckpointStore {
     ) -> Result<Vec<CheckpointNode>, CheckpointError> {
         validate_simple_id("session_id", session_id)?;
         validate_simple_id("checkpoint_id", checkpoint_id)?;
+        if !self.verify_zone_w_root(true)? {
+            return Err(CheckpointError::CheckpointNotFound(
+                checkpoint_id.to_owned(),
+                session_id.to_owned(),
+            ));
+        }
         let nodes = self.load_session_nodes(session_id)?;
         let by_id: HashMap<&str, &CheckpointNode> = nodes
             .iter()
@@ -451,6 +600,12 @@ impl CheckpointStore {
     ) -> Result<Vec<CheckpointNode>, CheckpointError> {
         validate_simple_id("session_id", session_id)?;
         validate_simple_id("checkpoint_id", checkpoint_id)?;
+        if !self.verify_zone_w_root(true)? {
+            return Err(CheckpointError::CheckpointNotFound(
+                checkpoint_id.to_owned(),
+                session_id.to_owned(),
+            ));
+        }
         let nodes = self.load_session_nodes(session_id)?;
         if !nodes.iter().any(|n| n.checkpoint_id == checkpoint_id) {
             return Err(CheckpointError::CheckpointNotFound(
@@ -467,8 +622,8 @@ impl CheckpointStore {
     /// Performs a rewind or branch fork according to `req.mode`.
     ///
     /// For file-restoring modes, only paths in the union of `touched_paths`
-    /// along the DAG path between the current branch head and
-    /// `req.target_checkpoint_id` (via their lowest common ancestor) are
+    /// along the DAG path between the currently materialized disk checkpoint
+    /// and `req.target_checkpoint_id` (via their lowest common ancestor) are
     /// restored or removed. Any unrelated or manually edited Zone W files
     /// outside that scope are preserved intact.
     pub fn rewind(&self, req: RewindRequest) -> Result<RewindReceipt, CheckpointError> {
@@ -482,6 +637,13 @@ impl CheckpointStore {
             }
             None => DEFAULT_BRANCH_NAME.to_owned(),
         };
+
+        self.ensure_zone_w_root_ready()?;
+        let in_proc_mutex = store_in_process_mutex(&self.zone_w_root);
+        let _in_proc_guard = in_proc_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_guard = self.acquire_advisory_lock()?;
 
         let nodes = self.load_session_nodes(&req.session_id)?;
         let by_id: HashMap<&str, &CheckpointNode> = nodes
@@ -501,12 +663,42 @@ impl CheckpointStore {
 
         let mut registry = self.load_branch_registry(&req.session_id)?;
         let current_head_id = registry.branches.get(&active_branch).cloned();
+        if let Some(ref hid) = current_head_id {
+            if !by_id.contains_key(hid.as_str()) {
+                return Err(CheckpointError::CorruptDag {
+                    session_id: req.session_id,
+                    reason: format!(
+                        "branch '{active_branch}' head '{hid}' not found in session ledger"
+                    ),
+                });
+            }
+        }
+        if let Some(ref mid) = registry.materialized_checkpoint_id {
+            if !by_id.contains_key(mid.as_str()) {
+                return Err(CheckpointError::CorruptDag {
+                    session_id: req.session_id,
+                    reason: format!("materialized checkpoint '{mid}' not found in session ledger"),
+                });
+            }
+        }
 
-        let (affected_touched_paths, unwound_nodes) = compute_affected_touched_paths(
+        let disk_head_id = registry
+            .materialized_checkpoint_id
+            .as_deref()
+            .or(current_head_id.as_deref());
+
+        let include_target_touched_when_same = matches!(
+            req.mode,
+            RewindMode::ConversationAndFiles | RewindMode::FilesOnly
+        ) || (req.mode == RewindMode::ForkBranch
+            && req.materialize_files);
+
+        let plan = compute_transition_plan(
             &req.session_id,
             &by_id,
-            current_head_id.as_deref(),
+            disk_head_id,
             &req.target_checkpoint_id,
+            include_target_touched_when_same,
         )?;
 
         match req.mode {
@@ -529,12 +721,13 @@ impl CheckpointStore {
             RewindMode::ConversationAndFiles => {
                 let outcome = self.apply_touched_paths_restore(
                     target_node,
-                    &affected_touched_paths,
-                    &unwound_nodes,
+                    &plan.affected_touched_paths,
+                    &plan.transition_nodes,
                 )?;
                 registry
                     .branches
                     .insert(active_branch.clone(), req.target_checkpoint_id.clone());
+                registry.materialized_checkpoint_id = Some(req.target_checkpoint_id.clone());
                 self.save_branch_registry(&req.session_id, &registry)?;
                 Ok(RewindReceipt {
                     mode: req.mode,
@@ -551,9 +744,11 @@ impl CheckpointStore {
             RewindMode::FilesOnly => {
                 let outcome = self.apply_touched_paths_restore(
                     target_node,
-                    &affected_touched_paths,
-                    &unwound_nodes,
+                    &plan.affected_touched_paths,
+                    &plan.transition_nodes,
                 )?;
+                registry.materialized_checkpoint_id = Some(req.target_checkpoint_id.clone());
+                self.save_branch_registry(&req.session_id, &registry)?;
                 Ok(RewindReceipt {
                     mode: req.mode,
                     target_checkpoint_id: req.target_checkpoint_id,
@@ -581,8 +776,8 @@ impl CheckpointStore {
                 let outcome = if req.materialize_files {
                     self.apply_touched_paths_restore(
                         target_node,
-                        &affected_touched_paths,
-                        &unwound_nodes,
+                        &plan.affected_touched_paths,
+                        &plan.transition_nodes,
                     )?
                 } else {
                     RestoreOutcome::default()
@@ -599,6 +794,9 @@ impl CheckpointStore {
                 registry
                     .branches
                     .insert(new_branch.clone(), req.target_checkpoint_id.clone());
+                if req.materialize_files {
+                    registry.materialized_checkpoint_id = Some(req.target_checkpoint_id.clone());
+                }
                 if let Some(ref entry) = summary_entry {
                     registry
                         .branch_summaries
@@ -621,6 +819,49 @@ impl CheckpointStore {
         }
     }
 
+    fn verify_zone_w_root(&self, allow_missing: bool) -> Result<bool, CheckpointError> {
+        match fs::symlink_metadata(&self.zone_w_root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CheckpointError::SymlinkRejected(
+                        self.zone_w_root.display().to_string(),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(CheckpointError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "zone_w_root is not a directory",
+                    )));
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && allow_missing => Ok(false),
+            Err(err) => Err(CheckpointError::Io(err)),
+        }
+    }
+
+    fn ensure_zone_w_root_ready(&self) -> Result<(), CheckpointError> {
+        if !self.verify_zone_w_root(true)? {
+            fs::create_dir_all(&self.zone_w_root)?;
+            self.verify_zone_w_root(false)?;
+        }
+        Ok(())
+    }
+
+    fn verify_internal_path_no_symlinks(&self, rel_path: &str) -> Result<(), CheckpointError> {
+        self.verify_zone_w_root(false)?;
+        reject_symlinks_within_root(&self.zone_w_root, rel_path)
+    }
+
+    fn acquire_advisory_lock(&self) -> Result<CheckpointAdvisoryLock, CheckpointError> {
+        let rel_lock = format!("{INTERNAL_EOSTAGE_DIR}/snapshots/checkpoint.lock");
+        self.verify_internal_path_no_symlinks(&rel_lock)?;
+        fs::create_dir_all(self.snapshots_root())?;
+        self.verify_internal_path_no_symlinks(&rel_lock)?;
+        let lock_path = self.snapshots_root().join("checkpoint.lock");
+        CheckpointAdvisoryLock::acquire(&lock_path)
+    }
+
     fn snapshots_root(&self) -> PathBuf {
         self.zone_w_root
             .join(INTERNAL_EOSTAGE_DIR)
@@ -631,6 +872,18 @@ impl CheckpointStore {
         self.snapshots_root().join("objects")
     }
 
+    fn object_rel_path(&self, sha256: &str) -> Result<String, CheckpointError> {
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CheckpointError::CorruptObject(sha256.to_owned()));
+        }
+        let lower = sha256.to_ascii_lowercase();
+        Ok(format!(
+            "{INTERNAL_EOSTAGE_DIR}/snapshots/objects/{}/{}",
+            &lower[..2],
+            lower
+        ))
+    }
+
     fn object_path(&self, sha256: &str) -> Result<PathBuf, CheckpointError> {
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(CheckpointError::CorruptObject(sha256.to_owned()));
@@ -639,10 +892,18 @@ impl CheckpointStore {
         Ok(self.objects_dir().join(&lower[..2]).join(&lower))
     }
 
+    fn session_ledger_rel_path(session_id: &str) -> String {
+        format!("{INTERNAL_EOSTAGE_DIR}/snapshots/sessions/{session_id}.jsonl")
+    }
+
     fn session_ledger_path(&self, session_id: &str) -> PathBuf {
         self.snapshots_root()
             .join("sessions")
             .join(format!("{session_id}.jsonl"))
+    }
+
+    fn branch_registry_rel_path(session_id: &str) -> String {
+        format!("{INTERNAL_EOSTAGE_DIR}/snapshots/branches/{session_id}.json")
     }
 
     fn branch_registry_path(&self, session_id: &str) -> PathBuf {
@@ -652,14 +913,31 @@ impl CheckpointStore {
     }
 
     fn is_ignored_top_dir(&self, name: &str) -> bool {
-        name == INTERNAL_EOSTAGE_DIR || self.policy.ignored_top_dirs.iter().any(|d| d == name)
+        name.eq_ignore_ascii_case(INTERNAL_EOSTAGE_DIR)
+            || self
+                .policy
+                .ignored_top_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    fn validate_zone_w_rel_path(&self, raw: &str) -> Result<String, CheckpointError> {
+        let normalized = normalize_relative_path(raw)?;
+        let first = normalized.split('/').next().unwrap_or("");
+        if self.is_ignored_top_dir(first) {
+            return Err(CheckpointError::InvalidPath {
+                path: raw.to_owned(),
+                reason: "path resides under an ignored or reserved top-level directory",
+            });
+        }
+        Ok(normalized)
     }
 
     fn scan_and_store_zone_w(
         &self,
     ) -> Result<BTreeMap<String, CheckpointFileEntry>, CheckpointError> {
         let mut manifest = BTreeMap::new();
-        if !self.zone_w_root.exists() {
+        if !self.verify_zone_w_root(true)? {
             return Ok(manifest);
         }
         self.walk_zone_w_dir(
@@ -692,7 +970,7 @@ impl CheckpointStore {
 
     fn scan_zone_w_relative_paths(&self) -> Result<BTreeSet<String>, CheckpointError> {
         let mut paths = BTreeSet::new();
-        if !self.zone_w_root.exists() {
+        if !self.verify_zone_w_root(true)? {
             return Ok(paths);
         }
         self.walk_zone_w_dir(&self.zone_w_root, "", &mut |rel_path, _abs_path, _len| {
@@ -726,6 +1004,9 @@ impl CheckpointStore {
             let Some(name) = name_os.to_str() else {
                 continue;
             };
+            if file_type.is_file() && name.starts_with(ATOMIC_TMP_PREFIX) {
+                continue;
+            }
             if rel_prefix.is_empty() && self.is_ignored_top_dir(name) {
                 continue;
             }
@@ -734,11 +1015,17 @@ impl CheckpointStore {
             } else {
                 format!("{rel_prefix}/{name}")
             };
+            if name.contains('\\') {
+                return Err(CheckpointError::InvalidPath {
+                    path: rel_path,
+                    reason: "directory entry name contains literal backslash",
+                });
+            }
             let path = entry.path();
             if file_type.is_dir() {
                 self.walk_zone_w_dir(&path, &rel_path, visit_file)?;
             } else if file_type.is_file() {
-                let normalized = normalize_relative_path(&rel_path)?;
+                let normalized = self.validate_zone_w_rel_path(&rel_path)?;
                 let meta = entry.metadata()?;
                 visit_file(normalized, &path, meta.len())?;
             }
@@ -747,14 +1034,25 @@ impl CheckpointStore {
     }
 
     fn store_object_if_absent(&self, sha256: &str, bytes: &[u8]) -> Result<(), CheckpointError> {
+        let rel = self.object_rel_path(sha256)?;
+        self.verify_internal_path_no_symlinks(&rel)?;
         let path = self.object_path(sha256)?;
-        if path.exists() {
-            return Ok(());
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CheckpointError::SymlinkRejected(rel));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CheckpointError::Io(err)),
         }
         write_file_atomic(&path, bytes)
     }
 
     fn read_object_verified(&self, sha256: &str) -> Result<Vec<u8>, CheckpointError> {
+        let rel = self.object_rel_path(sha256)?;
+        self.verify_internal_path_no_symlinks(&rel)?;
         let path = self.object_path(sha256)?;
         let bytes =
             fs::read(&path).map_err(|_| CheckpointError::CorruptObject(sha256.to_owned()))?;
@@ -770,51 +1068,243 @@ impl CheckpointStore {
         session_id: &str,
         node: &CheckpointNode,
     ) -> Result<(), CheckpointError> {
+        let rel = Self::session_ledger_rel_path(session_id);
+        self.verify_internal_path_no_symlinks(&rel)?;
         let path = self.session_ledger_path(session_id);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let line = serde_json::to_string(node)?;
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.flush()?;
+        self.verify_internal_path_no_symlinks(&rel)?;
+
+        let mut payload = serde_json::to_vec(node)?;
+        payload.push(b'\n');
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
+
+        let existing_len = file.metadata()?.len();
+        if existing_len > 0 {
+            let mut raw = Vec::with_capacity(usize::try_from(existing_len).unwrap_or(0));
+            file.seek(SeekFrom::Start(0))?;
+            file.read_to_end(&mut raw)?;
+
+            if let Some(truncate_to) = compute_crash_tail_truncate_offset(&raw) {
+                file.set_len(truncate_to)?;
+                file.sync_all()?;
+            } else if raw.last().copied() != Some(b'\n') {
+                let mut prefixed = Vec::with_capacity(payload.len() + 1);
+                prefixed.push(b'\n');
+                prefixed.extend_from_slice(&payload);
+                payload = prefixed;
+            }
+        }
+
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
         Ok(())
     }
 
     fn load_session_nodes(&self, session_id: &str) -> Result<Vec<CheckpointNode>, CheckpointError> {
+        let rel = Self::session_ledger_rel_path(session_id);
+        self.verify_internal_path_no_symlinks(&rel)?;
         let path = self.session_ledger_path(session_id);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let file = File::open(&path)?;
-        let reader = BufReader::new(file);
-        let mut nodes = Vec::new();
-        for line_res in reader.lines() {
-            let line = line_res?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CheckpointError::SymlinkRejected(rel));
+                }
             }
-            // Corruption-resilient parsing: skip truncated or malformed JSONL lines.
-            if let Ok(node) = serde_json::from_str::<CheckpointNode>(trimmed) {
-                nodes.push(node);
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(CheckpointError::Io(err)),
+        }
+
+        let raw = fs::read_to_string(&path)?;
+        let non_empty_lines: Vec<(usize, &str)> = raw
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((idx + 1, trimmed))
+                }
+            })
+            .collect();
+
+        let mut nodes = Vec::with_capacity(non_empty_lines.len());
+        for (pos, (line_no, trimmed)) in non_empty_lines.iter().enumerate() {
+            let is_last = pos + 1 == non_empty_lines.len();
+            match serde_json::from_str::<CheckpointNode>(trimmed) {
+                Ok(mut node) => {
+                    self.validate_loaded_node(session_id, &mut node)?;
+                    nodes.push(node);
+                }
+                Err(err) => {
+                    if is_last {
+                        // Crash-resilient parsing: tolerate a truncated/malformed final tail line.
+                        continue;
+                    }
+                    return Err(CheckpointError::CorruptDag {
+                        session_id: session_id.to_owned(),
+                        reason: format!("malformed JSONL at line {line_no}: {err}"),
+                    });
+                }
             }
         }
         validate_dag_invariants(session_id, &nodes)?;
         Ok(nodes)
     }
 
+    fn validate_loaded_node(
+        &self,
+        expected_session_id: &str,
+        node: &mut CheckpointNode,
+    ) -> Result<(), CheckpointError> {
+        if node.session_id != expected_session_id {
+            return Err(CheckpointError::CorruptDag {
+                session_id: expected_session_id.to_owned(),
+                reason: format!(
+                    "node '{}' has mismatched session_id '{}'",
+                    node.checkpoint_id, node.session_id
+                ),
+            });
+        }
+        validate_simple_id("checkpoint_id", &node.checkpoint_id).map_err(|err| {
+            CheckpointError::CorruptDag {
+                session_id: expected_session_id.to_owned(),
+                reason: err.to_string(),
+            }
+        })?;
+        if let Some(pid) = node.parent_checkpoint_id.as_deref() {
+            validate_simple_id("parent_checkpoint_id", pid).map_err(|err| {
+                CheckpointError::CorruptDag {
+                    session_id: expected_session_id.to_owned(),
+                    reason: err.to_string(),
+                }
+            })?;
+        }
+        validate_branch_name(&node.branch_name).map_err(|err| CheckpointError::CorruptDag {
+            session_id: expected_session_id.to_owned(),
+            reason: err.to_string(),
+        })?;
+        validate_run_id(&node.run_id).map_err(|err| CheckpointError::CorruptDag {
+            session_id: expected_session_id.to_owned(),
+            reason: err.to_string(),
+        })?;
+        node.lineage_head_sha256 =
+            validate_optional_sha256("lineage_head_sha256", node.lineage_head_sha256.as_deref())
+                .map_err(|err| CheckpointError::CorruptDag {
+                    session_id: expected_session_id.to_owned(),
+                    reason: err.to_string(),
+                })?;
+
+        for (path, entry) in &node.zone_w_manifest {
+            let norm =
+                self.validate_zone_w_rel_path(path)
+                    .map_err(|err| CheckpointError::CorruptDag {
+                        session_id: expected_session_id.to_owned(),
+                        reason: err.to_string(),
+                    })?;
+            if norm != *path {
+                return Err(CheckpointError::CorruptDag {
+                    session_id: expected_session_id.to_owned(),
+                    reason: format!("non-canonical manifest path '{path}'"),
+                });
+            }
+            if !is_valid_sha256_hex(&entry.sha256) {
+                return Err(CheckpointError::CorruptDag {
+                    session_id: expected_session_id.to_owned(),
+                    reason: format!("invalid sha256 for manifest path '{path}'"),
+                });
+            }
+        }
+        for path in &node.touched_paths {
+            let norm =
+                self.validate_zone_w_rel_path(path)
+                    .map_err(|err| CheckpointError::CorruptDag {
+                        session_id: expected_session_id.to_owned(),
+                        reason: err.to_string(),
+                    })?;
+            if norm != *path {
+                return Err(CheckpointError::CorruptDag {
+                    session_id: expected_session_id.to_owned(),
+                    reason: format!("non-canonical touched path '{path}'"),
+                });
+            }
+        }
+        if let Some(summary) = node.branch_summary.take() {
+            let sanitized = sanitize_branch_summary_entry(summary).map_err(|err| {
+                CheckpointError::CorruptDag {
+                    session_id: expected_session_id.to_owned(),
+                    reason: err.to_string(),
+                }
+            })?;
+            node.branch_summary = Some(sanitized);
+        }
+        Ok(())
+    }
+
     fn load_branch_registry(&self, session_id: &str) -> Result<BranchRegistry, CheckpointError> {
+        let rel = Self::branch_registry_rel_path(session_id);
+        self.verify_internal_path_no_symlinks(&rel)?;
         let path = self.branch_registry_path(session_id);
-        if !path.exists() {
-            return Ok(BranchRegistry::default());
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CheckpointError::SymlinkRejected(rel));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BranchRegistry::default());
+            }
+            Err(err) => return Err(CheckpointError::Io(err)),
         }
         let bytes = fs::read(&path)?;
         if bytes.is_empty() {
             return Ok(BranchRegistry::default());
         }
-        let registry: BranchRegistry = serde_json::from_slice(&bytes)?;
+        let mut registry: BranchRegistry = serde_json::from_slice(&bytes)?;
+        for (branch, head_id) in &registry.branches {
+            validate_branch_name(branch).map_err(|err| CheckpointError::CorruptDag {
+                session_id: session_id.to_owned(),
+                reason: err.to_string(),
+            })?;
+            validate_simple_id("checkpoint_id", head_id).map_err(|err| {
+                CheckpointError::CorruptDag {
+                    session_id: session_id.to_owned(),
+                    reason: err.to_string(),
+                }
+            })?;
+        }
+        if let Some(ref mid) = registry.materialized_checkpoint_id {
+            validate_simple_id("materialized_checkpoint_id", mid).map_err(|err| {
+                CheckpointError::CorruptDag {
+                    session_id: session_id.to_owned(),
+                    reason: err.to_string(),
+                }
+            })?;
+        }
+        let mut sanitized_summaries = BTreeMap::new();
+        for (branch, entry) in registry.branch_summaries {
+            validate_branch_name(&branch).map_err(|err| CheckpointError::CorruptDag {
+                session_id: session_id.to_owned(),
+                reason: err.to_string(),
+            })?;
+            let clean = sanitize_branch_summary_entry(entry).map_err(|err| {
+                CheckpointError::CorruptDag {
+                    session_id: session_id.to_owned(),
+                    reason: err.to_string(),
+                }
+            })?;
+            sanitized_summaries.insert(branch, clean);
+        }
+        registry.branch_summaries = sanitized_summaries;
         Ok(registry)
     }
 
@@ -823,6 +1313,8 @@ impl CheckpointStore {
         session_id: &str,
         registry: &BranchRegistry,
     ) -> Result<(), CheckpointError> {
+        let rel = Self::branch_registry_rel_path(session_id);
+        self.verify_internal_path_no_symlinks(&rel)?;
         let path = self.branch_registry_path(session_id);
         let bytes = serde_json::to_vec_pretty(registry)?;
         write_file_atomic(&path, &bytes)
@@ -832,46 +1324,188 @@ impl CheckpointStore {
         &self,
         target_node: &CheckpointNode,
         affected_touched_paths: &BTreeSet<String>,
-        unwound_nodes: &[&CheckpointNode],
+        transition_nodes: &[&CheckpointNode],
     ) -> Result<RestoreOutcome, CheckpointError> {
-        let mut restored_paths = Vec::new();
-        let mut removed_paths = Vec::new();
-        let mut skipped_large_paths = Vec::new();
+        self.verify_zone_w_root(false)?;
+
+        // Phase 0 (Read-Only Preflight): validate all affected paths, check
+        // symlinks, pre-load & SHA-256 verify all required object blobs, and
+        // verify file/directory transition feasibility before mutating disk.
+        struct PlannedRestore {
+            rel_path: String,
+            abs_path: PathBuf,
+            bytes: Vec<u8>,
+        }
+        struct PlannedRemoval {
+            rel_path: String,
+            abs_path: PathBuf,
+        }
+
+        let mut planned_restores: Vec<PlannedRestore> = Vec::new();
+        let mut planned_removals: Vec<PlannedRemoval> = Vec::new();
+        let mut skipped_large_paths: Vec<String> = Vec::new();
+        let mut remove_set: HashSet<String> = HashSet::new();
+        let mut restore_set: HashSet<String> = HashSet::new();
 
         for rel_path in affected_touched_paths {
-            let normalized = normalize_relative_path(rel_path)?;
+            let normalized = self.validate_zone_w_rel_path(rel_path)?;
             reject_symlinks_within_root(&self.zone_w_root, &normalized)?;
             let abs_path = self.zone_w_root.join(&normalized);
+
+            let live_meta = match fs::symlink_metadata(&abs_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CheckpointError::SymlinkRejected(normalized));
+                    }
+                    Some(meta)
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(err) => return Err(CheckpointError::Io(err)),
+            };
+            let live_exists = live_meta.is_some();
+            let recorded_unbacked = transition_nodes.iter().any(|node| {
+                node.zone_w_manifest
+                    .get(&normalized)
+                    .is_some_and(|e| !e.stored_in_object_store)
+            });
+            let live_exceeds_limit = live_meta.as_ref().is_some_and(|m| {
+                m.file_type().is_file() && m.len() > self.policy.max_snapshot_file_bytes
+            });
 
             match target_node.zone_w_manifest.get(&normalized) {
                 Some(entry) if entry.stored_in_object_store => {
                     let bytes = self.read_object_verified(&entry.sha256)?;
-                    write_file_atomic(&abs_path, &bytes)?;
-                    restored_paths.push(normalized);
+                    let already_matches_target = live_meta.as_ref().is_some_and(|m| {
+                        m.file_type().is_file()
+                            && m.len() == bytes.len() as u64
+                            && fs::read(&abs_path).ok().as_deref() == Some(bytes.as_slice())
+                    });
+                    let unbacked_large = (recorded_unbacked && live_exists)
+                        || (live_exceeds_limit && !already_matches_target);
+                    if unbacked_large {
+                        skipped_large_paths.push(normalized);
+                    } else {
+                        restore_set.insert(normalized.clone());
+                        planned_restores.push(PlannedRestore {
+                            rel_path: normalized,
+                            abs_path,
+                            bytes,
+                        });
+                    }
                 }
                 Some(_) => {
                     skipped_large_paths.push(normalized);
                 }
                 None => {
-                    let unbacked_large = unwound_nodes.iter().any(|node| {
-                        node.zone_w_manifest
-                            .get(&normalized)
-                            .is_some_and(|e| !e.stored_in_object_store)
-                    });
+                    let unbacked_large = (recorded_unbacked && live_exists) || live_exceeds_limit;
                     if unbacked_large {
-                        skipped_large_paths.push(normalized);
-                    } else if let Ok(meta) = fs::symlink_metadata(&abs_path) {
-                        if meta.file_type().is_symlink() {
-                            return Err(CheckpointError::SymlinkRejected(normalized));
+                        if live_exists {
+                            skipped_large_paths.push(normalized);
                         }
-                        if meta.file_type().is_file() {
-                            fs::remove_file(&abs_path)?;
-                            clean_empty_parent_dirs(&self.zone_w_root, &abs_path);
-                            removed_paths.push(normalized);
-                        }
+                    } else if live_meta.as_ref().is_some_and(|m| m.file_type().is_file()) {
+                        remove_set.insert(normalized.clone());
+                        planned_removals.push(PlannedRemoval {
+                            rel_path: normalized,
+                            abs_path,
+                        });
                     }
                 }
             }
+        }
+
+        // Preflight conflict feasibility checks (read-only).
+        for restore in &planned_restores {
+            // 1. Target file path is currently a directory: every file under it
+            //    must be scheduled for removal in Phase 1 (and zero symlinks).
+            if let Ok(meta) = fs::symlink_metadata(&restore.abs_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(CheckpointError::SymlinkRejected(restore.rel_path.clone()));
+                }
+                if meta.file_type().is_dir() {
+                    check_dir_fully_removable(&restore.abs_path, &restore.rel_path, &remove_set)?;
+                }
+            }
+
+            // 2. Any ancestor segment of target file is currently a regular
+            //    file (or another planned restore): it must be scheduled for
+            //    removal in Phase 1.
+            let segments: Vec<&str> = restore.rel_path.split('/').collect();
+            for depth in 1..segments.len() {
+                let prefix = segments[..depth].join("/");
+                if restore_set.contains(&prefix) {
+                    return Err(CheckpointError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "conflicting target restore paths '{prefix}' and '{}'",
+                            restore.rel_path
+                        ),
+                    )));
+                }
+                let prefix_abs = self.zone_w_root.join(&prefix);
+                if let Ok(meta) = fs::symlink_metadata(&prefix_abs) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CheckpointError::SymlinkRejected(prefix));
+                    }
+                    if meta.file_type().is_file() && !remove_set.contains(&prefix) {
+                        return Err(CheckpointError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!(
+                                "cannot create parent directory '{prefix}' for '{}' because a preserved file exists there",
+                                restore.rel_path
+                            ),
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Phase 1 (Removals — deepest segment depth / reverse lex order first).
+        planned_removals.sort_by(|a, b| {
+            let depth_a = a.rel_path.split('/').count();
+            let depth_b = b.rel_path.split('/').count();
+            (Reverse(depth_a), Reverse(a.rel_path.as_str()))
+                .cmp(&(Reverse(depth_b), Reverse(b.rel_path.as_str())))
+        });
+
+        let mut removed_paths = Vec::with_capacity(planned_removals.len());
+        for removal in planned_removals {
+            reject_symlinks_within_root(&self.zone_w_root, &removal.rel_path)?;
+            if let Ok(meta) = fs::symlink_metadata(&removal.abs_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(CheckpointError::SymlinkRejected(removal.rel_path));
+                }
+                if meta.file_type().is_file() {
+                    fs::remove_file(&removal.abs_path)?;
+                    clean_empty_parent_dirs(&self.zone_w_root, &removal.abs_path);
+                    removed_paths.push(removal.rel_path);
+                }
+            }
+        }
+        removed_paths.sort();
+
+        // Clear any now-empty directory trees occupying planned restore file paths
+        // (verified free of preserved files and symlinks during Phase 0).
+        for restore in &planned_restores {
+            if let Ok(meta) = fs::symlink_metadata(&restore.abs_path) {
+                if meta.file_type().is_dir() {
+                    remove_verified_empty_dir_tree(&restore.abs_path)?;
+                }
+            }
+        }
+
+        // Phase 2 (Restores): atomically materialize target files.
+        let mut restored_paths = Vec::with_capacity(planned_restores.len());
+        for restore in planned_restores {
+            reject_symlinks_within_root(&self.zone_w_root, &restore.rel_path)?;
+            write_file_atomic(&restore.abs_path, &restore.bytes)?;
+            restored_paths.push(restore.rel_path);
         }
 
         let current_paths = self.scan_zone_w_relative_paths()?;
@@ -897,6 +1531,188 @@ struct RestoreOutcome {
     preserved_untracked_or_unrelated_paths: Vec<String>,
 }
 
+struct TransitionPlan<'a> {
+    affected_touched_paths: BTreeSet<String>,
+    transition_nodes: Vec<&'a CheckpointNode>,
+}
+
+fn check_dir_fully_removable(
+    dir_abs: &Path,
+    dir_rel: &str,
+    remove_set: &HashSet<String>,
+) -> Result<(), CheckpointError> {
+    for entry in fs::read_dir(dir_abs)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name_os = entry.file_name();
+        let name = name_os.to_str().ok_or_else(|| {
+            CheckpointError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-UTF-8 entry inside conflicting directory",
+            ))
+        })?;
+        let child_rel = format!("{dir_rel}/{name}");
+        if file_type.is_symlink() {
+            return Err(CheckpointError::SymlinkRejected(child_rel));
+        }
+        if file_type.is_dir() {
+            check_dir_fully_removable(&entry.path(), &child_rel, remove_set)?;
+        } else if file_type.is_file() {
+            if name.starts_with(ATOMIC_TMP_PREFIX) {
+                continue;
+            }
+            if !remove_set.contains(&child_rel) {
+                return Err(CheckpointError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cannot replace directory '{dir_rel}' with file because preserved file '{child_rel}' exists inside it"
+                    ),
+                )));
+            }
+        } else {
+            return Err(CheckpointError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("cannot replace directory '{dir_rel}' containing non-regular entry '{child_rel}'"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn remove_verified_empty_dir_tree(dir_abs: &Path) -> Result<(), CheckpointError> {
+    for entry in fs::read_dir(dir_abs)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(CheckpointError::SymlinkRejected(
+                entry.path().display().to_string(),
+            ));
+        }
+        if file_type.is_dir() {
+            remove_verified_empty_dir_tree(&entry.path())?;
+        }
+    }
+    fs::remove_dir(dir_abs)?;
+    Ok(())
+}
+
+/// Inspects an existing JSONL ledger buffer before appending.
+/// Returns `Some(offset)` when the trailing final line is truncated or
+/// malformed and should be truncated back to `offset` before appending.
+fn compute_crash_tail_truncate_offset(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.last().copied() != Some(b'\n') {
+        let last_nl = raw.iter().rposition(|&b| b == b'\n');
+        let start = last_nl.map_or(0, |i| i + 1);
+        let tail = &raw[start..];
+        let valid_complete = std::str::from_utf8(tail)
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::from_str::<CheckpointNode>(s).ok())
+            .is_some();
+        if !valid_complete {
+            return Some(start as u64);
+        }
+        return None;
+    }
+
+    // File ends with '\n': verify whether the final non-empty line is malformed.
+    let mut end = raw.len();
+    while end > 0 && matches!(raw[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let prev_nl = raw[..end].iter().rposition(|&b| b == b'\n');
+    let start = prev_nl.map_or(0, |i| i + 1);
+    let last_line = &raw[start..end];
+    let valid_last = std::str::from_utf8(last_line)
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<CheckpointNode>(s).ok())
+        .is_some();
+    if !valid_last {
+        Some(start as u64)
+    } else {
+        None
+    }
+}
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4 {
+        let prefix_ok =
+            stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT");
+        if prefix_ok && (b'1'..=b'9').contains(&bytes[3]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_run_id(raw: &str) -> Result<(), CheckpointError> {
+    if raw.is_empty() {
+        return Err(CheckpointError::InvalidIdentifier {
+            kind: "run_id",
+            reason: "must not be empty",
+        });
+    }
+    if raw.len() > MAX_IDENT_BYTES {
+        return Err(CheckpointError::InvalidIdentifier {
+            kind: "run_id",
+            reason: "exceeds maximum length",
+        });
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(CheckpointError::InvalidIdentifier {
+            kind: "run_id",
+            reason: "must not contain control characters",
+        });
+    }
+    Ok(())
+}
+
+fn validate_optional_sha256(
+    kind: &'static str,
+    raw: Option<&str>,
+) -> Result<Option<String>, CheckpointError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_sha256_hex(trimmed) {
+        return Err(CheckpointError::InvalidIdentifier {
+            kind,
+            reason: "must be a 64-character hexadecimal SHA-256 digest",
+        });
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
 fn validate_simple_id(kind: &'static str, raw: &str) -> Result<(), CheckpointError> {
     if raw.is_empty() {
         return Err(CheckpointError::InvalidIdentifier {
@@ -916,6 +1732,12 @@ fn validate_simple_id(kind: &'static str, raw: &str) -> Result<(), CheckpointErr
             reason: "must not contain path traversal segments",
         });
     }
+    if raw.ends_with('.') {
+        return Err(CheckpointError::InvalidIdentifier {
+            kind,
+            reason: "must not end with '.'",
+        });
+    }
     if !raw
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -923,6 +1745,12 @@ fn validate_simple_id(kind: &'static str, raw: &str) -> Result<(), CheckpointErr
         return Err(CheckpointError::InvalidIdentifier {
             kind,
             reason: "must contain only [A-Za-z0-9._-]",
+        });
+    }
+    if is_windows_reserved_device_name(raw) {
+        return Err(CheckpointError::InvalidIdentifier {
+            kind,
+            reason: "must not be a reserved Windows device name",
         });
     }
     Ok(())
@@ -967,6 +1795,18 @@ fn validate_branch_name(raw: &str) -> Result<(), CheckpointError> {
             return Err(CheckpointError::InvalidIdentifier {
                 kind: "branch_name",
                 reason: "contains empty or dot segment",
+            });
+        }
+        if segment.ends_with('.') {
+            return Err(CheckpointError::InvalidIdentifier {
+                kind: "branch_name",
+                reason: "segment must not end with '.'",
+            });
+        }
+        if is_windows_reserved_device_name(segment) {
+            return Err(CheckpointError::InvalidIdentifier {
+                kind: "branch_name",
+                reason: "segment must not be a reserved Windows device name",
             });
         }
     }
@@ -1014,9 +1854,24 @@ fn normalize_relative_path(raw: &str) -> Result<String, CheckpointError> {
                 reason: "path contains empty, '.', or '..' segment",
             });
         }
+        if seg.ends_with(' ') || seg.ends_with('.') {
+            return Err(CheckpointError::InvalidPath {
+                path: raw.to_owned(),
+                reason: "path segment must not end with trailing space or dot",
+            });
+        }
+        if is_windows_reserved_device_name(seg) {
+            return Err(CheckpointError::InvalidPath {
+                path: raw.to_owned(),
+                reason: "path segment must not be a reserved Windows device name",
+            });
+        }
         segments.push(seg);
     }
-    if segments.first().copied() == Some(INTERNAL_EOSTAGE_DIR) {
+    if segments
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case(INTERNAL_EOSTAGE_DIR))
+    {
         return Err(CheckpointError::InvalidPath {
             path: raw.to_owned(),
             reason: "internal .eostage directory is reserved",
@@ -1034,8 +1889,18 @@ fn reject_symlinks_within_root(zone_w_root: &Path, rel_path: &str) -> Result<(),
                 if meta.file_type().is_symlink() {
                     return Err(CheckpointError::SymlinkRejected(rel_path.to_owned()));
                 }
+                if !meta.file_type().is_dir() {
+                    break;
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                break;
+            }
             Err(err) => return Err(CheckpointError::Io(err)),
         }
     }
@@ -1166,27 +2031,48 @@ fn ancestor_ids<'a>(
     Ok(chain)
 }
 
-fn compute_affected_touched_paths<'a>(
+fn compute_transition_plan<'a>(
     session_id: &str,
     by_id: &HashMap<&'a str, &'a CheckpointNode>,
-    current_head_id: Option<&str>,
+    disk_head_id: Option<&str>,
     target_id: &str,
-) -> Result<(BTreeSet<String>, Vec<&'a CheckpointNode>), CheckpointError> {
+    include_target_touched_when_same: bool,
+) -> Result<TransitionPlan<'a>, CheckpointError> {
     let target_chain = ancestor_ids(session_id, by_id, target_id)?;
     let mut affected = BTreeSet::new();
-    let mut unwound = Vec::new();
+    let mut transition_nodes = Vec::new();
+    let mut seen_nodes: HashSet<&str> = HashSet::new();
 
-    let Some(head_id) = current_head_id else {
+    let mut push_transition_node = |node: &'a CheckpointNode| {
+        if seen_nodes.insert(node.checkpoint_id.as_str()) {
+            transition_nodes.push(node);
+        }
+    };
+
+    let Some(head_id) = disk_head_id else {
         for cid in &target_chain {
-            if let Some(node) = by_id.get(cid) {
+            if let Some(node) = by_id.get(cid).copied() {
                 affected.extend(node.touched_paths.iter().cloned());
+                push_transition_node(node);
             }
         }
-        return Ok((affected, unwound));
+        return Ok(TransitionPlan {
+            affected_touched_paths: affected,
+            transition_nodes,
+        });
     };
 
     if head_id == target_id {
-        return Ok((affected, unwound));
+        if include_target_touched_when_same {
+            if let Some(node) = by_id.get(target_id).copied() {
+                affected.extend(node.touched_paths.iter().cloned());
+                push_transition_node(node);
+            }
+        }
+        return Ok(TransitionPlan {
+            affected_touched_paths: affected,
+            transition_nodes,
+        });
     }
 
     let head_chain = ancestor_ids(session_id, by_id, head_id)?;
@@ -1197,25 +2083,29 @@ fn compute_affected_touched_paths<'a>(
         .find(|cid| head_ancestors.contains(cid));
 
     for cid in &head_chain {
-        if Some(*cid) == lca {
-            break;
-        }
         if let Some(node) = by_id.get(cid).copied() {
+            push_transition_node(node);
+            if Some(*cid) == lca {
+                break;
+            }
             affected.extend(node.touched_paths.iter().cloned());
-            unwound.push(node);
         }
     }
 
     for cid in &target_chain {
-        if Some(*cid) == lca {
-            break;
-        }
         if let Some(node) = by_id.get(cid).copied() {
+            push_transition_node(node);
+            if Some(*cid) == lca {
+                break;
+            }
             affected.extend(node.touched_paths.iter().cloned());
         }
     }
 
-    Ok((affected, unwound))
+    Ok(TransitionPlan {
+        affected_touched_paths: affected,
+        transition_nodes,
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1269,18 +2159,40 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CheckpointError>
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let short_hash = &sha256_hex(file_name.as_bytes())[..16];
+    let pid = std::process::id();
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut tmp = OpenOptions::new()
+    let mut created_tmp: Option<(PathBuf, File)> = None;
+    for _ in 0..MAX_ATOMIC_TMP_ATTEMPTS {
+        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{ATOMIC_TMP_PREFIX}{short_hash}.{pid}.{seq}"));
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)?;
-        tmp.write_all(bytes)?;
-        tmp.sync_all()?;
+            .open(&candidate)
+        {
+            Ok(fh) => {
+                created_tmp = Some((candidate, fh));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CheckpointError::Io(err)),
+        }
+    }
+
+    let (tmp_path, mut tmp_file) = created_tmp.ok_or_else(|| {
+        CheckpointError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique atomic temp file",
+        ))
+    })?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
         Ok(())
     })();
+    drop(tmp_file);
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
@@ -1798,6 +2710,587 @@ mod tests {
             assert!(matches!(
                 store.capture_checkpoint(sym_req),
                 Err(CheckpointError::SymlinkRejected(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn case_insensitive_eostage_ignored_dirs_trailing_dots_and_internal_symlinks_rejected() {
+        let zone = TempZoneW::new("p0_confinement");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        for bad_path in [
+            ".EOSTAGE/lineage.jsonl",
+            ".EoStage/workspace.toml",
+            ".eostage./lineage.jsonl",
+            ".eostage /lineage.jsonl",
+            "dir /file.txt",
+            "dir/file.txt.",
+            ".git/config",
+            ".GIT/HEAD",
+            ".venv/bin/python",
+            "NODE_MODULES/pkg/index.js",
+        ] {
+            let mut req = base_req("sess_p0", 1);
+            req.explicit_touched_paths = Some(vec![bad_path.to_owned()]);
+            assert!(
+                matches!(
+                    store.capture_checkpoint(req),
+                    Err(CheckpointError::InvalidPath { .. })
+                ),
+                "expected InvalidPath for '{bad_path}'"
+            );
+        }
+
+        // Symlinked zone_w_root and symlinked internal .eostage/snapshots paths are rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_dir = TempZoneW::new("p0_real_root");
+            let sym_parent = TempZoneW::new("p0_sym_parent");
+            let sym_root = sym_parent.root.join("zone_link");
+            symlink(&real_dir.root, &sym_root).unwrap();
+            let sym_store = CheckpointStore::new(sym_root, SnapshotPolicy::default());
+            assert!(matches!(
+                sym_store.capture_checkpoint(base_req("sess_sym_root", 1)),
+                Err(CheckpointError::SymlinkRejected(_))
+            ));
+            assert!(matches!(
+                sym_store.list_checkpoints("sess_sym_root"),
+                Err(CheckpointError::SymlinkRejected(_))
+            ));
+
+            let zone_internal = TempZoneW::new("p0_internal_sym");
+            let outside = TempZoneW::new("p0_outside");
+            symlink(&outside.root, zone_internal.root.join(".eostage")).unwrap();
+            let internal_store =
+                CheckpointStore::new(zone_internal.root.clone(), SnapshotPolicy::default());
+            assert!(matches!(
+                internal_store.capture_checkpoint(base_req("sess_int_sym", 1)),
+                Err(CheckpointError::SymlinkRejected(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn materialized_checkpoint_id_fixes_multimode_and_cross_branch_checkout() {
+        let zone = TempZoneW::new("p1_materialized");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        zone.write("a.py", b"v1\n");
+        let cp1 = store.capture_checkpoint(base_req("sess_mat", 1)).unwrap();
+
+        zone.write("a.py", b"v2\n");
+        zone.write("b.py", b"only_in_cp2\n");
+        let cp2 = store.capture_checkpoint(base_req("sess_mat", 2)).unwrap();
+
+        // 1. ConversationOnly -> FilesOnly: disk stays at cp2 during ConversationOnly,
+        //    then FilesOnly to cp1 actually reverts a.py and removes b.py.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationOnly,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "v2\n");
+        assert!(zone.exists("b.py"));
+
+        let r1 = store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::FilesOnly,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "v1\n");
+        assert!(!zone.exists("b.py"));
+        assert!(r1.restored_paths.contains(&"a.py".to_owned()));
+        assert!(r1.removed_paths.contains(&"b.py".to_owned()));
+
+        // 2. FilesOnly -> FilesOnly (re-apply cp2 from cp1, then revert uncommitted edit at cp2).
+        let r2 = store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp2.checkpoint_id.clone(),
+                mode: RewindMode::FilesOnly,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "v2\n");
+        assert_eq!(zone.read_string("b.py"), "only_in_cp2\n");
+        assert!(r2.restored_paths.contains(&"a.py".to_owned()));
+        assert!(r2.restored_paths.contains(&"b.py".to_owned()));
+
+        // Uncommitted edit to cp2's touched file while disk_head == target == cp2.
+        zone.write("a.py", b"dirty_uncommitted\n");
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp2.checkpoint_id.clone(),
+                mode: RewindMode::FilesOnly,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "v2\n");
+
+        // 3. ForkBranch { materialize_files: false } keeps disk at cp2; subsequent
+        //    ConversationAndFiles on exp/alt to cp1 properly removes b.py and reverts a.py.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ForkBranch,
+                active_branch: Some("main".to_owned()),
+                new_branch_name: Some("exp/alt".to_owned()),
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "v2\n");
+        assert!(zone.exists("b.py"));
+
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: Some("exp/alt".to_owned()),
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "v1\n");
+        assert!(!zone.exists("b.py"));
+
+        // 4. Cross-branch checkout: capture cp2_alt on exp/alt, switch disk to main@cp2,
+        //    then check out existing branch head exp/alt@cp2_alt with active_branch = exp/alt.
+        zone.write("a.py", b"alt_v2\n");
+        zone.write("alt.py", b"only_in_alt\n");
+        let mut alt_req = base_req("sess_mat", 3);
+        alt_req.branch_name = Some("exp/alt".to_owned());
+        let cp2_alt = store.capture_checkpoint(alt_req).unwrap();
+
+        // Switch to main@cp2.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp2.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: Some("main".to_owned()),
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "v2\n");
+        assert!(zone.exists("b.py"));
+        assert!(!zone.exists("alt.py"));
+
+        // Check out exp/alt@cp2_alt directly using active_branch = exp/alt.
+        let checkout = store
+            .rewind(RewindRequest {
+                session_id: "sess_mat".to_owned(),
+                target_checkpoint_id: cp2_alt.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: Some("exp/alt".to_owned()),
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("a.py"), "alt_v2\n");
+        assert!(zone.exists("alt.py"));
+        assert!(!zone.exists("b.py"));
+        assert!(checkout.restored_paths.contains(&"alt.py".to_owned()));
+        assert!(checkout.removed_paths.contains(&"b.py".to_owned()));
+    }
+
+    #[test]
+    fn unbacked_large_files_never_deleted_on_forward_jump_or_overwritten_by_small_target() {
+        let zone = TempZoneW::new("p1_large_guard");
+        let policy = SnapshotPolicy {
+            max_snapshot_file_bytes: 128,
+            ..SnapshotPolicy::default()
+        };
+        let store = CheckpointStore::new(zone.root.clone(), policy);
+
+        // Case 1: Forward jump cp1(large) -> cp2(deleted) must preserve the large file.
+        let large_bytes = vec![b'L'; 512];
+        zone.write("rasters/ifg.tif", &large_bytes);
+        zone.write("meta.txt", b"m1");
+        let cp1 = store.capture_checkpoint(base_req("sess_lg1", 1)).unwrap();
+
+        fs::remove_file(zone.root.join("rasters/ifg.tif")).unwrap();
+        zone.write("meta.txt", b"m2");
+        let cp2 = store.capture_checkpoint(base_req("sess_lg1", 2)).unwrap();
+
+        // Simulate disk at cp1 with the large file present, then forward-jump to cp2.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_lg1".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        zone.write("rasters/ifg.tif", &large_bytes);
+
+        let forward = store
+            .rewind(RewindRequest {
+                session_id: "sess_lg1".to_owned(),
+                target_checkpoint_id: cp2.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(zone.root.join("rasters/ifg.tif")).unwrap(),
+            large_bytes
+        );
+        assert!(forward
+            .skipped_large_paths
+            .contains(&"rasters/ifg.tif".to_owned()));
+        assert!(!forward
+            .removed_paths
+            .contains(&"rasters/ifg.tif".to_owned()));
+        assert_eq!(zone.read_string("meta.txt"), "m2");
+
+        // Case 2: Rewind cp2(large) -> cp1(small) must NOT overwrite the large file.
+        let zone2 = TempZoneW::new("p1_large_overwrite");
+        let store2 = CheckpointStore::new(
+            zone2.root.clone(),
+            SnapshotPolicy {
+                max_snapshot_file_bytes: 128,
+                ..SnapshotPolicy::default()
+            },
+        );
+        zone2.write("rasters/scene.tif", b"small-preview");
+        let s_cp1 = store2.capture_checkpoint(base_req("sess_lg2", 1)).unwrap();
+
+        let full_raster = vec![b'R'; 512];
+        zone2.write("rasters/scene.tif", &full_raster);
+        let _s_cp2 = store2.capture_checkpoint(base_req("sess_lg2", 2)).unwrap();
+
+        let back = store2
+            .rewind(RewindRequest {
+                session_id: "sess_lg2".to_owned(),
+                target_checkpoint_id: s_cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(zone2.root.join("rasters/scene.tif")).unwrap(),
+            full_raster
+        );
+        assert!(back
+            .skipped_large_paths
+            .contains(&"rasters/scene.tif".to_owned()));
+        assert!(!back
+            .restored_paths
+            .contains(&"rasters/scene.tif".to_owned()));
+    }
+
+    #[test]
+    fn three_phase_restore_handles_file_dir_transitions_and_preflight_atomicity() {
+        let zone = TempZoneW::new("p1_three_phase");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        // Start with regular file "foo".
+        zone.write("foo", b"regular-file-v1");
+        zone.write("keep.txt", b"v1");
+        let cp1 = store.capture_checkpoint(base_req("sess_tp", 1)).unwrap();
+
+        // Replace file "foo" with directory "foo/bar.txt".
+        fs::remove_file(zone.root.join("foo")).unwrap();
+        zone.write("foo/bar.txt", b"nested-v2");
+        zone.write("keep.txt", b"v2");
+        let cp2 = store.capture_checkpoint(base_req("sess_tp", 2)).unwrap();
+
+        // Direction 1: foo/bar.txt -> foo (previously crashed with EISDIR).
+        let to_file = store
+            .rewind(RewindRequest {
+                session_id: "sess_tp".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert!(zone.root.join("foo").is_file());
+        assert_eq!(zone.read_string("foo"), "regular-file-v1");
+        assert!(!zone.exists("foo/bar.txt"));
+        assert!(to_file.removed_paths.contains(&"foo/bar.txt".to_owned()));
+        assert!(to_file.restored_paths.contains(&"foo".to_owned()));
+
+        // Direction 2: foo -> foo/bar.txt.
+        let to_dir = store
+            .rewind(RewindRequest {
+                session_id: "sess_tp".to_owned(),
+                target_checkpoint_id: cp2.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert!(zone.root.join("foo").is_dir());
+        assert_eq!(zone.read_string("foo/bar.txt"), "nested-v2");
+        assert!(to_dir.removed_paths.contains(&"foo".to_owned()));
+        assert!(to_dir.restored_paths.contains(&"foo/bar.txt".to_owned()));
+
+        // Preflight atomicity: corrupt one object blob from cp1 and verify rewind
+        // fails in Phase 0 leaving ALL Zone W files 100% untouched.
+        let keep_sha = &cp1.zone_w_manifest.get("keep.txt").unwrap().sha256;
+        let obj_path = store.object_path(keep_sha).unwrap();
+        fs::write(&obj_path, b"corrupted-bytes").unwrap();
+
+        let err = store
+            .rewind(RewindRequest {
+                session_id: "sess_tp".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap_err();
+        assert!(matches!(err, CheckpointError::CorruptObject(_)));
+        assert_eq!(zone.read_string("keep.txt"), "v2");
+        assert_eq!(zone.read_string("foo/bar.txt"), "nested-v2");
+    }
+
+    #[test]
+    fn crash_tail_jsonl_heals_on_append_and_mid_file_corruption_fails_closed() {
+        let zone = TempZoneW::new("p1_crash_tail");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        zone.write("work.py", b"v1\n");
+        let cp1 = store.capture_checkpoint(base_req("sess_crash", 1)).unwrap();
+
+        // Simulate crash leaving an unterminated partial JSONL tail without '\n'.
+        let ledger_path = store.session_ledger_path("sess_crash");
+        {
+            let mut fh = OpenOptions::new().append(true).open(&ledger_path).unwrap();
+            fh.write_all(b"{\"checkpoint_id\":\"cp_partial_truncated\"")
+                .unwrap();
+        }
+
+        // Next capture heals the truncated tail cleanly instead of concatenating.
+        zone.write("work.py", b"v2\n");
+        let cp2 = store.capture_checkpoint(base_req("sess_crash", 2)).unwrap();
+        assert_eq!(
+            cp2.parent_checkpoint_id.as_deref(),
+            Some(cp1.checkpoint_id.as_str())
+        );
+        assert_ne!(cp2.checkpoint_id, cp1.checkpoint_id);
+
+        // Subsequent capture and rewind work cleanly with zero CorruptDag.
+        let nodes = store.list_checkpoints("sess_crash").unwrap();
+        assert_eq!(nodes.len(), 2);
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_crash".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("work.py"), "v1\n");
+
+        // Mid-file malformed JSONL line must fail closed with CorruptDag.
+        let valid_content = fs::read_to_string(&ledger_path).unwrap();
+        let mut lines: Vec<&str> = valid_content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        lines.insert(1, "{corrupt_mid_line");
+        fs::write(&ledger_path, format!("{}\n", lines.join("\n"))).unwrap();
+        assert!(matches!(
+            store.list_checkpoints("sess_crash"),
+            Err(CheckpointError::CorruptDag { .. })
+        ));
+    }
+
+    #[test]
+    fn concurrent_captures_produce_unique_ids_and_valid_dag_and_long_filenames_work() {
+        let zone = TempZoneW::new("p1_concurrent");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        // Long filename near NAME_MAX (240 bytes) must succeed via bounded atomic temp name.
+        let long_name = format!("{}.txt", "x".repeat(236));
+        zone.write(&long_name, b"long-name-content");
+        let cp_long = store
+            .capture_checkpoint(base_req("sess_longname", 1))
+            .unwrap();
+        assert!(cp_long.zone_w_manifest.contains_key(&long_name));
+
+        // 6 threads capturing concurrently into the same session.
+        let mut handles = Vec::new();
+        for t in 0..6usize {
+            let store_clone = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..3u64 {
+                    let mut req = base_req("sess_conc", (t as u64) * 10 + step);
+                    req.run_id = format!("run_t{t}_s{step}");
+                    store_clone.capture_checkpoint(req).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let nodes = store.list_checkpoints("sess_conc").unwrap();
+        assert_eq!(nodes.len(), 18);
+        let unique_ids: HashSet<&str> = nodes.iter().map(|n| n.checkpoint_id.as_str()).collect();
+        assert_eq!(unique_ids.len(), 18);
+    }
+
+    #[test]
+    fn deserialization_validation_and_branch_summary_hardening() {
+        let zone = TempZoneW::new("p2_deser_summary");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        // Invalid run_id (control char) and invalid lineage_head_sha256 rejected on capture.
+        let mut bad_run = base_req("sess_p2", 1);
+        bad_run.run_id = "run\nbad".to_owned();
+        assert!(matches!(
+            store.capture_checkpoint(bad_run),
+            Err(CheckpointError::InvalidIdentifier { kind: "run_id", .. })
+        ));
+
+        let mut bad_sha = base_req("sess_p2", 1);
+        bad_sha.lineage_head_sha256 = Some("not-a-64-hex-sha".to_owned());
+        assert!(matches!(
+            store.capture_checkpoint(bad_sha),
+            Err(CheckpointError::InvalidIdentifier {
+                kind: "lineage_head_sha256",
+                ..
+            })
+        ));
+
+        // Capture a valid checkpoint and inject an unscrubbed summary into branches/<session>.json.
+        zone.write("a.txt", b"ok");
+        let cp1 = store.capture_checkpoint(base_req("sess_p2", 1)).unwrap();
+        let reg_path = store.branch_registry_path("sess_p2");
+        let raw_reg = serde_json::json!({
+            "branches": { "main": cp1.checkpoint_id, "exp/raw": cp1.checkpoint_id },
+            "materialized_checkpoint_id": cp1.checkpoint_id,
+            "branch_summaries": {
+                "exp/raw": {
+                    "from_branch": "main",
+                    "from_checkpoint_id": cp1.checkpoint_id,
+                    "summary_text": "Loaded from /mnt/secret/private.tif with Bearer secret_tok_999"
+                }
+            }
+        });
+        fs::write(&reg_path, serde_json::to_vec_pretty(&raw_reg).unwrap()).unwrap();
+
+        // branch_summary() must scrub raw disk text on load.
+        let loaded_summary = store.branch_summary("sess_p2", "exp/raw").unwrap().unwrap();
+        assert!(!loaded_summary
+            .summary_text
+            .contains("/mnt/secret/private.tif"));
+        assert!(!loaded_summary.summary_text.contains("secret_tok_999"));
+
+        // Truncation must never split a trailing [local-reference] token.
+        let prefix = "x".repeat(MAX_BRANCH_SUMMARY_CHARS - 5);
+        let tricky = format!("{prefix} /mnt/private/path/file.tif trailing");
+        let sanitized = sanitize_branch_summary(&tricky);
+        assert!(sanitized.chars().count() <= MAX_BRANCH_SUMMARY_CHARS);
+        assert!(!sanitized.ends_with("[local"));
+        assert!(!sanitized.ends_with("[local-ref"));
+    }
+
+    #[test]
+    fn cross_platform_windows_reserved_names_and_unix_backslash_rejected() {
+        let zone = TempZoneW::new("p2_xplat");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        // Windows reserved DOS device names rejected in session_id, branch_name, and paths.
+        for reserved in [
+            "CON",
+            "prn",
+            "Aux",
+            "NUL",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "NUL.jsonl",
+        ] {
+            assert!(
+                matches!(
+                    store.capture_checkpoint(base_req(reserved, 1)),
+                    Err(CheckpointError::InvalidIdentifier {
+                        kind: "session_id",
+                        ..
+                    })
+                ),
+                "expected InvalidIdentifier for session_id '{reserved}'"
+            );
+            let mut breq = base_req("sess_xp", 1);
+            breq.branch_name = Some(format!("exp/{reserved}"));
+            assert!(
+                matches!(
+                    store.capture_checkpoint(breq),
+                    Err(CheckpointError::InvalidIdentifier {
+                        kind: "branch_name",
+                        ..
+                    })
+                ),
+                "expected InvalidIdentifier for branch_name 'exp/{reserved}'"
+            );
+            let mut preq = base_req("sess_xp", 1);
+            preq.explicit_touched_paths = Some(vec![format!("outputs/{reserved}.txt")]);
+            assert!(
+                matches!(
+                    store.capture_checkpoint(preq),
+                    Err(CheckpointError::InvalidPath { .. })
+                ),
+                "expected InvalidPath for 'outputs/{reserved}.txt'"
+            );
+        }
+
+        // Literal backslash in a Unix filename must be rejected instead of rewritten to '/'.
+        #[cfg(unix)]
+        {
+            zone.write("a\\b.txt", b"backslash-name");
+            assert!(matches!(
+                store.capture_checkpoint(base_req("sess_xp_bs", 1)),
+                Err(CheckpointError::InvalidPath { .. })
             ));
         }
     }
