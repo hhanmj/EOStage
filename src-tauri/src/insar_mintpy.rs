@@ -326,6 +326,10 @@ pub struct InsarPipelineRunStatus {
     pub peak_memory_bytes: Option<u64>,
     #[serde(default)]
     pub mode_quality: Option<InsarModeQualityVerdict>,
+    #[serde(default)]
+    pub custom_cfg_hash: Option<String>,
+    #[serde(default)]
+    pub custom_cfg_tropo: Option<String>,
     pub updated_at: String,
     pub error: Option<InsarErrorPrescription>,
     pub logs_tail: Vec<String>,
@@ -1326,6 +1330,31 @@ fn parse_cfg_key_value(cfg_text: &str, target_key: &str) -> Option<String> {
 
 fn parse_cfg_tropo_method(cfg_text: &str) -> Option<String> {
     parse_cfg_key_value(cfg_text, "mintpy.troposphericDelay.method").map(|s| s.to_ascii_lowercase())
+}
+
+pub(crate) fn compute_custom_cfg_context(cfg_text: &str) -> (String, String) {
+    (
+        normalize_custom_cfg_hash(cfg_text),
+        parse_cfg_tropo_method(cfg_text).unwrap_or_else(|| "no".to_owned()),
+    )
+}
+
+pub(crate) fn resolve_custom_cfg_context(
+    mintpy_dir: &Path,
+    run_status: Option<&InsarPipelineRunStatus>,
+) -> (Option<String>, Option<String>) {
+    let Some(rs) = run_status else {
+        return (None, None);
+    };
+    if rs.custom_cfg_hash.is_none() && rs.custom_cfg_tropo.is_none() {
+        return (None, None);
+    }
+    let cfg_path = mintpy_dir.join("smallbaselineApp.cfg");
+    if let Ok(text) = fs::read_to_string(&cfg_path) {
+        let (h, t) = compute_custom_cfg_context(&text);
+        return (Some(h), Some(t));
+    }
+    (rs.custom_cfg_hash.clone(), rs.custom_cfg_tropo.clone())
 }
 
 fn normalize_custom_cfg_hash(cfg_text: &str) -> String {
@@ -2734,6 +2763,8 @@ pub fn run_pipeline_with_events(
         timeseries_base_sha256: None,
         peak_memory_bytes: None,
         mode_quality: None,
+        custom_cfg_hash: None,
+        custom_cfg_tropo: None,
         updated_at: Utc::now().to_rfc3339(),
         error: None,
         logs_tail: Vec::new(),
@@ -2942,10 +2973,12 @@ pub fn run_pipeline_with_events(
             let text = fs::read_to_string(custom_cfg)
                 .map_err(|e| insar_err("INSAR_CFG_READ", &format!("读取自定义模板失败: {e}")))?;
             write_atomic_bytes(&cfg_path, text.as_bytes())?;
-            (
-                Some(normalize_custom_cfg_hash(&text)),
-                Some(parse_cfg_tropo_method(&text).unwrap_or_else(|| "no".to_owned())),
-            )
+            let (cfg_hash, cfg_tropo) = compute_custom_cfg_context(&text);
+            status.custom_cfg_hash = Some(cfg_hash.clone());
+            status.custom_cfg_tropo = Some(cfg_tropo.clone());
+            persist_run_status(&mintpy_dir, &status);
+            runtime.record_status(&run_key, &status);
+            (Some(cfg_hash), Some(cfg_tropo))
         } else {
             let cfg_text = generate_hyp3_mintpy_cfg(
                 &mintpy_dir,
@@ -4277,6 +4310,8 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
             timeseries_base_sha256: None,
             peak_memory_bytes: None,
             mode_quality: None,
+            custom_cfg_hash: None,
+            custom_cfg_tropo: None,
             updated_at: "2026-12-08T00:00:00Z".to_owned(),
             error: None,
             logs_tail: Vec::new(),

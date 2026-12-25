@@ -3183,3 +3183,117 @@ test("R2-3 & R2-7: SBAS preflight clears busy state when invalidated mid-flight 
     assert.equal(view.queryByTestId("insar-baseline-network-panel"), null);
   });
 });
+
+test("Carbon M-1: adding and half-filling an SBAS epoch row stays local with zero invalid-param RPC or error toast", async () => {
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  let manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_sbas_m1",
+    name: "Xiongba SBAS M-1",
+    root_dir: "/tmp/proj_sbas_m1",
+    created_at: "2026-12-24T00:00:00Z",
+    updated_at: "2026-12-24T00:00:00Z",
+    active_recipe_id: "sop_02_local_sbas",
+    active_l2_engine: "rust_local",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    local_sbas_inputs: {
+      epochs: [],
+      dem_path: null,
+    },
+    param_overrides: {},
+    runs: [],
+  };
+  const makeInspection = (): InsarProjectInspection => ({
+    manifest,
+    recipe: sop02,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-24T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop02.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {
+      max_temporal_baseline_days: 60,
+      max_perp_baseline_m: 200,
+      k_nearest: 3,
+      unwrap_method: "mcf",
+      coherence_threshold: 0.25,
+      multilook_range: 10,
+      multilook_azimuth: 2,
+    },
+    overall_qc_status: "pending",
+  });
+  const updateCalls: Array<unknown> = [];
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        active_recipe_id: manifest.active_recipe_id,
+        active_l2_engine: manifest.active_l2_engine,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    createProject: async () => makeInspection(),
+    inspectProject: async () => makeInspection(),
+    updateRecipe: async (req) => {
+      updateCalls.push(req);
+      if (req.local_sbas_inputs !== undefined) {
+        manifest = { ...manifest, local_sbas_inputs: req.local_sbas_inputs };
+      }
+      return makeInspection();
+    },
+    recordRun: async () => makeInspection(),
+    openProjectDir: async () => undefined,
+  });
+
+  const view = render(
+    React.createElement(InsarProcessingPage, { scenes: [], initialViewMode: "workbench" }),
+  );
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-sbas-add-epoch-btn"));
+  });
+
+  // 1. Clicking Add epoch must NOT fire updateRecipe RPC.
+  fireEvent.click(view.getByTestId("insar-sbas-add-epoch-btn"));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-sbas-epoch-0-tiff_path"));
+  });
+  assert.equal(updateCalls.length, 0);
+
+  // 2. Filling TIFF only + blur must stay local with inline hint and ZERO RPC / error toast.
+  const tiffInput = view.getByTestId("insar-sbas-epoch-0-tiff_path");
+  fireEvent.change(tiffInput, { target: { value: "/data/e1.tiff" } });
+  fireEvent.blur(tiffInput);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
+  });
+  assert.equal(updateCalls.length, 0);
+  assert.equal(view.queryByTestId("insar-sbas-preflight-error"), null);
+
+  // 3. Filling XML + blur completes the epoch -> triggers updateRecipe with full row!
+  const xmlInput = view.getByTestId("insar-sbas-epoch-0-xml_path");
+  fireEvent.change(xmlInput, { target: { value: "/data/e1.xml" } });
+  fireEvent.blur(xmlInput);
+  await waitFor(() => {
+    assert.equal(updateCalls.length, 1);
+    assert.equal(view.queryByTestId("insar-sbas-epoch-0-incomplete-hint"), null);
+  });
+  assert.equal(manifest.local_sbas_inputs?.epochs.length, 1);
+  assert.equal(manifest.local_sbas_inputs?.epochs[0]?.tiff_path, "/data/e1.tiff");
+  assert.equal(manifest.local_sbas_inputs?.epochs[0]?.xml_path, "/data/e1.xml");
+});

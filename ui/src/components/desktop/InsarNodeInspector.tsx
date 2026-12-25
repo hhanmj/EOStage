@@ -516,6 +516,7 @@ export function InsarNodeInspector({
   const sbasDraftRef = useRef<LocalSbasStackInputs>(
     localSbasInputs ?? { epochs: [], dem_path: null },
   );
+  const prevSbasProjectIdRef = useRef<string | null | undefined>(projectId);
 
   useEffect(() => {
     setWorkspaceDraft(linkedWorkspaceDir ?? "");
@@ -526,9 +527,22 @@ export function InsarNodeInspector({
   }, [projectId, localBurstInputs]);
 
   useEffect(() => {
-    const next = localSbasInputs ?? { epochs: [], dem_path: null };
-    sbasDraftRef.current = next;
-    setSbasDraft(next);
+    const incoming = localSbasInputs ?? { epochs: [], dem_path: null };
+    if (prevSbasProjectIdRef.current !== projectId) {
+      prevSbasProjectIdRef.current = projectId;
+      sbasDraftRef.current = incoming;
+      setSbasDraft(incoming);
+      return;
+    }
+    const localPending = sbasDraftRef.current.epochs.filter(
+      (ep) => !ep.tiff_path.trim() || !ep.xml_path.trim(),
+    );
+    const merged: LocalSbasStackInputs = {
+      dem_path: incoming.dem_path ?? null,
+      epochs: localPending.length > 0 ? [...incoming.epochs, ...localPending] : incoming.epochs,
+    };
+    sbasDraftRef.current = merged;
+    setSbasDraft(merged);
   }, [projectId, localSbasInputs]);
 
   type BurstStringPathKey =
@@ -1430,18 +1444,28 @@ export function InsarNodeInspector({
     }
 
     if (isSop02) {
-      const validEpochs = sbasDraft.epochs.filter(
-        (ep) => ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0,
-      );
+      const isCompleteEpoch = (ep: LocalSbasStackInputs["epochs"][number]) =>
+        ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0;
+      const isBlankEpoch = (ep: LocalSbasStackInputs["epochs"][number]) =>
+        ep.tiff_path.trim().length === 0 &&
+        ep.xml_path.trim().length === 0 &&
+        !(ep.eof_path ?? "").trim();
+      const validEpochs = sbasDraft.epochs.filter(isCompleteEpoch);
       const canRunSbas = validEpochs.length >= 2;
-      const persistSbas = (next: LocalSbasStackInputs) => {
-        sbasDraftRef.current = next;
-        setSbasDraft(next);
-        onUpdateLocalSbasInputs?.(next);
-      };
       const updateSbasDraftLocal = (next: LocalSbasStackInputs) => {
         sbasDraftRef.current = next;
         setSbasDraft(next);
+      };
+      const persistSbas = (next: LocalSbasStackInputs) => {
+        updateSbasDraftLocal(next);
+        const hasHalfFilled = next.epochs.some((ep) => !isCompleteEpoch(ep) && !isBlankEpoch(ep));
+        if (hasHalfFilled) {
+          return;
+        }
+        onUpdateLocalSbasInputs?.({
+          ...next,
+          epochs: next.epochs.filter(isCompleteEpoch),
+        });
       };
       if (node.node_id === "l1_rslc_pool") {
         return (
@@ -1454,10 +1478,10 @@ export function InsarNodeInspector({
                 type="button"
                 data-testid="insar-sbas-add-epoch-btn"
                 onClick={() =>
-                  persistSbas({
-                    ...sbasDraft,
+                  updateSbasDraftLocal({
+                    ...sbasDraftRef.current,
                     epochs: [
-                      ...sbasDraft.epochs,
+                      ...sbasDraftRef.current.epochs,
                       { date: null, tiff_path: "", xml_path: "", eof_path: null },
                     ],
                   })
@@ -1482,8 +1506,8 @@ export function InsarNodeInspector({
                     data-testid={`insar-sbas-remove-epoch-${idx}`}
                     onClick={() =>
                       persistSbas({
-                        ...sbasDraft,
-                        epochs: sbasDraft.epochs.filter((_, i) => i !== idx),
+                        ...sbasDraftRef.current,
+                        epochs: sbasDraftRef.current.epochs.filter((_, i) => i !== idx),
                       })
                     }
                     className="text-xs text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
@@ -1528,9 +1552,9 @@ export function InsarNodeInspector({
                         if (!isTauriDesktopHost()) return;
                         void pickLocalBurstFilePath([...exts]).then((picked) => {
                           if (!picked) return;
-                          const nextEpochs = sbasDraft.epochs.slice();
+                          const nextEpochs = sbasDraftRef.current.epochs.slice();
                           nextEpochs[idx] = { ...nextEpochs[idx], [field]: picked };
-                          persistSbas({ ...sbasDraft, epochs: nextEpochs });
+                          persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
                         });
                       }}
                       className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
@@ -1539,6 +1563,14 @@ export function InsarNodeInspector({
                     </button>
                   </div>
                 ))}
+                {!isCompleteEpoch(ep) && !isBlankEpoch(ep) && (
+                  <p
+                    data-testid={`insar-sbas-epoch-${idx}-incomplete-hint`}
+                    className="text-xs text-sp-text-muted"
+                  >
+                    {t("panels.insarWorkbench.sbasEpochIncompleteHint")}
+                  </p>
+                )}
               </div>
             ))}
             <div className="space-y-1">

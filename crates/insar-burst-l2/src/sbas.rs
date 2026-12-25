@@ -722,13 +722,116 @@ fn compute_pair_signature(
 const REQUIRED_SIDECAR_KEYS: &[&str] = &[
     "Reference Granule:",
     "Secondary Granule:",
+    "Reference Orbit Number:",
+    "Secondary Orbit Number:",
     "Baseline:",
     "UTC time:",
     "Heading:",
     "Spacecraft height:",
+    "Earth radius at nadir:",
+    "Slant range near:",
+    "Range looks:",
+    "Azimuth looks:",
+    "Unwrapping type:",
 ];
 
-fn has_valid_tiff_header(path: &Path) -> bool {
+fn read_u16_e(bytes: &[u8], le: bool) -> Option<u16> {
+    let arr: [u8; 2] = bytes.try_into().ok()?;
+    Some(if le {
+        u16::from_le_bytes(arr)
+    } else {
+        u16::from_be_bytes(arr)
+    })
+}
+
+fn read_u32_e(bytes: &[u8], le: bool) -> Option<u32> {
+    let arr: [u8; 4] = bytes.try_into().ok()?;
+    Some(if le {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    })
+}
+
+fn read_u64_e(bytes: &[u8], le: bool) -> Option<u64> {
+    let arr: [u8; 8] = bytes.try_into().ok()?;
+    Some(if le {
+        u64::from_le_bytes(arr)
+    } else {
+        u64::from_be_bytes(arr)
+    })
+}
+
+fn tiff_int_elem_size(field_type: u16, allow_long8: bool) -> Option<u64> {
+    match field_type {
+        3 => Some(2),                 // SHORT
+        4 => Some(4),                 // LONG
+        16 if allow_long8 => Some(8), // LONG8 (BigTIFF)
+        _ => None,
+    }
+}
+
+fn decode_tiff_int_array(
+    f: &mut fs::File,
+    file_len: u64,
+    le: bool,
+    is_bigtiff: bool,
+    field_type: u16,
+    count: u64,
+    val_off_bytes: &[u8],
+) -> Option<Vec<u64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if count == 0 || count > 1_048_576 {
+        return None;
+    }
+    let elem_size = tiff_int_elem_size(field_type, is_bigtiff)?;
+    let total_bytes = count.checked_mul(elem_size)?;
+    let inline_limit = if is_bigtiff { 8u64 } else { 4u64 };
+    let raw = if total_bytes <= inline_limit {
+        val_off_bytes.get(..total_bytes as usize)?.to_vec()
+    } else {
+        let min_off = if is_bigtiff { 16u64 } else { 8u64 };
+        let offset = if is_bigtiff {
+            read_u64_e(val_off_bytes, le)?
+        } else {
+            read_u32_e(val_off_bytes, le)? as u64
+        };
+        if offset < min_off
+            || offset
+                .checked_add(total_bytes)
+                .is_none_or(|end| end > file_len)
+        {
+            return None;
+        }
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; total_bytes as usize];
+        f.read_exact(&mut buf).ok()?;
+        buf
+    };
+    let mut out = Vec::with_capacity(count as usize);
+    let step = elem_size as usize;
+    for chunk in raw.chunks_exact(step) {
+        let v = match step {
+            2 => read_u16_e(chunk, le)? as u64,
+            4 => read_u32_e(chunk, le)? as u64,
+            8 => read_u64_e(chunk, le)?,
+            _ => return None,
+        };
+        out.push(v);
+    }
+    Some(out)
+}
+
+fn validate_tiff_extents(file_len: u64, offsets: &[u64], byte_counts: &[u64]) -> bool {
+    if offsets.is_empty() || offsets.len() != byte_counts.len() {
+        return false;
+    }
+    offsets.iter().zip(byte_counts.iter()).all(|(&off, &bc)| {
+        bc > 0 && off >= 8 && off.checked_add(bc).is_some_and(|end| end <= file_len)
+    })
+}
+
+fn has_valid_tiff_structure(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = fs::File::open(path) else {
         return false;
@@ -744,52 +847,23 @@ fn has_valid_tiff_header(path: &Path) -> bool {
         return false;
     }
     let magic = [hdr[0], hdr[1], hdr[2], hdr[3]];
-    match magic {
+    let (le, is_bigtiff, ifd_off) = match magic {
         [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42] => {
             let le = magic[0] == b'I';
-            let ifd_off = if le {
-                u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
-            } else {
-                u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
+            let Some(off) = read_u32_e(&hdr[4..8], le) else {
+                return false;
             };
-            if ifd_off < 8 || ifd_off.checked_add(2).is_none_or(|e| e > file_len) {
-                return false;
-            }
-            if f.seek(SeekFrom::Start(ifd_off)).is_err() {
-                return false;
-            }
-            let mut cnt_buf = [0u8; 2];
-            if f.read_exact(&mut cnt_buf).is_err() {
-                return false;
-            }
-            let entry_count = if le {
-                u16::from_le_bytes(cnt_buf)
-            } else {
-                u16::from_be_bytes(cnt_buf)
-            };
-            if entry_count == 0 {
-                return false;
-            }
-            let entries_bytes = u64::from(entry_count) * 12;
-            ifd_off
-                .checked_add(2)
-                .and_then(|o| o.checked_add(entries_bytes))
-                .is_some_and(|e| e <= file_len)
+            (le, false, off as u64)
         }
         [b'I', b'I', 43, 0] | [b'M', b'M', 0, 43] => {
             if file_len < 16 {
                 return false;
             }
             let le = magic[0] == b'I';
-            let offset_size = if le {
-                u16::from_le_bytes([hdr[4], hdr[5]])
-            } else {
-                u16::from_be_bytes([hdr[4], hdr[5]])
-            };
-            let zero = if le {
-                u16::from_le_bytes([hdr[6], hdr[7]])
-            } else {
-                u16::from_be_bytes([hdr[6], hdr[7]])
+            let (Some(offset_size), Some(zero)) =
+                (read_u16_e(&hdr[4..6], le), read_u16_e(&hdr[6..8], le))
+            else {
+                return false;
             };
             if offset_size != 8 || zero != 0 {
                 return false;
@@ -798,36 +872,179 @@ fn has_valid_tiff_header(path: &Path) -> bool {
             if f.read_exact(&mut off_buf).is_err() {
                 return false;
             }
-            let ifd_off = if le {
-                u64::from_le_bytes(off_buf)
-            } else {
-                u64::from_be_bytes(off_buf)
+            let Some(off) = read_u64_e(&off_buf, le) else {
+                return false;
             };
-            if ifd_off < 16 || ifd_off.checked_add(8).is_none_or(|e| e > file_len) {
-                return false;
-            }
-            if f.seek(SeekFrom::Start(ifd_off)).is_err() {
-                return false;
-            }
-            let mut cnt_buf = [0u8; 8];
-            if f.read_exact(&mut cnt_buf).is_err() {
-                return false;
-            }
-            let entry_count = if le {
-                u64::from_le_bytes(cnt_buf)
-            } else {
-                u64::from_be_bytes(cnt_buf)
-            };
-            if entry_count == 0 {
-                return false;
-            }
-            entry_count
-                .checked_mul(20)
-                .and_then(|b| ifd_off.checked_add(8)?.checked_add(b))
-                .is_some_and(|e| e <= file_len)
+            (le, true, off)
         }
-        _ => false,
+        _ => return false,
+    };
+
+    let (min_off, cnt_size, entry_size, next_size) = if is_bigtiff {
+        (16u64, 8u64, 20u64, 8u64)
+    } else {
+        (8u64, 2u64, 12u64, 4u64)
+    };
+    if ifd_off < min_off || ifd_off.checked_add(cnt_size).is_none_or(|e| e > file_len) {
+        return false;
     }
+    if f.seek(SeekFrom::Start(ifd_off)).is_err() {
+        return false;
+    }
+    let entry_count = if is_bigtiff {
+        let mut cnt_buf = [0u8; 8];
+        if f.read_exact(&mut cnt_buf).is_err() {
+            return false;
+        }
+        let Some(c) = read_u64_e(&cnt_buf, le) else {
+            return false;
+        };
+        c
+    } else {
+        let mut cnt_buf = [0u8; 2];
+        if f.read_exact(&mut cnt_buf).is_err() {
+            return false;
+        }
+        let Some(c) = read_u16_e(&cnt_buf, le) else {
+            return false;
+        };
+        c as u64
+    };
+    if entry_count == 0 || entry_count > 65_536 {
+        return false;
+    }
+    let Some(table_bytes) = entry_count
+        .checked_mul(entry_size)
+        .and_then(|b| b.checked_add(next_size))
+    else {
+        return false;
+    };
+    if ifd_off
+        .checked_add(cnt_size)
+        .and_then(|o| o.checked_add(table_bytes))
+        .is_none_or(|end| end > file_len)
+    {
+        return false;
+    }
+    let mut table = vec![0u8; table_bytes as usize];
+    if f.read_exact(&mut table).is_err() {
+        return false;
+    }
+    let entries_end = (entry_count * entry_size) as usize;
+    let next_ifd = if is_bigtiff {
+        read_u64_e(&table[entries_end..entries_end + 8], le).unwrap_or(u64::MAX)
+    } else {
+        read_u32_e(&table[entries_end..entries_end + 4], le)
+            .map(u64::from)
+            .unwrap_or(u64::MAX)
+    };
+    if next_ifd != 0
+        && (next_ifd < min_off || next_ifd.checked_add(cnt_size).is_none_or(|e| e > file_len))
+    {
+        return false;
+    }
+
+    let mut width: Option<u64> = None;
+    let mut length: Option<u64> = None;
+    let mut strip_offsets: Option<Vec<u64>> = None;
+    let mut strip_byte_counts: Option<Vec<u64>> = None;
+    let mut tile_offsets: Option<Vec<u64>> = None;
+    let mut tile_byte_counts: Option<Vec<u64>> = None;
+
+    for raw in table[..entries_end].chunks_exact(entry_size as usize) {
+        let Some(tag) = read_u16_e(&raw[0..2], le) else {
+            return false;
+        };
+        let Some(field_type) = read_u16_e(&raw[2..4], le) else {
+            return false;
+        };
+        let (count, val_off) = if is_bigtiff {
+            let Some(c) = read_u64_e(&raw[4..12], le) else {
+                return false;
+            };
+            (c, &raw[12..20])
+        } else {
+            let Some(c) = read_u32_e(&raw[4..8], le) else {
+                return false;
+            };
+            (c as u64, &raw[8..12])
+        };
+        match tag {
+            256 => {
+                let Some(vals) = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                ) else {
+                    return false;
+                };
+                width = vals.first().copied();
+            }
+            257 => {
+                let Some(vals) = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                ) else {
+                    return false;
+                };
+                length = vals.first().copied();
+            }
+            273 => {
+                strip_offsets = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+                if strip_offsets.is_none() {
+                    return false;
+                }
+            }
+            279 => {
+                strip_byte_counts = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+                if strip_byte_counts.is_none() {
+                    return false;
+                }
+            }
+            324 => {
+                tile_offsets = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+                if tile_offsets.is_none() {
+                    return false;
+                }
+            }
+            325 => {
+                tile_byte_counts = decode_tiff_int_array(
+                    &mut f, file_len, le, is_bigtiff, field_type, count, val_off,
+                );
+                if tile_byte_counts.is_none() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if width.unwrap_or(0) == 0 || length.unwrap_or(0) == 0 {
+        return false;
+    }
+    if let (Some(offs), Some(bcs)) = (strip_offsets.as_deref(), strip_byte_counts.as_deref()) {
+        return validate_tiff_extents(file_len, offs, bcs);
+    }
+    if let (Some(offs), Some(bcs)) = (tile_offsets.as_deref(), tile_byte_counts.as_deref()) {
+        return validate_tiff_extents(file_len, offs, bcs);
+    }
+    false
+}
+
+fn has_valid_sidecar_txt(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+        && fs::read_to_string(path)
+            .map(|s| {
+                REQUIRED_SIDECAR_KEYS
+                    .iter()
+                    .all(|key| s.lines().any(|line| line.starts_with(key)))
+            })
+            .unwrap_or(false)
 }
 
 fn pair_outputs_valid(pair_dir: &Path, stem: &str) -> bool {
@@ -842,37 +1059,102 @@ fn pair_outputs_valid(pair_dir: &Path, stem: &str) -> bool {
     if !required_tifs.iter().all(|name| {
         let p = pair_dir.join(name);
         fs::symlink_metadata(&p)
-            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() >= 22)
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() >= 26)
             .unwrap_or(false)
-            && has_valid_tiff_header(&p)
+            && has_valid_tiff_structure(&p)
     }) {
         return false;
     }
-    let txt_path = pair_dir.join(format!("{stem}.txt"));
-    fs::symlink_metadata(&txt_path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
-        .unwrap_or(false)
-        && fs::read_to_string(&txt_path)
-            .map(|s| {
-                REQUIRED_SIDECAR_KEYS
-                    .iter()
-                    .all(|key| s.lines().any(|line| line.starts_with(key)))
-            })
-            .unwrap_or(false)
+    has_valid_sidecar_txt(&pair_dir.join(format!("{stem}.txt")))
 }
 
-fn should_write_sbas_qc(computed_count: usize, pruned_count: usize, qc_path: &Path) -> bool {
+fn write_atomic_synced_file(path: &Path, bytes: &[u8]) -> Result<(), BurstL2Error> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{fname}.{}.{nonce}.tmp", std::process::id()));
+    if let Err(e) = write_synced_file(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(BurstL2Error::io(
+            format!(
+                "atomic rename '{}' -> '{}'",
+                tmp_path.display(),
+                path.display()
+            ),
+            e,
+        ));
+    }
+    Ok(())
+}
+
+fn target_grids_match(a: &TargetGrid, b: &TargetGrid) -> bool {
+    a.width == b.width
+        && a.height == b.height
+        && (a.west_deg - b.west_deg).abs() <= 1e-9
+        && (a.north_deg - b.north_deg).abs() <= 1e-9
+        && (a.resolution_deg - b.resolution_deg).abs() <= 1e-12
+}
+
+fn existing_qc_matches_plan(
+    qc_path: &Path,
+    expected_slugs: &BTreeSet<&str>,
+    target_grid: &TargetGrid,
+) -> bool {
+    let ok_file = fs::symlink_metadata(qc_path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !ok_file {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(qc_path) else {
+        return false;
+    };
+    let Ok(existing) = serde_json::from_str::<SbasStackReport>(&text) else {
+        return false;
+    };
+    if existing.schema_version != SBAS_STACK_SCHEMA_VERSION
+        || existing.cancelled
+        || existing.pair_count != expected_slugs.len()
+        || existing.pairs.len() != expected_slugs.len()
+        || !target_grids_match(&existing.target_grid, target_grid)
+    {
+        return false;
+    }
+    let existing_slugs: BTreeSet<&str> = existing
+        .pairs
+        .iter()
+        .map(|p| p.pair_slug.as_str())
+        .collect();
+    existing_slugs == *expected_slugs
+}
+
+fn should_write_sbas_qc(
+    computed_count: usize,
+    pruned_count: usize,
+    qc_path: &Path,
+    expected_slugs: &BTreeSet<&str>,
+    target_grid: &TargetGrid,
+) -> bool {
     if computed_count > 0 || pruned_count > 0 {
         return true;
     }
-    !fs::symlink_metadata(qc_path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
-        .unwrap_or(false)
+    !existing_qc_matches_plan(qc_path, expected_slugs, target_grid)
 }
 
 fn prune_and_publish_qc<F>(
     ifg_root: &Path,
     expected_slugs: &BTreeSet<&str>,
+    target_grid: &TargetGrid,
     qc_path: &Path,
     computed_count: usize,
     cancel: Option<&AtomicBool>,
@@ -885,9 +1167,9 @@ where
     let pruned = prune_stale_pair_dirs(ifg_root, expected_slugs)?;
     // Final cancellation gate AFTER pruning and BEFORE publishing stack QC.
     check_cancel(cancel)?;
-    if should_write_sbas_qc(computed_count, pruned, qc_path) {
+    if should_write_sbas_qc(computed_count, pruned, qc_path, expected_slugs, target_grid) {
         let qc_bytes = build_qc_bytes(pruned)?;
-        write_synced_file(qc_path, &qc_bytes)?;
+        write_atomic_synced_file(qc_path, &qc_bytes)?;
     }
     Ok(pruned)
 }
@@ -1316,6 +1598,7 @@ pub fn run_local_sbas_stack(
     let pruned = prune_and_publish_qc(
         &ifg_root,
         &expected_slugs,
+        &grid,
         &qc_path,
         computed_count,
         cancel,
@@ -1377,6 +1660,7 @@ mod tests {
 
     #[test]
     fn pair_outputs_valid_rejects_corrupt_tiff_magic_and_incomplete_txt() {
+        use crate::tiff_out::{write_wgs84_float32_geotiff, write_wgs84_u8_geotiff};
         let base = std::env::temp_dir().join(format!(
             "eostage_sbas_magic_{}_{}",
             std::process::id(),
@@ -1387,64 +1671,75 @@ mod tests {
         ));
         fs::create_dir_all(&base).unwrap();
         let stem = "S1AA_20201011T232122_20201104T232122_VVP024_INT40_G_ueF_1234";
-        for suf in [
-            "_unw_phase_clip.tif",
-            "_corr_clip.tif",
-            "_conncomp_clip.tif",
-            "_dem_clip.tif",
-            "_lv_theta_clip.tif",
-            "_lv_phi_clip.tif",
-        ] {
-            fs::write(base.join(format!("{stem}{suf}")), b"NOT_A_TIFF_123456").unwrap();
-        }
-        let full_txt = b"Reference Granule: S1A\nSecondary Granule: S1A\nBaseline: 12.3\nUTC time: 100.0\nHeading: -12.0\nSpacecraft height: 700000.0\n";
+        let full_txt = b"Reference Granule: S1A\n\
+Secondary Granule: S1A\n\
+Reference Orbit Number: 100\n\
+Secondary Orbit Number: 101\n\
+Baseline: 12.3\n\
+UTC time: 100.0\n\
+Heading: -12.0\n\
+Spacecraft height: 700000.0\n\
+Earth radius at nadir: 6371000.0\n\
+Slant range near: 850000.0\n\
+Range looks: 10\n\
+Azimuth looks: 2\n\
+Unwrapping type: rust_costantini_mcf\n";
         fs::write(base.join(format!("{stem}.txt")), full_txt).unwrap();
-        assert!(!pair_outputs_valid(&base, stem));
 
-        // Truncated 10-byte empty-IFD TIFF must be rejected.
-        for suf in [
+        let all_sufs = [
             "_unw_phase_clip.tif",
             "_corr_clip.tif",
             "_conncomp_clip.tif",
             "_dem_clip.tif",
             "_lv_theta_clip.tif",
             "_lv_phi_clip.tif",
-        ] {
-            fs::write(base.join(format!("{stem}{suf}")), b"II*\0\x08\0\0\0\0\0").unwrap();
+        ];
+        // Non-TIFF bytes rejected.
+        for suf in all_sufs {
+            fs::write(
+                base.join(format!("{stem}{suf}")),
+                b"NOT_A_TIFF_1234567890123456",
+            )
+            .unwrap();
         }
         assert!(!pair_outputs_valid(&base, stem));
 
-        // Valid classic TIFF header + 1 IFD entry (22 bytes) + full 6-key sidecar must pass.
-        let mut valid_tif = Vec::new();
-        valid_tif.extend_from_slice(b"II*\0");
-        valid_tif.extend_from_slice(&8u32.to_le_bytes());
-        valid_tif.extend_from_slice(&1u16.to_le_bytes());
-        valid_tif.extend_from_slice(&[0u8; 12]);
-        for suf in [
-            "_unw_phase_clip.tif",
-            "_corr_clip.tif",
-            "_conncomp_clip.tif",
-            "_dem_clip.tif",
-            "_lv_theta_clip.tif",
-            "_lv_phi_clip.tif",
-        ] {
-            fs::write(base.join(format!("{stem}{suf}")), &valid_tif).unwrap();
+        // 22-byte truncated TIFF (1 zeroed entry, no next_ifd/payload) must be rejected.
+        let mut trunc_22 = Vec::new();
+        trunc_22.extend_from_slice(b"II*\0");
+        trunc_22.extend_from_slice(&8u32.to_le_bytes());
+        trunc_22.extend_from_slice(&1u16.to_le_bytes());
+        trunc_22.extend_from_slice(&[0u8; 12]);
+        for suf in all_sufs {
+            fs::write(base.join(format!("{stem}{suf}")), &trunc_22).unwrap();
+        }
+        assert!(!pair_outputs_valid(&base, stem));
+
+        // Write real GeoTIFFs via production writers -> MUST pass structure check.
+        let fdata = vec![1.0f32, 2.0, 3.0, 4.0];
+        let udata = vec![1u8, 1, 0, 1];
+        for suf in all_sufs {
+            let p = base.join(format!("{stem}{suf}"));
+            if suf == "_conncomp_clip.tif" {
+                write_wgs84_u8_geotiff(&p, 2, 2, &udata, 98.0, 31.0, 0.001, 0.001).unwrap();
+            } else {
+                write_wgs84_float32_geotiff(&p, 2, 2, &fdata, 98.0, 31.0, 0.001, 0.001).unwrap();
+            }
         }
         assert!(pair_outputs_valid(&base, stem));
 
-        // BigTIFF with truncated header must fail.
-        fs::write(
-            base.join(format!("{stem}_unw_phase_clip.tif")),
-            b"II+\0\x08\0\0\0\x10\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0",
-        )
-        .unwrap();
+        // Truncate real GeoTIFF by 4 bytes (strip payload extends past EOF) -> MUST be rejected.
+        let unw_path = base.join(format!("{stem}_unw_phase_clip.tif"));
+        let orig_unw = fs::read(&unw_path).unwrap();
+        fs::write(&unw_path, &orig_unw[..orig_unw.len() - 4]).unwrap();
         assert!(!pair_outputs_valid(&base, stem));
+        fs::write(&unw_path, &orig_unw).unwrap();
+        assert!(pair_outputs_valid(&base, stem));
 
-        // Restore valid TIFF and verify incomplete sidecar (missing 5 required keys) fails.
-        fs::write(base.join(format!("{stem}_unw_phase_clip.tif")), &valid_tif).unwrap();
+        // Sidecar truncated after Spacecraft height: MUST be rejected.
         fs::write(
             base.join(format!("{stem}.txt")),
-            b"Reference Granule: S1A\n",
+            b"Reference Granule: S1A\nSecondary Granule: S1A\nBaseline: 12.3\nUTC time: 100.0\nHeading: -12.0\nSpacecraft height: 700000.0\n",
         )
         .unwrap();
         assert!(!pair_outputs_valid(&base, stem));
@@ -1465,33 +1760,94 @@ mod tests {
         let keep = ifg.join("20201011_20201104");
         fs::create_dir_all(&keep).unwrap();
         let qc_path = base.join(SBAS_STACK_QC_FILENAME);
-        fs::write(&qc_path, b"{\"kept\":true}").unwrap();
-        assert!(!should_write_sbas_qc(0, 0, &qc_path));
-        assert!(should_write_sbas_qc(1, 0, &qc_path));
-        assert!(should_write_sbas_qc(0, 1, &qc_path));
-
+        let grid = TargetGrid {
+            west_deg: 98.27,
+            north_deg: 31.26,
+            width: 100,
+            height: 100,
+            resolution_deg: 0.0002777777777777778,
+        };
+        let valid_report = SbasStackReport {
+            schema_version: SBAS_STACK_SCHEMA_VERSION,
+            epoch_count: 2,
+            pair_count: 1,
+            completed_pairs: 1,
+            resumed_pairs: 0,
+            target_grid: grid,
+            dem_source: "dem.tif".to_owned(),
+            pairs: vec![SbasPairResultSummary {
+                pair_slug: "20201011_20201104".to_owned(),
+                hyp3_stem: "stem".to_owned(),
+                reference_date: "20201011".to_owned(),
+                secondary_date: "20201104".to_owned(),
+                temporal_baseline_days: 24.0,
+                perp_baseline_m: 10.0,
+                skipped_resumed: false,
+                mean_coherence: 0.8,
+                valid_pixel_ratio: 1.0,
+                unwrapped_valid_ratio: 1.0,
+                unwrapper: "mcf".to_owned(),
+                elapsed_ms: 10,
+                warnings: Vec::new(),
+            }],
+            network: SbasNetworkPlan {
+                epochs: Vec::new(),
+                pairs: Vec::new(),
+                reference_epoch_index: 0,
+                connected_components: 1,
+                target_grid: grid,
+                dem_source: "dem.tif".to_owned(),
+                warnings: Vec::new(),
+            },
+            total_elapsed_ms: 10,
+            cancelled: false,
+            warnings: Vec::new(),
+        };
+        let valid_bytes = serde_json::to_vec_pretty(&valid_report).unwrap();
         let expected: BTreeSet<&str> = ["20201011_20201104"].into_iter().collect();
+
+        // Valid matching report is preserved untouched on zero-mutation resume.
+        fs::write(&qc_path, &valid_bytes).unwrap();
+        assert!(!should_write_sbas_qc(0, 0, &qc_path, &expected, &grid));
+        assert!(should_write_sbas_qc(1, 0, &qc_path, &expected, &grid));
+        assert!(should_write_sbas_qc(0, 1, &qc_path, &expected, &grid));
         let mut called = false;
-        let pruned = prune_and_publish_qc(&ifg, &expected, &qc_path, 0, None, |_| {
+        let pruned = prune_and_publish_qc(&ifg, &expected, &grid, &qc_path, 0, None, |_| {
             called = true;
-            Ok(b"{\"rewritten\":true}".to_vec())
+            Ok(valid_bytes.clone())
         })
         .unwrap();
         assert_eq!(pruned, 0);
         assert!(
             !called,
-            "no-op resumed run must not rewrite sbas_stack_qc.json"
+            "matching valid sbas_stack_qc.json must not be rewritten on no-op resume"
         );
-        assert_eq!(fs::read(&qc_path).unwrap(), b"{\"kept\":true}");
+
+        // Corrupt JSON MUST be atomically repaired even when computed_count == 0 && pruned == 0.
+        fs::write(&qc_path, b"{corrupt").unwrap();
+        assert!(should_write_sbas_qc(0, 0, &qc_path, &expected, &grid));
+        let mut repaired = false;
+        prune_and_publish_qc(&ifg, &expected, &grid, &qc_path, 0, None, |_| {
+            repaired = true;
+            Ok(valid_bytes.clone())
+        })
+        .unwrap();
+        assert!(repaired, "corrupt sbas_stack_qc.json must be regenerated");
+        let parsed: SbasStackReport = serde_json::from_slice(&fs::read(&qc_path).unwrap()).unwrap();
+        assert_eq!(parsed.pair_count, 1);
+
+        // Mismatched target_grid MUST trigger regeneration even with valid JSON.
+        let other_grid = TargetGrid { width: 101, ..grid };
+        assert!(should_write_sbas_qc(0, 0, &qc_path, &expected, &other_grid));
 
         // Verify pre-cancelled gate skips QC write.
         let cancel = AtomicBool::new(true);
-        let err = prune_and_publish_qc(&ifg, &expected, &qc_path, 1, Some(&cancel), |_| {
+        let err = prune_and_publish_qc(&ifg, &expected, &grid, &qc_path, 1, Some(&cancel), |_| {
             Ok(b"{\"bad\":true}".to_vec())
         })
         .unwrap_err();
         assert!(matches!(err, BurstL2Error::Cancelled));
-        assert_eq!(fs::read(&qc_path).unwrap(), b"{\"kept\":true}");
+        assert_eq!(fs::read(&qc_path).unwrap(), valid_bytes);
         let _ = fs::remove_dir_all(&base);
     }
 
