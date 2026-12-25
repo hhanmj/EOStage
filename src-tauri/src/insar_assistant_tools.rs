@@ -2462,11 +2462,12 @@ fn is_quote_boundary_after(next: Option<char>) -> bool {
 }
 
 fn redact_quoted_local_spans(text: &str) -> String {
-    // [R3-5 / R4-3 / R5-3] Replace complete single-quoted '...' and double-quoted "..."
-    // spans containing local path prefixes BEFORE whitespace splitting. If a candidate
-    // closing quote is followed on the same line by another matching quote whose span
-    // still contains path separators ('/' or '\\'), extend conservatively to the later
-    // quote so paths like 'D:/James' Data/scene.tif' never leak trailing segments.
+    // [R3-5 / R4-3 / R5-3 / R6-1] Replace complete single-quoted '...' and
+    // double-quoted "..." spans containing local path prefixes BEFORE whitespace
+    // splitting. Once a candidate span matches a local path prefix, conservatively
+    // extend to the furthest matching quote on the same line (without stopping early
+    // at interior quotes whose intervening text lacks path separators) so paths like
+    // 'D:/James' Clients' Reports/scene.tif' or 'D:/Data/James' photo.tif' never leak.
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -2483,12 +2484,7 @@ fn redact_quoted_local_spans(text: &str) -> String {
                         let mut scan = j + 1;
                         while scan < chars.len() && chars[scan] != '\n' {
                             if chars[scan] == ch {
-                                let tail: String = chars[best + 1..scan].iter().collect();
-                                if tail.contains('/') || tail.contains('\\') {
-                                    best = scan;
-                                } else {
-                                    break;
-                                }
+                                best = scan;
                             }
                             scan += 1;
                         }
@@ -2929,19 +2925,24 @@ mod tests {
         assert!(!spaced_s.contains("scene.tif"));
         assert!(!spaced_s.contains("a.tif"));
 
-        // [R4-3 / R5-3] Paths with embedded apostrophes (mid-word AND before space)
-        // inside single quotes must redact completely.
+        // [R4-3 / R5-3 / R6-1] Paths with embedded apostrophes (mid-word, before space,
+        // multiple apostrophes, or separator-free tail) inside single quotes must redact completely.
         let apos = sanitize(
             &json!({
                 "bob": "Failed opening 'D:/Bob's Data/scene.tif': missing",
-                "james": "Failed opening 'D:/James' Data/scene.tif': missing"
+                "james": "Failed opening 'D:/James' Data/scene.tif': missing",
+                "james_multi": "Failed opening 'D:/James' Clients' Reports/scene.tif': missing",
+                "james_tail": "Failed opening 'D:/Data/James' photo.tif': missing"
             }),
             MAX_SANITIZED_OUTPUT_BYTES,
         );
         let apos_s = serde_json::to_string(&apos).unwrap();
         assert!(!apos_s.contains("Bob"));
         assert!(!apos_s.contains("James"));
+        assert!(!apos_s.contains("Clients"));
+        assert!(!apos_s.contains("Reports"));
         assert!(!apos_s.contains("Data"));
+        assert!(!apos_s.contains("photo.tif"));
         assert!(!apos_s.contains("scene.tif"));
     }
 
