@@ -2025,7 +2025,7 @@ pub fn open_local_file_with(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = (app, resolved);
+        let _ = (app, resolved, parent_hwnd);
         Err("Open With is only supported on macOS and Windows".to_string())
     }
 }

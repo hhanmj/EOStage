@@ -609,7 +609,7 @@ mod tests {
                 &registry.snapshot(),
             )
             .unwrap(),
-            canonical_output
+            windows_display_path(&canonical_output)
         );
         // A recorded .SAFE inside the recorded output directory stays openable.
         let safe_dir = output_dir
@@ -754,7 +754,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(resolved, canonical(&file).unwrap());
+        assert_eq!(resolved, windows_display_path(&canonical(&file).unwrap()));
         assert_ne!(alias, resolved);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -769,7 +769,7 @@ mod tests {
         let resolved =
             validate_local_file_action_target(file.to_str().unwrap(), true, dir.to_str(), &[])
                 .unwrap();
-        assert_eq!(resolved, canonical(&file).unwrap());
+        assert_eq!(resolved, windows_display_path(&canonical(&file).unwrap()));
         let outside =
             std::env::temp_dir().join(format!("eostage-outside-{}.csv", std::process::id()));
         std::fs::write(&outside, b"id\n").unwrap();
