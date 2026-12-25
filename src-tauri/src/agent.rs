@@ -97,6 +97,57 @@ fn is_valid_wgs84_bbox(b: [f64; 4]) -> bool {
         && b[3] > b[1]
 }
 
+fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let bbox = if let Some(arr) = val.as_array() {
+        if arr.len() != 4 {
+            return None;
+        }
+        [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ]
+    } else {
+        [
+            val.get("west")?.as_f64()?,
+            val.get("south")?.as_f64()?,
+            val.get("east")?.as_f64()?,
+            val.get("north")?.as_f64()?,
+        ]
+    };
+    if bbox.iter().all(|x| x.is_finite())
+        && (-180.0..=180.0).contains(&bbox[0])
+        && (-180.0..=180.0).contains(&bbox[2])
+        && (-90.0..=90.0).contains(&bbox[1])
+        && (-90.0..=90.0).contains(&bbox[3])
+        && bbox[3] > bbox[1]
+        && (bbox[2] - bbox[0]).abs() > f64::EPSILON
+    {
+        Some(bbox)
+    } else {
+        None
+    }
+}
+
+fn physics_circuit_breaker_registry() -> &'static Mutex<
+    std::collections::HashMap<
+        (String, String),
+        insar_agent::physics_guard::PhysicsRepairCircuitBreaker,
+    >,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        Mutex<
+            std::collections::HashMap<
+                (String, String),
+                insar_agent::physics_guard::PhysicsRepairCircuitBreaker,
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 impl DesktopGeeAgentService {
     /// Strict session isolation: extension tools must NEVER fall back to
     /// reading the global Manual Workbench AOI (`application_working_aoi`).
@@ -3950,11 +4001,15 @@ impl DesktopGeeAgentService {
             let mounts = store
                 .list_workspace_mounts(&parsed.workspace_id)
                 .map_err(|_| ())?;
-            Ok::<_, ()>((ws, mounts))
+            let spatial = store
+                .get_workspace_spatial_context(&parsed.workspace_id)
+                .ok()
+                .flatten();
+            Ok::<_, ()>((ws, mounts, spatial))
         });
-        let (ws_rec, mount_recs) = match ws_lookup {
-            Ok(Ok((Some(ws), mounts))) => (ws, mounts),
-            Ok(Ok((None, _))) => {
+        let (ws_rec, mount_recs, spatial_rec) = match ws_lookup {
+            Ok(Ok((Some(ws), mounts, spatial))) => (ws, mounts, spatial),
+            Ok(Ok((None, _, _))) => {
                 return Ok(json!({
                     "ok": false,
                     "tool_id": tool_id,
@@ -3971,6 +4026,10 @@ impl DesktopGeeAgentService {
                 }));
             }
         };
+        let aoi_bbox_wgs84 = spatial_rec
+            .as_ref()
+            .and_then(|s| s.aoi_bbox_json.as_deref())
+            .and_then(parse_workspace_aoi_bbox_json);
         let ws_root = ws_rec
             .root_dir
             .as_deref()
@@ -4000,56 +4059,78 @@ impl DesktopGeeAgentService {
         let ws_root_for_scrub = ws_root.clone();
         let policy =
             insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(ws_root, ro_mounts);
-        Ok(
-            match crate::compute_local::execute_geo_compute_request(
-                &app_data_dir,
-                &policy,
-                &mount_bindings,
-                &parsed,
-                session_id,
-                cancel_flag,
-            ) {
-                Ok(out) => {
-                    let mut val =
-                        serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
-                    // Strip local file:/// URIs and scrub absolute path tokens inline
-                    // inside stdout/stderr so multi-line Python tracebacks survive
-                    // sanitize_for_agent_trace and record_extension_execution cleanly.
-                    if let Some(logs) = val.get_mut("logs").and_then(Value::as_object_mut) {
-                        for key in ["stdout", "stderr"] {
-                            if let Some(s) = logs.get(key).and_then(Value::as_str) {
-                                let scrubbed = crate::compute_local::redact_paths_preserve_trace(
-                                    s,
-                                    Some(&ws_root_for_scrub),
-                                );
-                                logs.insert(key.to_owned(), json!(scrubbed));
-                            }
+        let breaker_key = (
+            session_id.unwrap_or("default").to_owned(),
+            parsed.workspace_id.clone(),
+        );
+        let mut breaker = {
+            let guard = physics_circuit_breaker_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&breaker_key).cloned().unwrap_or_default()
+        };
+        let exec_res = crate::compute_local::execute_geo_compute_request_with_context(
+            &app_data_dir,
+            &policy,
+            &mount_bindings,
+            &parsed,
+            session_id,
+            cancel_flag,
+            aoi_bbox_wgs84,
+            Some(&mut breaker),
+        );
+        {
+            let mut guard = physics_circuit_breaker_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= 256 && !guard.contains_key(&breaker_key) {
+                guard.clear();
+            }
+            guard.insert(breaker_key, breaker);
+        }
+        Ok(match exec_res {
+            Ok(out) => {
+                let is_ok = out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded;
+                let mut val = serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".to_owned(), json!(is_ok));
+                }
+                // Strip local file:/// URIs and scrub absolute path tokens inline
+                // inside stdout/stderr so multi-line Python tracebacks survive
+                // sanitize_for_agent_trace and record_extension_execution cleanly.
+                if let Some(logs) = val.get_mut("logs").and_then(Value::as_object_mut) {
+                    for key in ["stdout", "stderr"] {
+                        if let Some(s) = logs.get(key).and_then(Value::as_str) {
+                            let scrubbed = crate::compute_local::redact_paths_preserve_trace(
+                                s,
+                                Some(&ws_root_for_scrub),
+                            );
+                            logs.insert(key.to_owned(), json!(scrubbed));
                         }
                     }
-                    if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut)
-                    {
-                        for art in artifacts {
-                            if let Some(obj) = art.as_object_mut() {
-                                obj.remove("uri");
-                                obj.insert("workspace_id".to_owned(), json!(out.workspace_id));
-                            }
+                }
+                if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut) {
+                    for art in artifacts {
+                        if let Some(obj) = art.as_object_mut() {
+                            obj.remove("uri");
+                            obj.insert("workspace_id".to_owned(), json!(out.workspace_id));
                         }
                     }
-                    crate::gee_cloud_suite::sanitize_for_agent_trace(&val)
                 }
-                Err(err) => {
-                    let scrubbed_err = crate::compute_local::redact_paths_preserve_trace(
-                        &err,
-                        Some(&ws_root_for_scrub),
-                    );
-                    crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
-                        "ok": false,
-                        "tool_id": tool_id,
-                        "error": scrubbed_err,
-                    }))
-                }
-            },
-        )
+                crate::gee_cloud_suite::sanitize_for_agent_trace(&val)
+            }
+            Err(err) => {
+                let scrubbed_err = crate::compute_local::redact_paths_preserve_trace(
+                    &err,
+                    Some(&ws_root_for_scrub),
+                );
+                crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": scrubbed_err,
+                }))
+            }
+        })
     }
 
     fn call_gis_extension_tool(&self, tool_id: &str, input: &Value) -> Result<Value, ErrorClass> {

@@ -7,9 +7,10 @@
 //! produces portable provenance and replay artifacts.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,10 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::compute_target::EnvFingerprint;
-use crate::geo_compute::{sha256_file, verify_lineage_chain, GeoComputeError, LineageEntry};
+use crate::geo_compute::{sha256_hex, verify_lineage_chain, GeoComputeError, LineageEntry};
+use crate::lineage_fingerprint::FingerprintStrategy;
+
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const STAC_PROCESSING_EXTENSION_URI: &str =
     "https://stac-extensions.github.io/processing/v1.2.0/schema.json";
@@ -89,6 +93,8 @@ pub struct ReproOutputExpectation {
     pub rel_path: String,
     pub sha256: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_strategy: Option<FingerprintStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,8 +276,37 @@ fn sanitize_single_line(raw: &str) -> String {
         .join(" ")
 }
 
+fn validate_mount_alias(alias: &str) -> Result<(), LineageExportError> {
+    if alias.is_empty()
+        || alias.len() > 64
+        || alias == "."
+        || alias == ".."
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(LineageExportError::PathEscape(format!(
+            "invalid mount alias '{}': must match [A-Za-z0-9._-]+ (1..=64 bytes)",
+            sanitize_single_line(alias)
+        )));
+    }
+    Ok(())
+}
+
+fn validate_step_args(args: &[String]) -> Result<(), LineageExportError> {
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(LineageExportError::PathEscape(
+                "step argument contains forbidden NUL byte".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn shell_single_quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    let clean = arg.replace('\0', "");
+    format!("'{}'", clean.replace('\'', "'\"'\"'"))
 }
 
 fn read_verified_lineage_entries(
@@ -297,8 +332,12 @@ fn read_verified_lineage_entries(
         let parsed: LineageEntry = serde_json::from_str(trimmed).map_err(|err| {
             LineageExportError::ChainCorrupt(format!("line {} invalid JSON: {err}", idx + 1))
         })?;
-        // Enforce strict confinement on every recorded relative path.
+        // Enforce strict confinement on every recorded relative path, alias, and arg.
         validate_confined_rel_path(&parsed.script.rel_path, "script.rel_path")?;
+        validate_step_args(&parsed.args)?;
+        for inp in &parsed.inputs {
+            validate_mount_alias(&inp.alias)?;
+        }
         for out in &parsed.outputs {
             validate_confined_rel_path(&out.rel_path, "output.rel_path")?;
         }
@@ -342,6 +381,10 @@ pub fn export_entries_to_bundle(
     }
     for entry in entries {
         validate_confined_rel_path(&entry.script.rel_path, "script.rel_path")?;
+        validate_step_args(&entry.args)?;
+        for inp in &entry.inputs {
+            validate_mount_alias(&inp.alias)?;
+        }
         for out in &entry.outputs {
             validate_confined_rel_path(&out.rel_path, "output.rel_path")?;
         }
@@ -373,14 +416,16 @@ pub fn export_entries_to_bundle(
 
     let mut stac_software: BTreeMap<String, Value> = BTreeMap::new();
     stac_software.insert("EOStage".to_owned(), json!(options.eostage_version));
-    if !pinned_environment.python_version.trim().is_empty() {
-        stac_software.insert(
-            "Python".to_owned(),
-            json!(pinned_environment.python_version),
-        );
-    }
-    for (pkg, ver) in &pinned_environment.key_packages {
-        stac_software.insert(pkg.clone(), json!(ver));
+    for entry in entries {
+        if !entry.env_fingerprint.python_version.trim().is_empty() {
+            stac_software.insert(
+                "Python".to_owned(),
+                json!(entry.env_fingerprint.python_version),
+            );
+        }
+        for (pkg, ver) in &entry.env_fingerprint.key_packages {
+            stac_software.insert(pkg.clone(), json!(ver));
+        }
     }
 
     let mut stac_assets: BTreeMap<String, Value> = BTreeMap::new();
@@ -392,7 +437,19 @@ pub fn export_entries_to_bundle(
 
     for (step_idx, entry) in entries.iter().enumerate() {
         let activity_id = format!("urn:eostage:activity:{}", entry.lineage_entry_id);
-        let plan_id = format!("urn:eostage:plan:{}", entry.script.sha256);
+        let args_json = serde_json::to_string(&entry.args).unwrap_or_else(|_| "[]".to_owned());
+        let plan_discriminant = sha256_hex(
+            format!(
+                "{}\0{}\0{args_json}",
+                entry.script.sha256, entry.script.rel_path
+            )
+            .as_bytes(),
+        );
+        let plan_id = format!(
+            "urn:eostage:plan:{}:{}",
+            entry.script.sha256,
+            &plan_discriminant[..16]
+        );
 
         if seen_node_ids.insert(plan_id.clone()) {
             graph_nodes.push(json!({
@@ -485,12 +542,17 @@ pub fn export_entries_to_bundle(
                     .collect()
             };
 
+            let strategy = out
+                .fingerprint_strategy
+                .unwrap_or(FingerprintStrategy::Sha256Full);
+
             if seen_node_ids.insert(out_entity_id.clone()) {
                 graph_nodes.push(json!({
                     "@id": out_entity_id,
                     "@type": "prov:Entity",
                     "eostage:relPath": out.rel_path,
                     "eostage:sha256": out.sha256,
+                    "eostage:fingerprintStrategy": strategy.as_str(),
                     "eostage:sizeBytes": out.size_bytes,
                     "eostage:crs": out.crs,
                     "eostage:validFraction": out.valid_fraction,
@@ -499,30 +561,51 @@ pub fn export_entries_to_bundle(
                 }));
             }
 
-            let asset_key = out
+            let base_key = out
                 .rel_path
                 .replace(['/', '\\', ' '], "_")
                 .trim_matches('_')
                 .to_owned();
-            stac_assets.insert(
-                if asset_key.is_empty() {
-                    format!("output_{step_idx}")
-                } else {
-                    asset_key
-                },
-                json!({
-                    "href": out.rel_path,
-                    "roles": ["data"],
-                    "file:size": out.size_bytes,
-                    "file:checksum": format!("sha256:{}", out.sha256),
-                    "proj:code": out.crs
-                }),
-            );
+            let base_key = if base_key.is_empty() {
+                format!("output_{}", step_idx + 1)
+            } else {
+                base_key
+            };
+            let asset_key = if !stac_assets.contains_key(&base_key) {
+                base_key
+            } else {
+                let mut candidate = format!("{base_key}_step{}", step_idx + 1);
+                let mut dup = 2usize;
+                while stac_assets.contains_key(&candidate) {
+                    candidate = format!("{base_key}_step{}_{dup}", step_idx + 1);
+                    dup += 1;
+                }
+                candidate
+            };
+            let mut asset_obj = serde_json::Map::new();
+            asset_obj.insert("href".to_owned(), json!(out.rel_path));
+            asset_obj.insert("roles".to_owned(), json!(["data"]));
+            asset_obj.insert("file:size".to_owned(), json!(out.size_bytes));
+            if strategy == FingerprintStrategy::Sha256Full {
+                asset_obj.insert(
+                    "file:checksum".to_owned(),
+                    json!(format!("sha256:{}", out.sha256)),
+                );
+            } else {
+                asset_obj.insert(
+                    "eostage:fingerprintStrategy".to_owned(),
+                    json!(strategy.as_str()),
+                );
+                asset_obj.insert("eostage:fingerprintDigest".to_owned(), json!(out.sha256));
+            }
+            asset_obj.insert("proj:code".to_owned(), json!(out.crs));
+            stac_assets.insert(asset_key, Value::Object(asset_obj));
 
             expected_outputs.push(ReproOutputExpectation {
                 rel_path: out.rel_path.clone(),
                 sha256: out.sha256.clone(),
                 size_bytes: out.size_bytes,
+                fingerprint_strategy: Some(strategy),
                 crs: out.crs.clone(),
                 valid_fraction: out.valid_fraction,
             });
@@ -608,8 +691,12 @@ fn build_standalone_reproduce_py(manifest: &StandaloneReproManifest) -> String {
     out.push_str(&format!("# Workspace: {ws_comment}\n"));
     out.push_str(&format!("# Steps: {}\n\n", manifest.steps.len()));
     out.push_str(
-        "import argparse\nimport base64\nimport hashlib\nimport json\nimport os\nimport runpy\nimport sys\nfrom pathlib import Path\n\n",
+        "import argparse\nimport base64\nimport hashlib\nimport json\nimport os\nimport runpy\nimport struct\nimport sys\nfrom pathlib import Path\n\n",
     );
+    out.push_str("FULL_HASH_THRESHOLD_BYTES = 64 * 1024 * 1024\n");
+    out.push_str("SAMPLE_WINDOW_BYTES = 1024 * 1024\n");
+    out.push_str("SAMPLED_DOMAIN = b\"eostage-sampled-v1\\x00\"\n");
+    out.push_str("SAFE_DOMAIN = b\"eostage-safe-manifest-v1\\x00\"\n\n");
     out.push_str(&format!(
         "MANIFEST = json.loads(base64.b64decode(\"{manifest_b64}\").decode(\"utf-8\"))\n\n"
     ));
@@ -619,6 +706,87 @@ fn build_standalone_reproduce_py(manifest: &StandaloneReproManifest) -> String {
     out.push_str("        for chunk in iter(lambda: fh.read(65536), b\"\"):\n");
     out.push_str("            h.update(chunk)\n");
     out.push_str("    return h.hexdigest()\n\n");
+    out.push_str(
+        "def _sampled_sha256_v1(path: Path, window_bytes: int = SAMPLE_WINDOW_BYTES) -> str:\n",
+    );
+    out.push_str("    size_bytes = path.stat().st_size\n");
+    out.push_str("    h = hashlib.sha256()\n");
+    out.push_str("    h.update(SAMPLED_DOMAIN)\n");
+    out.push_str("    h.update(struct.pack(\"<Q\", size_bytes))\n");
+    out.push_str("    read_len = min(size_bytes, window_bytes)\n");
+    out.push_str("    if read_len > 0:\n");
+    out.push_str("        head_off = 0\n");
+    out.push_str("        mid_off = min(size_bytes // 2, max(0, size_bytes - read_len))\n");
+    out.push_str("        tail_off = max(0, size_bytes - read_len)\n");
+    out.push_str("        with path.open(\"rb\") as fh:\n");
+    out.push_str("            for off in (head_off, mid_off, tail_off):\n");
+    out.push_str("                fh.seek(off)\n");
+    out.push_str("                buf = fh.read(read_len)\n");
+    out.push_str("                if len(buf) != read_len:\n");
+    out.push_str(
+        "                    raise RuntimeError(f\"Short read during sampled hash of {path}\")\n",
+    );
+    out.push_str("                h.update(buf)\n");
+    out.push_str("    return h.hexdigest()\n\n");
+    out.push_str("def _safe_manifest_sha256_v1(safe_dir: Path) -> str:\n");
+    out.push_str("    manifest_path = safe_dir / \"manifest.safe\"\n");
+    out.push_str("    if not manifest_path.is_file() or manifest_path.is_symlink():\n");
+    out.push_str("        raise FileNotFoundError(f\"Missing manifest.safe in {safe_dir}\")\n");
+    out.push_str("    entries = {}\n");
+    out.push_str("    for root, dirs, files in os.walk(safe_dir, followlinks=False):\n");
+    out.push_str("        root_p = Path(root)\n");
+    out.push_str("        for name in sorted(dirs):\n");
+    out.push_str("            if (root_p / name).is_symlink():\n");
+    out.push_str(
+        "                raise RuntimeError(f\"Forbidden symlink in SAFE dir: {root_p / name}\")\n",
+    );
+    out.push_str("        for name in sorted(files):\n");
+    out.push_str("            child = root_p / name\n");
+    out.push_str("            if child.is_symlink():\n");
+    out.push_str(
+        "                raise RuntimeError(f\"Forbidden symlink in SAFE dir: {child}\")\n",
+    );
+    out.push_str("            rel = child.relative_to(safe_dir).as_posix()\n");
+    out.push_str("            entries[rel] = (child, child.stat().st_size)\n");
+    out.push_str("    h = hashlib.sha256()\n");
+    out.push_str("    h.update(SAFE_DOMAIN)\n");
+    out.push_str("    h.update(_sha256_file(manifest_path).encode(\"utf-8\"))\n");
+    out.push_str("    h.update(b\"\\x00\")\n");
+    out.push_str("    for rel in sorted(entries):\n");
+    out.push_str("        child, sz = entries[rel]\n");
+    out.push_str("        h.update(rel.encode(\"utf-8\"))\n");
+    out.push_str("        h.update(b\"\\x00\")\n");
+    out.push_str("        h.update(struct.pack(\"<Q\", sz))\n");
+    out.push_str("        lower = rel.lower()\n");
+    out.push_str("        if lower.startswith(\"annotation/\") and lower.endswith(\".xml\"):\n");
+    out.push_str("            h.update(b\"xml:\")\n");
+    out.push_str("            h.update(_sha256_file(child).encode(\"utf-8\"))\n");
+    out.push_str("        elif lower.startswith(\"measurement/\") and (lower.endswith(\".tiff\") or lower.endswith(\".tif\")):\n");
+    out.push_str("            if sz <= FULL_HASH_THRESHOLD_BYTES:\n");
+    out.push_str("                strat, dig = \"sha256_full\", _sha256_file(child)\n");
+    out.push_str("            else:\n");
+    out.push_str("                strat, dig = \"sampled_sha256_v1\", _sampled_sha256_v1(child)\n");
+    out.push_str("            h.update(f\"meas:{strat}:{dig}\".encode(\"utf-8\"))\n");
+    out.push_str("        h.update(b\"\\x00\")\n");
+    out.push_str("    return h.hexdigest()\n\n");
+    out.push_str("def _verify_output(out_path: Path, exp: dict) -> None:\n");
+    out.push_str("    strategy = exp.get(\"fingerprint_strategy\") or \"sha256_full\"\n");
+    out.push_str("    if strategy == \"safe_manifest_sha256_v1\":\n");
+    out.push_str("        if not out_path.is_dir():\n");
+    out.push_str("            raise FileNotFoundError(f\"Expected SAFE output directory missing: {out_path}\")\n");
+    out.push_str("        actual = _safe_manifest_sha256_v1(out_path)\n");
+    out.push_str("    elif strategy == \"sampled_sha256_v1\":\n");
+    out.push_str("        if not out_path.is_file():\n");
+    out.push_str("            raise FileNotFoundError(f\"Expected output missing: {out_path}\")\n");
+    out.push_str("        actual = _sampled_sha256_v1(out_path)\n");
+    out.push_str("    elif strategy == \"remote_etag\":\n");
+    out.push_str("        return\n");
+    out.push_str("    else:\n");
+    out.push_str("        if not out_path.is_file():\n");
+    out.push_str("            raise FileNotFoundError(f\"Expected output missing: {out_path}\")\n");
+    out.push_str("        actual = _sha256_file(out_path)\n");
+    out.push_str("    if actual.lower() != exp[\"sha256\"].lower():\n");
+    out.push_str("        raise RuntimeError(f\"Output {strategy} mismatch for {out_path}\")\n\n");
     out.push_str("def _resolve_mounts(template: dict) -> dict:\n");
     out.push_str("    resolved = {}\n");
     out.push_str("    for alias, placeholder in template.items():\n");
@@ -629,17 +797,18 @@ fn build_standalone_reproduce_py(manifest: &StandaloneReproManifest) -> String {
     out.push_str("    return resolved\n\n");
     out.push_str("def main() -> None:\n");
     out.push_str("    parser = argparse.ArgumentParser(description=\"Replay lineage steps without EOStage\")\n");
-    out.push_str("    parser.add_argument(\"--verify\", action=\"store_true\", help=\"Verify script and output SHA-256 checksums\")\n");
+    out.push_str("    parser.add_argument(\"--verify\", action=\"store_true\", help=\"Verify script and output checksums\")\n");
     out.push_str("    args = parser.parse_args()\n");
+    out.push_str("    bundle_root = Path.cwd().resolve()\n");
     out.push_str("    os.environ[\"PROJ_NETWORK\"] = \"OFF\"\n");
-    out.push_str("    scratch = Path(os.environ.setdefault(\"EOSTAGE_WORKSPACE_SCRATCH\", str((Path.cwd() / \"scratch\").resolve())))\n");
+    out.push_str("    scratch = Path(os.environ.setdefault(\"EOSTAGE_WORKSPACE_SCRATCH\", str((bundle_root / \"scratch\").resolve())))\n");
     out.push_str("    outputs = Path(os.environ.setdefault(\"EOSTAGE_OUTPUTS_DIR\", str((scratch / \"outputs\").resolve())))\n");
     out.push_str("    scratch.mkdir(parents=True, exist_ok=True)\n");
     out.push_str("    outputs.mkdir(parents=True, exist_ok=True)\n");
     out.push_str("    mounts = _resolve_mounts(MANIFEST.get(\"mounts_template\", {}))\n");
     out.push_str("    os.environ.setdefault(\"EOSTAGE_MOUNTS_JSON\", json.dumps(mounts))\n");
     out.push_str("    for step in MANIFEST.get(\"steps\", []):\n");
-    out.push_str("        script_path = Path(step[\"script_rel_path\"])\n");
+    out.push_str("        script_path = (bundle_root / step[\"script_rel_path\"]).resolve()\n");
     out.push_str("        if not script_path.is_file():\n");
     out.push_str("            raise FileNotFoundError(f\"Missing script: {script_path}\")\n");
     out.push_str("        if args.verify:\n");
@@ -650,52 +819,208 @@ fn build_standalone_reproduce_py(manifest: &StandaloneReproManifest) -> String {
         "                raise RuntimeError(f\"Script SHA-256 mismatch for {script_path}\")\n",
     );
     out.push_str("        sys.argv = [str(script_path), *step.get(\"args\", [])]\n");
-    out.push_str("        runpy.run_path(str(script_path), run_name=\"__main__\")\n");
+    out.push_str("        os.chdir(scratch)\n");
+    out.push_str("        try:\n");
+    out.push_str("            runpy.run_path(str(script_path), run_name=\"__main__\")\n");
+    out.push_str("        finally:\n");
+    out.push_str("            os.chdir(bundle_root)\n");
     out.push_str("        if args.verify:\n");
     out.push_str("            for exp in step.get(\"expected_outputs\", []):\n");
-    out.push_str("                out_path = Path(exp[\"rel_path\"])\n");
-    out.push_str("                if not out_path.is_file():\n");
-    out.push_str(
-        "                    raise FileNotFoundError(f\"Expected output missing: {out_path}\")\n",
-    );
-    out.push_str("                if _sha256_file(out_path).lower() != exp[\"sha256\"].lower():\n");
-    out.push_str(
-        "                    raise RuntimeError(f\"Output SHA-256 mismatch for {out_path}\")\n\n",
-    );
+    out.push_str("                out_path = bundle_root / exp[\"rel_path\"]\n");
+    out.push_str("                _verify_output(out_path, exp)\n\n");
     out.push_str("if __name__ == \"__main__\":\n");
     out.push_str("    main()\n");
     out
 }
 
 fn build_standalone_reproduce_sh(manifest: &StandaloneReproManifest) -> String {
+    let mounts_json =
+        serde_json::to_string(&manifest.mounts_template).unwrap_or_else(|_| "{}".to_owned());
+    let mounts_b64 = base64::engine::general_purpose::STANDARD.encode(mounts_json.as_bytes());
+
     let mut out = String::new();
     out.push_str("#!/usr/bin/env sh\n");
     out.push_str("# Zero-EOStage-dependency standalone POSIX shell replay script.\n");
     out.push_str("set -eu\n");
+    out.push_str("BUNDLE_ROOT=\"$(pwd)\"\n");
     out.push_str("export PROJ_NETWORK=OFF\n");
     out.push_str(
-        "export EOSTAGE_WORKSPACE_SCRATCH=\"${EOSTAGE_WORKSPACE_SCRATCH:-$(pwd)/scratch}\"\n",
+        "export EOSTAGE_WORKSPACE_SCRATCH=\"${EOSTAGE_WORKSPACE_SCRATCH:-$BUNDLE_ROOT/scratch}\"\n",
     );
     out.push_str("export EOSTAGE_OUTPUTS_DIR=\"${EOSTAGE_OUTPUTS_DIR:-$EOSTAGE_WORKSPACE_SCRATCH/outputs}\"\n");
     out.push_str("mkdir -p \"$EOSTAGE_WORKSPACE_SCRATCH\" \"$EOSTAGE_OUTPUTS_DIR\"\n");
     for alias in manifest.mounts_template.keys() {
-        let var = mount_env_var_name(alias);
+        let safe_alias = sanitize_single_line(alias);
+        let var = mount_env_var_name(&safe_alias);
         out.push_str(&format!(
-            "# Required external data mount '{alias}': export {var}=/path/to/{alias}\n"
+            "# Required external data mount '{safe_alias}': export {var}=/path/to/{safe_alias}\n"
         ));
     }
+    out.push_str(&format!(
+        "if [ -z \"${{EOSTAGE_MOUNTS_JSON:-}}\" ]; then\n  EOSTAGE_MOUNTS_JSON=\"$(python3 -c 'import base64,json,os; t=json.loads(base64.b64decode(\"{mounts_b64}\").decode()); print(json.dumps({{k: os.environ[v.strip(\"${{}}\")] for k, v in t.items() if v.strip(\"${{}}\") in os.environ and os.environ[v.strip(\"${{}}\")]}}))')\"\n  export EOSTAGE_MOUNTS_JSON\nfi\n"
+    ));
     for step in &manifest.steps {
         let mut cmd_parts = vec![
             "python3".to_owned(),
-            shell_single_quote(&step.script_rel_path),
+            format!(
+                "\"$BUNDLE_ROOT\"/{}",
+                shell_single_quote(&step.script_rel_path)
+            ),
         ];
         for arg in &step.args {
             cmd_parts.push(shell_single_quote(arg));
         }
+        out.push_str("(cd \"$EOSTAGE_WORKSPACE_SCRATCH\" && ");
         out.push_str(&cmd_parts.join(" "));
-        out.push('\n');
+        out.push_str(")\n");
     }
     out
+}
+
+fn is_os_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn ensure_no_symlink_ancestors(path: &Path, label: &str) -> Result<(), LineageExportError> {
+    let mut cursor = PathBuf::new();
+    let mut comps = path.components().peekable();
+    while let Some(comp) = comps.next() {
+        cursor.push(comp.as_os_str());
+        let is_strict_ancestor = comps.peek().is_some();
+        if is_strict_ancestor && is_os_root_symlink(&cursor) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cursor) {
+            if meta.file_type().is_symlink() {
+                return Err(LineageExportError::PathEscape(format!(
+                    "{label} traverses forbidden symlink '{}'",
+                    cursor.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_existing_ancestor(path: &Path) -> Result<PathBuf, LineageExportError> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let mut joined = canon;
+            for part in tail.iter().rev() {
+                joined.push(part);
+            }
+            return Ok(joined);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Err(LineageExportError::PathEscape(format!(
+                "cannot resolve canonical ancestor for '{}'",
+                path.display()
+            )));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(LineageExportError::PathEscape(format!(
+                "cannot resolve canonical ancestor for '{}'",
+                path.display()
+            )));
+        };
+        cursor = parent;
+        if cursor.as_os_str().is_empty() {
+            let cwd = std::env::current_dir()?;
+            let mut joined = fs::canonicalize(cwd)?;
+            for part in tail.iter().rev() {
+                joined.push(part);
+            }
+            return Ok(joined);
+        }
+    }
+}
+
+fn ensure_confined_dir(
+    out_root_canon: &Path,
+    rel_parts: &[String],
+) -> Result<PathBuf, LineageExportError> {
+    let mut cursor = out_root_canon.to_path_buf();
+    for part in rel_parts {
+        cursor.push(part);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(LineageExportError::PathEscape(format!(
+                        "export destination traverses forbidden symlink '{}'",
+                        cursor.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(LineageExportError::PathEscape(format!(
+                        "export destination component '{}' is not a directory",
+                        cursor.display()
+                    )));
+                }
+            }
+            Err(_) => {
+                fs::create_dir(&cursor)?;
+            }
+        }
+    }
+    Ok(cursor)
+}
+
+fn write_atomic_no_symlink(target_path: &Path, bytes: &[u8]) -> Result<(), LineageExportError> {
+    if let Ok(meta) = fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(LineageExportError::PathEscape(format!(
+                "refusing to overwrite symlink or directory '{}'",
+                target_path.display()
+            )));
+        }
+    }
+    let parent = target_path.parent().ok_or_else(|| {
+        LineageExportError::PathEscape(format!(
+            "export target '{}' has no parent directory",
+            target_path.display()
+        ))
+    })?;
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut fh = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(err) = fh.write_all(bytes).and_then(|()| fh.sync_all()) {
+        drop(fh);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(fh);
+    if let Ok(meta) = fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LineageExportError::PathEscape(format!(
+                "refusing to replace symlink '{}'",
+                target_path.display()
+            )));
+        }
+    }
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// Exports the verified provenance bundle to `out_dir`, copying only
@@ -706,17 +1031,38 @@ pub fn write_export_bundle_to_dir(
     out_dir: &Path,
     options: &LineageExportOptions,
 ) -> Result<WrittenExportBundle, LineageExportError> {
+    ensure_no_symlink_ancestors(out_dir, "out_dir")?;
+    let ws_canon = fs::canonicalize(workspace_root)?;
+    let out_canon_pre = canonicalize_existing_ancestor(out_dir)?;
+    if out_canon_pre == ws_canon
+        || out_canon_pre.starts_with(&ws_canon)
+        || ws_canon.starts_with(&out_canon_pre)
+    {
+        return Err(LineageExportError::PathEscape(
+            "out_dir must not overlap or alias workspace_root".into(),
+        ));
+    }
+
     let bundle = export_workspace_lineage(workspace_root, options)?;
 
-    let prov_dir = out_dir.join("provenance");
-    fs::create_dir_all(&prov_dir)?;
+    fs::create_dir_all(out_dir)?;
+    ensure_no_symlink_ancestors(out_dir, "out_dir")?;
+    let out_canon = fs::canonicalize(out_dir)?;
+    if out_canon == ws_canon || out_canon.starts_with(&ws_canon) || ws_canon.starts_with(&out_canon)
+    {
+        return Err(LineageExportError::PathEscape(
+            "out_dir must not overlap or alias workspace_root".into(),
+        ));
+    }
+
+    let prov_dir = ensure_confined_dir(&out_canon, &["provenance".to_owned()])?;
 
     let prov_jsonld_path = prov_dir.join("prov.jsonld");
     let stac_processing_path = prov_dir.join("stac_processing.json");
-    let repro_manifest_path = out_dir.join("repro_manifest.json");
-    let mounts_example_path = out_dir.join("mounts.example.json");
-    let reproduce_py_path = out_dir.join("reproduce.py");
-    let reproduce_sh_path = out_dir.join("reproduce.sh");
+    let repro_manifest_path = out_canon.join("repro_manifest.json");
+    let mounts_example_path = out_canon.join("mounts.example.json");
+    let reproduce_py_path = out_canon.join("reproduce.py");
+    let reproduce_sh_path = out_canon.join("reproduce.sh");
 
     write_pretty_json(&prov_jsonld_path, &bundle.prov_jsonld)?;
     write_pretty_json(&stac_processing_path, &bundle.stac_processing)?;
@@ -730,8 +1076,8 @@ pub fn write_export_bundle_to_dir(
         &serde_json::to_value(&bundle.repro_manifest.mounts_template)
             .map_err(|e| LineageExportError::Io(e.to_string()))?,
     )?;
-    fs::write(&reproduce_py_path, bundle.reproduce_py.as_bytes())?;
-    fs::write(&reproduce_sh_path, bundle.reproduce_sh.as_bytes())?;
+    write_atomic_no_symlink(&reproduce_py_path, bundle.reproduce_py.as_bytes())?;
+    write_atomic_no_symlink(&reproduce_sh_path, bundle.reproduce_sh.as_bytes())?;
 
     let mut copied_scripts = Vec::new();
     let mut seen_scripts = BTreeSet::new();
@@ -741,30 +1087,46 @@ pub fn write_export_bundle_to_dir(
         }
         let parts = validate_confined_rel_path(&step.script_rel_path, "script_rel_path")?;
         let src_path = resolve_confined_existing_file(workspace_root, &parts, "script_rel_path")?;
-        let meta = fs::metadata(&src_path)?;
-        if meta.len() > MAX_COPY_SCRIPT_BYTES {
+        let link_meta = fs::symlink_metadata(&src_path)?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return Err(LineageExportError::PathEscape(format!(
+                "script '{}' is not a regular file",
+                step.script_rel_path
+            )));
+        }
+        if link_meta.len() > MAX_COPY_SCRIPT_BYTES {
             return Err(LineageExportError::PathEscape(format!(
                 "script '{}' exceeds 2 MiB export limit",
                 step.script_rel_path
             )));
         }
-        let actual_sha = sha256_file(&src_path)?;
+        // Single-read TOCTOU-free copy: hash and write from the exact same buffer.
+        let fh = File::open(&src_path)?;
+        let mut script_bytes = Vec::new();
+        fh.take(MAX_COPY_SCRIPT_BYTES.saturating_add(1))
+            .read_to_end(&mut script_bytes)?;
+        if script_bytes.len() as u64 > MAX_COPY_SCRIPT_BYTES {
+            return Err(LineageExportError::PathEscape(format!(
+                "script '{}' exceeds 2 MiB export limit",
+                step.script_rel_path
+            )));
+        }
+        let actual_sha = sha256_hex(&script_bytes);
         if !actual_sha.eq_ignore_ascii_case(&step.script_sha256) {
             return Err(LineageExportError::ScriptIntegrityMismatch(format!(
                 "script '{}' SHA-256 mismatch (expected {}, actual {actual_sha})",
                 step.script_rel_path, step.script_sha256
             )));
         }
-        let dst_path = out_dir.join(&step.script_rel_path);
-        if let Some(parent) = dst_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&src_path, &dst_path)?;
+        let (dir_parts, file_part) = parts.split_at(parts.len().saturating_sub(1));
+        let dst_parent = ensure_confined_dir(&out_canon, dir_parts)?;
+        let dst_path = dst_parent.join(&file_part[0]);
+        write_atomic_no_symlink(&dst_path, &script_bytes)?;
         copied_scripts.push(step.script_rel_path.clone());
     }
 
     Ok(WrittenExportBundle {
-        out_dir: out_dir.to_path_buf(),
+        out_dir: out_canon,
         prov_jsonld_path,
         stac_processing_path,
         repro_manifest_path,
@@ -779,10 +1141,7 @@ fn write_pretty_json(path: &Path, val: &Value) -> Result<(), LineageExportError>
     let mut bytes =
         serde_json::to_vec_pretty(val).map_err(|e| LineageExportError::Io(e.to_string()))?;
     bytes.push(b'\n');
-    let mut fh = File::create(path)?;
-    fh.write_all(&bytes)?;
-    fh.sync_all()?;
-    Ok(())
+    write_atomic_no_symlink(path, &bytes)
 }
 
 #[cfg(test)]
@@ -857,6 +1216,7 @@ mod tests {
                 rel_path: "scratch/outputs/step1.tif".into(),
                 sha256: "1".repeat(64),
                 size_bytes: 4096,
+                fingerprint_strategy: None,
                 valid_fraction: Some(0.95),
                 crs: Some("EPSG:32649".into()),
             }],
@@ -883,6 +1243,7 @@ mod tests {
                 rel_path: "scratch/outputs/final.tif".into(),
                 sha256: "2".repeat(64),
                 size_bytes: 2048,
+                fingerprint_strategy: None,
                 valid_fraction: Some(0.98),
                 crs: Some("EPSG:32649".into()),
             }],
@@ -939,11 +1300,14 @@ mod tests {
         );
         assert!(bundle.reproduce_py.contains("#!/usr/bin/env python3"));
         assert!(bundle.reproduce_py.contains("PROJ_NETWORK"));
+        assert!(bundle.reproduce_py.contains("_sampled_sha256_v1"));
+        assert!(bundle.reproduce_py.contains("os.chdir(scratch)"));
         assert!(!bundle.reproduce_py.contains("import eostage"));
         assert!(bundle.reproduce_sh.contains("export PROJ_NETWORK=OFF"));
+        assert!(bundle.reproduce_sh.contains("export EOSTAGE_MOUNTS_JSON"));
         assert!(bundle
             .reproduce_sh
-            .contains("python3 'scripts/step1.py' '--orbit' '113'"));
+            .contains("(cd \"$EOSTAGE_WORKSPACE_SCRATCH\" && python3 \"$BUNDLE_ROOT\"/'scripts/step1.py' '--orbit' '113')"));
 
         // 4. Optional run_id filter
         let filtered = export_workspace_lineage(
@@ -1027,6 +1391,7 @@ mod tests {
                 rel_path: "../../etc/passwd".into(),
                 sha256: "b".repeat(64),
                 size_bytes: 10,
+                fingerprint_strategy: None,
                 valid_fraction: None,
                 crs: None,
             }],
@@ -1065,5 +1430,215 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn rejects_shell_injection_alias_overlapping_out_dir_and_symlink_out_dir() {
+        let ws = temp_ws("p0-hardening");
+        let s1 = "print('keep-intact')\n";
+        let s1_sha = sha256_hex(s1.as_bytes());
+        fs::write(ws.join("scripts/step1.py"), s1).unwrap();
+
+        // 1. Shell-injection mount alias rejected
+        let bad_alias_entry = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_inj".into(),
+            run_id: "run_inj".into(),
+            workspace_id: "ws-inj".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T10:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![LineageInput {
+                alias: "raw\nrm -rf / #".into(),
+                uri: "file:///data".into(),
+                access: "read_only_mount".into(),
+            }],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/step1.py".into(),
+                sha256: s1_sha.clone(),
+            },
+            args: vec![],
+            env_fingerprint: EnvFingerprint::default(),
+            exit_code: 0,
+            duration_ms: 10,
+            outputs: vec![],
+            prev_entry_sha256: String::new(),
+        };
+        let inj_err =
+            export_entries_to_bundle(&[bad_alias_entry], &LineageExportOptions::default())
+                .unwrap_err();
+        assert!(matches!(inj_err, LineageExportError::PathEscape(_)));
+
+        // 2. Write valid lineage and reject out_dir == workspace_root (no self-truncation!)
+        let good_entry = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_ok".into(),
+            run_id: "run_ok".into(),
+            workspace_id: "ws-ok".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T10:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/step1.py".into(),
+                sha256: s1_sha,
+            },
+            args: vec![],
+            env_fingerprint: EnvFingerprint::default(),
+            exit_code: 0,
+            duration_ms: 10,
+            outputs: vec![],
+            prev_entry_sha256: String::new(),
+        };
+        append_lineage_entry(&ws.join(".eostage/lineage.jsonl"), good_entry).unwrap();
+
+        let overlap_err =
+            write_export_bundle_to_dir(&ws, &ws, &LineageExportOptions::default()).unwrap_err();
+        assert!(matches!(overlap_err, LineageExportError::PathEscape(_)));
+        assert_eq!(fs::read_to_string(ws.join("scripts/step1.py")).unwrap(), s1);
+
+        let sub_overlap_err =
+            write_export_bundle_to_dir(&ws, &ws.join("exports"), &LineageExportOptions::default())
+                .unwrap_err();
+        assert!(matches!(sub_overlap_err, LineageExportError::PathEscape(_)));
+
+        // 3. Reject symlink out_dir
+        #[cfg(unix)]
+        {
+            let real_out = temp_ws("real-out");
+            let sym_out = std::env::temp_dir().join(format!(
+                "eostage-sym-out-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::os::unix::fs::symlink(&real_out, &sym_out).unwrap();
+            let sym_err =
+                write_export_bundle_to_dir(&ws, &sym_out, &LineageExportOptions::default())
+                    .unwrap_err();
+            assert!(
+                matches!(&sym_err, LineageExportError::PathEscape(msg) if msg.contains("eostage-sym-out")),
+                "expected sym_out rejection, got {sym_err:?}"
+            );
+            let _ = fs::remove_file(&sym_out);
+            let _ = fs::remove_dir_all(&real_out);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn preserves_sampled_strategy_and_deduplicates_multistep_prov_and_stac_correctly() {
+        let sha = sha256_hex(b"print('shared')\n");
+        let e1 = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_m1".into(),
+            run_id: "run_m1".into(),
+            workspace_id: "ws-multi".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T10:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/run.py".into(),
+                sha256: sha.clone(),
+            },
+            args: vec!["--tile".into(), "A".into()],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".into(),
+                name: "env1".into(),
+                python_version: "3.11.9".into(),
+                key_packages: BTreeMap::from([("rasterio".to_owned(), "1.4.2".to_owned())]),
+            },
+            exit_code: 0,
+            duration_ms: 100,
+            outputs: vec![LineageOutput {
+                rel_path: "scratch/outputs/mosaic.tif".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 128 * 1024 * 1024,
+                fingerprint_strategy: Some(FingerprintStrategy::SampledSha256V1),
+                valid_fraction: Some(0.9),
+                crs: Some("EPSG:32649".into()),
+            }],
+            prev_entry_sha256: String::new(),
+        };
+        let e2 = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_m2".into(),
+            run_id: "run_m2".into(),
+            workspace_id: "ws-multi".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T10:05:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/run.py".into(),
+                sha256: sha,
+            },
+            args: vec!["--tile".into(), "B".into()],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".into(),
+                name: "env2".into(),
+                python_version: "3.11.9".into(),
+                key_packages: BTreeMap::from([("scipy".to_owned(), "1.14.0".to_owned())]),
+            },
+            exit_code: 0,
+            duration_ms: 110,
+            outputs: vec![LineageOutput {
+                rel_path: "scratch/outputs/mosaic.tif".into(),
+                sha256: "b".repeat(64),
+                size_bytes: 4096,
+                fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                valid_fraction: Some(0.95),
+                crs: Some("EPSG:32649".into()),
+            }],
+            prev_entry_sha256: String::new(),
+        };
+
+        let bundle = export_entries_to_bundle(&[e1, e2], &LineageExportOptions::default()).unwrap();
+
+        // 1. Distinct prov:Plan nodes for same script with different args
+        let graph = bundle.prov_jsonld["@graph"].as_array().unwrap();
+        let plans: Vec<&Value> = graph
+            .iter()
+            .filter(|n| {
+                n["@type"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("prov:Plan")))
+            })
+            .collect();
+        assert_eq!(plans.len(), 2);
+        assert_ne!(plans[0]["@id"], plans[1]["@id"]);
+
+        // 2. Distinct stac_assets keys for overwritten output rel_path, and sampled digest not mislabeled
+        let assets = bundle.stac_processing["assets"].as_object().unwrap();
+        assert_eq!(assets.len(), 2);
+        let first_asset = assets.get("scratch_outputs_mosaic.tif").unwrap();
+        assert!(first_asset.get("file:checksum").is_none());
+        assert_eq!(
+            first_asset["eostage:fingerprintStrategy"],
+            json!("sampled_sha256_v1")
+        );
+        let second_asset = assets.get("scratch_outputs_mosaic.tif_step2").unwrap();
+        assert_eq!(
+            second_asset["file:checksum"],
+            json!(format!("sha256:{}", "b".repeat(64)))
+        );
+
+        // 3. processing:software aggregates packages across all steps
+        let software = bundle.stac_processing["properties"]["processing:software"]
+            .as_object()
+            .unwrap();
+        assert_eq!(software.get("rasterio"), Some(&json!("1.4.2")));
+        assert_eq!(software.get("scipy"), Some(&json!("1.14.0")));
+
+        // 4. repro_manifest preserves fingerprint_strategy on expected_outputs
+        assert_eq!(
+            bundle.repro_manifest.steps[0].expected_outputs[0].fingerprint_strategy,
+            Some(FingerprintStrategy::SampledSha256V1)
+        );
+        assert_eq!(
+            bundle.repro_manifest.steps[1].expected_outputs[0].fingerprint_strategy,
+            Some(FingerprintStrategy::Sha256Full)
+        );
     }
 }

@@ -75,7 +75,13 @@ pub fn fingerprint_artifact_cancellable(
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<ArtifactFingerprint, GeoComputeError> {
     check_cancelled(cancel_flag)?;
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(GeoComputeError::SecurityRejected(format!(
+            "cannot fingerprint symlink: {}",
+            path.display()
+        )));
+    }
     if meta.is_dir() {
         return fingerprint_safe_directory(path, cancel_flag);
     }
@@ -121,6 +127,19 @@ pub fn fingerprint_file_sampled_with_window(
         ));
     }
     check_cancelled(cancel_flag)?;
+    let link_meta = fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() {
+        return Err(GeoComputeError::SecurityRejected(format!(
+            "cannot fingerprint symlink: {}",
+            path.display()
+        )));
+    }
+    if !link_meta.is_file() {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "cannot fingerprint non-regular path: {}",
+            path.display()
+        )));
+    }
     let mut file = File::open(path)?;
     let size_bytes = file.metadata()?.len();
 
@@ -128,7 +147,7 @@ pub fn fingerprint_file_sampled_with_window(
     hasher.update(SAMPLED_SHA256_V1_DOMAIN);
     hasher.update(size_bytes.to_le_bytes());
 
-    let read_len = (size_bytes as usize).min(window_bytes);
+    let read_len = size_bytes.min(window_bytes as u64) as usize;
     if read_len > 0 {
         let read_len_u64 = read_len as u64;
         let head_offset = 0_u64;
@@ -187,8 +206,8 @@ pub fn fingerprint_safe_directory(
     while let Some(dir) = stack.pop() {
         check_cancelled(cancel_flag)?;
         let mut children: Vec<PathBuf> = fs::read_dir(&dir)?
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .collect();
+            .map(|entry_res| entry_res.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
         children.sort();
         for child in children {
             let meta = fs::symlink_metadata(&child)?;
@@ -239,6 +258,7 @@ pub fn fingerprint_safe_directory(
             hasher.update(b":");
             hasher.update(fp.digest.as_bytes());
         }
+        hasher.update(b"\0");
     }
 
     Ok(ArtifactFingerprint {
@@ -417,6 +437,31 @@ mod tests {
         let broken_safe = dir.join("BROKEN.SAFE");
         fs::create_dir_all(&broken_safe).unwrap();
         assert!(fingerprint_artifact(&broken_safe).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_file_and_directory_symlinks_fail_closed() {
+        let dir = temp_dir("symlink-reject");
+        let real_file = dir.join("real.tif");
+        fs::write(&real_file, b"real raster bytes").unwrap();
+        let file_link = dir.join("link.tif");
+        std::os::unix::fs::symlink(&real_file, &file_link).unwrap();
+
+        let err_artifact = fingerprint_artifact_cancellable(&file_link, None).unwrap_err();
+        assert!(matches!(err_artifact, GeoComputeError::SecurityRejected(_)));
+
+        let err_sampled = fingerprint_file_sampled_with_window(&file_link, 16, None).unwrap_err();
+        assert!(matches!(err_sampled, GeoComputeError::SecurityRejected(_)));
+
+        let safe = dir.join("S1A_LINK.SAFE");
+        fs::create_dir_all(safe.join("measurement")).unwrap();
+        fs::write(safe.join("manifest.safe"), b"<xfdu/>").unwrap();
+        std::os::unix::fs::symlink(&real_file, safe.join("measurement/s1a.tiff")).unwrap();
+        let err_safe = fingerprint_safe_directory(&safe, None).unwrap_err();
+        assert!(matches!(err_safe, GeoComputeError::SecurityRejected(_)));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -42,7 +42,7 @@ use insar_agent::compute_target::{
 use insar_agent::data_uri::DataURI;
 use insar_agent::geo_compute::{
     append_lineage_entry, enforce_truncation_receipt_parity, filter_extra_env, inspect_zip_safety,
-    postflight_geo_compute, preflight_geo_compute, sha256_file_cancellable,
+    postflight_geo_compute, preflight_geo_compute, sha256_file_cancellable, sha256_hex,
     summarize_numeric_samples, validate_geo_compute_input, write_run_manifest, GeoComputeArtifact,
     GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs, GeoComputeOutput, GeoComputeScriptInfo,
     GeoComputeStatus, LineageEntry, LineageInput, LineageOutput, DEFAULT_MAX_SCRATCH_BYTES,
@@ -1621,10 +1621,30 @@ impl ComputeTarget for LocalHostTarget {
     }
 }
 
+fn finalize_postflight_guard(
+    script_rel_path: &str,
+    artifacts: &[GeoComputeArtifact],
+    physics_report: &mut insar_agent::physics_guard::PhysicsGuardReport,
+    status: &mut GeoComputeStatus,
+    circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
+) {
+    let postflight_report = postflight_geo_compute(artifacts);
+    let postflight_blocking = postflight_report.has_blocking();
+    physics_report.merge(postflight_report);
+    if postflight_blocking {
+        if let Some(breaker) = circuit_breaker {
+            breaker.apply_to_report(script_rel_path, physics_report);
+        }
+        if *status == GeoComputeStatus::Succeeded {
+            *status = GeoComputeStatus::Failed;
+        }
+    }
+}
+
 /// Executes a validated `geo_compute` tool call against a local workspace,
-/// writing `script_content` in place when provided, capturing output artifacts
-/// and health checks, enforcing truncation receipt parity, and appending one
-/// hash-chained record to `.eostage/lineage.jsonl` (host Rust only).
+/// running preflight physics guard BEFORE writing `script_content`, capturing
+/// output artifacts and health checks, enforcing truncation receipt parity, and
+/// appending one hash-chained record to `.eostage/lineage.jsonl` (host Rust only).
 pub fn execute_geo_compute_request(
     app_data_dir: &Path,
     workspace_policy: &WorkspacePathPolicy,
@@ -1633,25 +1653,58 @@ pub fn execute_geo_compute_request(
     session_id: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<GeoComputeOutput, String> {
+    execute_geo_compute_request_with_context(
+        app_data_dir,
+        workspace_policy,
+        mount_bindings,
+        input,
+        session_id,
+        cancel_flag,
+        None,
+        None,
+    )
+}
+
+/// Context-aware `geo_compute` entrypoint that feeds workspace `aoi_bbox_wgs84`
+/// and a persistent `PhysicsRepairCircuitBreaker` into preflight/postflight
+/// physics guard evaluation, returning structured `PhysicsGuardReport` payloads
+/// on preflight blocks without overwriting existing scripts on disk.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_geo_compute_request_with_context(
+    app_data_dir: &Path,
+    workspace_policy: &WorkspacePathPolicy,
+    mount_bindings: &[insar_agent::compute_target::MountBinding],
+    input: &GeoComputeInput,
+    session_id: Option<&str>,
+    cancel_flag: &Arc<AtomicBool>,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    mut circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
+) -> Result<GeoComputeOutput, String> {
     let normalized_script_rel =
         validate_geo_compute_input(input).map_err(|e| format!("GEO_COMPUTE_INVALID: {e}"))?;
 
     let script_abs = workspace_policy.workspace_root.join(&normalized_script_rel);
-    if let Some(content) = input.script_content.as_deref() {
-        write_atomic_in_place(&script_abs, content.as_bytes(), workspace_policy)
-            .map_err(|e| format!("GEO_COMPUTE_WRITE_DENIED: {e}"))?;
-    }
+    // Evaluate preflight physics guard BEFORE writing script_content to disk so
+    // a blocked draft never overwrites an existing valid script on disk.
     let preflight_script = input
         .script_content
         .clone()
         .or_else(|| fs::read_to_string(&script_abs).ok());
     let preflight_ctx = insar_agent::physics_guard::PhysicsPreflightContext {
         script_rel_path: Some(normalized_script_rel.clone()),
-        script_content: preflight_script,
+        script_content: preflight_script.clone(),
+        aoi_bbox_wgs84,
         ..Default::default()
     };
     let mut physics_report = preflight_geo_compute(input, Some(&preflight_ctx));
     if physics_report.has_blocking() {
+        if let Some(breaker) = circuit_breaker.as_deref_mut() {
+            breaker.apply_to_report(&normalized_script_rel, &mut physics_report);
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let rules = physics_report.rule_ids().join(", ");
         let summary = physics_report
             .findings
@@ -1659,7 +1712,37 @@ pub fn execute_geo_compute_request(
             .map(|f| format!("[{}] {}", f.rule_id, f.message))
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(format!("GEO_COMPUTE_PHYSICS_BLOCKED ({rules}): {summary}"));
+        let candidate_sha256 = preflight_script
+            .as_deref()
+            .map(|s| sha256_hex(s.as_bytes()))
+            .unwrap_or_default();
+        return Ok(GeoComputeOutput {
+            run_id: format!("gc_preflight_blocked_{}_{}", std::process::id(), nonce),
+            workspace_id: input.workspace_id.clone(),
+            target_id: "local".to_owned(),
+            status: GeoComputeStatus::Failed,
+            exit_code: 2,
+            duration_ms: 0,
+            script: GeoComputeScriptInfo {
+                rel_path: normalized_script_rel,
+                sha256: candidate_sha256,
+            },
+            env_fingerprint: EnvFingerprint::default(),
+            logs: GeoComputeLogs {
+                stdout: String::new(),
+                stderr: format!("GEO_COMPUTE_PHYSICS_BLOCKED ({rules}): {summary}"),
+                truncated: false,
+                complete: true,
+                full_log_rel_path: None,
+            },
+            artifacts: Vec::new(),
+            lineage_entry_id: String::new(),
+            physics_guard: Some(physics_report),
+        });
+    }
+    if let Some(content) = input.script_content.as_deref() {
+        write_atomic_in_place(&script_abs, content.as_bytes(), workspace_policy)
+            .map_err(|e| format!("GEO_COMPUTE_WRITE_DENIED: {e}"))?;
     }
     let script_sha256 = sha256_file_cancellable(&script_abs, Some(cancel_flag))
         .map_err(|e| format!("GEO_COMPUTE_SCRIPT_MISSING: {e}"))?;
@@ -1763,14 +1846,15 @@ pub fn execute_geo_compute_request(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let sha256 = match fingerprint_artifact_cancellable(path, Some(cancel_flag)) {
-            Ok(fp) => fp.digest,
-            Err(_) if cancel_flag.load(Ordering::Acquire) => {
-                status = GeoComputeStatus::Cancelled;
-                break;
-            }
-            Err(err) => return Err(format!("GEO_COMPUTE_HASH_FAILED: {err}")),
-        };
+        let (sha256, fingerprint_strategy) =
+            match fingerprint_artifact_cancellable(path, Some(cancel_flag)) {
+                Ok(fp) => (fp.digest, Some(fp.strategy)),
+                Err(_) if cancel_flag.load(Ordering::Acquire) => {
+                    status = GeoComputeStatus::Cancelled;
+                    break;
+                }
+                Err(err) => return Err(format!("GEO_COMPUTE_HASH_FAILED: {err}")),
+            };
         let health_check = if input.auto_inspect
             && status == GeoComputeStatus::Succeeded
             && kind == "geotiff"
@@ -1793,6 +1877,7 @@ pub fn execute_geo_compute_request(
             kind: kind.to_owned(),
             size_bytes: meta.len(),
             sha256,
+            fingerprint_strategy,
             health_check,
             quicklook: None,
         });
@@ -1817,6 +1902,7 @@ pub fn execute_geo_compute_request(
             rel_path: a.rel_path.clone(),
             sha256: a.sha256.clone(),
             size_bytes: a.size_bytes,
+            fingerprint_strategy: a.fingerprint_strategy,
             valid_fraction: a.health_check.as_ref().map(|h| h.valid_fraction),
             crs: a.health_check.as_ref().and_then(|h| h.crs.clone()),
         })
@@ -1845,8 +1931,13 @@ pub fn execute_geo_compute_request(
     append_lineage_entry(&workspace_policy.lineage_log, lineage_entry)
         .map_err(|e| format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"))?;
 
-    let postflight_report = postflight_geo_compute(&artifacts);
-    physics_report.merge(postflight_report);
+    finalize_postflight_guard(
+        &normalized_script_rel,
+        &artifacts,
+        &mut physics_report,
+        &mut status,
+        circuit_breaker,
+    );
 
     let mut manifest = json!({
         "schema_version": 1,
@@ -1857,6 +1948,7 @@ pub fn execute_geo_compute_request(
         "script_sha256": script_sha256,
         "sandbox_enforcement": sandbox_enforcement,
         "exit_code": res.exit_code,
+        "status": status,
         "truncated": truncated,
         "complete": !truncated,
         "duration_ms": res.duration_ms,
@@ -1869,6 +1961,8 @@ pub fn execute_geo_compute_request(
             "highest_severity": physics_report.highest_severity,
             "findings_count": physics_report.findings.len(),
             "rule_ids": physics_report.rule_ids(),
+            "circuit_breaker_tripped": physics_report.circuit_breaker_tripped,
+            "auto_repair_budget_remaining": physics_report.auto_repair_budget_remaining,
         },
     });
     enforce_truncation_receipt_parity(&mut manifest, truncated);
@@ -2521,5 +2615,156 @@ print("wrote-20")
         assert_eq!(manifest["inspection_capped"], json!(true));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_block_preserves_existing_script_wires_aoi_and_circuit_breaker() {
+        let (root, app_data, policy) = temp_workspace("preflight-block-preserve");
+        let existing_script = policy.scripts_dir.join("analyze.py");
+        let original_code = "print('valid-existing-script')\n";
+        fs::write(&existing_script, original_code).unwrap();
+
+        let blocked_draft = "import geopandas as gpd\ngdf = gpd.read_file('a.geojson').set_crs('EPSG:4326')\na = gdf.geometry.area.sum()\n";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut breaker = insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default();
+        let input = GeoComputeInput {
+            workspace_id: "ws-phy-block".into(),
+            script_rel_path: "scripts/analyze.py".into(),
+            script_content: Some(blocked_draft.into()),
+            env_name: None,
+            args: vec![],
+            input_mounts: vec![],
+            timeout_sec: 30,
+            auto_inspect: false,
+        };
+        // Beijing AOI -> UTM Zone 50N (EPSG:32650).
+        let beijing_bbox = Some([116.2, 39.8, 116.6, 40.1]);
+
+        // Initial detection: attempt 0 -> budget remaining = 2, breaker not tripped.
+        let out0 = execute_geo_compute_request_with_context(
+            &app_data,
+            &policy,
+            &[],
+            &input,
+            Some("sess-phy"),
+            &cancel,
+            beijing_bbox,
+            Some(&mut breaker),
+        )
+        .expect("preflight block returns structured GeoComputeOutput");
+        assert_eq!(out0.status, GeoComputeStatus::Failed);
+        assert_eq!(out0.exit_code, 2);
+        assert_eq!(
+            fs::read_to_string(&existing_script).unwrap(),
+            original_code,
+            "blocked preflight must never overwrite existing script on disk"
+        );
+        let rep0 = out0.physics_guard.expect("structured physics report");
+        assert!(rep0.has_blocking());
+        assert!(!rep0.circuit_breaker_tripped);
+        assert_eq!(rep0.auto_repair_budget_remaining, Some(2));
+        let crs_finding = rep0
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "PHY-CRS-001")
+            .expect("PHY-CRS-001 finding present");
+        let hint = crs_finding
+            .repair_hint
+            .as_ref()
+            .expect("repair_hint present");
+        assert_eq!(
+            hint.parameters["recommended_crs"].as_str(),
+            Some("EPSG:32650")
+        );
+        assert_eq!(hint.parameters["recommended_epsg"], json!(32650));
+        assert!(hint.suggested_snippet.is_some());
+
+        // Failed repair attempt 1 -> budget remaining = 1, still not tripped.
+        let out1 = execute_geo_compute_request_with_context(
+            &app_data,
+            &policy,
+            &[],
+            &input,
+            Some("sess-phy"),
+            &cancel,
+            beijing_bbox,
+            Some(&mut breaker),
+        )
+        .unwrap();
+        let rep1 = out1.physics_guard.unwrap();
+        assert!(!rep1.circuit_breaker_tripped);
+        assert_eq!(rep1.auto_repair_budget_remaining, Some(1));
+
+        // Failed repair attempt 2 -> budget remaining = 0, final allowed repair round.
+        let out2 = execute_geo_compute_request_with_context(
+            &app_data,
+            &policy,
+            &[],
+            &input,
+            Some("sess-phy"),
+            &cancel,
+            beijing_bbox,
+            Some(&mut breaker),
+        )
+        .unwrap();
+        let rep2 = out2.physics_guard.unwrap();
+        assert!(!rep2.circuit_breaker_tripped);
+        assert_eq!(rep2.auto_repair_budget_remaining, Some(0));
+
+        // Attempt 3 exceeds max_rounds_per_rule (2) -> breaker trips.
+        let out3 = execute_geo_compute_request_with_context(
+            &app_data,
+            &policy,
+            &[],
+            &input,
+            Some("sess-phy"),
+            &cancel,
+            beijing_bbox,
+            Some(&mut breaker),
+        )
+        .unwrap();
+        let rep3 = out3.physics_guard.unwrap();
+        assert!(rep3.circuit_breaker_tripped);
+        assert_eq!(rep3.auto_repair_budget_remaining, Some(0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn postflight_block_transitions_status_to_failed() {
+        let bad_artifact = GeoComputeArtifact {
+            rel_path: "scratch/outputs/all_nodata.tif".into(),
+            uri: "file:///ws/scratch/outputs/all_nodata.tif".into(),
+            kind: "geotiff".into(),
+            size_bytes: 256,
+            sha256: "a".repeat(64),
+            fingerprint_strategy: Some(
+                insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full,
+            ),
+            health_check: Some(summarize_numeric_samples(
+                &[-9999.0, -9999.0],
+                Some(-9999.0),
+                None,
+                vec![1, 1, 2],
+                Some("float32".into()),
+            )),
+            quicklook: None,
+        };
+        let mut report = insar_agent::physics_guard::PhysicsGuardReport::default();
+        let mut status = GeoComputeStatus::Succeeded;
+        let mut breaker = insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default();
+        finalize_postflight_guard(
+            "scripts/post.py",
+            &[bad_artifact],
+            &mut report,
+            &mut status,
+            Some(&mut breaker),
+        );
+        assert_eq!(status, GeoComputeStatus::Failed);
+        assert!(report.has_blocking());
+        assert!(report.rule_ids().contains(&"PHY-CRS-003".to_owned()));
+        assert!(report.rule_ids().contains(&"PHY-OPT-003".to_owned()));
+        assert!(!report.circuit_breaker_tripped);
+        assert_eq!(report.auto_repair_budget_remaining, Some(2));
     }
 }

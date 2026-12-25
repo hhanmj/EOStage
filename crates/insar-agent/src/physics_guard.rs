@@ -169,11 +169,14 @@ pub struct CircuitBreakerDecision {
 }
 
 /// Prevents infinite auto-repair loops by capping retries per `(script, rule_id)`
-/// (default 2 rounds) and across the entire run (default 4 rounds).
+/// (default 2 repair rounds after initial detection) and across the entire run
+/// (default 4 repair rounds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicsRepairCircuitBreaker {
     pub max_rounds_per_rule: u32,
     pub max_total_rounds: u32,
+    #[serde(default)]
+    seen_initial: BTreeSet<(String, String)>,
     rule_attempts: BTreeMap<(String, String), u32>,
     total_attempts: u32,
 }
@@ -192,19 +195,40 @@ impl PhysicsRepairCircuitBreaker {
         Self {
             max_rounds_per_rule,
             max_total_rounds,
+            seen_initial: BTreeSet::new(),
             rule_attempts: BTreeMap::new(),
             total_attempts: 0,
         }
     }
 
-    /// Records one auto-repair attempt for `(script_rel_path, rule_id)` and
+    /// Records a violation observation for `(script_rel_path, rule_id)` and
     /// returns whether another auto-repair round is permitted.
+    ///
+    /// Initial detection is recorded as attempt 0 (full repair budget
+    /// remaining). Subsequent detections count as repair attempts 1..=N and
+    /// trip only after `max_rounds_per_rule` or `max_total_rounds` failed
+    /// repair attempts.
     pub fn record_and_check(
         &mut self,
         script_rel_path: &str,
         rule_id: &str,
     ) -> CircuitBreakerDecision {
         let key = (script_rel_path.to_owned(), rule_id.to_owned());
+        if self.seen_initial.insert(key.clone()) {
+            let rem_total = self.max_total_rounds.saturating_sub(self.total_attempts);
+            let allowed = self.max_rounds_per_rule > 0 && rem_total > 0;
+            return CircuitBreakerDecision {
+                allowed,
+                attempt: 0,
+                remaining_for_rule: self.max_rounds_per_rule,
+                remaining_total: rem_total,
+                tripped_reason: if allowed {
+                    None
+                } else {
+                    Some("auto-repair budget exhausted".to_owned())
+                },
+            };
+        }
         let next_rule_attempt = self.rule_attempts.get(&key).copied().unwrap_or(0) + 1;
         let next_total_attempt = self.total_attempts.saturating_add(1);
 
@@ -359,7 +383,21 @@ pub fn recommend_metric_crs(
     // map deterministically to the correct UTM zone.
     let norm_lon = (centroid_lon + 180.0).rem_euclid(360.0) - 180.0;
     let raw_zone = ((norm_lon + 180.0) / 6.0).floor() as i32 + 1;
-    let zone = raw_zone.clamp(1, 60) as u32;
+    let mut zone = raw_zone.clamp(1, 60) as u32;
+    // Standard UTM special zones for southwest Norway (32V) and Svalbard (31X/33X/35X/37X).
+    if (56.0..64.0).contains(&lat) && (3.0..12.0).contains(&norm_lon) {
+        zone = 32;
+    } else if (72.0..84.0).contains(&lat) {
+        if (0.0..9.0).contains(&norm_lon) {
+            zone = 31;
+        } else if (9.0..21.0).contains(&norm_lon) {
+            zone = 33;
+        } else if (21.0..33.0).contains(&norm_lon) {
+            zone = 35;
+        } else if (33.0..42.0).contains(&norm_lon) {
+            zone = 37;
+        }
+    }
     let epsg = if lat >= 0.0 {
         32_600 + zone
     } else {
@@ -531,28 +569,125 @@ pub fn evaluate_postflight(artifacts: &[PostflightArtifactContext]) -> PhysicsGu
 }
 
 fn strip_python_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
-            continue;
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut triple = false;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if triple {
+                if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    triple = false;
+                    out.push(' ');
+                    i += 3;
+                } else {
+                    if b == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            } else {
+                if b == b'\\' && i + 1 < len {
+                    out.push(b as char);
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                out.push(b as char);
+                if b == q || b == b'\n' {
+                    quote = None;
+                }
+                i += 1;
+            }
+        } else if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b
+        {
+            quote = Some(b);
+            triple = true;
+            out.push(' ');
+            i += 3;
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            triple = false;
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        out.push_str(line);
-        out.push('\n');
     }
     out
+}
+
+fn line_enables_proj_network(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("set_network_enabled(true)") {
+        return true;
+    }
+    let Some(idx) = line.find("proj_network") else {
+        return false;
+    };
+    let rest = &line[idx + "proj_network".len()..];
+    let rhs = if let Some(eq) = rest.find('=') {
+        &rest[eq + 1..]
+    } else if let Some(comma) = rest.find(',') {
+        &rest[comma + 1..]
+    } else {
+        return false;
+    };
+    let token = rhs
+        .trim_start()
+        .split([';', ',', ')', ']', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+    matches!(token, "on" | "true" | "yes" | "1")
+}
+
+fn has_word_bounded_attr(haystack: &str, attr: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(attr) {
+        let end = offset + pos + attr.len();
+        let next_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if next_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
 }
 
 fn resolve_aoi_centroid_and_spans(
     ctx: &PhysicsPreflightContext,
 ) -> (Option<(f64, f64)>, Option<f64>, Option<f64>) {
     if let Some([min_lon, min_lat, max_lon, max_lat]) = ctx.aoi_bbox_wgs84 {
-        let lon_span = (max_lon - min_lon).abs();
-        let lat_span = (max_lat - min_lat).abs();
-        let centroid = ctx
-            .aoi_centroid_lon_lat
-            .unwrap_or(((min_lon + max_lon) * 0.5, (min_lat + max_lat) * 0.5));
-        return (Some(centroid), Some(lon_span), Some(lat_span));
+        if min_lon.is_finite() && min_lat.is_finite() && max_lon.is_finite() && max_lat.is_finite()
+        {
+            let lat_span = (max_lat - min_lat).abs();
+            let (lon_span, mid_lon) = if min_lon > max_lon {
+                let span = (180.0 - min_lon) + (max_lon + 180.0);
+                let mid = ((min_lon + span * 0.5 + 180.0).rem_euclid(360.0)) - 180.0;
+                (span, mid)
+            } else {
+                ((max_lon - min_lon).abs(), (min_lon + max_lon) * 0.5)
+            };
+            let centroid = ctx
+                .aoi_centroid_lon_lat
+                .unwrap_or((mid_lon, (min_lat + max_lat) * 0.5));
+            return (Some(centroid), Some(lon_span), Some(lat_span));
+        }
     }
     (ctx.aoi_centroid_lon_lat, None, None)
 }
@@ -573,14 +708,8 @@ fn check_vdatum_preflight(
     lower_code: &str,
     findings: &mut Vec<PhysicsFinding>,
 ) {
-    // PHY-VDATUM-003: PROJ_NETWORK=ON violation
-    let script_enables_proj_network = lower_code.contains("proj_network")
-        && (lower_code.contains("\"on\"")
-            || lower_code.contains("'on'")
-            || lower_code.contains("=on")
-            || lower_code.contains("\"true\"")
-            || lower_code.contains("'true'")
-            || lower_code.contains("set_network_enabled(true)"));
+    // PHY-VDATUM-003: PROJ_NETWORK=ON violation (statement-level check)
+    let script_enables_proj_network = lower_code.lines().any(line_enables_proj_network);
     if ctx.proj_network_enabled == Some(true) || script_enables_proj_network {
         findings.push(PhysicsFinding {
             rule_id: "PHY-VDATUM-003".to_owned(),
@@ -622,12 +751,15 @@ fn check_vdatum_preflight(
         || lower_code.contains("glo-30")
         || lower_code.contains("cop_dem")
         || lower_code.contains("srtm");
-    let script_mentions_ellipsoidal = lower_code.contains("insar")
-        || lower_code.contains("topo_phase")
+    let script_mentions_ellipsoidal = lower_code.contains("topo_phase")
+        || lower_code.contains("slant_range")
+        || lower_code.contains("rdr2geo")
+        || lower_code.contains("geo2rdr")
         || lower_code.contains("ellipsoid")
         || lower_code.contains("gnss")
         || lower_code.contains("itrf")
-        || lower_code.contains("radar_geometry");
+        || lower_code.contains("radar_geometry")
+        || lower_code.contains("height_above_ellipsoid");
     let script_has_vdatum_conversion = lower_code.contains("4979")
         || lower_code.contains("geoid_to_ellipsoid")
         || lower_code.contains("geoid_height")
@@ -701,22 +833,30 @@ fn check_crs_preflight(
         || lower_code.contains("epsg:4269")
         || lower_code.contains("ogc:crs84");
 
-    let metric_ops = [
-        (".area", "geometry.area"),
-        (".length", "geometry.length"),
-        (".buffer(", "geometry.buffer"),
-        (".distance(", "geometry.distance"),
-    ];
-    let matched_op = metric_ops
-        .iter()
-        .find(|(needle, _)| lower_code.contains(needle));
+    let matched_op = if has_word_bounded_attr(lower_code, ".area") {
+        Some("geometry.area")
+    } else if has_word_bounded_attr(lower_code, ".length") {
+        Some("geometry.length")
+    } else if lower_code.contains(".buffer(") {
+        Some("geometry.buffer")
+    } else if lower_code.contains(".distance(") {
+        Some("geometry.distance")
+    } else {
+        None
+    };
     let has_reprojection = lower_code.contains(".to_crs(")
         || lower_code.contains("reproject(")
         || lower_code.contains("reproject_match(")
-        || lower_code.contains("estimate_utm_crs(");
+        || lower_code.contains("estimate_utm_crs(")
+        || lower_code.contains("transformer.from_crs(")
+        || lower_code.contains("warpedvrt(")
+        || lower_code.contains("gdal.warp(")
+        || lower_code.contains("pyproj.geod(")
+        || lower_code.contains("geod(")
+        || lower_code.contains("geometry_area_perimeter(");
 
     if geo_crs_declared && !has_reprojection {
-        if let Some(&(_, op_name)) = matched_op {
+        if let Some(op_name) = matched_op {
             findings.push(PhysicsFinding {
                 rule_id: "PHY-CRS-001".to_owned(),
                 domain: PhysicsDomain::Crs,
@@ -820,18 +960,61 @@ fn check_crs_preflight(
     }
 
     // PHY-CRS-005: Discrete classification raster averaged or interpolated with bilinear/cubic
-    let discrete_in_code = ctx.is_discrete_classification
-        || lower_code.contains("worldcover")
-        || lower_code.contains("dynamic_world")
-        || lower_code.contains("landcover")
-        || lower_code.contains("scl_band");
-    let invalid_discrete_op = lower_code.contains("resampling.bilinear")
-        || lower_code.contains("resampling.cubic")
-        || (discrete_in_code
-            && (lower_code.contains(".mean(")
-                || lower_code.contains("np.mean(")
-                || lower_code.contains("np.nanmean(")));
-    if discrete_in_code && invalid_discrete_op {
+    const DISCRETE_TOKENS: &[&str] = &[
+        "worldcover",
+        "dynamic_world",
+        "landcover",
+        "scl_band",
+        "classification",
+    ];
+    let lines: Vec<&str> = lower_code.lines().collect();
+    let invalid_discrete_op = if ctx.is_discrete_classification {
+        lower_code.contains("resampling.bilinear")
+            || lower_code.contains("resampling.cubic")
+            || lower_code.contains(".mean(")
+            || lower_code.contains("np.mean(")
+            || lower_code.contains("np.nanmean(")
+    } else {
+        let has_discrete_resampling_violation = lines.iter().enumerate().any(|(idx, line)| {
+            let has_bad_resamp =
+                line.contains("resampling.bilinear") || line.contains("resampling.cubic");
+            if !has_bad_resamp {
+                return false;
+            }
+            let prev = idx
+                .checked_sub(1)
+                .and_then(|p| lines.get(p))
+                .copied()
+                .unwrap_or("");
+            DISCRETE_TOKENS
+                .iter()
+                .any(|tok| line.contains(tok) || prev.contains(tok))
+        });
+        let has_discrete_mean_violation = lines.iter().any(|line| {
+            DISCRETE_TOKENS.iter().any(|tok| {
+                let method_pat = format!("{tok}.mean(");
+                if line.contains(&method_pat) {
+                    return true;
+                }
+                for fn_pat in [format!("np.mean({tok}"), format!("np.nanmean({tok}")] {
+                    if let Some(pos) = line.find(&fn_pat) {
+                        let tail = line[pos + fn_pat.len()..].trim_start();
+                        // Allow boolean class-fraction masks like np.mean(scl_band == 6)
+                        let is_bool_expr = tail.starts_with("==")
+                            || tail.starts_with("!=")
+                            || tail.starts_with('<')
+                            || tail.starts_with('>');
+                        if !is_bool_expr {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+        });
+        has_discrete_resampling_violation || has_discrete_mean_violation
+    };
+    if invalid_discrete_op {
         findings.push(PhysicsFinding {
             rule_id: "PHY-CRS-005".to_owned(),
             domain: PhysicsDomain::Crs,
@@ -954,19 +1137,39 @@ fn check_sar_preflight(
     }
 
     // PHY-SAR-003: Linear intensity vs dB logarithmic mixing
-    let converts_db_to_linear = lower_code.contains("10 **")
-        || lower_code.contains("10**")
-        || lower_code.contains("np.power(10")
-        || lower_code.contains("pow(10");
+    let converts_db_to_linear = lower_code.lines().any(|line| {
+        let has_pow10 = line.contains("10 **")
+            || line.contains("10**")
+            || line.contains("10.0 **")
+            || line.contains("10.0**")
+            || line.contains("np.power(10")
+            || line.contains("pow(10");
+        let has_div10 = line.contains("/ 10")
+            || line.contains("/10")
+            || line.contains("* 0.1")
+            || line.contains("*0.1");
+        has_pow10 && has_div10
+    });
+    let has_np_mean_db = lower_code.lines().any(|line| {
+        for prefix in ["np.mean(", "np.nanmean("] {
+            let mut off = 0usize;
+            while let Some(pos) = line[off..].find(prefix) {
+                let arg_start = off + pos + prefix.len();
+                let arg = line[arg_start..]
+                    .trim_start()
+                    .split([',', ')', ' ', '[', '('])
+                    .next()
+                    .unwrap_or("");
+                if arg == "db" || arg.ends_with("_db") {
+                    return true;
+                }
+                off = arg_start;
+            }
+        }
+        false
+    });
     let has_db_mean = !converts_db_to_linear
-        && (lower_code.contains("_db.mean(")
-            || lower_code.contains("db.mean(")
-            || lower_code.contains("np.mean(sigma0_db")
-            || lower_code.contains("np.nanmean(sigma0_db")
-            || lower_code.contains("np.mean(gamma0_db")
-            || lower_code.contains("np.nanmean(gamma0_db")
-            || lower_code.contains("np.mean(backscatter_db")
-            || lower_code.contains("np.nanmean(backscatter_db"));
+        && (lower_code.contains("_db.mean(") || lower_code.contains("db.mean(") || has_np_mean_db);
     let mixes_linear_and_db = !converts_db_to_linear
         && (lower_code.contains("sigma0_db - sigma0_lin")
             || lower_code.contains("sigma0_lin - sigma0_db")
@@ -1237,12 +1440,25 @@ fn check_opt_preflight(
         }
     }
 
-    // PHY-OPT-004: Forbidden unsafe serialization (`pickle`, `marshal`, `shelve`,
+    // PHY-OPT-004: Forbidden unsafe serialization (`pickle`, `_pickle`, `dill`,
+    // `joblib.load`, `read_pickle`, `allow_pickle=True`, `marshal`, `shelve`,
     // `torch.load(..., weights_only=False)` or bare `torch.load` without `weights_only=True`)
     let uses_pickle = lower_code.contains("import pickle")
         || lower_code.contains("from pickle ")
         || lower_code.contains("pickle.load")
         || lower_code.contains("pickle.dump")
+        || lower_code.contains("import _pickle")
+        || lower_code.contains("from _pickle ")
+        || lower_code.contains("_pickle.load")
+        || lower_code.contains("_pickle.dump")
+        || lower_code.contains("import dill")
+        || lower_code.contains("from dill ")
+        || lower_code.contains("dill.load")
+        || lower_code.contains("dill.dump")
+        || lower_code.contains("joblib.load(")
+        || lower_code.contains("read_pickle(")
+        || lower_code.contains("allow_pickle=true")
+        || lower_code.contains("allow_pickle = true")
         || lower_code.contains("import marshal")
         || lower_code.contains("import shelve");
     let unsafe_torch_load = lower_code.contains("torch.load(")
@@ -1861,24 +2077,167 @@ mod tests {
     fn repair_circuit_breaker_caps_at_two_rounds_per_rule() {
         let mut breaker = PhysicsRepairCircuitBreaker::default();
 
+        // Initial detection is attempt 0 with full repair budget remaining (2).
+        let d0 = breaker.record_and_check("scripts/area.py", "PHY-CRS-001");
+        assert!(d0.allowed);
+        assert_eq!(d0.attempt, 0);
+        assert_eq!(d0.remaining_for_rule, 2);
+        assert_eq!(breaker.total_attempts(), 0);
+
+        // Repair attempt 1
         let d1 = breaker.record_and_check("scripts/area.py", "PHY-CRS-001");
         assert!(d1.allowed);
         assert_eq!(d1.attempt, 1);
         assert_eq!(d1.remaining_for_rule, 1);
 
+        // Repair attempt 2
         let d2 = breaker.record_and_check("scripts/area.py", "PHY-CRS-001");
         assert!(d2.allowed);
         assert_eq!(d2.attempt, 2);
         assert_eq!(d2.remaining_for_rule, 0);
 
+        // After 2 failed repair attempts, circuit breaker trips.
         let d3 = breaker.record_and_check("scripts/area.py", "PHY-CRS-001");
         assert!(!d3.allowed);
         assert_eq!(d3.attempt, 3);
         assert!(d3.tripped_reason.is_some());
 
-        // A different rule still has budget until max_total_rounds (4) is reached.
-        let other = breaker.record_and_check("scripts/area.py", "PHY-OPT-001");
-        assert!(other.allowed);
+        // A different rule starts at attempt 0 with full budget until max_total_rounds (4).
+        let other0 = breaker.record_and_check("scripts/area.py", "PHY-OPT-001");
+        assert!(other0.allowed);
+        assert_eq!(other0.attempt, 0);
+        let other1 = breaker.record_and_check("scripts/area.py", "PHY-OPT-001");
+        assert!(other1.allowed);
+        assert_eq!(other1.attempt, 1);
         assert_eq!(breaker.total_attempts(), 3);
+    }
+
+    #[test]
+    fn norway_svalbard_utm_exceptions_and_antimeridian_bbox_centroid_span() {
+        // Norway 32V exception: Bergen (5.3E, 60.4N) -> Zone 32N = EPSG:32632 (not 32631)
+        assert_eq!(recommend_metric_crs(5.3, 60.4, None).epsg, 32632);
+        // Svalbard exceptions: 31X, 33X, 35X, 37X
+        assert_eq!(recommend_metric_crs(7.5, 78.0, None).epsg, 32631);
+        assert_eq!(recommend_metric_crs(15.6, 78.2, None).epsg, 32633);
+        assert_eq!(recommend_metric_crs(25.0, 78.2, None).epsg, 32635);
+        assert_eq!(recommend_metric_crs(35.0, 78.2, None).epsg, 32637);
+
+        // Antimeridian-crossing bbox [179.2, -17.0, -179.4, -16.0]
+        let ctx = PhysicsPreflightContext {
+            script_rel_path: Some("scripts/fiji_area.py".into()),
+            script_content: Some("gdf = gdf.set_crs('EPSG:4326')\na = gdf.area\n".into()),
+            aoi_bbox_wgs84: Some([179.2, -17.0, -179.4, -16.0]),
+            ..Default::default()
+        };
+        let (centroid, lon_span, lat_span) = resolve_aoi_centroid_and_spans(&ctx);
+        let (clon, clat) = centroid.expect("centroid resolved");
+        assert!((clon - 179.9).abs() < 1e-6, "clon={clon}");
+        assert!((clat - (-16.5)).abs() < 1e-6, "clat={clat}");
+        assert!((lon_span.unwrap() - 1.4).abs() < 1e-6);
+        assert!((lat_span.unwrap() - 1.0).abs() < 1e-6);
+
+        // PHY-CRS-001 should recommend local UTM 60S (EPSG:32760), NOT global EPSG:6933
+        let report = evaluate_preflight(&ctx);
+        assert!(report.has_blocking());
+        assert_eq!(
+            report.findings[0].repair_hint.as_ref().unwrap().parameters["recommended_epsg"],
+            json!(32760)
+        );
+    }
+
+    #[test]
+    fn legitimate_eo_scripts_pass_without_substring_false_positives() {
+        // 1. Inline comments & triple-quoted docstrings must not trigger rules
+        let doc_script = r#""""
+Compute terrain slope for an InSAR study site using COP_DEM GLO-30.
+Note: never use pickle or PROJ_NETWORK=ON or Resampling.bilinear on worldcover.
+"""
+import os
+os.environ["PROJ_NETWORK"] = "OFF"  # keep offline; note=one, flag=True
+valid_flag = True
+step_size = 1
+# import pickle  # commented out
+"#;
+        let r_doc = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/slope.py".into()),
+            script_content: Some(doc_script.into()),
+            ..Default::default()
+        });
+        assert!(r_doc.passed && r_doc.findings.is_empty(), "{r_doc:?}");
+
+        // 2. Sentinel-2 scl_band cloud-masked np.nanmean(ndvi) + boolean (scl_band == 6).mean()
+        //    + pairing Resampling.bilinear (for DEM/NDVI) with Resampling.nearest (for WorldCover)
+        let s2_script = r#"import numpy as np
+from rasterio.enums import Resampling
+scl_band = src.read(1)
+water_frac = (scl_band == 6).mean()
+ndvi_mean = np.nanmean(ndvi)
+dem_resampled = dem_ds.read(1, resampling=Resampling.bilinear)
+worldcover_resampled = wc_ds.read(1, resampling=Resampling.nearest)
+"#;
+        let r_s2 = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/s2_ndvi.py".into()),
+            script_content: Some(s2_script.into()),
+            ..Default::default()
+        });
+        assert!(r_s2.passed && r_s2.findings.is_empty(), "{r_s2:?}");
+
+        // 3. .area_km2 attribute, UTM bounds projected to EPSG:4326 via Transformer.from_crs,
+        //    and geodesic area via pyproj.Geod must all PASS
+        let crs_script = r#"import pyproj
+from pyproj import Transformer
+tf = Transformer.from_crs("EPSG:32650", "EPSG:4326", always_xy=True)
+lon, lat = tf.transform(x, y)
+val = record.area_km2
+geod = pyproj.Geod(ellps="WGS84")
+area_m2, _ = geod.geometry_area_perimeter(poly)
+"#;
+        let r_crs = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/utm_summary.py".into()),
+            script_content: Some(crs_script.into()),
+            ..Default::default()
+        });
+        assert!(r_crs.passed && r_crs.findings.is_empty(), "{r_crs:?}");
+
+        // 4. Plain .area_km2 even with EPSG:4326 declared must NOT match .area
+        let attr_script = "crs = 'EPSG:4326'\ntotal = df.area_km2.sum()\n";
+        let r_attr = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/attr.py".into()),
+            script_content: Some(attr_script.into()),
+            ..Default::default()
+        });
+        assert!(r_attr.passed && r_attr.findings.is_empty(), "{r_attr:?}");
+    }
+
+    #[test]
+    fn sar_db_and_pickle_wrapper_regressions_catch_evasions() {
+        // 1. np.mean(vv_db) must still be blocked even when 10**-6 epsilon is in the script
+        let sar_script = "eps = 10**-6\navg = np.mean(vv_db)\n";
+        let r_sar = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/sar_avg.py".into()),
+            script_content: Some(sar_script.into()),
+            ..Default::default()
+        });
+        assert!(r_sar.has_blocking());
+        assert!(r_sar.rule_ids().contains(&"PHY-SAR-003".to_owned()));
+
+        // 2. Pickle wrappers must all be blocked by PHY-OPT-004
+        for snippet in [
+            "import _pickle\n_pickle.load(fh)\n",
+            "import dill\ndill.load(fh)\n",
+            "obj = joblib.load('model.joblib')\n",
+            "df = pd.read_pickle('table.pkl')\n",
+            "arr = np.load('arr.npy', allow_pickle=True)\n",
+        ] {
+            let r = evaluate_preflight(&PhysicsPreflightContext {
+                script_rel_path: Some("scripts/unsafe_ser.py".into()),
+                script_content: Some(snippet.into()),
+                ..Default::default()
+            });
+            assert!(
+                r.rule_ids().contains(&"PHY-OPT-004".to_owned()),
+                "expected PHY-OPT-004 for snippet: {snippet}"
+            );
+        }
     }
 }

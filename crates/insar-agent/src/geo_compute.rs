@@ -156,6 +156,8 @@ pub struct GeoComputeArtifact {
     pub size_bytes: u64,
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_strategy: Option<crate::lineage_fingerprint::FingerprintStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<GeoComputeHealthCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quicklook: Option<GeoComputeQuicklook>,
@@ -190,6 +192,8 @@ pub struct LineageOutput {
     pub rel_path: String,
     pub sha256: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_strategy: Option<crate::lineage_fingerprint::FingerprintStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1168,6 +1172,7 @@ mod tests {
             kind: "geotiff".into(),
             size_bytes: 128,
             sha256: "a".repeat(64),
+            fingerprint_strategy: Some(crate::lineage_fingerprint::FingerprintStrategy::Sha256Full),
             health_check: Some(summarize_numeric_samples(
                 &[-9999.0, -9999.0],
                 Some(-9999.0),
