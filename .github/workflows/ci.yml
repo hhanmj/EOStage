@@ -202,6 +202,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: "clang"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
     steps:
       - uses: actions/checkout@v4
@@ -211,6 +213,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
+            clang \
+            mold \
             cmake \
             pkg-config \
             libwebkit2gtk-4.1-dev \
@@ -229,7 +233,7 @@ jobs:
         with:
           shared-key: "linux-rust-ci"
           key: ${{ runner.os }}-${{ hashFiles('rust-toolchain*') }}
-          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD HDF5_USE_FILE_LOCKING"
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD HDF5_USE_FILE_LOCKING RUSTFLAGS"
           cache-on-failure: true
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}

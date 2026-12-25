@@ -8575,6 +8575,7 @@ mod tests {
         raw
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     fn build_valid_host_installer_bytes() -> (&'static str, Vec<u8>) {
         if cfg!(target_os = "macos") {
             ("EOStage_0.2.0_aarch64.dmg", build_valid_dmg_bytes())
@@ -8583,6 +8584,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     fn spawn_once_http_server(
         status_line: &str,
         headers: Vec<(&str, String)>,
@@ -8622,6 +8624,7 @@ mod tests {
         format!("http://127.0.0.1:{}", addr.port())
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     fn spawn_metadata_server(
         tag: &str,
         asset_name: &str,
@@ -8800,6 +8803,7 @@ mod tests {
         assert!(validate_installer_binary_structure(&mut f, 512, "setup.msi").is_err());
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn release_check_rejects_untrusted_host_and_parses_assets_and_changelog() {
         let tmp = TestTempDir::new("upd-release");
@@ -8893,6 +8897,7 @@ mod tests {
         assert!(!updates_dir.exists());
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn download_update_rejects_caller_mismatch_html_gzip_sha_mismatch_and_stream_cap() {
         let tmp = TestTempDir::new("upd-negatives");
@@ -9071,6 +9076,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn download_update_rejects_untrusted_redirects_and_succeeds_on_valid_binary() {
         let tmp = TestTempDir::new("upd-redirect-ok");
@@ -9640,6 +9646,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         .expect("proxy route succeeds when local DNS cannot resolve external hostnames");
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn round2_structural_and_mime_hardening_regression_guards() {
         let tmp = TestTempDir::new("upd-r2-guards");
@@ -10228,6 +10235,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         port
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     struct TestProxyRoute {
         path_needle: String,
         status: String,
@@ -10235,6 +10243,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         body: Vec<u8>,
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     fn spawn_test_http_proxy_server(routes: Vec<TestProxyRoute>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
         let addr = listener.local_addr().expect("proxy addr");
@@ -10278,6 +10287,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         format!("http://127.0.0.1:{}", addr.port())
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn direct_mode_falls_back_to_system_proxy_for_release_check_and_installer_download() {
         let tmp = TestTempDir::new("upd-direct-proxy-fallback");
@@ -10377,6 +10387,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         assert!(!install_res.should_exit);
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn direct_mode_proxy_fallback_respects_manual_mode_ssrf_and_sha256_invariants() {
         let tmp = TestTempDir::new("upd-proxy-fallback-neg");
@@ -10561,6 +10572,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         (format!("http://127.0.0.1:{}", addr.port()), hits)
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn non_transport_errors_do_not_trigger_system_proxy_fallback() {
         // Typed DirectFetchError & reqwest::Error predicate checks
@@ -12016,6 +12028,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn cancelling_during_stalled_metadata_refresh_aborts_promptly_and_releases_guards() {
         let tmp = TestTempDir::new("upd-meta-cancel");
@@ -12227,6 +12240,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         format!("{scheme}{}{host}{path}", "://")
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     fn spawn_multi_route_http_server<F>(
         max_requests: usize,
         handler: F,
@@ -12526,6 +12540,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn multi_channel_discovery_uses_github_web_302_zero_quota_and_skips_api() {
         let tmp = TestTempDir::new("multi-channel-gh-web");
@@ -12615,6 +12630,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         assert_eq!(gitcode_hits.load(Ordering::SeqCst), 0);
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn multi_channel_discovery_falls_back_to_gitcode_when_github_returns_403() {
         let tmp = TestTempDir::new("multi-channel-gc-fallback");
@@ -12703,6 +12719,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         assert!(verified.is_some());
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn dual_mirror_download_gitcode_fast_path_succeeds_without_touching_github() {
         let tmp = TestTempDir::new("dual-mirror-gc-fast");
@@ -12800,6 +12817,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn dual_mirror_download_fails_over_from_gitcode_404_and_sha_mismatch_to_github_cleaning_partial_file(
     ) {
@@ -12941,6 +12959,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn dual_mirror_download_user_cancellation_never_retries_secondary_mirror() {
         let tmp = TestTempDir::new("dual-mirror-cancel-no-retry");
@@ -13085,6 +13104,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gitcode_incomplete_or_unpublished_metadata_never_supplies_install_authority() {
         let tmp = TestTempDir::new("gitcode-trust");
@@ -13506,6 +13526,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn multi_channel_fails_closed_when_signed_manifest_sig_stripped_or_invalid() {
         struct RequireSignedGuard(bool);
@@ -13641,6 +13662,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let _ = server_bad.join();
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn unsigned_release_missing_both_manifest_and_sig_fails_closed_when_required() {
         struct RequireSignedGuard(bool);
@@ -13712,6 +13734,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let _ = server.join();
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn inactive_trust_keys_fall_back_to_sha256sums_for_v015_signed_and_unsigned_releases() {
         let tmp = TestTempDir::new("upd-inactive-keys-v015-fallback");
@@ -13944,6 +13967,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let _ = server_json.join();
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn active_trust_key_strictly_enforces_fail_closed_without_test_flag() {
         use base64::Engine as _;
