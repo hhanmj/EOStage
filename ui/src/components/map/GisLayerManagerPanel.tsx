@@ -116,6 +116,76 @@ function originLabelKey(origin: MapLayerOrigin) {
   }
 }
 
+function originBadgeToneClass(origin: MapLayerOrigin): string {
+  switch (origin) {
+    case "local":
+      return "border-sp-token-aoi-border bg-sp-token-aoi-bg text-sp-token-aoi-ink";
+    case "geo_compute":
+      return "border-sp-token-skill-border bg-sp-token-skill-bg text-sp-token-skill-ink";
+    case "gee":
+      return "border-sp-accent/35 bg-sp-accent/15 text-sp-accent";
+    case "preview":
+    case "geodata":
+    case "external":
+      return "border-sp-token-dataset-border bg-sp-token-dataset-bg text-sp-token-dataset-ink";
+    case "aoi":
+    case "workbench":
+    case "agent":
+      return "border-sp-line bg-sp-canvas text-sp-text-muted";
+  }
+}
+
+const LAYER_KIND_LABEL_KEYS = {
+  local_vector: "panels.map.layerManagerKindLocalVector",
+  local_raster: "panels.map.layerManagerKindLocalRaster",
+  local_file: "panels.map.layerManagerKindLocalFile",
+  local_artifact: "panels.map.layerManagerKindLocalFile",
+  geo_compute: "panels.map.layerManagerKindGeoCompute",
+  geo_vector: "panels.map.layerManagerKindGeoVector",
+  gee_cloud: "panels.map.layerManagerKindGeeCloud",
+  gee: "panels.map.layerManagerKindGeeCloud",
+  gee_raster: "panels.map.layerManagerKindGeeRaster",
+  gee_vector: "panels.map.layerManagerKindGeeVector",
+  catalog_overlay: "panels.map.layerManagerKindCatalogOverlay",
+  insar_deck: "panels.map.layerManagerKindInsarDeck",
+  dem_geodata: "panels.map.layerManagerKindDemGeodata",
+  external_raster: "panels.map.layerManagerKindExternalRaster",
+  external_vector: "panels.map.layerManagerKindExternalVector",
+  scene_footprint: "panels.map.layerManagerKindSceneFootprint",
+  agent_synced: "panels.map.layerManagerKindAgentSynced",
+} as const;
+
+type LayerKindLabelKey = (typeof LAYER_KIND_LABEL_KEYS)[keyof typeof LAYER_KIND_LABEL_KEYS];
+
+const RAW_SNAKE_ENUM_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
+
+function resolveLayerKindLabelKey(value: string): LayerKindLabelKey | null {
+  const normalized = value.trim().toLowerCase();
+  if (normalized in LAYER_KIND_LABEL_KEYS) {
+    return LAYER_KIND_LABEL_KEYS[normalized as keyof typeof LAYER_KIND_LABEL_KEYS];
+  }
+  return null;
+}
+
+function formatLayerSubtitle(
+  layer: MapLayerRecord,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  const raw = (layer.subtitle ?? "").trim();
+  if (!raw) {
+    return layer.title;
+  }
+  const directKey = resolveLayerKindLabelKey(raw);
+  if (directKey) {
+    return t(directKey);
+  }
+  if (RAW_SNAKE_ENUM_RE.test(raw)) {
+    const kindKey = resolveLayerKindLabelKey(layer.kind);
+    return t(kindKey ?? originLabelKey(layer.origin));
+  }
+  return raw;
+}
+
 function persistenceLabelKey(persistence: MapLayerPersistence) {
   switch (persistence) {
     case "system":
@@ -371,6 +441,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       layer.legend.items?.[0]?.color ??
       layer.legend.continuous?.palette?.[layer.legend.continuous.palette.length - 1] ??
       "#94a3b8";
+    const subtitleLabel = formatLayerSubtitle(layer, t);
 
     return (
       <section
@@ -441,7 +512,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             )}
             aria-pressed={layer.visible}
             className={cn(
-              "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm transition-colors hover:bg-sp-hover cursor-pointer",
+              "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm transition-colors hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
               effectivelyVisible ? "text-sp-text" : "text-sp-text-muted",
             )}
           >
@@ -470,7 +541,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 : "panels.map.layerManagerExpandLayer",
               { title: layer.title },
             )}
-            className="min-w-0 flex-1 text-left cursor-pointer"
+            className="min-w-0 flex-1 text-left cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded-sp-sm"
           >
             <div className="flex min-w-0 items-center gap-1.5">
               <span
@@ -482,7 +553,13 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               >
                 {layer.title}
               </span>
-              <span className="shrink-0 rounded bg-sp-canvas px-1 py-0.5 text-xs leading-none text-sp-text-muted">
+              <span
+                data-testid={`gis-layer-origin-badge-${layer.id}`}
+                className={cn(
+                  "shrink-0 rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
+                  originBadgeToneClass(layer.origin),
+                )}
+              >
                 {t(originLabelKey(layer.origin))}
               </span>
             </div>
@@ -501,7 +578,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                   props.onToggleEditVertices?.();
                 }}
                 className={cn(
-                  "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer",
+                  "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                   props.editingVertices ? "bg-sp-accent/15 text-sp-accent" : "text-sp-text-secondary hover:text-sp-text",
                 )}
               >
@@ -516,7 +593,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 aria-pressed={layer.pinned}
                 title={t(layer.pinned ? "panels.map.layerManagerUnpin" : "panels.map.layerManagerPin")}
                 className={cn(
-                  "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer",
+                  "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                   layer.pinned ? "text-sp-accent" : "text-sp-text-muted",
                 )}
               >
@@ -529,7 +606,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 onClick={() => handleFocusLayer(layer)}
                 aria-label={`${t("panels.map.layerManagerZoomTo")} ${layer.title}`}
                 title={t("panels.map.layerManagerZoomTo")}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
               >
                 <LocateFixed className="h-3 w-3" />
               </button>
@@ -539,7 +616,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               onClick={() => setExpandedId(expanded ? null : layer.id)}
               aria-hidden="true"
               tabIndex={-1}
-              className="inline-flex h-6 w-5 items-center justify-center rounded-sp-sm text-sp-text-muted hover:bg-sp-hover cursor-pointer"
+              className="inline-flex h-6 w-5 items-center justify-center rounded-sp-sm text-sp-text-muted hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
             >
               <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", !expanded && "-rotate-90")} />
             </button>
@@ -549,8 +626,12 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         {expanded && (
           <div className="space-y-2 border-t border-sp-line/50 px-2.5 pb-2.5 pt-2">
             <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted">
-              <span className="truncate" title={layer.subtitle || layer.title}>
-                {layer.subtitle || layer.title}
+              <span
+                data-testid={`gis-layer-subtitle-${layer.id}`}
+                className="truncate"
+                title={subtitleLabel}
+              >
+                {subtitleLabel}
               </span>
               <span className="shrink-0 rounded border border-sp-line px-1.5 py-0.5 text-xs">
                 {t(persistenceLabelKey(layer.persistence))}
@@ -798,7 +879,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                   )}
                   aria-pressed={groupVisible}
                   className={cn(
-                    "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer",
+                    "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                     groupVisible ? "text-sp-text-secondary" : "text-sp-text-muted",
                   )}
                 >

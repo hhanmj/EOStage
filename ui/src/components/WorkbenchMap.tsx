@@ -5057,6 +5057,8 @@ function WorkbenchMapComponent({
         onSetLayerAsAoi={handleSetLayerAsAoi}
         probeModeActive={geeProbeMode}
         onToggleProbeMode={() => setGeeProbeMode((prev) => !prev)}
+        suppressExpandedStack={layersOpen}
+        onRequestExpandStack={() => setLayersOpen(false)}
         bottomOffsetPx={Math.max(
           geeBottomDockOffsetPx,
           declutter ? (geodataOverlayToggleChip || topControls ? 120 : 84) : 36,
