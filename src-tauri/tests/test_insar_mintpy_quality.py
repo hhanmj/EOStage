@@ -1486,6 +1486,65 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 self.assertAlmostEqual(ref_lat, exp_lat, places=6)
                 self.assertAlmostEqual(ref_lon, exp_lon, places=6)
 
+    @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
+    def test_ensure_finite_height_ref_r6_1_wraps_runner_and_hdf5_errors_with_cause(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mintpy_dir = Path(td)
+            inputs_dir = mintpy_dir / "inputs"
+            inputs_dir.mkdir()
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            cfg_path.write_text(
+                "mintpy.reference.yx = auto\nmintpy.reference.lalo = auto\n",
+                encoding="utf-8",
+            )
+            with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
+                fg.create_dataset(
+                    "height",
+                    data=np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32),
+                )
+            with h5py.File(inputs_dir / "ifgramStack.h5", "w") as fi:
+                fi.attrs["REF_Y"] = 0
+                fi.attrs["REF_X"] = 0
+                fi.create_dataset("dropIfgram", data=np.array([True], dtype=bool))
+                fi.create_dataset(
+                    "unwrapPhase",
+                    data=np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32),
+                )
+
+            # (a) Delegated reference_point RuntimeError("mintpy boom") is wrapped preserving __cause__.
+            boom = RuntimeError("mintpy boom")
+            def failing_runner(_cfg: Path) -> None:
+                raise boom
+
+            with self.assertRaises(RuntimeError) as ctx_a:
+                WORKER.ensure_finite_height_reference_point(
+                    mintpy_dir, cfg_path, run_ref_step=failing_runner
+                )
+            self.assertTrue(str(ctx_a.exception).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"))
+            self.assertIs(ctx_a.exception.__cause__, boom)
+
+            # (b) HDF5 OSError during timeseries sync is wrapped preserving __cause__.
+            with h5py.File(inputs_dir / "ifgramStack.h5", "r+") as fi:
+                fi.attrs["REF_Y"] = 1
+                fi.attrs["REF_X"] = 1
+            with h5py.File(mintpy_dir / "timeseries.h5", "w") as ft:
+                ft.attrs["REF_Y"] = 0
+                ft.attrs["REF_X"] = 0
+                ft.create_dataset("timeseries", data=np.ones((2, 2, 2), dtype=np.float32))
+            io_err = OSError("disk read failed")
+            real_file = h5py.File
+
+            def fail_ts_open(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                if Path(path).name == "timeseries.h5" and mode == "r+":
+                    raise io_err
+                return real_file(path, mode, *args, **kwargs)
+
+            with mock.patch.object(h5py, "File", side_effect=fail_ts_open):
+                with self.assertRaises(RuntimeError) as ctx_b:
+                    WORKER.ensure_finite_height_reference_point(mintpy_dir, cfg_path)
+            self.assertTrue(str(ctx_b.exception).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"))
+            self.assertIs(ctx_b.exception.__cause__, io_err)
+
 
 if __name__ == "__main__":
     unittest.main()

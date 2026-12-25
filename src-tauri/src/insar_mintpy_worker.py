@@ -831,37 +831,42 @@ def _reref_timeseries_h5_in_place(ts_path: Path, ref_y: int, ref_x: int) -> bool
     import h5py
     import numpy as np
 
-    with h5py.File(ts_path, "r+") as ft:
-        if "timeseries" not in ft:
-            return False
-        ds = ft["timeseries"]
-        if ds.ndim != 3:
-            return False
-        n_epochs, n_rows, n_cols = ds.shape
-        if not (0 <= ref_y < n_rows and 0 <= ref_x < n_cols):
-            return False
-        ref_vec = np.asarray(ds[:, ref_y, ref_x], dtype=np.float32)
-        if ref_vec.shape != (n_epochs,) or not np.all(np.isfinite(ref_vec)):
-            return False
-        for t in range(n_epochs):
-            plane = np.asarray(ds[t, :, :], dtype=np.float32)
-            plane -= ref_vec[t]
-            ds[t, :, :] = plane
-        ft.attrs["REF_Y"] = int(ref_y)
-        ft.attrs["REF_X"] = int(ref_x)
-        attrs = read_h5_attrs(ft)
-        if all(k in attrs for k in ("Y_FIRST", "Y_STEP", "X_FIRST", "X_STEP")):
-            try:
-                ref_lat, ref_lon = row_col_to_lalo(ref_y, ref_x, attrs)
-            except (TypeError, ValueError, KeyError) as exc:
-                print(
-                    f"[EOStage] WARNING: Failed to compute WGS84 REF_LAT/REF_LON for {ts_path.name}: {exc}",
-                    flush=True,
-                )
-            else:
-                if math.isfinite(ref_lat) and math.isfinite(ref_lon):
-                    ft.attrs["REF_LAT"] = float(ref_lat)
-                    ft.attrs["REF_LON"] = float(ref_lon)
+    try:
+        with h5py.File(ts_path, "r+") as ft:
+            if "timeseries" not in ft:
+                return False
+            ds = ft["timeseries"]
+            if ds.ndim != 3:
+                return False
+            n_epochs, n_rows, n_cols = ds.shape
+            if not (0 <= ref_y < n_rows and 0 <= ref_x < n_cols):
+                return False
+            ref_vec = np.asarray(ds[:, ref_y, ref_x], dtype=np.float32)
+            if ref_vec.shape != (n_epochs,) or not np.all(np.isfinite(ref_vec)):
+                return False
+            for t in range(n_epochs):
+                plane = np.asarray(ds[t, :, :], dtype=np.float32)
+                plane -= ref_vec[t]
+                ds[t, :, :] = plane
+            ft.attrs["REF_Y"] = int(ref_y)
+            ft.attrs["REF_X"] = int(ref_x)
+            attrs = read_h5_attrs(ft)
+            if all(k in attrs for k in ("Y_FIRST", "Y_STEP", "X_FIRST", "X_STEP")):
+                try:
+                    ref_lat, ref_lon = row_col_to_lalo(ref_y, ref_x, attrs)
+                except (TypeError, ValueError, KeyError) as exc:
+                    print(
+                        f"[EOStage] WARNING: Failed to compute WGS84 REF_LAT/REF_LON for {ts_path.name}: {exc}",
+                        flush=True,
+                    )
+                else:
+                    if math.isfinite(ref_lat) and math.isfinite(ref_lon):
+                        ft.attrs["REF_LAT"] = float(ref_lat)
+                        ft.attrs["REF_LON"] = float(ref_lon)
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and str(exc).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"):
+            raise
+        raise RuntimeError(f"MINTPY_REFERENCE_REPAIR_FAILED: {exc}") from exc
     return True
 
 
@@ -1079,12 +1084,10 @@ def ensure_finite_height_reference_point(
                 from mintpy.cli import smallbaselineApp
 
                 smallbaselineApp.main([str(tmp_cfg), "--dostep", "reference_point"])
-        except RuntimeError:
-            raise
         except Exception as exc:
-            raise RuntimeError(
-                f"MINTPY_REFERENCE_REPAIR_FAILED: reference_point failed: {exc}"
-            ) from exc
+            if isinstance(exc, RuntimeError) and str(exc).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"):
+                raise
+            raise RuntimeError(f"MINTPY_REFERENCE_REPAIR_FAILED: {exc}") from exc
         finally:
             if tmp_cfg.is_file():
                 try:
@@ -1104,7 +1107,13 @@ def ensure_finite_height_reference_point(
     synced_ts: list[str] = []
     no_source_synced = False
     for ts_path in _ts_out_of_sync(target_y, target_x):
-        if not _reref_timeseries_h5_in_place(ts_path, target_y, target_x):
+        try:
+            synced_ok = _reref_timeseries_h5_in_place(ts_path, target_y, target_x)
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and str(exc).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"):
+                raise
+            raise RuntimeError(f"MINTPY_REFERENCE_REPAIR_FAILED: {exc}") from exc
+        if not synced_ok:
             raise RuntimeError(
                 f"MINTPY_REFERENCE_REPAIR_FAILED: failed to re-reference {ts_path.name} "
                 f"to ({target_y}, {target_x})."
