@@ -667,6 +667,7 @@ export const shell = {
     deleteWorkspaceTitle: "删除这个工作区？",
     deleteWorkspaceBody: "其中的会话会回到未归入工作区，文件不受影响。",
     deleteWorkspaceFailed: "删除失败，请稍后重试。",
+    workspaceCreateFailed: "创建工作区失败，请稍后重试。",
     rename: "重命名",
     pin: "置顶",
     unpin: "取消置顶",

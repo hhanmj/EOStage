@@ -520,7 +520,7 @@ export function DesktopTitlebar({
         toggleTitlebarMaximizeDeduplicated();
       }}
       className={cn(
-        "sp-quiet-titlebar relative grid grid-cols-[minmax(max-content,1fr)_minmax(0,auto)_minmax(max-content,1fr)] h-[36px] w-full shrink-0 items-center justify-between bg-transparent pl-2.5 text-[#18181b] select-none cursor-default dark:bg-transparent dark:text-[#f4f4f5]",
+        "sp-quiet-titlebar relative grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] h-[36px] w-full shrink-0 items-center justify-between bg-transparent pl-2.5 text-[#18181b] select-none cursor-default dark:bg-transparent dark:text-[#f4f4f5]",
         isMac ? "pr-2" : "pr-1",
         workspaceMenuOpen ||
         downloadPopoverOpen ||
@@ -769,7 +769,7 @@ export function DesktopTitlebar({
           onClick={triggerCommandPalette}
           aria-label={t("shell.titlebar.commandSearchAria")}
           title={t("shell.titlebar.commandSearchTooltip", { shortcut: cmdKShortcut })}
-          className="hidden min-[960px]:flex h-[24px] w-[clamp(320px,30vw,420px)] shrink-0 items-center gap-2 rounded-[7px] border border-black/[0.08] bg-white/80 px-2.5 text-left text-[12px] text-[#71717a] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:border-black/[0.15] hover:bg-white hover:text-[#3f3f46] cursor-pointer dark:border-white/[0.1] dark:bg-[#1e1f24]/85 dark:text-[#a1a1aa] dark:hover:border-white/[0.18] dark:hover:bg-[#27272a] dark:hover:text-[#f4f4f5]"
+          className="hidden min-[960px]:flex h-[24px] w-[clamp(220px,26vw,420px)] shrink-0 items-center gap-2 rounded-[7px] border border-black/[0.08] bg-white/80 px-2.5 text-left text-[12px] text-[#71717a] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:border-black/[0.15] hover:bg-white hover:text-[#3f3f46] cursor-pointer dark:border-white/[0.1] dark:bg-[#1e1f24]/85 dark:text-[#a1a1aa] dark:hover:border-white/[0.18] dark:hover:bg-[#27272a] dark:hover:text-[#f4f4f5]"
         >
           <Search className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
           <span className="min-w-0 flex-1 truncate">
@@ -796,7 +796,7 @@ export function DesktopTitlebar({
       {/* Right: Spatial AOI Pill + Download Concise Popover + Spatial Panel Toggle + Workspace Switcher (replacing Stop All) + Notifications + Window Controls */}
       <div
         data-tauri-drag-region
-        className="flex items-center justify-end gap-1 lg:gap-1.5 h-full"
+        className="flex min-w-0 items-center justify-end gap-1 lg:gap-1.5 h-full"
       >
         {/* 0. New Chat Button (when passed, e.g. when sidebar is collapsed) */}
         {newChat && (
@@ -1096,15 +1096,15 @@ export function DesktopTitlebar({
               setPopoverOpen(false);
               setWorkspaceMenuOpen((prev) => !prev);
             }}
-            title={t("shell.titlebar.switchWorkspaceTooltip")}
-            className="flex h-[24px] shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a]"
+            title={trimmedWorkspaceName || t("shell.titlebar.switchWorkspaceTooltip")}
+            className="flex h-[24px] max-w-[160px] min-w-0 shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a]"
           >
             <SpringSlotTriggerValue
               routeKey={trimmedWorkspaceName ? `ws:${activeWorkspaceId ?? trimmedWorkspaceName}` : currentRouteKey}
               icon={trimmedWorkspaceName ? Folder : CurrentRouteIcon}
               label={trimmedWorkspaceName || t(currentMeta.labelKey)}
             />
-            <SpringChevron open={workspaceMenuOpen} className="h-3 w-3 text-[#71717a]" />
+            <SpringChevron open={workspaceMenuOpen} className="h-3 w-3 shrink-0 text-[#71717a]" />
           </button>
 
           <SpringDropdownSurface
@@ -1134,7 +1134,11 @@ export function DesktopTitlebar({
                   <div className="relative z-10 px-2.5 pt-1 pb-0.5 text-xs font-medium text-sp-text-muted">
                     {t("shell.titlebar.workspaceSectionLabel")}
                   </div>
-                  {(workspaces ?? []).slice(0, 6).map((ws) => {
+                  <div
+                    data-testid="titlebar-workspace-list"
+                    className="max-h-[260px] overflow-y-auto flex flex-col gap-0.5"
+                  >
+                  {(workspaces ?? []).map((ws) => {
                     const isActiveWs = ws.workspace_id === activeWorkspaceId;
                     return (
                       <button
@@ -1163,6 +1167,7 @@ export function DesktopTitlebar({
                       </button>
                     );
                   })}
+                  </div>
                   {onCreateWorkspace && (
                     <button
                       type="button"
@@ -1262,7 +1267,6 @@ export function DesktopTitlebar({
                   <Layers className="h-3.5 w-3.5 text-[#52525b] dark:text-[#a1a1aa]" />
                   <span>{t("shell.titlebar.dataCatalog")}</span>
                 </span>
-                <span className="font-mono text-xs text-[#a1a1aa]">{modShortcut("K")}</span>
               </button>
 
               {(["history"] as const).map((routeKey) => {

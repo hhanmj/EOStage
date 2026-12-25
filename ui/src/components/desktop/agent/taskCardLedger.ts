@@ -4,8 +4,17 @@
  *
  * Prevents duplicate task cards for the same `task_id` from mounting in the
  * same turn when both an approved `AgentConfirmCard` and an `AgentConclusionCard`
- * reference the task, and suppresses duplicate full cards across subsequent turns.
+ * reference the task, and avoids zero-card blackholes by deriving confirm-card
+ * eligibility from the exact same `projectConfirmCard` + visibility logic used
+ * at render time.
  */
+
+import type { StreamConfirmCardItem, StreamItem } from "../../../shell/api/agentStreamLogic.ts";
+import {
+  findTerminalProgressForPlan,
+  projectConfirmCard,
+  projectEvidence,
+} from "../../../shell/api/agentConversationLogic.ts";
 
 export type TaskCardOwner = "confirm_card" | "conclusion_card" | "jobs_drawer_only";
 
@@ -28,10 +37,11 @@ export function taskOwnerKey(runId: string, taskId: string): string {
 /**
  * Resolve the unique rendering owner for every task_id referenced in a turn:
  * 1. If a task_id was already rendered in an earlier turn, mark it `jobs_drawer_only`.
- * 2. Otherwise, when an approved `AgentConfirmCard` owns the task_id in this turn,
+ * 2. Otherwise, when a visible approved `AgentConfirmCard` owns the task_id in this turn,
  *    assign it exclusively to `confirm_card` so `AgentConclusionCard` never mounts
  *    a duplicate live `<AgentTaskCard>`.
- * 3. Otherwise, when referenced by `AgentConclusionCard`, assign to `conclusion_card`.
+ * 3. Otherwise, when referenced by a visible `AgentConclusionCard` that can render it,
+ *    assign to `conclusion_card`.
  */
 export function resolveTurnTaskCardOwners(
   params: ResolveTurnTaskCardOwnersParams
@@ -73,14 +83,16 @@ export function getTaskCardOwner(
   return ownership.ownerByKey.get(taskOwnerKey(runId, taskId.trim())) ?? null;
 }
 
-export interface StreamItemForTaskLedger {
-  kind: string;
-  run_id?: string;
-  plan_id?: string;
-  state?: string;
-  claims?: ReadonlyArray<{ refs?: ReadonlyArray<{ kind?: string; id?: string }> }>;
-  evidence_refs?: ReadonlyArray<{ kind?: string; id?: string }>;
-  [key: string]: unknown;
+export interface BuildSessionTaskCardLedgerOptions {
+  /** Stream item indices omitted from rendering (e.g. duplicate-terminal suppression). */
+  suppressedIndices?: ReadonlySet<number>;
+  /** Stream item indices hidden inside a collapsed work-process group. */
+  hiddenIndices?: ReadonlySet<number>;
+  /**
+   * Known task IDs currently present in `agentTasks`.
+   * Matches `buildTaskCardModels`, which returns no card when a task is absent.
+   */
+  knownTaskIds?: ReadonlySet<string>;
 }
 
 export interface SessionTaskCardLedgerResult {
@@ -88,51 +100,53 @@ export interface SessionTaskCardLedgerResult {
   confirmOwnedTaskIdsByPlan: Map<string, Set<string>>;
   /** Task IDs suppressed inside each conclusion card item index. */
   suppressedTaskIdsByConclusionIdx: Map<number, Set<string>>;
-  /** Task IDs suppressed inside each confirm card item index (cross-turn dedup). */
+  /** Task IDs suppressed inside each confirm card item index (cross-turn / duplicate plan dedup). */
   suppressedTaskIdsByConfirmIdx: Map<number, Set<string>>;
 }
 
-function extractConclusionTaskIds(item: StreamItemForTaskLedger): string[] {
-  const out = new Set<string>();
-  const addRefs = (refs: unknown) => {
-    if (!Array.isArray(refs)) return;
-    for (const r of refs) {
-      if (
-        r &&
-        typeof r === "object" &&
-        (r as { kind?: unknown }).kind === "task" &&
-        typeof (r as { id?: unknown }).id === "string"
-      ) {
-        const id = (r as { id: string }).id.trim();
-        if (id) out.add(id);
-      }
-    }
-  };
-  addRefs(item.evidence_refs);
-  addRefs((item as { refs?: unknown }).refs);
-  if (Array.isArray(item.claims)) {
-    for (const claim of item.claims) {
-      addRefs(claim?.refs);
-    }
-  }
-  return Array.from(out);
+function isConfirmCardApprovedAt(
+  items: readonly StreamItem[],
+  idx: number,
+  item: StreamConfirmCardItem
+): boolean {
+  const subsequentProgress = findTerminalProgressForPlan(items.slice(idx + 1), item.plan_id);
+  return projectConfirmCard(item, subsequentProgress).state === "approved";
 }
 
 /**
- * Compute single-owner task card assignments across all classified stream items
- * in a session, guaranteeing each task_id mounts at most one `<AgentTaskCard>`.
+ * Compute single-owner task card assignments directly against real
+ * `classifyStreamEvents` output (`ReadonlyArray<StreamItem>`).
+ *
+ * Guarantees:
+ * - A `confirm_card` only claims ownership when it is visible and its projected
+ *   state (via `projectConfirmCard` + `findTerminalProgressForPlan`) is `"approved"`.
+ * - A `conclusion` only claims ownership when it is visible and `agentTasks`
+ *   actually contains the task (when `knownTaskIds` is supplied).
+ * - Every task_id mounts at most one `<AgentTaskCard>`, and never zero when a
+ *   visible eligible card exists.
  */
 export function buildSessionTaskCardLedger(
-  items: readonly StreamItemForTaskLedger[],
-  createdTaskIdsByPlan: ReadonlyMap<string, readonly string[]>
+  items: readonly StreamItem[],
+  createdTaskIdsByPlan: ReadonlyMap<string, readonly string[]>,
+  options?: BuildSessionTaskCardLedgerOptions
 ): SessionTaskCardLedgerResult {
+  const suppressedIndices = options?.suppressedIndices;
+  const hiddenIndices = options?.hiddenIndices;
+  const knownTaskIds = options?.knownTaskIds;
+
   const confirmOwnedTaskIdsByPlan = new Map<string, Set<string>>();
   const suppressedTaskIdsByConclusionIdx = new Map<number, Set<string>>();
   const suppressedTaskIdsByConfirmIdx = new Map<number, Set<string>>();
 
   const runOrder: string[] = [];
-  const confirmItemsByRun = new Map<string, Array<{ idx: number; item: StreamItemForTaskLedger; taskIds: string[] }>>();
-  const conclusionItemsByRun = new Map<string, Array<{ idx: number; item: StreamItemForTaskLedger; taskIds: string[] }>>();
+  const confirmItemsByRun = new Map<
+    string,
+    Array<{ idx: number; item: StreamConfirmCardItem; taskIds: string[] }>
+  >();
+  const conclusionItemsByRun = new Map<
+    string,
+    Array<{ idx: number; taskIds: string[] }>
+  >();
 
   const ensureRun = (runId: string) => {
     if (!confirmItemsByRun.has(runId)) {
@@ -143,10 +157,16 @@ export function buildSessionTaskCardLedger(
   };
 
   items.forEach((item, idx) => {
-    const runId = typeof item.run_id === "string" && item.run_id.trim() ? item.run_id.trim() : `__orphan_${idx}`;
+    const isHidden =
+      Boolean(suppressedIndices?.has(idx)) || Boolean(hiddenIndices?.has(idx));
+    if (isHidden) return;
+
+    const rawRunId =
+      "run_id" in item && typeof item.run_id === "string" ? item.run_id.trim() : "";
+    const runId = rawRunId || `__orphan_${idx}`;
+
     if (item.kind === "confirm_card" && item.plan_id) {
-      const state = typeof item.state === "string" ? item.state : undefined;
-      if (state === "rejected" || state === "expired" || state === "superseded") {
+      if (!isConfirmCardApprovedAt(items, idx, item)) {
         return;
       }
       const taskIds = Array.from(createdTaskIdsByPlan.get(item.plan_id) ?? []).filter(
@@ -157,10 +177,20 @@ export function buildSessionTaskCardLedger(
         confirmItemsByRun.get(runId)!.push({ idx, item, taskIds });
       }
     } else if (item.kind === "conclusion") {
-      const taskIds = extractConclusionTaskIds(item);
+      const refs = projectEvidence(item).refs;
+      const seen = new Set<string>();
+      const taskIds: string[] = [];
+      for (const ref of refs) {
+        if (ref.kind !== "task") continue;
+        const id = ref.id.trim();
+        if (!id || seen.has(id)) continue;
+        if (knownTaskIds && !knownTaskIds.has(id)) continue;
+        seen.add(id);
+        taskIds.push(id);
+      }
       if (taskIds.length > 0) {
         ensureRun(runId);
-        conclusionItemsByRun.get(runId)!.push({ idx, item, taskIds });
+        conclusionItemsByRun.get(runId)!.push({ idx, taskIds });
       }
     }
   });
@@ -189,7 +219,7 @@ export function buildSessionTaskCardLedger(
 
     const claimedInThisRunConfirm = new Set<string>();
     for (const entry of confirms) {
-      const planId = entry.item.plan_id!;
+      const planId = entry.item.plan_id;
       const ownedForPlan = confirmOwnedTaskIdsByPlan.get(planId) ?? new Set<string>();
       const suppressedForIdx = new Set<string>();
       for (const taskId of entry.taskIds) {

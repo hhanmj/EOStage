@@ -13,6 +13,10 @@
  *    overwrite the currently active session thread.
  * 5. Self-healing retention (VanishGuard): legitimately un-dropped live records
  *    written within the protection window are restored in place with diagnostics.
+ *
+ * All per-record state (`liveWriteAtMs`, `tombstones`, `pathDroppedAtMs`,
+ * `pendingReplacements`) is strictly partitioned per `sessionId` so `seq:N`
+ * values never collide across sessions, with LRU eviction for inactive sessions.
  */
 
 export type SnapshotApplication = "reconcile" | "block" | "cache-metadata";
@@ -29,7 +33,7 @@ export interface SessionLedgerMeta {
 
 export interface LedgerEntryMeta {
   sessionId: string;
-  /** Monotonic fence timestamp recorded when navigating into this session (ms). */
+  /** Monotonic fence value recorded when navigating into this session. */
   entryFenceMs: number;
   /** Last genuine fetch stamp already applied to avoid redundant reconciliation. */
   lastAppliedFetchStamp?: number;
@@ -81,6 +85,8 @@ export interface ReconcileSnapshotOptions {
   entryFenceMs: number;
   ledgerMeta?: SessionLedgerMeta | null;
   nowMs?: number;
+  /** Explicit authoritative reset (e.g. user-initiated revert/clear) bypasses VanishGuard. */
+  isAuthoritativeReset?: boolean;
   /** Optional hook for structured diagnostics when VanishGuard restores records. */
   onVanishRecovered?: (info: VanishRecoveryReport) => void;
 }
@@ -100,7 +106,27 @@ export interface VanishRecoveryReport {
 
 export const VANISH_GUARD_WINDOW_MS = 10 * 60 * 1000;
 export const PENDING_REPLACEMENT_TTL_MS = 5 * 60 * 1000;
+export const MAX_INACTIVE_SESSION_BUCKETS = 32;
 const OPTIMISTIC_ID_PREFIX = "optimistic-";
+const DEFAULT_BUCKET_SESSION = "__default__";
+
+interface SessionLedgerBucket {
+  liveWriteAtMs: Map<string, number>;
+  tombstones: Set<string>;
+  pathDroppedAtMs: Map<string, number>;
+  pendingReplacements: Map<string, number>;
+  lastTouchedSeq: number;
+}
+
+function createEmptyBucket(touchSeq: number): SessionLedgerBucket {
+  return {
+    liveWriteAtMs: new Map<string, number>(),
+    tombstones: new Set<string>(),
+    pathDroppedAtMs: new Map<string, number>(),
+    pendingReplacements: new Map<string, number>(),
+    lastTouchedSeq: touchSeq,
+  };
+}
 
 export function isOptimisticId(id: string): boolean {
   return id.startsWith(OPTIMISTIC_ID_PREFIX);
@@ -220,88 +246,181 @@ export function mergeHeldMessage(
 }
 
 export class ThreadStateLedger {
-  private liveWriteAtMs = new Map<string, number>();
-  private tombstones = new Set<string>();
-  private pathDroppedAtMs = new Map<string, number>();
-  private pendingReplacements = new Map<string, number>();
+  private buckets = new Map<string, SessionLedgerBucket>();
   private consumedHandshakeSessions = new Set<string>();
   private entryFenceBySession = new Map<string, number>();
   private lastAppliedFetchBySession = new Map<string, number>();
   private abortGenerationBySession = new Map<string, number>();
-
+  private activeSessionId: string | null = null;
+  private touchSeq = 0;
+  private monotonicFenceSeq = 0;
+  private maxInactiveBuckets: number;
   private clock: () => number;
 
-  constructor(clock: () => number = () => Date.now()) {
+  constructor(
+    clock: () => number = () => Date.now(),
+    options?: { maxInactiveBuckets?: number }
+  ) {
     this.clock = clock;
+    this.maxInactiveBuckets =
+      typeof options?.maxInactiveBuckets === "number" && options.maxInactiveBuckets >= 0
+        ? Math.floor(options.maxInactiveBuckets)
+        : MAX_INACTIVE_SESSION_BUCKETS;
   }
 
-  /** Record a live write timestamp for a message or event ID. */
-  markLiveWrite(id: string, atMs?: number): void {
-    const trimmed = id.trim();
-    if (!trimmed) return;
-    const stamp = typeof atMs === "number" && Number.isFinite(atMs) ? atMs : this.clock();
-    const prev = this.liveWriteAtMs.get(trimmed) ?? -Infinity;
-    if (stamp >= prev) {
-      this.liveWriteAtMs.set(trimmed, stamp);
+  private resolveSessionId(sessionId?: string): string {
+    const trimmed = sessionId?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_BUCKET_SESSION;
+  }
+
+  private getBucket(sessionId?: string, create = false): SessionLedgerBucket | undefined {
+    const sid = this.resolveSessionId(sessionId);
+    const existing = this.buckets.get(sid);
+    if (existing) {
+      existing.lastTouchedSeq = ++this.touchSeq;
+      return existing;
+    }
+    if (!create) return undefined;
+    const created = createEmptyBucket(++this.touchSeq);
+    this.buckets.set(sid, created);
+    this.pruneInactiveBuckets();
+    return created;
+  }
+
+  private pruneInactiveBuckets(): void {
+    if (this.buckets.size <= this.maxInactiveBuckets + (this.activeSessionId ? 1 : 0)) {
+      return;
+    }
+    const candidates: Array<{ sid: string; lastTouchedSeq: number }> = [];
+    for (const [sid, bucket] of this.buckets.entries()) {
+      if (sid === this.activeSessionId) continue;
+      candidates.push({ sid, lastTouchedSeq: bucket.lastTouchedSeq });
+    }
+    if (candidates.length <= this.maxInactiveBuckets) return;
+    candidates.sort((a, b) => a.lastTouchedSeq - b.lastTouchedSeq);
+    const toRemove = candidates.length - this.maxInactiveBuckets;
+    for (let i = 0; i < toRemove; i += 1) {
+      this.evictSession(candidates[i].sid);
     }
   }
 
-  getLiveWriteTime(id: string): number {
-    return this.liveWriteAtMs.get(id) ?? 0;
+  /** Number of currently retained session buckets (useful for tests/diagnostics). */
+  getSessionBucketCount(): number {
+    return this.buckets.size;
+  }
+
+  /** Explicitly remove all ledger state for a deleted/closed session. */
+  evictSession(sessionId: string): void {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return;
+    this.buckets.delete(trimmed);
+    this.entryFenceBySession.delete(trimmed);
+    this.lastAppliedFetchBySession.delete(trimmed);
+    this.abortGenerationBySession.delete(trimmed);
+    this.consumedHandshakeSessions.delete(trimmed);
+    if (this.activeSessionId === trimmed) {
+      this.activeSessionId = null;
+    }
+  }
+
+  /** Record a strictly monotonic request sequence stamp for causal fencing. */
+  nextMonotonicStamp(): number {
+    this.monotonicFenceSeq += 1;
+    return this.monotonicFenceSeq;
+  }
+
+  /** Record a live write timestamp for a message or event ID inside a session bucket. */
+  markLiveWrite(id: string, atMs?: number, sessionId?: string): void {
+    const trimmed = id.trim();
+    if (!trimmed) return;
+    const bucket = this.getBucket(sessionId, true)!;
+    const stamp = typeof atMs === "number" && Number.isFinite(atMs) ? atMs : this.clock();
+    const prev = bucket.liveWriteAtMs.get(trimmed) ?? -Infinity;
+    if (stamp >= prev) {
+      bucket.liveWriteAtMs.set(trimmed, stamp);
+    }
+  }
+
+  getLiveWriteTime(id: string, sessionId?: string): number {
+    const bucket = this.getBucket(sessionId, false);
+    return bucket?.liveWriteAtMs.get(id) ?? 0;
   }
 
   /** Mark an ID as explicitly deleted/reverted so snapshots never resurrect it. */
-  addTombstone(id: string): void {
+  addTombstone(id: string, sessionId?: string): void {
     const trimmed = id.trim();
     if (!trimmed) return;
-    this.tombstones.add(trimmed);
-    this.pendingReplacements.delete(trimmed);
+    const bucket = this.getBucket(sessionId, true)!;
+    bucket.tombstones.add(trimmed);
+    bucket.pendingReplacements.delete(trimmed);
   }
 
-  addTombstones(ids: readonly string[] | undefined): void {
+  clearTombstone(id: string, sessionId?: string): void {
+    const bucket = this.getBucket(sessionId, false);
+    bucket?.tombstones.delete(id.trim());
+  }
+
+  addTombstones(ids: readonly string[] | undefined, sessionId?: string): void {
     if (!ids) return;
     for (const id of ids) {
-      this.addTombstone(id);
+      this.addTombstone(id, sessionId);
     }
   }
 
-  isTombstoned(id: string): boolean {
-    return this.tombstones.has(id);
+  isTombstoned(id: string, sessionId?: string): boolean {
+    const bucket = this.getBucket(sessionId, false);
+    return bucket?.tombstones.has(id) ?? false;
   }
 
   /** Mark an ID as intentionally being replaced (e.g., retry or rewrite, TTL 5 min). */
-  markPendingReplacement(id: string, atMs?: number): void {
+  markPendingReplacement(id: string, atMs?: number, sessionId?: string): void {
     const trimmed = id.trim();
     if (!trimmed) return;
+    const bucket = this.getBucket(sessionId, true)!;
     const stamp = typeof atMs === "number" && Number.isFinite(atMs) ? atMs : this.clock();
-    this.pendingReplacements.set(trimmed, stamp);
+    bucket.pendingReplacements.set(trimmed, stamp);
   }
 
-  clearPendingReplacement(id: string): void {
-    this.pendingReplacements.delete(id.trim());
+  clearPendingReplacement(id: string, sessionId?: string): void {
+    const bucket = this.getBucket(sessionId, false);
+    bucket?.pendingReplacements.delete(id.trim());
   }
 
-  isPendingReplacement(id: string, nowMs?: number): boolean {
-    const recorded = this.pendingReplacements.get(id);
-    if (recorded === undefined) return false;
+  isPendingReplacement(id: string, nowMs?: number, sessionId?: string): boolean {
+    const bucket = this.getBucket(sessionId, false);
+    const recorded = bucket?.pendingReplacements.get(id);
+    if (recorded === undefined || !bucket) return false;
     const now = typeof nowMs === "number" ? nowMs : this.clock();
     if (now - recorded > PENDING_REPLACEMENT_TTL_MS) {
-      this.pendingReplacements.delete(id);
+      bucket.pendingReplacements.delete(id);
       return false;
     }
     return true;
   }
 
-  isPathDropped(id: string): boolean {
-    return this.pathDroppedAtMs.has(id);
+  isPathDropped(id: string, sessionId?: string): boolean {
+    const bucket = this.getBucket(sessionId, false);
+    return bucket?.pathDroppedAtMs.has(id) ?? false;
   }
 
-  /** Advance the navigation entry fence when switching into a session. */
-  recordSessionEntry(sessionId: string, fenceMs?: number): number {
-    const now = typeof fenceMs === "number" && Number.isFinite(fenceMs) ? fenceMs : this.clock();
-    const prev = this.entryFenceBySession.get(sessionId) ?? 0;
-    const next = Math.max(prev, now);
-    this.entryFenceBySession.set(sessionId, next);
+  /**
+   * Advance the navigation entry fence when switching into a session.
+   * When `fenceValue` is omitted, allocates a strictly monotonic sequence value
+   * so same-millisecond switches never collide with newly started requests.
+   */
+  recordSessionEntry(sessionId: string, fenceValue?: number): number {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return 0;
+    this.activeSessionId = trimmed;
+    this.getBucket(trimmed, true);
+    const next =
+      typeof fenceValue === "number" && Number.isFinite(fenceValue)
+        ? Math.max(this.entryFenceBySession.get(trimmed) ?? 0, fenceValue)
+        : this.nextMonotonicStamp();
+    this.entryFenceBySession.set(trimmed, next);
+    if (next > this.monotonicFenceSeq) {
+      this.monotonicFenceSeq = next;
+    }
     return next;
   }
 
@@ -352,6 +471,23 @@ export class ThreadStateLedger {
   }
 
   /**
+   * Clear transient tracking for a session during an authoritative reset
+   * (such as explicit turn edit/revert truncation).
+   */
+  tombstoneEventsFrom(
+    sessionId: string,
+    events: ReadonlyArray<{ seq: number; kind: string; payload?: unknown }>,
+    beforeSeq: number
+  ): void {
+    for (const ev of events) {
+      if (typeof ev.seq === "number" && ev.seq >= beforeSeq) {
+        const key = streamEventLedgerKey(ev);
+        this.addTombstone(key, sessionId);
+      }
+    }
+  }
+
+  /**
    * Expose pure decision delegating to `decideSnapshotApplication`.
    */
   decideSnapshotApplication(
@@ -381,9 +517,11 @@ export class ThreadStateLedger {
   ): ReconcileResult {
     const now = typeof options.nowMs === "number" ? options.nowMs : this.clock();
     const meta = options.ledgerMeta ?? null;
+    const sessionId = snapshot.sessionId;
+    const bucket = this.getBucket(sessionId, true)!;
 
     if (meta?.tombstoned_ids?.length) {
-      this.addTombstones(meta.tombstoned_ids);
+      this.addTombstones(meta.tombstoned_ids, sessionId);
     }
 
     const effectiveRequestedAt =
@@ -396,21 +534,20 @@ export class ThreadStateLedger {
       if (effectiveRequestedAt <= options.entryFenceMs) {
         return { thread: prev, droppedIds: [], recoveredIds: [], blocked: true };
       }
-      // Genuine navigation into a different session: accept snapshot minus tombstones.
-      const filtered = snapshot.messages.filter((m) => !this.isTombstoned(m.id));
+      const filtered = snapshot.messages.filter((m) => !this.isTombstoned(m.id, sessionId));
       for (const m of filtered) {
-        this.markLiveWrite(m.id, effectiveRequestedAt);
+        this.markLiveWrite(m.id, effectiveRequestedAt, sessionId);
       }
-      this.lastAppliedFetchBySession.set(snapshot.sessionId, effectiveRequestedAt);
+      this.lastAppliedFetchBySession.set(sessionId, effectiveRequestedAt);
       if (typeof meta?.abort_generation === "number") {
-        this.bumpAbortGeneration(snapshot.sessionId, meta.abort_generation);
+        this.bumpAbortGeneration(sessionId, meta.abort_generation);
       }
       return {
         thread: {
           ...snapshot,
           abortGeneration: Math.max(
             snapshot.abortGeneration ?? 0,
-            this.getAbortGeneration(snapshot.sessionId)
+            this.getAbortGeneration(sessionId)
           ),
           messages: filtered,
           __fetchRequestedAt: effectiveRequestedAt,
@@ -429,7 +566,7 @@ export class ThreadStateLedger {
     // Abort-generation fence: block stale snapshots carrying an older abort generation.
     const knownAbortGen = Math.max(
       prev?.abortGeneration ?? 0,
-      this.getAbortGeneration(snapshot.sessionId)
+      this.getAbortGeneration(sessionId)
     );
     const snapAbortGen =
       typeof meta?.abort_generation === "number"
@@ -439,19 +576,30 @@ export class ThreadStateLedger {
       return { thread: prev, droppedIds: [], recoveredIds: [], blocked: true };
     }
     if (snapAbortGen > knownAbortGen) {
-      this.abortGenerationBySession.set(snapshot.sessionId, snapAbortGen);
+      this.abortGenerationBySession.set(sessionId, snapAbortGen);
     }
 
-    // First load for this session.
-    if (!prev) {
-      const filtered = snapshot.messages.filter((m) => !this.isTombstoned(m.id));
+    // First load OR explicit authoritative reset (e.g. revert/clear).
+    if (!prev || options.isAuthoritativeReset) {
+      const filtered = snapshot.messages.filter((m) => !this.isTombstoned(m.id, sessionId));
+      if (options.isAuthoritativeReset) {
+        bucket.liveWriteAtMs.clear();
+        bucket.pathDroppedAtMs.clear();
+        bucket.pendingReplacements.clear();
+      }
       for (const m of filtered) {
-        this.markLiveWrite(m.id, effectiveRequestedAt);
+        this.markLiveWrite(m.id, effectiveRequestedAt, sessionId);
       }
       if (filtered.some((m) => !isOptimisticId(m.id))) {
-        this.releaseNewChatHandshake(snapshot.sessionId);
+        this.releaseNewChatHandshake(sessionId);
       }
-      this.lastAppliedFetchBySession.set(snapshot.sessionId, effectiveRequestedAt);
+      this.lastAppliedFetchBySession.set(sessionId, effectiveRequestedAt);
+      const droppedIds =
+        prev && options.isAuthoritativeReset
+          ? prev.messages
+              .filter((m) => !filtered.some((f) => f.id === m.id))
+              .map((m) => m.id)
+          : [];
       return {
         thread: {
           ...snapshot,
@@ -459,7 +607,7 @@ export class ThreadStateLedger {
           messages: filtered,
           __fetchRequestedAt: effectiveRequestedAt,
         },
-        droppedIds: [],
+        droppedIds,
         recoveredIds: [],
         blocked: false,
       };
@@ -485,7 +633,7 @@ export class ThreadStateLedger {
     const seenIds = new Set<string>();
 
     for (const snapMsg of snapshot.messages) {
-      if (this.isTombstoned(snapMsg.id) || seenIds.has(snapMsg.id)) {
+      if (this.isTombstoned(snapMsg.id, sessionId) || seenIds.has(snapMsg.id)) {
         continue;
       }
       seenIds.add(snapMsg.id);
@@ -498,7 +646,7 @@ export class ThreadStateLedger {
 
       const liveCopy = prevById.get(snapMsg.id);
       if (liveCopy) {
-        const liveTime = this.getLiveWriteTime(liveCopy.id);
+        const liveTime = this.getLiveWriteTime(liveCopy.id, sessionId);
         const liveSeqNewer =
           typeof liveCopy.seq === "number" && liveCopy.seq > effectiveSnapLastSeq;
         if (liveTime > effectiveRequestedAt || liveSeqNewer) {
@@ -514,7 +662,7 @@ export class ThreadStateLedger {
         });
       } else {
         nextMessages.push(snapMsg);
-        this.markLiveWrite(snapMsg.id, effectiveRequestedAt);
+        this.markLiveWrite(snapMsg.id, effectiveRequestedAt, sessionId);
       }
     }
 
@@ -524,7 +672,7 @@ export class ThreadStateLedger {
     for (const liveMsg of prev.messages) {
       if (seenIds.has(liveMsg.id)) continue;
 
-      if (this.isTombstoned(liveMsg.id)) {
+      if (this.isTombstoned(liveMsg.id, sessionId)) {
         droppedIds.push(liveMsg.id);
         continue;
       }
@@ -542,7 +690,7 @@ export class ThreadStateLedger {
         continue;
       }
 
-      const liveTime = this.getLiveWriteTime(liveMsg.id);
+      const liveTime = this.getLiveWriteTime(liveMsg.id, sessionId);
       const liveSeqNewer =
         typeof liveMsg.seq === "number" && liveMsg.seq > effectiveSnapLastSeq;
       if (liveTime > effectiveRequestedAt || liveSeqNewer) {
@@ -551,15 +699,15 @@ export class ThreadStateLedger {
       }
 
       // Server had an authoritative opportunity after the live write and omitted this ID.
-      this.pathDroppedAtMs.set(liveMsg.id, now);
+      bucket.pathDroppedAtMs.set(liveMsg.id, now);
       droppedIds.push(liveMsg.id);
     }
 
     if (merged.some((m) => !isOptimisticId(m.id))) {
-      this.releaseNewChatHandshake(snapshot.sessionId);
+      this.releaseNewChatHandshake(sessionId);
     }
 
-    this.lastAppliedFetchBySession.set(snapshot.sessionId, effectiveRequestedAt);
+    this.lastAppliedFetchBySession.set(sessionId, effectiveRequestedAt);
 
     const candidate: SessionThreadState = {
       ...prev,
@@ -594,6 +742,7 @@ export class ThreadStateLedger {
     nowMs?: number
   ): LedgerMessageRecord[] {
     if (prev.sessionId !== next.sessionId) return [];
+    const sessionId = prev.sessionId;
     const now = typeof nowMs === "number" ? nowMs : this.clock();
     const nextIds = new Set(next.messages.map((m) => m.id));
     const nextSlots = new Set(
@@ -609,13 +758,13 @@ export class ThreadStateLedger {
     for (const msg of prev.messages) {
       if (nextIds.has(msg.id)) continue;
       if (isOptimisticId(msg.id)) continue;
-      if (this.isTombstoned(msg.id)) continue;
-      if (this.isPathDropped(msg.id)) continue;
-      if (this.isPendingReplacement(msg.id, now)) continue;
+      if (this.isTombstoned(msg.id, sessionId)) continue;
+      if (this.isPathDropped(msg.id, sessionId)) continue;
+      if (this.isPendingReplacement(msg.id, now, sessionId)) continue;
       if (nextClaimedOptimistic.has(msg.id)) continue;
       if (msg.slotId && nextSlots.has(`${msg.role}::${msg.slotId}`)) continue;
 
-      const writeTime = this.getLiveWriteTime(msg.id);
+      const writeTime = this.getLiveWriteTime(msg.id, sessionId);
       if (writeTime > 0 && now - writeTime <= VANISH_GUARD_WINDOW_MS) {
         lost.push(msg);
       }
@@ -716,6 +865,7 @@ export function reconcileStreamEventsWithLedger(
     mode: "full" | "incremental";
     ledgerMeta?: SessionLedgerMeta | null;
     nowMs?: number;
+    isAuthoritativeReset?: boolean;
     onVanishRecovered?: (report: VanishRecoveryReport) => void;
   }
 ): {
@@ -725,7 +875,7 @@ export function reconcileStreamEventsWithLedger(
 } {
   const meta = options.ledgerMeta ?? null;
   if (meta?.tombstoned_ids?.length) {
-    ledger.addTombstones(meta.tombstoned_ids);
+    ledger.addTombstones(meta.tombstoned_ids, sessionId);
   }
 
   const effectiveRequestedAt =
@@ -784,21 +934,26 @@ export function reconcileStreamEventsWithLedger(
   };
 
   if (options.mode === "incremental") {
-    const filteredPrev = prevEvents.filter((e) => !ledger.isTombstoned(streamEventLedgerKey(e)));
+    const filteredPrev = prevEvents.filter(
+      (e) => !ledger.isTombstoned(streamEventLedgerKey(e), sessionId)
+    );
     const removedAny = filteredPrev.length !== prevEvents.length;
     const seen = new Set(filteredPrev.map((e) => streamEventLedgerKey(e)));
     let addedAny = false;
     const next = removedAny ? filteredPrev : [...prevEvents];
     for (const ev of incomingEvents) {
       const key = streamEventLedgerKey(ev);
-      if (ledger.isTombstoned(key) || seen.has(key)) continue;
+      if (ledger.isTombstoned(key, sessionId) || seen.has(key)) continue;
       seen.add(key);
       next.push(ev);
       addedAny = true;
-      ledger.markLiveWrite(key, options.nowMs ?? effectiveRequestedAt);
+      ledger.markLiveWrite(key, options.nowMs ?? effectiveRequestedAt, sessionId);
     }
     return {
-      events: removedAny || addedAny ? next : (prevEvents as Array<{ seq: number; kind: string; payload?: unknown }>),
+      events:
+        removedAny || addedAny
+          ? next
+          : (prevEvents as Array<{ seq: number; kind: string; payload?: unknown }>),
       blocked: false,
       recoveredIds: [],
     };
@@ -838,6 +993,7 @@ export function reconcileStreamEventsWithLedger(
     entryFenceMs: options.entryFenceMs,
     ledgerMeta: meta,
     nowMs: options.nowMs,
+    isAuthoritativeReset: options.isAuthoritativeReset,
     onVanishRecovered: options.onVanishRecovered,
   });
 

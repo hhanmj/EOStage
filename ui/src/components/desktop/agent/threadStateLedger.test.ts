@@ -147,9 +147,9 @@ test("T11: liveWriteTime > requestedAt keeps live message in relative position",
   const u1 = makeMsg("u1", "s1", { role: "user" });
   const liveU2 = makeMsg("u2", "s1", { role: "user" });
   const a1 = makeMsg("a1", "s1", { role: "assistant" });
-  ledger.markLiveWrite("u1", 100);
-  ledger.markLiveWrite("u2", 600);
-  ledger.markLiveWrite("a1", 100);
+  ledger.markLiveWrite("u1", 100, "s1");
+  ledger.markLiveWrite("u2", 600, "s1");
+  ledger.markLiveWrite("a1", 100, "s1");
 
   const prev = makeThread("s1", [u1, liveU2, a1]);
   const snap = makeThread("s1", [u1, a1], { __fetchRequestedAt: 500 });
@@ -171,7 +171,7 @@ test("T12: overlapping ID preserves newer live copy and stable slotId", () => {
     slotId: "slot-1",
     payload: { text: "streaming latest" },
   });
-  ledger.markLiveWrite("a1", 800);
+  ledger.markLiveWrite("a1", 800, "s1");
   const prev = makeThread("s1", [liveCopy]);
   const olderSnap = makeThread(
     "s1",
@@ -205,8 +205,8 @@ test("T12: overlapping ID preserves newer live copy and stable slotId", () => {
 test("T13: authoritative omission records pathDropped without VanishGuard alert", () => {
   const reports: VanishRecoveryReport[] = [];
   const ledger = new ThreadStateLedger(() => 1000);
-  ledger.markLiveWrite("m1", 100);
-  ledger.markLiveWrite("m2", 100);
+  ledger.markLiveWrite("m1", 100, "s1");
+  ledger.markLiveWrite("m2", 100, "s1");
   const prev = makeThread("s1", [makeMsg("m1"), makeMsg("m2")]);
   const snap = makeThread("s1", [makeMsg("m1")], { __fetchRequestedAt: 500 });
 
@@ -216,14 +216,14 @@ test("T13: authoritative omission records pathDropped without VanishGuard alert"
     nowMs: 600,
     onVanishRecovered: (r) => reports.push(r),
   });
-  assert.equal(ledger.isPathDropped("m2"), true);
+  assert.equal(ledger.isPathDropped("m2", "s1"), true);
   assert.deepEqual(res.droppedIds, ["m2"]);
   assert.deepEqual(reports, []);
 });
 
 test("T14: tombstoned messages never resurrect from snapshots", () => {
   const ledger = new ThreadStateLedger(() => 1000);
-  ledger.addTombstone("dead-1");
+  ledger.addTombstone("dead-1", "s1");
   const snap = makeThread("s1", [makeMsg("dead-1"), makeMsg("alive-1")], {
     __fetchRequestedAt: 500,
   });
@@ -280,8 +280,8 @@ test("T17: VanishGuard restores un-dropped live messages within 10min window", (
   const ledger = new ThreadStateLedger(() => 2000);
   const m1 = makeMsg("m1");
   const m2 = makeMsg("m2");
-  ledger.markLiveWrite("m1", 1500);
-  ledger.markLiveWrite("m2", 1800);
+  ledger.markLiveWrite("m1", 1500, "s1");
+  ledger.markLiveWrite("m2", 1800, "s1");
   const prev = makeThread("s1", [m1, m2]);
   const buggyNext = makeThread("s1", [m1]);
 
@@ -304,11 +304,11 @@ test("T18: VanishGuard ignores tombstones, pending replacements, and slot replac
   const mTomb = makeMsg("m-tomb");
   const mPending = makeMsg("m-pending");
   const mSlot = makeMsg("m-slot-old", "s1", { slotId: "slot-a", role: "assistant" });
-  ledger.markLiveWrite("m-tomb", 1900);
-  ledger.markLiveWrite("m-pending", 1900);
-  ledger.markLiveWrite("m-slot-old", 1900);
-  ledger.addTombstone("m-tomb");
-  ledger.markPendingReplacement("m-pending", 1900);
+  ledger.markLiveWrite("m-tomb", 1900, "s1");
+  ledger.markLiveWrite("m-pending", 1900, "s1");
+  ledger.markLiveWrite("m-slot-old", 1900, "s1");
+  ledger.addTombstone("m-tomb", "s1");
+  ledger.markPendingReplacement("m-pending", 1900, "s1");
 
   const prev = makeThread("s1", [mTomb, mPending, mSlot]);
   const next = makeThread("s1", [
@@ -323,7 +323,7 @@ test("T18: VanishGuard ignores tombstones, pending replacements, and slot replac
   assert.deepEqual(reports, []);
 
   // After clearing pending replacement, dropping it triggers VanishGuard
-  ledger.clearPendingReplacement("m-pending");
+  ledger.clearPendingReplacement("m-pending", "s1");
   const nextMissing = makeThread("s1", []);
   const lost = ledger.findIllegitimatelyLostMessages(makeThread("s1", [mPending]), nextMissing, 2100);
   assert.deepEqual(
@@ -389,4 +389,103 @@ test("T20: reconcileStreamEventsWithLedger handles optional SessionLedgerMeta an
   });
   assert.equal(r3.blocked, true);
   assert.equal(r3.events.length, 2);
+});
+
+test("T29: per-session bucket isolation prevents seq:N collisions between Session A and Session B", () => {
+  const ledger = new ThreadStateLedger(() => 3000);
+  const evA5 = { seq: 5, kind: "message", payload: { role: "assistant", text: "A-5" } };
+  const evB5 = { seq: 5, kind: "message", payload: { role: "assistant", text: "B-5" } };
+
+  // Session A tombstones seq:5 (e.g. revert/edit)
+  ledger.tombstoneEventsFrom("sess-A", [evA5], 5);
+  assert.equal(ledger.isTombstoned("seq:5", "sess-A"), true);
+  assert.equal(ledger.isTombstoned("seq:5", "sess-B"), false);
+
+  // Session B MUST still accept its own seq:5!
+  const resB = reconcileStreamEventsWithLedger(ledger, "sess-B", [], [evB5], {
+    requestedAt: 1000,
+    entryFenceMs: 100,
+    mode: "incremental",
+  });
+  assert.equal(resB.events.length, 1);
+
+  // Session A MUST continue filtering its tombstoned seq:5
+  const resA = reconcileStreamEventsWithLedger(ledger, "sess-A", [], [evA5], {
+    requestedAt: 1000,
+    entryFenceMs: 100,
+    mode: "incremental",
+  });
+  assert.equal(resA.events.length, 0);
+});
+
+test("T30: evictSession removes deleted session state and LRU cap bounds inactive buckets", () => {
+  const ledger = new ThreadStateLedger(() => 3000, { maxInactiveBuckets: 3 });
+  ledger.recordSessionEntry("s-active");
+  ledger.markLiveWrite("seq:1", 1000, "s-active");
+
+  ledger.markLiveWrite("seq:1", 1000, "old-1");
+  ledger.markLiveWrite("seq:1", 1000, "old-2");
+  ledger.markLiveWrite("seq:1", 1000, "old-3");
+  ledger.markLiveWrite("seq:1", 1000, "old-4");
+
+  // Active session + at most 3 inactive buckets remain
+  assert.equal(ledger.getSessionBucketCount() <= 4, true);
+  assert.equal(ledger.getLiveWriteTime("seq:1", "s-active"), 1000);
+  assert.equal(ledger.getLiveWriteTime("seq:1", "old-1"), 0);
+
+  ledger.evictSession("s-active");
+  assert.equal(ledger.getLiveWriteTime("seq:1", "s-active"), 0);
+});
+
+test("T31: non-empty prevEvents triggers VanishGuard retention while isAuthoritativeReset bypasses it", () => {
+  const reports: VanishRecoveryReport[] = [];
+  const ledger = new ThreadStateLedger(() => 5000);
+  const e1 = { seq: 1, kind: "message", payload: { role: "user", text: "u1" } };
+  const e2 = { seq: 2, kind: "message", payload: { role: "assistant", text: "a1" } };
+
+  // Seed live write for e2 AFTER requestedAt (simulating live streaming event not yet in DB snapshot)
+  ledger.markLiveWrite("seq:1", 100, "sess-vg");
+  ledger.markLiveWrite("seq:2", 4500, "sess-vg");
+
+  // Non-empty prevEvents preserves e2 because liveWriteTime (4500) > requestedAt (2000)
+  const rKeep = reconcileStreamEventsWithLedger(ledger, "sess-vg", [e1, e2], [e1], {
+    requestedAt: 2000,
+    entryFenceMs: 50,
+    mode: "full",
+    nowMs: 5000,
+    onVanishRecovered: (r) => reports.push(r),
+  });
+  assert.equal(rKeep.events.length, 2);
+  assert.deepEqual(reports, []);
+
+  // Explicit authoritative reset (e.g. turn revert/clear) drops e2 cleanly without VanishGuard
+  const rReset = reconcileStreamEventsWithLedger(ledger, "sess-vg", [e1, e2], [e1], {
+    requestedAt: 6000,
+    entryFenceMs: 50,
+    mode: "full",
+    nowMs: 6500,
+    isAuthoritativeReset: true,
+    onVanishRecovered: (r) => reports.push(r),
+  });
+  assert.equal(rReset.events.length, 1);
+  assert.deepEqual(reports, []);
+});
+
+test("T32: monotonic entry fence rejects stale pre-switch stamps without timestamp inflation", () => {
+  const ledger = new ThreadStateLedger(() => 1000);
+  const preSwitchStamp = ledger.nextMonotonicStamp();
+  const fence = ledger.recordSessionEntry("sess-m");
+  assert.equal(preSwitchStamp < fence, true);
+
+  const blocked = reconcileStreamEventsWithLedger(
+    ledger,
+    "sess-m",
+    [{ seq: 1, kind: "message", payload: { role: "user", text: "kept" } }],
+    [{ seq: 2, kind: "message", payload: { role: "assistant", text: "stale" } }],
+    { requestedAt: preSwitchStamp, entryFenceMs: fence, mode: "full" }
+  );
+  assert.equal(blocked.blocked, true);
+
+  const postSwitchStamp = ledger.nextMonotonicStamp();
+  assert.equal(postSwitchStamp > fence, true);
 });

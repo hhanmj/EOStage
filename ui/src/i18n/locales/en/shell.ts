@@ -669,6 +669,7 @@ export const shell: Messages["shell"] = {
     deleteWorkspaceTitle: "Delete this workspace?",
     deleteWorkspaceBody: "Its chats will move out of the workspace. Files are unaffected.",
     deleteWorkspaceFailed: "Could not delete. Try again later.",
+    workspaceCreateFailed: "Could not create workspace. Try again later.",
     rename: "Rename",
     pin: "Pin",
     unpin: "Unpin",

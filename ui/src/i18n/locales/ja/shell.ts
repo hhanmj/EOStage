@@ -669,6 +669,7 @@ export const shell: Messages["shell"] = {
     deleteWorkspaceTitle: "このワークスペースを削除しますか？",
     deleteWorkspaceBody: "チャットはワークスペース未所属に戻ります。ファイルは変更されません。",
     deleteWorkspaceFailed: "削除できませんでした。しばらくしてから再試行してください。",
+    workspaceCreateFailed: "ワークスペースを作成できませんでした。しばらくしてから再試行してください。",
     rename: "名前を変更",
     pin: "ピン留め",
     unpin: "ピン留めを解除",

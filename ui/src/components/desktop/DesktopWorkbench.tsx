@@ -252,7 +252,7 @@ const DesktopDownloadDrawer = lazyWithRetry(() =>
   importDesktopDownloadDrawer().then((m) => ({ default: m.DesktopDownloadDrawer })),
 );
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
-import { subscribeSessionsChanged } from "./useSessionOrganizer";
+import { notifySessionsChanged, subscribeSessionsChanged } from "./useSessionOrganizer";
 import { defaultUnifiedClient } from "@/shell/api/unifiedClient";
 import type {
   ExistingDownloadCheckItem,
@@ -14558,16 +14558,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (agent?.sessionsCreate) {
         try {
           const created = await agent.sessionsCreate(null, workspaceId);
+          notifySessionsChanged();
           void refreshPaletteSessions();
           handleOpenSessionFromNav(created.session_id);
           return;
         } catch {
-          // Fall through to agent view
+          setTaskOutcomeNotice({
+            tone: "danger",
+            text: translate("shell.sessions.workspaceCreateFailed"),
+          });
+          return;
         }
       }
       navigate("agent");
     },
-    [handleOpenSessionFromNav, navigate, paletteSessions, refreshPaletteSessions]
+    [handleOpenSessionFromNav, navigate, paletteSessions, refreshPaletteSessions, translate]
   );
 
   const handleCreateWorkspace = useCallback(async () => {
@@ -14577,24 +14582,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return;
     }
     try {
-      const defaultName = translate("shell.sessions.defaultWorkspace");
-      const created = await agent.workspacesCreate(defaultName);
+      const baseName = translate("shell.sessions.defaultWorkspace");
+      const existingNames = new Set(paletteWorkspaces.map((w) => w.name.trim()));
+      let uniqueName = baseName;
+      let suffix = 2;
+      while (existingNames.has(uniqueName)) {
+        uniqueName = `${baseName} ${suffix}`;
+        suffix += 1;
+      }
+      const created = await agent.workspacesCreate(uniqueName);
       setPaletteWorkspaces((prev) => [
         created,
         ...prev.filter((w) => w.workspace_id !== created.workspace_id),
       ]);
       if (agent.sessionsCreate) {
         const sess = await agent.sessionsCreate(null, created.workspace_id);
+        notifySessionsChanged();
         await refreshPaletteSessions();
         handleOpenSessionFromNav(sess.session_id);
         return;
       }
+      notifySessionsChanged();
       await refreshPaletteSessions();
       navigate("agent");
     } catch {
-      navigate("agent");
+      setTaskOutcomeNotice({
+        tone: "danger",
+        text: translate("shell.sessions.workspaceCreateFailed"),
+      });
     }
-  }, [handleOpenSessionFromNav, navigate, refreshPaletteSessions, translate]);
+  }, [handleOpenSessionFromNav, navigate, paletteWorkspaces, refreshPaletteSessions, translate]);
 
   return (
     <div

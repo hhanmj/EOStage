@@ -1947,6 +1947,46 @@ function saveStoredSessionDraft(key: string, value: string): void {
     threadLedgerRef.current = new ThreadStateLedger();
   }
   const threadLedger = threadLedgerRef.current;
+  const eventsRef = useRef<AgentStreamEvent[]>([]);
+  const eventsSessionIdRef = useRef<string>("");
+  const lastFencedSessionIdRef = useRef<string | null>(null);
+  const authoritativeResetSessionRef = useRef<string | null>(null);
+  const [retainedPartials, setRetainedPartials] = useState<
+    Record<
+      string,
+      { sessionId: string; runId: string; text: string; reason: "cancelled" | "error" }
+    >
+  >({});
+  const capturePartialStreamOnTerminal = useCallback(
+    (
+      targetSessionId: string,
+      targetRunId: string,
+      currentEvents: readonly AgentStreamEvent[],
+      reason: "cancelled" | "error"
+    ) => {
+      if (!targetSessionId || !targetRunId) return;
+      const snap = liveDeltaStore.getSnapshot();
+      if (!snap || snap.runId !== targetRunId) return;
+      const partialText = snap.assistantText;
+      if (!partialText || !partialText.trim()) return;
+      const hasPersistedAssistant = currentEvents.some((e) => {
+        const p = (e.payload ?? {}) as Record<string, unknown>;
+        if (p.run_id !== targetRunId) return false;
+        return e.kind === "conclusion" || (e.kind === "message" && p.role === "assistant");
+      });
+      if (hasPersistedAssistant) return;
+      setRetainedPartials((prev) => ({
+        ...prev,
+        [targetRunId]: {
+          sessionId: targetSessionId,
+          runId: targetRunId,
+          text: partialText,
+          reason,
+        },
+      }));
+    },
+    [liveDeltaStore]
+  );
   // Active session whose history has finished loading; while it does not match
   // `activeSessionId`, events from a previous session must not replay as live.
   const loadedHistorySessionRef = useRef<string>("");
@@ -1975,7 +2015,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
       loadedHistorySessionRef.current = "";
-      threadLedger.recordSessionEntry(openSessionId || "__switch__");
+      eventsRef.current = [];
+      eventsSessionIdRef.current = "";
+      lastFencedSessionIdRef.current = null;
       pinDisengagedRef.current = false;
       userScrollIntentRef.current = false;
       programmaticScrollUntilRef.current = 0;
@@ -1990,7 +2032,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
       loadedHistorySessionRef.current = "";
-      threadLedger.recordSessionEntry("__new__");
+      eventsRef.current = [];
+      eventsSessionIdRef.current = "";
+      lastFencedSessionIdRef.current = null;
       pinDisengagedRef.current = false;
       userScrollIntentRef.current = false;
       programmaticScrollUntilRef.current = 0;
@@ -2097,6 +2141,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   // 4. 事件流与游标
   const [events, setEvents] = useState<AgentStreamEvent[]>([]);
+  eventsRef.current = events;
   const sessionHasImages = useMemo(() => events.some((event) => {
     if (event.kind !== "message") return false;
     const payload = event.payload as {
@@ -3967,9 +4012,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
 
     const token = sessionGuard.capture();
-    const initialEntryFenceMs = threadLedger.getSessionEntryFence(sessionId);
-    const requestStartedAt =
-      initialEntryFenceMs > 0 ? Math.max(Date.now(), initialEntryFenceMs + 1) : Date.now();
+    if (lastFencedSessionIdRef.current !== sessionId) {
+      lastFencedSessionIdRef.current = sessionId;
+      threadLedger.recordSessionEntry(sessionId);
+    }
+    const requestStartedAt = threadLedger.nextMonotonicStamp();
+    const isAuthoritativeReset = authoritativeResetSessionRef.current === sessionId;
+    if (isAuthoritativeReset) {
+      authoritativeResetSessionRef.current = null;
+    }
+    const prevForSession =
+      eventsSessionIdRef.current === sessionId ? eventsRef.current : [];
     setLoadingSessionHistory(true);
     try {
       cursorRef.current = 0;
@@ -3982,13 +4035,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const reconciledHistory = reconcileStreamEventsWithLedger(
         threadLedger,
         sessionId,
-        [],
+        prevForSession,
         page.events,
         {
           requestedAt: requestStartedAt,
           entryFenceMs: currentEntryFenceMs,
           mode: "full",
           ledgerMeta: pageMeta,
+          isAuthoritativeReset,
         }
       );
       if (reconciledHistory.blocked) return;
@@ -4028,6 +4082,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
         firstRunningRunSeq !== null ? Math.max(0, firstRunningRunSeq - 1) : maxLoadedSeq;
       cursorRef.current = maxLoadedSeq;
       loadedHistorySessionRef.current = sessionId;
+      eventsSessionIdRef.current = sessionId;
+      eventsRef.current = historyPageEvents;
       setEvents(historyPageEvents);
       setRuns(runList);
 
@@ -4169,9 +4225,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       isPolling = true;
       const token = sessionGuard.capture();
       const pollEpoch = streamEpochRef.current;
-      const pollEntryFence = threadLedger.getSessionEntryFence(activeSessionId);
-      const pollRequestedAt =
-        pollEntryFence > 0 ? Math.max(Date.now(), pollEntryFence + 1) : Date.now();
+      if (lastFencedSessionIdRef.current !== activeSessionId) {
+        lastFencedSessionIdRef.current = activeSessionId;
+        threadLedger.recordSessionEntry(activeSessionId);
+      }
+      const pollRequestedAt = threadLedger.nextMonotonicStamp();
       try {
         const page = await bridge.agent!.streamPoll(activeSessionId, cursorRef.current);
         if (
@@ -4193,7 +4251,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             threadLedger.bumpAbortGeneration(activeSessionId, pollMeta.abort_generation);
           }
           if (pollMeta?.tombstoned_ids?.length) {
-            threadLedger.addTombstones(pollMeta.tombstoned_ids);
+            threadLedger.addTombstones(pollMeta.tombstoned_ids, activeSessionId);
           }
           // Flush any pending streaming delta right before surfacing confirm/tool/terminal cards
           if (
@@ -4206,6 +4264,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
             )
           ) {
             liveDeltaStore.flush();
+          }
+          const hasErrorInBatch = page.events.some(
+            (e) => e.kind === "error" && (e.payload as any)?.run_id === activeRunId
+          );
+          if (hasErrorInBatch) {
+            const combinedForCheck = [
+              ...(eventsSessionIdRef.current === activeSessionId ? eventsRef.current : []),
+              ...page.events,
+            ];
+            capturePartialStreamOnTerminal(activeSessionId, activeRunId, combinedForCheck, "error");
           }
           cursorRef.current = page.cursor;
           const currentPollFence = threadLedger.getSessionEntryFence(activeSessionId);
@@ -4222,9 +4290,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 ledgerMeta: pollMeta,
               }
             );
-            return reconciled.blocked
-              ? prev
-              : (reconciled.events as AgentStreamEvent[]);
+            if (reconciled.blocked) return prev;
+            eventsSessionIdRef.current = activeSessionId;
+            eventsRef.current = reconciled.events as AgentStreamEvent[];
+            return reconciled.events as AgentStreamEvent[];
           });
 
           // 若本批事件已固化 message 或 conclusion，清空对应的临时增量缓冲
@@ -4274,6 +4343,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 }
               }
             }
+            if (terminalEvent.kind === "conclusion") {
+              setRetainedPartials((prev) => {
+                if (!(activeRunId in prev)) return prev;
+                const next = { ...prev };
+                delete next[activeRunId];
+                return next;
+              });
+            }
             setActiveRunId(null);
             liveDeltaStore.setImmediate(null);
             runThinkingStartedAtCache.delete(activeRunId);
@@ -4297,6 +4374,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
           setRuns(latestRuns);
           const currentRun = latestRuns.find((r) => r.run_id === activeRunId);
           if (currentRun && currentRun.status !== "running") {
+            capturePartialStreamOnTerminal(
+              activeSessionId,
+              activeRunId,
+              eventsSessionIdRef.current === activeSessionId ? eventsRef.current : [],
+              currentRun.status === "cancelled" ? "cancelled" : "error"
+            );
             runThinkingStartedAtCache.delete(activeRunId);
             invalidateSubscriptionQuotaCache();
             setActiveRunId(null);
@@ -4424,12 +4507,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
     return map;
   }, [classifiedItems]);
-
-  // Single-owner arbitration so the same task_id never mounts duplicate <AgentTaskCard>
-  const taskCardLedger = useMemo(
-    () => buildSessionTaskCardLedger(classifiedItems as unknown as ReadonlyArray<{ kind: string; run_id?: string; plan_id?: string; claims?: ReadonlyArray<{ refs?: ReadonlyArray<{ kind?: string; id?: string }> }> }>, createdTaskIdsByPlan),
-    [classifiedItems, createdTaskIdsByPlan]
-  );
 
   // Owner 决策 2026-11-16：回复底栏模型用量直接展示本轮汇总（usage_total），不再逐次读取或展开第 1/2 次子调用明细
   const usageTotalByRun = useMemo(() => {
@@ -5458,6 +5535,27 @@ function saveStoredSessionDraft(key: string, value: string): void {
     wallClockTurnMsByRun,
   ]);
 
+  // Single-owner task card arbitration using exact visibility + projected confirm state
+  const taskCardLedger = useMemo(() => {
+    const hiddenIndices = new Set<number>();
+    for (const group of turnProcessMeta.processGroupByFirstIdx.values()) {
+      if (!group.isExpanded) {
+        for (const itemIdx of group.itemIndices) {
+          hiddenIndices.add(itemIdx);
+        }
+      }
+    }
+    const knownTaskIds = new Set<string>();
+    for (const tk of agentTasks) {
+      if (tk.task_id) knownTaskIds.add(tk.task_id);
+    }
+    return buildSessionTaskCardLedger(classifiedItems, createdTaskIdsByPlan, {
+      suppressedIndices: turnProcessMeta.suppressedDuplicateTerminalIndices,
+      hiddenIndices,
+      knownTaskIds,
+    });
+  }, [agentTasks, classifiedItems, createdTaskIdsByPlan, turnProcessMeta]);
+
   // liveDeltaMinHeight 与 ResizeObserver 已下沉至 ActiveEmbeddedLiveDeltaLeaf / ActiveStandaloneLiveDeltaLeaf 叶子组件
 
   // 统计本会话关联下载任务的进行中与已完成数量（供输入框上方统一眉栏展示）
@@ -5549,6 +5647,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
       scrollToBottom(false);
     }
   }, [classifiedItems.length, shouldAutoScroll]);
+
+  // Follow live streaming token growth while pinned to bottom without fighting user scroll-up
+  useEffect(() => {
+    if (!activeRunId) return;
+    let rafId: number | null = null;
+    const unsubscribe = liveDeltaStore.subscribe(() => {
+      if (pinDisengagedRef.current || userScrollIntentRef.current) return;
+      if (rafId !== null) return;
+      const run = () => {
+        rafId = null;
+        if (pinDisengagedRef.current || userScrollIntentRef.current) return;
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        programmaticScrollUntilRef.current = Date.now() + 150;
+        el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+      };
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        rafId = window.requestAnimationFrame(run);
+      } else {
+        run();
+      }
+    });
+    return () => {
+      unsubscribe();
+      if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [activeRunId, liveDeltaStore]);
 
   // 发送指定文本（支持普通发送、附件发送、问题卡点选、排队出列、立即引导、编辑重发与重试轮次复用）
   const handleSendText = async (
@@ -5820,11 +5947,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setActiveRunId(runId);
 
       // 立即触发一次拉取
+      if (lastFencedSessionIdRef.current !== targetSessionId) {
+        lastFencedSessionIdRef.current = targetSessionId;
+        threadLedger.recordSessionEntry(targetSessionId);
+      }
+      const sendPollStamp = threadLedger.nextMonotonicStamp();
       const page = await agent.streamPoll(targetSessionId, cursorRef.current);
       if (!isSendStillCurrent()) return;
       if (page.events.length > 0) {
         cursorRef.current = page.cursor;
-        setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
+        const pageMeta = (page as { ledger_meta?: SessionLedgerMeta | null }).ledger_meta ?? null;
+        const sendFence = threadLedger.getSessionEntryFence(targetSessionId);
+        setEvents((prev) => {
+          const reconciled = reconcileStreamEventsWithLedger(
+            threadLedger,
+            targetSessionId,
+            prev,
+            page.events,
+            {
+              requestedAt: sendPollStamp,
+              entryFenceMs: sendFence,
+              mode: "incremental",
+              ledgerMeta: pageMeta,
+            }
+          );
+          if (reconciled.blocked) return prev;
+          eventsSessionIdRef.current = targetSessionId;
+          eventsRef.current = reconciled.events as AgentStreamEvent[];
+          return reconciled.events as AgentStreamEvent[];
+        });
       }
 
       const updatedRuns = await agent.runsList(targetSessionId);
@@ -5900,6 +6051,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (sentHandoffSnapshotId) onDismissWorkbenchHandoff?.(sentHandoffSnapshotId);
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
+        if (activeSessionIdRef.current) {
+          threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
+          capturePartialStreamOnTerminal(
+            activeSessionIdRef.current,
+            activeRunId,
+            eventsSessionIdRef.current === activeSessionIdRef.current ? eventsRef.current : [],
+            "cancelled"
+          );
+        }
         try {
           await bridge.agent.runCancel(activeRunId);
         } catch {
@@ -5940,6 +6100,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
       };
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
+        if (activeSessionIdRef.current) {
+          threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
+          capturePartialStreamOnTerminal(
+            activeSessionIdRef.current,
+            activeRunId,
+            eventsSessionIdRef.current === activeSessionIdRef.current ? eventsRef.current : [],
+            "cancelled"
+          );
+        }
         try {
           await bridge.agent.runCancel(activeRunId);
         } catch {
@@ -6041,7 +6210,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const keptBatchIds = extractSessionBatchesFromEvents(keptEvents).map((b) => b.batchId);
     streamEpochRef.current += 1;
     if (isFixtureMode) {
+      const fixtureSid = activeSessionId || "demo-session";
       setEvents(keptEvents);
+      threadLedger.tombstoneEventsFrom(fixtureSid, eventsRef.current, beforeSeq);
+      authoritativeResetSessionRef.current = fixtureSid;
+      eventsSessionIdRef.current = fixtureSid;
+      eventsRef.current = keptEvents;
       autoHydratedHistoryBatchesRef.current.clear();
       const keptSet = new Set(keptBatchIds);
       setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
@@ -6073,6 +6247,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
       setEvents(keptEvents);
+      threadLedger.tombstoneEventsFrom(turnToken.sessionId!, eventsRef.current, beforeSeq);
+      authoritativeResetSessionRef.current = turnToken.sessionId!;
+      eventsSessionIdRef.current = turnToken.sessionId!;
+      eventsRef.current = keptEvents;
       autoHydratedHistoryBatchesRef.current.clear();
       const keptSet = new Set(keptBatchIds);
       setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
@@ -6125,7 +6303,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const keptBatchIds = extractSessionBatchesFromEvents(keptEvents).map((b) => b.batchId);
 
     if (isFixtureMode) {
+      const fixtureSid = activeSessionId || "demo-session";
       setEvents(keptEvents);
+      threadLedger.tombstoneEventsFrom(fixtureSid, eventsRef.current, beforeSeq);
+      authoritativeResetSessionRef.current = fixtureSid;
+      eventsSessionIdRef.current = fixtureSid;
+      eventsRef.current = keptEvents;
       autoHydratedHistoryBatchesRef.current.clear();
       if (restoreWorkspace) {
         const keptSet = new Set(keptBatchIds);
@@ -6168,6 +6351,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
         Math.max(0, beforeSeq - 1)
       );
       setEvents(keptEvents);
+      threadLedger.tombstoneEventsFrom(turnToken.sessionId!, eventsRef.current, beforeSeq);
+      authoritativeResetSessionRef.current = turnToken.sessionId!;
+      eventsSessionIdRef.current = turnToken.sessionId!;
+      eventsRef.current = keptEvents;
       autoHydratedHistoryBatchesRef.current.clear();
       if (restoreWorkspace) {
         const keptSet = new Set(keptBatchIds);
@@ -6384,6 +6571,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const frozenNow = Date.now();
     if (activeSessionIdRef.current) {
       threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
+      capturePartialStreamOnTerminal(
+        activeSessionIdRef.current,
+        targetRunId,
+        eventsSessionIdRef.current === activeSessionIdRef.current ? eventsRef.current : [],
+        "cancelled"
+      );
     }
     setCancellingRunFrozenAt((prev) =>
       prev[targetRunId] !== undefined ? prev : { ...prev, [targetRunId]: frozenNow }
@@ -6447,10 +6640,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
       rememberApprovedNisarSubset(planId, options?.nisarSubset);
       // 主动触发一次拉取最新 progress_card 事件
       if (activeSessionId) {
+        const approveStamp = threadLedger.nextMonotonicStamp();
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
+          const pageMeta = (page as { ledger_meta?: SessionLedgerMeta | null }).ledger_meta ?? null;
+          const approveFence = threadLedger.getSessionEntryFence(activeSessionId);
+          setEvents((prev) => {
+            const reconciled = reconcileStreamEventsWithLedger(
+              threadLedger,
+              activeSessionId,
+              prev,
+              page.events,
+              {
+                requestedAt: approveStamp,
+                entryFenceMs: approveFence,
+                mode: "incremental",
+                ledgerMeta: pageMeta,
+              }
+            );
+            if (reconciled.blocked) return prev;
+            eventsSessionIdRef.current = activeSessionId;
+            eventsRef.current = reconciled.events as AgentStreamEvent[];
+            return reconciled.events as AgentStreamEvent[];
+          });
         }
       }
     } catch (err: any) {
@@ -6527,10 +6740,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
       // 底层对应 agent_plan_reject
       await bridge.agent.planReject(planId);
       if (activeSessionId) {
+        const rejectStamp = threadLedger.nextMonotonicStamp();
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
+          const pageMeta = (page as { ledger_meta?: SessionLedgerMeta | null }).ledger_meta ?? null;
+          const rejectFence = threadLedger.getSessionEntryFence(activeSessionId);
+          setEvents((prev) => {
+            const reconciled = reconcileStreamEventsWithLedger(
+              threadLedger,
+              activeSessionId,
+              prev,
+              page.events,
+              {
+                requestedAt: rejectStamp,
+                entryFenceMs: rejectFence,
+                mode: "incremental",
+                ledgerMeta: pageMeta,
+              }
+            );
+            if (reconciled.blocked) return prev;
+            eventsSessionIdRef.current = activeSessionId;
+            eventsRef.current = reconciled.events as AgentStreamEvent[];
+            return reconciled.events as AgentStreamEvent[];
+          });
         }
       }
     } catch (err: any) {
@@ -6580,6 +6813,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
         runCancel: async (targetRunId) => {
           if (!bridge?.agent) {
             throw new Error(t("agent.workbench.bridgeUnavailable"));
+          }
+          if (activeSessionIdRef.current) {
+            threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
+            capturePartialStreamOnTerminal(
+              activeSessionIdRef.current,
+              targetRunId,
+              eventsSessionIdRef.current === activeSessionIdRef.current ? eventsRef.current : [],
+              "cancelled"
+            );
           }
           return await bridge.agent.runCancel(targetRunId);
         },
@@ -6637,6 +6879,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
       const nextSession = sessions[nextIdx];
       if (nextSession) {
+        threadLedger.recordSessionEntry(nextSession.session_id);
+        lastFencedSessionIdRef.current = nextSession.session_id;
         setActiveSessionId(nextSession.session_id);
         onActiveSessionChange?.(nextSession.session_id);
       }
@@ -8651,6 +8895,29 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       ))}
                     </>
                   )}
+
+                  {/* Retained unpersisted streamed partial output after cancel/error */}
+                  {Object.values(retainedPartials)
+                    .filter((partial) => {
+                      if (!activeSessionId || partial.sessionId !== activeSessionId) return false;
+                      return !events.some((ev) => {
+                        const p = (ev.payload ?? {}) as Record<string, unknown>;
+                        if (p.run_id !== partial.runId) return false;
+                        return (
+                          ev.kind === "conclusion" ||
+                          (ev.kind === "message" && p.role === "assistant")
+                        );
+                      });
+                    })
+                    .map((partial) => (
+                      <div
+                        key={`retained-partial-${partial.runId}`}
+                        data-testid="retained-partial-assistant-msg"
+                        className="w-full rounded-card border border-sp-line bg-sp-surface p-3 text-sm text-sp-text select-text"
+                      >
+                        <AgentMarkdownRenderer content={partial.text} />
+                      </div>
+                    ))}
 
                   {/* 首个工作过程树落盘前的实时流式预览与等待态（仅叶子组件订阅 liveDeltaStore，工作台顶层与历史轮次 0 重渲染） */}
                   {activeRunId &&

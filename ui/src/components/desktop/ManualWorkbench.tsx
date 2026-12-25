@@ -1133,7 +1133,7 @@ export function ManualWorkbench({
 
   useEffect(() => {
     const handleGlobalCatalogKey = (e: KeyboardEvent) => {
-      if (onOpenCatalog) return;
+      if (onOpenCatalog || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCatalogGeeOnly(scientificMode === "gee");

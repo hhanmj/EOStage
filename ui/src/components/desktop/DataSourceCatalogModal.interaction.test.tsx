@@ -438,10 +438,10 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
 
     const { getByTestId, queryByTestId, getByText } = render(<ManualWorkbench {...props} />);
 
-    // 数据源卡片存在且包含 Ctrl+K
+    // 数据源卡片存在且不占全局 Ctrl+K 提示（Ctrl+K 专属全局命令面板）
     const card = getByTestId("data-source-card");
     assert.ok(card);
-    assert.ok(getByText("Ctrl+K"));
+    assert.strictEqual(card.parentElement?.textContent?.includes("Ctrl+K"), false);
 
     // 默认弹窗未打开
     assert.strictEqual(queryByTestId("data-source-catalog-modal"), null);

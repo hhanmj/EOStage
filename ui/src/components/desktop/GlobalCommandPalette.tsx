@@ -243,6 +243,8 @@ export function GlobalCommandPalette({
   const [activeIndex, setActiveIndex] = useState(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabHighlightRef = useRef<HTMLDivElement | null>(null);
@@ -276,7 +278,7 @@ export function GlobalCommandPalette({
   useEffect(() => {
     if (!enableGlobalShortcut) return;
     const handleGlobalKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpen(!isOpen);
@@ -287,14 +289,26 @@ export function GlobalCommandPalette({
   }, [enableGlobalShortcut, isOpen, setOpen]);
 
   useEffect(() => {
-    if (!isOpen) return;
-    setQuery("");
-    setActiveTab("all");
-    setActiveIndex(0);
-    const id = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 0);
-    return () => window.clearTimeout(id);
+    if (isOpen && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      previousFocusRef.current =
+        typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+      setQuery("");
+      setActiveTab("all");
+      setActiveIndex(0);
+      const id = window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 0);
+      return () => window.clearTimeout(id);
+    }
+    if (!isOpen && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const toRestore = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (toRestore && typeof toRestore.focus === "function") {
+        toRestore.focus();
+      }
+    }
   }, [isOpen]);
 
   const recentSourceIds = useMemo(() => new Set(getRecentSourceIds()), [isOpen]);
@@ -736,6 +750,28 @@ export function GlobalCommandPalette({
   }, [activeIndex]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || (e.nativeEvent as KeyboardEvent).keyCode === 229) {
+      return;
+    }
+    if (e.key === "Tab" && dialogRef.current) {
+      const focusable = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (focusable.length > 0) {
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -1031,6 +1067,15 @@ export function GlobalCommandPalette({
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls="eo-cmd-palette-listbox"
+            aria-activedescendant={
+              filteredCommands[activeIndex]
+                ? `eo-cmd-opt-${filteredCommands[activeIndex].id}`
+                : undefined
+            }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t("shell.commandPalette.placeholder")}
@@ -1114,6 +1159,7 @@ export function GlobalCommandPalette({
 
         {/* 结果列表（固定 flex-1 内部滚动 + 纵向弹性跟随选中条） */}
         <div
+          id="eo-cmd-palette-listbox"
           ref={resultsRef}
           role="listbox"
           aria-label={t("shell.commandPalette.resultsAria")}
@@ -1145,6 +1191,7 @@ export function GlobalCommandPalette({
               return (
                 <button
                   key={item.id}
+                  id={`eo-cmd-opt-${item.id}`}
                   ref={(el) => {
                     if (el) rowRefs.current.set(idx, el);
                     else rowRefs.current.delete(idx);
