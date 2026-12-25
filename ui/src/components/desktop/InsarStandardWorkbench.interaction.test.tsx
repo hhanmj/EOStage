@@ -6022,3 +6022,101 @@ test("Codex R3-1 + R3-2: post-correction rebuild honors concurrent jet_r click a
     setInsarMintpyTestAdapterForTests(null);
   }
 });
+
+test("Shot-02 polish: post_process has strictly one Open Full Analysis CTA and KPI labels applied coherence filter", async () => {
+  setCurrentLocale("zh-CN");
+  const { InsarSyncedViewport } = await import("./InsarSyncedViewport");
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  const postNode = sop02.nodes.find((n) => n.node_id === "post_process")!;
+
+  const view = render(
+    React.createElement(
+      "div",
+      null,
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_shot02",
+        recipe: sop02,
+        node: postNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+      }),
+      React.createElement(InsarSyncedViewport, {
+        activeNodeId: "post_process",
+        activeRecipeId: "sop_02_local_sbas",
+        compareMode: false,
+        runs: [],
+        selectedCompareRunIds: [],
+        scenes: [],
+        pairingNetwork: null,
+        linkedStack: null,
+        jobsPanelNode: null,
+        hasResults: true,
+        resultMeta: null,
+        overviewPreviewDataUrl: "data:image/png;base64,AA==",
+        overviewStats: {
+          min_mm_yr: -10,
+          max_mm_yr: 10,
+          p95_abs_mm_yr: 8,
+          full_valid_pixels: 12345,
+          applied_min_spatial_coh: 0.4,
+        },
+        velocityColormap: "turbo_r",
+        velocityMinSpatialCoh: 0.4,
+        velocityVabsOverride: null,
+        logs: [],
+        workspaceDir: "/tmp/ws_shot02",
+        onOpenClassicStep: () => undefined,
+      }),
+    ),
+  );
+
+  const openFullBtns = view
+    .getAllByRole("button")
+    .filter((btn) => (btn.textContent ?? "").includes("进入全宽形变分析"));
+  assert.equal(openFullBtns.length, 1, "post_process screen must show strictly 1 Open Full Analysis CTA");
+  assert.equal(
+    view.getByTestId("insar-viewport-valid-pixels-label").textContent,
+    "显示有效像元（≥0.40）",
+  );
+
+  view.rerender(
+    React.createElement(InsarSyncedViewport, {
+      activeNodeId: "post_process",
+      activeRecipeId: "sop_02_local_sbas",
+      compareMode: false,
+      runs: [],
+      selectedCompareRunIds: [],
+      scenes: [],
+      pairingNetwork: null,
+      linkedStack: null,
+      jobsPanelNode: null,
+      hasResults: true,
+      resultMeta: null,
+      overviewPreviewDataUrl: "data:image/png;base64,AA==",
+      overviewStats: {
+        min_mm_yr: -10,
+        max_mm_yr: 10,
+        p95_abs_mm_yr: 8,
+        full_valid_pixels: 22222,
+        applied_min_spatial_coh: 0,
+      },
+      velocityColormap: "turbo_r",
+      velocityMinSpatialCoh: 0,
+      velocityVabsOverride: null,
+      logs: [],
+      workspaceDir: "/tmp/ws_shot02",
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.equal(
+    view.getByTestId("insar-viewport-valid-pixels-label").textContent,
+    "显示有效像元（未滤波）",
+  );
+});

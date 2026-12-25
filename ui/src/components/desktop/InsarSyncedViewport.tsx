@@ -920,8 +920,22 @@ export function InsarSyncedViewport({
                   </div>
                 </div>
                 <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">
-                  <div className="text-sp-text-muted">
-                    {t("panels.insarCompare.metricValidPixels")}
+                  <div
+                    data-testid="insar-viewport-valid-pixels-label"
+                    className="text-sp-text-muted"
+                  >
+                    {(() => {
+                      const appliedCoh =
+                        typeof effectiveStats.applied_min_spatial_coh === "number" &&
+                        Number.isFinite(effectiveStats.applied_min_spatial_coh)
+                          ? effectiveStats.applied_min_spatial_coh
+                          : velocityMinSpatialCoh;
+                      return appliedCoh > 0
+                        ? t("panels.insarWorkbench.displayValidPixelsFiltered", {
+                            coh: appliedCoh.toFixed(2),
+                          })
+                        : t("panels.insarWorkbench.displayValidPixelsRaw");
+                    })()}
                   </div>
                   <div className="font-mono font-medium text-sp-text">
                     {typeof (effectiveStats.full_valid_pixels ?? effectiveStats.valid_sampled_pixels) ===

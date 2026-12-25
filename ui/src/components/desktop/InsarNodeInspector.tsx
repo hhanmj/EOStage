@@ -2713,18 +2713,6 @@ export function InsarNodeInspector({
         </div>
       );
     }
-    if (node.node_id === "post_process") {
-      return (
-        <button
-          type="button"
-          onClick={() => onOpenClassicStep("05")}
-          className="eo-settings-btn-secondary h-8 w-full justify-between px-3 text-xs"
-        >
-          <span>{t("panels.insarWorkbench.openFullAnalysisBtn")}</span>
-          <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-        </button>
-      );
-    }
     return null;
   };
 

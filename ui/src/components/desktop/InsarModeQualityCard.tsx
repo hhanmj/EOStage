@@ -177,13 +177,6 @@ export function InsarModeQualityCard({
               <BadgeIcon className="h-3.5 w-3.5" strokeWidth={2} />
               {badgeText}
             </span>
-            <span
-              className="inline-flex shrink-0 text-sp-text-muted"
-              title={t("panels.hyp3.inversionModeQualitySuccessNotice")}
-              aria-label={t("panels.hyp3.inversionModeQualitySuccessNotice")}
-            >
-              <Info className="h-3.5 w-3.5" strokeWidth={1.75} />
-            </span>
             <span className="truncate font-mono text-xs text-sp-text-muted" title={verdict.mode}>
               {verdict.base_mode} → {verdict.corrected_mode}
             </span>

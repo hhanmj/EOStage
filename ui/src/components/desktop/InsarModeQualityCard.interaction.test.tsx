@@ -204,3 +204,40 @@ test("compact flat quality card hides metrics list by default and still expands 
     view.unmount();
   }
 });
+
+test("flat unverified-ROI card renders only one Info icon on the badge and none beside mode transition", () => {
+  const unverified: InsarModeQualityVerdict = {
+    ...RISK_VERDICT,
+    status: "RISK",
+    reasons: [
+      {
+        code: "SIGNAL_RETENTION_UNVERIFIED",
+        severity: "RISK",
+        message: "No external ROI mask provided.",
+      },
+    ],
+    metrics: {
+      ...RISK_VERDICT.metrics,
+      valid_pixels: { no: 1000, corrected: 960, retention_ratio: 0.96 },
+      stable_rms: {
+        ...RISK_VERDICT.metrics.stable_rms!,
+        median_ratio: 0.98,
+        p95_ratio: 1.02,
+      },
+    },
+  };
+  const view = render(
+    React.createElement(InsarModeQualityCard, { verdict: unverified, variant: "flat" }),
+  );
+  try {
+    const badge = view.getByTestId("insar-mode-quality-badge");
+    assert.ok(badge.textContent?.includes("已通过 · 未提供外部ROI校验"));
+    assert.equal(badge.querySelectorAll("svg").length, 1);
+    const transitionEl = Array.from(view.getByTestId("insar-mode-quality-card").querySelectorAll("span"))
+      .find((el) => el.textContent === "no → height_correlation");
+    assert.ok(transitionEl);
+    assert.equal(transitionEl.previousElementSibling, badge);
+  } finally {
+    view.unmount();
+  }
+});
