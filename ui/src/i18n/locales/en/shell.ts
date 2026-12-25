@@ -796,7 +796,7 @@ export const shell: Messages["shell"] = {
   },
   guidedTour: {
     promptTitle: "Quick tour of EOStage",
-    promptSubtitle: "7 steps covering AI search, the Map Workbench panel, the multi-source catalog, Downloads, and Model & Data accounts.",
+    promptSubtitle: "7 steps covering AI search, the Map Workbench panel, the multi-source catalog, Download Center, and Model & Data accounts.",
     promptStart: "Start tour",
     promptDismiss: "Not now",
     dialogLabel: "EOStage Guided Tour",
@@ -842,7 +842,7 @@ export const shell: Messages["shell"] = {
         chip3: "{gee} GEE collections",
       },
       downloadCenter: {
-        badge: "Downloads",
+        badge: "Download Center",
         title: "Isolated queues, resume control & QGIS output",
         body: "Each batch runs in its own isolated queue with pause, resume, and retry support, writing clean GeoJSON manifests ready to drop into QGIS.",
         chip1: "Isolated queues",

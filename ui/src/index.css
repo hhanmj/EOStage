@@ -1245,13 +1245,13 @@ select optgroup {
   border: 1px solid transparent;
 }
 
-.eo-segmented-pill:hover:not([data-active="true"]):not(:disabled) {
+.eo-segmented-pill:hover:not(.eo-segmented-pill-active):not([data-active="true"]):not(:disabled) {
   color: var(--sp-text);
   background: rgba(0, 0, 0, 0.04);
 }
 
-.dark .eo-segmented-pill:hover:not([data-active="true"]):not(:disabled),
-[data-theme="dark"] .eo-segmented-pill:hover:not([data-active="true"]):not(:disabled) {
+.dark .eo-segmented-pill:hover:not(.eo-segmented-pill-active):not([data-active="true"]):not(:disabled),
+[data-theme="dark"] .eo-segmented-pill:hover:not(.eo-segmented-pill-active):not([data-active="true"]):not(:disabled) {
   color: var(--sp-text);
   background: rgba(255, 255, 255, 0.05);
 }

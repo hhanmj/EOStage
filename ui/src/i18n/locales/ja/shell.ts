@@ -796,7 +796,7 @@ export const shell: Messages["shell"] = {
   },
   guidedTour: {
     promptTitle: "EOStage クイックガイド",
-    promptSubtitle: "AI 検索、マップ検索欄、マルチソース一覧、ダウンロード、モデル・データ認証を 7 ステップで紹介。",
+    promptSubtitle: "AI 検索、マップ検索欄、マルチソース一覧、ダウンロードセンター、モデル・データ認証を 7 ステップで紹介。",
     promptStart: "ガイドを開始",
     promptDismiss: "あとで",
     dialogLabel: "EOStage ガイドツアー",
@@ -842,7 +842,7 @@ export const shell: Messages["shell"] = {
         chip3: "{gee} 件の GEE テーマ",
       },
       downloadCenter: {
-        badge: "ダウンロード管理",
+        badge: "ダウンロードセンター",
         title: "独立キュー・一時停止・QGIS 出力に対応",
         body: "バッチごとに独立したキューで一時停止や再開が可能。保存先には QGIS でそのまま開ける GeoJSON 目録を自動出力します。",
         chip1: "独立タスクキュー",

@@ -128,6 +128,7 @@ export function DownloadFilterBar({
                 key={opt.key}
                 type="button"
                 data-testid={`download-status-filter-${opt.key}`}
+                data-active={isSelected ? "true" : "false"}
                 aria-pressed={isSelected}
                 onClick={() => onSelectStatus(opt.key)}
                 className={cn(
@@ -156,6 +157,8 @@ export function DownloadFilterBar({
         >
           <button
             type="button"
+            data-active={selectedType === "all" ? "true" : "false"}
+            aria-pressed={selectedType === "all"}
             onClick={() => onSelectType("all")}
             className={cn(
               "eo-segmented-pill",
@@ -177,6 +180,8 @@ export function DownloadFilterBar({
               <button
                 key={typeKey}
                 type="button"
+                data-active={isSelected ? "true" : "false"}
+                aria-pressed={isSelected}
                 onClick={() => onSelectType(typeKey)}
                 className={cn(
                   "eo-segmented-pill",

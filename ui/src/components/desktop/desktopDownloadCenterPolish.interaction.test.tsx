@@ -211,4 +211,197 @@ test("Cross-app naming unification: zero drift across zh-CN, en, and ja i18n str
   const css = fs.readFileSync(path.resolve(import.meta.dirname, "../../index.css"), "utf-8");
   assert.match(css, /\.dark \.eo-segmented-track[\s\S]*?background:\s*#181818;/);
   assert.match(css, /\.dark \.eo-segmented-pill-active[\s\S]*?background:\s*#2c2c2c;[\s\S]*?border-color:\s*rgba\(255,\s*255,\s*255,\s*0\.12\);/);
+
+  // Guided Tour Step 5 naming parity across zh-CN / en / ja (P2-2)
+  assert.equal(zhCN.shell.guidedTour.steps.downloadCenter.badge, "下载中心");
+  assert.equal(en.shell.guidedTour.steps.downloadCenter.badge, "Download Center");
+  assert.equal(en.shell.guidedTour.promptSubtitle.includes("Download Center"), true);
+  assert.equal(en.shell.guidedTour.promptSubtitle.includes(", Downloads,"), false);
+  assert.equal(ja.shell.guidedTour.steps.downloadCenter.badge, "ダウンロードセンター");
+  assert.equal(ja.shell.guidedTour.promptSubtitle.includes("ダウンロードセンター"), true);
+
+  // Hover CSS rule excludes active pill class so hovering active pill preserves active surface (P2-1)
+  assert.match(
+    css,
+    /\.eo-segmented-pill:hover:not\(\.eo-segmented-pill-active\):not\(\[data-active="true"\]\):not\(:disabled\)/
+  );
+  assert.match(
+    css,
+    /\.dark \.eo-segmented-pill:hover:not\(\.eo-segmented-pill-active\):not\(\[data-active="true"\]\):not\(:disabled\)/
+  );
+});
+
+test("P1-1: collapsing from >=2 sources to 1 source auto-resets typeFilter, eliminates ghost 全部 0 counts, and keeps clear-filters reachable", () => {
+  const s1Active = makeTask({
+    task_id: "s1-active",
+    name: "Sentinel-1 Active Batch",
+    dataset: "Sentinel-1 SLC",
+    status: "running",
+  });
+  const demCompleted = makeTask({
+    task_id: "dem-done",
+    name: "Copernicus DEM Completed",
+    category: "dem_convert",
+    dataset: "Copernicus DEM",
+    provider: "OpenTopography",
+    status: "completed",
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadCenterPage tasks={[s1Active, demCompleted]} />
+    </I18nProvider>
+  );
+
+  // Select dataset filter "DEM" and status filter "已完成"
+  const datasetBar = view.getByTestId("download-dataset-filter-bar");
+  assert.ok(datasetBar);
+  fireEvent.click(view.getByRole("button", { name: /^DEM/ }));
+  fireEvent.click(view.getByTestId("download-status-filter-completed"));
+  assert.ok(view.getByText("Copernicus DEM Completed"));
+
+  // Simulate clearing history -> only 1 source (Sentinel-1 running) remains
+  view.rerender(
+    <I18nProvider>
+      <DownloadCenterPage tasks={[s1Active]} />
+    </I18nProvider>
+  );
+
+  // Dataset bar hides, typeFilter auto-resets to "all", status counts reflect remaining task (全部 1, 进行中 1)
+  assert.equal(view.queryByTestId("download-dataset-filter-bar"), null);
+  const allStatusPill = view.getByTestId("download-status-filter-all");
+  const activeStatusPill = view.getByTestId("download-status-filter-active");
+  assert.match(allStatusPill.textContent ?? "", /全部\s*1/);
+  assert.match(activeStatusPill.textContent ?? "", /进行中\s*1/);
+
+  // Because statusFilter is still "completed" while only a running task exists, filtered-empty MUST expose 清除筛选
+  const clearBtn = view.getByRole("button", { name: "清除筛选" });
+  assert.ok(clearBtn);
+  fireEvent.click(clearBtn);
+
+  // After resetting filters, remaining Sentinel-1 task is visible
+  assert.ok(view.getByText("Sentinel-1 Active Batch"));
+  assert.equal(view.getByTestId("download-status-filter-all").getAttribute("data-active"), "true");
+});
+
+test("P1-1: collapsing to 1 source while statusFilter is all immediately shows remaining task without ghost 全部 0", () => {
+  const s1Active = makeTask({
+    task_id: "s1-active-2",
+    name: "Sentinel-1 Remaining Task",
+    dataset: "Sentinel-1 SLC",
+    status: "running",
+  });
+  const nisarCompleted = makeTask({
+    task_id: "nisar-done-2",
+    name: "NISAR History Task",
+    dataset: "NISAR L",
+    status: "completed",
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadCenterPage tasks={[s1Active, nisarCompleted]} />
+    </I18nProvider>
+  );
+
+  fireEvent.click(view.getByRole("button", { name: /^NISAR/ }));
+  assert.equal(view.queryByText("Sentinel-1 Remaining Task"), null);
+  assert.ok(document.getElementById("task-card-nisar-done-2"));
+
+  // History cleared -> only Sentinel-1 remains
+  view.rerender(
+    <I18nProvider>
+      <DownloadCenterPage tasks={[s1Active]} />
+    </I18nProvider>
+  );
+
+  assert.equal(view.queryByTestId("download-dataset-filter-bar"), null);
+  assert.match(view.getByTestId("download-status-filter-all").textContent ?? "", /全部\s*1/);
+  assert.ok(view.getByText("Sentinel-1 Remaining Task"));
+});
+
+test("P1-1: transitioning through total === 0 resets stale statusFilter and typeFilter before new tasks arrive", () => {
+  const s1Active = makeTask({
+    task_id: "s1-1",
+    name: "Sentinel-1 Task 1",
+    dataset: "Sentinel-1 SLC",
+    status: "running",
+  });
+  const nisarDone = makeTask({
+    task_id: "nisar-1",
+    name: "NISAR Completed Task",
+    dataset: "NISAR L",
+    status: "completed",
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadCenterPage tasks={[s1Active, nisarDone]} />
+    </I18nProvider>
+  );
+
+  fireEvent.click(view.getByRole("button", { name: /^NISAR/ }));
+  fireEvent.click(view.getByTestId("download-status-filter-completed"));
+  assert.equal(view.getByTestId("download-status-filter-completed").getAttribute("data-active"), "true");
+
+  // Drop to total === 0 -> unified empty state renders and filters reset
+  view.rerender(
+    <I18nProvider>
+      <DownloadCenterPage tasks={[]} />
+    </I18nProvider>
+  );
+  assert.ok(view.getByTestId("download-center-empty-state"));
+
+  // New running task arrives -> must be immediately visible with statusFilter === "all"
+  const freshTask = makeTask({
+    task_id: "s1-fresh",
+    name: "Fresh Sentinel-1 Task",
+    dataset: "Sentinel-1 SLC",
+    status: "running",
+  });
+  view.rerender(
+    <I18nProvider>
+      <DownloadCenterPage tasks={[freshTask]} />
+    </I18nProvider>
+  );
+
+  assert.equal(view.getByTestId("download-status-filter-all").getAttribute("data-active"), "true");
+  assert.ok(view.getByText("Fresh Sentinel-1 Task"));
+});
+
+test("P2-1: segmented filter pills expose data-active and aria-pressed on status and dataset buttons", () => {
+  const multiSourceTasks: ApplicationTask[] = [
+    makeTask({ task_id: "s1-1", dataset: "Sentinel-1 SLC", status: "running" }),
+    makeTask({ task_id: "nisar-1", dataset: "NISAR L", status: "completed" }),
+  ];
+
+  const view = render(
+    <I18nProvider>
+      <DownloadFilterBar
+        tasks={multiSourceTasks}
+        selectedType="NISAR"
+        onSelectType={() => {}}
+        selectedStatus="active"
+        onSelectStatus={() => {}}
+      />
+    </I18nProvider>
+  );
+
+  const activeStatus = view.getByTestId("download-status-filter-active");
+  const allStatus = view.getByTestId("download-status-filter-all");
+  assert.equal(activeStatus.getAttribute("data-active"), "true");
+  assert.equal(activeStatus.getAttribute("aria-pressed"), "true");
+  assert.equal(allStatus.getAttribute("data-active"), "false");
+  assert.equal(allStatus.getAttribute("aria-pressed"), "false");
+
+  const datasetBar = view.getByTestId("download-dataset-filter-bar");
+  const datasetButtons = Array.from(datasetBar.querySelectorAll("button"));
+  const allTypeBtn = datasetButtons.find((btn) => (btn.textContent ?? "").includes("全部"));
+  const nisarBtn = datasetButtons.find((btn) => (btn.textContent ?? "").includes("NISAR"));
+  assert.ok(allTypeBtn);
+  assert.ok(nisarBtn);
+  assert.equal(allTypeBtn.getAttribute("data-active"), "false");
+  assert.equal(allTypeBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(nisarBtn.getAttribute("data-active"), "true");
+  assert.equal(nisarBtn.getAttribute("aria-pressed"), "true");
 });

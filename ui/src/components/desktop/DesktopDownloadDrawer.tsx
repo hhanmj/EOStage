@@ -587,6 +587,27 @@ export function DesktopDownloadDrawer({
 
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<DownloadStatusFilter>("all");
+
+  const availableTypeKeys = useMemo(
+    () => new Set(groupedAllTasks.map((entry) => taskDataTypeKey(entry.task))),
+    [groupedAllTasks]
+  );
+  const effectiveTypeFilter =
+    typeFilter !== "all" && availableTypeKeys.size >= 2 && availableTypeKeys.has(typeFilter)
+      ? typeFilter
+      : "all";
+
+  useEffect(() => {
+    if (typeFilter !== effectiveTypeFilter) {
+      setTypeFilter(effectiveTypeFilter);
+    }
+  }, [typeFilter, effectiveTypeFilter]);
+
+  useEffect(() => {
+    if (groupedAllTasks.length === 0 && statusFilter !== "all") {
+      setStatusFilter("all");
+    }
+  }, [groupedAllTasks.length, statusFilter]);
   const [prioritizedTaskIds, setPrioritizedTaskIds] = useState<string[]>(() => {
     if (typeof window === "undefined") return [];
     try {
@@ -733,7 +754,7 @@ export function DesktopDownloadDrawer({
     (source: OrbitTaskGroup[], applyPinSort: boolean) => {
       const grouped = source.filter(
         (group) =>
-          (typeFilter === "all" || taskDataTypeKey(group.task) === typeFilter) &&
+          (effectiveTypeFilter === "all" || taskDataTypeKey(group.task) === effectiveTypeFilter) &&
           taskMatchesStatusFilter(effectiveGroupStatus(group), statusFilter)
       );
       const byTaskId = new Map(grouped.map((group) => [group.task.task_id, group]));
@@ -745,7 +766,7 @@ export function DesktopDownloadDrawer({
         .map((task) => byTaskId.get(task.task_id))
         .filter((group): group is NonNullable<typeof group> => Boolean(group));
     },
-    [typeFilter, statusFilter, prioritizedTaskIds]
+    [effectiveTypeFilter, statusFilter, prioritizedTaskIds]
   );
 
   const queueRows = useMemo(
@@ -1083,6 +1104,11 @@ export function DesktopDownloadDrawer({
 
   const isEmptyCenter =
     !selectedTaskDetail && groupedAllTasks.length === 0 && pendingPreparations.length === 0;
+  const isFilteredEmptyAll =
+    groupedAllTasks.length > 0 &&
+    queueRows.length === 0 &&
+    historyRows.length === 0 &&
+    (effectiveTypeFilter !== "all" || statusFilter !== "all");
 
   const panelBody = (
     <div
@@ -1173,7 +1199,7 @@ export function DesktopDownloadDrawer({
             <div className="w-full space-y-2">
               <DownloadFilterBar
                 tasks={allTasks}
-                selectedType={typeFilter}
+                selectedType={effectiveTypeFilter}
                 onSelectType={setTypeFilter}
                 selectedStatus={statusFilter}
                 onSelectStatus={setStatusFilter}
@@ -1257,7 +1283,7 @@ export function DesktopDownloadDrawer({
                 </div>
 
                 {queueRows.length === 0 && pendingPreparations.length === 0 ? (
-                  queue.length > 0 && (typeFilter !== "all" || statusFilter !== "all") ? (
+                  (queue.length > 0 || isFilteredEmptyAll) && (effectiveTypeFilter !== "all" || statusFilter !== "all") ? (
                     <EmptyState
                       kind="no-results"
                       size="card"
@@ -1464,7 +1490,7 @@ export function DesktopDownloadDrawer({
                 </div>
 
                 {historyRows.length === 0 ? (
-                  history.length > 0 && (typeFilter !== "all" || statusFilter !== "all") ? (
+                  (history.length > 0 || isFilteredEmptyAll) && (effectiveTypeFilter !== "all" || statusFilter !== "all") ? (
                     <EmptyState
                       kind="no-results"
                       size="card"
