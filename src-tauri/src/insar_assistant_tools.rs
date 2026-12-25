@@ -2082,67 +2082,17 @@ fn exec_run_local_sbas_and_mintpy(
         },
     };
     match run_pipeline(&runtime.mintpy_runtime, data_dir, &mintpy_req) {
-        Ok(mintpy_status) => {
-            // [R4-2] Record the assistant's MintPy run in manifest.runs (matching GUI)
-            // so downstream inspection and push-to-map stay synchronized.
-            let run_entry = InsarProjectRunEntry {
-                run_id: mintpy_status.run_id.clone(),
-                recipe_id: InsarSopRecipeId::Sop02LocalSbas,
-                l2_engine: InsarL2EngineKind::RustLocal,
-                created_at: mintpy_status.updated_at.clone(),
-                finished_at: Some(mintpy_status.updated_at.clone()),
-                final_state: mintpy_status.state.clone(),
-                workspace_dir: Some(mintpy_status.workspace_dir.clone()),
-                mintpy_dir: Some(mintpy_status.mintpy_dir.clone()),
-                snapshot_dir: None,
-                param_overrides_snapshot: BTreeMap::new(),
-                metrics: InsarRunMetricsSnapshot {
-                    pair_count: Some(report.pair_count),
-                    epoch_count: None,
-                    ..InsarRunMetricsSnapshot::default()
-                },
-                mode_quality_status: mintpy_status
-                    .mode_quality
-                    .as_ref()
-                    .map(|q| q.status.clone()),
-                mode_quality_verdict_id: mintpy_status
-                    .mode_quality
-                    .as_ref()
-                    .map(|q| q.verdict_id.clone()),
-                preview_png_path: None,
-                preview_png_data_url: None,
-                map_overlay_png_path: None,
-                map_overlay_bounds_latlon: None,
-                timeseries_base_sha256: mintpy_status.timeseries_base_sha256.clone(),
-            };
-            let _ = record_project_run(
-                &runtime.project_state,
-                data_dir,
-                &InsarProjectRecordRunRequest {
-                    project_id: Some(project_id.clone()),
-                    root_dir: None,
-                    run: run_entry,
-                },
-            );
-            runtime.emit_project_updated(
-                &project_id,
-                "local_sbas_mintpy_done",
-                Some(&mintpy_status.run_id),
-            );
-            json!({
-                "ok": true,
-                "tool_id": tool_id,
-                "project_id": project_id,
-                "run_id": mintpy_status.run_id,
-                "run_mintpy_requested": true,
-                "mintpy_executed": true,
-                "mintpy_status": mintpy_status,
-                "pair_count": report.pair_count,
-                "completed_pairs": report.completed_pairs,
-                "resumed_pairs": report.resumed_pairs,
-                "warnings": report.warnings,
-            })
-        }
+        Ok(mintpy_status) => persist_mintpy_run_result(
+            runtime,
+            data_dir,
+            tool_id,
+            &project_id,
+            report.pair_count,
+            report.completed_pairs,
+            report.resumed_pairs,
+            &report.warnings,
+            mintpy_status,
+        ),
         Err(err) => sanitize(
             &json!({
                 "ok": false,
@@ -2162,6 +2112,102 @@ fn exec_run_local_sbas_and_mintpy(
             MAX_SANITIZED_OUTPUT_BYTES,
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_mintpy_run_result(
+    runtime: &InsarAssistantRuntime,
+    data_dir: &Path,
+    tool_id: &str,
+    project_id: &str,
+    pair_count: usize,
+    completed_pairs: usize,
+    resumed_pairs: usize,
+    warnings: &[String],
+    mintpy_status: crate::insar_mintpy::InsarPipelineRunStatus,
+) -> Value {
+    // [R4-2 / R5-2] Record the assistant's MintPy run in manifest.runs (matching GUI)
+    // and propagate any persistence failure honestly instead of claiming ok: true.
+    let run_entry = InsarProjectRunEntry {
+        run_id: mintpy_status.run_id.clone(),
+        recipe_id: InsarSopRecipeId::Sop02LocalSbas,
+        l2_engine: InsarL2EngineKind::RustLocal,
+        created_at: mintpy_status.updated_at.clone(),
+        finished_at: Some(mintpy_status.updated_at.clone()),
+        final_state: mintpy_status.state.clone(),
+        workspace_dir: Some(mintpy_status.workspace_dir.clone()),
+        mintpy_dir: Some(mintpy_status.mintpy_dir.clone()),
+        snapshot_dir: None,
+        param_overrides_snapshot: BTreeMap::new(),
+        metrics: InsarRunMetricsSnapshot {
+            pair_count: Some(pair_count),
+            epoch_count: None,
+            ..InsarRunMetricsSnapshot::default()
+        },
+        mode_quality_status: mintpy_status
+            .mode_quality
+            .as_ref()
+            .map(|q| q.status.clone()),
+        mode_quality_verdict_id: mintpy_status
+            .mode_quality
+            .as_ref()
+            .map(|q| q.verdict_id.clone()),
+        preview_png_path: None,
+        preview_png_data_url: None,
+        map_overlay_png_path: None,
+        map_overlay_bounds_latlon: None,
+        timeseries_base_sha256: mintpy_status.timeseries_base_sha256.clone(),
+    };
+    if let Err(err) = record_project_run(
+        &runtime.project_state,
+        data_dir,
+        &InsarProjectRecordRunRequest {
+            project_id: Some(project_id.to_owned()),
+            root_dir: None,
+            run: run_entry,
+        },
+    ) {
+        return sanitize(
+            &json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "project_id": project_id,
+                "run_id": mintpy_status.run_id,
+                "code": "INSAR_PROJECT_PERSIST_FAILED",
+                "error": format!(
+                    "INSAR_PROJECT_PERSIST_FAILED: MintPy inversion completed on disk but failed to record run in project manifest: {}",
+                    err.context.unwrap_or(err.message_key)
+                ),
+                "sbas_completed": true,
+                "run_mintpy_requested": true,
+                "mintpy_executed": true,
+                "mintpy_status": "completed_unpersisted",
+                "pair_count": pair_count,
+                "completed_pairs": completed_pairs,
+                "resumed_pairs": resumed_pairs,
+                "warnings": warnings,
+            }),
+            MAX_SANITIZED_OUTPUT_BYTES,
+        );
+    }
+    runtime.emit_project_updated(
+        project_id,
+        "local_sbas_mintpy_done",
+        Some(&mintpy_status.run_id),
+    );
+    json!({
+        "ok": true,
+        "tool_id": tool_id,
+        "project_id": project_id,
+        "run_id": mintpy_status.run_id,
+        "run_mintpy_requested": true,
+        "mintpy_executed": true,
+        "mintpy_status": mintpy_status,
+        "pair_count": pair_count,
+        "completed_pairs": completed_pairs,
+        "resumed_pairs": resumed_pairs,
+        "warnings": warnings,
+    })
 }
 
 fn verify_overlay_artifact_exists(
@@ -2416,9 +2462,11 @@ fn is_quote_boundary_after(next: Option<char>) -> bool {
 }
 
 fn redact_quoted_local_spans(text: &str) -> String {
-    // [R3-5 / R4-3] Replace complete single-quoted '...' and double-quoted "..." spans
-    // containing local path prefixes BEFORE whitespace splitting so paths with spaces
-    // AND legal interior apostrophes (e.g. 'D:/Bob's Data/scene.tif') redact completely.
+    // [R3-5 / R4-3 / R5-3] Replace complete single-quoted '...' and double-quoted "..."
+    // spans containing local path prefixes BEFORE whitespace splitting. If a candidate
+    // closing quote is followed on the same line by another matching quote whose span
+    // still contains path separators ('/' or '\\'), extend conservatively to the later
+    // quote so paths like 'D:/James' Data/scene.tif' never leak trailing segments.
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -2427,11 +2475,24 @@ fn redact_quoted_local_spans(text: &str) -> String {
         if ch == '\'' || ch == '"' {
             let mut j = i + 1;
             let mut matched_end: Option<usize> = None;
-            while j < chars.len() {
+            while j < chars.len() && chars[j] != '\n' {
                 if chars[j] == ch && is_quote_boundary_after(chars.get(j + 1).copied()) {
                     let inner: String = chars[i + 1..j].iter().collect();
                     if token_contains_local_path_or_secret(&inner).1 {
-                        matched_end = Some(j);
+                        let mut best = j;
+                        let mut scan = j + 1;
+                        while scan < chars.len() && chars[scan] != '\n' {
+                            if chars[scan] == ch {
+                                let tail: String = chars[best + 1..scan].iter().collect();
+                                if tail.contains('/') || tail.contains('\\') {
+                                    best = scan;
+                                } else {
+                                    break;
+                                }
+                            }
+                            scan += 1;
+                        }
+                        matched_end = Some(best);
                         break;
                     }
                 }
@@ -2868,15 +2929,73 @@ mod tests {
         assert!(!spaced_s.contains("scene.tif"));
         assert!(!spaced_s.contains("a.tif"));
 
-        // [R4-3] Paths with embedded apostrophes inside single quotes must redact completely.
+        // [R4-3 / R5-3] Paths with embedded apostrophes (mid-word AND before space)
+        // inside single quotes must redact completely.
         let apos = sanitize(
-            &json!({ "err": "Failed opening 'D:/Bob's Data/scene.tif': missing" }),
+            &json!({
+                "bob": "Failed opening 'D:/Bob's Data/scene.tif': missing",
+                "james": "Failed opening 'D:/James' Data/scene.tif': missing"
+            }),
             MAX_SANITIZED_OUTPUT_BYTES,
         );
         let apos_s = serde_json::to_string(&apos).unwrap();
         assert!(!apos_s.contains("Bob"));
+        assert!(!apos_s.contains("James"));
         assert!(!apos_s.contains("Data"));
         assert!(!apos_s.contains("scene.tif"));
+    }
+
+    #[test]
+    fn persist_mintpy_run_result_propagates_manifest_write_failure_honestly() {
+        let base = temp_dir("r52_persist_fail");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let emitted_c = Arc::clone(&emitted);
+        let rt = InsarAssistantRuntime::default().with_emitter(Arc::new(move |evt, _| {
+            if let Ok(mut g) = emitted_c.lock() {
+                g.push(evt.to_owned());
+            }
+        }));
+        let status = crate::insar_mintpy::InsarPipelineRunStatus {
+            run_id: "run-unpersisted".to_owned(),
+            workspace_dir: base.join("ws").to_string_lossy().into_owned(),
+            mintpy_dir: base.join("ws/mintpy").to_string_lossy().into_owned(),
+            state: "completed".to_owned(),
+            current_step: None,
+            stages: Vec::new(),
+            cfg_path: String::new(),
+            timeseries_base_path: None,
+            timeseries_base_sha256: None,
+            peak_memory_bytes: None,
+            mode_quality: None,
+            custom_cfg_hash: None,
+            custom_cfg_tropo: None,
+            updated_at: "2026-12-25T00:00:00Z".to_owned(),
+            error: None,
+            logs_tail: Vec::new(),
+        };
+        let res = persist_mintpy_run_result(
+            &rt,
+            &data_dir,
+            "insar_run_local_sbas_and_mintpy",
+            "nonexistent-project-id",
+            1,
+            1,
+            0,
+            &[],
+            status,
+        );
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["code"], "INSAR_PROJECT_PERSIST_FAILED");
+        assert_eq!(res["mintpy_executed"], true);
+        assert_eq!(res["mintpy_status"], "completed_unpersisted");
+        assert!(res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MintPy inversion completed on disk"));
+        assert!(emitted.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

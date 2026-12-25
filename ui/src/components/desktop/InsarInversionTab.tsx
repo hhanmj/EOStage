@@ -1528,13 +1528,14 @@ export function InsarInversionTab({
         if (!onPushToMap) return;
         const trimmed = targetWs?.trim() || "";
         if (!trimmed) return;
-        // [R4-1] Always await fresh disk/IPC overview query before pushing so a
-        // newly completed MintPy run B never closes over stale run A overviewData.
+        // [R4-1 / R5-1] Bump hydrateGenRef and guard every await + final push so
+        // switching projects/workspaces or unmounting mid-flight cancels stale run A.
+        const gen = ++hydrateGenRef.current;
         let freshOverview: MintpyOverviewData | null = null;
-        let freshStatus: InsarPipelineRunStatus | null = pipelineStatus;
+        let freshStatus: InsarPipelineRunStatus | null = null;
         try {
           const snap = await insarMintpyGetRunStatus(trimmed);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || hydrateGenRef.current !== gen) return;
           freshStatus = snap;
           setPipelineStatus(snap);
           if (snap.state === "completed") {
@@ -1542,19 +1543,18 @@ export function InsarInversionTab({
               workspace_dir: trimmed,
               conda_env_path: effectiveCondaPrefix,
             })) as MintpyOverviewData;
-            if (mountedRef.current) {
-              setOverviewData(freshOverview);
-              setPipelineStatus((prev) =>
-                prev
-                  ? { ...prev, mode_quality: freshOverview?.mode_quality ?? prev.mode_quality ?? null }
-                  : prev,
-              );
-            }
+            if (!mountedRef.current || hydrateGenRef.current !== gen) return;
+            setOverviewData(freshOverview);
+            setPipelineStatus((prev) =>
+              prev
+                ? { ...prev, mode_quality: freshOverview?.mode_quality ?? prev.mode_quality ?? null }
+                : prev,
+            );
           }
         } catch {
           return;
         }
-        if (!freshOverview) return;
+        if (!freshOverview || !mountedRef.current || hydrateGenRef.current !== gen) return;
         const rawStackName = activeStack?.name?.trim() || null;
         const cleanTitle =
           preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
@@ -1572,7 +1572,7 @@ export function InsarInversionTab({
           troposphere: tropoMethod,
           topographicResidual: corrTopoRes,
         });
-        if (overlay) {
+        if (overlay && mountedRef.current && hydrateGenRef.current === gen) {
           onPushToMap(overlay);
         }
       },

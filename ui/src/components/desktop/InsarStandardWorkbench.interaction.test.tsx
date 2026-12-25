@@ -22,6 +22,10 @@ import {
 } from "@/shell/api/insarProject";
 import { InsarProcessingPage } from "./InsarProcessingPage";
 import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
+import {
+  InsarInversionTab,
+  type InsarInversionWorkbenchController,
+} from "./InsarInversionTab";
 
 const BUILTIN_RECIPES: InsarSopRecipe[] = [
   {
@@ -3761,4 +3765,104 @@ test("R4-1: appended run B triggers fresh MintPy hydration and awaited push-to-m
     assert.deepEqual(pushedWs, ["/tmp/proj_r41/ws_b"]);
   });
   view.unmount();
+});
+
+test("R5-1: hydrateAndPushOverviewToMap cancels stale push on workspace switch or unmount mid-flight", async () => {
+  type Deferred<T> = {
+    promise: Promise<T>;
+    resolve: (v: T) => void;
+    reject: (e: unknown) => void;
+  };
+  const makeDeferred = <T,>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const makeStatus = (ws: string, runId: string) => ({
+    run_id: runId,
+    workspace_dir: ws,
+    mintpy_dir: `${ws}/mintpy`,
+    state: "completed",
+    current_step: null,
+    stages: [],
+    cfg_path: `${ws}/mintpy/smallbaselineApp.cfg`,
+    updated_at: "2026-12-25T00:00:00Z",
+    logs_tail: [],
+  });
+  const fakePng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  const makeOverview = (p98: number) => ({
+    status: "ok",
+    shape: [10, 10],
+    stats: {
+      min_mm_yr: -p98,
+      max_mm_yr: p98,
+      mean_mm_yr: 0,
+      p98_abs_mm_yr: p98,
+      valid_sampled_pixels: 100,
+    },
+    map_overlay_png_data_url: fakePng,
+    map_overlay_bounds_latlon: [28.0, 87.0, 28.5, 87.5],
+    provenance: { timeseries_base_sha256: "abc123" },
+  });
+
+  const pendingStatus = new Map<string, Deferred<ReturnType<typeof makeStatus>>>();
+  const pushedOverlays: Array<{ workspaceDir: string; p98: number }> = [];
+  const ctrlRef: React.MutableRefObject<InsarInversionWorkbenchController | null> = {
+    current: null,
+  };
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async (ws) => {
+      const d = makeDeferred<ReturnType<typeof makeStatus>>();
+      pendingStatus.set(ws, d);
+      return d.promise as never;
+    },
+    queryResult: async (req) => makeOverview(req.workspace_dir.endsWith("ws_b") ? 42 : 11),
+  });
+
+  const view = render(
+    React.createElement(InsarInversionTab, {
+      active: true,
+      jobs: [],
+      selectedBatchName: null,
+      onSelectBatchName: () => undefined,
+      controlledByParent: true,
+      workbenchControllerRef: ctrlRef,
+      onPushToMap: (layer) => {
+        pushedOverlays.push({ workspaceDir: layer.workspaceDir, p98: layer.p98AbsMmYr });
+      },
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(ctrlRef.current);
+  });
+
+  // (a) Start ws_a, then start ws_b mid-flight; resolve ws_a first -> MUST be ignored!
+  const pA = ctrlRef.current!.hydrateAndPushOverviewToMap("/tmp/ws_a", "Run A");
+  await waitFor(() => assert.ok(pendingStatus.has("/tmp/ws_a")));
+  const pB = ctrlRef.current!.hydrateAndPushOverviewToMap("/tmp/ws_b", "Run B");
+  await waitFor(() => assert.ok(pendingStatus.has("/tmp/ws_b")));
+
+  pendingStatus.get("/tmp/ws_a")!.resolve(makeStatus("/tmp/ws_a", "run-a"));
+  await pA;
+  assert.equal(pushedOverlays.length, 0);
+
+  pendingStatus.get("/tmp/ws_b")!.resolve(makeStatus("/tmp/ws_b", "run-b"));
+  await pB;
+  assert.deepEqual(pushedOverlays, [{ workspaceDir: "/tmp/ws_b", p98: 42 }]);
+
+  // (b) Start ws_c, unmount mid-flight, resolve ws_c -> MUST NOT fire onPushToMap!
+  const pC = ctrlRef.current!.hydrateAndPushOverviewToMap("/tmp/ws_c", "Run C");
+  await waitFor(() => assert.ok(pendingStatus.has("/tmp/ws_c")));
+  view.unmount();
+  pendingStatus.get("/tmp/ws_c")!.resolve(makeStatus("/tmp/ws_c", "run-c"));
+  await pC;
+  assert.equal(pushedOverlays.length, 1);
 });
