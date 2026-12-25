@@ -548,7 +548,7 @@ fn perf_w1a_pragmas_and_summary_invalidation_triggers() {
         .expect("check trigger");
     assert!(
         trigger_exists,
-        "task_snapshots_invalidate_telemetry trigger must exist in schema v46"
+        "task_snapshots_invalidate_telemetry trigger must exist in schema v46+"
     );
     drop(conn);
 }

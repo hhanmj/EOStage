@@ -3,13 +3,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use reqwest::Url;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::{StatusCode, Url};
 
 use crate::file_core::{SegmentProgressEntry, SegmentedProgressMeta};
+use crate::redirect_policy::dns_domain_matches;
 
 const MAX_DYNAMIC_SEGMENTS: usize = 128;
 const MAX_TRACKED_HOSTS: usize = 512;
@@ -303,12 +305,358 @@ pub fn canonical_host_key(url: &Url) -> Option<String> {
     }
 }
 
-fn step_down_segment_cap(current: u8) -> u8 {
-    match current {
-        0..=2 => 1,
-        3..=4 => 2,
-        _ => 4,
+/// Upstream domain profile defining SSOT concurrency guardrails and 429 cooldown policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DomainProfile {
+    AsfEarthdata,
+    AwsOpenData,
+    MpcAzureBlob,
+    UsgsM2mEros,
+    CdseCopernicus,
+    IsroBhoonidhi,
+    CometLicsar,
+    FabdemPublic,
+    Gem15Gcs,
+    OpenTopography,
+    Gacos,
+    OpenMeteoEra5,
+    Generic,
+}
+
+/// Static SSOT concurrency and backoff configuration for an upstream domain profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomainConcurrencyConfig {
+    pub profile: DomainProfile,
+    pub id: &'static str,
+    pub max_segments: u8,
+    pub max_total_conns: u8,
+    pub default_initial_conns: u8,
+    pub min_retry_after: Duration,
+}
+
+impl DomainProfile {
+    /// Returns the SSOT concurrency guardrail config for this upstream domain.
+    pub const fn config(self) -> DomainConcurrencyConfig {
+        match self {
+            Self::AsfEarthdata => DomainConcurrencyConfig {
+                profile: self,
+                id: "asf_earthdata",
+                max_segments: 8,
+                max_total_conns: 16,
+                default_initial_conns: 4,
+                min_retry_after: Duration::from_secs(5),
+            },
+            Self::AwsOpenData => DomainConcurrencyConfig {
+                profile: self,
+                id: "aws_open_data",
+                max_segments: 8,
+                max_total_conns: 24,
+                default_initial_conns: 8,
+                min_retry_after: Duration::from_secs(2),
+            },
+            Self::MpcAzureBlob => DomainConcurrencyConfig {
+                profile: self,
+                id: "mpc_azure_blob",
+                max_segments: 8,
+                max_total_conns: 20,
+                default_initial_conns: 6,
+                min_retry_after: Duration::from_secs(5),
+            },
+            Self::UsgsM2mEros => DomainConcurrencyConfig {
+                profile: self,
+                id: "usgs_m2m_eros",
+                max_segments: 6,
+                max_total_conns: 12,
+                default_initial_conns: 4,
+                min_retry_after: Duration::from_secs(10),
+            },
+            Self::CdseCopernicus => DomainConcurrencyConfig {
+                profile: self,
+                id: "cdse_copernicus",
+                max_segments: 2,
+                max_total_conns: 4,
+                default_initial_conns: 2,
+                min_retry_after: Duration::from_secs(15),
+            },
+            Self::IsroBhoonidhi => DomainConcurrencyConfig {
+                profile: self,
+                id: "isro_bhoonidhi",
+                max_segments: 1,
+                max_total_conns: 2,
+                default_initial_conns: 1,
+                min_retry_after: Duration::from_secs(30),
+            },
+            Self::CometLicsar => DomainConcurrencyConfig {
+                profile: self,
+                id: "comet_licsar",
+                max_segments: 4,
+                max_total_conns: 12,
+                default_initial_conns: 4,
+                min_retry_after: Duration::from_secs(3),
+            },
+            Self::FabdemPublic => DomainConcurrencyConfig {
+                profile: self,
+                id: "fabdem_public",
+                max_segments: 4,
+                max_total_conns: 12,
+                default_initial_conns: 4,
+                min_retry_after: Duration::from_secs(3),
+            },
+            Self::Gem15Gcs => DomainConcurrencyConfig {
+                profile: self,
+                id: "gem15_gcs",
+                max_segments: 4,
+                max_total_conns: 12,
+                default_initial_conns: 4,
+                min_retry_after: Duration::from_secs(3),
+            },
+            Self::OpenTopography => DomainConcurrencyConfig {
+                profile: self,
+                id: "opentopography",
+                max_segments: 2,
+                max_total_conns: 4,
+                default_initial_conns: 2,
+                min_retry_after: Duration::from_secs(5),
+            },
+            Self::Gacos => DomainConcurrencyConfig {
+                profile: self,
+                id: "gacos",
+                max_segments: 2,
+                max_total_conns: 4,
+                default_initial_conns: 2,
+                min_retry_after: Duration::from_secs(5),
+            },
+            Self::OpenMeteoEra5 => DomainConcurrencyConfig {
+                profile: self,
+                id: "open_meteo_era5",
+                max_segments: 2,
+                max_total_conns: 4,
+                default_initial_conns: 2,
+                min_retry_after: Duration::from_secs(5),
+            },
+            Self::Generic => DomainConcurrencyConfig {
+                profile: self,
+                id: "generic",
+                max_segments: 8,
+                max_total_conns: 16,
+                default_initial_conns: 4,
+                min_retry_after: Duration::from_secs(2),
+            },
+        }
     }
+
+    /// Classifies an upstream URL into its SSOT [`DomainProfile`].
+    pub fn classify_url(url: &Url) -> Self {
+        let Some(raw_host) = url.host_str() else {
+            return Self::Generic;
+        };
+        let host = raw_host.trim().to_ascii_lowercase();
+        if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+            return Self::Generic;
+        }
+        if dns_domain_matches(&host, "dataspace.copernicus.eu")
+            || dns_domain_matches(&host, "copernicus.eu")
+        {
+            return Self::CdseCopernicus;
+        }
+        if host.contains("bhoonidhi")
+            || dns_domain_matches(&host, "nrsc.gov.in")
+            || dns_domain_matches(&host, "isro.gov.in")
+        {
+            return Self::IsroBhoonidhi;
+        }
+        if dns_domain_matches(&host, "earthdata.nasa.gov")
+            || dns_domain_matches(&host, "earthdatacloud.nasa.gov")
+            || dns_domain_matches(&host, "eosdis.nasa.gov")
+            || dns_domain_matches(&host, "asf.alaska.edu")
+            || dns_domain_matches(&host, "nasa.gov")
+        {
+            return Self::AsfEarthdata;
+        }
+        if dns_domain_matches(&host, "blob.core.windows.net")
+            || dns_domain_matches(&host, "planetarycomputer.microsoft.com")
+        {
+            return Self::MpcAzureBlob;
+        }
+        if dns_domain_matches(&host, "usgs.gov") {
+            return Self::UsgsM2mEros;
+        }
+        if host.contains("licsar")
+            || dns_domain_matches(&host, "jasmin.ac.uk")
+            || dns_domain_matches(&host, "nerc.ac.uk")
+        {
+            return Self::CometLicsar;
+        }
+        if host.contains("fabdem") || dns_domain_matches(&host, "bris.ac.uk") {
+            return Self::FabdemPublic;
+        }
+        if dns_domain_matches(&host, "storage.googleapis.com") {
+            return Self::Gem15Gcs;
+        }
+        if dns_domain_matches(&host, "opentopography.org") {
+            return Self::OpenTopography;
+        }
+        if dns_domain_matches(&host, "gacos.net") {
+            return Self::Gacos;
+        }
+        if dns_domain_matches(&host, "open-meteo.com") {
+            return Self::OpenMeteoEra5;
+        }
+        if dns_domain_matches(&host, "amazonaws.com") || dns_domain_matches(&host, "cloudfront.net")
+        {
+            return Self::AwsOpenData;
+        }
+        Self::Generic
+    }
+}
+
+/// Parses `Retry-After` (delta-seconds or IMF-fixdate HTTP-date) or `X-RateLimit-Reset`
+/// (relative delta-seconds or Unix epoch seconds), clamped safely to `[0, 120]s`.
+pub fn parse_retry_after_or_reset_headers(
+    headers: &HeaderMap,
+    status: StatusCode,
+    now: SystemTime,
+) -> Option<Duration> {
+    if let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) {
+        if let Some(delta) = parse_retry_after_value(raw, now) {
+            return Some(delta);
+        }
+    }
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        if let Some(raw) = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = raw.trim();
+            if let Ok(val) = trimmed.parse::<u64>() {
+                let now_secs = now
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                // Unix epoch timestamp vs relative seconds (APISIX returns small delta seconds).
+                let secs = if val > 1_000_000_000 {
+                    val.saturating_sub(now_secs)
+                } else {
+                    val.saturating_add(1)
+                };
+                return Some(Duration::from_secs(secs.min(120)));
+            }
+        }
+    }
+    None
+}
+
+fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs.min(120)));
+    }
+    let normalized = crate::hdf5_range_transfer::parse_canonical_http_date(trimmed);
+    let candidate = normalized.as_deref().unwrap_or(trimmed);
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(candidate) {
+        let target_ts = dt.timestamp();
+        let now_ts = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())?;
+        let delta = target_ts.saturating_sub(now_ts).max(0) as u64;
+        return Some(Duration::from_secs(delta.min(120)));
+    }
+    None
+}
+
+/// Computes Full Jitter exponential backoff `random(0..=min(60s, 2s * 2^attempt))`.
+pub fn full_jitter_exponential_backoff(attempt: u32) -> Duration {
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let exp = attempt.min(5);
+    let cap_secs = 2_u64.saturating_mul(1_u64 << exp).min(60);
+    let cap_ms = cap_secs.saturating_mul(1000);
+    let mut x = JITTER_SEQ
+        .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+        .wrapping_add(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0),
+        );
+    // SplitMix64 finalizer for low-cost uniform jitter without extra crates.
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let floor_ms = 100_u64.min(cap_ms);
+    let span = cap_ms.saturating_sub(floor_ms).max(1);
+    Duration::from_millis(floor_ms.saturating_add(x % span))
+}
+
+#[derive(Debug, Clone)]
+struct DomainAimdState {
+    cap: u8,
+    active_conns: u8,
+    last_throttled: Option<Instant>,
+    cooldown_until: Instant,
+    throttle_attempt: u32,
+    clean_completions: u32,
+}
+
+impl DomainAimdState {
+    fn new(config: DomainConcurrencyConfig) -> Self {
+        Self {
+            cap: config
+                .default_initial_conns
+                .clamp(1, config.max_total_conns),
+            active_conns: 0,
+            last_throttled: None,
+            cooldown_until: Instant::now(),
+            throttle_attempt: 0,
+            clean_completions: 0,
+        }
+    }
+}
+
+/// Result of waiting on a domain cooldown window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CooldownWaitOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+}
+
+/// Result of waiting for a [`DomainConnectionPermit`].
+pub enum PermitWaitOutcome {
+    Acquired(DomainConnectionPermit),
+    Paused,
+    Cancelled,
+}
+
+/// RAII permit enforcing per-domain active connection ceilings (e.g. CDSE <= 4, Bhoonidhi <= 2).
+pub struct DomainConnectionPermit {
+    tracker: Arc<HostConcurrencyTracker>,
+    profile: DomainProfile,
+}
+
+impl Drop for DomainConnectionPermit {
+    fn drop(&mut self) {
+        let mut guard = self
+            .tracker
+            .domain_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&self.profile) {
+            state.active_conns = state.active_conns.saturating_sub(1);
+        }
+        self.tracker.domain_cv.notify_all();
+    }
+}
+
+fn step_down_segment_cap(current: u8) -> u8 {
+    // Multiplicative decrease: ceil(current / 2), floored at 1.
+    current.div_ceil(2).max(1)
 }
 
 fn step_up_segment_cap(current: u8) -> Option<u8> {
@@ -330,14 +678,17 @@ struct HostCapState {
     clean_completions: u32,
 }
 
-/// Runtime per-host learned concurrency tracker that steps down segment counts when an upstream
-/// returns HTTP 429 / concurrency throttling and recovers smoothly after sustained clean transfers.
+/// Runtime per-host and per-domain AIMD concurrency tracker that enforces upstream
+/// connection guardrails, halves concurrency on HTTP 429 / 503 with `Retry-After` /
+/// `X-RateLimit-Reset` cooldowns, and additively increases after sustained clean transfers.
 #[derive(Debug)]
 pub struct HostConcurrencyTracker {
     step_down_debounce: Duration,
     recovery_interval: Duration,
     full_expiry: Duration,
     entries: Mutex<HashMap<String, HostCapState>>,
+    domain_states: Mutex<HashMap<DomainProfile, DomainAimdState>>,
+    domain_cv: Condvar,
 }
 
 impl Default for HostConcurrencyTracker {
@@ -362,18 +713,225 @@ impl HostConcurrencyTracker {
             recovery_interval,
             full_expiry,
             entries: Mutex::new(HashMap::new()),
+            domain_states: Mutex::new(HashMap::new()),
+            domain_cv: Condvar::new(),
         }
     }
 
-    /// Returns the learned maximum segment cap for `url`'s host, if an active limit exists.
+    /// Returns the SSOT [`DomainConcurrencyConfig`] for `url`.
+    pub fn domain_config(&self, url: &Url) -> DomainConcurrencyConfig {
+        DomainProfile::classify_url(url).config()
+    }
+
+    /// Returns the live AIMD total-connection ceiling for `profile`, always clamped to its hard cap.
+    pub fn profile_effective_cap(&self, profile: DomainProfile) -> u8 {
+        let cfg = profile.config();
+        let mut guard = self
+            .domain_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard
+            .entry(profile)
+            .or_insert_with(|| DomainAimdState::new(cfg));
+        state.cap.clamp(1, cfg.max_total_conns)
+    }
+
+    /// Returns the currently active connections counted under `profile`.
+    pub fn profile_active_connections(&self, profile: DomainProfile) -> u8 {
+        let guard = self
+            .domain_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&profile).map_or(0, |s| s.active_conns)
+    }
+
+    /// Returns remaining domain-wide 429 cooldown duration for `profile`.
+    pub fn profile_cooldown_remaining(&self, profile: DomainProfile) -> Duration {
+        let now = Instant::now();
+        let guard = self
+            .domain_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&profile).map_or(Duration::ZERO, |s| {
+            s.cooldown_until.saturating_duration_since(now)
+        })
+    }
+
+    /// Records a 429/503 pressure signal on `profile`: applies multiplicative decrease
+    /// (`ceil(current / 2)`), updates shared `cooldown_until`, and wakes waiting callers after sleep.
+    /// Returns `(new_cap, cooldown_duration)`.
+    pub fn aimd_record_rate_limit(
+        &self,
+        profile: DomainProfile,
+        header_retry_after: Option<Duration>,
+    ) -> (u8, Duration) {
+        let cfg = profile.config();
+        let now = Instant::now();
+        let mut guard = self
+            .domain_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard
+            .entry(profile)
+            .or_insert_with(|| DomainAimdState::new(cfg));
+
+        let delay = match header_retry_after {
+            Some(explicit) => explicit.min(Duration::from_secs(120)),
+            None => {
+                full_jitter_exponential_backoff(state.throttle_attempt).max(cfg.min_retry_after)
+            }
+        };
+        let next_cooldown = now.checked_add(delay).unwrap_or(now);
+        state.cooldown_until = state.cooldown_until.max(next_cooldown);
+        state.clean_completions = 0;
+
+        let debounced = state
+            .last_throttled
+            .is_some_and(|prev| now.saturating_duration_since(prev) < self.step_down_debounce);
+        if !debounced {
+            state.cap = state.cap.div_ceil(2).max(1).min(cfg.max_total_conns);
+            state.throttle_attempt = state.throttle_attempt.saturating_add(1);
+            state.last_throttled = Some(now);
+        }
+        (state.cap, delay)
+    }
+
+    /// Records a clean transfer completion on `profile`, additively increasing concurrency
+    /// by `+1` up to `config.max_total_conns` once past any active cooldown.
+    pub fn aimd_record_clean_completion(&self, profile: DomainProfile) -> u8 {
+        let cfg = profile.config();
+        let now = Instant::now();
+        let mut guard = self
+            .domain_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard
+            .entry(profile)
+            .or_insert_with(|| DomainAimdState::new(cfg));
+        if now < state.cooldown_until {
+            return state.cap;
+        }
+        state.clean_completions = state.clean_completions.saturating_add(1);
+        if state.clean_completions >= 2 {
+            state.clean_completions = 0;
+            state.throttle_attempt = 0;
+            if state.cap < cfg.max_total_conns {
+                state.cap = state.cap.saturating_add(1).min(cfg.max_total_conns);
+                self.domain_cv.notify_all();
+            }
+        }
+        state.cap
+    }
+
+    /// Cancelable sleep until `profile`'s shared cooldown expires. Returns `true` if cancelled.
+    pub fn sleep_profile_cooldown(
+        &self,
+        profile: DomainProfile,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        self.sleep_profile_cooldown_pausable(profile, cancelled, &|| false)
+            != CooldownWaitOutcome::Completed
+    }
+
+    /// Cancel- and pause-responsive sleep until `profile`'s shared cooldown expires.
+    pub fn sleep_profile_cooldown_pausable(
+        &self,
+        profile: DomainProfile,
+        cancelled: &dyn Fn() -> bool,
+        paused: &dyn Fn() -> bool,
+    ) -> CooldownWaitOutcome {
+        loop {
+            if cancelled() {
+                return CooldownWaitOutcome::Cancelled;
+            }
+            if paused() {
+                return CooldownWaitOutcome::Paused;
+            }
+            let remaining = self.profile_cooldown_remaining(profile);
+            if remaining.is_zero() {
+                return CooldownWaitOutcome::Completed;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
+    /// Acquires a per-domain connection permit enforcing `min(aimd_cap, max_total_conns)` and
+    /// waiting out any active 429 cooldown cancelably. Returns `None` if `cancelled()` turns true.
+    pub fn acquire_profile_permit(
+        self: &Arc<Self>,
+        profile: DomainProfile,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<DomainConnectionPermit> {
+        match self.acquire_profile_permit_pausable(profile, cancelled, &|| false) {
+            PermitWaitOutcome::Acquired(permit) => Some(permit),
+            PermitWaitOutcome::Paused | PermitWaitOutcome::Cancelled => None,
+        }
+    }
+
+    /// Acquires a per-domain connection permit enforcing `state.cap.clamp(1, max_total_conns)`
+    /// while responding immediately to both `cancelled` and `paused`.
+    pub fn acquire_profile_permit_pausable(
+        self: &Arc<Self>,
+        profile: DomainProfile,
+        cancelled: &dyn Fn() -> bool,
+        paused: &dyn Fn() -> bool,
+    ) -> PermitWaitOutcome {
+        let cfg = profile.config();
+        let mut guard = self
+            .domain_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if cancelled() {
+                return PermitWaitOutcome::Cancelled;
+            }
+            if paused() {
+                return PermitWaitOutcome::Paused;
+            }
+            let now = Instant::now();
+            let state = guard
+                .entry(profile)
+                .or_insert_with(|| DomainAimdState::new(cfg));
+            if now < state.cooldown_until {
+                let wait = state
+                    .cooldown_until
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(20));
+                let (next_guard, _) = self
+                    .domain_cv
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                continue;
+            }
+            let allowed = state.cap.clamp(1, cfg.max_total_conns.max(1));
+            if state.active_conns < allowed {
+                state.active_conns = state.active_conns.saturating_add(1);
+                return PermitWaitOutcome::Acquired(DomainConnectionPermit {
+                    tracker: Arc::clone(self),
+                    profile,
+                });
+            }
+            let (next_guard, _) = self
+                .domain_cv
+                .wait_timeout(guard, Duration::from_millis(20))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
+    }
+
+    /// Returns the learned maximum segment cap for `url`'s host, clamped by the domain guardrail.
     pub fn effective_cap(&self, url: &Url) -> Option<u8> {
+        let profile = DomainProfile::classify_url(url);
+        let profile_seg_cap =
+            (profile != DomainProfile::Generic).then(|| profile.config().max_segments);
         let key = canonical_host_key(url)?;
         let now = Instant::now();
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = guard.get(&key) {
+        let learned = if let Some(state) = guard.get(&key) {
             if now.saturating_duration_since(state.blocked_until) >= self.full_expiry {
                 guard.remove(&key);
                 None
@@ -382,6 +940,12 @@ impl HostConcurrencyTracker {
             }
         } else {
             None
+        };
+        match (learned, profile_seg_cap) {
+            (Some(l), Some(p)) => Some(l.min(p)),
+            (Some(l), None) => Some(l),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
         }
     }
 
@@ -397,6 +961,10 @@ impl HostConcurrencyTracker {
         attempted_segments: u8,
         retry: Option<Duration>,
     ) -> Option<u8> {
+        let profile = DomainProfile::classify_url(url);
+        if profile != DomainProfile::Generic {
+            self.aimd_record_rate_limit(profile, retry);
+        }
         let key = canonical_host_key(url)?;
         let now = Instant::now();
         let mut guard = self
@@ -448,6 +1016,10 @@ impl HostConcurrencyTracker {
 
     /// Records a clean transfer completion, gradually recovering stepped-down hosts.
     pub fn record_clean_completion(&self, url: &Url) {
+        let profile = DomainProfile::classify_url(url);
+        if profile != DomainProfile::Generic {
+            self.aimd_record_clean_completion(profile);
+        }
         self.observe(url, Instant::now(), true);
     }
 
@@ -1419,5 +1991,141 @@ mod tests {
             0,
             2,
         ));
+    }
+
+    #[test]
+    fn domain_profiles_enforce_ssot_caps_and_classify_hosts_safely() {
+        assert_eq!(
+            DomainProfile::classify_url(
+                &Url::parse("https://download.dataspace.copernicus.eu/odata/v1/item").unwrap()
+            ),
+            DomainProfile::CdseCopernicus
+        );
+        assert_eq!(
+            DomainProfile::classify_url(
+                &Url::parse("https://evil-dataspace.copernicus.eu.example.org/item").unwrap()
+            ),
+            DomainProfile::Generic
+        );
+        assert_eq!(
+            DomainProfile::classify_url(
+                &Url::parse("https://bhoonidhi-api.nrsc.gov.in/download").unwrap()
+            ),
+            DomainProfile::IsroBhoonidhi
+        );
+        assert_eq!(
+            DomainProfile::classify_url(
+                &Url::parse("https://datapool.asf.alaska.edu/SLC/scene.zip").unwrap()
+            ),
+            DomainProfile::AsfEarthdata
+        );
+        assert_eq!(
+            DomainProfile::classify_url(
+                &Url::parse("https://acct.blob.core.windows.net/c/a.tif").unwrap()
+            ),
+            DomainProfile::MpcAzureBlob
+        );
+        assert_eq!(
+            DomainProfile::classify_url(
+                &Url::parse("https://landsatlook.usgs.gov/bundle.tar").unwrap()
+            ),
+            DomainProfile::UsgsM2mEros
+        );
+        assert_eq!(
+            DomainProfile::classify_url(
+                &Url::parse("https://s3.us-west-2.amazonaws.com/bucket/a.tif").unwrap()
+            ),
+            DomainProfile::AwsOpenData
+        );
+
+        let cdse = DomainProfile::CdseCopernicus.config();
+        assert_eq!((cdse.max_segments, cdse.max_total_conns), (2, 4));
+        let bhoonidhi = DomainProfile::IsroBhoonidhi.config();
+        assert_eq!((bhoonidhi.max_segments, bhoonidhi.max_total_conns), (1, 2));
+        let asf = DomainProfile::AsfEarthdata.config();
+        assert_eq!((asf.max_segments, asf.max_total_conns), (8, 16));
+    }
+
+    #[test]
+    fn aimd_halves_on_429_honors_headers_and_never_exceeds_cdse_hard_cap() {
+        let tracker = Arc::new(HostConcurrencyTracker::with_timings(
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+        ));
+        let asf = DomainProfile::AsfEarthdata;
+        // Default initial = 4; additive increase after 2 clean completions -> 5 -> 6.
+        assert_eq!(tracker.profile_effective_cap(asf), 4);
+        assert_eq!(tracker.aimd_record_clean_completion(asf), 4);
+        assert_eq!(tracker.aimd_record_clean_completion(asf), 5);
+        assert_eq!(tracker.aimd_record_clean_completion(asf), 5);
+        assert_eq!(tracker.aimd_record_clean_completion(asf), 6);
+
+        // Multiplicative decrease: ceil(6 / 2) = 3, honoring explicit Retry-After.
+        let (cap, wait) = tracker.aimd_record_rate_limit(asf, Some(Duration::from_secs(7)));
+        assert_eq!(cap, 3);
+        assert_eq!(wait, Duration::from_secs(7));
+        assert!(tracker.profile_cooldown_remaining(asf) > Duration::from_secs(5));
+
+        thread::sleep(Duration::from_millis(5));
+        // Odd cap ceil(3 / 2) = 2!
+        let (cap2, _) = tracker.aimd_record_rate_limit(asf, Some(Duration::ZERO));
+        assert_eq!(cap2, 2);
+
+        // Verify Retry-After HTTP-date & X-RateLimit-Reset parsing.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("Thu, 01 Jan 2026 00:00:45 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_or_reset_headers(&hdrs, StatusCode::TOO_MANY_REQUESTS, now),
+            Some(Duration::from_secs(45))
+        );
+        hdrs.remove(RETRY_AFTER);
+        hdrs.insert(
+            "x-ratelimit-reset",
+            reqwest::header::HeaderValue::from_static("19"),
+        );
+        assert_eq!(
+            parse_retry_after_or_reset_headers(&hdrs, StatusCode::TOO_MANY_REQUESTS, now),
+            Some(Duration::from_secs(20))
+        );
+
+        // Full jitter backoff stays within [100ms, cap].
+        let jitter = full_jitter_exponential_backoff(0);
+        assert!(jitter >= Duration::from_millis(100) && jitter <= Duration::from_secs(2));
+
+        // Cancelable cooldown sleep exits immediately on cancel.
+        let _ = tracker
+            .aimd_record_rate_limit(DomainProfile::CdseCopernicus, Some(Duration::from_secs(60)));
+        let started = Instant::now();
+        assert!(tracker.sleep_profile_cooldown(DomainProfile::CdseCopernicus, &|| true));
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Hard cap: CDSE never permits more than 4 concurrent active connections.
+        let cdse_tracker = Arc::new(HostConcurrencyTracker::default());
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let t = Arc::clone(&cdse_tracker);
+            let peak = Arc::clone(&peak);
+            let active = Arc::clone(&active);
+            handles.push(thread::spawn(move || {
+                let _permit = t
+                    .acquire_profile_permit(DomainProfile::CdseCopernicus, &|| false)
+                    .unwrap();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(30));
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 4);
     }
 }

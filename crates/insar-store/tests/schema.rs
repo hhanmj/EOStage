@@ -118,6 +118,9 @@ fn new_database_migrates_atomically_and_sets_durable_pragmas() {
         "task_view_state",
         "workbench_state",
         "workspace_context",
+        "workspace_data_mounts",
+        "workspace_spatial_contexts",
+        "workspaces",
     ];
     assert_eq!(store.table_names().unwrap(), expected);
 }
@@ -135,7 +138,7 @@ fn database_reopens_at_the_same_schema_version() {
         reopened.health().unwrap().schema_version,
         STORE_SCHEMA_VERSION
     );
-    assert_eq!(reopened.table_names().unwrap().len(), 50);
+    assert_eq!(reopened.table_names().unwrap().len(), 53);
 }
 
 #[test]
@@ -966,8 +969,8 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     let database = TempDatabase::new("schema-42-43");
     {
         let store = TaskStore::open(database.path()).unwrap();
-        assert_eq!(STORE_SCHEMA_VERSION, 46);
-        assert_eq!(store.health().unwrap().schema_version, 46);
+        assert_eq!(STORE_SCHEMA_VERSION, 47);
+        assert_eq!(store.health().unwrap().schema_version, 47);
     }
 
     let connection = Connection::open(database.path()).unwrap();
@@ -992,7 +995,7 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     connection.pragma_update(None, "user_version", 41).unwrap();
     drop(connection);
     let reopened = TaskStore::open_existing(database.path()).unwrap();
-    assert_eq!(reopened.health().unwrap().schema_version, 46);
+    assert_eq!(reopened.health().unwrap().schema_version, 47);
     drop(reopened);
 
     // Experimental schema 43 missing a reservation trigger fails closed on both open_existing and open_verification_read_only.
@@ -1059,7 +1062,7 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     connection.pragma_update(None, "user_version", 42).unwrap();
     drop(connection);
     let repaired = TaskStore::open_existing(altered_trigger.path()).unwrap();
-    assert_eq!(repaired.health().unwrap().schema_version, 46);
+    assert_eq!(repaired.health().unwrap().schema_version, 47);
     drop(repaired);
 
     // A schema 42 database missing task_events fails closed instead of silently recreating the authority table.

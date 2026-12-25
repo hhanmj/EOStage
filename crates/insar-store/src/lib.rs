@@ -38,6 +38,7 @@ mod task_failure_summary;
 mod task_pause_reason;
 mod task_telemetry;
 mod view;
+mod workspaces;
 
 pub use administrative_boundary_cache::{
     StoredAdministrativeBoundary, ADMIN_BOUNDARY_CACHE_DEFAULT_TTL_SECONDS,
@@ -154,4 +155,14 @@ pub use task_pause_reason::StoreNetworkPause;
 pub use task_telemetry::{
     StoreTaskOutputDirectory, StoreTaskOutputDirectoryRequest, StoreTaskTransferTelemetry,
     StoreTaskTransferTelemetryUpdate,
+};
+pub use workspaces::{
+    read_workspace_manifest, sha256_hex_of_str, write_workspace_manifest_atomic,
+    CreateWorkspaceRequest, DataMountAccessMode, LegacyExperimentImportReport,
+    UpdateWorkspaceRequest, UpsertDataMountRequest, WorkspaceDataMount, WorkspaceManifest,
+    WorkspaceManifestLocalCompute, WorkspaceManifestMount, WorkspaceManifestPaths,
+    WorkspaceManifestSection, WorkspaceManifestSpatial, WorkspaceManifestTimeRange,
+    WorkspaceRecord, WorkspaceSpatialContext, DEFAULT_BASEMAP_ID, DEFAULT_SCRATCH_MOUNT_ALIAS,
+    DEFAULT_WORKSPACE_NAME, DEFAULT_WORKSPACE_SLUG, DEFAULT_WORKSPACE_TARGET_ID,
+    SCHEMA_V47_WORKSPACES_SQL, WORKSPACE_MANIFEST_REL_PATH, WORKSPACE_MANIFEST_SCHEMA_VERSION,
 };

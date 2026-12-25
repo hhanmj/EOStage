@@ -326,6 +326,10 @@ pub struct SessionSummary {
     /// dynamically on read APIs and omitted when persisted to `session.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<String>,
+    /// Hard user/session constraints pinned outside history compaction and
+    /// appended deterministically to the system prompt tail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_constraints: Vec<history::PinnedConstraint>,
 }
 
 /// Why startup GC removes an ephemeral session.
@@ -10933,6 +10937,7 @@ where
             ephemeral,
             promoted_at: None,
             last_run_status: None,
+            pinned_constraints: Vec::new(),
         };
         self.save_session(&summary)?;
         Ok(summary)
@@ -14405,7 +14410,7 @@ where
                 "time_range": context.time_range,
                 "source": context.source,
             }))?;
-            let sys_prompt = if casual_fast_path {
+            let base_sys_prompt = if casual_fast_path {
                 CASUAL_SYSTEM_PROMPT.to_owned()
             } else {
                 match self.service.application_extension_system_prompt() {
@@ -14413,6 +14418,10 @@ where
                     _ => SYSTEM_PROMPT.to_owned(),
                 }
             };
+            let sys_prompt = history::append_pinned_constraints_to_system_prompt(
+                &base_sys_prompt,
+                &summary.pinned_constraints,
+            );
             let mut messages = vec![Message {
                 role: "system".into(),
                 content: sys_prompt,
@@ -20390,6 +20399,37 @@ mod tests {
         assert!(!root.join("sessions").join("sess-1").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_session_json_without_pinned_constraints_loads_cleanly() {
+        let raw = r#"{
+            "session_id": "sess-legacy",
+            "title": "Legacy Session",
+            "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z",
+            "run_ids": ["run-1"]
+        }"#;
+        let summary: SessionSummary = serde_json::from_str(raw).unwrap();
+        assert_eq!(summary.session_id, "sess-legacy");
+        assert!(summary.pinned_constraints.is_empty());
+
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("pinned_constraints"));
+
+        let mut with_constraint = summary;
+        with_constraint
+            .pinned_constraints
+            .push(history::PinnedConstraint {
+                id: "c1".to_owned(),
+                text: "Prefer descending track".to_owned(),
+                scope: "session".to_owned(),
+                created_at: "2026-11-16T00:00:00Z".to_owned(),
+            });
+        let roundtrip: SessionSummary =
+            serde_json::from_str(&serde_json::to_string(&with_constraint).unwrap()).unwrap();
+        assert_eq!(roundtrip.pinned_constraints.len(), 1);
+        assert_eq!(roundtrip.pinned_constraints[0].id, "c1");
     }
 
     #[test]

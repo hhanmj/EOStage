@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::StoreError;
 
-pub const STORE_SCHEMA_VERSION: i64 = 46;
+pub const STORE_SCHEMA_VERSION: i64 = 47;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_V1: &str = r#"
@@ -1012,6 +1012,7 @@ impl TaskStore {
             ));
         }
         verify_source_receipt_schema(&connection)?;
+        crate::workspaces::verify_workspace_schema(&connection)?;
         Ok(Self {
             connection,
             read_only: true,
@@ -1184,6 +1185,7 @@ impl TaskStore {
         // Bound WAL file growth to 16 MiB after checkpoints so WAL never bloats disk unboundedly.
         let _ = connection.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024_i64);
         verify_source_receipt_schema(&connection)?;
+        crate::workspaces::verify_workspace_schema(&connection)?;
         Ok(Self {
             connection,
             read_only: false,
@@ -1344,6 +1346,10 @@ fn retry_while_busy<T>(
 }
 
 fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
+    let store_path = connection
+        .path()
+        .filter(|path| !path.is_empty() && *path != ":memory:")
+        .map(PathBuf::from);
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Decide under the write lock. The version read before the lock can be
     // stale: another connection may have created or migrated the schema
@@ -1809,7 +1815,11 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         }
         transaction.pragma_update(None, "user_version", 46)?;
     }
+    if current_version < 47 {
+        crate::workspaces::migrate_v46_to_v47(&transaction, store_path.as_deref())?;
+    }
     verify_source_receipt_schema(&transaction)?;
+    crate::workspaces::verify_workspace_schema(&transaction)?;
     transaction.commit()?;
     Ok(())
 }
