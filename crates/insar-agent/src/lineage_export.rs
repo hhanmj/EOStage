@@ -1,0 +1,1069 @@
+//! Standalone W3C PROV-O JSON-LD, STAC Processing Extension, and
+//! zero-EOStage-dependency reproduction manifest exporter.
+//!
+//! Reads a workspace's host-owned `.eostage/lineage.jsonl`, verifies the full
+//! SHA-256 hash chain, enforces strict workspace path confinement (never
+//! escaping the workspace root and never bundling raw data mounts), and
+//! produces portable provenance and replay artifacts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+use crate::compute_target::EnvFingerprint;
+use crate::geo_compute::{sha256_file, verify_lineage_chain, GeoComputeError, LineageEntry};
+
+pub const STAC_PROCESSING_EXTENSION_URI: &str =
+    "https://stac-extensions.github.io/processing/v1.2.0/schema.json";
+pub const DEFAULT_STAC_PROCESSING_LEVEL: &str = "L2";
+const MAX_COPY_SCRIPT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum LineageExportError {
+    #[error("lineage file not found: {0}")]
+    NotFound(String),
+    #[error("lineage hash chain verification failed: {0}")]
+    ChainCorrupt(String),
+    #[error("path escapes confined workspace root: {0}")]
+    PathEscape(String),
+    #[error("script integrity verification failed: {0}")]
+    ScriptIntegrityMismatch(String),
+    #[error("no lineage entries matched filter: {0}")]
+    EmptySelection(String),
+    #[error("io error: {0}")]
+    Io(String),
+}
+
+impl From<std::io::Error> for LineageExportError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+impl From<GeoComputeError> for LineageExportError {
+    fn from(err: GeoComputeError) -> Self {
+        match err {
+            GeoComputeError::LineageCorrupt(msg) => Self::ChainCorrupt(msg),
+            GeoComputeError::SecurityRejected(msg) => Self::PathEscape(msg),
+            other => Self::Io(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageExportOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default = "default_processing_level")]
+    pub processing_level: String,
+    #[serde(default = "default_software_version")]
+    pub eostage_version: String,
+}
+
+fn default_processing_level() -> String {
+    DEFAULT_STAC_PROCESSING_LEVEL.to_owned()
+}
+
+fn default_software_version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+impl Default for LineageExportOptions {
+    fn default() -> Self {
+        Self {
+            run_id: None,
+            processing_level: default_processing_level(),
+            eostage_version: default_software_version(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReproOutputExpectation {
+    pub rel_path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_fraction: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReproStep {
+    pub order: usize,
+    pub lineage_entry_id: String,
+    pub run_id: String,
+    pub timestamp_utc: String,
+    pub script_rel_path: String,
+    pub script_sha256: String,
+    pub args: Vec<String>,
+    pub input_mount_aliases: Vec<String>,
+    pub env_fingerprint: EnvFingerprint,
+    pub expected_outputs: Vec<ReproOutputExpectation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StandaloneReproManifest {
+    pub schema_version: u32,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filtered_run_id: Option<String>,
+    pub entries_count: usize,
+    pub proj_network: String,
+    pub mounts_template: BTreeMap<String, String>,
+    pub pinned_environment: EnvFingerprint,
+    pub steps: Vec<ReproStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineageExportBundle {
+    pub prov_jsonld: Value,
+    pub stac_processing: Value,
+    pub repro_manifest: StandaloneReproManifest,
+    pub reproduce_py: String,
+    pub reproduce_sh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenExportBundle {
+    pub out_dir: PathBuf,
+    pub prov_jsonld_path: PathBuf,
+    pub stac_processing_path: PathBuf,
+    pub repro_manifest_path: PathBuf,
+    pub mounts_example_path: PathBuf,
+    pub reproduce_py_path: PathBuf,
+    pub reproduce_sh_path: PathBuf,
+    pub copied_scripts: Vec<String>,
+}
+
+fn validate_confined_rel_path(
+    rel_path: &str,
+    field: &str,
+) -> Result<Vec<String>, LineageExportError> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\\')
+        || trimmed.starts_with('/')
+    {
+        return Err(LineageExportError::PathEscape(format!(
+            "{field} '{rel_path}' is not a safe relative POSIX path"
+        )));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    LineageExportError::PathEscape(format!("{field} must be valid UTF-8"))
+                })?;
+                if s.is_empty() {
+                    return Err(LineageExportError::PathEscape(format!(
+                        "{field} contains empty segment"
+                    )));
+                }
+                parts.push(s.to_owned());
+            }
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(LineageExportError::PathEscape(format!(
+                    "{field} '{rel_path}' contains forbidden traversal or root component"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(LineageExportError::PathEscape(format!(
+            "{field} must not be empty"
+        )));
+    }
+    Ok(parts)
+}
+
+fn resolve_confined_existing_file(
+    workspace_root: &Path,
+    rel_parts: &[String],
+    field: &str,
+) -> Result<PathBuf, LineageExportError> {
+    let root_canon = fs::canonicalize(workspace_root)?;
+    let mut cursor = root_canon.clone();
+    for part in rel_parts {
+        cursor.push(part);
+        let meta = fs::symlink_metadata(&cursor).map_err(|err| {
+            LineageExportError::NotFound(format!("{field} '{}': {err}", cursor.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(LineageExportError::PathEscape(format!(
+                "{field} traverses forbidden symlink"
+            )));
+        }
+    }
+    let target_canon = fs::canonicalize(&cursor)?;
+    if !target_canon.starts_with(&root_canon) {
+        return Err(LineageExportError::PathEscape(format!(
+            "{field} escapes workspace root"
+        )));
+    }
+    if !target_canon.is_file() {
+        return Err(LineageExportError::PathEscape(format!(
+            "{field} is not a regular file"
+        )));
+    }
+    Ok(target_canon)
+}
+
+fn mount_env_placeholder(alias: &str) -> String {
+    let sanitized: String = alias
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let suffix = if sanitized.is_empty() {
+        "DATA".to_owned()
+    } else {
+        sanitized
+    };
+    format!("${{EOSTAGE_MOUNT_{suffix}}}")
+}
+
+fn mount_env_var_name(alias: &str) -> String {
+    let sanitized: String = alias
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "EOSTAGE_MOUNT_DATA".to_owned()
+    } else {
+        format!("EOSTAGE_MOUNT_{sanitized}")
+    }
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_single_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\"'\"'"))
+}
+
+fn read_verified_lineage_entries(
+    workspace_root: &Path,
+    run_id_filter: Option<&str>,
+) -> Result<Vec<LineageEntry>, LineageExportError> {
+    let lineage_path = resolve_confined_existing_file(
+        workspace_root,
+        &[".eostage".to_owned(), "lineage.jsonl".to_owned()],
+        ".eostage/lineage.jsonl",
+    )?;
+    verify_lineage_chain(&lineage_path)?;
+
+    let file = File::open(&lineage_path)?;
+    let reader = BufReader::new(file);
+    let mut entries = Vec::new();
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: LineageEntry = serde_json::from_str(trimmed).map_err(|err| {
+            LineageExportError::ChainCorrupt(format!("line {} invalid JSON: {err}", idx + 1))
+        })?;
+        // Enforce strict confinement on every recorded relative path.
+        validate_confined_rel_path(&parsed.script.rel_path, "script.rel_path")?;
+        for out in &parsed.outputs {
+            validate_confined_rel_path(&out.rel_path, "output.rel_path")?;
+        }
+        if let Some(target_run) = run_id_filter {
+            if parsed.run_id != target_run {
+                continue;
+            }
+        }
+        entries.push(parsed);
+    }
+
+    if entries.is_empty() {
+        let detail = run_id_filter
+            .map(|r| format!("run_id='{r}'"))
+            .unwrap_or_else(|| "workspace lineage.jsonl is empty".to_owned());
+        return Err(LineageExportError::EmptySelection(detail));
+    }
+    Ok(entries)
+}
+
+/// Builds a W3C PROV-O JSON-LD graph, STAC Processing Extension fragment, and
+/// zero-EOStage-dependency reproduction manifest from `.eostage/lineage.jsonl`.
+pub fn export_workspace_lineage(
+    workspace_root: &Path,
+    options: &LineageExportOptions,
+) -> Result<LineageExportBundle, LineageExportError> {
+    let entries = read_verified_lineage_entries(workspace_root, options.run_id.as_deref())?;
+    export_entries_to_bundle(&entries, options)
+}
+
+/// Pure transformation from validated `LineageEntry` records to a portable
+/// `LineageExportBundle` (useful for unit tests and in-memory pipelines).
+pub fn export_entries_to_bundle(
+    entries: &[LineageEntry],
+    options: &LineageExportOptions,
+) -> Result<LineageExportBundle, LineageExportError> {
+    if entries.is_empty() {
+        return Err(LineageExportError::EmptySelection(
+            "no lineage entries supplied".into(),
+        ));
+    }
+    for entry in entries {
+        validate_confined_rel_path(&entry.script.rel_path, "script.rel_path")?;
+        for out in &entry.outputs {
+            validate_confined_rel_path(&out.rel_path, "output.rel_path")?;
+        }
+    }
+
+    let workspace_id = entries[0].workspace_id.clone();
+    let pinned_environment = entries
+        .last()
+        .map(|e| e.env_fingerprint.clone())
+        .unwrap_or_default();
+
+    let mut mounts_template: BTreeMap<String, String> = BTreeMap::new();
+    let mut graph_nodes: Vec<Value> = Vec::new();
+    let mut seen_node_ids: BTreeSet<String> = BTreeSet::new();
+    let mut output_entity_by_rel_path: BTreeMap<String, String> = BTreeMap::new();
+
+    let software_agent_id = format!("urn:eostage:agent:eostage:{}", options.eostage_version);
+    seen_node_ids.insert(software_agent_id.clone());
+    graph_nodes.push(json!({
+        "@id": software_agent_id,
+        "@type": ["prov:Agent", "prov:SoftwareAgent"],
+        "eostage:software": "EOStage",
+        "eostage:version": options.eostage_version,
+        "eostage:pythonVersion": pinned_environment.python_version,
+        "eostage:envKind": pinned_environment.kind,
+        "eostage:envName": pinned_environment.name,
+        "eostage:keyPackages": pinned_environment.key_packages
+    }));
+
+    let mut stac_software: BTreeMap<String, Value> = BTreeMap::new();
+    stac_software.insert("EOStage".to_owned(), json!(options.eostage_version));
+    if !pinned_environment.python_version.trim().is_empty() {
+        stac_software.insert(
+            "Python".to_owned(),
+            json!(pinned_environment.python_version),
+        );
+    }
+    for (pkg, ver) in &pinned_environment.key_packages {
+        stac_software.insert(pkg.clone(), json!(ver));
+    }
+
+    let mut stac_assets: BTreeMap<String, Value> = BTreeMap::new();
+    let mut stac_links: Vec<Value> = Vec::new();
+    let mut stac_seen_mounts: BTreeSet<String> = BTreeSet::new();
+    let mut lineage_summary_parts: Vec<String> = Vec::new();
+    let mut script_expressions: Vec<String> = Vec::new();
+    let mut steps: Vec<ReproStep> = Vec::with_capacity(entries.len());
+
+    for (step_idx, entry) in entries.iter().enumerate() {
+        let activity_id = format!("urn:eostage:activity:{}", entry.lineage_entry_id);
+        let plan_id = format!("urn:eostage:plan:{}", entry.script.sha256);
+
+        if seen_node_ids.insert(plan_id.clone()) {
+            graph_nodes.push(json!({
+                "@id": plan_id,
+                "@type": ["prov:Entity", "prov:Plan"],
+                "eostage:scriptRelPath": entry.script.rel_path,
+                "eostage:sha256": entry.script.sha256,
+                "eostage:args": entry.args
+            }));
+        }
+
+        let mut used_ids: Vec<String> = vec![plan_id.clone()];
+        let mut input_entity_ids: Vec<String> = Vec::new();
+        let mut step_mount_aliases: Vec<String> = Vec::new();
+
+        for (in_idx, inp) in entry.inputs.iter().enumerate() {
+            let placeholder = mount_env_placeholder(&inp.alias);
+            mounts_template.insert(inp.alias.clone(), placeholder.clone());
+            step_mount_aliases.push(inp.alias.clone());
+
+            let entity_id = format!(
+                "urn:eostage:entity:input:{}:{}:{in_idx}",
+                entry.lineage_entry_id, inp.alias
+            );
+            if seen_node_ids.insert(entity_id.clone()) {
+                graph_nodes.push(json!({
+                    "@id": entity_id,
+                    "@type": "prov:Entity",
+                    "eostage:mountAlias": inp.alias,
+                    "eostage:mountPlaceholder": placeholder,
+                    "eostage:access": inp.access
+                }));
+            }
+            used_ids.push(entity_id.clone());
+            input_entity_ids.push(entity_id);
+
+            if stac_seen_mounts.insert(inp.alias.clone()) {
+                stac_links.push(json!({
+                    "rel": "derived_from",
+                    "href": placeholder,
+                    "title": format!("mount:{}", inp.alias),
+                    "type": "application/octet-stream"
+                }));
+            }
+        }
+
+        // Link to prior outputs if an argument references an earlier output rel_path.
+        for arg in &entry.args {
+            if let Some(prev_entity_id) = output_entity_by_rel_path.get(arg) {
+                if !used_ids.contains(prev_entity_id) {
+                    used_ids.push(prev_entity_id.clone());
+                }
+                if !input_entity_ids.contains(prev_entity_id) {
+                    input_entity_ids.push(prev_entity_id.clone());
+                }
+            }
+        }
+
+        if seen_node_ids.insert(activity_id.clone()) {
+            graph_nodes.push(json!({
+                "@id": activity_id,
+                "@type": "prov:Activity",
+                "prov:startedAtTime": {
+                    "@value": entry.timestamp_utc,
+                    "@type": "xsd:dateTime"
+                },
+                "prov:wasAssociatedWith": { "@id": software_agent_id },
+                "prov:used": used_ids.iter().map(|id| json!({ "@id": id })).collect::<Vec<_>>(),
+                "eostage:runId": entry.run_id,
+                "eostage:targetId": entry.target_id,
+                "eostage:exitCode": entry.exit_code,
+                "eostage:durationMs": entry.duration_ms
+            }));
+        }
+
+        let mut expected_outputs = Vec::with_capacity(entry.outputs.len());
+        for out in &entry.outputs {
+            let out_entity_id = format!(
+                "urn:eostage:entity:output:{}:{}",
+                entry.lineage_entry_id, out.sha256
+            );
+            output_entity_by_rel_path.insert(out.rel_path.clone(), out_entity_id.clone());
+
+            let derived_from: Vec<Value> = if input_entity_ids.is_empty() {
+                vec![json!({ "@id": plan_id })]
+            } else {
+                input_entity_ids
+                    .iter()
+                    .map(|id| json!({ "@id": id }))
+                    .collect()
+            };
+
+            if seen_node_ids.insert(out_entity_id.clone()) {
+                graph_nodes.push(json!({
+                    "@id": out_entity_id,
+                    "@type": "prov:Entity",
+                    "eostage:relPath": out.rel_path,
+                    "eostage:sha256": out.sha256,
+                    "eostage:sizeBytes": out.size_bytes,
+                    "eostage:crs": out.crs,
+                    "eostage:validFraction": out.valid_fraction,
+                    "prov:wasGeneratedBy": { "@id": activity_id },
+                    "prov:wasDerivedFrom": derived_from
+                }));
+            }
+
+            let asset_key = out
+                .rel_path
+                .replace(['/', '\\', ' '], "_")
+                .trim_matches('_')
+                .to_owned();
+            stac_assets.insert(
+                if asset_key.is_empty() {
+                    format!("output_{step_idx}")
+                } else {
+                    asset_key
+                },
+                json!({
+                    "href": out.rel_path,
+                    "roles": ["data"],
+                    "file:size": out.size_bytes,
+                    "file:checksum": format!("sha256:{}", out.sha256),
+                    "proj:code": out.crs
+                }),
+            );
+
+            expected_outputs.push(ReproOutputExpectation {
+                rel_path: out.rel_path.clone(),
+                sha256: out.sha256.clone(),
+                size_bytes: out.size_bytes,
+                crs: out.crs.clone(),
+                valid_fraction: out.valid_fraction,
+            });
+        }
+
+        lineage_summary_parts.push(format!(
+            "step {} ({}): {}",
+            step_idx + 1,
+            entry.run_id,
+            entry.script.rel_path
+        ));
+        script_expressions.push(entry.script.rel_path.clone());
+
+        steps.push(ReproStep {
+            order: step_idx + 1,
+            lineage_entry_id: entry.lineage_entry_id.clone(),
+            run_id: entry.run_id.clone(),
+            timestamp_utc: entry.timestamp_utc.clone(),
+            script_rel_path: entry.script.rel_path.clone(),
+            script_sha256: entry.script.sha256.clone(),
+            args: entry.args.clone(),
+            input_mount_aliases: step_mount_aliases,
+            env_fingerprint: entry.env_fingerprint.clone(),
+            expected_outputs,
+        });
+    }
+
+    let prov_jsonld = json!({
+        "@context": {
+            "prov": "http://www.w3.org/ns/prov#",
+            "xsd": "http://www.w3.org/2001/XMLSchema#",
+            "eostage": "urn:eostage:provenance#"
+        },
+        "@graph": graph_nodes
+    });
+
+    let stac_processing = json!({
+        "stac_extensions": [STAC_PROCESSING_EXTENSION_URI],
+        "properties": {
+            "processing:level": options.processing_level,
+            "processing:lineage": lineage_summary_parts.join(" -> "),
+            "processing:software": stac_software,
+            "processing:expression": {
+                "format": "python",
+                "expression": script_expressions.join(" && ")
+            }
+        },
+        "assets": stac_assets,
+        "links": stac_links
+    });
+
+    let repro_manifest = StandaloneReproManifest {
+        schema_version: 1,
+        workspace_id,
+        filtered_run_id: options.run_id.clone(),
+        entries_count: steps.len(),
+        proj_network: "OFF".to_owned(),
+        mounts_template,
+        pinned_environment,
+        steps,
+    };
+
+    let reproduce_py = build_standalone_reproduce_py(&repro_manifest);
+    let reproduce_sh = build_standalone_reproduce_sh(&repro_manifest);
+
+    Ok(LineageExportBundle {
+        prov_jsonld,
+        stac_processing,
+        repro_manifest,
+        reproduce_py,
+        reproduce_sh,
+    })
+}
+
+fn build_standalone_reproduce_py(manifest: &StandaloneReproManifest) -> String {
+    let manifest_json = serde_json::to_string(manifest).unwrap_or_else(|_| "{}".to_owned());
+    let manifest_b64 = base64::engine::general_purpose::STANDARD.encode(manifest_json.as_bytes());
+    let ws_comment = sanitize_single_line(&manifest.workspace_id);
+
+    let mut out = String::new();
+    out.push_str("#!/usr/bin/env python3\n");
+    out.push_str("# Zero-EOStage-dependency standalone lineage replay runner.\n");
+    out.push_str(&format!("# Workspace: {ws_comment}\n"));
+    out.push_str(&format!("# Steps: {}\n\n", manifest.steps.len()));
+    out.push_str(
+        "import argparse\nimport base64\nimport hashlib\nimport json\nimport os\nimport runpy\nimport sys\nfrom pathlib import Path\n\n",
+    );
+    out.push_str(&format!(
+        "MANIFEST = json.loads(base64.b64decode(\"{manifest_b64}\").decode(\"utf-8\"))\n\n"
+    ));
+    out.push_str("def _sha256_file(path: Path) -> str:\n");
+    out.push_str("    h = hashlib.sha256()\n");
+    out.push_str("    with path.open(\"rb\") as fh:\n");
+    out.push_str("        for chunk in iter(lambda: fh.read(65536), b\"\"):\n");
+    out.push_str("            h.update(chunk)\n");
+    out.push_str("    return h.hexdigest()\n\n");
+    out.push_str("def _resolve_mounts(template: dict) -> dict:\n");
+    out.push_str("    resolved = {}\n");
+    out.push_str("    for alias, placeholder in template.items():\n");
+    out.push_str("        env_key = placeholder.strip(\"${}\")\n");
+    out.push_str("        val = os.environ.get(env_key)\n");
+    out.push_str("        if val:\n");
+    out.push_str("            resolved[alias] = val\n");
+    out.push_str("    return resolved\n\n");
+    out.push_str("def main() -> None:\n");
+    out.push_str("    parser = argparse.ArgumentParser(description=\"Replay lineage steps without EOStage\")\n");
+    out.push_str("    parser.add_argument(\"--verify\", action=\"store_true\", help=\"Verify script and output SHA-256 checksums\")\n");
+    out.push_str("    args = parser.parse_args()\n");
+    out.push_str("    os.environ[\"PROJ_NETWORK\"] = \"OFF\"\n");
+    out.push_str("    scratch = Path(os.environ.setdefault(\"EOSTAGE_WORKSPACE_SCRATCH\", str((Path.cwd() / \"scratch\").resolve())))\n");
+    out.push_str("    outputs = Path(os.environ.setdefault(\"EOSTAGE_OUTPUTS_DIR\", str((scratch / \"outputs\").resolve())))\n");
+    out.push_str("    scratch.mkdir(parents=True, exist_ok=True)\n");
+    out.push_str("    outputs.mkdir(parents=True, exist_ok=True)\n");
+    out.push_str("    mounts = _resolve_mounts(MANIFEST.get(\"mounts_template\", {}))\n");
+    out.push_str("    os.environ.setdefault(\"EOSTAGE_MOUNTS_JSON\", json.dumps(mounts))\n");
+    out.push_str("    for step in MANIFEST.get(\"steps\", []):\n");
+    out.push_str("        script_path = Path(step[\"script_rel_path\"])\n");
+    out.push_str("        if not script_path.is_file():\n");
+    out.push_str("            raise FileNotFoundError(f\"Missing script: {script_path}\")\n");
+    out.push_str("        if args.verify:\n");
+    out.push_str("            actual = _sha256_file(script_path)\n");
+    out.push_str("            expected = step[\"script_sha256\"]\n");
+    out.push_str("            if actual.lower() != expected.lower():\n");
+    out.push_str(
+        "                raise RuntimeError(f\"Script SHA-256 mismatch for {script_path}\")\n",
+    );
+    out.push_str("        sys.argv = [str(script_path), *step.get(\"args\", [])]\n");
+    out.push_str("        runpy.run_path(str(script_path), run_name=\"__main__\")\n");
+    out.push_str("        if args.verify:\n");
+    out.push_str("            for exp in step.get(\"expected_outputs\", []):\n");
+    out.push_str("                out_path = Path(exp[\"rel_path\"])\n");
+    out.push_str("                if not out_path.is_file():\n");
+    out.push_str(
+        "                    raise FileNotFoundError(f\"Expected output missing: {out_path}\")\n",
+    );
+    out.push_str("                if _sha256_file(out_path).lower() != exp[\"sha256\"].lower():\n");
+    out.push_str(
+        "                    raise RuntimeError(f\"Output SHA-256 mismatch for {out_path}\")\n\n",
+    );
+    out.push_str("if __name__ == \"__main__\":\n");
+    out.push_str("    main()\n");
+    out
+}
+
+fn build_standalone_reproduce_sh(manifest: &StandaloneReproManifest) -> String {
+    let mut out = String::new();
+    out.push_str("#!/usr/bin/env sh\n");
+    out.push_str("# Zero-EOStage-dependency standalone POSIX shell replay script.\n");
+    out.push_str("set -eu\n");
+    out.push_str("export PROJ_NETWORK=OFF\n");
+    out.push_str(
+        "export EOSTAGE_WORKSPACE_SCRATCH=\"${EOSTAGE_WORKSPACE_SCRATCH:-$(pwd)/scratch}\"\n",
+    );
+    out.push_str("export EOSTAGE_OUTPUTS_DIR=\"${EOSTAGE_OUTPUTS_DIR:-$EOSTAGE_WORKSPACE_SCRATCH/outputs}\"\n");
+    out.push_str("mkdir -p \"$EOSTAGE_WORKSPACE_SCRATCH\" \"$EOSTAGE_OUTPUTS_DIR\"\n");
+    for alias in manifest.mounts_template.keys() {
+        let var = mount_env_var_name(alias);
+        out.push_str(&format!(
+            "# Required external data mount '{alias}': export {var}=/path/to/{alias}\n"
+        ));
+    }
+    for step in &manifest.steps {
+        let mut cmd_parts = vec![
+            "python3".to_owned(),
+            shell_single_quote(&step.script_rel_path),
+        ];
+        for arg in &step.args {
+            cmd_parts.push(shell_single_quote(arg));
+        }
+        out.push_str(&cmd_parts.join(" "));
+        out.push('\n');
+    }
+    out
+}
+
+/// Exports the verified provenance bundle to `out_dir`, copying only
+/// SHA-256-verified scripts confined inside `workspace_root` (never copying raw
+/// read-only data mounts).
+pub fn write_export_bundle_to_dir(
+    workspace_root: &Path,
+    out_dir: &Path,
+    options: &LineageExportOptions,
+) -> Result<WrittenExportBundle, LineageExportError> {
+    let bundle = export_workspace_lineage(workspace_root, options)?;
+
+    let prov_dir = out_dir.join("provenance");
+    fs::create_dir_all(&prov_dir)?;
+
+    let prov_jsonld_path = prov_dir.join("prov.jsonld");
+    let stac_processing_path = prov_dir.join("stac_processing.json");
+    let repro_manifest_path = out_dir.join("repro_manifest.json");
+    let mounts_example_path = out_dir.join("mounts.example.json");
+    let reproduce_py_path = out_dir.join("reproduce.py");
+    let reproduce_sh_path = out_dir.join("reproduce.sh");
+
+    write_pretty_json(&prov_jsonld_path, &bundle.prov_jsonld)?;
+    write_pretty_json(&stac_processing_path, &bundle.stac_processing)?;
+    write_pretty_json(
+        &repro_manifest_path,
+        &serde_json::to_value(&bundle.repro_manifest)
+            .map_err(|e| LineageExportError::Io(e.to_string()))?,
+    )?;
+    write_pretty_json(
+        &mounts_example_path,
+        &serde_json::to_value(&bundle.repro_manifest.mounts_template)
+            .map_err(|e| LineageExportError::Io(e.to_string()))?,
+    )?;
+    fs::write(&reproduce_py_path, bundle.reproduce_py.as_bytes())?;
+    fs::write(&reproduce_sh_path, bundle.reproduce_sh.as_bytes())?;
+
+    let mut copied_scripts = Vec::new();
+    let mut seen_scripts = BTreeSet::new();
+    for step in &bundle.repro_manifest.steps {
+        if !seen_scripts.insert(step.script_rel_path.clone()) {
+            continue;
+        }
+        let parts = validate_confined_rel_path(&step.script_rel_path, "script_rel_path")?;
+        let src_path = resolve_confined_existing_file(workspace_root, &parts, "script_rel_path")?;
+        let meta = fs::metadata(&src_path)?;
+        if meta.len() > MAX_COPY_SCRIPT_BYTES {
+            return Err(LineageExportError::PathEscape(format!(
+                "script '{}' exceeds 2 MiB export limit",
+                step.script_rel_path
+            )));
+        }
+        let actual_sha = sha256_file(&src_path)?;
+        if !actual_sha.eq_ignore_ascii_case(&step.script_sha256) {
+            return Err(LineageExportError::ScriptIntegrityMismatch(format!(
+                "script '{}' SHA-256 mismatch (expected {}, actual {actual_sha})",
+                step.script_rel_path, step.script_sha256
+            )));
+        }
+        let dst_path = out_dir.join(&step.script_rel_path);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src_path, &dst_path)?;
+        copied_scripts.push(step.script_rel_path.clone());
+    }
+
+    Ok(WrittenExportBundle {
+        out_dir: out_dir.to_path_buf(),
+        prov_jsonld_path,
+        stac_processing_path,
+        repro_manifest_path,
+        mounts_example_path,
+        reproduce_py_path,
+        reproduce_sh_path,
+        copied_scripts,
+    })
+}
+
+fn write_pretty_json(path: &Path, val: &Value) -> Result<(), LineageExportError> {
+    let mut bytes =
+        serde_json::to_vec_pretty(val).map_err(|e| LineageExportError::Io(e.to_string()))?;
+    bytes.push(b'\n');
+    let mut fh = File::create(path)?;
+    fh.write_all(&bytes)?;
+    fh.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo_compute::{
+        append_lineage_entry, sha256_hex, GeoComputeScriptInfo, LineageInput, LineageOutput,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-lin-export-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(dir.join(".eostage")).unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::create_dir_all(dir.join("scratch/outputs")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn prov_o_stac_and_repro_bundle_roundtrip_with_run_filter_and_zero_mount_leak() {
+        let ws = temp_ws("roundtrip");
+        let raw_mount = temp_ws("raw-tb-mount");
+        let huge_stub = raw_mount.join("S1A_IW_SLC_HUGE.zip");
+        fs::write(&huge_stub, b"RAW-MOUNT-DO-NOT-BUNDLE").unwrap();
+
+        let s1 = "print('step1')\n";
+        let s2 = "print('step2')\n";
+        let s1_sha = sha256_hex(s1.as_bytes());
+        let s2_sha = sha256_hex(s2.as_bytes());
+        fs::write(ws.join("scripts/step1.py"), s1).unwrap();
+        fs::write(ws.join("scripts/step2.py"), s2).unwrap();
+
+        let lineage_path = ws.join(".eostage/lineage.jsonl");
+        let env = EnvFingerprint {
+            kind: "conda".into(),
+            name: "geo-sci".into(),
+            python_version: "3.11.9".into(),
+            key_packages: BTreeMap::from([
+                ("rasterio".to_owned(), "1.4.2".to_owned()),
+                ("numpy".to_owned(), "2.1.0".to_owned()),
+            ]),
+        };
+
+        let e1 = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_001".into(),
+            run_id: "run_001".into(),
+            workspace_id: "ws-sci".into(),
+            session_id: Some("sess-1".into()),
+            timestamp_utc: "2026-12-25T10:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![LineageInput {
+                alias: "raw_s1".into(),
+                uri: format!("file://{}", raw_mount.display()),
+                access: "read_only_mount".into(),
+            }],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/step1.py".into(),
+                sha256: s1_sha.clone(),
+            },
+            args: vec!["--orbit".into(), "113".into()],
+            env_fingerprint: env.clone(),
+            exit_code: 0,
+            duration_ms: 150,
+            outputs: vec![LineageOutput {
+                rel_path: "scratch/outputs/step1.tif".into(),
+                sha256: "1".repeat(64),
+                size_bytes: 4096,
+                valid_fraction: Some(0.95),
+                crs: Some("EPSG:32649".into()),
+            }],
+            prev_entry_sha256: String::new(),
+        };
+        let e2 = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_002".into(),
+            run_id: "run_002".into(),
+            workspace_id: "ws-sci".into(),
+            session_id: Some("sess-1".into()),
+            timestamp_utc: "2026-12-25T10:05:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/step2.py".into(),
+                sha256: s2_sha,
+            },
+            args: vec!["scratch/outputs/step1.tif".into()],
+            env_fingerprint: env,
+            exit_code: 0,
+            duration_ms: 80,
+            outputs: vec![LineageOutput {
+                rel_path: "scratch/outputs/final.tif".into(),
+                sha256: "2".repeat(64),
+                size_bytes: 2048,
+                valid_fraction: Some(0.98),
+                crs: Some("EPSG:32649".into()),
+            }],
+            prev_entry_sha256: String::new(),
+        };
+        append_lineage_entry(&lineage_path, e1).unwrap();
+        append_lineage_entry(&lineage_path, e2).unwrap();
+
+        let bundle = export_workspace_lineage(&ws, &LineageExportOptions::default()).unwrap();
+
+        // 1. Verify W3C PROV-O JSON-LD structure
+        let graph = bundle.prov_jsonld["@graph"].as_array().unwrap();
+        let has_type = |t: &str| {
+            graph.iter().any(|n| match &n["@type"] {
+                Value::String(s) => s == t,
+                Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(t)),
+                _ => false,
+            })
+        };
+        assert!(has_type("prov:Agent"));
+        assert!(has_type("prov:Activity"));
+        assert!(has_type("prov:Entity"));
+        let prov_str = serde_json::to_string(&bundle.prov_jsonld).unwrap();
+        assert!(prov_str.contains("prov:used"));
+        assert!(prov_str.contains("prov:wasGeneratedBy"));
+        assert!(prov_str.contains("prov:wasDerivedFrom"));
+        // Must never leak raw mount path into PROV-O output!
+        assert!(!prov_str.contains(&raw_mount.to_string_lossy().to_string()));
+        assert!(prov_str.contains("${EOSTAGE_MOUNT_RAW_S1}"));
+
+        // 2. Verify STAC Processing Extension fragment
+        assert_eq!(
+            bundle.stac_processing["properties"]["processing:level"],
+            json!("L2")
+        );
+        assert!(bundle.stac_processing["properties"]["processing:lineage"]
+            .as_str()
+            .unwrap()
+            .contains("scripts/step1.py"));
+        assert_eq!(
+            bundle.stac_processing["properties"]["processing:software"]["rasterio"],
+            json!("1.4.2")
+        );
+
+        // 3. Verify Standalone Reproduction Manifest & runners
+        assert_eq!(bundle.repro_manifest.entries_count, 2);
+        assert_eq!(
+            bundle
+                .repro_manifest
+                .mounts_template
+                .get("raw_s1")
+                .map(String::as_str),
+            Some("${EOSTAGE_MOUNT_RAW_S1}")
+        );
+        assert!(bundle.reproduce_py.contains("#!/usr/bin/env python3"));
+        assert!(bundle.reproduce_py.contains("PROJ_NETWORK"));
+        assert!(!bundle.reproduce_py.contains("import eostage"));
+        assert!(bundle.reproduce_sh.contains("export PROJ_NETWORK=OFF"));
+        assert!(bundle
+            .reproduce_sh
+            .contains("python3 'scripts/step1.py' '--orbit' '113'"));
+
+        // 4. Optional run_id filter
+        let filtered = export_workspace_lineage(
+            &ws,
+            &LineageExportOptions {
+                run_id: Some("run_001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.repro_manifest.entries_count, 1);
+        assert_eq!(filtered.repro_manifest.steps[0].run_id, "run_001");
+
+        // 5. Write bundle to disk: scripts copied & verified, raw TB mount NEVER bundled
+        let out_dir = temp_ws("out-bundle");
+        let written =
+            write_export_bundle_to_dir(&ws, &out_dir, &LineageExportOptions::default()).unwrap();
+        assert!(written.prov_jsonld_path.is_file());
+        assert!(written.stac_processing_path.is_file());
+        assert!(written.repro_manifest_path.is_file());
+        assert!(written.mounts_example_path.is_file());
+        assert!(written.reproduce_py_path.is_file());
+        assert!(written.reproduce_sh_path.is_file());
+        assert_eq!(written.copied_scripts.len(), 2);
+        assert!(!out_dir.join("S1A_IW_SLC_HUGE.zip").exists());
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&raw_mount);
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn rejects_path_escape_tampered_chain_and_symlink_escape() {
+        let ws = temp_ws("escape");
+        let lineage_path = ws.join(".eostage/lineage.jsonl");
+
+        // 1. Path traversal in script.rel_path rejected
+        let bad_entry = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_bad".into(),
+            run_id: "run_bad".into(),
+            workspace_id: "ws-bad".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T10:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "../outside_secret.py".into(),
+                sha256: "a".repeat(64),
+            },
+            args: vec![],
+            env_fingerprint: EnvFingerprint::default(),
+            exit_code: 0,
+            duration_ms: 10,
+            outputs: vec![],
+            prev_entry_sha256: String::new(),
+        };
+        append_lineage_entry(&lineage_path, bad_entry).unwrap();
+        let err = export_workspace_lineage(&ws, &LineageExportOptions::default()).unwrap_err();
+        assert!(matches!(err, LineageExportError::PathEscape(_)), "{err:?}");
+
+        // 2. Output path traversal rejected in pure export_entries_to_bundle
+        let bad_out = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_bad_out".into(),
+            run_id: "run_bad_out".into(),
+            workspace_id: "ws-bad".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T10:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/ok.py".into(),
+                sha256: "a".repeat(64),
+            },
+            args: vec![],
+            env_fingerprint: EnvFingerprint::default(),
+            exit_code: 0,
+            duration_ms: 10,
+            outputs: vec![LineageOutput {
+                rel_path: "../../etc/passwd".into(),
+                sha256: "b".repeat(64),
+                size_bytes: 10,
+                valid_fraction: None,
+                crs: None,
+            }],
+            prev_entry_sha256: String::new(),
+        };
+        let out_err =
+            export_entries_to_bundle(&[bad_out], &LineageExportOptions::default()).unwrap_err();
+        assert!(
+            matches!(out_err, LineageExportError::PathEscape(_)),
+            "{out_err:?}"
+        );
+
+        // 3. Tampered lineage.jsonl rejected fail-closed
+        fs::write(&lineage_path, "{\"tampered\":true}\n").unwrap();
+        let corrupt = export_workspace_lineage(&ws, &LineageExportOptions::default()).unwrap_err();
+        assert!(
+            matches!(corrupt, LineageExportError::ChainCorrupt(_)),
+            "{corrupt:?}"
+        );
+
+        // 4. Symlink escape on .eostage directory rejected
+        #[cfg(unix)]
+        {
+            let ext = temp_ws("ext-dot");
+            let sym_ws = temp_ws("sym-ws");
+            let _ = fs::remove_dir_all(sym_ws.join(".eostage"));
+            std::os::unix::fs::symlink(ext.join(".eostage"), sym_ws.join(".eostage")).unwrap();
+            let sym_err =
+                export_workspace_lineage(&sym_ws, &LineageExportOptions::default()).unwrap_err();
+            assert!(
+                matches!(sym_err, LineageExportError::PathEscape(_)),
+                "{sym_err:?}"
+            );
+            let _ = fs::remove_dir_all(&ext);
+            let _ = fs::remove_dir_all(&sym_ws);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+}

@@ -174,6 +174,8 @@ pub struct GeoComputeOutput {
     pub logs: GeoComputeLogs,
     pub artifacts: Vec<GeoComputeArtifact>,
     pub lineage_entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_guard: Option<crate::physics_guard::PhysicsGuardReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +461,50 @@ pub fn validate_geo_compute_input(input: &GeoComputeInput) -> Result<String, Geo
         }
     }
     Ok(normalized_script)
+}
+
+/// Runs deterministic 4-domain physics guard pre-flight checks on a
+/// `geo_compute` input (combining inline `script_content` with optional caller
+/// metadata such as AOI centroid, DEM vertical datum, SAR stack metadata, or
+/// optical calibration flags).
+pub fn preflight_geo_compute(
+    input: &GeoComputeInput,
+    extra_ctx: Option<&crate::physics_guard::PhysicsPreflightContext>,
+) -> crate::physics_guard::PhysicsGuardReport {
+    let mut ctx = extra_ctx.cloned().unwrap_or_default();
+    if ctx.script_rel_path.is_none() {
+        ctx.script_rel_path = Some(input.script_rel_path.clone());
+    }
+    if ctx.script_content.is_none() {
+        ctx.script_content = input.script_content.clone();
+    }
+    crate::physics_guard::evaluate_preflight(&ctx)
+}
+
+/// Runs deterministic post-flight physics guard checks across all produced
+/// `geo_compute` artifacts that have numeric health summaries.
+pub fn postflight_geo_compute(
+    artifacts: &[GeoComputeArtifact],
+) -> crate::physics_guard::PhysicsGuardReport {
+    let contexts: Vec<crate::physics_guard::PostflightArtifactContext> = artifacts
+        .iter()
+        .filter_map(|art| {
+            art.health_check
+                .as_ref()
+                .map(|hc| crate::physics_guard::PostflightArtifactContext {
+                    rel_path: art.rel_path.clone(),
+                    health_check: hc.clone(),
+                    vertical_datum: None,
+                    is_cross_source_dem_diff: false,
+                    is_constant_mask_expected: false,
+                    physical_quantity: None,
+                    sar_mean_coherence: None,
+                    sar_phase_closure_median_rad: None,
+                    sar_phase_closure_valid_pixels: None,
+                })
+        })
+        .collect();
+    crate::physics_guard::evaluate_postflight(&contexts)
 }
 
 /// Validates a zip archive against zip-bomb limits (1 GiB uncompressed total,
@@ -1085,5 +1131,55 @@ mod tests {
         assert!(sha256_file_cancellable(&sample_file, Some(&cancelled)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_compute_preflight_and_postflight_physics_guard_wire_cleanly() {
+        let blocked_input = GeoComputeInput {
+            workspace_id: "ws-phy".into(),
+            script_rel_path: "scripts/bad.py".into(),
+            script_content: Some("import pickle\n".into()),
+            env_name: None,
+            args: vec![],
+            input_mounts: vec![],
+            timeout_sec: 60,
+            auto_inspect: true,
+        };
+        let pre = preflight_geo_compute(&blocked_input, None);
+        assert!(pre.has_blocking());
+        assert!(pre.rule_ids().contains(&"PHY-OPT-004".to_owned()));
+
+        let clean_input = GeoComputeInput {
+            workspace_id: "ws-phy".into(),
+            script_rel_path: "scripts/good.py".into(),
+            script_content: Some("print('ok')\n".into()),
+            env_name: None,
+            args: vec![],
+            input_mounts: vec![],
+            timeout_sec: 60,
+            auto_inspect: true,
+        };
+        let pre_ok = preflight_geo_compute(&clean_input, None);
+        assert!(pre_ok.passed);
+
+        let bad_artifact = GeoComputeArtifact {
+            rel_path: "scratch/outputs/empty.tif".into(),
+            uri: "file:///ws/scratch/outputs/empty.tif".into(),
+            kind: "geotiff".into(),
+            size_bytes: 128,
+            sha256: "a".repeat(64),
+            health_check: Some(summarize_numeric_samples(
+                &[-9999.0, -9999.0],
+                Some(-9999.0),
+                None,
+                vec![1, 1, 2],
+                Some("float32".into()),
+            )),
+            quicklook: None,
+        };
+        let post = postflight_geo_compute(&[bad_artifact]);
+        assert!(post.has_blocking());
+        assert!(post.rule_ids().contains(&"PHY-CRS-003".to_owned()));
+        assert!(post.rule_ids().contains(&"PHY-OPT-003".to_owned()));
     }
 }

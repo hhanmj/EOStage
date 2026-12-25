@@ -42,11 +42,13 @@ use insar_agent::compute_target::{
 use insar_agent::data_uri::DataURI;
 use insar_agent::geo_compute::{
     append_lineage_entry, enforce_truncation_receipt_parity, filter_extra_env, inspect_zip_safety,
-    sha256_file_cancellable, summarize_numeric_samples, validate_geo_compute_input,
-    write_run_manifest, GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs,
-    GeoComputeOutput, GeoComputeScriptInfo, GeoComputeStatus, LineageEntry, LineageInput,
-    LineageOutput, DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES,
+    postflight_geo_compute, preflight_geo_compute, sha256_file_cancellable,
+    summarize_numeric_samples, validate_geo_compute_input, write_run_manifest, GeoComputeArtifact,
+    GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs, GeoComputeOutput, GeoComputeScriptInfo,
+    GeoComputeStatus, LineageEntry, LineageInput, LineageOutput, DEFAULT_MAX_SCRATCH_BYTES,
+    DEFAULT_MAX_SCRATCH_FILES,
 };
+use insar_agent::lineage_fingerprint::fingerprint_artifact_cancellable;
 use insar_agent::local_files::{
     classify_workspace_path, write_atomic_in_place, WorkspacePathPolicy, WorkspaceZone,
 };
@@ -1639,6 +1641,26 @@ pub fn execute_geo_compute_request(
         write_atomic_in_place(&script_abs, content.as_bytes(), workspace_policy)
             .map_err(|e| format!("GEO_COMPUTE_WRITE_DENIED: {e}"))?;
     }
+    let preflight_script = input
+        .script_content
+        .clone()
+        .or_else(|| fs::read_to_string(&script_abs).ok());
+    let preflight_ctx = insar_agent::physics_guard::PhysicsPreflightContext {
+        script_rel_path: Some(normalized_script_rel.clone()),
+        script_content: preflight_script,
+        ..Default::default()
+    };
+    let mut physics_report = preflight_geo_compute(input, Some(&preflight_ctx));
+    if physics_report.has_blocking() {
+        let rules = physics_report.rule_ids().join(", ");
+        let summary = physics_report
+            .findings
+            .iter()
+            .map(|f| format!("[{}] {}", f.rule_id, f.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("GEO_COMPUTE_PHYSICS_BLOCKED ({rules}): {summary}"));
+    }
     let script_sha256 = sha256_file_cancellable(&script_abs, Some(cancel_flag))
         .map_err(|e| format!("GEO_COMPUTE_SCRIPT_MISSING: {e}"))?;
 
@@ -1741,8 +1763,8 @@ pub fn execute_geo_compute_request(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let sha256 = match sha256_file_cancellable(path, Some(cancel_flag)) {
-            Ok(digest) => digest,
+        let sha256 = match fingerprint_artifact_cancellable(path, Some(cancel_flag)) {
+            Ok(fp) => fp.digest,
             Err(_) if cancel_flag.load(Ordering::Acquire) => {
                 status = GeoComputeStatus::Cancelled;
                 break;
@@ -1823,6 +1845,9 @@ pub fn execute_geo_compute_request(
     append_lineage_entry(&workspace_policy.lineage_log, lineage_entry)
         .map_err(|e| format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"))?;
 
+    let postflight_report = postflight_geo_compute(&artifacts);
+    physics_report.merge(postflight_report);
+
     let mut manifest = json!({
         "schema_version": 1,
         "run_id": run_id,
@@ -1839,6 +1864,12 @@ pub fn execute_geo_compute_request(
         "total_artifacts_count": total_artifacts_count,
         "inspected_artifacts_count": inspected_artifacts_count,
         "inspection_capped": inspection_capped,
+        "physics_guard": {
+            "passed": physics_report.passed,
+            "highest_severity": physics_report.highest_severity,
+            "findings_count": physics_report.findings.len(),
+            "rule_ids": physics_report.rule_ids(),
+        },
     });
     enforce_truncation_receipt_parity(&mut manifest, truncated);
     let _ = write_run_manifest(&run_dir, &manifest);
@@ -1875,6 +1906,7 @@ pub fn execute_geo_compute_request(
         logs,
         artifacts,
         lineage_entry_id,
+        physics_guard: Some(physics_report),
     })
 }
 
