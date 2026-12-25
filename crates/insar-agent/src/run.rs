@@ -281,6 +281,10 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
             let mut safe = serde_json::Map::new();
             for (key, entry) in map {
                 let lower = key.to_ascii_lowercase();
+                let allowed_usage_metric_key = matches!(
+                    lower.as_str(),
+                    "input_tokens" | "output_tokens" | "max_input_tokens"
+                ) && entry.is_u64();
                 if [
                     "token",
                     "password",
@@ -295,6 +299,7 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
                 .iter()
                 .any(|s| lower.contains(s))
                     && !insar_agent_model::privacy::is_allowed_token_budget_key(&lower)
+                    && !allowed_usage_metric_key
                 {
                     return Err(RunError::Unsafe);
                 }
@@ -359,7 +364,10 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
             }) {
                 return Err(RunError::Unsafe);
             }
-            let stripped = kept.replace("https://", "").replace("http://", "");
+            let handles_stripped = crate::subagent_verify::strip_safe_artifact_handle_tokens(kept);
+            let stripped = handles_stripped
+                .replace("https://", "")
+                .replace("http://", "");
             let text = stripped.as_str();
             // Paths may be embedded within prose: conservative refusal is safer
             // than an incomplete regex scrub. Allowed refs must be relative.

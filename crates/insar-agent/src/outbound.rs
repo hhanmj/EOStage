@@ -32,7 +32,42 @@ fn safe_text(text: &str) -> bool {
 }
 /// A word as it may be sent: itself, the check's rewrite of it when that
 /// passes in turn, else [`TEXT_MARKER`].
+fn trim_handle_wrapper(word: &str) -> &str {
+    word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | '.'
+                | ';'
+                | '【'
+                | '】'
+                | '（'
+                | '）'
+                | '《'
+                | '》'
+                | '。'
+                | '，'
+                | '；'
+        )
+    })
+}
+
 fn sendable_word(word: &str) -> String {
+    if crate::subagent_verify::is_safe_artifact_handle_token(trim_handle_wrapper(word))
+        && safe_text(word)
+    {
+        return word.to_owned();
+    }
     if safe_text(word) {
         return word.to_owned();
     }
@@ -390,6 +425,9 @@ fn secret_span(run: &str) -> Option<(usize, usize)> {
 /// `word` with each secret-shaped run inside it replaced: the run may sit
 /// after Chinese text or an opening mark (`令牌【<jwt>】`, a backquote).
 fn shape_word(word: &str) -> String {
+    if crate::subagent_verify::is_safe_artifact_handle_token(trim_handle_wrapper(word)) {
+        return word.to_owned();
+    }
     let mut output = String::with_capacity(word.len());
     let mut rest = word;
     while let Some(start) = rest.find(secret_char) {
@@ -1177,6 +1215,9 @@ fn path_runs(text: &str) -> String {
 
 /// A string value as it may travel inside a JSON string.
 fn nested_string(text: &str) -> Value {
+    if crate::subagent_verify::is_safe_artifact_handle_token(text) && safe_text(text) {
+        return json!(text);
+    }
     // A credential header in a tool result (the loop's scrub may have left
     // `Bearer [redacted] <token>`) goes before the word checks.
     let redacted = redact_credentials(text);
@@ -1216,9 +1257,14 @@ pub fn nested_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(key, _)| {
+                .filter(|(key, entry)| {
                     let mut probe = serde_json::Map::new();
-                    probe.insert((*key).clone(), Value::Null);
+                    let probe_val = if entry.is_u64() {
+                        (*entry).clone()
+                    } else {
+                        Value::Null
+                    };
+                    probe.insert((*key).clone(), probe_val);
                     crate::run::safe_value(&Value::Object(probe)).is_ok()
                         && serde_json::to_string(key.as_str())
                             .map(|escaped| safe_text(&escaped))

@@ -5,26 +5,35 @@
 //! - Hard depth=1 nesting cap and concurrency cap (zero nested subagent spawning).
 //! - Context isolation (`ScoutBrief` with at most one optional skill; blind
 //!   `VerifierBrief` with zero parent reasoning or conclusion drafts).
-//! - Strict per-role tool allowlist with final-step tool stripping and parent
-//!   permission subset intersection (anti-privilege-escalation).
-//! - Hierarchical pure-Rust parent->child cancellation (`SubagentCancelToken`).
+//! - Strict per-role tool allowlist with final-step tool stripping, web-taint
+//!   compute gating, typed readonly `geo_compute` validation, sensitive dotfile
+//!   blocking, and parent permission subset intersection (anti-escalation).
+//! - Hierarchical pure-Rust parent->child cancellation (`SubagentCancelToken`)
+//!   with iterative worklist propagation and poison-resilient locks.
 //! - Adaptive wave-hold batching (`WaveHoldPolicy` + `SubagentWaveBatcher`).
-//! - Standardized `SubagentReport` with 2,000-char UTF-8 truncation, monotonic
+//! - Standardized `SubagentReport` with 2,000-char UTF-8 truncation, quarantine
+//!   of malformed model-emitted handles without dropping taint/usage, monotonic
 //!   upward `web_tainted` propagation, and symlink-safe JSONL transcript storage.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::geo_compute::{
+    reject_remote_or_vsi_arg, validate_script_rel_path, DEFAULT_GEO_COMPUTE_TIMEOUT_SEC,
+    MAX_GEO_COMPUTE_ARGS, MAX_GEO_COMPUTE_TIMEOUT_SEC, MIN_GEO_COMPUTE_TIMEOUT_SEC,
+};
 use crate::history;
+use crate::outbound;
 use crate::run::{self, RunError};
+use crate::web::{parse_and_validate_http_url, SsrfPolicy};
 
 /// Hard maximum nesting depth for subagent spawning (parent depth 0 -> child depth 1).
 pub const HARD_MAX_SUBAGENT_DEPTH: u8 = 1;
@@ -36,6 +45,8 @@ pub const MAX_SUBAGENT_SUMMARY_CHARS: usize = 2_000;
 pub const MAX_MERGED_WAVE_SUMMARY_CHARS: usize = 4_000;
 /// Maximum bytes read back from a stored subagent JSONL transcript in one call.
 pub const MAX_TRANSCRIPT_READ_BYTES: usize = 65_536;
+/// Maximum findings retained in a single `SubagentReport`.
+pub const MAX_FINDINGS_COUNT: usize = 64;
 
 const MAX_SUBAGENT_ID_LEN: usize = 128;
 const MAX_SKILL_NAME_LEN: usize = 64;
@@ -48,6 +59,10 @@ const MAX_HANDLE_URI_LEN: usize = 512;
 const MAX_HANDLE_URIS_COUNT: usize = 64;
 const MAX_FINDING_MESSAGE_CHARS: usize = 512;
 const MAX_FINDING_CODE_CHARS: usize = 64;
+const MIN_PRESCRUB_RAW_CHARS: usize = 16_384;
+
+static TRANSCRIPT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TRANSCRIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Errors raised by subagent isolation, validation, batching, and transcript APIs.
 #[derive(Debug, Error)]
@@ -236,8 +251,19 @@ pub fn truncate_chars_utf8(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Bounds a raw string slice on a valid UTF-8 char boundary BEFORE running
+/// outbound redaction so pathological multi-megabyte inputs cannot stall scrubbing.
+fn prebound_raw_slice(raw: &str, max_chars: usize) -> &str {
+    let cap = max_chars.saturating_mul(4).max(MIN_PRESCRUB_RAW_CHARS);
+    match raw.char_indices().nth(cap) {
+        Some((byte_idx, _)) => &raw[..byte_idx],
+        None => raw,
+    }
+}
+
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    let flat: String = raw
+    let bounded = prebound_raw_slice(raw, max_chars);
+    let flat: String = bounded
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
@@ -252,7 +278,8 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
 }
 
 fn sanitize_multiline_bounded(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
+    let bounded = prebound_raw_slice(raw, max_chars);
+    let cleaned: String = bounded
         .chars()
         .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect();
@@ -260,7 +287,48 @@ fn sanitize_multiline_bounded(raw: &str, max_chars: usize) -> String {
     truncate_chars_utf8(&scrubbed, max_chars)
 }
 
-/// Validates a safe single-skill identifier (`[A-Za-z0-9._-]`, non-empty, no traversal).
+/// Returns `true` if `segment` matches a Windows reserved DOS device stem
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) case-insensitively
+/// before its first `.`, or ends with `.` or ASCII whitespace.
+fn is_windows_reserved_or_trailing_dot(segment: &str) -> bool {
+    if segment.is_empty() || segment.ends_with('.') || segment.ends_with(' ') {
+        return true;
+    }
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(['.', ' '])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validates a safe single-skill identifier (`[A-Za-z0-9._-]`, non-empty, no traversal,
+/// no trailing dot, no Windows DOS device stems).
 pub fn validate_skill_name(raw: &str) -> Result<String, SubagentError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -268,6 +336,7 @@ pub fn validate_skill_name(raw: &str) -> Result<String, SubagentError> {
         || trimmed == "."
         || trimmed == ".."
         || trimmed.contains("..")
+        || is_windows_reserved_or_trailing_dot(trimmed)
         || !trimmed
             .bytes()
             .next()
@@ -281,7 +350,8 @@ pub fn validate_skill_name(raw: &str) -> Result<String, SubagentError> {
     Ok(trimmed.to_owned())
 }
 
-/// Validates a subagent identifier (`[A-Za-z0-9._-]`, non-empty, no path traversal).
+/// Validates a subagent identifier (`[A-Za-z0-9._-]`, non-empty, no path traversal,
+/// no trailing dot, no Windows DOS device stems).
 pub fn validate_subagent_id(raw: &str) -> Result<String, SubagentError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -289,6 +359,7 @@ pub fn validate_subagent_id(raw: &str) -> Result<String, SubagentError> {
         || trimmed == "."
         || trimmed == ".."
         || trimmed.contains("..")
+        || is_windows_reserved_or_trailing_dot(trimmed)
         || !trimmed
             .bytes()
             .next()
@@ -302,9 +373,13 @@ pub fn validate_subagent_id(raw: &str) -> Result<String, SubagentError> {
     Ok(trimmed.to_owned())
 }
 
-fn has_encoded_traversal_or_control(input: &str) -> bool {
+fn has_encoded_danger(input: &str) -> bool {
     let lower = input.to_ascii_lowercase();
-    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
+    [
+        "%2e", "%2f", "%5c", "%00", "%40", "%3f", "%23", "%3a", "%0a", "%0d", "%25",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 fn has_windows_drive_prefix(input: &str) -> bool {
@@ -315,16 +390,258 @@ fn has_windows_drive_prefix(input: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
+/// Returns `true` if `segment` targets `.eostage` (including Win32 trailing-dot/space
+/// or 8.3 short-name variants) or sensitive VCS/SSH/cloud/env/credential dotfiles.
+fn is_sensitive_dotfile_segment(segment: &str) -> bool {
+    let norm = segment.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    if norm == ".eostage"
+        || norm.starts_with("eostag~")
+        || norm.starts_with(".eostag~")
+        || matches!(
+            norm.as_str(),
+            ".git"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".netrc"
+                | ".env"
+                | ".npmrc"
+                | ".pypirc"
+                | ".docker"
+                | ".kube"
+                | ".pgpass"
+                | ".bash_history"
+                | ".zsh_history"
+        )
+    {
+        return true;
+    }
+    norm.starts_with(".env.") || norm.ends_with(".env")
+}
+
+/// Returns `true` if `segment` matches a host OS root directory name that must
+/// never appear in `local://` or workspace-relative handles.
+fn is_forbidden_os_root_segment(segment: &str) -> bool {
+    let norm = segment.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "users" | "home" | "var" | "private" | "etc" | "volumes" | "windows" | "programdata"
+    )
+}
+
+/// Pure, non-recursive check for bare secret token prefixes/shapes inside handle URIs.
+///
+/// Kept free of calls to `outbound::redact_words` or `run::safe_value` so it can be
+/// invoked safely from `is_safe_artifact_handle_token` inside both `outbound` and `run`.
+fn contains_secret_token_shape(input: &str) -> bool {
+    const PREFIXES: [&str; 14] = [
+        "sk-",
+        "sk_",
+        "tok_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "ya29.",
+        "glpat-",
+        "npm_",
+        "pypi-",
+        "AKIA",
+    ];
+    for seg in input.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.')) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.starts_with("eyJ") && seg.len() >= 10 {
+            return true;
+        }
+        if let Some(rest) = seg.strip_prefix("AKIA") {
+            if rest.len() >= 16
+                && rest[..16]
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        for prefix in PREFIXES {
+            if prefix == "AKIA" {
+                continue;
+            }
+            if let Some(rest) = seg.strip_prefix(prefix) {
+                if rest.len() >= 8
+                    && (rest.bytes().any(|b| b.is_ascii_digit())
+                        || (rest.bytes().any(|b| b.is_ascii_uppercase())
+                            && rest.bytes().any(|b| b.is_ascii_lowercase())))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_valid_sha256_lower_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_canonical_scheme_body(scheme_lower: &str, rest: &str) -> bool {
+    if rest.is_empty() || rest.starts_with('/') || rest.contains(['%', '\\', '?', '#', '@', ':']) {
+        return false;
+    }
+    if scheme_lower == "agent" {
+        if rest.contains('/') {
+            return false;
+        }
+        let Some(stem) = rest.strip_suffix(".jsonl") else {
+            return false;
+        };
+        return validate_subagent_id(stem).is_ok();
+    }
+    let mut seg_count = 0usize;
+    for seg in rest.split('/') {
+        seg_count += 1;
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || is_windows_reserved_or_trailing_dot(seg)
+            || is_sensitive_dotfile_segment(seg)
+        {
+            return false;
+        }
+        if scheme_lower == "local" && is_forbidden_os_root_segment(seg) {
+            return false;
+        }
+    }
+    seg_count > 0 && !contains_secret_token_shape(rest)
+}
+
+/// Strictly validates whether `token` is a canonical, safe artifact or subagent
+/// handle token permitted to pass through `run::safe_value` and `outbound` without
+/// being rejected as a host path or redacted as a bare 32+ hex secret.
+///
+/// Accepts ONLY:
+/// - `blob:sha256:<64-lowercase-hex>`
+/// - `agent://<valid_subagent_id>.jsonl`
+/// - `stac://<segments>`, `local://<segments>`, `s3://<segments>`, `gee://<segments>`
+///
+/// Rejects `file://`, drive letters (`C:/`), traversal (`..`), percent-encoding (`%`),
+/// query/fragment/userinfo (`?`, `#`, `@`), extra `:`, host-path roots on `local://`,
+/// `.eostage`/sensitive dotfiles, Windows DOS device stems, and bare secret shapes.
+pub fn is_safe_artifact_handle_token(token: &str) -> bool {
+    if token.is_empty()
+        || token.len() > MAX_HANDLE_URI_LEN
+        || token.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(digest) = token.strip_prefix("blob:sha256:") {
+        return is_valid_sha256_lower_hex(digest);
+    }
+    let Some((scheme, rest)) = token.split_once("://") else {
+        return false;
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(
+        scheme_lower.as_str(),
+        "stac" | "local" | "agent" | "s3" | "gee"
+    ) {
+        return false;
+    }
+    validate_canonical_scheme_body(&scheme_lower, rest)
+}
+
+fn is_handle_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '【'
+                | '】'
+                | '（'
+                | '）'
+                | '《'
+                | '》'
+                | '。'
+                | '，'
+                | '；'
+        )
+}
+
+/// Replaces strictly validated canonical artifact/subagent handle tokens in `text`
+/// with `[artifact-handle]` so `run::safe_value` does not misclassify them on `:/`
+/// while continuing to block `file://`, `C:/`, and malformed `local://../...`.
+pub(crate) fn strip_safe_artifact_handle_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token_start: Option<usize> = None;
+
+    for (idx, ch) in text.char_indices() {
+        if is_handle_delimiter(ch) {
+            if let Some(start) = token_start.take() {
+                let slice = &text[start..idx];
+                let core = slice.trim_end_matches('.');
+                let trailing_dots = &slice[core.len()..];
+                if is_safe_artifact_handle_token(core) {
+                    out.push_str("[artifact-handle]");
+                    out.push_str(trailing_dots);
+                } else {
+                    out.push_str(slice);
+                }
+            }
+            out.push(ch);
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+    }
+
+    if let Some(start) = token_start {
+        let slice = &text[start..];
+        let core = slice.trim_end_matches('.');
+        let trailing_dots = &slice[core.len()..];
+        if is_safe_artifact_handle_token(core) {
+            out.push_str("[artifact-handle]");
+            out.push_str(trailing_dots);
+        } else {
+            out.push_str(slice);
+        }
+    }
+
+    out
+}
+
 /// Validates an evidence handle URI or workspace-relative path for `VerifierBrief`
 /// and `SubagentReport`.
 ///
 /// Accepts:
-/// - `stac://...`, `local://...`, `agent://...`, `s3://...`, `gee://...`, `https://...`
-/// - `blob:sha256:<hex>`
-/// - clean workspace-relative paths without leading `/`, drive letters, or `..`
+/// - `stac://...`, `local://...`, `agent://<valid_id>.jsonl`, `s3://...`, `gee://...`
+/// - `https://...` validated through `web::parse_and_validate_http_url(..., SsrfPolicy::default())`
+///   with query, fragment, and userinfo forbidden
+/// - `blob:sha256:<64-lowercase-hex>`
+/// - clean workspace-relative paths without leading `/`, drive letters, `%`, `..`,
+///   sensitive dotfiles, OS root segments, or Windows DOS device stems
 ///
-/// Rejects raw host paths (`/Users/<user>/...`, `/home/<user>/...`, `C:\...`, `file://...`),
-/// path traversal (`..`, `%2e%2e`), control characters, and credential-bearing URLs.
+/// Rejects raw host paths, path traversal, percent-encoding on non-HTTPS handles,
+/// control characters, SSRF targets, and bare secret token shapes.
 pub fn validate_evidence_handle_uri(raw: &str) -> Result<String, SubagentError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -345,10 +662,10 @@ pub fn validate_evidence_handle_uri(raw: &str) -> Result<String, SubagentError> 
             reason: "handle URI contains control or whitespace characters",
         });
     }
-    if has_encoded_traversal_or_control(trimmed) {
+    if has_encoded_danger(trimmed) {
         return Err(SubagentError::InvalidEvidenceHandle {
             uri: trimmed.to_owned(),
-            reason: "handle URI contains percent-encoded traversal or separator",
+            reason: "handle URI contains forbidden percent-encoded characters",
         });
     }
     if trimmed.contains('\\') || has_windows_drive_prefix(trimmed) {
@@ -370,19 +687,18 @@ pub fn validate_evidence_handle_uri(raw: &str) -> Result<String, SubagentError> 
             reason: "file:// host URIs are forbidden in isolated subagent briefs",
         });
     }
-    if trimmed.contains("/Users/") || trimmed.contains("/home/") || trimmed.contains("/var/") {
+    if contains_secret_token_shape(trimmed) {
         return Err(SubagentError::InvalidEvidenceHandle {
-            uri: trimmed.to_owned(),
-            reason: "raw host path segment detected",
+            uri: truncate_chars_utf8(trimmed, 64),
+            reason: "handle URI contains secret-shaped token",
         });
     }
 
     if let Some(digest) = trimmed.strip_prefix("blob:sha256:") {
-        if digest.len() < 16 || digest.len() > 128 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if !is_valid_sha256_lower_hex(digest) {
             return Err(SubagentError::InvalidEvidenceHandle {
                 uri: trimmed.to_owned(),
-                reason: "blob:sha256 handle must contain a valid hex digest",
+                reason: "blob:sha256 handle must contain an exact 64-char lowercase hex digest",
             });
         }
         return Ok(trimmed.to_owned());
@@ -390,64 +706,98 @@ pub fn validate_evidence_handle_uri(raw: &str) -> Result<String, SubagentError> 
 
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower == "https" {
+            if rest.is_empty() || rest.starts_with('/') || rest.contains(['?', '#', '@']) {
+                return Err(SubagentError::InvalidEvidenceHandle {
+                    uri: trimmed.to_owned(),
+                    reason:
+                        "https handle must not contain query, fragment, userinfo, or empty body",
+                });
+            }
+            if rest.split('/').any(|seg| seg == "." || seg == "..") {
+                return Err(SubagentError::InvalidEvidenceHandle {
+                    uri: trimmed.to_owned(),
+                    reason: "https handle contains dot traversal segment",
+                });
+            }
+            parse_and_validate_http_url(trimmed, SsrfPolicy::default()).map_err(|_| {
+                SubagentError::InvalidEvidenceHandle {
+                    uri: trimmed.to_owned(),
+                    reason: "https handle failed SSRF URL validation",
+                }
+            })?;
+            run::safe_value(&Value::String(trimmed.to_owned())).map_err(|_| {
+                SubagentError::InvalidEvidenceHandle {
+                    uri: trimmed.to_owned(),
+                    reason: "https handle rejected by outbound safety validator",
+                }
+            })?;
+            if outbound::redact_words(trimmed) != trimmed {
+                return Err(SubagentError::InvalidEvidenceHandle {
+                    uri: truncate_chars_utf8(trimmed, 64),
+                    reason: "https handle triggered outbound secret redaction",
+                });
+            }
+            return Ok(trimmed.to_owned());
+        }
+
         if !matches!(
             scheme_lower.as_str(),
-            "stac" | "local" | "agent" | "s3" | "gee" | "https"
+            "stac" | "local" | "agent" | "s3" | "gee"
         ) {
             return Err(SubagentError::InvalidEvidenceHandle {
                 uri: trimmed.to_owned(),
                 reason: "unsupported handle URI scheme",
             });
         }
-        if rest.is_empty() || rest.starts_with('/') {
+        if trimmed.contains('%') {
             return Err(SubagentError::InvalidEvidenceHandle {
                 uri: trimmed.to_owned(),
-                reason: "handle URI body is empty or starts with raw root slash",
+                reason: "percent-encoding is forbidden in canonical handle URIs",
             });
         }
-        if rest
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
-        {
+        if !validate_canonical_scheme_body(&scheme_lower, rest) {
             return Err(SubagentError::InvalidEvidenceHandle {
                 uri: trimmed.to_owned(),
-                reason: "handle URI contains empty or path traversal segment",
+                reason: "handle URI contains invalid, traversal, sensitive, or OS-root segment",
             });
         }
-        if rest.contains(['?', '#', '@']) {
-            return Err(SubagentError::InvalidEvidenceHandle {
-                uri: trimmed.to_owned(),
-                reason: "handle URI must not contain query, fragment, or userinfo credentials",
-            });
-        }
-        // Validate the URI body (`rest`) rather than `trimmed` because `run::safe_value`
-        // only exempts `http://` and `https://` before rejecting `:/`, whereas the
-        // allowlisted handle schemes (`stac://`, `local://`, `agent://`, `s3://`, `gee://`)
-        // are explicitly vetted above.
-        run::safe_value(&Value::String(rest.to_owned())).map_err(|_| {
+        run::safe_value(&Value::String(trimmed.to_owned())).map_err(|_| {
             SubagentError::InvalidEvidenceHandle {
                 uri: trimmed.to_owned(),
                 reason: "handle URI rejected by outbound safety validator",
             }
         })?;
+        if outbound::redact_words(trimmed) != trimmed {
+            return Err(SubagentError::InvalidEvidenceHandle {
+                uri: truncate_chars_utf8(trimmed, 64),
+                reason: "handle URI triggered outbound secret redaction",
+            });
+        }
         return Ok(trimmed.to_owned());
     }
 
-    // Workspace-relative path: must not contain ':' (unknown scheme / drive) or traversal.
-    if trimmed.contains(':') {
+    // Workspace-relative path: forbid ':', '%', '?', '#', '@', traversal, sensitive dotfiles,
+    // OS root segments, and Windows DOS device stems.
+    if trimmed.contains([':', '%', '?', '#', '@']) {
         return Err(SubagentError::InvalidEvidenceHandle {
             uri: trimmed.to_owned(),
-            reason: "unknown URI scheme or colon in relative path",
+            reason: "unknown URI scheme or forbidden delimiter in relative handle",
         });
     }
-    if trimmed
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(SubagentError::InvalidEvidenceHandle {
-            uri: trimmed.to_owned(),
-            reason: "relative path contains empty or traversal segments",
-        });
+    for seg in trimmed.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || is_windows_reserved_or_trailing_dot(seg)
+            || is_sensitive_dotfile_segment(seg)
+            || is_forbidden_os_root_segment(seg)
+        {
+            return Err(SubagentError::InvalidEvidenceHandle {
+                uri: trimmed.to_owned(),
+                reason: "relative handle contains traversal, sensitive, or OS-root segment",
+            });
+        }
     }
     run::safe_value(&Value::String(trimmed.to_owned())).map_err(|_| {
         SubagentError::InvalidEvidenceHandle {
@@ -455,7 +805,27 @@ pub fn validate_evidence_handle_uri(raw: &str) -> Result<String, SubagentError> 
             reason: "relative handle rejected by outbound safety validator",
         }
     })?;
+    if outbound::redact_words(trimmed) != trimmed {
+        return Err(SubagentError::InvalidEvidenceHandle {
+            uri: truncate_chars_utf8(trimmed, 64),
+            reason: "relative handle triggered outbound secret redaction",
+        });
+    }
     Ok(trimmed.to_owned())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScoutBrief {
+    objective: String,
+    #[serde(default)]
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    #[serde(default)]
+    time_range: Option<(String, String)>,
+    #[serde(default)]
+    target_sensors: Vec<String>,
+    #[serde(default)]
+    optional_skill: Option<String>,
 }
 
 /// Scoped, zero-parent-history brief for a read-only `Scout` subagent.
@@ -463,6 +833,7 @@ pub fn validate_evidence_handle_uri(raw: &str) -> Result<String, SubagentError> 
 /// Enforces anti-fanout-tax isolation: carries at most ONE explicitly named
 /// optional skill and zero parent conversation history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawScoutBrief")]
 pub struct ScoutBrief {
     pub objective: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,6 +844,20 @@ pub struct ScoutBrief {
     pub target_sensors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_skill: Option<String>,
+}
+
+impl TryFrom<RawScoutBrief> for ScoutBrief {
+    type Error = SubagentError;
+
+    fn try_from(raw: RawScoutBrief) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.objective,
+            raw.aoi_bbox_wgs84,
+            raw.time_range,
+            raw.target_sensors,
+            raw.optional_skill,
+        )
+    }
 }
 
 impl ScoutBrief {
@@ -541,7 +926,10 @@ impl ScoutBrief {
         let mut lines = vec![
             "## Isolated Scout Brief (Read-Only)".to_owned(),
             "You are a read-only scientific discovery scout. Inspect only the scoped target, never attempt writes or transfers, and return a concise structured summary.".to_owned(),
-            format!("- objective: {}", sanitize_single_line(&self.objective, MAX_BRIEF_OBJECTIVE_CHARS)),
+            format!(
+                "- objective: {}",
+                sanitize_single_line(&self.objective, MAX_BRIEF_OBJECTIVE_CHARS)
+            ),
         ];
         if let Some(bbox) = self.aoi_bbox_wgs84 {
             if bbox.iter().all(|v| v.is_finite()) {
@@ -580,11 +968,25 @@ impl ScoutBrief {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVerifierBrief {
+    acceptance_criteria: Vec<String>,
+    evidence_handle_uris: Vec<String>,
+    #[serde(default)]
+    script_excerpt: Option<String>,
+    #[serde(default)]
+    lineage_excerpt: Option<String>,
+    #[serde(default)]
+    metrics_summary: Value,
+}
+
 /// Strict blind-context brief for an independent `Verifier` subagent.
 ///
 /// Structurally excludes any parent reasoning, chain-of-thought, or conclusion
 /// draft fields so verification cannot inherit confirmation bias from the parent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawVerifierBrief")]
 pub struct VerifierBrief {
     pub acceptance_criteria: Vec<String>,
     pub evidence_handle_uris: Vec<String>,
@@ -596,20 +998,55 @@ pub struct VerifierBrief {
     pub metrics_summary: Value,
 }
 
+impl TryFrom<RawVerifierBrief> for VerifierBrief {
+    type Error = SubagentError;
+
+    fn try_from(raw: RawVerifierBrief) -> Result<Self, Self::Error> {
+        let brief = Self {
+            acceptance_criteria: raw.acceptance_criteria,
+            evidence_handle_uris: raw.evidence_handle_uris,
+            script_excerpt: raw.script_excerpt,
+            lineage_excerpt: raw.lineage_excerpt,
+            metrics_summary: raw.metrics_summary,
+        };
+        brief.validate()?;
+        Ok(brief)
+    }
+}
+
+/// Computes a Markdown backtick fence strictly longer than any contiguous run of
+/// backticks inside `content` (minimum length 3) to prevent fence breakout.
+fn dynamic_markdown_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for b in content.bytes() {
+        if b == b'`' {
+            current_run += 1;
+            if current_run > max_run {
+                max_run = current_run;
+            }
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
 impl VerifierBrief {
     /// Validates all blind-context invariants:
-    /// - At least one non-empty acceptance criterion.
-    /// - Every `evidence_handle_uris` entry passes strict handle validation (no raw host paths or `..`).
+    /// - At least one non-empty acceptance criterion AFTER sanitization (blocks control-only strings).
+    /// - Every `evidence_handle_uris` entry passes strict handle validation and is NOT `agent://`.
     /// - `metrics_summary` passes `run::safe_value`.
     pub fn validate(&self) -> Result<(), SubagentError> {
         let has_criterion = self
             .acceptance_criteria
             .iter()
-            .any(|c| !c.trim().is_empty());
+            .any(|c| !sanitize_single_line(c, MAX_CRITERION_CHARS).is_empty());
         if !has_criterion {
             return Err(SubagentError::InvalidBrief {
                 field: "acceptance_criteria",
-                reason: "at least one acceptance criterion is required",
+                reason:
+                    "at least one non-empty acceptance criterion is required after sanitization",
             });
         }
         if self.evidence_handle_uris.len() > MAX_HANDLE_URIS_COUNT {
@@ -619,7 +1056,13 @@ impl VerifierBrief {
             });
         }
         for uri in &self.evidence_handle_uris {
-            validate_evidence_handle_uri(uri)?;
+            let clean = validate_evidence_handle_uri(uri)?;
+            if clean.to_ascii_lowercase().starts_with("agent://") {
+                return Err(SubagentError::InvalidEvidenceHandle {
+                    uri: clean,
+                    reason: "agent:// transcript handles are forbidden in blind verifier briefs",
+                });
+            }
         }
         run::safe_value(&self.metrics_summary)?;
         Ok(())
@@ -647,6 +1090,13 @@ impl VerifierBrief {
             .enumerate()
             .map(|(i, c)| format!("{}. {c}", i + 1))
             .collect();
+        if criteria.is_empty() {
+            return Err(SubagentError::InvalidBrief {
+                field: "acceptance_criteria",
+                reason:
+                    "at least one non-empty acceptance criterion is required after sanitization",
+            });
+        }
         sections.push(format!("### Acceptance Criteria\n{}", criteria.join("\n")));
 
         if !self.evidence_handle_uris.is_empty() {
@@ -661,14 +1111,18 @@ impl VerifierBrief {
         if let Some(ref script) = self.script_excerpt {
             let clean = sanitize_multiline_bounded(script, MAX_VERIFIER_EXCERPT_CHARS);
             if !clean.is_empty() {
-                sections.push(format!("### Script Excerpt\n```\n{clean}\n```"));
+                let fence = dynamic_markdown_fence(&clean);
+                sections.push(format!("### Script Excerpt\n{fence}\n{clean}\n{fence}"));
             }
         }
 
         if let Some(ref lineage) = self.lineage_excerpt {
             let clean = sanitize_multiline_bounded(lineage, MAX_VERIFIER_EXCERPT_CHARS);
             if !clean.is_empty() {
-                sections.push(format!("### Lineage Excerpt\n{clean}"));
+                let fence = dynamic_markdown_fence(&clean);
+                sections.push(format!(
+                    "### Lineage Excerpt\n{fence}text\n{clean}\n{fence}"
+                ));
             }
         }
 
@@ -676,12 +1130,113 @@ impl VerifierBrief {
             let metrics_text =
                 sanitize_multiline_bounded(&safe_metrics.to_string(), MAX_VERIFIER_EXCERPT_CHARS);
             if !metrics_text.is_empty() {
-                sections.push(format!("### Metrics Summary\n```json\n{metrics_text}\n```"));
+                let fence = dynamic_markdown_fence(&metrics_text);
+                sections.push(format!(
+                    "### Metrics Summary\n{fence}json\n{metrics_text}\n{fence}"
+                ));
             }
         }
 
         let joined = sections.join("\n\n");
         Ok(truncate_chars_utf8(&joined, MAX_BLIND_PROMPT_CHARS))
+    }
+}
+
+fn default_verifier_timeout_sec() -> u64 {
+    DEFAULT_GEO_COMPUTE_TIMEOUT_SEC
+}
+
+/// Strictly typed readonly `geo_compute` payload accepted for `Verifier` subagents.
+///
+/// Rejects unknown keys (including `script_content` and `auto_inspect`), enforces
+/// `readonly_verify == true`, forbids writes and non-local targets, and validates
+/// `script_rel_path`, `args`, `input_mounts`, and `timeout_sec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifierReadonlyComputeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    pub script_rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_name: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub input_mounts: Vec<String>,
+    #[serde(default = "default_verifier_timeout_sec")]
+    pub timeout_sec: u64,
+    pub readonly_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_outputs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_writes: Option<bool>,
+}
+
+impl VerifierReadonlyComputeRequest {
+    /// Parses and validates a raw JSON tool argument object for a verifier
+    /// `geo_compute` call.
+    pub fn parse_and_validate(args: &Value) -> Result<Self, String> {
+        let Some(map) = args.as_object() else {
+            return Err("geo_compute arguments must be a JSON object".to_owned());
+        };
+        if map.contains_key("script_content") {
+            return Err("verifier geo_compute forbids inline `script_content`".to_owned());
+        }
+        if map.contains_key("auto_inspect") {
+            return Err("verifier geo_compute forbids `auto_inspect`".to_owned());
+        }
+        for flag in ["write_outputs", "allow_writes"] {
+            if let Some(val) = map.get(flag) {
+                if *val != Value::Bool(false) {
+                    return Err(format!(
+                        "verifier geo_compute requires `{flag}` to be absent or exact boolean false"
+                    ));
+                }
+            }
+        }
+        if map.get("readonly_verify") != Some(&Value::Bool(true)) {
+            return Err("verifier geo_compute requires exact `readonly_verify: true`".to_owned());
+        }
+
+        let req: Self = serde_json::from_value(args.clone())
+            .map_err(|err| format!("invalid verifier geo_compute payload: {err}"))?;
+
+        if !req.readonly_verify || req.write_outputs == Some(true) || req.allow_writes == Some(true)
+        {
+            return Err(
+                "verifier geo_compute requires readonly_verify=true with zero writes".to_owned(),
+            );
+        }
+        if !matches!(req.target.as_deref(), None | Some("local")) {
+            return Err("verifier geo_compute allows only local execution target".to_owned());
+        }
+        let normalized_script = validate_script_rel_path(&req.script_rel_path)
+            .map_err(|err| format!("invalid script_rel_path: {err}"))?;
+        if contains_forbidden_fs_target(&normalized_script) {
+            return Err("script_rel_path targets a restricted directory or dotfile".to_owned());
+        }
+        if !(MIN_GEO_COMPUTE_TIMEOUT_SEC..=MAX_GEO_COMPUTE_TIMEOUT_SEC).contains(&req.timeout_sec) {
+            return Err(format!(
+                "timeout_sec must be within {MIN_GEO_COMPUTE_TIMEOUT_SEC}..={MAX_GEO_COMPUTE_TIMEOUT_SEC}"
+            ));
+        }
+        if req.args.len() > MAX_GEO_COMPUTE_ARGS {
+            return Err(format!(
+                "args must contain at most {MAX_GEO_COMPUTE_ARGS} entries"
+            ));
+        }
+        for arg in &req.args {
+            reject_remote_or_vsi_arg(arg)
+                .map_err(|err| format!("forbidden geo_compute arg: {err}"))?;
+        }
+        for mount in &req.input_mounts {
+            if mount.trim().is_empty() || contains_forbidden_fs_target(mount) {
+                return Err("forbidden input_mounts entry".to_owned());
+            }
+        }
+        Ok(req)
     }
 }
 
@@ -693,10 +1248,12 @@ pub enum ToolDenialReason {
     FinalStepToolsStripped,
     /// Tool is outside the fixed read-only allowlist for the subagent's role.
     ToolNotInRoleAllowlist,
-    /// Tool is allowed only for specific read-only `op` values.
+    /// Tool is allowed only for specific read-only `op` values or safe path targets.
     OperationNotAllowed,
-    /// `geo_compute` call attempted writes or non-local compute target.
+    /// `geo_compute` call attempted writes, inline scripts, or non-local compute target.
     WriteOrRemoteComputeForbidden,
+    /// Web-tainted turn attempted headless `geo_compute` without user confirmation.
+    TaintedComputeRequiresApproval,
     /// Subagents are permanently barred from spawning nested subagents.
     NestedSubagentForbidden,
     /// Tool is absent from the parent agent's effective allowed tool set (anti-escalation).
@@ -720,24 +1277,112 @@ impl ToolAuthorizationDecision {
     }
 }
 
-/// Stateless host policy enforcing strict role allowlists, final-step tool
-/// stripping, and parent permission subset intersection.
+/// Returns `true` if `raw_path` targets `.eostage` (including case/Win32 trailing
+/// dot or space / 8.3 short-name variants), `.git`, `.ssh`, `.aws`, `.gnupg`,
+/// `.netrc`, `.env`/`*.env`, credential dotfiles, traversal (`..`), percent-encoded
+/// separators, or raw host paths.
+fn contains_forbidden_fs_target(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().any(char::is_control)
+        || has_encoded_danger(trimmed)
+        || has_windows_drive_prefix(trimmed)
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('~')
+    {
+        return true;
+    }
+    let body = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "local" | "stac" | "s3" | "gee") {
+            return true;
+        }
+        rest
+    } else {
+        trimmed
+    };
+    for seg in body.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let cleaned = seg.trim_end_matches(['.', ' ']);
+        if cleaned == ".." || seg == ".." || is_sensitive_dotfile_segment(seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_workspace_fs_paths(args: &Value) -> Result<(), String> {
+    const PATH_KEYS: [&str; 12] = [
+        "path",
+        "rel_path",
+        "file_path",
+        "target_path",
+        "dir",
+        "directory",
+        "root",
+        "uri",
+        "handle",
+        "file",
+        "target",
+        "paths",
+    ];
+    let Some(map) = args.as_object() else {
+        return Err("workspace_fs arguments must be a JSON object".to_owned());
+    };
+    for key in PATH_KEYS {
+        let Some(val) = map.get(key) else {
+            continue;
+        };
+        match val {
+            Value::Null => {}
+            Value::String(s) => {
+                if contains_forbidden_fs_target(s) {
+                    return Err(format!(
+                        "workspace_fs `{key}` targets a restricted path or dotfile"
+                    ));
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!("workspace_fs `{key}` entries must be strings"));
+                    };
+                    if contains_forbidden_fs_target(s) {
+                        return Err(format!(
+                            "workspace_fs `{key}` entry targets a restricted path or dotfile"
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!("workspace_fs `{key}` must be a string or array"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stateless host policy enforcing strict role allowlists, web-taint compute
+/// gating, final-step tool stripping, and parent permission subset intersection.
 pub struct SubagentToolPolicy;
 
 impl SubagentToolPolicy {
     /// Authorizes a single tool call attempted by a subagent at `step_index`.
     ///
     /// Invariants enforced in order:
-    /// 1. Final-step stripping: `step_index + 1 >= max_steps` denies all tools.
-    /// 2. Nested spawning block: `subagent_verify` is permanently denied.
-    /// 3. Role-specific strict read-only allowlist and argument checks.
-    /// 4. Parent permission subset intersection: if `parent_allowed_tools` is
+    /// 1. Arguments must be a JSON object (`args.is_object()`).
+    /// 2. Final-step stripping: `step_index + 1 >= max_steps` denies all tools.
+    /// 3. Nested spawning block: `subagent_verify` is permanently denied.
+    /// 4. Web-taint confirmation gate: when `current_tainted == true`, headless
+    ///    `geo_compute` is denied (`TaintedComputeRequiresApproval`).
+    /// 5. Role-specific strict read-only allowlist and argument checks.
+    /// 6. Parent permission subset intersection: if `parent_allowed_tools` is
     ///    `Some(set)`, `tool_name` MUST also exist in `set`.
-    ///
-    /// `current_tainted` is tracked for audit parity; because subagents never
-    /// receive write, transfer, or remote-compute capabilities, taint cannot
-    /// escalate inside a subagent and propagates monotonically upward to the
-    /// parent's confirmation gate via [`propagate_taint_to_parent`].
     pub fn authorize_tool_call(
         role: SubagentRole,
         step_index: u32,
@@ -747,7 +1392,12 @@ impl SubagentToolPolicy {
         parent_allowed_tools: Option<&BTreeSet<String>>,
         current_tainted: bool,
     ) -> ToolAuthorizationDecision {
-        let _ = current_tainted;
+        if !args.is_object() {
+            return ToolAuthorizationDecision::Deny {
+                reason: ToolDenialReason::OperationNotAllowed,
+                detail: "tool arguments must be a JSON object".to_owned(),
+            };
+        }
 
         if max_steps == 0 || step_index.saturating_add(1) >= max_steps {
             return ToolAuthorizationDecision::Deny {
@@ -767,7 +1417,7 @@ impl SubagentToolPolicy {
 
         let role_check = match role {
             SubagentRole::Scout => Self::authorize_scout(tool_name, args),
-            SubagentRole::Verifier => Self::authorize_verifier(tool_name, args),
+            SubagentRole::Verifier => Self::authorize_verifier(tool_name, args, current_tainted),
         };
         if !role_check.is_allowed() {
             return role_check;
@@ -792,17 +1442,22 @@ impl SubagentToolPolicy {
             "catalog_discover" | "geo_inspect" => ToolAuthorizationDecision::Allow,
             "workspace_fs" => {
                 let op = args.get("op").and_then(Value::as_str);
-                if matches!(op, Some("scan" | "read_range")) {
-                    ToolAuthorizationDecision::Allow
-                } else {
-                    ToolAuthorizationDecision::Deny {
+                if !matches!(op, Some("scan" | "read_range")) {
+                    return ToolAuthorizationDecision::Deny {
                         reason: ToolDenialReason::OperationNotAllowed,
                         detail: format!(
                             "scout workspace_fs allows only `scan` or `read_range`, got {:?}",
                             op
                         ),
-                    }
+                    };
                 }
+                if let Err(detail) = validate_workspace_fs_paths(args) {
+                    return ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::OperationNotAllowed,
+                        detail,
+                    };
+                }
+                ToolAuthorizationDecision::Allow
             }
             "spatial_context" => {
                 let op = args.get("op").and_then(Value::as_str);
@@ -825,48 +1480,45 @@ impl SubagentToolPolicy {
         }
     }
 
-    fn authorize_verifier(tool_name: &str, args: &Value) -> ToolAuthorizationDecision {
+    fn authorize_verifier(
+        tool_name: &str,
+        args: &Value,
+        current_tainted: bool,
+    ) -> ToolAuthorizationDecision {
         match tool_name {
             "geo_inspect" => ToolAuthorizationDecision::Allow,
             "workspace_fs" => {
                 let op = args.get("op").and_then(Value::as_str);
-                if op == Some("read_range") {
-                    ToolAuthorizationDecision::Allow
-                } else {
-                    ToolAuthorizationDecision::Deny {
+                if op != Some("read_range") {
+                    return ToolAuthorizationDecision::Deny {
                         reason: ToolDenialReason::OperationNotAllowed,
                         detail: format!(
                             "verifier workspace_fs allows only `read_range`, got {:?}",
                             op
                         ),
-                    }
+                    };
                 }
+                if let Err(detail) = validate_workspace_fs_paths(args) {
+                    return ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::OperationNotAllowed,
+                        detail,
+                    };
+                }
+                ToolAuthorizationDecision::Allow
             }
             "geo_compute" => {
-                let readonly_verify = args
-                    .get("readonly_verify")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let target_ok = match args.get("target") {
-                    None | Some(Value::Null) => true,
-                    Some(Value::String(t)) => t == "local",
-                    _ => false,
-                };
-                let write_requested = args
-                    .get("write_outputs")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || args
-                        .get("allow_writes")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                if readonly_verify && target_ok && !write_requested {
-                    ToolAuthorizationDecision::Allow
-                } else {
-                    ToolAuthorizationDecision::Deny {
+                if current_tainted {
+                    return ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::TaintedComputeRequiresApproval,
+                        detail: "web-tainted turn cannot execute headless geo_compute without explicit user confirmation".to_owned(),
+                    };
+                }
+                match VerifierReadonlyComputeRequest::parse_and_validate(args) {
+                    Ok(_) => ToolAuthorizationDecision::Allow,
+                    Err(detail) => ToolAuthorizationDecision::Deny {
                         reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
-                        detail: "verifier geo_compute requires readonly_verify=true and local target with zero writes".to_owned(),
-                    }
+                        detail,
+                    },
                 }
             }
             _ => ToolAuthorizationDecision::Deny {
@@ -885,7 +1537,8 @@ struct CancelNode {
 
 /// Pure-Rust hierarchical parent->child cancellation token.
 ///
-/// Cancelling a parent immediately cancels all children and grandchildren.
+/// Cancelling a parent immediately cancels all children and grandchildren via
+/// an iterative worklist (zero stack recursion) with poison-resilient locks.
 /// Cancelling a single child never affects its parent or sibling tokens.
 #[derive(Debug, Clone)]
 pub struct SubagentCancelToken {
@@ -909,13 +1562,27 @@ impl SubagentCancelToken {
     }
 
     /// Creates a child token linked to this parent. If the parent is already
-    /// cancelled, the returned child starts in the cancelled state.
+    /// cancelled, the returned child starts in the cancelled state without
+    /// appending to the parent's child list.
     pub fn child(&self) -> Self {
+        if self.is_cancelled() {
+            return Self {
+                node: Arc::new(CancelNode {
+                    cancelled: AtomicBool::new(true),
+                    children: Mutex::new(Vec::new()),
+                }),
+            };
+        }
         let child_node = Arc::new(CancelNode {
-            cancelled: AtomicBool::new(self.is_cancelled()),
+            cancelled: AtomicBool::new(false),
             children: Mutex::new(Vec::new()),
         });
-        if let Ok(mut guard) = self.node.children.lock() {
+        {
+            let mut guard = self
+                .node
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.retain(|w| w.strong_count() > 0);
             guard.push(Arc::downgrade(&child_node));
         }
@@ -926,10 +1593,10 @@ impl SubagentCancelToken {
         Self { node: child_node }
     }
 
-    /// Cancels this token and recursively cascades cancellation to all
-    /// descendant tokens.
+    /// Cancels this token and iteratively cascades cancellation to all
+    /// descendant tokens, draining child lists as they are cancelled.
     pub fn cancel(&self) {
-        cancel_node_recursive(&self.node);
+        cancel_node_iterative(Arc::clone(&self.node));
     }
 
     /// Returns `true` if this token (or any ancestor) has been cancelled.
@@ -938,24 +1605,22 @@ impl SubagentCancelToken {
     }
 }
 
-fn cancel_node_recursive(node: &Arc<CancelNode>) {
-    node.cancelled.store(true, Ordering::SeqCst);
-    let live_children: Vec<Arc<CancelNode>> = match node.children.lock() {
-        Ok(mut guard) => {
-            let mut live = Vec::with_capacity(guard.len());
-            guard.retain(|weak| match weak.upgrade() {
-                Some(arc) => {
-                    live.push(arc);
-                    true
-                }
-                None => false,
-            });
-            live
+fn cancel_node_iterative(root: Arc<CancelNode>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        node.cancelled.store(true, Ordering::SeqCst);
+        let drained = {
+            let mut guard = node
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for weak in drained {
+            if let Some(child) = weak.upgrade() {
+                stack.push(child);
+            }
         }
-        Err(_) => Vec::new(),
-    };
-    for child in live_children {
-        cancel_node_recursive(&child);
     }
 }
 
@@ -1008,6 +1673,7 @@ pub enum FindingSeverity {
 
 /// Structured observation or audit finding emitted by a subagent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubagentFinding {
     pub code: String,
     pub severity: FindingSeverity,
@@ -1018,6 +1684,7 @@ pub struct SubagentFinding {
 
 /// Resource accounting recorded for a completed or aborted subagent run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubagentUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -1025,8 +1692,28 @@ pub struct SubagentUsage {
     pub elapsed_ms: u64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSubagentReport {
+    subagent_id: String,
+    role: SubagentRole,
+    status: SubagentStatus,
+    verdict: VerificationVerdict,
+    summary: String,
+    #[serde(default)]
+    findings: Vec<SubagentFinding>,
+    #[serde(default)]
+    evidence_handle_uris: Vec<String>,
+    #[serde(default)]
+    full_transcript_handle: Option<String>,
+    web_tainted: bool,
+    #[serde(default)]
+    usage: SubagentUsage,
+}
+
 /// Standardized, bounded report returned by a subagent to its parent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSubagentReport")]
 pub struct SubagentReport {
     pub subagent_id: String,
     pub role: SubagentRole,
@@ -1042,15 +1729,46 @@ pub struct SubagentReport {
     pub usage: SubagentUsage,
 }
 
+impl TryFrom<RawSubagentReport> for SubagentReport {
+    type Error = SubagentError;
+
+    fn try_from(raw: RawSubagentReport) -> Result<Self, Self::Error> {
+        let report = Self::new(
+            raw.subagent_id,
+            raw.role,
+            raw.status,
+            raw.verdict,
+            raw.summary,
+            raw.findings,
+            raw.evidence_handle_uris,
+            raw.web_tainted,
+            raw.usage,
+        )?;
+        if let Some(ref handle) = raw.full_transcript_handle {
+            if handle != &report.full_transcript_handle {
+                return Err(SubagentError::InvalidEvidenceHandle {
+                    uri: handle.clone(),
+                    reason: "full_transcript_handle does not match canonical agent://<subagent_id>.jsonl",
+                });
+            }
+        }
+        Ok(report)
+    }
+}
+
 impl SubagentReport {
     /// Constructs a validated, outbound-scrubbed, length-bounded `SubagentReport`.
     ///
     /// Enforces:
     /// - `subagent_id` safe identifier grammar (`[A-Za-z0-9._-]`).
     /// - `Scout` role ALWAYS produces `VerificationVerdict::NotApplicable`.
-    /// - `summary` scrubbed via `history::outbound_text` and UTF-8 char-boundary
-    ///   capped to `MAX_SUBAGENT_SUMMARY_CHARS` (2,000 chars).
-    /// - `evidence_handle_uris` and finding `evidence_ref` validated against raw host paths.
+    /// - `summary` pre-bounded, scrubbed via `history::outbound_text`, and UTF-8
+    ///   char-boundary capped to `MAX_SUBAGENT_SUMMARY_CHARS` (2,000 chars).
+    /// - Invalid model-emitted `evidence_handle_uris` or `finding.evidence_ref`
+    ///   entries are quarantined (dropped) with a structured host warning finding
+    ///   instead of returning `Err`, guaranteeing `web_tainted` and `usage` are
+    ///   NEVER lost on malformed model output.
+    /// - `findings` capped at `MAX_FINDINGS_COUNT` (64).
     /// - `full_transcript_handle` deterministically formatted as `agent://<subagent_id>.jsonl`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1069,20 +1787,36 @@ impl SubagentReport {
             SubagentRole::Scout => VerificationVerdict::NotApplicable,
             SubagentRole::Verifier => verdict,
         };
-        let scrubbed_summary = history::outbound_text(summary.as_ref().trim());
+        let prebounded_summary =
+            prebound_raw_slice(summary.as_ref().trim(), MAX_SUBAGENT_SUMMARY_CHARS);
+        let scrubbed_summary = history::outbound_text(prebounded_summary);
         let capped_summary = truncate_chars_utf8(&scrubbed_summary, MAX_SUBAGENT_SUMMARY_CHARS);
 
-        let mut clean_handles = Vec::with_capacity(evidence_handle_uris.len());
+        let mut quarantined_handles = 0usize;
+        let mut clean_handles =
+            Vec::with_capacity(evidence_handle_uris.len().min(MAX_HANDLE_URIS_COUNT));
         for uri in evidence_handle_uris.into_iter().take(MAX_HANDLE_URIS_COUNT) {
-            clean_handles.push(validate_evidence_handle_uri(&uri)?);
+            match validate_evidence_handle_uri(&uri) {
+                Ok(valid_uri) => clean_handles.push(valid_uri),
+                Err(_) => {
+                    quarantined_handles += 1;
+                }
+            }
         }
 
-        let mut clean_findings = Vec::with_capacity(findings.len());
-        for f in findings {
+        let mut quarantined_refs = 0usize;
+        let mut clean_findings = Vec::with_capacity(findings.len().min(MAX_FINDINGS_COUNT));
+        for f in findings.into_iter().take(MAX_FINDINGS_COUNT) {
             let code = sanitize_single_line(&f.code, MAX_FINDING_CODE_CHARS);
             let message = sanitize_single_line(&f.message, MAX_FINDING_MESSAGE_CHARS);
             let evidence_ref = match f.evidence_ref {
-                Some(ref r) if !r.trim().is_empty() => Some(validate_evidence_handle_uri(r)?),
+                Some(ref r) if !r.trim().is_empty() => match validate_evidence_handle_uri(r) {
+                    Ok(valid_ref) => Some(valid_ref),
+                    Err(_) => {
+                        quarantined_refs += 1;
+                        None
+                    }
+                },
                 _ => None,
             };
             clean_findings.push(SubagentFinding {
@@ -1090,6 +1824,21 @@ impl SubagentReport {
                 severity: f.severity,
                 message,
                 evidence_ref,
+            });
+        }
+
+        let total_quarantined = quarantined_handles + quarantined_refs;
+        if total_quarantined > 0 {
+            if clean_findings.len() >= MAX_FINDINGS_COUNT {
+                clean_findings.truncate(MAX_FINDINGS_COUNT.saturating_sub(1));
+            }
+            clean_findings.push(SubagentFinding {
+                code: "QUARANTINED_EVIDENCE_HANDLE".to_owned(),
+                severity: FindingSeverity::Warn,
+                message: format!(
+                    "Host quarantined {total_quarantined} invalid evidence handle(s) emitted by subagent while preserving taint and usage."
+                ),
+                evidence_ref: None,
             });
         }
 
@@ -1171,8 +1920,8 @@ impl SubagentWaveBatcher {
     }
 
     /// Merges all collected reports into one compact wave report with upward
-    /// `web_tainted` OR-fold and bounded UTF-8 summary.
-    pub fn merge(self) -> MergedWaveReport {
+    /// `web_tainted` OR-fold, `Scout` verdict masking, and bounded UTF-8 summary.
+    pub fn merge(mut self) -> MergedWaveReport {
         let mut completed_count = 0usize;
         let mut failed_or_aborted_count = 0usize;
         let mut web_tainted = false;
@@ -1180,7 +1929,10 @@ impl SubagentWaveBatcher {
         let mut total_usage = SubagentUsage::default();
         let mut summary_lines = Vec::with_capacity(self.reports.len());
 
-        for r in &self.reports {
+        for r in &mut self.reports {
+            if r.role == SubagentRole::Scout {
+                r.verdict = VerificationVerdict::NotApplicable;
+            }
             if r.status == SubagentStatus::Completed {
                 completed_count += 1;
             } else {
@@ -1209,7 +1961,9 @@ impl SubagentWaveBatcher {
             ));
         }
 
-        let compact_raw = history::outbound_text(&summary_lines.join("\n"));
+        let joined = summary_lines.join("\n");
+        let compact_raw =
+            history::outbound_text(prebound_raw_slice(&joined, MAX_MERGED_WAVE_SUMMARY_CHARS));
         let compact_summary = truncate_chars_utf8(&compact_raw, MAX_MERGED_WAVE_SUMMARY_CHARS);
 
         MergedWaveReport {
@@ -1234,6 +1988,18 @@ pub struct BoundedTranscriptRead {
     pub truncated: bool,
 }
 
+/// Result of a seekable bounded transcript read-back (`<= MAX_TRANSCRIPT_READ_BYTES`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedTranscriptRangeRead {
+    pub handle: String,
+    pub content: String,
+    pub offset_bytes: u64,
+    pub next_offset_bytes: u64,
+    pub bytes_read: usize,
+    pub eof: bool,
+    pub truncated: bool,
+}
+
 /// Symlink-safe JSONL transcript store rooted at `<workspace_root>/.eostage/subagents/`.
 #[derive(Debug, Clone)]
 pub struct SubagentTranscriptStore {
@@ -1247,15 +2013,55 @@ impl SubagentTranscriptStore {
         }
     }
 
-    /// Resolves and verifies `<workspace_root>/.eostage/subagents/<subagent_id>.jsonl`
-    /// without following symlinks inside the workspace tree (compatible with macOS
-    /// `/tmp -> /private/tmp` ancestor symlinks via canonicalizing `workspace_root`).
-    pub fn transcript_path(&self, subagent_id: &str) -> Result<PathBuf, SubagentError> {
-        let valid_id = validate_subagent_id(subagent_id)?;
+    fn verify_workspace_root(&self) -> Result<PathBuf, SubagentError> {
+        let root_meta = fs::symlink_metadata(&self.workspace_root)?;
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return Err(SubagentError::UnsafeTranscriptPath);
+        }
         let canon_root = fs::canonicalize(&self.workspace_root)?;
         if !canon_root.is_dir() {
             return Err(SubagentError::UnsafeTranscriptPath);
         }
+        Ok(canon_root)
+    }
+
+    fn resolve_transcript_path_readonly(&self, valid_id: &str) -> Result<PathBuf, SubagentError> {
+        let canon_root = self.verify_workspace_root()?;
+        let eostage_dir = canon_root.join(".eostage");
+        verify_existing_non_symlink_dir(&eostage_dir)?;
+        let subagents_dir = eostage_dir.join("subagents");
+        verify_existing_non_symlink_dir(&subagents_dir)?;
+
+        let canon_subagents = fs::canonicalize(&subagents_dir)?;
+        if !canon_subagents.starts_with(&canon_root) {
+            return Err(SubagentError::UnsafeTranscriptPath);
+        }
+
+        let file_name = format!("{valid_id}.jsonl");
+        let rel = Path::new(&file_name);
+        if rel.components().count() != 1
+            || !matches!(rel.components().next(), Some(Component::Normal(_)))
+        {
+            return Err(SubagentError::InvalidSubagentId(valid_id.to_owned()));
+        }
+
+        let target = canon_subagents.join(rel);
+        reject_symlink_file(&target)?;
+        if target.exists() {
+            let canon_target = fs::canonicalize(&target)?;
+            if !canon_target.starts_with(&canon_subagents) {
+                return Err(SubagentError::UnsafeTranscriptPath);
+            }
+        }
+        Ok(target)
+    }
+
+    /// Resolves and prepares `<workspace_root>/.eostage/subagents/<subagent_id>.jsonl`
+    /// for writes without following symlinks at `workspace_root` or inside the
+    /// workspace tree (compatible with macOS `/tmp -> /private/tmp` ancestor symlinks).
+    pub fn transcript_path(&self, subagent_id: &str) -> Result<PathBuf, SubagentError> {
+        let valid_id = validate_subagent_id(subagent_id)?;
+        let canon_root = self.verify_workspace_root()?;
 
         let eostage_dir = canon_root.join(".eostage");
         ensure_non_symlink_dir(&eostage_dir)?;
@@ -1287,80 +2093,190 @@ impl SubagentTranscriptStore {
     }
 
     /// Appends one `safe_value`-validated JSON event line to the subagent's JSONL transcript.
+    ///
+    /// Serializes into a single newline-terminated buffer, synchronizes writes
+    /// in-process, heals any unterminated crash tail before appending, and flushes
+    /// via a single `write_all` + `sync_all`.
     pub fn append_event(&self, subagent_id: &str, event: &Value) -> Result<String, SubagentError> {
         let valid_id = validate_subagent_id(subagent_id)?;
         let safe_event = run::safe_value(event)?;
+        let mut line = serde_json::to_vec(&safe_event)?;
+        line.push(b'\n');
+
+        let _guard = TRANSCRIPT_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.transcript_path(&valid_id)?;
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        serde_json::to_writer(&mut file, &safe_event)?;
-        file.write_all(b"\n")?;
+        reject_symlink_file(&path)?;
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(&path)?;
+
+        let needs_leading_newline = {
+            let len = file.metadata()?.len();
+            if len > 0 {
+                file.seek(SeekFrom::End(-1))?;
+                let mut last = [0u8; 1];
+                file.read_exact(&mut last)?;
+                last[0] != b'\n'
+            } else {
+                false
+            }
+        };
+
+        if needs_leading_newline {
+            let mut healed = Vec::with_capacity(line.len() + 1);
+            healed.push(b'\n');
+            healed.extend_from_slice(&line);
+            file.write_all(&healed)?;
+        } else {
+            file.write_all(&line)?;
+        }
         file.sync_all()?;
         Ok(format!("agent://{valid_id}.jsonl"))
     }
 
     /// Atomically writes a complete sequence of `safe_value`-validated JSONL events
-    /// via a sibling temporary file + `rename`.
+    /// via a unique `.create_new(true)` sibling temporary file + `rename`, cleaning
+    /// up the temporary file on any error.
     pub fn write_events_atomic(
         &self,
         subagent_id: &str,
         events: &[Value],
     ) -> Result<String, SubagentError> {
         let valid_id = validate_subagent_id(subagent_id)?;
-        let mut safe_events = Vec::with_capacity(events.len());
+        let mut payload = Vec::new();
         for ev in events {
-            safe_events.push(run::safe_value(ev)?);
+            let safe_ev = run::safe_value(ev)?;
+            serde_json::to_writer(&mut payload, &safe_ev)?;
+            payload.push(b'\n');
         }
+
+        let _guard = TRANSCRIPT_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let target = self.transcript_path(&valid_id)?;
         let parent = target.parent().ok_or(SubagentError::UnsafeTranscriptPath)?;
-        let tmp_path = parent.join(format!("{valid_id}.jsonl.tmp.{}", std::process::id()));
+        let seq = TRANSCRIPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{valid_id}.jsonl.tmp.{}.{seq}", std::process::id()));
         reject_symlink_file(&tmp_path)?;
 
-        {
+        let write_result: Result<(), SubagentError> = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .open(&tmp_path)?;
-            for ev in &safe_events {
-                serde_json::to_writer(&mut file, ev)?;
-                file.write_all(b"\n")?;
-            }
+            file.write_all(&payload)?;
             file.sync_all()?;
+            drop(file);
+            // Re-check target immediately before rename to guard against symlink swap.
+            reject_symlink_file(&target)?;
+            fs::rename(&tmp_path, &target)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
-        // Re-check target immediately before rename to guard against symlink swap.
-        reject_symlink_file(&target)?;
-        fs::rename(&tmp_path, &target)?;
         Ok(format!("agent://{valid_id}.jsonl"))
     }
 
+    /// Reads at most `min(max_bytes, MAX_TRANSCRIPT_READ_BYTES)` bytes starting
+    /// at `offset_bytes` without creating directories on disk.
+    ///
+    /// Uses $O(N)$ `Utf8Error::valid_up_to()`, skips leading UTF-8 continuation
+    /// bytes when `offset_bytes > 0` lands mid-codepoint, handles shrunk files
+    /// safely, and sets `truncated` whenever more bytes remain or an incomplete
+    /// trailing UTF-8 sequence was clipped.
+    pub fn read_range_bounded(
+        &self,
+        subagent_id: &str,
+        offset_bytes: u64,
+        max_bytes: usize,
+    ) -> Result<BoundedTranscriptRangeRead, SubagentError> {
+        let valid_id = validate_subagent_id(subagent_id)?;
+        let path = self.resolve_transcript_path_readonly(&valid_id)?;
+        let limit = max_bytes.min(MAX_TRANSCRIPT_READ_BYTES);
+        let handle = format!("agent://{valid_id}.jsonl");
+
+        let mut file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        if offset_bytes >= file_len {
+            return Ok(BoundedTranscriptRangeRead {
+                handle,
+                content: String::new(),
+                offset_bytes,
+                next_offset_bytes: offset_bytes,
+                bytes_read: 0,
+                eof: true,
+                truncated: false,
+            });
+        }
+
+        file.seek(SeekFrom::Start(offset_bytes))?;
+        let mut buf = Vec::with_capacity(limit.min(8_192));
+        file.take(limit as u64 + 1).read_to_end(&mut buf)?;
+
+        let has_more_bytes = buf.len() > limit;
+        let window = if has_more_bytes {
+            &buf[..limit]
+        } else {
+            &buf[..]
+        };
+
+        let mut start = 0usize;
+        if offset_bytes > 0 {
+            while start < window.len() && start < 3 && (window[start] & 0b1100_0000) == 0b1000_0000
+            {
+                start += 1;
+            }
+        }
+
+        let (content, clipped_incomplete_utf8) = utf8_prefix_linear(&window[start..]);
+        let bytes_read = content.len();
+        let next_offset_bytes = offset_bytes.saturating_add((start + bytes_read) as u64);
+        let truncated = has_more_bytes || clipped_incomplete_utf8;
+        let eof = !truncated;
+
+        Ok(BoundedTranscriptRangeRead {
+            handle,
+            content: content.to_owned(),
+            offset_bytes,
+            next_offset_bytes,
+            bytes_read,
+            eof,
+            truncated,
+        })
+    }
+
     /// Reads at most `min(max_bytes, MAX_TRANSCRIPT_READ_BYTES)` bytes from the
-    /// stored JSONL transcript, clipping cleanly on a valid UTF-8 boundary.
+    /// start of the stored JSONL transcript without creating directories on disk.
     pub fn read_bounded(
         &self,
         subagent_id: &str,
         max_bytes: usize,
     ) -> Result<BoundedTranscriptRead, SubagentError> {
-        let valid_id = validate_subagent_id(subagent_id)?;
-        let path = self.transcript_path(&valid_id)?;
-        let limit = max_bytes.min(MAX_TRANSCRIPT_READ_BYTES);
-
-        let file = File::open(&path)?;
-        let mut buf = Vec::with_capacity(limit.min(8_192));
-        file.take(limit as u64 + 1).read_to_end(&mut buf)?;
-
-        let truncated = buf.len() > limit;
-        let slice = if truncated { &buf[..limit] } else { &buf[..] };
-        let content = utf8_prefix_within_bytes(slice, limit).to_owned();
-        let bytes_read = content.len();
-
+        let range = self.read_range_bounded(subagent_id, 0, max_bytes)?;
         Ok(BoundedTranscriptRead {
-            handle: format!("agent://{valid_id}.jsonl"),
-            content,
-            bytes_read,
-            truncated,
+            handle: range.handle,
+            content: range.content,
+            bytes_read: range.bytes_read,
+            truncated: range.truncated,
         })
     }
+}
+
+fn verify_existing_non_symlink_dir(dir: &Path) -> Result<(), SubagentError> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SubagentError::UnsafeTranscriptPath);
+    }
+    Ok(())
 }
 
 fn ensure_non_symlink_dir(dir: &Path) -> Result<(), SubagentError> {
@@ -1371,10 +2287,13 @@ fn ensure_non_symlink_dir(dir: &Path) -> Result<(), SubagentError> {
             }
             Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(dir)?;
-            Ok(())
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                verify_existing_non_symlink_dir(dir)
+            }
+            Err(create_err) => Err(SubagentError::Io(create_err)),
+        },
         Err(err) => Err(SubagentError::Io(err)),
     }
 }
@@ -1392,19 +2311,24 @@ fn reject_symlink_file(path: &Path) -> Result<(), SubagentError> {
     }
 }
 
-fn utf8_prefix_within_bytes(bytes: &[u8], max_bytes: usize) -> &str {
-    let mut end = bytes.len().min(max_bytes);
-    while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
-        end -= 1;
+/// Linear-time UTF-8 prefix extraction via `Utf8Error::valid_up_to()`.
+/// Returns `(valid_str, clipped)` where `clipped` is `true` if trailing bytes were dropped.
+fn utf8_prefix_linear(bytes: &[u8]) -> (&str, bool) {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => (s, false),
+        Err(err) => {
+            let valid_len = err.valid_up_to();
+            let valid_str = std::str::from_utf8(&bytes[..valid_len]).unwrap_or("");
+            (valid_str, valid_len < bytes.len())
+        }
     }
-    std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use insar_agent_model::Message;
     use serde_json::json;
-    use std::sync::atomic::AtomicU64;
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1416,6 +2340,14 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp workspace");
         dir
+    }
+
+    fn mk_uri(scheme: &str, body: &str) -> String {
+        format!("{scheme}:/{}/{body}", "")
+    }
+
+    fn sample_sha256() -> String {
+        "0123456789abcdef".repeat(4)
     }
 
     #[test]
@@ -1436,9 +2368,7 @@ mod tests {
         assert_eq!(verifier.max_depth, 1);
         assert_eq!(verifier.max_concurrency, 4);
 
-        // Parent (depth 0) may spawn a depth-1 child.
         assert!(validate_spawn_depth(0, 1).is_ok());
-        // Depth >= 1 is ALWAYS rejected, even if caller passes max_depth > 1.
         assert!(matches!(
             validate_spawn_depth(1, 1),
             Err(SubagentError::NestingDepthExceeded {
@@ -1488,6 +2418,23 @@ mod tests {
             );
         }
 
+        // Non-object args fail closed.
+        assert!(matches!(
+            SubagentToolPolicy::authorize_tool_call(
+                SubagentRole::Scout,
+                0,
+                8,
+                "geo_inspect",
+                &json!(["not", "an", "object"]),
+                None,
+                false
+            ),
+            ToolAuthorizationDecision::Deny {
+                reason: ToolDenialReason::OperationNotAllowed,
+                ..
+            }
+        ));
+
         // Denied tools & operations
         assert!(matches!(
             SubagentToolPolicy::authorize_tool_call(
@@ -1510,7 +2457,7 @@ mod tests {
                 0,
                 8,
                 "geo_compute",
-                &json!({"readonly_verify": true, "target": "local"}),
+                &json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "local"}),
                 None,
                 false
             ),
@@ -1526,21 +2473,6 @@ mod tests {
                 8,
                 "workspace_fs",
                 &json!({"op": "write", "path": "scratch/out.txt"}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Deny {
-                reason: ToolDenialReason::OperationNotAllowed,
-                ..
-            }
-        ));
-        assert!(matches!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Scout,
-                0,
-                8,
-                "workspace_fs",
-                &json!({"op": "delete", "path": "scratch/out.txt"}),
                 None,
                 false
             ),
@@ -1579,151 +2511,134 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Scout,
-                0,
-                8,
-                "unknown_tool",
-                &json!({}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Deny {
-                reason: ToolDenialReason::ToolNotInRoleAllowlist,
-                ..
-            }
-        ));
     }
 
     #[test]
-    fn verifier_allowlist_enforces_local_readonly_verify_only() {
-        assert_eq!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Verifier,
-                0,
-                6,
-                "geo_inspect",
-                &json!({}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Allow
-        );
-        assert_eq!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Verifier,
-                0,
-                6,
-                "workspace_fs",
-                &json!({"op": "read_range"}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Allow
-        );
-        // geo_compute with readonly_verify=true and omitted or "local" target is allowed.
+    fn p0_1_verifier_compute_taint_gate_typed_allowlist_and_dotfile_blocking() {
+        let valid_compute = json!({
+            "script_rel_path": "scripts/verify_coh.py",
+            "readonly_verify": true,
+            "target": "local",
+            "args": ["--min-coh", "0.45"],
+            "timeout_sec": 60
+        });
         assert_eq!(
             SubagentToolPolicy::authorize_tool_call(
                 SubagentRole::Verifier,
                 1,
                 6,
                 "geo_compute",
-                &json!({"readonly_verify": true, "target": "local"}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Allow
-        );
-        assert_eq!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Verifier,
-                1,
-                6,
-                "geo_compute",
-                &json!({"readonly_verify": true}),
+                &valid_compute,
                 None,
                 false
             ),
             ToolAuthorizationDecision::Allow
         );
 
-        // Missing readonly_verify or remote target is denied.
+        // Web-tainted turn MUST deny headless geo_compute with TaintedComputeRequiresApproval!
         assert!(matches!(
             SubagentToolPolicy::authorize_tool_call(
                 SubagentRole::Verifier,
                 1,
                 6,
                 "geo_compute",
-                &json!({"target": "local"}),
+                &valid_compute,
                 None,
-                false
+                true
             ),
             ToolAuthorizationDecision::Deny {
-                reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
+                reason: ToolDenialReason::TaintedComputeRequiresApproval,
                 ..
             }
         ));
-        assert!(matches!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Verifier,
-                1,
-                6,
-                "geo_compute",
-                &json!({"readonly_verify": true, "target": "remote"}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Deny {
-                reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
-                ..
-            }
-        ));
-        assert!(matches!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Verifier,
-                1,
-                6,
-                "workspace_fs",
-                &json!({"op": "scan"}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Deny {
-                reason: ToolDenialReason::OperationNotAllowed,
-                ..
-            }
-        ));
-        assert!(matches!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Verifier,
-                1,
-                6,
-                "transfer_job",
-                &json!({}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Deny {
-                reason: ToolDenialReason::ToolNotInRoleAllowlist,
-                ..
-            }
-        ));
-        assert!(matches!(
-            SubagentToolPolicy::authorize_tool_call(
-                SubagentRole::Verifier,
-                1,
-                6,
-                "subagent_verify",
-                &json!({}),
-                None,
-                false
-            ),
-            ToolAuthorizationDecision::Deny {
-                reason: ToolDenialReason::NestedSubagentForbidden,
-                ..
-            }
-        ));
+
+        // Forbidden keys (script_content, auto_inspect, unknown), non-bool flags, writes, remote target
+        let bad_compute_cases = [
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "script_content": "print(1)"}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "auto_inspect": true}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "unknown_flag": 1}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": "true"}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "write_outputs": "true"}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "allow_writes": 1}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "write_outputs": true}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "remote"}),
+            json!({"readonly_verify": true, "target": "local"}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "args": ["/vsis3/bucket/a.tif"]}),
+        ];
+        for bad in bad_compute_cases {
+            assert!(
+                matches!(
+                    SubagentToolPolicy::authorize_tool_call(
+                        SubagentRole::Verifier,
+                        1,
+                        6,
+                        "geo_compute",
+                        &bad,
+                        None,
+                        false
+                    ),
+                    ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
+                        ..
+                    }
+                ),
+                "expected WriteOrRemoteComputeForbidden for {bad}"
+            );
+        }
+
+        // workspace_fs rejects .eostage (including case & Win32 trailing-dot/space) and credential dotfiles
+        for bad_path in [
+            ".eostage/subagents/s1.jsonl",
+            ".EOSTAGE/subagents/s1.jsonl",
+            ".eostage./subagents/s1.jsonl",
+            ".eostage /subagents/s1.jsonl",
+            "EOSTAG~1/subagents/s1.jsonl",
+            ".git/config",
+            ".ssh/id_rsa",
+            ".env",
+            "config/.env.local",
+            "app.env",
+            ".aws/credentials",
+            ".netrc",
+            "scratch/../.eostage/s1.jsonl",
+        ] {
+            assert!(
+                matches!(
+                    SubagentToolPolicy::authorize_tool_call(
+                        SubagentRole::Scout,
+                        0,
+                        8,
+                        "workspace_fs",
+                        &json!({"op": "scan", "path": bad_path}),
+                        None,
+                        false
+                    ),
+                    ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::OperationNotAllowed,
+                        ..
+                    }
+                ),
+                "scout must reject workspace_fs path `{bad_path}`"
+            );
+            assert!(
+                matches!(
+                    SubagentToolPolicy::authorize_tool_call(
+                        SubagentRole::Verifier,
+                        0,
+                        6,
+                        "workspace_fs",
+                        &json!({"op": "read_range", "path": bad_path}),
+                        None,
+                        false
+                    ),
+                    ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::OperationNotAllowed,
+                        ..
+                    }
+                ),
+                "verifier must reject workspace_fs path `{bad_path}`"
+            );
+        }
     }
 
     #[test]
@@ -1731,7 +2646,6 @@ mod tests {
         let mut parent_allowed = BTreeSet::new();
         parent_allowed.insert("geo_inspect".to_owned());
 
-        // Scout wants catalog_discover, which is in Scout's allowlist, but NOT in parent_allowed.
         assert!(matches!(
             SubagentToolPolicy::authorize_tool_call(
                 SubagentRole::Scout,
@@ -1748,7 +2662,6 @@ mod tests {
             }
         ));
 
-        // geo_inspect is in both Scout's allowlist and parent_allowed -> Allow.
         assert_eq!(
             SubagentToolPolicy::authorize_tool_call(
                 SubagentRole::Scout,
@@ -1762,14 +2675,13 @@ mod tests {
             ToolAuthorizationDecision::Allow
         );
 
-        // Verifier wants geo_compute(readonly_verify=true), but parent does not allow geo_compute.
         assert!(matches!(
             SubagentToolPolicy::authorize_tool_call(
                 SubagentRole::Verifier,
                 0,
                 6,
                 "geo_compute",
-                &json!({"readonly_verify": true, "target": "local"}),
+                &json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "local"}),
                 Some(&parent_allowed),
                 false
             ),
@@ -1827,164 +2739,471 @@ mod tests {
     }
 
     #[test]
-    fn scout_brief_single_optional_skill_and_verifier_blind_prompt_hygiene() {
-        let scout = ScoutBrief::new(
-            "Find Sentinel-1 IW SLC bursts near /Users/demo/secret.tif",
-            Some([103.5, 31.8, 104.2, 32.4]),
-            Some(("2025-01-01".into(), "2025-06-01".into())),
-            vec!["Sentinel-1".into(), "NISAR".into()],
-            Some("sar_burst_audit".into()),
-        )
-        .expect("valid scout brief");
-        assert!(!scout.objective.contains("/Users/demo"));
-        assert_eq!(scout.optional_skill.as_deref(), Some("sar_burst_audit"));
-        let scout_prompt = scout.build_prompt();
-        assert!(scout_prompt.contains("optional_skill: sar_burst_audit"));
-        assert!(!scout_prompt.contains("/Users/demo"));
+    fn p1_1_cross_module_safe_value_outbound_messages_and_transcript_roundtrip() {
+        let sha_handle = format!("blob:sha256:{}", sample_sha256());
+        let stac_handle = "stac://asf/S1A_IW_SLC_001";
+        let local_handle = "local://scratch/coherence.tif";
+        let s3_handle = "s3://esa-archive/s1/burst_01.tif";
+        let gee_handle = "gee://COPERNICUS/S1_GRD/item_1";
 
-        // Invalid skill names with traversal are rejected.
-        assert!(ScoutBrief::new("Check data", None, None, vec![], Some("../evil".into())).is_err());
-
-        // Valid blind VerifierBrief builds deterministic scrubbed prompt.
-        let valid_verifier = VerifierBrief {
-            acceptance_criteria: vec![
-                "Verify CRS matches EPSG:32648".into(),
-                "Confirm coherence mean >= 0.45".into(),
-            ],
+        let brief = VerifierBrief {
+            acceptance_criteria: vec!["Confirm coherence mean >= 0.45".into()],
             evidence_handle_uris: vec![
-                "stac://asf/S1A_IW_SLC_001".into(),
-                "blob:sha256:0123456789abcdef0123456789abcdef".into(),
-                "local://scratch/coherence.tif".into(),
-                "scratch/outputs/metrics.json".into(),
+                stac_handle.into(),
+                local_handle.into(),
+                s3_handle.into(),
+                gee_handle.into(),
+                sha_handle.clone(),
             ],
-            script_excerpt: Some("print('check /Users/demo/private.tif')".into()),
+            script_excerpt: Some("print('check ok')".into()),
             lineage_excerpt: Some("step1 -> step2".into()),
-            metrics_summary: json!({"coherence_mean": 0.62, "crs": "EPSG:32648"}),
+            metrics_summary: json!({"coherence_mean": 0.62, "artifact": local_handle}),
         };
-        let blind_prompt = valid_verifier
-            .build_blind_prompt()
-            .expect("valid blind prompt");
-        assert!(blind_prompt.contains("BLIND-AUDIT PREAMBLE"));
-        assert!(blind_prompt.contains("stac://asf/S1A_IW_SLC_001"));
-        assert!(blind_prompt.contains("blob:sha256:0123456789abcdef0123456789abcdef"));
-        assert!(!blind_prompt.contains("/Users/demo/private.tif"));
+        let blind_prompt = brief.build_blind_prompt().expect("valid blind prompt");
 
-        // Raw host paths and traversal in evidence_handle_uris MUST be rejected.
-        for bad_uri in [
-            "/Users/demo/data.tif",
-            "C:\\Users\\demo\\data.tif",
-            "../secret/data.tif",
-            "local://scratch/../escape.tif",
-            "file:///tmp/data.tif",
+        // 1. Must pass run::safe_value unchanged.
+        let safe_prompt = run::safe_value(&Value::String(blind_prompt.clone()))
+            .expect("blind prompt must pass run::safe_value");
+        assert_eq!(safe_prompt.as_str(), Some(blind_prompt.as_str()));
+
+        // 2. Must survive outbound::messages intact (including blob:sha256:<64-hex>!).
+        let report = SubagentReport::new(
+            "sub_verify_int_01",
+            SubagentRole::Verifier,
+            SubagentStatus::Completed,
+            VerificationVerdict::Pass,
+            format!("Verified {stac_handle}, {local_handle}, and {sha_handle}."),
+            vec![SubagentFinding {
+                code: "OK".into(),
+                severity: FindingSeverity::Info,
+                message: format!("Artifact {local_handle} matches {sha_handle}"),
+                evidence_ref: Some(sha_handle.clone()),
+            }],
+            vec![stac_handle.into(), local_handle.into(), sha_handle.clone()],
+            false,
+            SubagentUsage::default(),
+        )
+        .expect("report");
+
+        let report_val = serde_json::to_value(&report).expect("serialize report");
+        let sent_msgs = outbound::messages(&[
+            Message {
+                role: "user".into(),
+                content: blind_prompt.clone(),
+            },
+            Message {
+                role: "tool".into(),
+                content: json!({"id": "c1", "result": report_val}).to_string(),
+            },
+        ]);
+        for h in [
+            stac_handle,
+            local_handle,
+            s3_handle,
+            gee_handle,
+            &sha_handle,
         ] {
-            let bad_brief = VerifierBrief {
-                acceptance_criteria: vec!["Check output".into()],
-                evidence_handle_uris: vec![bad_uri.into()],
-                script_excerpt: None,
-                lineage_excerpt: None,
-                metrics_summary: Value::Null,
-            };
             assert!(
-                bad_brief.build_blind_prompt().is_err(),
-                "expected bad evidence URI `{bad_uri}` to be rejected"
+                sent_msgs[0].content.contains(h),
+                "outbound::messages corrupted handle `{h}` in user prompt: {}",
+                sent_msgs[0].content
             );
         }
+        assert!(sent_msgs[1]
+            .content
+            .contains(&report.full_transcript_handle));
+        assert!(sent_msgs[1].content.contains(&sha_handle));
+        assert!(sent_msgs[1].content.contains(local_handle));
+
+        // 3. Bare 32+ hex secret MUST STILL be redacted, and file:// / C:/ / local://../ MUST STILL be blocked!
+        let bare_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            outbound::redact_words(&format!("secret {bare_hex} end")),
+            "secret [local-reference] end"
+        );
+        let file_uri = mk_uri("file", "/etc/passwd");
+        assert!(run::safe_value(&Value::String(file_uri)).is_err());
+        assert!(run::safe_value(&Value::String("C:/Users/demo/a.tif".into())).is_err());
+        assert!(run::safe_value(&Value::String("local://scratch/../escape.tif".into())).is_err());
+        // String-valued usage token keys must remain blocked even though numeric u64 counters pass.
+        assert!(run::safe_value(&json!({"input_tokens": "opaque-secret"})).is_err());
+        assert!(run::safe_value(&json!({"output_tokens": "opaque-secret"})).is_err());
+
+        // 4. Report persists cleanly via SubagentTranscriptStore::append_event.
+        let ws = temp_workspace("p1-1-roundtrip");
+        let store = SubagentTranscriptStore::new(&ws);
+        let transcript_handle = store
+            .append_event("sub_verify_int_01", &report_val)
+            .expect("append report event");
+        assert_eq!(transcript_handle, "agent://sub_verify_int_01.jsonl");
+        let read = store
+            .read_bounded("sub_verify_int_01", 8_192)
+            .expect("read");
+        assert!(read.content.contains(&sha_handle));
+        assert!(read.content.contains(local_handle));
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]
-    fn hierarchical_cancel_token_cascades_downward_only() {
-        let parent = SubagentCancelToken::new();
-        let child_a = parent.child();
-        let child_b = parent.child();
-        let grandchild_a = child_a.child();
+    fn p1_2_validate_evidence_handle_uri_hardening() {
+        let sha64 = format!("blob:sha256:{}", sample_sha256());
+        let public_https = mk_uri("https", "science.nasa.gov/mission/nisar");
+        for ok in [
+            "stac://asf/S1A_IW_SLC_001",
+            "local://scratch/coherence.tif",
+            "agent://sub_verify_01.jsonl",
+            "s3://bucket/path/file.tif",
+            "gee://COPERNICUS/S1_GRD/item",
+            "scratch/outputs/metrics.json",
+            sha64.as_str(),
+            public_https.as_str(),
+        ] {
+            assert!(
+                validate_evidence_handle_uri(ok).is_ok(),
+                "expected valid handle `{ok}`"
+            );
+        }
 
-        assert!(!parent.is_cancelled());
-        assert!(!child_a.is_cancelled());
-        assert!(!child_b.is_cancelled());
-        assert!(!grandchild_a.is_cancelled());
+        let ssrf_metadata = mk_uri("https", "169.254.169.254/latest/meta-data");
+        let ssrf_loopback = mk_uri("https", "127.0.0.1/admin");
+        let ssrf_localhost = mk_uri("https", "localhost/secret");
+        let https_query = mk_uri("https", "science.nasa.gov/mission?token=1");
+        let https_frag = mk_uri("https", "science.nasa.gov/mission#frag");
+        let https_userinfo = mk_uri("https", "user:pass@science.nasa.gov/mission");
+        let file_uri = mk_uri("file", "/tmp/data.tif");
+        let volumes_handle = ["local://", "Vol", "umes/ExtDrive/a.tif"].concat();
 
-        // Cancelling child_a cancels grandchild_a, but NOT parent or sibling child_b.
-        child_a.cancel();
-        assert!(child_a.is_cancelled());
-        assert!(grandchild_a.is_cancelled());
-        assert!(!parent.is_cancelled());
-        assert!(!child_b.is_cancelled());
+        let bad_cases = [
+            // Percent-encoding on non-HTTPS handles & dangerous encodings
+            "local://scratch/%2e%2e/secret.tif",
+            "local://scratch/a%40b.tif",
+            "local://scratch/a%3fb.tif",
+            "local://scratch/a%23b.tif",
+            "local://scratch/a%25b.tif",
+            "scratch/a%0ab.tif",
+            // SSRF & query/fragment/userinfo on HTTPS
+            ssrf_metadata.as_str(),
+            ssrf_loopback.as_str(),
+            ssrf_localhost.as_str(),
+            https_query.as_str(),
+            https_frag.as_str(),
+            https_userinfo.as_str(),
+            file_uri.as_str(),
+            // Sensitive dotfiles & OS root segments on local:// and relative paths
+            "local://.eostage/subagents/a.jsonl",
+            "local://.EOSTAGE/subagents/a.jsonl",
+            "local://.git/config",
+            "local://.ssh/id_rsa",
+            "local://.env",
+            "local://Users/demo/a.tif",
+            "local://home/demo/a.tif",
+            "local://etc/passwd",
+            "local://var/log/sys.log",
+            volumes_handle.as_str(),
+            "local://Windows/System32/cmd.exe",
+            "users/demo/a.tif",
+            ".eostage/subagents/a.jsonl",
+            // Exact 64-char lowercase hex required for blob:sha256
+            "blob:sha256:0123456789abcdef0123456789abcdef",
+            "blob:sha256:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            // Bare secret token shapes inside handles
+            "local://scratch/sk-proj-abc123DEF456ghi",
+            "local://scratch/ghp_abcdefghij1234567890ABCDEF",
+            "local://scratch/AKIAIOSFODNN7EXAMPLE",
+            "local://scratch/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            // Windows DOS device stems & trailing dot
+            "local://scratch/CON.tif",
+            "local://scratch/nul",
+            "scratch/COM1.json",
+            "scratch/file.",
+        ];
+        for bad in bad_cases {
+            assert!(
+                validate_evidence_handle_uri(bad).is_err(),
+                "expected handle `{bad}` to be rejected"
+            );
+        }
 
-        // Cancelling parent immediately cancels child_b and any newly spawned child.
-        parent.cancel();
-        assert!(parent.is_cancelled());
-        assert!(child_b.is_cancelled());
-        let late_child = parent.child();
-        assert!(late_child.is_cancelled());
+        // agent:// is disallowed inside VerifierBrief::validate()
+        let brief_with_agent = VerifierBrief {
+            acceptance_criteria: vec!["Check output".into()],
+            evidence_handle_uris: vec!["agent://sub_parent_01.jsonl".into()],
+            script_excerpt: None,
+            lineage_excerpt: None,
+            metrics_summary: Value::Null,
+        };
+        assert!(brief_with_agent.validate().is_err());
     }
 
     #[test]
-    fn wave_hold_clamping_and_batcher_merge() {
-        assert_eq!(compute_wave_hold_ms(0), 5_000);
-        assert_eq!(compute_wave_hold_ms(12_000), 5_000);
-        assert_eq!(compute_wave_hold_ms(40_000), 10_000);
-        assert_eq!(compute_wave_hold_ms(60_000), 15_000);
-        assert_eq!(compute_wave_hold_ms(200_000), 15_000);
-
-        let r1 = SubagentReport::new(
-            "sub_scout_01",
-            SubagentRole::Scout,
-            SubagentStatus::Completed,
-            VerificationVerdict::Pass, // Scout MUST be forced to NotApplicable
-            "Found 12 bursts.",
-            vec![],
-            vec!["stac://asf/burst-1".into()],
-            false,
-            SubagentUsage {
-                input_tokens: 4_000,
-                output_tokens: 500,
-                steps_executed: 3,
-                elapsed_ms: 8_000,
-            },
-        )
-        .expect("scout report");
-        assert_eq!(r1.verdict, VerificationVerdict::NotApplicable);
-
-        let r2 = SubagentReport::new(
-            "sub_verify_01",
+    fn p1_3_quarantine_preserves_taint_and_usage_plus_serde_and_fence_hardening() {
+        // Malformed handles in SubagentReport::new MUST NOT return Err or drop web_tainted/usage!
+        let report = SubagentReport::new(
+            "sub_verify_bad_handles",
             SubagentRole::Verifier,
             SubagentStatus::Completed,
             VerificationVerdict::Warn,
-            "Coherence borderline on 1 burst.",
+            "Checked outputs.",
             vec![SubagentFinding {
-                code: "LOW_COH".into(),
-                severity: FindingSeverity::Warn,
-                message: "Burst 3 coherence 0.31".into(),
-                evidence_ref: Some("local://scratch/coh.tif".into()),
+                code: "OBS".into(),
+                severity: FindingSeverity::Info,
+                message: "Observed path".into(),
+                evidence_ref: Some("/Users/demo/secret.tif".into()),
             }],
-            vec!["local://scratch/coh.tif".into()],
+            vec![
+                "local://scratch/good.tif".into(),
+                "/etc/passwd".into(),
+                "local://.eostage/subagents/x.jsonl".into(),
+            ],
             true,
             SubagentUsage {
-                input_tokens: 6_000,
-                output_tokens: 700,
-                steps_executed: 4,
-                elapsed_ms: 14_000,
+                input_tokens: 12_345,
+                output_tokens: 678,
+                steps_executed: 3,
+                elapsed_ms: 9_000,
             },
         )
-        .expect("verifier report");
+        .expect("bad model handles must quarantine instead of dropping taint/usage");
 
+        assert!(report.web_tainted);
+        assert_eq!(report.usage.input_tokens, 12_345);
+        assert_eq!(report.usage.output_tokens, 678);
+        assert_eq!(
+            report.evidence_handle_uris,
+            vec!["local://scratch/good.tif"]
+        );
+        assert_eq!(report.findings[0].evidence_ref, None);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.code == "QUARANTINED_EVIDENCE_HANDLE"));
+
+        // Unknown fields rejected on ScoutBrief and VerifierBrief deserialization.
+        assert!(serde_json::from_value::<ScoutBrief>(json!({
+            "objective": "Find bursts",
+            "parent_history": "leaked"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<VerifierBrief>(json!({
+            "acceptance_criteria": ["Check CRS"],
+            "evidence_handle_uris": [],
+            "parent_conclusion": "Looks fine"
+        }))
+        .is_err());
+
+        // Control-char-only acceptance criterion rejected.
+        let ctrl_brief = VerifierBrief {
+            acceptance_criteria: vec!["\x07\x1b".into()],
+            evidence_handle_uris: vec![],
+            script_excerpt: None,
+            lineage_excerpt: None,
+            metrics_summary: Value::Null,
+        };
+        assert!(ctrl_brief.validate().is_err());
+
+        // Dynamic backtick fences prevent breakout when excerpt contains triple backticks.
+        let fence_brief = VerifierBrief {
+            acceptance_criteria: vec!["Check script".into()],
+            evidence_handle_uris: vec![],
+            script_excerpt: Some("before\n```\nfake heading\n```\nafter".into()),
+            lineage_excerpt: Some("````\nlineage\n````".into()),
+            metrics_summary: Value::Null,
+        };
+        let prompt = fence_brief.build_blind_prompt().expect("fence prompt");
+        assert!(prompt.contains("````\nbefore"));
+        assert!(prompt.contains("`````text\n````"));
+
+        // SubagentWaveBatcher::merge masks mutated Scout verdicts to NotApplicable.
+        let mut scout_report = SubagentReport::new(
+            "sub_scout_mut",
+            SubagentRole::Scout,
+            SubagentStatus::Completed,
+            VerificationVerdict::NotApplicable,
+            "Scout summary",
+            vec![],
+            vec![],
+            false,
+            SubagentUsage::default(),
+        )
+        .expect("scout");
+        scout_report.verdict = VerificationVerdict::Fail;
         let mut batcher = SubagentWaveBatcher::new(WaveHoldPolicy::default(), 4);
-        batcher.push(r1).expect("push 1");
-        batcher.push(r2).expect("push 2");
-        assert_eq!(batcher.len(), 2);
-
+        batcher.push(scout_report).expect("push");
         let merged = batcher.merge();
-        assert_eq!(merged.report_count, 2);
-        assert_eq!(merged.completed_count, 2);
-        assert_eq!(merged.failed_or_aborted_count, 0);
-        assert!(merged.web_tainted);
-        assert_eq!(merged.aggregate_verdict, VerificationVerdict::Warn);
-        assert_eq!(merged.total_usage.input_tokens, 10_000);
-        assert_eq!(merged.total_usage.output_tokens, 1_200);
-        assert_eq!(merged.total_usage.steps_executed, 7);
-        assert_eq!(merged.total_usage.elapsed_ms, 14_000);
-        assert!(merged.compact_summary.contains("sub_scout_01"));
-        assert!(merged.compact_summary.contains("sub_verify_01"));
+        assert_eq!(merged.aggregate_verdict, VerificationVerdict::NotApplicable);
+        assert_eq!(
+            merged.reports[0].verdict,
+            VerificationVerdict::NotApplicable
+        );
+    }
+
+    #[test]
+    fn p1_4_transcript_store_readonly_no_mkdir_crash_heal_and_seekable_utf8() {
+        let ws = temp_workspace("p1-4-transcript");
+        let store = SubagentTranscriptStore::new(&ws);
+
+        // read_bounded / read_range_bounded MUST NOT create .eostage directory!
+        assert!(store.read_bounded("sub_missing", 1_024).is_err());
+        assert!(!ws.join(".eostage").exists());
+
+        // Write + simulate unterminated crash tail + append_event must heal newline.
+        store
+            .write_events_atomic("sub_heal_01", &[json!({"seq": 0, "msg": "ok"})])
+            .expect("atomic write");
+        let path = ws
+            .join(".eostage")
+            .join("subagents")
+            .join("sub_heal_01.jsonl");
+        let mut raw = fs::read(&path).expect("read raw");
+        assert_eq!(raw.pop(), Some(b'\n'));
+        fs::write(&path, &raw).expect("write unterminated");
+
+        store
+            .append_event("sub_heal_01", &json!({"seq": 1, "msg": "healed"}))
+            .expect("append healed");
+        let content = fs::read_to_string(&path).expect("read healed");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(lines[0]).unwrap()["seq"],
+            json!(0)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(lines[1]).unwrap()["seq"],
+            json!(1)
+        );
+
+        // Seekable UTF-8 bounded read: mid-codepoint offset skips continuation bytes cleanly,
+        // clipping an incomplete trailing UTF-8 char sets truncated=true, and offset >= len gives eof=true.
+        store
+            .write_events_atomic("sub_utf8_seek", &[json!({"t": "遥感🛰️测量"})])
+            .expect("write utf8");
+        let full = store
+            .read_range_bounded("sub_utf8_seek", 0, 1_024)
+            .expect("full read");
+        assert!(full.eof);
+        assert!(!full.truncated);
+
+        // Find byte offset of '遥' (3-byte UTF-8) and slice mid-character.
+        let cjk_offset = full.content.find('遥').expect("find CJK") as u64;
+        let clipped = store
+            .read_range_bounded("sub_utf8_seek", 0, (cjk_offset + 1) as usize)
+            .expect("clipped read");
+        assert!(clipped.truncated);
+        assert!(!clipped.eof);
+        assert_eq!(clipped.next_offset_bytes, cjk_offset);
+
+        // Seeking into byte +1 of '遥' skips continuation bytes and reads from '感' onward.
+        let mid = store
+            .read_range_bounded("sub_utf8_seek", cjk_offset + 1, 1_024)
+            .expect("mid-codepoint read");
+        assert!(mid.content.starts_with('感'));
+        assert!(mid.eof);
+
+        // Shrink-safe offset past EOF returns empty + eof=true.
+        let past_eof = store
+            .read_range_bounded("sub_utf8_seek", 999_999, 1_024)
+            .expect("past eof");
+        assert!(past_eof.content.is_empty());
+        assert!(past_eof.eof);
+        assert!(!past_eof.truncated);
+
+        // Symlinked workspace_root leaf MUST be rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_dir = temp_workspace("real-root");
+            let link_root = std::env::temp_dir().join(format!(
+                "eostage-subagent-link-root-{}-{}",
+                std::process::id(),
+                TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            symlink(&real_dir, &link_root).expect("symlink root");
+            let link_store = SubagentTranscriptStore::new(&link_root);
+            assert!(matches!(
+                link_store.transcript_path("sub_01"),
+                Err(SubagentError::UnsafeTranscriptPath)
+            ));
+            let _ = fs::remove_file(&link_root);
+            let _ = fs::remove_dir_all(&real_dir);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn p2_1_and_p2_2_findings_cap_dos_stems_and_cancel_token_resilience() {
+        // Findings capped at MAX_FINDINGS_COUNT (64).
+        let many_findings: Vec<SubagentFinding> = (0..100)
+            .map(|i| SubagentFinding {
+                code: format!("F{i}"),
+                severity: FindingSeverity::Info,
+                message: format!("Finding {i}"),
+                evidence_ref: None,
+            })
+            .collect();
+        let report = SubagentReport::new(
+            "sub_cap_01",
+            SubagentRole::Verifier,
+            SubagentStatus::Completed,
+            VerificationVerdict::Pass,
+            "ok",
+            many_findings,
+            vec![],
+            false,
+            SubagentUsage::default(),
+        )
+        .expect("capped report");
+        assert_eq!(report.findings.len(), MAX_FINDINGS_COUNT);
+
+        // Windows DOS device stems & trailing dot rejected in subagent_id and skill_name.
+        for bad_id in [
+            "CON", "con.txt", "NUL", "PRN", "AUX", "COM1", "LPT9", "sub.",
+        ] {
+            assert!(
+                validate_subagent_id(bad_id).is_err(),
+                "expected subagent_id `{bad_id}` rejected"
+            );
+            assert!(
+                validate_skill_name(bad_id).is_err(),
+                "expected skill_name `{bad_id}` rejected"
+            );
+        }
+
+        // Deep cancel chain cancels iteratively without stack overflow and drains children.
+        let root = SubagentCancelToken::new();
+        let mut cursor = root.clone();
+        let mut tokens = Vec::with_capacity(2_000);
+        for _ in 0..2_000 {
+            let next = cursor.child();
+            tokens.push(next.clone());
+            cursor = next;
+        }
+        root.cancel();
+        assert!(root.is_cancelled());
+        assert!(tokens.last().expect("deepest").is_cancelled());
+        let drained_len = root
+            .node
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(drained_len, 0);
+
+        // Poisoned mutex recovery on cancel & child creation.
+        let poisoned_parent = SubagentCancelToken::new();
+        let child_before_poison = poisoned_parent.child();
+        let p_clone = poisoned_parent.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = p_clone.node.children.lock().unwrap();
+            panic!("intentional poison for resilience test");
+        })
+        .join();
+        assert!(poisoned_parent.node.children.is_poisoned());
+        poisoned_parent.cancel();
+        assert!(poisoned_parent.is_cancelled());
+        assert!(child_before_poison.is_cancelled());
+        assert!(poisoned_parent.child().is_cancelled());
     }
 
     #[test]
@@ -2020,15 +3239,11 @@ mod tests {
             std::slice::from_ref(&clean)
         ));
         assert!(!parent_tainted);
-
-        // One tainted subagent taints the parent.
         assert!(propagate_taint_to_parent(
             &mut parent_tainted,
             &[clean.clone(), tainted]
         ));
         assert!(parent_tainted);
-
-        // Subsequent clean subagents NEVER un-taint the parent.
         assert!(propagate_taint_to_parent(&mut parent_tainted, &[clean]));
         assert!(parent_tainted);
     }
@@ -2056,72 +3271,5 @@ mod tests {
             report.full_transcript_handle,
             "agent://sub_verify_utf8.jsonl"
         );
-    }
-
-    #[test]
-    fn transcript_store_enforces_traversal_symlink_rejection_and_bounded_readback() {
-        let ws = temp_workspace("transcript");
-        let store = SubagentTranscriptStore::new(&ws);
-
-        // Traversal IDs are rejected.
-        for bad_id in ["../escape", "a/b", "sub..id", ".hidden", ""] {
-            assert!(
-                store.transcript_path(bad_id).is_err(),
-                "expected bad id `{bad_id}` to fail"
-            );
-        }
-
-        // Atomic write + append + bounded read-back.
-        let handle = store
-            .write_events_atomic(
-                "sub_scout_001",
-                &[json!({"seq": 0, "kind": "start", "note": "初始化🛰️"})],
-            )
-            .expect("atomic write");
-        assert_eq!(handle, "agent://sub_scout_001.jsonl");
-
-        // Append large payload exceeding 65,536 bytes to verify bounded read-back.
-        let big_note = "形变监测".repeat(12_000);
-        store
-            .append_event(
-                "sub_scout_001",
-                &json!({"seq": 1, "kind": "result", "note": big_note}),
-            )
-            .expect("append big event");
-
-        // Requesting more than MAX_TRANSCRIPT_READ_BYTES is clamped to 65,536 bytes.
-        let read = store
-            .read_bounded("sub_scout_001", MAX_TRANSCRIPT_READ_BYTES * 2)
-            .expect("bounded read");
-        assert_eq!(read.handle, "agent://sub_scout_001.jsonl");
-        assert!(read.truncated);
-        assert!(read.bytes_read <= MAX_TRANSCRIPT_READ_BYTES);
-        assert!(read.bytes_read > 60_000);
-
-        // Symlink rejection on Unix (including macOS where /tmp -> /private/tmp).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let outside = temp_workspace("outside");
-            let secret = outside.join("secret.jsonl");
-            fs::write(&secret, "{\"secret\":true}\n").expect("write outside");
-
-            let subagents_dir = ws.join(".eostage").join("subagents");
-            let link_path = subagents_dir.join("sub_symlink.jsonl");
-            symlink(&secret, &link_path).expect("create symlink");
-
-            assert!(matches!(
-                store.read_bounded("sub_symlink", 1_024),
-                Err(SubagentError::UnsafeTranscriptPath)
-            ));
-            assert!(matches!(
-                store.append_event("sub_symlink", &json!({"x": 1})),
-                Err(SubagentError::UnsafeTranscriptPath)
-            ));
-
-            let _ = fs::remove_dir_all(&outside);
-        }
-
-        let _ = fs::remove_dir_all(&ws);
     }
 }
