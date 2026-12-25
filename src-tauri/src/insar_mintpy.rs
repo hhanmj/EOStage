@@ -407,6 +407,14 @@ pub struct InsarQueryResultRequest {
     pub preview_path: Option<String>,
     #[serde(default)]
     pub signal_mask: Option<String>,
+    #[serde(default)]
+    pub colormap: Option<String>,
+    #[serde(default)]
+    pub min_spatial_coh: Option<f64>,
+    #[serde(default)]
+    pub max_velocity_std_mm_yr: Option<f64>,
+    #[serde(default)]
+    pub vabs_override_mm_yr: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3621,6 +3629,10 @@ pub fn query_result(
         "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
         "preview_path": preview_path.to_string_lossy().to_string(),
         "signal_mask": req.signal_mask,
+        "colormap": req.colormap,
+        "min_spatial_coh": req.min_spatial_coh,
+        "max_velocity_std_mm_yr": req.max_velocity_std_mm_yr,
+        "vabs_override_mm_yr": req.vabs_override_mm_yr,
     });
     let (mut val, _) = run_worker_sync(
         app_data_dir,
@@ -5633,6 +5645,10 @@ except module.WorkerError as we:
                 conda_env_path: Some(mintpy_env.clone()),
                 preview_path: None,
                 signal_mask: None,
+                colormap: None,
+                min_spatial_coh: None,
+                max_velocity_std_mm_yr: None,
+                vabs_override_mm_yr: None,
             },
         )
         .expect("query_result");

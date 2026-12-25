@@ -82,12 +82,20 @@ export interface MintpyOverviewData {
   reference_date?: string | null;
   dates?: string[];
   bperp_m?: number[];
+  colormap?: string | null;
   stats?: {
     min_mm_yr?: number | null;
     max_mm_yr?: number | null;
     mean_mm_yr?: number | null;
+    p95_abs_mm_yr?: number | null;
     p98_abs_mm_yr?: number | null;
+    vabs_applied_mm_yr?: number | null;
+    vabs_override_mm_yr?: number | null;
+    full_valid_pixels?: number | null;
     valid_sampled_pixels?: number;
+    applied_min_spatial_coh?: number | null;
+    applied_max_velocity_std_mm_yr?: number | null;
+    filter_relaxed?: boolean;
   };
 }
 

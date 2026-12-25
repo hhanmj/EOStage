@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::atomic_io::{write_synced_file, StagingDir};
 use crate::dem::GeoTiffDem;
 use crate::error::BurstL2Error;
-use crate::esd::{detect_burst_overlap, EsdConfig};
+use crate::esd::{detect_burst_overlap, EsdConfig, EsdQcReport};
 use crate::geocode::{
     format_hyp3_compat_stem, geocode_to_wgs84_with_geometry, validate_hyp3_compat_polarization,
     write_mintpy_hyp3_compat_pair, GeocodeConfig, MintpyPairMetadata, RadarLayers, TargetGrid,
@@ -290,6 +290,8 @@ pub struct SbasPairResultSummary {
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subswath_merge_qc: Option<SubswathMergeQcReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esd_qc: Option<EsdQcReport>,
     pub warnings: Vec<String>,
 }
 
@@ -324,6 +326,14 @@ pub struct SbasStackReport {
     pub low_overlap_warning_pairs: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_post_merge_rewrap_rmse_rad: Option<f64>,
+    #[serde(default)]
+    pub esd_eligible: bool,
+    #[serde(default)]
+    pub esd_applied_pairs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esd_median_offset_px: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esd_median_coherence: Option<f64>,
     pub pairs: Vec<SbasPairResultSummary>,
     pub network: SbasNetworkPlan,
     pub total_elapsed_ms: u64,
@@ -343,6 +353,8 @@ struct PairDoneMarker {
     elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subswath_merge_qc: Option<SubswathMergeQcReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    esd_qc: Option<EsdQcReport>,
     warnings: Vec<String>,
 }
 
@@ -1832,6 +1844,7 @@ pub fn run_local_sbas_stack(
                             unwrapper: marker.unwrapper,
                             elapsed_ms: 0,
                             subswath_merge_qc: marker.subswath_merge_qc,
+                            esd_qc: marker.esd_qc,
                             warnings: marker.warnings,
                         });
                         continue;
@@ -1963,6 +1976,7 @@ pub fn run_local_sbas_stack(
             let valid_ratio = pair_out.merged_geo.valid_pixel_ratio;
             let unwrapper = pair_out.rep_unwrapper_name.clone();
             let merge_qc = pair_out.merge_qc.clone();
+            let esd_qc = pair_out.rep_esd_qc.clone();
             // Explicitly drop full-frame merged buffers before committing / starting next pair.
             drop(pair_out);
 
@@ -1977,6 +1991,7 @@ pub fn run_local_sbas_stack(
                 unwrapper: unwrapper.clone(),
                 elapsed_ms,
                 subswath_merge_qc: Some(merge_qc.clone()),
+                esd_qc: esd_qc.clone(),
                 warnings: pair_warnings.clone(),
             };
             let marker_bytes = serde_json::to_vec_pretty(&marker)
@@ -2011,6 +2026,7 @@ pub fn run_local_sbas_stack(
                 unwrapper,
                 elapsed_ms,
                 subswath_merge_qc: Some(merge_qc),
+                esd_qc,
                 warnings: pair_warnings,
             });
             continue;
@@ -2196,6 +2212,7 @@ pub fn run_local_sbas_stack(
             unwrapper: unwrapper_name.to_string(),
             elapsed_ms,
             subswath_merge_qc: None,
+            esd_qc: None,
             warnings: pair_warnings.clone(),
         };
         let marker_bytes = serde_json::to_vec_pretty(&marker)
@@ -2232,6 +2249,7 @@ pub fn run_local_sbas_stack(
             unwrapper: unwrapper_name.to_string(),
             elapsed_ms,
             subswath_merge_qc: None,
+            esd_qc: None,
             warnings: pair_warnings,
         });
     }
@@ -2247,6 +2265,14 @@ pub fn run_local_sbas_stack(
             &mut all_warnings,
         );
     let stack_subswaths = plan.subswaths.clone();
+    let stack_esd_eligible = loaded
+        .iter()
+        .any(|e| e.subswath_groups.iter().any(|g| g.bursts.len() >= 2))
+        || pair_results
+            .iter()
+            .any(|p| p.subswath_merge_qc.as_ref().is_some_and(|m| m.esd_eligible));
+    let (esd_applied_pairs, esd_median_offset_px, esd_median_coherence) =
+        aggregate_stack_esd_qc(&pair_results);
     let mut report = SbasStackReport {
         schema_version: SBAS_STACK_SCHEMA_VERSION,
         epoch_count: plan.epochs.len(),
@@ -2259,6 +2285,10 @@ pub fn run_local_sbas_stack(
         max_seam_residual_rad,
         low_overlap_warning_pairs,
         max_post_merge_rewrap_rmse_rad,
+        esd_eligible: stack_esd_eligible,
+        esd_applied_pairs,
+        esd_median_offset_px,
+        esd_median_coherence,
         pairs: pair_results,
         network: plan,
         total_elapsed_ms: 0,
@@ -2293,6 +2323,44 @@ pub fn run_local_sbas_stack(
     report.total_elapsed_ms = t_total.elapsed().as_millis() as u64;
 
     Ok(report)
+}
+
+fn aggregate_stack_esd_qc(
+    pair_results: &[SbasPairResultSummary],
+) -> (usize, Option<f64>, Option<f64>) {
+    let mut offsets: Vec<f64> = Vec::new();
+    let mut cohs: Vec<f64> = Vec::new();
+    for pr in pair_results {
+        if let Some(ref eqc) = pr.esd_qc {
+            if eqc.esd_applied {
+                if eqc.esd_azimuth_offset_px.is_finite() {
+                    offsets.push(eqc.esd_azimuth_offset_px);
+                }
+                if eqc.esd_coherence.is_finite() {
+                    cohs.push(eqc.esd_coherence);
+                }
+            }
+        }
+    }
+    let applied = offsets.len().max(
+        pair_results
+            .iter()
+            .filter(|pr| pr.esd_qc.as_ref().is_some_and(|e| e.esd_applied))
+            .count(),
+    );
+    let median_of = |mut vals: Vec<f64>| -> Option<f64> {
+        if vals.is_empty() {
+            return None;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mid = vals.len() / 2;
+        if vals.len() % 2 == 1 {
+            Some(vals[mid])
+        } else {
+            Some(0.5 * (vals[mid - 1] + vals[mid]))
+        }
+    };
+    (applied, median_of(offsets), median_of(cohs))
 }
 
 fn aggregate_stack_subswath_qc(
@@ -2507,6 +2575,10 @@ Unwrapping type: rust_costantini_mcf\n";
             max_seam_residual_rad: None,
             low_overlap_warning_pairs: 0,
             max_post_merge_rewrap_rmse_rad: None,
+            esd_eligible: false,
+            esd_applied_pairs: 0,
+            esd_median_offset_px: None,
+            esd_median_coherence: None,
             pairs: vec![SbasPairResultSummary {
                 pair_slug: "20201011_20201104".to_owned(),
                 hyp3_stem: "stem".to_owned(),
@@ -2521,6 +2593,7 @@ Unwrapping type: rust_costantini_mcf\n";
                 unwrapper: "mcf".to_owned(),
                 elapsed_ms: 10,
                 subswath_merge_qc: None,
+                esd_qc: None,
                 warnings: Vec::new(),
             }],
             network: SbasNetworkPlan {
@@ -2674,6 +2747,7 @@ Unwrapping type: rust_costantini_mcf\n";
             anchor_subswath: "IW2".to_owned(),
             subswaths: vec!["IW2".to_owned(), "IW3".to_owned()],
             total_burst_count: 2,
+            esd_eligible: false,
             blend_mode: SeamBlendMode::CosineFeather { half_width_px: 6 },
             allow_subcycle_bias: false,
             seams: vec![SubswathSeamQc {
@@ -2704,6 +2778,7 @@ Unwrapping type: rust_costantini_mcf\n";
             unwrapper: "mcf".to_owned(),
             elapsed_ms: 100,
             subswath_merge_qc: Some(mqc.clone()),
+            esd_qc: None,
             warnings: Vec::new(),
         };
         let marker_rt: PairDoneMarker =
@@ -2724,6 +2799,7 @@ Unwrapping type: rust_costantini_mcf\n";
             unwrapper: "mcf".to_owned(),
             elapsed_ms: 0,
             subswath_merge_qc: marker_rt.subswath_merge_qc,
+            esd_qc: marker_rt.esd_qc,
             warnings: Vec::new(),
         }];
         let mut warnings = Vec::new();
@@ -2900,5 +2976,58 @@ Unwrapping type: rust_costantini_mcf\n";
             }
         };
         (mk(t0), mk(t0.add_seconds(24.0 * 86_400.0).unwrap()))
+    }
+
+    #[test]
+    fn esd_aggregation_and_turbo_r_polarity() {
+        // turbo_r: 0.0 (negative subsidence) -> red > blue; 0.5 -> green; 1.0 (uplift) -> blue > red.
+        let neg = crate::preview::turbo_r_rgb(0.0);
+        let mid = crate::preview::turbo_r_rgb(0.5);
+        let pos = crate::preview::turbo_r_rgb(1.0);
+        assert!(neg[0] > neg[2], "expected red > blue at 0.0, got {neg:?}");
+        assert!(
+            mid[1] > mid[0] && mid[1] > mid[2],
+            "expected green at 0.5, got {mid:?}"
+        );
+        assert!(pos[2] > pos[0], "expected blue > red at 1.0, got {pos:?}");
+
+        let mk_pair = |applied: bool, off: f64, coh: f64| SbasPairResultSummary {
+            pair_slug: "p".to_owned(),
+            hyp3_stem: "s".to_owned(),
+            reference_date: "20230101".to_owned(),
+            secondary_date: "20230113".to_owned(),
+            temporal_baseline_days: 12.0,
+            perp_baseline_m: 10.0,
+            skipped_resumed: false,
+            mean_coherence: 0.8,
+            valid_pixel_ratio: 0.9,
+            unwrapped_valid_ratio: 0.85,
+            unwrapper: "mcf".to_owned(),
+            elapsed_ms: 10,
+            subswath_merge_qc: None,
+            esd_qc: Some(EsdQcReport {
+                burst_count: 2,
+                esd_applied: applied,
+                esd_azimuth_offset_px: off,
+                esd_coherence: coh,
+                esd_overlap_pixels: 500,
+                esd_iterations: 1,
+                warnings: Vec::new(),
+            }),
+            warnings: Vec::new(),
+        };
+        let (n_none, off_none, coh_none) = aggregate_stack_esd_qc(&[mk_pair(false, 0.0, 0.1)]);
+        assert_eq!(n_none, 0);
+        assert!(off_none.is_none());
+        assert!(coh_none.is_none());
+
+        let (n_ok, off_ok, coh_ok) = aggregate_stack_esd_qc(&[
+            mk_pair(true, 0.001, 0.60),
+            mk_pair(true, 0.005, 0.80),
+            mk_pair(false, 0.020, 0.10),
+        ]);
+        assert_eq!(n_ok, 2);
+        assert!((off_ok.unwrap() - 0.003).abs() < 1e-9);
+        assert!((coh_ok.unwrap() - 0.70).abs() < 1e-9);
     }
 }

@@ -113,6 +113,10 @@ import { ManualWorkbench } from "./ManualWorkbench";
 import { InsarProcessingPage } from "./InsarProcessingPage";
 import type { InsarMapOverlayBinding } from "./InsarMapOverlay";
 import {
+  normalizeVelocityColormap,
+  type InsarVelocityColormap,
+} from "@/lib/insarMintpyPlot";
+import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
   type InsarMapInspectMode,
@@ -2035,6 +2039,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapFocusRequest, setInsarMapFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
   const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
+  const insarMapDisplayGenRef = useRef(0);
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
   useEffect(() => {
     let prevSource = getWorkbenchToolOptions().xyzTileSource;
@@ -4879,6 +4884,74 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
   );
 
+  const handleInsarMapDisplayOptions = useCallback(
+    async (patch: {
+      colormap?: InsarVelocityColormap;
+      minSpatialCoh?: number;
+      vabsOverrideMmYr?: number | null;
+    }) => {
+      if (!insarMapOverlay) return;
+      const snapshot = insarMapOverlay;
+      const nextColormap = patch.colormap ?? normalizeVelocityColormap(snapshot.colormap);
+      const nextMinCoh =
+        patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : (snapshot.minSpatialCoh ?? 0.4);
+      const nextMaxStd = snapshot.maxVelocityStdMmYr ?? 15.0;
+      const nextVabsOverride =
+        patch.vabsOverrideMmYr !== undefined
+          ? patch.vabsOverrideMmYr
+          : (snapshot.vabsOverrideMmYr ?? null);
+      const gen = ++insarMapDisplayGenRef.current;
+      // Optimistically update the active colormap & filter tags so UI stays snappy
+      setInsarMapOverlay((prev) =>
+        prev && prev.id === snapshot.id
+          ? {
+              ...prev,
+              colormap: nextColormap,
+              minSpatialCoh: nextMinCoh,
+              vabsOverrideMmYr: nextVabsOverride,
+            }
+          : prev,
+      );
+      try {
+        const ov = (await insarMintpyQueryResult({
+          workspace_dir: snapshot.workspaceDir,
+          conda_env_path: snapshot.condaEnvPath,
+          colormap: nextColormap,
+          min_spatial_coh: nextMinCoh,
+          max_velocity_std_mm_yr: nextMaxStd,
+          vabs_override_mm_yr: nextVabsOverride,
+        })) as MintpyOverviewData;
+        if (insarMapDisplayGenRef.current !== gen) return;
+        const rebuilt = buildInsarMapOverlayFromResult({
+          overview: ov,
+          workspaceDir: snapshot.workspaceDir,
+          condaEnvPath: snapshot.condaEnvPath,
+          stackId: snapshot.stackId,
+          stackName: snapshot.title,
+          sourceKind: snapshot.provenance.sourceKind,
+          deramp: snapshot.provenance.deramp,
+          troposphere: snapshot.provenance.troposphere,
+          topographicResidual: snapshot.provenance.topographicResidual === "true",
+        });
+        if (!rebuilt) return;
+        setInsarMapOverlay((prev) =>
+          prev && prev.id === snapshot.id
+            ? {
+                ...rebuilt,
+                id: prev.id,
+                visible: prev.visible,
+                opacity: prev.opacity,
+                provenance: prev.provenance,
+              }
+            : prev,
+        );
+      } catch {
+        // Keep previous rendered overlay on transient worker failure.
+      }
+    },
+    [insarMapOverlay],
+  );
+
   const insarMapBinding = useMemo<InsarMapOverlayBinding | null>(() => {
     if (!insarMapOverlay) return null;
     return {
@@ -4928,6 +5001,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           );
         }
       },
+      onChangeDisplayOptions: (patch) => void handleInsarMapDisplayOptions(patch),
       onSetCompareReference: handleInsarMapSetCompareRef,
       onApplyReferenceToFullMap: (lat, lon) => void handleInsarMapApplyFullRef(lat, lon),
       onResetReference: handleInsarMapResetRef,
@@ -4940,6 +5014,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
   }, [
     handleInsarMapApplyFullRef,
+    handleInsarMapDisplayOptions,
     handleInsarMapInspectClick,
     handleInsarMapResetRef,
     handleInsarMapSetCompareRef,

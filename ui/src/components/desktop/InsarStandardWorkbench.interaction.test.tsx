@@ -5296,3 +5296,177 @@ test("Round-2 SOP-02: blank row retained on DEM save/refresh (R2-3), external re
     }
   }
 });
+
+test("Scientific upgrades: colormap switcher, denoise/scale controls, info_notes strip, honest ESD row, and localized contract version", async () => {
+  setCurrentLocale("en");
+  const { InsarVelocityColorbar } = await import("./InsarVelocityColorbar");
+  const { InsarSyncedViewport } = await import("./InsarSyncedViewport");
+
+  // (1) Colormap switcher: turbo_r default -> jet_r -> rdbu_r syncs gradient + caption
+  const displayPatches: Array<Record<string, unknown>> = [];
+  const cbView = render(
+    React.createElement(InsarSyncedViewport, {
+      activeNodeId: "post_process",
+      activeRecipeId: "sop_02_local_sbas",
+      compareMode: false,
+      runs: [],
+      selectedCompareRunIds: [],
+      scenes: [],
+      pairingNetwork: null,
+      linkedStack: null,
+      jobsPanelNode: null,
+      hasResults: true,
+      resultMeta: "Test",
+      overviewPreviewDataUrl: "data:image/png;base64,AAAA",
+      overviewStats: {
+        min_mm_yr: -15,
+        max_mm_yr: 18,
+        p95_abs_mm_yr: 14,
+        p98_abs_mm_yr: 14,
+        full_valid_pixels: 850000,
+        valid_sampled_pixels: 42000,
+      },
+      velocityColormap: "turbo_r",
+      velocityMinSpatialCoh: 0.4,
+      velocityVabsOverride: null,
+      onChangeVelocityDisplay: (p) => displayPatches.push(p as Record<string, unknown>),
+      logs: [],
+      workspaceDir: "/tmp/ws",
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.equal(
+    cbView.getByTestId("insar-viewport-velocity-colorbar").getAttribute("data-colormap"),
+    "turbo_r",
+  );
+  assert.ok((cbView.container.textContent ?? "").includes("850,000"));
+  assert.ok((cbView.container.textContent ?? "").includes("Red: Subsidence / away"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-jet_r"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-cmap-rdbu_r"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-filter-0.55"));
+  fireEvent.click(cbView.getByTestId("insar-viewport-scale-30"));
+  assert.deepEqual(displayPatches, [
+    { colormap: "jet_r" },
+    { colormap: "rdbu_r" },
+    { minSpatialCoh: 0.55 },
+    { vabsOverrideMmYr: 30 },
+  ]);
+  cbView.rerender(React.createElement(InsarVelocityColorbar, { vabs: 20, colormap: "rdbu_r" }));
+  assert.equal(
+    cbView.getByTestId("insar-velocity-colorbar").getAttribute("data-colormap"),
+    "rdbu_r",
+  );
+  assert.ok((cbView.container.textContent ?? "").includes("Blue: Subsidence / away"));
+
+  // (2) Collapsed info_notes strip + honest ESD not-triggered vs applied + localized mode_quality_contract_version
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  const stackNode = sop02.nodes.find((n) => n.node_id === "l2_local_ifg_stack")!;
+  const postNode: InsarSopRecipe["nodes"][number] = {
+    node_id: "post_process",
+    layer: "L3",
+    order: 90,
+    label_key: "panels.insarPipeline.nodePostProcess",
+    locked_params: ["mode_quality_contract_version"],
+    default_params: { mode_quality_contract_version: 2 },
+    upstream_node_ids: ["l2_local_ifg_stack"],
+    affected_param_keys: [],
+  };
+
+  const qcView = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_upg",
+      recipe: sop02,
+      node: stackNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l2_local_ifg_stack",
+        layer: "L2",
+        status: "pass",
+        stale_due_to_override: false,
+        metrics: {
+          subswaths: ["IW2", "IW3"],
+          pair_count: 17,
+          low_overlap_warning_pairs: 3,
+          esd_eligible: false,
+          esd_applied_pairs: 0,
+        },
+        warnings: [],
+        info_notes: ["SBAS_STACK_LOW_OVERLAP_PAIRS"],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  fireEvent.click(qcView.getByTestId("insar-inspector-tab-qc"));
+  const infoStrip = await waitFor(() => qcView.getByTestId("insar-inspector-qc-info-notes"));
+  assert.equal((infoStrip as HTMLDetailsElement).open, false, "info_notes must default collapsed");
+  assert.equal(qcView.queryByTestId("insar-inspector-qc-warnings"), null);
+  assert.ok(
+    (qcView.getByTestId("insar-qc-sbas-esd-status").textContent ?? "").includes("Not triggered"),
+  );
+
+  // ESD applied case
+  qcView.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_upg",
+      recipe: sop02,
+      node: stackNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l2_local_ifg_stack",
+        layer: "L2",
+        status: "pass",
+        stale_due_to_override: false,
+        metrics: {
+          subswaths: ["IW2", "IW3"],
+          pair_count: 5,
+          esd_eligible: true,
+          esd_applied_pairs: 3,
+          esd_median_offset_px: 0.0025,
+          esd_median_coherence: 0.68,
+        },
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  const esdTxt = qcView.getByTestId("insar-qc-sbas-esd-status").textContent ?? "";
+  assert.ok(esdTxt.includes("3/5"), esdTxt);
+  assert.ok(esdTxt.includes("+0.0025"), esdTxt);
+  assert.ok(esdTxt.includes("0.68"), esdTxt);
+
+  // Localized mode_quality_contract_version (no raw snake_case)
+  qcView.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_upg",
+      recipe: sop02,
+      node: postNode,
+      activeL2Engine: "rust_local",
+      qcReport: null,
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: { mode_quality_contract_version: 2 },
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  fireEvent.click(qcView.getByTestId("insar-inspector-tab-params"));
+  const pTxt = qcView.container.textContent ?? "";
+  assert.ok(pTxt.includes("QC Contract Version"), pTxt);
+  assert.ok(!pTxt.includes("mode_quality_contract_version"), "raw snake_case must not leak");
+});

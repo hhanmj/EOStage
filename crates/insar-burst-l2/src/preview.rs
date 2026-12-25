@@ -388,6 +388,34 @@ pub fn viridis_rgb(t: f32) -> [u8; 3] {
     sample_stops_slice(&STOPS, t.clamp(0.0, 1.0))
 }
 
+/// Exact 17-stop Google `turbo_r` colormap (reversed Turbo) for classic InSAR
+/// LOS velocity / displacement rendering:
+/// `0.0` (negative = subsidence / away) = deep red `#7a0403`,
+/// `0.5` (zero = stable) = green `#a4fc3c`,
+/// `1.0` (positive = uplift / toward) = deep blue `#30123b`.
+pub fn turbo_r_rgb(t: f32) -> [u8; 3] {
+    const STOPS: [[f32; 3]; 17] = [
+        [122.0, 4.0, 3.0],    // #7a0403
+        [163.0, 18.0, 1.0],   // #a31201
+        [199.0, 39.0, 3.0],   // #c72703
+        [226.0, 67.0, 10.0],  // #e2430a
+        [244.0, 101.0, 22.0], // #f46516
+        [251.0, 140.0, 39.0], // #fb8c27
+        [249.0, 181.0, 56.0], // #f9b538
+        [234.0, 217.0, 57.0], // #ead939
+        [164.0, 252.0, 60.0], // #a4fc3c
+        [109.0, 254.0, 98.0], // #6dfe62
+        [50.0, 242.0, 152.0], // #32f298
+        [24.0, 215.0, 203.0], // #18d7cb
+        [30.0, 178.0, 236.0], // #1eb2ec
+        [62.0, 134.0, 250.0], // #3e86fa
+        [70.0, 90.0, 205.0],  // #465acd
+        [62.0, 53.0, 142.0],  // #3e358e
+        [48.0, 18.0, 59.0],   // #30123b
+    ];
+    sample_stops_slice(&STOPS, t.clamp(0.0, 1.0))
+}
+
 /// Exact 11-stop `RdBu_r` diverging colormap matching MintPy velocity preview:
 /// `0.0` (negative = subsidence / away from radar) = `#053061` (deep blue),
 /// `0.5` (zero) = `#f7f6f6` (white),

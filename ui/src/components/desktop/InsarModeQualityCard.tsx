@@ -135,6 +135,18 @@ export function InsarModeQualityCard({
   const valid = verdict.metrics.valid_pixels;
   const signal = verdict.metrics.high_signal_retention;
   const StatusIcon = verdict.status === "PASS" ? Check : verdict.status === "FAIL" ? X : AlertTriangle;
+  const isUnverifiedRoiOnly =
+    verdict.status === "RISK" &&
+    verdict.reasons.length > 0 &&
+    verdict.reasons.every((r) => r.code === "SIGNAL_RETENTION_UNVERIFIED") &&
+    (valid?.retention_ratio == null || valid.retention_ratio >= 0.8);
+  const badgeTone = isUnverifiedRoiOnly
+    ? "border-sp-line bg-sp-card text-sp-text-secondary"
+    : qualityTone(verdict.status);
+  const BadgeIcon = isUnverifiedRoiOnly ? Info : StatusIcon;
+  const badgeText = isUnverifiedRoiOnly
+    ? t("panels.insarWorkbench.modeQualityPassedUnverifiedRoi")
+    : `${t("panels.hyp3.inversionModeQualityLabel")} ${verdict.status}`;
 
   if (variant === "flat") {
     return (
@@ -151,11 +163,11 @@ export function InsarModeQualityCard({
               data-testid="insar-mode-quality-badge"
               className={cn(
                 "inline-flex items-center gap-1 rounded-sp-sm border px-2 py-0.5 text-xs font-semibold tabular-nums whitespace-nowrap",
-                qualityTone(verdict.status),
+                badgeTone,
               )}
             >
-              <StatusIcon className="h-3.5 w-3.5" strokeWidth={2} />
-              {t("panels.hyp3.inversionModeQualityLabel")} {verdict.status}
+              <BadgeIcon className="h-3.5 w-3.5" strokeWidth={2} />
+              {badgeText}
             </span>
             <span
               className="inline-flex shrink-0 text-sp-text-muted"
@@ -284,11 +296,11 @@ export function InsarModeQualityCard({
             data-testid="insar-mode-quality-badge"
             className={cn(
               "inline-flex items-center gap-1 rounded-sp-sm border px-2 py-1 text-xs font-semibold tabular-nums",
-              qualityTone(verdict.status),
+              badgeTone,
             )}
           >
-            <StatusIcon className="h-3.5 w-3.5" strokeWidth={2} />
-            {t("panels.hyp3.inversionModeQualityLabel")} {verdict.status}
+            <BadgeIcon className="h-3.5 w-3.5" strokeWidth={2} />
+            {badgeText}
           </span>
           <span className="truncate font-mono text-xs text-sp-text-muted" title={verdict.mode}>
             {verdict.base_mode} → {verdict.corrected_mode}

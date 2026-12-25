@@ -1379,9 +1379,20 @@ export function InsarNodeInspector({
       );
     }
 
+    const fallbackLabel =
+      key === "mode_quality_contract_version"
+        ? t("panels.insarWorkbench.paramModeQualityContractVersion")
+        : key;
     return (
       <div key={key} className="flex items-center justify-between gap-2 py-2 border-b border-sp-divider/60 text-xs">
-        <span className="font-mono text-sp-text-secondary truncate">{key}</span>
+        <span
+          className={cn(
+            "text-sp-text-secondary truncate",
+            fallbackLabel === key && "font-mono",
+          )}
+        >
+          {fallbackLabel}
+        </span>
         <div className="flex items-center gap-2 shrink-0">
           <span className="font-mono text-sp-text">{String(val ?? "—")}</span>
           {paramBadge(key)}
@@ -3036,6 +3047,38 @@ export function InsarNodeInspector({
                     <span>{t("panels.insarWorkbench.subswathSummaryBlendMode")}</span>
                     <span className="font-mono text-sp-text">{blendLabel}</span>
                   </div>
+                  {(() => {
+                    const esdElig = Boolean(
+                      (mqc as { esd_eligible?: boolean }).esd_eligible,
+                    );
+                    const esdApplied = Boolean(qcReport?.metrics?.esd_applied);
+                    const esdOff =
+                      typeof qcReport?.metrics?.esd_azimuth_offset_px === "number"
+                        ? qcReport.metrics.esd_azimuth_offset_px
+                        : null;
+                    const esdCoh =
+                      typeof qcReport?.metrics?.esd_coherence === "number"
+                        ? qcReport.metrics.esd_coherence
+                        : null;
+                    return (
+                      <div
+                        data-testid="insar-qc-subswath-esd-status"
+                        className="flex items-center justify-between gap-2 text-sp-text-muted"
+                      >
+                        <span>{t("panels.insarWorkbench.esdRowLabel")}</span>
+                        <span className="font-mono text-sp-text text-right">
+                          {!esdElig
+                            ? t("panels.insarWorkbench.esdNotTriggered")
+                            : esdApplied && esdOff !== null && esdCoh !== null
+                              ? t("panels.insarWorkbench.esdAppliedSingle", {
+                                  offset: `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`,
+                                  coh: esdCoh.toFixed(2),
+                                })
+                              : t("panels.insarWorkbench.esdSkippedLowConf")}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })()}
@@ -3079,9 +3122,86 @@ export function InsarNodeInspector({
                       <span>{t("panels.insarWorkbench.sbasSummaryMaxPostMergeRmse")}</span>
                       <span className="font-mono text-sp-text">{maxRmse}</span>
                     </div>
+                    {(() => {
+                      const esdElig = Boolean(qcReport.metrics.esd_eligible);
+                      const esdApplied =
+                        typeof qcReport.metrics.esd_applied_pairs === "number"
+                          ? qcReport.metrics.esd_applied_pairs
+                          : 0;
+                      const totalPairs =
+                        typeof qcReport.metrics.pair_count === "number"
+                          ? qcReport.metrics.pair_count
+                          : 0;
+                      const esdOff =
+                        typeof qcReport.metrics.esd_median_offset_px === "number"
+                          ? qcReport.metrics.esd_median_offset_px
+                          : null;
+                      const esdCoh =
+                        typeof qcReport.metrics.esd_median_coherence === "number"
+                          ? qcReport.metrics.esd_median_coherence
+                          : null;
+                      return (
+                        <div
+                          data-testid="insar-qc-sbas-esd-status"
+                          className="flex items-center justify-between gap-2 text-sp-text-muted"
+                        >
+                          <span>{t("panels.insarWorkbench.esdRowLabel")}</span>
+                          <span className="font-mono text-sp-text text-right">
+                            {!esdElig
+                              ? t("panels.insarWorkbench.esdNotTriggered")
+                              : esdApplied > 0
+                                ? t("panels.insarWorkbench.esdAppliedStack", {
+                                    applied: String(esdApplied),
+                                    total: String(totalPairs),
+                                    offset:
+                                      esdOff !== null
+                                        ? `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`
+                                        : "—",
+                                    coh: esdCoh !== null ? esdCoh.toFixed(2) : "—",
+                                  })
+                                : t("panels.insarWorkbench.esdSkippedLowConf")}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}
+
+            {qcReport && qcReport.info_notes && qcReport.info_notes.length > 0 && (
+              <details
+                data-testid="insar-inspector-qc-info-notes"
+                className="rounded-sp-sm border border-sp-line bg-sp-card px-2.5 py-1.5 text-xs text-sp-text-secondary"
+              >
+                <summary className="cursor-pointer select-none font-medium text-sp-text-secondary hover:text-sp-text">
+                  {(() => {
+                    const pairCount =
+                      typeof qcReport.metrics.pair_count === "number"
+                        ? qcReport.metrics.pair_count
+                        : 0;
+                    const flagged =
+                      typeof qcReport.metrics.low_overlap_warning_pairs === "number" &&
+                      qcReport.metrics.low_overlap_warning_pairs > 0
+                        ? qcReport.metrics.low_overlap_warning_pairs
+                        : qcReport.info_notes!.length;
+                    if (qcReport.node_id === "l2_local_ifg_stack" && pairCount > 0) {
+                      return t("panels.insarWorkbench.qcInfoNotesSeamSummary", {
+                        flagged: String(flagged),
+                        total: String(pairCount),
+                      });
+                    }
+                    return t("panels.insarWorkbench.qcInfoNotesCount", {
+                      count: String(qcReport.info_notes!.length),
+                    });
+                  })()}
+                </summary>
+                <ul className="mt-1.5 space-y-1 border-t border-sp-divider pt-1.5 text-sp-text-muted leading-relaxed">
+                  {qcReport.info_notes.map((note, i) => (
+                    <li key={i}>{formatQcWarningPill(note, qcReport.metrics.dem_coverage_ratio, t)}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
 
             {qcReport && qcReport.warnings.length > 0 && (
               <div className="space-y-1.5" data-testid="insar-inspector-qc-warnings">
@@ -3126,6 +3246,10 @@ export function InsarNodeInspector({
                 "max_seam_residual_rad",
                 "low_overlap_warning_pairs",
                 "max_post_merge_rewrap_rmse_rad",
+                "esd_eligible",
+                "esd_applied_pairs",
+                "esd_median_offset_px",
+                "esd_median_coherence",
               ]);
               const visibleMetricEntries = qcReport
                 ? Object.entries(qcReport.metrics)

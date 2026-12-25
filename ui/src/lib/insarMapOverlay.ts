@@ -2,6 +2,10 @@ import type { Bbox } from "@/lib/bridge";
 import type { MintpyOverviewData } from "@/components/desktop/InsarMintpyResultPanel";
 import type { IfgSourceKind } from "@/shell/api/ifgManifest";
 import type { InsarPipelineRunStatus } from "@/shell/api/insarMintpy";
+import {
+  normalizeVelocityColormap,
+  type InsarVelocityColormap,
+} from "@/lib/insarMintpyPlot";
 
 export type InsarMapInspectMode = "off" | "query" | "pick_reference";
 
@@ -46,6 +50,11 @@ export interface InsarMapOverlayLayer {
   opacity: number;
   unit: string;
   layerKind?: InsarLocalBurstLayerKind | "velocity";
+  colormap?: InsarVelocityColormap;
+  minSpatialCoh?: number | null;
+  maxVelocityStdMmYr?: number | null;
+  vabsOverrideMmYr?: number | null;
+  fullValidPixelCount?: number | null;
   p98AbsMmYr: number;
   minMmYr: number | null;
   maxMmYr: number | null;
@@ -204,6 +213,24 @@ export function buildInsarMapOverlayFromResult(
     visible: true,
     opacity: 0.85,
     unit: overview.unit || "mm/yr",
+    colormap: normalizeVelocityColormap(overview.colormap),
+    minSpatialCoh:
+      overview.stats?.applied_min_spatial_coh != null &&
+      Number.isFinite(overview.stats.applied_min_spatial_coh)
+        ? overview.stats.applied_min_spatial_coh
+        : 0.4,
+    maxVelocityStdMmYr:
+      overview.stats?.applied_max_velocity_std_mm_yr != null &&
+      Number.isFinite(overview.stats.applied_max_velocity_std_mm_yr)
+        ? overview.stats.applied_max_velocity_std_mm_yr
+        : 15.0,
+    vabsOverrideMmYr:
+      overview.stats?.vabs_override_mm_yr != null &&
+      Number.isFinite(overview.stats.vabs_override_mm_yr) &&
+      overview.stats.vabs_override_mm_yr > 0
+        ? overview.stats.vabs_override_mm_yr
+        : null,
+    fullValidPixelCount: overview.stats?.full_valid_pixels ?? overview.stats?.valid_sampled_pixels ?? null,
     p98AbsMmYr:
       overview.stats?.p98_abs_mm_yr != null &&
       Number.isFinite(overview.stats.p98_abs_mm_yr) &&

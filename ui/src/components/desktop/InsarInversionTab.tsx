@@ -81,6 +81,10 @@ import {
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
 import {
+  normalizeVelocityColormap,
+  type InsarVelocityColormap,
+} from "@/lib/insarMintpyPlot";
+import {
   InsarMintpyResultPanel,
   type MintpyCorrectionsSummary,
   type MintpyOverviewData,
@@ -129,6 +133,9 @@ export interface InsarInversionRuntimeSummary {
   mintpyDir?: string | null;
   previewPngDataUrl?: string | null;
   overviewStats?: MintpyOverviewData["stats"] | null;
+  velocityColormap?: InsarVelocityColormap;
+  velocityMinSpatialCoh?: number;
+  velocityVabsOverride?: number | null;
   logsTail?: string[];
   logsByStep?: Array<{ step: string; line: string }>;
   runId?: string | null;
@@ -173,6 +180,14 @@ export interface InsarInversionWorkbenchController {
   cancelPipeline: (overrideWorkspaceDir?: string | null) => Promise<void>;
   hydrateWorkspace: (workspaceDir: string | null) => Promise<void>;
   pushOverviewToMap: (preferredTitle?: string | null) => void;
+  updateVelocityDisplay: (
+    patch: {
+      colormap?: InsarVelocityColormap;
+      minSpatialCoh?: number;
+      vabsOverrideMmYr?: number | null;
+    },
+    workspaceDirOverride?: string | null,
+  ) => Promise<void>;
   hydrateAndPushOverviewToMap: (
     workspaceDir: string | null,
     preferredTitle?: string | null,
@@ -358,6 +373,10 @@ export function InsarInversionTab({
   const [gisReport, setGisReport] = useState<ExternalGisInspectReport | null>(null);
   const [probingEnv, setProbingEnv] = useState<boolean>(false);
   const [selectedCondaPrefix, setSelectedCondaPrefix] = useState<string>("");
+  const [velocityColormap, setVelocityColormap] = useState<InsarVelocityColormap>("turbo_r");
+  const [velocityMinSpatialCoh, setVelocityMinSpatialCoh] = useState<number>(0.4);
+  const [velocityVabsOverride, setVelocityVabsOverride] = useState<number | null>(null);
+  const velocityDisplayGenRef = useRef<number>(0);
 
   const [workspaceDir, setWorkspaceDir] = useState<string>("");
   const [networkCoherenceBased, setNetworkCoherenceBased] = useState<boolean>(true);
@@ -718,6 +737,9 @@ export function InsarInversionTab({
       mintpyDir: pipelineStatus?.mintpy_dir ?? null,
       previewPngDataUrl: overviewData?.preview_png_data_url ?? null,
       overviewStats: overviewData?.stats ?? null,
+      velocityColormap,
+      velocityMinSpatialCoh,
+      velocityVabsOverride,
       logsTail: pipelineStatus?.logs_tail ?? [],
       logsByStep: pipelineStatus?.logs_by_step ?? [],
       runId: pipelineStatus?.run_id ?? null,
@@ -743,6 +765,9 @@ export function InsarInversionTab({
     pipelinePrescription?.code,
     pipelinePrescription?.summary,
     pipelineStatus?.current_step,
+    velocityColormap,
+    velocityMinSpatialCoh,
+    velocityVabsOverride,
     pipelineStatus?.mintpy_dir,
     pipelineStatus?.stages,
     pipelineStatus?.state,
@@ -1342,6 +1367,9 @@ export function InsarInversionTab({
       const ov = (await insarMintpyQueryResult({
         workspace_dir: targetWsDir,
         conda_env_path: effectiveCondaPrefix,
+        colormap: velocityColormap,
+        min_spatial_coh: velocityMinSpatialCoh,
+        vabs_override_mm_yr: velocityVabsOverride,
       })) as MintpyOverviewData;
       if (!mountedRef.current) return;
       setOverviewData(ov);
@@ -1480,6 +1508,9 @@ export function InsarInversionTab({
               const ov = (await insarMintpyQueryResult({
                 workspace_dir: trimmed,
                 conda_env_path: effectiveCondaPrefix,
+                colormap: velocityColormap,
+                min_spatial_coh: velocityMinSpatialCoh,
+                vabs_override_mm_yr: velocityVabsOverride,
               })) as MintpyOverviewData;
               if (mountedRef.current && gen === hydrateGenRef.current) {
                 setOverviewData(ov);
@@ -1544,6 +1575,9 @@ export function InsarInversionTab({
             freshOverview = (await insarMintpyQueryResult({
               workspace_dir: trimmed,
               conda_env_path: effectiveCondaPrefix,
+              colormap: velocityColormap,
+              min_spatial_coh: velocityMinSpatialCoh,
+              vabs_override_mm_yr: velocityVabsOverride,
             })) as MintpyOverviewData;
             if (!mountedRef.current || hydrateGenRef.current !== gen) return;
             setOverviewData(freshOverview);
@@ -1576,6 +1610,37 @@ export function InsarInversionTab({
         });
         if (overlay && mountedRef.current && hydrateGenRef.current === gen) {
           onPushToMap(overlay);
+        }
+      },
+      updateVelocityDisplay: async (patch, workspaceDirOverride) => {
+        const nextColormap =
+          patch.colormap !== undefined
+            ? normalizeVelocityColormap(patch.colormap)
+            : velocityColormap;
+        const nextMinCoh =
+          patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : velocityMinSpatialCoh;
+        const nextVabsOverride =
+          patch.vabsOverrideMmYr !== undefined
+            ? patch.vabsOverrideMmYr
+            : velocityVabsOverride;
+        setVelocityColormap(nextColormap);
+        setVelocityMinSpatialCoh(nextMinCoh);
+        setVelocityVabsOverride(nextVabsOverride);
+        const trimmed = workspaceDirOverride?.trim() || activePipelineWs.trim();
+        if (!trimmed) return;
+        const gen = ++velocityDisplayGenRef.current;
+        try {
+          const ov = (await insarMintpyQueryResult({
+            workspace_dir: trimmed,
+            conda_env_path: effectiveCondaPrefix,
+            colormap: nextColormap,
+            min_spatial_coh: nextMinCoh,
+            vabs_override_mm_yr: nextVabsOverride,
+          })) as MintpyOverviewData;
+          if (!mountedRef.current || velocityDisplayGenRef.current !== gen) return;
+          setOverviewData(ov);
+        } catch {
+          // Keep previous rendered preview on transient worker failure.
         }
       },
       importLocalDir: async () => {

@@ -26,10 +26,12 @@ import {
 } from "@/lib/insarMapOverlay";
 import {
   buildMintpyTimeSeriesGeometry,
+  getVelocityColormapGradient,
   MINTPY_PLOT_COLORS,
-  RDBU_R_LEGEND_GRADIENT,
+  normalizeVelocityColormap,
   TWILIGHT_SHIFTED_LEGEND_GRADIENT,
   VIRIDIS_LEGEND_GRADIENT,
+  type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 import type {
@@ -99,6 +101,11 @@ export interface InsarMapOverlayBinding {
   onChangeInspectMode?: (mode: InsarMapInspectMode) => void;
   onRemoveLayer?: () => void;
   onChangeFitModel?: (model: "linear" | "linear_seasonal") => void;
+  onChangeDisplayOptions?: (patch: {
+    colormap?: InsarVelocityColormap;
+    minSpatialCoh?: number;
+    vabsOverrideMmYr?: number | null;
+  }) => void;
   onSetCompareReference?: (lat: number, lon: number) => void;
   onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
   onResetReference?: () => void;
@@ -172,6 +179,11 @@ export interface InsarMapHudAndInspectorProps {
   onChangeInspectMode?: (mode: InsarMapInspectMode) => void;
   onRemoveLayer?: () => void;
   onChangeFitModel?: (model: "linear" | "linear_seasonal") => void;
+  onChangeDisplayOptions?: (patch: {
+    colormap?: InsarVelocityColormap;
+    minSpatialCoh?: number;
+    vabsOverrideMmYr?: number | null;
+  }) => void;
   onSetCompareReference?: (lat: number, lon: number) => void;
   onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
   onResetReference?: () => void;
@@ -225,6 +237,7 @@ export function InsarMapHudAndInspector({
   onChangeInspectMode,
   onRemoveLayer,
   onChangeFitModel,
+  onChangeDisplayOptions,
   onSetCompareReference,
   onApplyReferenceToFullMap,
   onResetReference,
@@ -297,7 +310,7 @@ export function InsarMapHudAndInspector({
                 <span className="text-xs font-semibold tracking-wide text-sp-accent shrink-0">
                   {t("panels.hyp3.mapLayerHeading")}
                 </span>
-                <span className="font-semibold text-sp-text truncate" title={layer.title}>
+                <span className="font-semibold text-sp-text max-w-[260px] truncate" title={layer.title}>
                   {layer.title}
                 </span>
               </div>
@@ -444,6 +457,7 @@ export function InsarMapHudAndInspector({
               <div
                 data-testid="insar-map-colorbar"
                 data-layer-kind={layer.layerKind ?? "los_displacement"}
+                data-colormap={normalizeVelocityColormap(layer.colormap)}
                 className="h-2 w-full rounded-sp-sm border border-sp-line"
                 style={{
                   background:
@@ -451,7 +465,7 @@ export function InsarMapHudAndInspector({
                       ? TWILIGHT_SHIFTED_LEGEND_GRADIENT
                       : layer.layerKind === "coherence"
                         ? VIRIDIS_LEGEND_GRADIENT
-                        : RDBU_R_LEGEND_GRADIENT,
+                        : getVelocityColormapGradient(layer.colormap),
                 }}
               />
               {layer.layerKind === "wrapped_phase" ? (
@@ -467,10 +481,113 @@ export function InsarMapHudAndInspector({
                   <span>1.0</span>
                 </div>
               ) : (
-                <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
-                  <span>-{p98.toFixed(1)}</span>
-                  <span>0 {layer.unit}</span>
-                  <span>+{p98.toFixed(1)}</span>
+                <>
+                  <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
+                    <span>-{p98.toFixed(1)}</span>
+                    <span>0 {layer.unit}</span>
+                    <span>+{p98.toFixed(1)}</span>
+                  </div>
+                  {!isSinglePairLocal && (() => {
+                    const resolved = normalizeVelocityColormap(layer.colormap);
+                    const isClassic = resolved === "turbo_r" || resolved === "jet_r";
+                    return (
+                      <div className="flex items-center justify-between text-xs text-sp-text-muted leading-tight">
+                        <span className="truncate">
+                          {t(
+                            isClassic
+                              ? "panels.insarWorkbench.colorbarSubsidenceClassic"
+                              : "panels.insarWorkbench.colorbarSubsidence",
+                          )}
+                        </span>
+                        {isClassic && (
+                          <span className="truncate text-center">
+                            {t("panels.insarWorkbench.colorbarStableClassic")}
+                          </span>
+                        )}
+                        <span className="truncate text-right">
+                          {t(
+                            isClassic
+                              ? "panels.insarWorkbench.colorbarUpliftClassic"
+                              : "panels.insarWorkbench.colorbarUplift",
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </>
+              )}
+              {!isSinglePairLocal && onChangeDisplayOptions && (
+                <div
+                  data-testid="insar-map-display-controls"
+                  className="flex flex-wrap items-center gap-1.5 pt-1 text-xs"
+                >
+                  <div
+                    role="tablist"
+                    aria-label={t("panels.insarWorkbench.colormapLabel")}
+                    className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                  >
+                    {(
+                      [
+                        ["turbo_r", "panels.insarWorkbench.colormapTurboR"],
+                        ["jet_r", "panels.insarWorkbench.colormapJetR"],
+                        ["rdbu_r", "panels.insarWorkbench.colormapRdbuR"],
+                      ] as const
+                    ).map(([id, labelKey]) => {
+                      const active = normalizeVelocityColormap(layer.colormap) === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          data-testid={`insar-map-cmap-${id}`}
+                          aria-selected={active}
+                          onClick={() => onChangeDisplayOptions({ colormap: id })}
+                          className={cn(
+                            "h-6 rounded-sp-sm px-1.5 cursor-pointer whitespace-nowrap",
+                            active
+                              ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                              : "text-sp-text-muted hover:text-sp-text",
+                          )}
+                        >
+                          {t(labelKey)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    role="tablist"
+                    aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
+                    className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                  >
+                    {(
+                      [
+                        [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
+                        [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
+                        [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
+                      ] as const
+                    ).map(([val, slug, labelKey]) => {
+                      const cur = layer.minSpatialCoh ?? 0.4;
+                      const active = Math.abs(cur - val) < 0.01;
+                      return (
+                        <button
+                          key={slug}
+                          type="button"
+                          role="tab"
+                          data-testid={`insar-map-filter-${slug}`}
+                          aria-selected={active}
+                          onClick={() => onChangeDisplayOptions({ minSpatialCoh: val })}
+                          className={cn(
+                            "h-6 rounded-sp-sm px-1.5 cursor-pointer whitespace-nowrap",
+                            active
+                              ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                              : "text-sp-text-muted hover:text-sp-text",
+                          )}
+                        >
+                          {t(labelKey)}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>

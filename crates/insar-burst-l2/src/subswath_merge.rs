@@ -180,6 +180,8 @@ pub struct SubswathMergeQcReport {
     pub subswaths: Vec<String>,
     #[serde(default)]
     pub total_burst_count: usize,
+    #[serde(default)]
+    pub esd_eligible: bool,
     pub blend_mode: SeamBlendMode,
     pub allow_subcycle_bias: bool,
     pub seams: Vec<SubswathSeamQc>,
@@ -1122,6 +1124,7 @@ pub fn merge_geocoded_subswath_inputs(
             .map(|(_, p)| p.subswath.to_string())
             .collect(),
         total_burst_count: 0, // Populated by run_multi_subswath_dinsar
+        esd_eligible: false,  // Populated by run_multi_subswath_pair_on_grid
         blend_mode: cfg.blend_mode,
         allow_subcycle_bias: cfg.allow_subcycle_bias,
         seams,
@@ -1451,6 +1454,7 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
     let mut rewrap_sq_wsum = 0.0f64;
     let mut rewrap_wtotal = 0f64;
     let mut total_bursts = 0usize;
+    let mut esd_eligible = false;
     let mut rep_esd_qc: Option<EsdQcReport> = None;
     let mut rep_unwrap_method = req.unwrap.method;
     let mut rep_unwrapper_name = "mcf".to_string();
@@ -1467,6 +1471,9 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
     for (idx, (_rank, sw_name, pairs)) in ordered_sw.into_iter().enumerate() {
         check_cancel()?;
         total_bursts += pairs.len();
+        if pairs.len() >= 2 {
+            esd_eligible = true;
+        }
         let base_frac = 0.08 + 0.68 * (idx as f64 / n_sw as f64);
         let span_frac = 0.68 / n_sw as f64;
         emit(
@@ -1590,6 +1597,7 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
     }
 
     merge_qc.total_burst_count = total_bursts;
+    merge_qc.esd_eligible = esd_eligible;
     if let Some(anchor_uqc) = unwrap_qc_by_sw.get(&merge_qc.anchor_subswath) {
         rep_unwrap_method = anchor_uqc.unwrap_method;
         rep_unwrapper_name = anchor_uqc.unwrapper.clone();

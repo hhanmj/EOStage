@@ -1,18 +1,16 @@
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-
-/**
- * Exact matplotlib `RdBu_r` 11-stop diverging colormap matching
- * `src-tauri/src/insar_mintpy_worker.py:render_velocity_rgba` (`plt.get_cmap("RdBu_r")`),
- * where negative values (blue) indicate subsidence / motion away from the satellite
- * and positive values (red) indicate uplift / motion toward the satellite.
- */
-const RDBU_R_GRADIENT =
-  "linear-gradient(to right, #053061 0%, #2065ab 10%, #4393c3 20%, #90c4dd 30%, #d1e5f0 40%, #f7f6f6 50%, #fddbc7 60%, #f3a481 70%, #d6604d 80%, #b1182b 90%, #67001f 100%)";
+import {
+  getVelocityColormapGradient,
+  normalizeVelocityColormap,
+  type InsarVelocityColormap,
+} from "@/lib/insarMintpyPlot";
 
 export interface InsarVelocityColorbarProps {
-  /** Symmetric clip bound used by the worker PNG renderer (`p98_abs_mm_yr`). */
+  /** Symmetric clip bound used by the worker PNG renderer (`p95`/`p98`/`override`). */
   vabs: number | null | undefined;
+  /** Active velocity colormap (`turbo_r` default, `jet_r`, or `rdbu_r`). */
+  colormap?: InsarVelocityColormap | string | null;
   /** Optional honest scale label (e.g. shared vs independent scale in compare view). */
   scaleTag?: string;
   className?: string;
@@ -26,6 +24,7 @@ function formatTick(value: number): string {
 
 export function InsarVelocityColorbar({
   vabs,
+  colormap = "turbo_r",
   scaleTag,
   className,
   "data-testid": dataTestId = "insar-velocity-colorbar",
@@ -35,12 +34,16 @@ export function InsarVelocityColorbar({
     return null;
   }
 
+  const resolvedColormap = normalizeVelocityColormap(colormap);
+  const gradient = getVelocityColormapGradient(resolvedColormap);
+  const isClassic = resolvedColormap === "turbo_r" || resolvedColormap === "jet_r";
   const bound = formatTick(vabs);
 
   return (
     <div
       data-testid={dataTestId}
       data-vabs={String(vabs)}
+      data-colormap={resolvedColormap}
       className={cn("space-y-0.5 text-xs tabular-nums", className)}
     >
       <div className="flex items-center justify-between gap-2 text-sp-text-muted leading-tight">
@@ -55,7 +58,7 @@ export function InsarVelocityColorbar({
       <div
         aria-hidden="true"
         className="h-2 w-full rounded-[3px] border border-sp-line/70"
-        style={{ background: RDBU_R_GRADIENT }}
+        style={{ background: gradient }}
       />
 
       <div className="flex items-center justify-between gap-2 font-mono text-xs text-sp-text-secondary leading-tight">
@@ -65,8 +68,25 @@ export function InsarVelocityColorbar({
       </div>
 
       <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted leading-tight">
-        <span className="truncate">{t("panels.insarWorkbench.colorbarSubsidence")}</span>
-        <span className="truncate text-right">{t("panels.insarWorkbench.colorbarUplift")}</span>
+        <span className="truncate">
+          {t(
+            isClassic
+              ? "panels.insarWorkbench.colorbarSubsidenceClassic"
+              : "panels.insarWorkbench.colorbarSubsidence",
+          )}
+        </span>
+        {isClassic && (
+          <span className="truncate text-center">
+            {t("panels.insarWorkbench.colorbarStableClassic")}
+          </span>
+        )}
+        <span className="truncate text-right">
+          {t(
+            isClassic
+              ? "panels.insarWorkbench.colorbarUpliftClassic"
+              : "panels.insarWorkbench.colorbarUplift",
+          )}
+        </span>
       </div>
     </div>
   );

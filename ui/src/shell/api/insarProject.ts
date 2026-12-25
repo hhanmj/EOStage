@@ -544,6 +544,7 @@ export interface StageQcReport {
   stale_due_to_override: boolean;
   metrics: Record<string, unknown>;
   warnings: string[];
+  info_notes?: string[];
   blocking_error?: string | null;
   evidence_paths: string[];
   duration_ms?: number | null;

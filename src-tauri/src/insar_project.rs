@@ -407,6 +407,8 @@ pub struct StageQcReport {
     pub metrics: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub info_notes: Vec<String>,
     #[serde(default)]
     pub blocking_error: Option<String>,
     #[serde(default)]
@@ -2581,6 +2583,7 @@ fn aggregate_stage_qc_reports(
     for node in &recipe.nodes {
         let mut metrics = BTreeMap::new();
         let mut warnings = Vec::new();
+        let mut info_notes = Vec::new();
         let mut evidence_paths = Vec::new();
         let mut blocking_error = None;
         let mut stale_due_to_override = false;
@@ -2598,6 +2601,7 @@ fn aggregate_stage_qc_reports(
                 stale_due_to_override: false,
                 metrics,
                 warnings,
+                info_notes,
                 blocking_error,
                 evidence_paths,
                 duration_ms,
@@ -2954,6 +2958,7 @@ fn aggregate_stage_qc_reports(
                 stale_due_to_override,
                 metrics,
                 warnings,
+                info_notes,
                 blocking_error,
                 evidence_paths,
                 duration_ms,
@@ -3043,6 +3048,20 @@ fn aggregate_stage_qc_reports(
                     if let Some(rmse) = sqc.report.max_post_merge_rewrap_rmse_rad {
                         metrics.insert(s("max_post_merge_rewrap_rmse_rad"), json_f64(rmse));
                     }
+                    metrics.insert(
+                        s("esd_eligible"),
+                        serde_json::json!(sqc.report.esd_eligible),
+                    );
+                    metrics.insert(
+                        s("esd_applied_pairs"),
+                        serde_json::json!(sqc.report.esd_applied_pairs),
+                    );
+                    if let Some(off) = sqc.report.esd_median_offset_px {
+                        metrics.insert(s("esd_median_offset_px"), json_f64(off));
+                    }
+                    if let Some(coh) = sqc.report.esd_median_coherence {
+                        metrics.insert(s("esd_median_coherence"), json_f64(coh));
+                    }
                     if let Ok(net_val) = serde_json::to_value(&sqc.report.network) {
                         metrics.insert(s("sbas_network"), net_val);
                     }
@@ -3054,10 +3073,59 @@ fn aggregate_stage_qc_reports(
                     if sqc.report.warnings.is_empty() {
                         StageQcStatus::Pass
                     } else {
-                        for w in &sqc.report.warnings {
-                            warnings.push(w.clone());
+                        let is_localized_seam_notice = |w: &str| {
+                            let upper = w.to_ascii_uppercase();
+                            upper.contains("SUBSWATH_LOW_OVERLAP_COHERENCE")
+                                || upper.contains("SUBSWATH_SEAM_RESIDUAL")
+                                || upper.contains("SBAS_STACK_LOW_OVERLAP_PAIRS")
+                                || upper.contains("SBAS_STACK_SEAM_RESIDUAL_HIGH")
+                                || upper.contains("SBAS_STACK_POST_MERGE_RMSE_HIGH")
+                        };
+                        let total_pairs = sqc.report.pair_count.max(sqc.report.pairs.len());
+                        let completed_or_resumed =
+                            sqc.report.completed_pairs + sqc.report.resumed_pairs;
+                        let is_connected = sqc.report.network.connected_components <= 1;
+                        let flagged_pair_count = if !sqc.report.pairs.is_empty() {
+                            sqc.report
+                                .pairs
+                                .iter()
+                                .filter(|p| {
+                                    p.warnings.iter().any(|w| is_localized_seam_notice(w))
+                                        || p.subswath_merge_qc.as_ref().is_some_and(|mqc| {
+                                            mqc.warnings.iter().any(|w| is_localized_seam_notice(w))
+                                                || mqc.seams.iter().any(|seam| {
+                                                    !seam.aligned_ok
+                                                        || seam
+                                                            .warnings
+                                                            .iter()
+                                                            .any(|w| is_localized_seam_notice(w))
+                                                })
+                                        })
+                                })
+                                .count()
+                        } else {
+                            sqc.report.low_overlap_warning_pairs
+                        };
+                        let minority_seam_only = is_connected
+                            && total_pairs >= 3
+                            && completed_or_resumed > 0
+                            && flagged_pair_count * 100 < total_pairs * 30
+                            && sqc
+                                .report
+                                .warnings
+                                .iter()
+                                .all(|w| is_localized_seam_notice(w));
+                        if minority_seam_only {
+                            for w in &sqc.report.warnings {
+                                info_notes.push(w.clone());
+                            }
+                            StageQcStatus::Pass
+                        } else {
+                            for w in &sqc.report.warnings {
+                                warnings.push(w.clone());
+                            }
+                            StageQcStatus::Warn
                         }
-                        StageQcStatus::Warn
                     }
                 } else {
                     StageQcStatus::Pending
@@ -3423,21 +3491,57 @@ fn aggregate_stage_qc_reports(
                     }
 
                     let status_upper = verdict.status.trim().to_ascii_uppercase();
-                    for reason in &verdict.reasons {
-                        if !reason.message.trim().is_empty() {
-                            warnings.push(format!("[{}] {}", reason.code, reason.message));
+                    let only_signal_unverified = !verdict.reasons.is_empty()
+                        && verdict.reasons.iter().all(|r| {
+                            r.code
+                                .trim()
+                                .eq_ignore_ascii_case("SIGNAL_RETENTION_UNVERIFIED")
+                        });
+                    let retention_ok = verdict
+                        .metrics
+                        .get("valid_pixels")
+                        .and_then(|v| v.get("retention_ratio"))
+                        .and_then(|x| x.as_f64())
+                        .filter(|x| x.is_finite())
+                        .is_none_or(|r| r >= 0.80);
+                    let stable_ok = verdict.metrics.get("stable_rms").is_none_or(|s_obj| {
+                        let med_ok = s_obj
+                            .get("median_ratio")
+                            .and_then(|x| x.as_f64())
+                            .filter(|x| x.is_finite())
+                            .is_none_or(|r| r <= 1.10);
+                        let p95_ok = s_obj
+                            .get("p95_ratio")
+                            .and_then(|x| x.as_f64())
+                            .filter(|x| x.is_finite())
+                            .is_none_or(|r| r <= 1.10);
+                        med_ok && p95_ok
+                    });
+                    if status_upper == "RISK" && only_signal_unverified && retention_ok && stable_ok
+                    {
+                        for reason in &verdict.reasons {
+                            if !reason.message.trim().is_empty() {
+                                info_notes.push(format!("[{}] {}", reason.code, reason.message));
+                            }
                         }
-                    }
-                    match status_upper.as_str() {
-                        "PASS" => StageQcStatus::Pass,
-                        "RISK" | "WARN" | "INCONCLUSIVE" => StageQcStatus::Warn,
-                        "FAIL" => {
-                            blocking_error = warnings.first().cloned().or_else(|| {
-                                Some(format!("Quality gate returned status {status_upper}"))
-                            });
-                            StageQcStatus::Block
+                        StageQcStatus::Pass
+                    } else {
+                        for reason in &verdict.reasons {
+                            if !reason.message.trim().is_empty() {
+                                warnings.push(format!("[{}] {}", reason.code, reason.message));
+                            }
                         }
-                        _ => StageQcStatus::Warn,
+                        match status_upper.as_str() {
+                            "PASS" => StageQcStatus::Pass,
+                            "RISK" | "WARN" | "INCONCLUSIVE" => StageQcStatus::Warn,
+                            "FAIL" => {
+                                blocking_error = warnings.first().cloned().or_else(|| {
+                                    Some(format!("Quality gate returned status {status_upper}"))
+                                });
+                                StageQcStatus::Block
+                            }
+                            _ => StageQcStatus::Warn,
+                        }
                     }
                 } else {
                     StageQcStatus::Pending
@@ -3453,6 +3557,7 @@ fn aggregate_stage_qc_reports(
             stale_due_to_override,
             metrics,
             warnings,
+            info_notes,
             blocking_error,
             evidence_paths,
             duration_ms,
@@ -9283,5 +9388,212 @@ mod tests {
             .contains(&"SUBSWATH_POST_MERGE_RMSE_HIGH".to_owned()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_tier_warning_hierarchy_for_sbas_minority_seams_and_unverified_roi_post_process() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "TwoTier Test".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let ws_dir = _tmp.path().join("sbas_ws");
+        let stack_dir = proj_root.join("03_Ifg_Stacks").join("sbas_stack");
+        let mintpy_dir = ws_dir.join("mintpy");
+        fs::create_dir_all(mintpy_dir.join(EOSTAGE_META_DIR)).unwrap();
+        fs::create_dir_all(&stack_dir).unwrap();
+        let fresh_sig = LocalSbasStackSignature {
+            schema_version: L2_SBAS_SIGNATURE_SCHEMA_VERSION,
+            epochs: Vec::new(),
+            dem_path: None,
+            max_temporal_baseline_days: 60.0,
+            max_perp_baseline_m: 200.0,
+            k_nearest: 3,
+            unwrap_method: "mcf".to_owned(),
+            coherence_threshold: 0.25,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            input_file_revisions: BTreeMap::new(),
+            subswaths: Vec::new(),
+            subswath_file_revisions: BTreeMap::new(),
+            effective_geocode_resolution_deg: None,
+            esd_enabled: true,
+            merge_config_json: serde_json::to_string(
+                &canonical_sbas_merge_config(None, None).unwrap(),
+            )
+            .unwrap(),
+        };
+        fs::write(
+            stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&fresh_sig).unwrap(),
+        )
+        .unwrap();
+
+        let make_pair = |idx: usize, flagged: bool| {
+            serde_json::json!({
+                "pair_slug": format!("pair_{idx}"),
+                "hyp3_stem": format!("stem_{idx}"),
+                "reference_date": "20230101",
+                "secondary_date": "20230113",
+                "temporal_baseline_days": 12.0,
+                "perp_baseline_m": 15.0,
+                "skipped_resumed": false,
+                "mean_coherence": 0.72,
+                "valid_pixel_ratio": 0.9,
+                "unwrapped_valid_ratio": 0.85,
+                "unwrapper": "mcf",
+                "elapsed_ms": 10,
+                "warnings": if flagged { vec!["SUBSWATH_LOW_OVERLAP_COHERENCE"] } else { Vec::<&str>::new() }
+            })
+        };
+
+        // 2/10 = 20% < 30%, connected network -> Pass + info_notes (empty warnings).
+        let pairs_20: Vec<_> = (0..10).map(|i| make_pair(i, i < 2)).collect();
+        let write_qc = |pairs: Vec<serde_json::Value>, comps: usize, low_ovl: usize| {
+            fs::write(
+                stack_dir.join("sbas_stack_qc.json"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "epoch_count": 5,
+                    "pair_count": pairs.len(),
+                    "completed_pairs": pairs.len(),
+                    "resumed_pairs": 0,
+                    "target_grid": { "west_deg": 98.0, "north_deg": 32.0, "width": 64, "height": 64, "resolution_deg": 0.001 },
+                    "dem_source": "copdem.tif",
+                    "subswaths": ["IW2", "IW3"],
+                    "max_seam_residual_rad": 0.25,
+                    "low_overlap_warning_pairs": low_ovl,
+                    "esd_eligible": false,
+                    "esd_applied_pairs": 0,
+                    "pairs": pairs,
+                    "network": {
+                        "epochs": [],
+                        "pairs": [],
+                        "reference_epoch_index": 0,
+                        "connected_components": comps,
+                        "target_grid": { "west_deg": 98.0, "north_deg": 32.0, "width": 64, "height": 64, "resolution_deg": 0.001 },
+                        "dem_source": "copdem.tif",
+                        "subswaths": ["IW2", "IW3"],
+                        "effective_geocode_resolution_deg": 0.001,
+                        "warnings": []
+                    },
+                    "total_elapsed_ms": 100,
+                    "cancelled": false,
+                    "warnings": ["SBAS_STACK_LOW_OVERLAP_PAIRS"]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_qc(pairs_20, 1, 2);
+
+        // Bind workspace and write SIGNAL_RETENTION_UNVERIFIED-only RISK mode_quality.json.
+        fs::write(
+            mintpy_dir
+                .join(EOSTAGE_META_DIR)
+                .join(MODE_QUALITY_FILENAME),
+            serde_json::json!({
+                "contract_version": 2,
+                "schema_version": 2,
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "mode": "height_correlation",
+                "comparison_scope": "no_vs_corrected_mintpy_products",
+                "status": "RISK",
+                "verdict_id": "vq_unverified",
+                "reasons": [
+                    {
+                        "code": "SIGNAL_RETENTION_UNVERIFIED",
+                        "severity": "RISK",
+                        "message": "No external signal mask provided"
+                    }
+                ],
+                "metrics": {
+                    "valid_pixels": { "retention_ratio": 0.96 },
+                    "stable_rms": { "median_ratio": 0.98, "p95_ratio": 1.02 }
+                },
+                "thresholds": {},
+                "inputs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _ = update_project_recipe(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectUpdateRecipeRequest {
+                project_id: Some(created.project_id.clone()),
+                linked_mintpy_workspace_dir: Some(Some(ws_dir.to_string_lossy().into_owned())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let insp_pass = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let l2_pass = insp_pass
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_ifg_stack")
+            .unwrap();
+        assert_eq!(l2_pass.status, StageQcStatus::Pass);
+        assert!(l2_pass.warnings.is_empty());
+        assert!(!l2_pass.info_notes.is_empty());
+        assert_eq!(
+            l2_pass.metrics.get("esd_eligible"),
+            Some(&serde_json::json!(false))
+        );
+
+        let pp_pass = insp_pass
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "post_process")
+            .unwrap();
+        assert_eq!(pp_pass.status, StageQcStatus::Pass);
+        assert!(pp_pass.warnings.is_empty());
+        assert_eq!(pp_pass.info_notes.len(), 1);
+
+        // 3/10 = 30% >= 30% -> Warn + warnings!
+        let pairs_30: Vec<_> = (0..10).map(|i| make_pair(i, i < 3)).collect();
+        write_qc(pairs_30, 1, 3);
+        let insp_warn = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let l2_warn = insp_warn
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_ifg_stack")
+            .unwrap();
+        assert_eq!(l2_warn.status, StageQcStatus::Warn);
+        assert!(!l2_warn.warnings.is_empty());
     }
 }

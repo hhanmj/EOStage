@@ -2963,11 +2963,75 @@ def resolve_active_result_files(mintpy_dir: Path) -> tuple[Path, Path, Path | No
     return vel_path, ts_path, msk_path
 
 
-def render_velocity_rgba(vel_mm: Any, valid_mask: Any, vabs: float) -> Any:
+SUPPORTED_VELOCITY_COLORMAPS: dict[str, str] = {
+    "turbo_r": "turbo_r",
+    "jet_r": "jet_r",
+    "rdbu_r": "RdBu_r",
+}
+DEFAULT_VELOCITY_COLORMAP = "turbo_r"
+DEFAULT_DISPLAY_MIN_SPATIAL_COH = 0.40
+DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR = 15.0
+MIN_DISPLAY_VALID_PIXELS = 500
+
+
+def normalize_velocity_colormap(raw: Any) -> tuple[str, str]:
+    key = str(raw or DEFAULT_VELOCITY_COLORMAP).strip().lower()
+    if key in SUPPORTED_VELOCITY_COLORMAPS:
+        return key, SUPPORTED_VELOCITY_COLORMAPS[key]
+    return DEFAULT_VELOCITY_COLORMAP, SUPPORTED_VELOCITY_COLORMAPS[DEFAULT_VELOCITY_COLORMAP]
+
+
+def _downsample_velocity_nanmean(vel_m: Any, valid_mask: Any, stride: int) -> tuple[Any, Any]:
+    """Block-nanmean downsampling requiring >= 25% valid pixels per cell."""
+    import numpy as np
+
+    s = max(1, int(stride))
+    vel_arr = np.asarray(vel_m, dtype=np.float64)
+    msk_arr = np.asarray(valid_mask, dtype=bool) & np.isfinite(vel_arr)
+    if s == 1:
+        return np.where(msk_arr, vel_arr, np.nan), msk_arr
+    h, w = vel_arr.shape
+    out_h = (h + s - 1) // s
+    out_w = (w + s - 1) // s
+    pad_h = out_h * s - h
+    pad_w = out_w * s - w
+    if pad_h > 0 or pad_w > 0:
+        vel_pad = np.pad(vel_arr, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=np.nan)
+        msk_pad = np.pad(msk_arr, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=False)
+        in_bounds = np.pad(
+            np.ones((h, w), dtype=np.int32),
+            ((0, pad_h), (0, pad_w)),
+            mode="constant",
+            constant_values=0,
+        )
+    else:
+        vel_pad = vel_arr
+        msk_pad = msk_arr
+        in_bounds = np.ones((h, w), dtype=np.int32)
+    vel_blocks = vel_pad.reshape(out_h, s, out_w, s)
+    msk_blocks = msk_pad.reshape(out_h, s, out_w, s)
+    ib_blocks = in_bounds.reshape(out_h, s, out_w, s)
+    cell_pixels = ib_blocks.sum(axis=(1, 3))
+    valid_cnt = msk_blocks.sum(axis=(1, 3))
+    min_required = np.maximum(1, np.ceil(0.25 * cell_pixels).astype(np.int64))
+    out_valid = valid_cnt >= min_required
+    vel_sum = np.where(msk_blocks, vel_blocks, 0.0).sum(axis=(1, 3))
+    out_vel = np.full((out_h, out_w), np.nan, dtype=np.float64)
+    np.divide(vel_sum, valid_cnt, out=out_vel, where=out_valid)
+    return out_vel, out_valid
+
+
+def render_velocity_rgba(
+    vel_mm: Any,
+    valid_mask: Any,
+    vabs: float,
+    colormap: str = DEFAULT_VELOCITY_COLORMAP,
+) -> Any:
     import matplotlib.pyplot as plt
     import numpy as np
 
-    cmap = plt.get_cmap("RdBu_r")
+    _, mpl_name = normalize_velocity_colormap(colormap)
+    cmap = plt.get_cmap(mpl_name)
     normed = np.clip((vel_mm + vabs) / (2.0 * vabs), 0.0, 1.0)
     rgba = cmap(np.where(valid_mask, normed, 0.5))
     rgba[~valid_mask, 3] = 0.0
@@ -2984,6 +3048,7 @@ def build_web_mercator_overlay(
     attrs: dict[str, Any],
     vabs: float,
     out_png_path: Path,
+    colormap: str = DEFAULT_VELOCITY_COLORMAP,
 ) -> dict[str, Any] | None:
     if not all(k in attrs for k in ("X_FIRST", "Y_FIRST", "X_STEP", "Y_STEP")):
         return None
@@ -3069,7 +3134,7 @@ def build_web_mercator_overlay(
         dst_ds = None
 
     warped_valid = np.isfinite(warped_mm)
-    rgba = render_velocity_rgba(warped_mm, warped_valid, vabs)
+    rgba = render_velocity_rgba(warped_mm, warped_valid, vabs, colormap=colormap)
     tmp_png = out_png_path.with_suffix(".tmp.png")
     plt.imsave(str(tmp_png), rgba)
     os.replace(tmp_png, out_png_path)
@@ -3148,65 +3213,162 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
     preview_path.parent.mkdir(parents=True, exist_ok=True)
     vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
 
+    applied_colormap, _ = normalize_velocity_colormap(cfg.get("colormap"))
+    raw_min_coh = cfg.get("min_spatial_coh")
+    req_min_coh = (
+        DEFAULT_DISPLAY_MIN_SPATIAL_COH
+        if raw_min_coh is None
+        else max(0.0, float(raw_min_coh))
+    )
+    if not math.isfinite(req_min_coh):
+        req_min_coh = DEFAULT_DISPLAY_MIN_SPATIAL_COH
+    raw_max_std = cfg.get("max_velocity_std_mm_yr")
+    req_max_std = (
+        DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR
+        if raw_max_std is None
+        else float(raw_max_std)
+    )
+    if not math.isfinite(req_max_std):
+        req_max_std = DEFAULT_DISPLAY_MAX_VEL_STD_MM_YR
+    if req_max_std <= 0.0:
+        req_max_std = 0.0
+    raw_vabs_override = cfg.get("vabs_override_mm_yr")
+    vabs_override: float | None = None
+    if raw_vabs_override is not None:
+        cand_override = float(raw_vabs_override)
+        if math.isfinite(cand_override) and cand_override > 0.0:
+            vabs_override = cand_override
+
     with h5py.File(vel_path, "r") as fv:
         attrs = read_h5_attrs(fv)
         ds_vel = fv["velocity"]
         n_rows, n_cols = ds_vel.shape
+        vel_full_m = np.array(ds_vel[:], dtype=np.float64)
         stride = max(1, int(math.ceil(max(n_rows, n_cols) / 1024.0)))
-        vel_sub_m = np.array(ds_vel[::stride, ::stride], dtype=np.float64)
         warp_stride = max(1, int(math.ceil(max(n_rows, n_cols) / 2048.0)))
-        vel_warp_m = (
-            vel_sub_m
-            if warp_stride == stride
-            else np.array(ds_vel[::warp_stride, ::warp_stride], dtype=np.float64)
-        )
 
     if msk_path is not None and msk_path.is_file():
         with h5py.File(msk_path, "r") as fm:
             msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
-            msk_sub = np.array(fm[msk_key][::stride, ::stride], dtype=bool)
-            msk_warp = (
-                msk_sub
-                if warp_stride == stride
-                else np.array(fm[msk_key][::warp_stride, ::warp_stride], dtype=bool)
-            )
+            msk_raw = np.array(fm[msk_key][:], dtype=bool)
+            msk_full = msk_raw if msk_raw.shape == (n_rows, n_cols) else np.isfinite(vel_full_m)
     else:
-        msk_sub = np.isfinite(vel_sub_m)
-        msk_warp = np.isfinite(vel_warp_m)
+        msk_full = np.isfinite(vel_full_m)
+
+    avg_coh_full: Any | None = None
+    avg_coh_path = mintpy_dir / "avgSpatialCoh.h5"
+    if avg_coh_path.is_file():
+        with h5py.File(avg_coh_path, "r") as fa:
+            if "coherence" in fa:
+                arr = np.array(fa["coherence"][:], dtype=np.float64)
+                if arr.shape == (n_rows, n_cols):
+                    avg_coh_full = arr
+
+    vel_std_mm_full: Any | None = None
+    vel_std_path = mintpy_dir / "velocityStd.h5"
+    if vel_std_path.is_file():
+        with h5py.File(vel_std_path, "r") as fs:
+            if "velocityStd" in fs:
+                arr = np.array(fs["velocityStd"][:], dtype=np.float64) * 1000.0
+                if arr.shape == (n_rows, n_cols):
+                    vel_std_mm_full = arr
+
+    # Treat 0.0 strictly as valid finite velocity; mask ONLY ~msk_full or ~np.isfinite
+    base_valid_full = msk_full & np.isfinite(vel_full_m)
+    has_coh = avg_coh_full is not None and req_min_coh > 0.0
+    has_std = vel_std_mm_full is not None and req_max_std > 0.0
+
+    def _apply_display_filter(min_c: float, max_s: float) -> Any:
+        m = base_valid_full.copy()
+        if avg_coh_full is not None and min_c > 0.0:
+            m &= np.isfinite(avg_coh_full) & (avg_coh_full >= min_c)
+        if vel_std_mm_full is not None and max_s > 0.0:
+            m &= np.isfinite(vel_std_mm_full) & (vel_std_mm_full <= max_s)
+        return m
+
+    applied_min_coh = req_min_coh if has_coh else 0.0
+    applied_max_std = req_max_std if has_std else 0.0
+    filter_relaxed = False
+    if has_coh or has_std:
+        cand_mask = _apply_display_filter(applied_min_coh, applied_max_std)
+        if int(np.count_nonzero(cand_mask)) >= MIN_DISPLAY_VALID_PIXELS:
+            valid_full = cand_mask
+        else:
+            step_coh = min(applied_min_coh, 0.25) if has_coh else 0.0
+            relax_plan = [
+                (step_coh, applied_max_std),
+                (step_coh, 0.0),
+                (0.0, 0.0),
+            ]
+            chosen: tuple[float, float, Any] | None = None
+            for rc, rs in relax_plan:
+                if rc == applied_min_coh and rs == applied_max_std:
+                    continue
+                rm = _apply_display_filter(rc, rs)
+                if int(np.count_nonzero(rm)) >= MIN_DISPLAY_VALID_PIXELS:
+                    chosen = (rc, rs, rm)
+                    break
+            if chosen is not None:
+                applied_min_coh, applied_max_std, valid_full = chosen
+            else:
+                applied_min_coh, applied_max_std, valid_full = 0.0, 0.0, base_valid_full
+            filter_relaxed = True
+    else:
+        valid_full = base_valid_full
+
+    vel_sub_m, valid = _downsample_velocity_nanmean(vel_full_m, valid_full, stride)
+    vel_sub_mm = vel_sub_m * 1000.0
+    if warp_stride == stride:
+        vel_warp_m, warp_valid = vel_sub_m, valid
+    else:
+        vel_warp_m, warp_valid = _downsample_velocity_nanmean(vel_full_m, valid_full, warp_stride)
 
     with h5py.File(ts_path, "r") as ft:
         ts_attrs = read_h5_attrs(ft)
         dates = [attr_to_str(d) for d in ft["date"][:]]
         bperp = [float(x) for x in ft["bperp"][:]] if "bperp" in ft else []
 
-    # Treat 0.0 strictly as valid finite velocity; mask ONLY ~msk_sub or ~np.isfinite
-    vel_sub_mm = vel_sub_m * 1000.0
-    valid = msk_sub & np.isfinite(vel_sub_mm)
-    vals = vel_sub_mm[valid]
+    full_vals_mm = vel_full_m[valid_full] * 1000.0
+    sampled_vals_mm = vel_sub_mm[valid]
+    full_valid_pixels = int(full_vals_mm.size)
 
-    if vals.size > 0:
-        vmin = float(np.percentile(vals, 2.0))
-        vmax = float(np.percentile(vals, 98.0))
-        vabs = max(abs(vmin), abs(vmax), 5.0)
+    if full_vals_mm.size > 0:
+        p95_abs = float(np.percentile(np.abs(full_vals_mm), 95.0))
+        auto_vabs = max(p95_abs, 10.0)
+        vabs = vabs_override if vabs_override is not None else auto_vabs
         stats = {
-            "min_mm_yr": normalize_zero(round(float(np.min(vals)), 3)),
-            "max_mm_yr": normalize_zero(round(float(np.max(vals)), 3)),
-            "mean_mm_yr": normalize_zero(round(float(np.mean(vals)), 3)),
+            "min_mm_yr": normalize_zero(round(float(np.min(full_vals_mm)), 3)),
+            "max_mm_yr": normalize_zero(round(float(np.max(full_vals_mm)), 3)),
+            "mean_mm_yr": normalize_zero(round(float(np.mean(full_vals_mm)), 3)),
+            "p95_abs_mm_yr": round(p95_abs, 3),
             "p98_abs_mm_yr": round(vabs, 3),
-            "valid_sampled_pixels": int(vals.size),
+            "vabs_applied_mm_yr": round(vabs, 3),
+            "vabs_override_mm_yr": round(vabs_override, 3) if vabs_override is not None else None,
+            "full_valid_pixels": full_valid_pixels,
+            "valid_sampled_pixels": int(sampled_vals_mm.size),
+            "applied_min_spatial_coh": round(applied_min_coh, 3),
+            "applied_max_velocity_std_mm_yr": round(applied_max_std, 3),
+            "filter_relaxed": filter_relaxed,
         }
     else:
-        vabs = 10.0
+        vabs = vabs_override if vabs_override is not None else 10.0
         stats = {
             "min_mm_yr": None,
             "max_mm_yr": None,
             "mean_mm_yr": None,
-            "p98_abs_mm_yr": vabs,
+            "p95_abs_mm_yr": None,
+            "p98_abs_mm_yr": round(vabs, 3),
+            "vabs_applied_mm_yr": round(vabs, 3),
+            "vabs_override_mm_yr": round(vabs_override, 3) if vabs_override is not None else None,
+            "full_valid_pixels": 0,
             "valid_sampled_pixels": 0,
+            "applied_min_spatial_coh": round(applied_min_coh, 3),
+            "applied_max_velocity_std_mm_yr": round(applied_max_std, 3),
+            "filter_relaxed": filter_relaxed,
         }
 
     # Build scientific RGBA image with alpha=0 for masked/NaN ONLY (0.0 stays opaque)
-    rgba = render_velocity_rgba(vel_sub_mm, valid, vabs)
+    rgba = render_velocity_rgba(vel_sub_mm, valid, vabs, colormap=applied_colormap)
     tmp_png = preview_path.with_suffix(".tmp.png")
     plt.imsave(str(tmp_png), rgba)
     os.replace(tmp_png, preview_path)
@@ -3230,7 +3392,6 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
 
     map_overlay_path = mintpy_dir / "derived" / "velocity_map_3857.png"
     map_overlay_path.parent.mkdir(parents=True, exist_ok=True)
-    warp_valid = msk_warp & np.isfinite(vel_warp_m)
     map_overlay_info = build_web_mercator_overlay(
         vel_warp_m,
         warp_valid,
@@ -3240,6 +3401,7 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         attrs,
         vabs,
         map_overlay_path,
+        colormap=applied_colormap,
     )
 
     ref_y = int(attrs["REF_Y"]) if "REF_Y" in attrs else None
@@ -3359,6 +3521,7 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         "preview_png_path": str(preview_path),
         "shape": [n_rows, n_cols],
         "unit": "mm/yr",
+        "colormap": applied_colormap,
         "los_sign": "positive_toward_satellite",
         "crs_epsg": int(attrs["EPSG"]) if "EPSG" in attrs else None,
         "utm_zone": attrs.get("UTM_ZONE"),

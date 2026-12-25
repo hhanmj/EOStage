@@ -1559,6 +1559,119 @@ class AppleDoubleSafetyTests(unittest.TestCase):
             self.assertTrue(str(ctx_c.exception).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"))
             self.assertIs(ctx_c.exception.__cause__, read_err)
 
+    @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
+    def test_query_result_colormap_noise_filters_relaxation_and_nanmean(self) -> None:
+        # (a) _downsample_velocity_nanmean averages valid cells & enforces >=25% valid fraction.
+        vel = np.array(
+            [
+                [0.01, 0.03, 0.50, np.nan],
+                [0.02, 0.04, np.nan, np.nan],
+                [0.10, np.nan, np.nan, np.nan],
+                [np.nan, np.nan, np.nan, np.nan],
+            ],
+            dtype=np.float64,
+        )
+        msk = np.isfinite(vel)
+        out_v, out_m = WORKER._downsample_velocity_nanmean(vel, msk, 2)
+        self.assertEqual(out_v.shape, (2, 2))
+        self.assertTrue(bool(out_m[0, 0]))
+        self.assertAlmostEqual(float(out_v[0, 0]), 0.025, places=6)
+        self.assertTrue(bool(out_m[0, 1]))
+        self.assertAlmostEqual(float(out_v[0, 1]), 0.50, places=6)
+        self.assertTrue(bool(out_m[1, 0]))
+        self.assertAlmostEqual(float(out_v[1, 0]), 0.10, places=6)
+        self.assertFalse(bool(out_m[1, 1]))
+
+        # (b) Colormap polarity: turbo_r/jet_r negative=red, positive=blue; rdbu_r negative=blue, positive=red.
+        vals = np.array([[-20.0, 0.0, 20.0]], dtype=np.float64)
+        vmask = np.ones((1, 3), dtype=bool)
+        rgba_turbo = WORKER.render_velocity_rgba(vals, vmask, 20.0, colormap="turbo_r")
+        self.assertGreater(float(rgba_turbo[0, 0, 0]), float(rgba_turbo[0, 0, 2]))  # red > blue at -20
+        self.assertGreater(float(rgba_turbo[0, 1, 1]), float(rgba_turbo[0, 1, 0]))  # green dominates at 0
+        self.assertGreater(float(rgba_turbo[0, 2, 2]), float(rgba_turbo[0, 2, 0]))  # blue > red at +20
+        rgba_jet = WORKER.render_velocity_rgba(vals, vmask, 20.0, colormap="jet_r")
+        self.assertGreater(float(rgba_jet[0, 0, 0]), float(rgba_jet[0, 0, 2]))
+        self.assertGreater(float(rgba_jet[0, 2, 2]), float(rgba_jet[0, 2, 0]))
+        rgba_rdbu = WORKER.render_velocity_rgba(vals, vmask, 20.0, colormap="rdbu_r")
+        self.assertGreater(float(rgba_rdbu[0, 0, 2]), float(rgba_rdbu[0, 0, 0]))  # blue > red at -20
+        self.assertGreater(float(rgba_rdbu[0, 2, 0]), float(rgba_rdbu[0, 2, 2]))  # red > blue at +20
+
+        # (c) Full query_result noise masking (avgSpatialCoh + velocityStd) + full_valid_pixels + relaxation.
+        with tempfile.TemporaryDirectory() as td:
+            mintpy_dir = Path(td)
+            preview_path = mintpy_dir / "derived" / "preview.png"
+            n = 30  # 900 pixels: 600 clean + 300 noisy
+            vel_m = np.full((n, n), 0.012, dtype=np.float32)  # +12 mm/yr clean
+            vel_m[20:, :] = 0.095  # noisy alpine outliers (+95 mm/yr)
+            avg_coh = np.full((n, n), 0.72, dtype=np.float32)
+            avg_coh[20:25, :] = 0.18  # low spatial coherence
+            vel_std = np.full((n, n), 0.005, dtype=np.float32)  # 5 mm/yr clean
+            vel_std[25:, :] = 0.030  # 30 mm/yr noisy
+            mask = np.ones((n, n), dtype=bool)
+            base_attrs = {
+                "X_FIRST": "98.0",
+                "Y_FIRST": "32.0",
+                "X_STEP": "0.001",
+                "Y_STEP": "-0.001",
+                "EPSG": "4326",
+                "REF_Y": 0,
+                "REF_X": 0,
+                "EOSTAGE_TROPO": "no",
+            }
+            with h5py.File(mintpy_dir / "velocity.h5", "w") as fv:
+                for k, v in base_attrs.items():
+                    fv.attrs[k] = v
+                fv.create_dataset("velocity", data=vel_m)
+            with h5py.File(mintpy_dir / "timeseries.h5", "w") as ft:
+                for k, v in base_attrs.items():
+                    ft.attrs[k] = v
+                ft.create_dataset("date", data=np.array([b"20230101", b"20230113"]))
+                ft.create_dataset("bperp", data=np.array([0.0, 20.0], dtype=np.float32))
+                ft.create_dataset("timeseries", data=np.zeros((2, n, n), dtype=np.float32))
+            with h5py.File(mintpy_dir / "maskTempCoh.h5", "w") as fm:
+                fm.create_dataset("mask", data=mask)
+            with h5py.File(mintpy_dir / "avgSpatialCoh.h5", "w") as fa:
+                fa.create_dataset("coherence", data=avg_coh)
+            with h5py.File(mintpy_dir / "velocityStd.h5", "w") as fs:
+                fs.create_dataset("velocityStd", data=vel_std)
+
+            with mock.patch.object(WORKER, "build_web_mercator_overlay", return_value=None):
+                res_std = WORKER.mode_query_result(
+                    {"mintpy_dir": str(mintpy_dir), "preview_path": str(preview_path)}
+                )
+                self.assertEqual(res_std["colormap"], "turbo_r")
+                self.assertEqual(res_std["stats"]["full_valid_pixels"], 600)
+                self.assertFalse(res_std["stats"]["filter_relaxed"])
+                self.assertAlmostEqual(res_std["stats"]["applied_min_spatial_coh"], 0.40, places=3)
+                self.assertAlmostEqual(res_std["stats"]["applied_max_velocity_std_mm_yr"], 15.0, places=3)
+                self.assertAlmostEqual(res_std["stats"]["max_mm_yr"], 12.0, places=2)
+                self.assertAlmostEqual(res_std["stats"]["p95_abs_mm_yr"], 12.0, places=2)
+
+                # Explicit colormap & override stretch
+                res_jet = WORKER.mode_query_result(
+                    {
+                        "mintpy_dir": str(mintpy_dir),
+                        "preview_path": str(preview_path),
+                        "colormap": "jet_r",
+                        "vabs_override_mm_yr": 50.0,
+                    }
+                )
+                self.assertEqual(res_jet["colormap"], "jet_r")
+                self.assertAlmostEqual(res_jet["stats"]["p98_abs_mm_yr"], 50.0, places=3)
+                self.assertAlmostEqual(res_jet["stats"]["vabs_override_mm_yr"], 50.0, places=3)
+
+                # Graceful relaxation when strict filter leaves < 500 pixels
+                res_relax = WORKER.mode_query_result(
+                    {
+                        "mintpy_dir": str(mintpy_dir),
+                        "preview_path": str(preview_path),
+                        "min_spatial_coh": 0.90,
+                    }
+                )
+                self.assertTrue(res_relax["stats"]["filter_relaxed"])
+                self.assertEqual(res_relax["stats"]["applied_min_spatial_coh"], 0.25)
+                self.assertEqual(res_relax["stats"]["full_valid_pixels"], 600)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1929,6 +1929,15 @@ export function InsarProcessingPage({
           workspaceDir={inversionRuntime?.workspaceDir ?? null}
           overviewPreviewDataUrl={inversionRuntime?.previewPngDataUrl ?? null}
           overviewStats={inversionRuntime?.overviewStats ?? null}
+          velocityColormap={inversionRuntime?.velocityColormap ?? "turbo_r"}
+          velocityMinSpatialCoh={inversionRuntime?.velocityMinSpatialCoh ?? 0.4}
+          velocityVabsOverride={inversionRuntime?.velocityVabsOverride ?? null}
+          onChangeVelocityDisplay={(patch) => {
+            void workbenchControllerRef.current?.updateVelocityDisplay(
+              patch,
+              activeProjectRef.current?.manifest.linked_mintpy_workspace_dir ?? null,
+            );
+          }}
           logsTail={inversionRuntime?.logsTail ?? []}
           logsByStep={inversionRuntime?.logsByStep ?? []}
           onDiagnoseError={(summary) =>

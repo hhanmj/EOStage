@@ -41,7 +41,8 @@ import { InsarWorkbenchTopbar } from "./InsarWorkbenchTopbar";
 import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
-import { InsarSyncedViewport } from "./InsarSyncedViewport";
+import { InsarSyncedViewport, type InsarVelocityDisplayPatch } from "./InsarSyncedViewport";
+import type { InsarVelocityColormap } from "@/lib/insarMintpyPlot";
 import {
   buildInsarMapOverlayFromLocalBurst,
   type InsarMapOverlayLayer,
@@ -72,9 +73,20 @@ export interface InsarStandardWorkbenchViewProps {
     min_mm_yr?: number | null;
     max_mm_yr?: number | null;
     mean_mm_yr?: number | null;
+    p95_abs_mm_yr?: number | null;
     p98_abs_mm_yr?: number | null;
+    vabs_applied_mm_yr?: number | null;
+    vabs_override_mm_yr?: number | null;
+    full_valid_pixels?: number | null;
     valid_sampled_pixels?: number | null;
+    applied_min_spatial_coh?: number | null;
+    applied_max_velocity_std_mm_yr?: number | null;
+    filter_relaxed?: boolean;
   } | null;
+  velocityColormap?: InsarVelocityColormap;
+  velocityMinSpatialCoh?: number;
+  velocityVabsOverride?: number | null;
+  onChangeVelocityDisplay?: (patch: InsarVelocityDisplayPatch) => void;
   logsTail: readonly string[];
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
   onDiagnoseError?: (summary?: string | null) => void;
@@ -130,6 +142,10 @@ export function InsarStandardWorkbenchView({
   workspaceDir,
   overviewPreviewDataUrl = null,
   overviewStats = null,
+  velocityColormap = "turbo_r",
+  velocityMinSpatialCoh = 0.4,
+  velocityVabsOverride = null,
+  onChangeVelocityDisplay,
   logsTail,
   logsByStep,
   onDiagnoseError,
@@ -1747,6 +1763,10 @@ export function InsarStandardWorkbenchView({
             resultMeta={resultMeta}
             overviewPreviewDataUrl={overviewPreviewDataUrl}
             overviewStats={overviewStats}
+            velocityColormap={velocityColormap}
+            velocityMinSpatialCoh={velocityMinSpatialCoh}
+            velocityVabsOverride={velocityVabsOverride}
+            onChangeVelocityDisplay={onChangeVelocityDisplay}
             logs={
               isSop01Local
                 ? activeBurstLogs

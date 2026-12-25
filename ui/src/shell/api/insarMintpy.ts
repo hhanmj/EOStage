@@ -453,6 +453,10 @@ export interface InsarQueryResultRequest {
   conda_env_path?: string | null;
   preview_path?: string | null;
   signal_mask?: string | null;
+  colormap?: "turbo_r" | "jet_r" | "rdbu_r" | string | null;
+  min_spatial_coh?: number | null;
+  max_velocity_std_mm_yr?: number | null;
+  vabs_override_mm_yr?: number | null;
 }
 
 export interface InsarQueryPixelRequest {
