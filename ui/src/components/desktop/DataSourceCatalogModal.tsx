@@ -22,7 +22,8 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { isTopModalOverlay, ModalOverlay } from "@/components/ui/ModalOverlay";
+import { markTopModalOpen } from "@/shell/api/settingsModalLayer";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { useI18n } from "@/i18n";
 import { getStorage } from "@/lib/webStorage";
@@ -110,7 +111,12 @@ const VALID_CATALOG_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
   "auxiliary-geodesy",
   "gee-catalog",
 ]);
-const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S", "X"]);
+const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S"]);
+const RADAR_BAND_FILTER_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
+  "recent",
+  "primary-all",
+  "primary-sar",
+]);
 const VALID_ACCOUNT_TAGS: ReadonlySet<CatalogAccountTag> = new Set([
   "all",
   "free",
@@ -146,6 +152,7 @@ function loadLastCatalogModalState(): PersistedCatalogModalState | null {
         ? parsed.highlightedId.trim()
         : null;
     const bandFilter =
+      RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) &&
       typeof parsed.bandFilter === "string" &&
       VALID_BAND_TAGS.has(parsed.bandFilter as CatalogBandTag)
         ? (parsed.bandFilter as CatalogBandTag)
@@ -217,6 +224,10 @@ export function DataSourceCatalogModal({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const geeAssetInputRef = useRef<HTMLInputElement | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const overlayIdRef = useRef<symbol | null>(null);
+  if (!overlayIdRef.current) {
+    overlayIdRef.current = Symbol("DataSourceCatalogModal");
+  }
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -430,6 +441,16 @@ export function DataSourceCatalogModal({
 
   const isCrossCategorySearch = !lockedToGee && searchQuery.trim().length > 0;
 
+  useEffect(() => {
+    if (
+      !RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) &&
+      !isCrossCategorySearch &&
+      bandFilter !== "all"
+    ) {
+      setBandFilter("all");
+    }
+  }, [activeCategory, isCrossCategorySearch, bandFilter]);
+
   // 4. 过滤当前条目列表
   const filteredItems = useMemo(
     () =>
@@ -558,7 +579,12 @@ export function DataSourceCatalogModal({
     [geeTheme, searchQuery]
   );
 
-  // 8. 键盘交互（全局 Esc 立即关闭, 上下移动, Enter 确认）与路由切换自动关闭
+  // 8. 登记顶层模态层（让窄屏地图浮层与先挂载的下载抽屉让位 Esc），并监听路由切换与栈顶键盘交互
+  useEffect(() => {
+    if (!isOpen) return;
+    return markTopModalOpen();
+  }, [isOpen]);
+
   useEffect(() => {
     if (!isOpen || !closeOnHashChange || typeof window === "undefined") return;
     const handleHashChange = () => {
@@ -572,13 +598,12 @@ export function DataSourceCatalogModal({
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
+      if (
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.defaultPrevented ||
+        !isTopModalOverlay(overlayIdRef.current!)
+      ) return;
 
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -672,11 +697,17 @@ export function DataSourceCatalogModal({
   };
 
   const handleCategorySelect = (cat: CatalogCategoryKey) => {
+    const nextBandFilter: CatalogBandTag = RADAR_BAND_FILTER_CATEGORIES.has(cat)
+      ? bandFilter
+      : "all";
+    if (nextBandFilter !== bandFilter) {
+      setBandFilter(nextBandFilter);
+    }
     setActiveCategory(cat);
     const nextFiltered = filterCatalogItems(allItems, {
       category: cat,
       query: searchQuery,
-      band: bandFilter,
+      band: nextBandFilter,
       account: accountFilter,
       recentIds,
     });
@@ -716,11 +747,13 @@ export function DataSourceCatalogModal({
 
   return (
     <ModalOverlay
+      overlayId={overlayIdRef.current}
       className="z-50 sp-modal-backdrop-enter"
       role="dialog"
       aria-modal={true}
       aria-label={t("panels.catalogModal.title")}
       closeOnBackdropClick={true}
+      closeOnEscape={true}
       onClose={onClose}
       transparentBackdrop={true}
     >
@@ -960,29 +993,33 @@ export function DataSourceCatalogModal({
 
             {!lockedToGee && (
               <>
-            {/* 波段筛选标签（仅保留雷达频段，光学归属于上方主数据类别） */}
-            <div
-              data-testid="catalog-band-filter-heading"
-              className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none"
-            >
-              {t("panels.catalogModal.band")}
-            </div>
-            <div
-              data-testid="catalog-band-filter-group"
-              className="flex flex-wrap gap-1 px-1"
-            >
-              {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
-                <button
-                  key={b}
-                  type="button"
-                  data-testid={`catalog-band-chip-${b}`}
-                  className={chipClass(bandFilter === b)}
-                  onClick={() => setBandFilter(b)}
+            {/* 波段筛选标签（仅在雷达/全部主数据/最近使用或跨分类搜索下显示，避免非雷达分类下出现死芯片） */}
+            {(RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) || isCrossCategorySearch) && (
+              <>
+                <div
+                  data-testid="catalog-band-filter-heading"
+                  className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none"
                 >
-                  {b === "all" ? allChipLabel : b}
-                </button>
-              ))}
-            </div>
+                  {t("panels.catalogModal.band")}
+                </div>
+                <div
+                  data-testid="catalog-band-filter-group"
+                  className="flex flex-wrap gap-1 px-1"
+                >
+                  {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
+                    <button
+                      key={b}
+                      type="button"
+                      data-testid={`catalog-band-chip-${b}`}
+                      className={chipClass(bandFilter === b)}
+                      onClick={() => setBandFilter(b)}
+                    >
+                      {b === "all" ? allChipLabel : b}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
 
             {/* 账号筛选标签 */}
             <div className="text-xs font-semibold text-sp-text-muted px-2 pt-2 pb-1 select-none">

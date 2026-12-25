@@ -16,6 +16,8 @@ import {
 } from "@/lib/desktopShellBridge";
 import { createAccountSettingsFixture } from "@/test-utils/account-settings-fixture";
 import type { SourceDescriptor } from "../../shell/api/types";
+import { isSettingsModalOpen } from "../../shell/api/settingsModalLayer";
+import { ModalOverlay } from "../ui/ModalOverlay";
 import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
 
 const hooks = registerHooks({
@@ -108,8 +110,10 @@ test("DataSourceCatalogModal closes immediately on Escape (except IME composing)
   searchInput.focus();
   fireEvent.change(searchInput, { target: { value: "Sentinel" } });
 
-  // IME composition Escape must not close the modal
+  // IME composition Escape (isComposing or WKWebView keyCode 229) must not close the modal
   fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+  assert.ok(view.queryByTestId("data-source-catalog-modal") !== null);
+  fireEvent.keyDown(window, { key: "Escape", isComposing: false, keyCode: 229 });
   assert.ok(view.queryByTestId("data-source-catalog-modal") !== null);
 
   // Regular Escape closes immediately even when search input is focused and non-empty
@@ -117,6 +121,169 @@ test("DataSourceCatalogModal closes immediately on Escape (except IME composing)
   await waitFor(() => {
     assert.ok(view.queryByTestId("data-source-catalog-modal") === null);
   });
+});
+
+test("DataSourceCatalogModal registers top-modal layer so capture-phase overlay and drawer yield Escape", async () => {
+  let captureOverlayClosed = 0;
+  let catalogClosed = 0;
+  const onCaptureKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      if (event.defaultPrevented || isSettingsModalOpen()) return;
+      event.stopPropagation();
+      captureOverlayClosed += 1;
+    }
+  };
+  window.addEventListener("keydown", onCaptureKeyDown, true);
+  try {
+    function Harness() {
+      const [open, setOpen] = useState(true);
+      return (
+        <I18nProvider>
+          <DataSourceCatalogModal
+            isOpen={open}
+            onClose={() => {
+              catalogClosed += 1;
+              setOpen(false);
+            }}
+            availableSources={sampleSources}
+            activeResourceId="science.sentinel-1.standard.v1"
+            onSelectSource={() => {}}
+          />
+        </I18nProvider>
+      );
+    }
+    const view = render(<Harness />);
+    assert.equal(isSettingsModalOpen(), true);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      assert.equal(catalogClosed, 1);
+      assert.ok(view.queryByTestId("data-source-catalog-modal") === null);
+    });
+    assert.equal(captureOverlayClosed, 0);
+    assert.equal(isSettingsModalOpen(), false);
+  } finally {
+    window.removeEventListener("keydown", onCaptureKeyDown, true);
+  }
+});
+
+test("DataSourceCatalogModal yields Escape and blocks Enter/Arrow leaks when another ModalOverlay stacks above it", async () => {
+  let catalogClosed = 0;
+  let topModalClosed = 0;
+  const selectedIds: string[] = [];
+
+  function StackedHarness() {
+    const [catalogOpen, setCatalogOpen] = useState(true);
+    const [topOpen, setTopOpen] = useState(true);
+    return (
+      <I18nProvider>
+        <DataSourceCatalogModal
+          isOpen={catalogOpen}
+          onClose={() => {
+            catalogClosed += 1;
+            setCatalogOpen(false);
+          }}
+          availableSources={sampleSources}
+          activeResourceId="science.sentinel-1.standard.v1"
+          onSelectSource={(id) => selectedIds.push(id)}
+        />
+        {topOpen && (
+          <ModalOverlay
+            closeOnEscape={true}
+            data-testid="stacked-top-modal"
+            onClose={() => {
+              topModalClosed += 1;
+              setTopOpen(false);
+            }}
+          >
+            <div>Upper overlay</div>
+          </ModalOverlay>
+        )}
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<StackedHarness />);
+  assert.ok(view.queryByTestId("data-source-catalog-modal") !== null);
+  assert.ok(view.queryByTestId("stacked-top-modal") !== null);
+
+  // Enter and ArrowDown must not leak into background DataSourceCatalogModal
+  fireEvent.keyDown(window, { key: "ArrowDown" });
+  fireEvent.keyDown(window, { key: "Enter" });
+  assert.equal(selectedIds.length, 0);
+  assert.equal(catalogClosed, 0);
+
+  // First Escape with keyCode 229 must not close top modal or catalog modal
+  fireEvent.keyDown(window, { key: "Escape", isComposing: false, keyCode: 229 });
+  assert.equal(topModalClosed, 0);
+  assert.equal(catalogClosed, 0);
+
+  // First real Escape closes ONLY top modal
+  fireEvent.keyDown(window, { key: "Escape" });
+  await waitFor(() => {
+    assert.equal(topModalClosed, 1);
+    assert.ok(view.queryByTestId("stacked-top-modal") === null);
+  });
+  assert.equal(catalogClosed, 0);
+  assert.ok(view.queryByTestId("data-source-catalog-modal") !== null);
+
+  // Second Escape now closes DataSourceCatalogModal
+  fireEvent.keyDown(window, { key: "Escape" });
+  await waitFor(() => {
+    assert.equal(catalogClosed, 1);
+    assert.ok(view.queryByTestId("data-source-catalog-modal") === null);
+  });
+});
+
+test("DataSourceCatalogModal resets radar band filter on non-radar categories and hides dead chips", async () => {
+  window.localStorage.setItem(
+    "eostage.dataCatalog.lastState.v1",
+    JSON.stringify({
+      activeCategory: "primary-optical",
+      highlightedId: "science.sentinel-2.l2a.v1",
+      bandFilter: "C",
+      accountFilter: "all",
+      geeTheme: "all",
+      scrollTop: 0,
+    })
+  );
+
+  const view = render(
+    <I18nProvider>
+      <DataSourceCatalogModal
+        isOpen={true}
+        onClose={() => {}}
+        availableSources={sampleSources}
+        activeResourceId="science.sentinel-2.l2a.v1"
+        onSelectSource={() => {}}
+      />
+    </I18nProvider>
+  );
+
+  // Stale optical + bandFilter="C" coerces to "all" so Sentinel-2 stays visible and band chips stay hidden
+  assert.ok(view.container.querySelector("[data-resource-id='science.sentinel-2.l2a.v1']") !== null);
+  assert.ok(view.queryByTestId("catalog-band-filter-group") === null);
+
+  // Cross-category search reveals radar band chips; clicking C then clearing search resets back to "all"
+  const searchInput = view.getByTestId("data-source-catalog-modal").querySelector("input") as HTMLInputElement;
+  fireEvent.change(searchInput, { target: { value: "Sentinel" } });
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("catalog-band-filter-group") !== null);
+  });
+  fireEvent.click(view.getByTestId("catalog-band-chip-C"));
+  fireEvent.change(searchInput, { target: { value: "" } });
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("catalog-band-filter-group") === null);
+    assert.ok(view.container.querySelector("[data-resource-id='science.sentinel-2.l2a.v1']") !== null);
+  });
+
+  // Switch to SAR -> select C -> switch to Optical -> no 0-item trap and no dead band chips
+  fireEvent.click(view.getByTestId("catalog-nav-primary-sar"));
+  assert.ok(view.queryByTestId("catalog-band-filter-group") !== null);
+  fireEvent.click(view.getByTestId("catalog-band-chip-C"));
+  fireEvent.click(view.getByTestId("catalog-nav-primary-optical"));
+  assert.ok(view.queryByTestId("catalog-band-filter-group") === null);
+  assert.ok(view.container.querySelector("[data-resource-id='science.sentinel-2.l2a.v1']") !== null);
 });
 
 test("DataSourceCatalogModal auto-closes on route hashchange unless protected", async () => {

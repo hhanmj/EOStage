@@ -5,6 +5,11 @@ import { cn } from "@/lib/utils";
 const activeOverlayStack: symbol[] = [];
 const overlayListeners = new Set<() => void>();
 
+/** Returns whether `overlayId` is currently the top-most mounted `ModalOverlay`. */
+export function isTopModalOverlay(overlayId: symbol): boolean {
+  return activeOverlayStack.at(-1) === overlayId;
+}
+
 function notifyOverlayListeners() {
   for (const listener of overlayListeners) {
     listener();
@@ -21,6 +26,8 @@ export interface ModalOverlayProps {
   closeOnBackdropClick?: boolean;
   /** Let the top-most overlay handle Escape, including when focus is outside it. */
   closeOnEscape?: boolean;
+  /** Optional caller-owned overlay token for coordinating window key handlers with the overlay stack. */
+  overlayId?: symbol;
   /** Render a transparent click-shield backdrop on the base layer instead of dark dimming. */
   transparentBackdrop?: boolean;
   onClose?: () => void;
@@ -42,6 +49,7 @@ export function ModalOverlay({
   children,
   closeOnBackdropClick = false,
   closeOnEscape = false,
+  overlayId,
   transparentBackdrop = false,
   onClose,
   className,
@@ -55,7 +63,7 @@ export function ModalOverlay({
   if (!instanceIdRef.current) {
     instanceIdRef.current = Symbol("ModalOverlay");
   }
-  const instanceId = instanceIdRef.current;
+  const instanceId = overlayId ?? instanceIdRef.current;
   const anchorRef = React.useRef<HTMLSpanElement | null>(null);
   const [portalTarget, setPortalTarget] = React.useState<Element | null>(null);
   const [, forceUpdate] = React.useReducer((count: number) => count + 1, 0);
@@ -71,6 +79,7 @@ export function ModalOverlay({
         event.key !== "Escape" ||
         event.defaultPrevented ||
         event.isComposing ||
+        event.keyCode === 229 ||
         activeOverlayStack.at(-1) !== instanceId
       ) return;
       event.preventDefault();
