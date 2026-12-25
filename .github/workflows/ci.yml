@@ -288,8 +288,8 @@ jobs:
           . scripts/initialize_linux_native_build.sh
           python3 scripts/run_evals.py --mode replay
 
-      - name: Fetch Windows target crate manifests for offline license audit
-        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Fetch all workspace crate manifests for offline license audit
+        run: cargo fetch --locked
 
       - name: Audit distribution dependency licenses
         run: python3 scripts/audit_tauri_host_licenses.py --mode distribution
