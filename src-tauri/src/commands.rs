@@ -12769,8 +12769,12 @@ pub async fn application_copy_local_file_path(
     )
     .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
+    #[cfg(target_os = "windows")]
+    let parent_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(target_os = "windows"))]
+    let parent_hwnd: Option<isize> = None;
     tauri::async_runtime::spawn_blocking(move || {
-        crate::file_actions::copy_local_file_path(&app, &resolved).map_err(|error| {
+        crate::file_actions::copy_local_file_path(&app, &resolved, parent_hwnd).map_err(|error| {
             ShellError::application_service_with_context("V3_CLIPBOARD_FAILED", error)
         })
     })
@@ -12805,10 +12809,15 @@ pub async fn application_copy_local_files_to_clipboard(
         .iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
+    #[cfg(target_os = "windows")]
+    let parent_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(target_os = "windows"))]
+    let parent_hwnd: Option<isize> = None;
     tauri::async_runtime::spawn_blocking(move || {
-        crate::file_actions::copy_local_files_to_clipboard(&app, &resolved_batch).map_err(|error| {
-            ShellError::application_service_with_context("V3_CLIPBOARD_FAILED", error)
-        })
+        crate::file_actions::copy_local_files_to_clipboard(&app, &resolved_batch, parent_hwnd)
+            .map_err(|error| {
+                ShellError::application_service_with_context("V3_CLIPBOARD_FAILED", error)
+            })
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;

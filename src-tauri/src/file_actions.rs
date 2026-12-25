@@ -1235,33 +1235,95 @@ pub fn generate_file_thumbnail(
 // Unified read-only preview (Text / Table / Image / GeoQuicklook / Unsupported)
 // ---------------------------------------------------------------------------
 
-fn parse_delimited_row(line: &str, delim: char) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
+/// Parse RFC-4180 delimited content into logical records across embedded
+/// newlines inside quoted fields, returning `(headers, preview_rows, total_rows)`.
+fn parse_delimited_records(
+    content: &str,
+    delim: char,
+    max_rows: usize,
+) -> (Vec<String>, Vec<Vec<String>>, usize) {
+    let mut headers: Option<Vec<String>> = None;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut total_rows = 0usize;
+
+    let mut current_row: Vec<String> = Vec::new();
+    let mut cur_field = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut saw_delimiter_or_quote = false;
+    let mut chars = content.chars().peekable();
+
+    let flush_row = |row: Vec<String>,
+                     saw_dq: bool,
+                     headers: &mut Option<Vec<String>>,
+                     rows: &mut Vec<Vec<String>>,
+                     total_rows: &mut usize| {
+        let is_blank = !saw_dq && row.len() == 1 && row[0].trim().is_empty();
+        if is_blank {
+            return;
+        }
+        if headers.is_none() {
+            *headers = Some(row);
+        } else {
+            *total_rows += 1;
+            if rows.len() < max_rows {
+                rows.push(row);
+            }
+        }
+    };
+
     while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    cur.push('"');
+                    cur_field.push('"');
                 } else {
                     in_quotes = false;
                 }
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                cur_field.push('\n');
             } else {
-                cur.push(ch);
+                cur_field.push(ch);
             }
-        } else if ch == '"' && cur.is_empty() {
+        } else if ch == '"' && cur_field.is_empty() {
             in_quotes = true;
+            saw_delimiter_or_quote = true;
         } else if ch == delim {
-            fields.push(std::mem::take(&mut cur));
+            saw_delimiter_or_quote = true;
+            current_row.push(std::mem::take(&mut cur_field));
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            current_row.push(std::mem::take(&mut cur_field));
+            flush_row(
+                std::mem::take(&mut current_row),
+                saw_delimiter_or_quote,
+                &mut headers,
+                &mut rows,
+                &mut total_rows,
+            );
+            saw_delimiter_or_quote = false;
         } else {
-            cur.push(ch);
+            cur_field.push(ch);
         }
     }
-    fields.push(cur);
-    fields
+
+    if !cur_field.is_empty() || !current_row.is_empty() || saw_delimiter_or_quote {
+        current_row.push(cur_field);
+        flush_row(
+            current_row,
+            saw_delimiter_or_quote,
+            &mut headers,
+            &mut rows,
+            &mut total_rows,
+        );
+    }
+
+    (headers.unwrap_or_default(), rows, total_rows)
 }
 
 fn read_text_lossy_bounded(path: &Path) -> Result<(String, bool, u64), String> {
@@ -1298,22 +1360,8 @@ pub fn preview_file_artifact(resolved: &Path) -> Result<FilePreviewPayload, Stri
         "csv" | "tsv" => {
             let delim = if ext == "tsv" { '\t' } else { ',' };
             let (content, bytes_truncated, _) = read_text_lossy_bounded(resolved)?;
-            let mut lines = content.lines();
-            let headers = lines
-                .next()
-                .map(|line| parse_delimited_row(line, delim))
-                .unwrap_or_default();
-            let mut rows = Vec::new();
-            let mut total_rows = 0usize;
-            for line in lines {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                total_rows += 1;
-                if rows.len() < MAX_TABLE_PREVIEW_ROWS {
-                    rows.push(parse_delimited_row(line, delim));
-                }
-            }
+            let (headers, rows, total_rows) =
+                parse_delimited_records(&content, delim, MAX_TABLE_PREVIEW_ROWS);
             let truncated = bytes_truncated || total_rows > MAX_TABLE_PREVIEW_ROWS;
             Ok(FilePreviewPayload::Table {
                 path: path_str,
@@ -1585,12 +1633,14 @@ struct ClipboardGuard;
 
 #[cfg(target_os = "windows")]
 impl ClipboardGuard {
-    fn open_with_retry() -> Result<Self, String> {
+    fn open_with_retry(parent_hwnd: Option<isize>) -> Result<Self, String> {
+        let hwnd = parent_hwnd
+            .map(|h| h as windows_sys::Win32::Foundation::HWND)
+            .unwrap_or(std::ptr::null_mut());
         for attempt in 0..CLIPBOARD_RETRY_ATTEMPTS {
-            // SAFETY: Passing NULL hwnd associates the clipboard with the current task.
-            let opened = unsafe {
-                windows_sys::Win32::System::DataExchange::OpenClipboard(std::ptr::null_mut())
-            };
+            // SAFETY: Uses the real application window HWND when available so
+            // EmptyClipboard assigns valid ownership and SetClipboardData succeeds.
+            let opened = unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(hwnd) };
             if opened != 0 {
                 return Ok(Self);
             }
@@ -1810,11 +1860,15 @@ pub(crate) fn copy_files_to_pasteboard_main_thread(paths: &[PathBuf]) -> Result<
     }
 }
 
-pub fn copy_local_file_path(app: &tauri::AppHandle, resolved: &Path) -> Result<(), String> {
-    let display = crate::local_file_actions::windows_display_path(resolved);
-    let text = display.to_string_lossy().to_string();
+pub fn copy_local_file_path(
+    app: &tauri::AppHandle,
+    resolved: &Path,
+    parent_hwnd: Option<isize>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        let _ = parent_hwnd;
+        let text = resolved.to_string_lossy().to_string();
         run_on_main_thread_sync(app, move || copy_text_to_pasteboard_main_thread(&text))
     }
     #[cfg(target_os = "windows")]
@@ -1825,10 +1879,11 @@ pub fn copy_local_file_path(app: &tauri::AppHandle, resolved: &Path) -> Result<(
         use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
         use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
+        let display = crate::local_file_actions::windows_display_path(resolved);
         let mut wide: Vec<u16> = display.as_os_str().encode_wide().collect();
         wide.push(0);
         let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
-        let _guard = ClipboardGuard::open_with_retry()?;
+        let _guard = ClipboardGuard::open_with_retry(parent_hwnd)?;
         unsafe {
             EmptyClipboard();
         }
@@ -1844,7 +1899,7 @@ pub fn copy_local_file_path(app: &tauri::AppHandle, resolved: &Path) -> Result<(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = (app, text);
+        let _ = (app, resolved, parent_hwnd);
         Err("clipboard copy is only supported on macOS and Windows".to_string())
     }
 }
@@ -1852,12 +1907,14 @@ pub fn copy_local_file_path(app: &tauri::AppHandle, resolved: &Path) -> Result<(
 pub fn copy_local_files_to_clipboard(
     app: &tauri::AppHandle,
     resolved_paths: &[PathBuf],
+    parent_hwnd: Option<isize>,
 ) -> Result<(), String> {
     if resolved_paths.is_empty() {
         return Err("V3_LOCAL_FILE_EMPTY_BATCH".to_string());
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = parent_hwnd;
         let owned = resolved_paths.to_vec();
         run_on_main_thread_sync(app, move || copy_files_to_pasteboard_main_thread(&owned))
     }
@@ -1871,7 +1928,7 @@ pub fn copy_local_files_to_clipboard(
         use windows_sys::Win32::System::Ole::CF_HDROP;
 
         let hdrop_bytes = build_hdrop_payload(resolved_paths);
-        let _guard = ClipboardGuard::open_with_retry()?;
+        let _guard = ClipboardGuard::open_with_retry(parent_hwnd)?;
         unsafe {
             EmptyClipboard();
         }
@@ -1901,7 +1958,7 @@ pub fn copy_local_files_to_clipboard(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = (app, resolved_paths);
+        let _ = (app, resolved_paths, parent_hwnd);
         Err("file clipboard copy is only supported on macOS and Windows".to_string())
     }
 }
@@ -2503,6 +2560,35 @@ mod tests {
         let fallback = generate_file_thumbnail(&bad_webp, Some(160), None).unwrap();
         assert!(fallback.data_url.is_none());
         assert_eq!(fallback.fallback_reason.as_deref(), Some("icon_fallback"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_file_artifact_preserves_quoted_multiline_csv_fields() {
+        let dir = temp_test_dir("csv-multiline");
+        let csv = dir.join("multiline.csv");
+        std::fs::write(
+            &csv,
+            "id,note,value\r\n1,\"first line\r\nsecond line\",42\r\n2,\"line \"\"a\"\"\nline b\",99\n",
+        )
+        .unwrap();
+        match preview_file_artifact(&csv).unwrap() {
+            FilePreviewPayload::Table {
+                headers,
+                rows,
+                total_rows_estimate,
+                truncated,
+                ..
+            } => {
+                assert_eq!(headers, vec!["id", "note", "value"]);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(total_rows_estimate, Some(2));
+                assert_eq!(rows[0], vec!["1", "first line\nsecond line", "42"]);
+                assert_eq!(rows[1], vec!["2", "line \"a\"\nline b", "99"]);
+                assert!(!truncated);
+            }
+            other => panic!("expected Table payload, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
