@@ -13,14 +13,20 @@ use super::models::{
     OpenScienceDatasetHit, OpenScienceError, OpenScienceFileAsset, OpenScienceFilesRequest,
     OpenScienceFilesResponse, OpenScienceSource, MAX_RESPONSE_BODY_BYTES,
 };
+use super::{SourceSearchOutcome, MAX_BBOX_SCAN_PAGES};
 
 const USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
 const MAX_REDIRECT_HOPS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedRepoTarget {
-    Zenodo { record_id: String },
-    Figshare { article_id: String },
+    Zenodo {
+        record_id: String,
+    },
+    Figshare {
+        article_id: String,
+        version: Option<String>,
+    },
 }
 
 pub fn normalize_doi(raw: &str) -> String {
@@ -86,10 +92,13 @@ pub fn resolve_repo_target(
     }
 
     if let Some(rest) = normalized.strip_prefix("10.6084/m9.figshare.") {
-        let article_id = extract_figshare_doi_article_id(rest).ok_or_else(|| {
+        let (article_id, version) = extract_figshare_doi_target(rest).ok_or_else(|| {
             OpenScienceError::InvalidRequest(format!("invalid Figshare DOI: {raw}"))
         })?;
-        return Ok(ResolvedRepoTarget::Figshare { article_id });
+        return Ok(ResolvedRepoTarget::Figshare {
+            article_id,
+            version,
+        });
     }
 
     if let Ok(parsed) = Url::parse(raw) {
@@ -111,8 +120,11 @@ pub fn resolve_repo_target(
                     }
                 }
             } else if host_lc == "figshare.com" || host_lc.ends_with(".figshare.com") {
-                if let Some(article_id) = extract_figshare_url_article_id(&segments) {
-                    return Ok(ResolvedRepoTarget::Figshare { article_id });
+                if let Some((article_id, version)) = extract_figshare_url_target(&segments) {
+                    return Ok(ResolvedRepoTarget::Figshare {
+                        article_id,
+                        version,
+                    });
                 }
             }
         }
@@ -121,9 +133,10 @@ pub fn resolve_repo_target(
     if let Some(digits) = extract_exact_digits(raw) {
         return match source_hint {
             Some(OpenScienceSource::Zenodo) => Ok(ResolvedRepoTarget::Zenodo { record_id: digits }),
-            Some(OpenScienceSource::Figshare) => {
-                Ok(ResolvedRepoTarget::Figshare { article_id: digits })
-            }
+            Some(OpenScienceSource::Figshare) => Ok(ResolvedRepoTarget::Figshare {
+                article_id: digits,
+                version: None,
+            }),
             _ => Err(OpenScienceError::UnsupportedRepository(format!(
                 "numeric identifier '{raw}' requires source 'zenodo' or 'figshare'"
             ))),
@@ -135,19 +148,19 @@ pub fn resolve_repo_target(
     )))
 }
 
-fn extract_figshare_doi_article_id(rest: &str) -> Option<String> {
+fn extract_figshare_doi_target(rest: &str) -> Option<(String, Option<String>)> {
     let trimmed = rest.trim();
     if let Some((id_part, version_part)) = trimmed.split_once('.') {
         let article_id = extract_exact_digits(id_part)?;
         let version_digits = version_part.strip_prefix('v')?;
-        extract_exact_digits(version_digits)?;
-        Some(article_id)
+        let version = extract_exact_digits(version_digits)?;
+        Some((article_id, Some(version)))
     } else {
-        extract_exact_digits(trimmed)
+        Some((extract_exact_digits(trimmed)?, None))
     }
 }
 
-fn extract_figshare_url_article_id(segments: &[&str]) -> Option<String> {
+fn extract_figshare_url_target(segments: &[&str]) -> Option<(String, Option<String>)> {
     let pos = segments.iter().position(|s| *s == "articles")?;
     let tail = &segments[pos + 1..];
     if tail
@@ -158,27 +171,27 @@ fn extract_figshare_url_article_id(segments: &[&str]) -> Option<String> {
     }
     if pos > 0 && segments[pos - 1] == "v2" {
         return match tail {
-            [id] => extract_exact_digits(id),
+            [id] => Some((extract_exact_digits(id)?, None)),
             [id, "versions", ver] => {
-                extract_exact_digits(ver)?;
-                extract_exact_digits(id)
+                let version = extract_exact_digits(ver)?;
+                Some((extract_exact_digits(id)?, Some(version)))
             }
             _ => None,
         };
     }
     if let [id, "versions", ver] = tail {
-        extract_exact_digits(ver)?;
-        return extract_exact_digits(id);
+        let version = extract_exact_digits(ver)?;
+        return Some((extract_exact_digits(id)?, Some(version)));
     }
     match tail.len() {
         0 => None,
-        1 => extract_exact_digits(tail[0]),
+        1 => Some((extract_exact_digits(tail[0])?, None)),
         n => {
             let last = extract_exact_digits(tail[n - 1])?;
             if let Some(prev) = extract_exact_digits(tail[n - 2]) {
-                Some(prev)
+                Some((prev, Some(last)))
             } else {
-                Some(last)
+                Some((last, None))
             }
         }
     }
@@ -438,13 +451,22 @@ pub fn resolve_repository_files(
                 files,
             })
         }
-        ResolvedRepoTarget::Figshare { article_id } => {
+        ResolvedRepoTarget::Figshare {
+            article_id,
+            version,
+        } => {
             let base =
                 validate_api_base_url(&config.figshare_base_url, config.allow_loopback_base_urls)?;
-            let url = format!(
-                "{}/v2/articles/{article_id}",
-                base.as_str().trim_end_matches('/')
-            );
+            let url = match &version {
+                Some(ver) => format!(
+                    "{}/v2/articles/{article_id}/versions/{ver}",
+                    base.as_str().trim_end_matches('/')
+                ),
+                None => format!(
+                    "{}/v2/articles/{article_id}",
+                    base.as_str().trim_end_matches('/')
+                ),
+            };
             let response = client
                 .get(&url)
                 .header(reqwest::header::ACCEPT, "application/json")
@@ -490,53 +512,119 @@ fn build_zenodo_query(request: &NormalizedSearchRequest) -> String {
 pub(crate) fn search_zenodo_records(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
-) -> Result<(Vec<OpenScienceDatasetHit>, Option<u64>), OpenScienceError> {
+) -> Result<SourceSearchOutcome, OpenScienceError> {
     let base = validate_api_base_url(&config.zenodo_base_url, config.allow_loopback_base_urls)?;
-    let mut url = Url::parse(&format!(
-        "{}/api/records",
-        base.as_str().trim_end_matches('/')
-    ))
-    .map_err(|err| OpenScienceError::InvalidUrl(err.to_string()))?;
+    let base_trimmed = base.as_str().trim_end_matches('/');
     let composed_query = build_zenodo_query(request);
-    {
-        let mut pairs = url.query_pairs_mut();
-        if !composed_query.is_empty() {
-            pairs.append_pair("q", &composed_query);
-        }
-        pairs.append_pair("page", &request.page.to_string());
-        pairs.append_pair("size", &request.page_size.to_string());
-    }
-
     let client = build_http_client(config)?;
-    let response = client
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .map_err(|err| OpenScienceError::Http(format!("Zenodo search failed: {err}")))?;
-    let payload: ZenodoSearchResponse = read_bounded_json(response, "Zenodo")?;
-    let raw_count = payload.hits.hits.len();
+    let target_count = request.page_size as usize;
+    let max_pages = if request.bbox.is_some() {
+        MAX_BBOX_SCAN_PAGES
+    } else {
+        1
+    };
 
     let mut hits = Vec::new();
-    for item in payload.hits.hits {
-        let hit = map_zenodo_record(item);
-        if matches_filters(&hit, request) {
-            hits.push(hit);
+    let mut total_scanned: u64 = 0;
+    let mut upstream_total: Option<u64> = None;
+    let mut upstream_exhausted = false;
+
+    for page_offset in 0..max_pages {
+        let upstream_page = request.page.saturating_add(page_offset);
+        let mut url = Url::parse(&format!("{base_trimmed}/api/records"))
+            .map_err(|err| OpenScienceError::InvalidUrl(err.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if !composed_query.is_empty() {
+                pairs.append_pair("q", &composed_query);
+            }
+            pairs.append_pair("page", &upstream_page.to_string());
+            pairs.append_pair("size", &request.page_size.to_string());
+        }
+
+        let response = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .map_err(|err| OpenScienceError::Http(format!("Zenodo search failed: {err}")))?;
+        let payload: ZenodoSearchResponse = read_bounded_json(response, "Zenodo")?;
+        let raw_count = payload.hits.hits.len();
+        total_scanned = total_scanned.saturating_add(raw_count as u64);
+        if let Some(total) = payload.hits.total {
+            upstream_total = Some(total);
+        }
+
+        for item in payload.hits.hits {
+            let hit = map_zenodo_record(item);
+            if matches_filters(&hit, request) {
+                hits.push(hit);
+            }
+        }
+
+        let seen_up_to = (request.page.saturating_sub(1) as u64)
+            .saturating_mul(request.page_size as u64)
+            .saturating_add(total_scanned);
+        if raw_count < target_count || upstream_total.is_some_and(|t| t <= seen_up_to) {
+            upstream_exhausted = true;
+            break;
+        }
+        if hits.len() >= target_count {
+            break;
         }
     }
-    let total = if raw_count > 0 && hits.len() < raw_count {
-        Some(hits.len() as u64)
+
+    let matched_before_truncate = hits.len() as u64;
+    super::rank_hits(&mut hits, request);
+    hits.truncate(target_count);
+    let filtered_any = matched_before_truncate < total_scanned;
+
+    let (total_available, warning) = if upstream_exhausted && request.page == 1 {
+        if filtered_any {
+            (Some(matched_before_truncate), None)
+        } else {
+            (upstream_total.or(Some(matched_before_truncate)), None)
+        }
+    } else if request.bbox.is_some() {
+        let estimate = upstream_total
+            .map(|t| t.max(matched_before_truncate))
+            .or(Some(matched_before_truncate.max(1)));
+        let warn = Some(format!(
+            "source 'zenodo' bbox post-filter scanned {total_scanned} upstream records across up to {max_pages} pages; total is an estimate across unscanned pages"
+        ));
+        (estimate, warn)
     } else {
-        payload.hits.total
+        (upstream_total.or(Some(matched_before_truncate)), None)
     };
-    Ok((hits, total))
+
+    Ok(SourceSearchOutcome {
+        hits,
+        total_available,
+        warning,
+    })
 }
 
 pub(crate) fn search_figshare_articles(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
-) -> Result<(Vec<OpenScienceDatasetHit>, Option<u64>), OpenScienceError> {
+) -> Result<SourceSearchOutcome, OpenScienceError> {
     if request.query.is_empty() {
-        return Ok((Vec::new(), Some(0)));
+        return Ok(SourceSearchOutcome {
+            hits: Vec::new(),
+            total_available: None,
+            warning: Some(
+                "source 'figshare' skipped: text query is required for Figshare search".to_owned(),
+            ),
+        });
+    }
+    if request.bbox.is_some() || request.license.is_some() {
+        return Ok(SourceSearchOutcome {
+            hits: Vec::new(),
+            total_available: None,
+            warning: Some(
+                "source 'figshare' skipped: Figshare search does not expose bbox or license metadata"
+                    .to_owned(),
+            ),
+        });
     }
     let base = validate_api_base_url(&config.figshare_base_url, config.allow_loopback_base_urls)?;
     let url = format!("{}/v2/articles/search", base.as_str().trim_end_matches('/'));
@@ -563,7 +651,11 @@ pub(crate) fn search_figshare_articles(
         }
     }
     let count = hits.len() as u64;
-    Ok((hits, Some(count)))
+    Ok(SourceSearchOutcome {
+        hits,
+        total_available: Some(count),
+        warning: None,
+    })
 }
 
 fn matches_filters(hit: &OpenScienceDatasetHit, request: &NormalizedSearchRequest) -> bool {
@@ -1029,7 +1121,15 @@ mod tests {
         assert_eq!(
             resolve_repo_target(&fig_url, None).expect("figshare doi"),
             ResolvedRepoTarget::Figshare {
-                article_id: "112233".to_owned()
+                article_id: "112233".to_owned(),
+                version: Some("3".to_owned()),
+            }
+        );
+        assert_eq!(
+            resolve_repo_target("10.6084/m9.figshare.112233", None).expect("unversioned figshare"),
+            ResolvedRepoTarget::Figshare {
+                article_id: "112233".to_owned(),
+                version: None,
             }
         );
         assert_eq!(
@@ -1198,7 +1298,7 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("request captured");
-        assert!(req_line.starts_with("GET /v2/articles/778899 "));
+        assert!(req_line.starts_with("GET /v2/articles/778899/versions/1 "));
         assert_eq!(result.source, OpenScienceSource::Figshare);
         assert_eq!(result.resolved_repo, "figshare:778899");
         assert_eq!(result.files.len(), 1);
@@ -1294,7 +1394,7 @@ mod tests {
 
     #[test]
     fn figshare_url_variants_and_doi_edge_cases_resolve_cleanly() {
-        // Versioned Figshare landing URL extracts article_id, not version
+        // Versioned Figshare landing URL preserves both article_id and version
         let versioned = mk_url(
             "https",
             "figshare.com",
@@ -1303,7 +1403,8 @@ mod tests {
         assert_eq!(
             resolve_repo_target(&versioned, None).expect("versioned figshare"),
             ResolvedRepoTarget::Figshare {
-                article_id: "24681357".to_owned()
+                article_id: "24681357".to_owned(),
+                version: Some("2".to_owned()),
             }
         );
         let unversioned = mk_url(
@@ -1314,14 +1415,16 @@ mod tests {
         assert_eq!(
             resolve_repo_target(&unversioned, None).expect("unversioned figshare"),
             ResolvedRepoTarget::Figshare {
-                article_id: "24681357".to_owned()
+                article_id: "24681357".to_owned(),
+                version: None,
             }
         );
         let api_url = mk_url("https", "api.figshare.com", "/v2/articles/24681357");
         assert_eq!(
             resolve_repo_target(&api_url, None).expect("figshare api"),
             ResolvedRepoTarget::Figshare {
-                article_id: "24681357".to_owned()
+                article_id: "24681357".to_owned(),
+                version: None,
             }
         );
         let api_versioned = mk_url(
@@ -1332,7 +1435,8 @@ mod tests {
         assert_eq!(
             resolve_repo_target(&api_versioned, None).expect("figshare api versioned"),
             ResolvedRepoTarget::Figshare {
-                article_id: "24681357".to_owned()
+                article_id: "24681357".to_owned(),
+                version: Some("2".to_owned()),
             }
         );
         let api_invalid_version = mk_url(
@@ -1398,5 +1502,120 @@ mod tests {
         .expect("parse zenodo record");
         let hit = map_zenodo_record(payload);
         assert_eq!(hit.bbox, Some([14.9, 37.7, 15.1, 37.8]));
+    }
+
+    #[test]
+    fn figshare_file_resolver_preserves_requested_version_and_handles_unversioned() {
+        use crate::open_science::tests::{http_json_response, serve_sequence};
+
+        let good_url = mk_url("https", "ndownloader.figshare.com", "/files/246800");
+        let body = format!(
+            r#"{{"id": 24681357, "files": [{{"name": "dem_v2.tif", "download_url": "{good_url}", "size": 1024}}]}}"#
+        );
+        let resp = http_json_response(&body);
+        let (addr, handle) = serve_sequence(vec![resp.clone(), resp]);
+        let config = OpenScienceClientConfig {
+            figshare_base_url: format!("http://{addr}"),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let versioned = resolve_repository_files(
+            &OpenScienceFilesRequest {
+                doi_or_id: "10.6084/m9.figshare.24681357.v2".to_owned(),
+                source: None,
+            },
+            &config,
+        )
+        .expect("versioned figshare files");
+        assert_eq!(versioned.files.len(), 1);
+
+        let unversioned = resolve_repository_files(
+            &OpenScienceFilesRequest {
+                doi_or_id: "10.6084/m9.figshare.24681357".to_owned(),
+                source: None,
+            },
+            &config,
+        )
+        .expect("unversioned figshare files");
+        assert_eq!(unversioned.files.len(), 1);
+
+        let reqs = handle.join().expect("figshare server");
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("GET /v2/articles/24681357/versions/2 "));
+        assert!(reqs[1].starts_with("GET /v2/articles/24681357 "));
+    }
+
+    #[test]
+    fn zenodo_bbox_post_filter_scans_subsequent_pages_and_preserves_unscanned_total() {
+        use crate::open_science::models::OpenScienceSearchRequest;
+        use crate::open_science::tests::{http_json_response, serve_sequence};
+
+        let non_matching_page = r#"{
+            "hits": {
+                "total": 5,
+                "hits": [
+                    {
+                        "id": 900001,
+                        "doi": "10.5281/zenodo.900001",
+                        "metadata": {
+                            "title": "Antarctica Ice Velocity",
+                            "publication_date": "2024-01-10",
+                            "locations": [{"lat": -72.0, "lon": -55.0}]
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let matching_page = r#"{
+            "hits": {
+                "total": 5,
+                "hits": [
+                    {
+                        "id": 900002,
+                        "doi": "10.5281/zenodo.900002",
+                        "metadata": {
+                            "title": "California Subsidence",
+                            "publication_date": "2025-02-15",
+                            "locations": [{"lat": 36.2, "lon": -120.1}]
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let (addr, handle) = serve_sequence(vec![
+            http_json_response(non_matching_page),
+            http_json_response(matching_page),
+        ]);
+        let req = OpenScienceSearchRequest {
+            query: "subsidence".to_owned(),
+            bbox: Some([-122.0, 34.0, -118.0, 38.0]),
+            page: Some(1),
+            page_size: Some(1),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let config = OpenScienceClientConfig {
+            zenodo_base_url: format!("http://{addr}"),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let outcome = search_zenodo_records(&req, &config).expect("zenodo bbox scan");
+        let reqs = handle.join().expect("zenodo server");
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains("page=1"));
+        assert!(reqs[1].contains("page=2"));
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(
+            outcome.hits[0].doi.as_deref(),
+            Some("10.5281/zenodo.900002")
+        );
+        assert_eq!(outcome.total_available, Some(5));
+        assert!(outcome.warning.is_some());
     }
 }

@@ -19,11 +19,34 @@ pub use repo_files::{
 };
 pub use stac_index::{clear_stac_index_cache, search_stac_index};
 
+pub(crate) const MAX_FEDERATED_WINDOW: usize = models::MAX_PAGE_SIZE as usize;
+pub(crate) const MAX_BBOX_SCAN_PAGES: u32 = 3;
+
+pub(crate) struct SourceSearchOutcome {
+    pub hits: Vec<OpenScienceDatasetHit>,
+    pub total_available: Option<u64>,
+    pub warning: Option<String>,
+}
+
 pub fn search_open_science(
     request: &OpenScienceSearchRequest,
     config: &OpenScienceClientConfig,
 ) -> Result<OpenScienceSearchResponse, OpenScienceError> {
     let normalized = request.normalized()?;
+    let multi_source = normalized.sources.len() > 1;
+    let page_size = normalized.page_size as usize;
+    let offset = ((normalized.page.saturating_sub(1)) as usize).saturating_mul(page_size);
+    let requested_end = (normalized.page as usize).saturating_mul(page_size);
+    let federated_window = requested_end.min(MAX_FEDERATED_WINDOW);
+
+    let source_request = if multi_source {
+        let mut req = normalized.clone();
+        req.page = 1;
+        req.page_size = (federated_window as u32).clamp(1, models::MAX_PAGE_SIZE);
+        req
+    } else {
+        normalized.clone()
+    };
 
     let per_source_results: Vec<(
         OpenScienceSourceStatus,
@@ -32,7 +55,7 @@ pub fn search_open_science(
     )> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(normalized.sources.len());
         for &source in &normalized.sources {
-            let req_ref = &normalized;
+            let req_ref = &source_request;
             handles.push(scope.spawn(move || query_single_source(source, req_ref, config)));
         }
 
@@ -78,19 +101,37 @@ pub fn search_open_science(
         combined_hits.extend(hits);
     }
 
+    if multi_source && requested_end > MAX_FEDERATED_WINDOW {
+        warnings.push(format!(
+            "federated pagination is capped at the top {MAX_FEDERATED_WINDOW} ranked candidates per source"
+        ));
+    }
+
     let (mut deduped_hits, merged_duplicates) = deduplicate_hits(combined_hits);
     rank_hits(&mut deduped_hits, &normalized);
-    deduped_hits.truncate(normalized.page_size as usize);
+    let total_deduped = deduped_hits.len() as u64;
+
+    let paged_hits = if multi_source {
+        if offset < deduped_hits.len() {
+            let end = offset.saturating_add(page_size).min(deduped_hits.len());
+            deduped_hits.drain(offset..end).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        deduped_hits.truncate(page_size);
+        deduped_hits
+    };
 
     let adjusted_total = reported_total.saturating_sub(merged_duplicates as u64);
     let total = if adjusted_total == 0 {
-        deduped_hits.len() as u64
+        total_deduped
     } else {
-        adjusted_total.max(deduped_hits.len() as u64)
+        adjusted_total.max(total_deduped)
     };
 
     Ok(OpenScienceSearchResponse {
-        hits: deduped_hits,
+        hits: paged_hits,
         total,
         per_source_status,
         warnings,
@@ -113,20 +154,26 @@ fn query_single_source(
     Vec<OpenScienceDatasetHit>,
     Option<String>,
 ) {
-    if source == OpenScienceSource::Figshare && request.query.is_empty() {
+    if source == OpenScienceSource::Figshare
+        && (request.query.is_empty() || request.bbox.is_some() || request.license.is_some())
+    {
+        let reason = if request.query.is_empty() {
+            "source 'figshare' skipped: text query is required for Figshare search".to_owned()
+        } else {
+            "source 'figshare' skipped: Figshare search does not expose bbox or license metadata"
+                .to_owned()
+        };
         return (
             OpenScienceSourceStatus {
                 source,
                 ok: true,
                 hit_count: 0,
-                total_available: Some(0),
+                total_available: None,
                 elapsed_ms: 0,
-                error: None,
+                error: Some(reason.clone()),
             },
             Vec::new(),
-            Some(
-                "source 'figshare' skipped: text query is required for Figshare search".to_owned(),
-            ),
+            Some(reason),
         );
     }
     if source == OpenScienceSource::StacIndex
@@ -155,25 +202,31 @@ fn query_single_source(
 
     let started = Instant::now();
     let outcome = match source {
-        OpenScienceSource::DataCite => search_datacite(request, config),
+        OpenScienceSource::DataCite => datacite::search_datacite_outcome(request, config),
         OpenScienceSource::Zenodo => repo_files::search_zenodo_records(request, config),
         OpenScienceSource::Figshare => repo_files::search_figshare_articles(request, config),
-        OpenScienceSource::StacIndex => search_stac_index(request, config),
+        OpenScienceSource::StacIndex => {
+            search_stac_index(request, config).map(|(hits, total_available)| SourceSearchOutcome {
+                hits,
+                total_available,
+                warning: None,
+            })
+        }
     };
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
     match outcome {
-        Ok((hits, total_available)) => (
+        Ok(outcome) => (
             OpenScienceSourceStatus {
                 source,
                 ok: true,
-                hit_count: hits.len(),
-                total_available,
+                hit_count: outcome.hits.len(),
+                total_available: outcome.total_available,
                 elapsed_ms,
                 error: None,
             },
-            hits,
-            None,
+            outcome.hits,
+            outcome.warning,
         ),
         Err(err) => {
             let err_text = err.to_string();
@@ -217,7 +270,7 @@ fn deduplicate_hits(hits: Vec<OpenScienceDatasetHit>) -> (Vec<OpenScienceDataset
     (out, merged_duplicates)
 }
 
-fn rank_hits(hits: &mut [OpenScienceDatasetHit], request: &NormalizedSearchRequest) {
+pub(crate) fn rank_hits(hits: &mut [OpenScienceDatasetHit], request: &NormalizedSearchRequest) {
     let query_lc = request.query.to_ascii_lowercase();
     let tokens: Vec<String> = query_lc
         .split_whitespace()
@@ -338,11 +391,59 @@ fn merge_hit(target: &mut OpenScienceDatasetHit, incoming: OpenScienceDatasetHit
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
+pub(crate) mod tests {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::network_proxy::loopback::serve_once;
+
+    pub(crate) fn serve_sequence(responses: Vec<String>) -> (SocketAddr, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback fixture");
+        let address = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let handle = thread::spawn(move || {
+            let mut captured = Vec::with_capacity(responses.len());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for response in responses {
+                loop {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).expect("blocking stream");
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(2)))
+                                .expect("read timeout");
+                            let mut input = [0u8; 4096];
+                            let size = stream.read(&mut input).unwrap_or(0);
+                            let _ = stream.write_all(response.as_bytes());
+                            let request = String::from_utf8_lossy(&input[..size]).into_owned();
+                            captured.push(request.lines().next().unwrap_or_default().to_owned());
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() > deadline {
+                                return captured;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return captured,
+                    }
+                }
+            }
+            captured
+        });
+        (address, handle)
+    }
+
+    pub(crate) fn http_json_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
 
     #[test]
     fn federated_search_handles_partial_failure_and_deduplicates_dois() {
@@ -369,14 +470,7 @@ mod tests {
             ],
             "meta": {"total": 1}
         }"#;
-        let datacite_resp = Box::leak(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                datacite_body.len(),
-                datacite_body
-            )
-            .into_boxed_str(),
-        );
+        let datacite_resp = Box::leak(http_json_response(datacite_body).into_boxed_str());
         let (dc_addr, dc_handle) = serve_once(datacite_resp);
 
         let good_file_url = format!(
@@ -410,14 +504,7 @@ mod tests {
             }}
         }}"#
         );
-        let zenodo_resp = Box::leak(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                zenodo_body.len(),
-                zenodo_body
-            )
-            .into_boxed_str(),
-        );
+        let zenodo_resp = Box::leak(http_json_response(&zenodo_body).into_boxed_str());
         let (zn_addr, zn_handle) = serve_once(zenodo_resp);
 
         let stac_err_resp: &'static str =
@@ -503,14 +590,7 @@ mod tests {
             ],
             "meta": {"total": 2}
         }"#;
-        let datacite_resp = Box::leak(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                datacite_body.len(),
-                datacite_body
-            )
-            .into_boxed_str(),
-        );
+        let datacite_resp = Box::leak(http_json_response(datacite_body).into_boxed_str());
         let (dc_addr, dc_handle) = serve_once(datacite_resp);
 
         let config = OpenScienceClientConfig {
@@ -545,7 +625,159 @@ mod tests {
         assert_eq!(filter_resp.total, 0);
         assert_eq!(filter_resp.per_source_status.len(), 1);
         assert!(filter_resp.per_source_status[0].ok);
+        assert_eq!(filter_resp.per_source_status[0].total_available, None);
         assert_eq!(filter_resp.warnings.len(), 1);
         assert!(filter_resp.warnings[0].contains("figshare"));
+    }
+
+    #[test]
+    fn federated_pagination_with_two_sources_does_not_skip_hits() {
+        let datacite_body = r#"{
+            "data": [
+                {
+                    "id": "10.1594/pangaea.700001",
+                    "attributes": {
+                        "doi": "10.1594/pangaea.700001",
+                        "titles": [{"title": "InSAR Subsidence"}],
+                        "publicationYear": 2025,
+                        "geoLocations": [
+                            {
+                                "geoLocationPoint": {
+                                    "pointLongitude": -120.0,
+                                    "pointLatitude": 36.0
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "meta": {"total": 1}
+        }"#;
+        let zenodo_body = r#"{
+            "hits": {
+                "total": 1,
+                "hits": [
+                    {
+                        "id": 800002,
+                        "doi": "10.5281/zenodo.800002",
+                        "metadata": {
+                            "title": "Regional Subsidence Model",
+                            "publication_date": "2024-06-01"
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let dc_resp = http_json_response(datacite_body);
+        let zn_resp = http_json_response(zenodo_body);
+        let (dc_addr, dc_handle) = serve_sequence(vec![dc_resp.clone(), dc_resp]);
+        let (zn_addr, zn_handle) = serve_sequence(vec![zn_resp.clone(), zn_resp]);
+
+        let config = OpenScienceClientConfig {
+            datacite_base_url: format!("http://{dc_addr}"),
+            zenodo_base_url: format!("http://{zn_addr}"),
+            per_source_timeout: Duration::from_secs(5),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let page1 = search_open_science(
+            &OpenScienceSearchRequest {
+                query: "insar subsidence".to_owned(),
+                sources: Some(vec![OpenScienceSource::DataCite, OpenScienceSource::Zenodo]),
+                page: Some(1),
+                page_size: Some(1),
+                ..Default::default()
+            },
+            &config,
+        )
+        .expect("page 1");
+        assert_eq!(page1.total, 2);
+        assert_eq!(page1.hits.len(), 1);
+        assert_eq!(page1.hits[0].title, "InSAR Subsidence");
+
+        let page2 = search_open_science(
+            &OpenScienceSearchRequest {
+                query: "insar subsidence".to_owned(),
+                sources: Some(vec![OpenScienceSource::DataCite, OpenScienceSource::Zenodo]),
+                page: Some(2),
+                page_size: Some(1),
+                ..Default::default()
+            },
+            &config,
+        )
+        .expect("page 2");
+        assert_eq!(page2.total, 2);
+        assert_eq!(page2.hits.len(), 1);
+        assert_eq!(page2.hits[0].title, "Regional Subsidence Model");
+
+        let dc_reqs = dc_handle.join().expect("datacite server");
+        let zn_reqs = zn_handle.join().expect("zenodo server");
+        assert_eq!(dc_reqs.len(), 2);
+        assert_eq!(zn_reqs.len(), 2);
+        assert!(dc_reqs[1].contains("page%5Bnumber%5D=1"));
+        assert!(dc_reqs[1].contains("page%5Bsize%5D=2"));
+        assert!(zn_reqs[1].contains("page=1"));
+        assert!(zn_reqs[1].contains("size=2"));
+    }
+
+    #[test]
+    fn figshare_search_with_bbox_or_license_skips_with_explicit_warning() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let unused_addr = listener.local_addr().expect("probe addr");
+        drop(listener);
+
+        let config = OpenScienceClientConfig {
+            figshare_base_url: format!("http://{unused_addr}"),
+            per_source_timeout: Duration::from_secs(2),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let bbox_resp = search_open_science(
+            &OpenScienceSearchRequest {
+                query: "insar".to_owned(),
+                sources: Some(vec![OpenScienceSource::Figshare]),
+                bbox: Some([-122.0, 34.0, -118.0, 38.0]),
+                ..Default::default()
+            },
+            &config,
+        )
+        .expect("figshare bbox skip");
+        assert!(bbox_resp.hits.is_empty());
+        assert_eq!(bbox_resp.per_source_status.len(), 1);
+        assert!(bbox_resp.per_source_status[0].ok);
+        assert_eq!(bbox_resp.per_source_status[0].total_available, None);
+        assert!(bbox_resp.per_source_status[0]
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("bbox") && msg.contains("license")));
+        assert_eq!(bbox_resp.warnings.len(), 1);
+        assert!(bbox_resp.warnings[0].contains("figshare"));
+        assert!(bbox_resp.warnings[0].contains("bbox"));
+
+        let license_resp = search_open_science(
+            &OpenScienceSearchRequest {
+                query: "insar".to_owned(),
+                sources: Some(vec![OpenScienceSource::Figshare]),
+                license: Some("cc-by-4.0".to_owned()),
+                ..Default::default()
+            },
+            &config,
+        )
+        .expect("figshare license skip");
+        assert!(license_resp.hits.is_empty());
+        assert_eq!(license_resp.per_source_status.len(), 1);
+        assert!(license_resp.per_source_status[0].ok);
+        assert_eq!(license_resp.per_source_status[0].total_available, None);
+        assert!(license_resp.per_source_status[0]
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("license")));
+        assert_eq!(license_resp.warnings.len(), 1);
+        assert!(license_resp.warnings[0].contains("figshare"));
     }
 }

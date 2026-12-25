@@ -70,6 +70,8 @@ pub fn search_stac_index(
         .map(map_stac_catalog)
         .collect();
 
+    super::rank_hits(&mut matched_hits, request);
+
     let total_matched = matched_hits.len() as u64;
     let start =
         ((request.page.saturating_sub(1)) as usize).saturating_mul(request.page_size as usize);

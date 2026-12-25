@@ -10,54 +10,112 @@ use super::repo_files::{
     build_http_client, normalize_doi, read_bounded_json, route_doi_to_source, strip_html_tags,
     validate_api_base_url, validate_public_https_url,
 };
+use super::{SourceSearchOutcome, MAX_BBOX_SCAN_PAGES};
 
 pub fn search_datacite(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
 ) -> Result<(Vec<OpenScienceDatasetHit>, Option<u64>), OpenScienceError> {
+    let outcome = search_datacite_outcome(request, config)?;
+    Ok((outcome.hits, outcome.total_available))
+}
+
+pub(crate) fn search_datacite_outcome(
+    request: &NormalizedSearchRequest,
+    config: &OpenScienceClientConfig,
+) -> Result<SourceSearchOutcome, OpenScienceError> {
     let base = validate_api_base_url(&config.datacite_base_url, config.allow_loopback_base_urls)?;
-    let mut url = Url::parse(&format!("{}/dois", base.as_str().trim_end_matches('/')))
-        .map_err(|err| OpenScienceError::InvalidUrl(err.to_string()))?;
-
+    let base_trimmed = base.as_str().trim_end_matches('/');
     let composed_query = build_datacite_query(request);
-    {
-        let mut pairs = url.query_pairs_mut();
-        if !composed_query.is_empty() {
-            pairs.append_pair("query", &composed_query);
-        }
-        pairs.append_pair("page[number]", &request.page.to_string());
-        pairs.append_pair("page[size]", &request.page_size.to_string());
-    }
-
     let client = build_http_client(config)?;
-    let response = client
-        .get(url)
-        .header(
-            reqwest::header::ACCEPT,
-            "application/vnd.api+json, application/json",
-        )
-        .send()
-        .map_err(|err| OpenScienceError::Http(format!("DataCite request failed: {err}")))?;
-
-    let payload: DataCiteResponse = read_bounded_json(response, "DataCite")?;
-    let raw_count = payload.data.len();
-    let upstream_total = payload.meta.and_then(|meta| meta.total);
-
-    let mut hits = Vec::with_capacity(raw_count);
-    for item in payload.data {
-        let hit = map_datacite_item(item);
-        if matches_request_filters(&hit, request) {
-            hits.push(hit);
-        }
-    }
-
-    let total = if raw_count > 0 && hits.len() < raw_count {
-        Some(hits.len() as u64)
+    let target_count = request.page_size as usize;
+    let max_pages = if request.bbox.is_some() {
+        MAX_BBOX_SCAN_PAGES
     } else {
-        upstream_total
+        1
     };
 
-    Ok((hits, total))
+    let mut hits = Vec::new();
+    let mut total_scanned: u64 = 0;
+    let mut upstream_total: Option<u64> = None;
+    let mut upstream_exhausted = false;
+
+    for page_offset in 0..max_pages {
+        let upstream_page = request.page.saturating_add(page_offset);
+        let mut url = Url::parse(&format!("{base_trimmed}/dois"))
+            .map_err(|err| OpenScienceError::InvalidUrl(err.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if !composed_query.is_empty() {
+                pairs.append_pair("query", &composed_query);
+            }
+            pairs.append_pair("page[number]", &upstream_page.to_string());
+            pairs.append_pair("page[size]", &request.page_size.to_string());
+        }
+
+        let response = client
+            .get(url)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/vnd.api+json, application/json",
+            )
+            .send()
+            .map_err(|err| OpenScienceError::Http(format!("DataCite request failed: {err}")))?;
+
+        let payload: DataCiteResponse = read_bounded_json(response, "DataCite")?;
+        let raw_count = payload.data.len();
+        total_scanned = total_scanned.saturating_add(raw_count as u64);
+        if let Some(total) = payload.meta.and_then(|meta| meta.total) {
+            upstream_total = Some(total);
+        }
+
+        for item in payload.data {
+            let hit = map_datacite_item(item);
+            if matches_request_filters(&hit, request) {
+                hits.push(hit);
+            }
+        }
+
+        let seen_up_to = (request.page.saturating_sub(1) as u64)
+            .saturating_mul(request.page_size as u64)
+            .saturating_add(total_scanned);
+        if raw_count < target_count || upstream_total.is_some_and(|t| t <= seen_up_to) {
+            upstream_exhausted = true;
+            break;
+        }
+        if hits.len() >= target_count {
+            break;
+        }
+    }
+
+    let matched_before_truncate = hits.len() as u64;
+    super::rank_hits(&mut hits, request);
+    hits.truncate(target_count);
+    let filtered_any = matched_before_truncate < total_scanned;
+
+    let (total_available, warning) = if upstream_exhausted && request.page == 1 {
+        if filtered_any {
+            (Some(matched_before_truncate), None)
+        } else {
+            (upstream_total.or(Some(matched_before_truncate)), None)
+        }
+    } else if request.bbox.is_some() {
+        let estimate = upstream_total
+            .map(|t| t.max(matched_before_truncate))
+            .or(Some(matched_before_truncate.max(1)));
+        let warn = Some(format!(
+            "source 'datacite' bbox post-filter scanned {total_scanned} upstream records across up to {max_pages} pages; total is an estimate across unscanned pages"
+        ));
+        (estimate, warn)
+    } else {
+        (upstream_total.or(Some(matched_before_truncate)), None)
+    };
+
+    Ok(SourceSearchOutcome {
+        hits,
+        total_available,
+        warning,
+    })
 }
 
 fn build_datacite_query(request: &NormalizedSearchRequest) -> String {
@@ -732,5 +790,111 @@ mod tests {
         assert_eq!(hit.doi.as_deref(), Some("10.5281/zenodo.123456"));
         assert_eq!(hit.landing_url.as_deref(), Some(expected_landing.as_str()));
         assert_eq!(hit.bbox, Some([170.0, -48.0, -175.0, -34.0]));
+    }
+
+    #[test]
+    fn datacite_bbox_post_filter_scans_subsequent_pages_and_preserves_unscanned_total() {
+        use crate::open_science::tests::{http_json_response, serve_sequence};
+
+        let non_matching_page = r#"{
+            "data": [
+                {
+                    "id": "10.5281/zenodo.999001",
+                    "attributes": {
+                        "doi": "10.5281/zenodo.999001",
+                        "titles": [{"title": "Antarctica Ice Sheet"}],
+                        "publicationYear": 2024,
+                        "geoLocations": [
+                            {
+                                "geoLocationBox": {
+                                    "westBoundLongitude": -60.0,
+                                    "southBoundLatitude": -75.0,
+                                    "eastBoundLongitude": -50.0,
+                                    "northBoundLatitude": -70.0
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "meta": {"total": 5}
+        }"#;
+        let matching_page = r#"{
+            "data": [
+                {
+                    "id": "10.5281/zenodo.424243",
+                    "attributes": {
+                        "doi": "10.5281/zenodo.424243",
+                        "titles": [{"title": "California Central Valley Subsidence"}],
+                        "publicationYear": 2025,
+                        "geoLocations": [
+                            {
+                                "geoLocationBox": {
+                                    "westBoundLongitude": -121.0,
+                                    "southBoundLatitude": 35.5,
+                                    "eastBoundLongitude": -119.0,
+                                    "northBoundLatitude": 37.0
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "meta": {"total": 5}
+        }"#;
+
+        // Case 1: Page 1 does not intersect bbox, page 2 does -> page 1 query finds page 2 hit.
+        let (addr1, handle1) = serve_sequence(vec![
+            http_json_response(non_matching_page),
+            http_json_response(matching_page),
+        ]);
+        let req = OpenScienceSearchRequest {
+            query: "subsidence".to_owned(),
+            bbox: Some([-122.0, 34.0, -118.0, 38.0]),
+            page: Some(1),
+            page_size: Some(1),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+        let config1 = OpenScienceClientConfig {
+            datacite_base_url: format!("http://{addr1}"),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let outcome1 = search_datacite_outcome(&req, &config1).expect("scan page 2");
+        let reqs1 = handle1.join().expect("server 1");
+        assert_eq!(reqs1.len(), 2);
+        assert!(reqs1[0].contains("page%5Bnumber%5D=1"));
+        assert!(reqs1[1].contains("page%5Bnumber%5D=2"));
+        assert_eq!(outcome1.hits.len(), 1);
+        assert_eq!(
+            outcome1.hits[0].doi.as_deref(),
+            Some("10.5281/zenodo.424243")
+        );
+        assert_eq!(outcome1.total_available, Some(5));
+        assert!(outcome1.warning.is_some());
+
+        // Case 2: All 3 scanned pages miss bbox while unscanned pages remain -> never falsely total=0.
+        let (addr2, handle2) = serve_sequence(vec![
+            http_json_response(non_matching_page),
+            http_json_response(non_matching_page),
+            http_json_response(non_matching_page),
+        ]);
+        let config2 = OpenScienceClientConfig {
+            datacite_base_url: format!("http://{addr2}"),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let outcome2 = search_datacite_outcome(&req, &config2).expect("scan 3 pages");
+        let reqs2 = handle2.join().expect("server 2");
+        assert_eq!(reqs2.len(), 3);
+        assert!(outcome2.hits.is_empty());
+        assert_eq!(outcome2.total_available, Some(5));
+        assert!(outcome2.warning.is_some());
     }
 }
