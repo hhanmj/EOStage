@@ -1784,14 +1784,19 @@ fn parse_windows_registry_proxy_for_url_inner(
     } else {
         return None;
     };
-    if let Some(addr) = map.get(want_key) {
+    if let Some(addr) = map.get(want_key).or_else(|| map.get("socks")) {
         let lower = addr.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            return Some(addr.clone());
+        let is_socks = !map.contains_key(want_key);
+        if lower.contains("://") {
+            return (lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5"))
+            .then(|| addr.clone());
         }
-        if !lower.contains("://") {
-            return Some(format!("http://{addr}"));
-        }
+        return Some(format!(
+            "{}://{addr}",
+            if is_socks { "socks5h" } else { "http" }
+        ));
     }
     None
 }
@@ -8620,14 +8625,12 @@ pub(crate) fn execute_ssrf_guarded_gee_post_form(
             .send()
             .map_err(|e| format!("{context_tag}_REQUEST_FAILED ({safe_url}): {e}"));
     }
-    execute_ssrf_guarded_post_form(
-        app_data_dir,
-        &safe_url,
-        form,
-        Some(is_allowed_gee_oauth_host),
-        timeout_secs,
-        context_tag,
-    )
+    let client = crate::gee_cloud_suite::build_gee_http_client(app_data_dir, timeout_secs)?;
+    client
+        .post(&safe_url)
+        .form(form)
+        .send()
+        .map_err(|e| format!("{context_tag}_REQUEST_FAILED ({safe_url}): {e}"))
 }
 
 pub(crate) fn execute_ssrf_guarded_gee_post_json(
@@ -8679,16 +8682,13 @@ pub(crate) fn execute_ssrf_guarded_gee_post_json(
             .send()
             .map_err(|e| format!("{context_tag}_REQUEST_FAILED ({safe_url}): {e}"));
     }
-    execute_ssrf_guarded_post_json(
-        app_data_dir,
-        &safe_url,
-        body,
-        bearer_token,
-        Some(is_allowed_gee_api_host),
-        false,
-        timeout_secs,
-        context_tag,
-    )
+    let client = crate::gee_cloud_suite::build_gee_http_client(app_data_dir, timeout_secs)?;
+    let mut rb = client.post(&safe_url).json(body);
+    if let Some(tok) = bearer_token {
+        rb = rb.bearer_auth(tok);
+    }
+    rb.send()
+        .map_err(|e| format!("{context_tag}_REQUEST_FAILED ({safe_url}): {e}"))
 }
 
 fn gee_fetch_band_names_for_expr(

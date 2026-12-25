@@ -394,13 +394,14 @@ fn runtime_tool_boundaries_are_declared_and_consistent() {
         "insar_run_local_dinsar",
         "insar_run_local_sbas_and_mintpy",
         "insar_push_result_to_map",
+        "geo_compute",
     ] {
         assert!(
             runtime_ids.contains(expected),
             "{expected} must declare boundaries"
         );
     }
-    assert_eq!(runtime_ids.len(), 34);
+    assert_eq!(runtime_ids.len(), 35);
     for tool in &catalog.runtime_tools {
         assert!(
             !tool.capability_boundaries.not_supported.is_empty(),

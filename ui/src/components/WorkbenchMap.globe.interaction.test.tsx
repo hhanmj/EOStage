@@ -131,8 +131,8 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal(toggle.nextElementSibling, view.getByTestId("map-tool-btn-layers"));
   const toolbarIds = () => [...toolbar.querySelectorAll("button")].map((button) => button.getAttribute("data-testid"));
   const toolbarIds2d = toolbarIds();
-  assert.equal(toolbarIds2d.length, 8);
-  assert.ok(toolbarIds2d.includes("map-tool-btn-edit-vertices"));
+  assert.equal(toolbarIds2d.length, 7);
+  assert.equal(toolbarIds2d.includes("map-tool-btn-edit-vertices"), false);
   assert.equal(view.queryByTestId("globe-camera-dock"), null);
   assert.equal(toggle.tagName, "BUTTON");
   assert.ok(toggle.className.includes("w-8"));
@@ -1967,10 +1967,12 @@ test("MapToolbar vertex-edit toggle hides static globe-aoi layers while editing 
     />,
   );
   await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
-  const editBtn = view.getByTestId("map-tool-btn-edit-vertices");
+  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null);
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  const editBtn = await view.findByTestId("gis-layer-aoi-edit-vertices-btn");
   fireEvent.click(editBtn);
-  assert.equal(editBtn.getAttribute("aria-pressed"), "true");
   await waitFor(() => {
+    assert.ok(view.getByTestId("aoi-vertex-edit-bar"));
     assert.equal(globe.state.layouts["globe-aoi-fill:visibility"], "none");
     assert.equal(globe.state.layouts["globe-aoi-fill-outline:visibility"], "none");
   });
@@ -2436,7 +2438,10 @@ test("MultiPolygon AOI disables vertex-edit toggle and stays visibly rendered", 
     />,
   );
   await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "MultiPolygon AOI layer must mount"));
-  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null, "MultiPolygon AOI must disable vertex-edit toggle");
+  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null, "MultiPolygon AOI must not show edit-vertices in toolbar");
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  await waitFor(() => assert.ok(view.getByTestId("map-layers-popover")));
+  assert.equal(view.queryByTestId("gis-layer-aoi-edit-vertices-btn"), null, "MultiPolygon AOI must disable vertex-edit toggle in Layer Panel");
   assert.equal(globe.layers.get("globe-aoi-fill")?.layout?.visibility, "visible", "MultiPolygon AOI fill must stay visible");
   assert.equal(globe.layers.get("globe-aoi-fill-outline")?.layout?.visibility, "visible", "MultiPolygon AOI outline must stay visible");
 });
@@ -2505,9 +2510,11 @@ test("vertex drag in edit mode updates AOI geometry without yanking camera, whil
   await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
   await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
 
-  // Enter vertex-edit mode
-  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  // Enter vertex-edit mode via Layer Panel AOI row
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
   await waitFor(() => {
+    assert.ok(view.getByTestId("aoi-vertex-edit-bar"));
     const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
     assert.ok(features.some((f: any) => f.properties?.kind === "vertex"), "vertex handles must render");
   });
@@ -2538,8 +2545,9 @@ test("vertex drag in edit mode updates AOI geometry without yanking camera, whil
   assert.equal(globe.state.fits.length, fitsBeforeDrag, "vertex drag must not call fitBounds");
   assert.equal(globe.state.flies.length, fliesBeforeDrag, "vertex drag must not call flyTo");
 
-  // Exit edit mode and trigger an external fitBbox update (e.g., admin region or KML import)
-  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  // Exit edit mode via the floating Finish button and trigger an external fitBbox update
+  fireEvent.click(view.getByTestId("aoi-vertex-edit-done-btn"));
+  assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null);
   fireEvent.click(view.getByTestId("btn-external-aoi-change"));
 
   await waitFor(() => assert.ok(globe.state.fits.length > fitsBeforeDrag, "external fitBbox must focus camera"));
@@ -2549,6 +2557,174 @@ test("vertex drag in edit mode updates AOI geometry without yanking camera, whil
     typeof lastFit.options?.padding === "object" && lastFit.options.padding.left >= 76,
     "focus fitBounds must include left padding clearing the floating toolbar",
   );
+});
+
+test("cancelling vertex edit via Escape or Cancel without dragging preserves AOI metadata and skips onPolygonDraw", async () => {
+  const globe = fakeRuntime();
+  let polygonDrawCalls = 0;
+  const adminPoly = {
+    type: "Polygon",
+    coordinates: [[[101.82, 23.09], [102.62, 23.09], [102.62, 23.43], [101.82, 23.43], [101.82, 23.09]]],
+  };
+  const adminBbox = { west: 101.82, south: 23.09, east: 102.62, north: 23.43, crs: "EPSG:4326" };
+
+  const view = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={adminBbox}
+        aoiBbox={adminBbox}
+        aoiGeometry={adminPoly}
+        scenes={[]}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="polygon"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {
+          polygonDrawCalls += 1;
+        }}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
+
+  // Enter edit mode and press Escape untouched
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+  await waitFor(() => assert.ok(view.getByTestId("aoi-vertex-edit-bar")));
+  fireEvent.keyDown(window, { key: "Escape" });
+  await waitFor(() => assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null));
+  assert.equal(polygonDrawCalls, 0, "untouched Escape must not invoke onPolygonDraw");
+
+  // Re-enter edit mode and click Cancel untouched
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+  await waitFor(() => assert.ok(view.getByTestId("aoi-vertex-edit-bar")));
+  fireEvent.click(view.getByTestId("aoi-vertex-edit-cancel-btn"));
+  await waitFor(() => assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null));
+  assert.equal(polygonDrawCalls, 0, "untouched Cancel must not invoke onPolygonDraw");
+});
+
+test("cancelling a dirty vertex edit on Feature or FeatureCollection restores the original non-rectangular ring", async () => {
+  const originalRing: [number, number][] = [
+    [110.0, 30.0],
+    [112.0, 30.2],
+    [111.5, 31.6],
+    [110.3, 31.1],
+    [110.0, 30.0],
+  ];
+  const polyBbox: Bbox = { west: 110.0, south: 30.0, east: 112.0, north: 31.6, crs: "EPSG:4326" };
+  const cases: Array<{ name: string; cancelVia: "escape" | "button"; wrap: (ring: [number, number][]) => Json }> = [
+    {
+      name: "Feature",
+      cancelVia: "escape",
+      wrap: (ring) => ({
+        type: "Feature",
+        properties: {},
+        geometry: { type: "Polygon", coordinates: [ring] },
+      }),
+    },
+    {
+      name: "FeatureCollection",
+      cancelVia: "button",
+      wrap: (ring) => ({
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: {},
+            geometry: { type: "Polygon", coordinates: [ring] },
+          },
+        ],
+      }),
+    },
+  ];
+
+  for (const tc of cases) {
+    const globe = fakeRuntime();
+    const polygonDraws: [number, number][][] = [];
+    function WrappedEditHarness() {
+      const [currentGeom, setCurrentGeom] = useState<Json>(tc.wrap(originalRing));
+      return (
+        <div style={{ width: 900, height: 600 }}>
+          <WorkbenchMap
+            mapWorkspaceId="manual"
+            bbox={polyBbox}
+            aoiBbox={polyBbox}
+            aoiGeometry={currentGeom}
+            scenes={[]}
+            layerKey="cartoLight"
+            tiandituToken=""
+            drawMode="polygon"
+            drawActive={false}
+            onLayerChange={() => {}}
+            onDrawModeChange={() => {}}
+            onDrawActiveChange={() => {}}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={(ring) => {
+              polygonDraws.push(ring);
+              setCurrentGeom(tc.wrap(ring));
+            }}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globe.runtime}
+            globeImageLoader={fakeImageLoader}
+          />
+        </div>
+      );
+    }
+
+    const view = render(<WrappedEditHarness />);
+    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), `${tc.name}: AOI layer must mount`));
+
+    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+    fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("aoi-vertex-edit-bar"), `${tc.name}: edit bar must open`);
+      const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
+      assert.ok(features.some((f: any) => f.properties?.kind === "vertex"), `${tc.name}: vertex handles must render`);
+    });
+
+    globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+      if (opts?.layers?.includes("aoi-vertices")) {
+        return [{ properties: { kind: "vertex", index: 1 } }];
+      }
+      return [];
+    };
+
+    act(() => {
+      globe.emit("mousedown", { point: { x: 112.0, y: 30.2 }, preventDefault() {} });
+      globe.emit("mousemove", { point: { x: 113.0, y: 29.5 } });
+      globe.emit("mouseup", { point: { x: 113.0, y: 29.5 } });
+    });
+
+    await waitFor(() => assert.equal(polygonDraws.length, 1, `${tc.name}: drag must emit modified ring`));
+
+    if (tc.cancelVia === "escape") {
+      fireEvent.keyDown(window, { key: "Escape" });
+    } else {
+      fireEvent.click(view.getByTestId("aoi-vertex-edit-cancel-btn"));
+    }
+
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null, `${tc.name}: edit bar must close`);
+      assert.equal(polygonDraws.length, 2, `${tc.name}: cancel must restore original ring`);
+    });
+    assert.deepEqual(
+      polygonDraws[1],
+      originalRing,
+      `${tc.name}: cancel must restore original non-rectangular ring, not its bounding box`,
+    );
+    view.unmount();
+  }
 });
 
 test("double-clicking a stacked scene footprint focuses camera and closes activeStackScenes popover", async () => {

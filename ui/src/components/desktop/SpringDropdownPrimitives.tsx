@@ -863,7 +863,7 @@ export function SpringSlotTriggerValue({
       ref={wrapRef}
       data-testid="titlebar-workspace-slot"
       className={cn(
-        "relative inline-flex h-[18px] items-center align-middle",
+        "relative inline-flex h-[18px] min-w-0 max-w-full items-center align-middle",
         outgoingGhost && "overflow-hidden"
       )}
     >
@@ -871,18 +871,18 @@ export function SpringSlotTriggerValue({
         <span
           ref={outgoingRef}
           aria-hidden="true"
-          className="pointer-events-none absolute left-0 top-0 inline-flex h-full items-center gap-1.5 whitespace-nowrap will-change-transform"
+          className="pointer-events-none absolute left-0 top-0 inline-flex h-full max-w-full items-center gap-1.5 whitespace-nowrap will-change-transform"
         >
           <OutgoingIcon className="h-3.5 w-3.5 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" />
-          <span>{outgoingGhost.label}</span>
+          <span className="truncate">{outgoingGhost.label}</span>
         </span>
       )}
       <span
         ref={incomingRef}
-        className="inline-flex h-full shrink-0 items-center gap-1.5 whitespace-nowrap will-change-transform"
+        className="inline-flex h-full min-w-0 max-w-full items-center gap-1.5 whitespace-nowrap will-change-transform"
       >
         <Icon className="h-3.5 w-3.5 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" />
-        <span>{label}</span>
+        <span className="min-w-0 truncate">{label}</span>
       </span>
     </span>
   );

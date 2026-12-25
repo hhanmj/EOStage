@@ -53,12 +53,12 @@ test.afterEach(() => {
 
 test("English switches representative titlebar, rail, and settings labels immediately", async () => {
   const view = renderShell();
-  assert.ok(view.getByText("对话"));
+  assert.ok(view.getByTestId("titlebar-command-search-bar").textContent?.includes("搜索工作区"));
   assert.ok(view.getByRole("button", { name: "地图工作台" }));
   assert.ok(view.getByRole("dialog", { name: "偏好设置" }));
 
   fireEvent.click(view.getByRole("button", { name: "English" }));
-  assert.ok(view.getByText("Chat"));
+  assert.ok(view.getByTestId("titlebar-command-search-bar").textContent?.includes("Search workspaces"));
   assert.ok(view.getByRole("button", { name: "Map workbench" }));
   assert.ok(view.getByRole("dialog", { name: "Preferences" }));
   assert.ok(view.getByRole("button", { name: "Preferences" }));
@@ -94,7 +94,7 @@ test("English settings route displays Preferences cleanly without Settings or cl
 test("Japanese switches representative titlebar, rail, and settings labels immediately", () => {
   const view = renderShell();
   fireEvent.click(view.getByRole("button", { name: "日本語" }));
-  assert.ok(view.getByText("チャット"));
+  assert.ok(view.getByTestId("titlebar-command-search-bar").textContent?.includes("ワークスペース"));
   assert.ok(view.getByRole("button", { name: "マップワークベンチ" }));
   assert.ok(view.getByRole("dialog", { name: "環境設定" }));
   assert.ok(view.getByRole("button", { name: "データサービスアカウント" }));

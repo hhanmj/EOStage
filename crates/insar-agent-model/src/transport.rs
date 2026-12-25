@@ -1493,7 +1493,19 @@ fn sanitize_gemini_schema(value: &Value) -> Value {
                 if k == "$schema" || k == "additionalProperties" {
                     continue;
                 }
-                out.insert(k.clone(), sanitize_gemini_schema(v));
+                if k == "required" && v.as_array().is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                let sanitized = sanitize_gemini_schema(v);
+                if k == "properties" && sanitized.as_object().is_some_and(serde_json::Map::is_empty)
+                {
+                    continue;
+                }
+                out.insert(k.clone(), sanitized);
+            }
+            // Gemini OpenAPI rejects required arrays on OBJECT schemas with no properties.
+            if !out.contains_key("properties") {
+                out.remove("required");
             }
             Value::Object(out)
         }
@@ -1725,5 +1737,39 @@ mod retry_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn sanitize_gemini_schema_strips_empty_required_and_propertyless_required() {
+        let input = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {
+                "freeform": { "type": "object", "required": [] },
+                "empty_props": { "type": "object", "properties": {}, "required": [] },
+                "structured": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": { "name": { "type": "string" } }
+                }
+            }
+        });
+        let sanitized = sanitize_gemini_schema(&input);
+        assert!(sanitized.get("required").is_none());
+        assert!(sanitized.get("additionalProperties").is_none());
+        assert!(sanitized["properties"]["freeform"]
+            .get("required")
+            .is_none());
+        assert!(sanitized["properties"]["empty_props"]
+            .get("properties")
+            .is_none());
+        assert!(sanitized["properties"]["empty_props"]
+            .get("required")
+            .is_none());
+        assert_eq!(
+            sanitized["properties"]["structured"]["required"],
+            json!(["name"])
+        );
     }
 }

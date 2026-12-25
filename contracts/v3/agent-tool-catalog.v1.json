@@ -856,6 +856,7 @@
    },
    "known_limitations": [
     "SAR queries should avoid mixing ascending/descending passes or incompatible polarizations (e.g. VV+VH vs HH).",
+    "For NISAR L-band RSLC search, frame_coverage only accepts FULL or PARTIAL (omit to match all frames; never pass ALL/ANY/BOTH). NISAR S-band (science.nisar.s.ssar.rslc.v1) does not support frame_coverage.",
     "Optical cloud_cover_lte reflects scene-level metadata and does not guarantee cloud-free pixels over a small AOI.",
     "DEM products differ in vertical datum (ellipsoid vs geoid) and surface vs bare-earth representation."
    ],
@@ -2423,6 +2424,37 @@
       "scenario": "pushing unapproved or outside-root raster paths to the map",
       "redirect_to": "unsupported",
       "code": "INSAR_LOCAL_L2_APPROVAL_REQUIRED"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "geo_compute",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [
+    "Runs Python scripts strictly inside workspace scripts/ or scratch/ with network access disabled by default and sanitized environment variables.",
+    "Always requires user approval under ConfirmChanges mode or when a turn is web-tainted."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "writing or deleting files inside read-only mounts or forbidden system/credential directories",
+      "redirect_to": "unsupported",
+      "reason": "geo_compute enforces dual-zone filesystem isolation"
+     },
+     {
+      "scenario": "passing remote URLs or GDAL /vsi* paths directly as script arguments",
+      "redirect_to": "create_task",
+      "reason": "geo_compute runs offline against mounted local data only"
      }
     ]
    }

@@ -1716,8 +1716,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const detail = (ev as CustomEvent<{ tab?: BillingModalTab }>).detail;
       setEostageBillingState({ open: true, tab: detail?.tab ?? "balance" });
     };
+    const onOpenNetworkSettings = () => {
+      setSettingsCategory("network_proxy");
+      navigate("settings");
+    };
     window.addEventListener("eostage:open-eostage-login", onOpenLogin);
     window.addEventListener("eostage:open-eostage-billing", onOpenBilling);
+    window.addEventListener("eostage:open-network-settings", onOpenNetworkSettings);
     return () => {
       active = false;
       accountSectionMountedRef.current = false;
@@ -1725,6 +1730,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       unsub();
       window.removeEventListener("eostage:open-eostage-login", onOpenLogin);
       window.removeEventListener("eostage:open-eostage-billing", onOpenBilling);
+      window.removeEventListener("eostage:open-network-settings", onOpenNetworkSettings);
     };
   }, [syncOfficialModels]);
   const [workingAoi, setWorkingAoiState] = useState<Bbox | null>(null);
@@ -14984,6 +14990,86 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [route]);
 
+  const activeWorkspace = useMemo(() => {
+    const sessId = agentOpenSessionId ?? activeAgentSessionId;
+    if (sessId) {
+      const sess = paletteSessions.find((s) => s.session_id === sessId);
+      if (sess?.workspace_id) {
+        return paletteWorkspaces.find((w) => w.workspace_id === sess.workspace_id) ?? null;
+      }
+    }
+    return null;
+  }, [activeAgentSessionId, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
+
+  const handleSelectWorkspace = useCallback(
+    async (workspaceId: string) => {
+      const wsSessions = paletteSessions.filter((s) => s.workspace_id === workspaceId);
+      if (wsSessions.length > 0) {
+        const latest = [...wsSessions].sort((a, b) =>
+          (b.updated_at || "").localeCompare(a.updated_at || "")
+        )[0];
+        handleOpenSessionFromNav(latest.session_id);
+        return;
+      }
+      const agent = getDesktopShellBridge()?.agent;
+      if (agent?.sessionsCreate) {
+        try {
+          const created = await agent.sessionsCreate(null, workspaceId);
+          notifySessionsChanged();
+          void refreshPaletteSessions();
+          handleOpenSessionFromNav(created.session_id);
+          return;
+        } catch {
+          setTaskOutcomeNotice({
+            tone: "danger",
+            text: translate("shell.sessions.workspaceCreateFailed"),
+          });
+          return;
+        }
+      }
+      navigate("agent");
+    },
+    [handleOpenSessionFromNav, navigate, paletteSessions, refreshPaletteSessions, translate]
+  );
+
+  const handleCreateWorkspace = useCallback(async () => {
+    const agent = getDesktopShellBridge()?.agent;
+    if (!agent?.workspacesCreate) {
+      navigate("agent");
+      return;
+    }
+    try {
+      const baseName = translate("shell.sessions.defaultWorkspace");
+      const existingNames = new Set(paletteWorkspaces.map((w) => w.name.trim()));
+      let uniqueName = baseName;
+      let suffix = 2;
+      while (existingNames.has(uniqueName)) {
+        uniqueName = `${baseName} ${suffix}`;
+        suffix += 1;
+      }
+      const created = await agent.workspacesCreate(uniqueName);
+      setPaletteWorkspaces((prev) => [
+        created,
+        ...prev.filter((w) => w.workspace_id !== created.workspace_id),
+      ]);
+      if (agent.sessionsCreate) {
+        const sess = await agent.sessionsCreate(null, created.workspace_id);
+        notifySessionsChanged();
+        await refreshPaletteSessions();
+        handleOpenSessionFromNav(sess.session_id);
+        return;
+      }
+      notifySessionsChanged();
+      await refreshPaletteSessions();
+      navigate("agent");
+    } catch {
+      setTaskOutcomeNotice({
+        tone: "danger",
+        text: translate("shell.sessions.workspaceCreateFailed"),
+      });
+    }
+  }, [handleOpenSessionFromNav, navigate, paletteWorkspaces, refreshPaletteSessions, translate]);
+
   return (
     <div
       data-ui-smoke-workbench="true"
@@ -14996,10 +15082,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     >
       <DesktopWindowResizeHandles />
-      {/* 1. 桌面端原生 Titlebar (EOStage 34px 极简顶栏与实时空间工作台控制) */}
+      {/* 1. 桌面端原生 Titlebar (去重顶栏：左上下文对象 + 中居中 ⌘K 检索栏 + 右状态胶囊与工作区切换器) */}
       <DesktopTitlebar
-        title={currentTitle}
-        titleIcon={currentTitleIcon}
         leadingBadge={
           isFixtureBackend() ? (
             <span className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-0.5 text-xs font-medium text-sp-warning-text">
@@ -15023,6 +15107,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         onNavigate={handleRailNavigate}
         onStartNewChat={handleStartNewChat}
         onOpenDataCatalog={() => handleOpenDataCatalog()}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        workspaces={paletteWorkspaces}
+        activeWorkspaceId={activeWorkspace?.workspace_id ?? null}
+        activeWorkspaceName={activeWorkspace?.name ?? null}
+        onSelectWorkspace={(wsId) => void handleSelectWorkspace(wsId)}
+        onCreateWorkspace={() => void handleCreateWorkspace()}
         aoiSummary={aoiSummaryText}
         onOpenAoiModal={() => {
           adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";
@@ -16056,6 +16146,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }
             }}
+            onOpenAoiSearch={() => {
+              adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";
+              setShowAdminModal(true);
+            }}
+            workspaces={paletteWorkspaces}
+            activeWorkspaceId={activeWorkspace?.workspace_id ?? null}
+            onSelectWorkspace={(wsId) => void handleSelectWorkspace(wsId)}
+            onCreateWorkspace={() => void handleCreateWorkspace()}
             sessions={paletteSessions}
             tasks={c1Tasks}
             localPaths={commandPaletteLocalPaths}

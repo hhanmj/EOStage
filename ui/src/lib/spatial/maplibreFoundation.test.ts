@@ -734,3 +734,67 @@ test("3D->2D guardrails also stop isPitching and isMoving inertia, and snapMerca
   assert.equal(stops, 1);
   assert.equal(snaps, 1);
 });
+
+test("applyProjectionGuardrails skips redundant setTerrain and hillshade writes when zoomend leaves terrain state unchanged", () => {
+  let setTerrainCalls = 0;
+  let setLayoutCalls = 0;
+  let currentZoom = 10;
+  const map = {
+    getZoom: () => currentZoom,
+    getPitch: () => 0,
+    getBearing: () => 0,
+    setTerrain: () => { setTerrainCalls += 1; },
+    getLayer: () => ({}),
+    setLayoutProperty: () => { setLayoutCalls += 1; },
+  };
+
+  // Initial sync at Z10 with terrain enabled -> applies once.
+  const first = applyProjectionGuardrails(map, {
+    projection: "globe",
+    previousTerrainActive: null,
+    terrainRequested: true,
+    terrainSourceId: "globe-terrain",
+    hillshadeLayerId: "globe-hillshade",
+  });
+  assert.equal(first.terrainActive, true);
+  assert.equal(setTerrainCalls, 1);
+  assert.equal(setLayoutCalls, 1);
+
+  // Another zoomend at Z10 (still active) -> zero redundant writes.
+  const second = applyProjectionGuardrails(map, {
+    projection: "globe",
+    previousTerrainActive: first.terrainActive,
+    terrainRequested: true,
+    terrainSourceId: "globe-terrain",
+    hillshadeLayerId: "globe-hillshade",
+  });
+  assert.equal(second.terrainActive, true);
+  assert.equal(setTerrainCalls, 1);
+  assert.equal(setLayoutCalls, 1);
+
+  // Zooming out to Z8 drops below GLOBE_TERRAIN_MIN_ZOOM (9) -> transitions once to false.
+  currentZoom = 8;
+  const third = applyProjectionGuardrails(map, {
+    projection: "globe",
+    previousTerrainActive: second.terrainActive,
+    terrainRequested: true,
+    terrainSourceId: "globe-terrain",
+    hillshadeLayerId: "globe-hillshade",
+  });
+  assert.equal(third.terrainActive, false);
+  assert.equal(setTerrainCalls, 2);
+  assert.equal(setLayoutCalls, 2);
+
+  // Zooming out further to Z7 (still false) -> zero redundant writes.
+  currentZoom = 7;
+  const fourth = applyProjectionGuardrails(map, {
+    projection: "globe",
+    previousTerrainActive: third.terrainActive,
+    terrainRequested: true,
+    terrainSourceId: "globe-terrain",
+    hillshadeLayerId: "globe-hillshade",
+  });
+  assert.equal(fourth.terrainActive, false);
+  assert.equal(setTerrainCalls, 2);
+  assert.equal(setLayoutCalls, 2);
+});

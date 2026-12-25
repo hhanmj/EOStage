@@ -17,6 +17,7 @@ import {
   type GlobeLocalPmTilesLayer,
   type GlobeRasterOverlay,
   imageCoordinates,
+  isSafeQuicklookOverlayBbox,
   rasterSourceId,
   unwrapDatelineGeometry,
 } from "@/lib/spatial/globeLayers";
@@ -1232,6 +1233,7 @@ export function WorkbenchGlobeMap({
       // Sync desired overlays in exact store order.
       for (const [sourceId, img] of desired.entries()) {
         const opacity = Math.max(0, Math.min(1, img.opacity ?? 0.92));
+        const isPreviewOverlay = img.id.startsWith("preview:") || img.id.startsWith("catalog-");
         if (img.tileUrlTemplate) {
           if (!map.getSource(sourceId)) {
             map.addSource(sourceId, {
@@ -1261,6 +1263,9 @@ export function WorkbenchGlobeMap({
         }
 
         if (!img.url) continue;
+        if (isPreviewOverlay && !isSafeQuicklookOverlayBbox(img.bbox)) {
+          continue;
+        }
         const coords = imageCoordinates(img.bbox)[0]!.slice(0, 4);
         const coordsSig = coords.map((pt) => `${pt[0]},${pt[1]}`).join(";");
         if (activeImageIdsRef.current.get(sourceId) === img.url && map.getSource(sourceId)) {
@@ -1303,6 +1308,9 @@ export function WorkbenchGlobeMap({
             inflightImageLoadsRef.current.delete(sourceId);
             const liveImg = layersRef.current.images.find((candidate) => rasterSourceId(candidate) === sourceId);
             if (!liveImg || !activeImageIdsRef.current.has(sourceId)) return;
+            if (!liveImg.tileUrlTemplate && (liveImg.id.startsWith("preview:") || liveImg.id.startsWith("catalog-")) && !isSafeQuicklookOverlayBbox(liveImg.bbox)) {
+              return;
+            }
             const liveOpacity = Math.max(0, Math.min(1, liveImg.opacity ?? 0.92));
             const liveCoords = imageCoordinates(liveImg.bbox)[0]!.slice(0, 4);
             const liveCoordsSig = liveCoords.map((pt) => `${pt[0]},${pt[1]}`).join(";");
@@ -1659,10 +1667,13 @@ export function WorkbenchGlobeMap({
           | [number, number, number, number]
           | null
           | undefined;
-        const targetBbox: Bbox | null =
+        const rawPropBbox: Bbox | null =
           Array.isArray(propBbox) && propBbox.length === 4
             ? { west: propBbox[0], south: propBbox[1], east: propBbox[2], north: propBbox[3], crs: "EPSG:4326" }
-            : bboxFromGeometry(feature?.geometry);
+            : null;
+        const targetBbox: Bbox | null =
+          resolveGlobeFocusBbox(rawPropBbox, feature?.geometry) ??
+          bboxFromGeometry(feature?.geometry);
         if (pendingDblClickFocusTimerRef.current !== null) {
           globalThis.clearTimeout(pendingDblClickFocusTimerRef.current);
           pendingDblClickFocusTimerRef.current = null;
@@ -2024,6 +2035,9 @@ export function WorkbenchGlobeMap({
       for (const img of layersRef.current.images) {
         if (img.tileUrlTemplate || !img.url) continue;
         const sourceId = rasterSourceId(img);
+        if ((img.id.startsWith("preview:") || img.id.startsWith("catalog-")) && !isSafeQuicklookOverlayBbox(img.bbox)) {
+          continue;
+        }
         const existing = map.getSource(sourceId);
         if (existing?.type === "image") {
           const coords = imageCoordinates(img.bbox)[0]!.slice(0, 4);
@@ -2059,10 +2073,14 @@ export function WorkbenchGlobeMap({
     if (!map || !styleReadyRef.current) return;
     const becameVisible = !prevVisibleRef.current;
     const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
+    const resolvedFocusBbox = focusBoundsRequest
+      ? resolveGlobeFocusBbox(focusBoundsRequest.bbox)
+      : null;
+    const resolvedFitBbox = resolveGlobeFocusBbox(fitBbox);
     const hasPendingFocus = Boolean(
-      focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox),
+      focusBoundsRequest && focusToken !== lastFocusSeqRef.current && resolvedFocusBbox,
     );
-    const fitSig = validBbox(fitBbox) ? bboxSignature(fitBbox) : "";
+    const fitSig = resolvedFitBbox ? bboxSignature(resolvedFitBbox) : "";
     const hasPendingFit = Boolean(
       fitSig && fitSig !== lastFitSigRef.current && !(drawActiveRef.current && drawModeRef.current === "edit"),
     );
@@ -2125,15 +2143,15 @@ export function WorkbenchGlobeMap({
     prevVisibleRef.current = true;
     pendingResizeFocusRef.current = false;
 
-    if (hasPendingFocus && focusBoundsRequest) {
+    if (hasPendingFocus && focusBoundsRequest && resolvedFocusBbox) {
       lastFocusSeqRef.current = focusToken;
-      if (validBbox(fitBbox)) lastFitSigRef.current = bboxSignature(fitBbox);
-      applyCameraFocus(map, focusBoundsRequest.bbox);
+      if (resolvedFitBbox) lastFitSigRef.current = bboxSignature(resolvedFitBbox);
+      applyCameraFocus(map, resolvedFocusBbox);
       return;
     }
-    if (hasPendingFit && validBbox(fitBbox)) {
+    if (hasPendingFit && resolvedFitBbox) {
       lastFitSigRef.current = fitSig;
-      applyCameraFocus(map, fitBbox);
+      applyCameraFocus(map, resolvedFitBbox);
     }
   }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, resizeFocusTick, applyCameraFocus]);
 

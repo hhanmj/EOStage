@@ -20339,3 +20339,109 @@ fn nisar_card_snapshot_scales_subset_estimate_by_selected_frequency() {
         "dual-freq HH estimate ({dual_est}) must be ~2x single-freq HH estimate ({single_est})"
     );
 }
+
+#[test]
+fn stream_poll_includes_session_ledger_meta() {
+    let f = fixture("ledger-meta", vec![]);
+    let page = f.host.stream_poll(&f.session, 0).expect("stream_poll");
+    let ledger = page.ledger.expect("ledger metadata present");
+    assert_eq!(ledger.session_id, f.session);
+    assert_eq!(ledger.truncate_epoch, 0);
+    assert!(ledger.server_snapshot_at_ms > 0);
+    assert_eq!(ledger.abort_generation, 0);
+    assert_eq!(ledger.active_run_id, None);
+}
+
+#[test]
+fn geo_compute_propose_plan_approve_and_record_extension_execution() {
+    let f = fixture("geo-compute-e2e", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "geo_compute".into(),
+        description: "controlled local python compute".into(),
+        parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+    }];
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "gc-plan",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "geo_compute",
+                    "label_zh": "执行NDVI计算脚本",
+                    "input": {
+                        "workspace_id": "ws-default",
+                        "script_rel_path": "scripts/ndvi.py",
+                        "script_content": "print('ok')\n"
+                    }
+                }]
+            }),
+        ),
+        text_turn(json!({"text": "已完成计算并校验血缘记录。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "请执行 NDVI 计算脚本", SendContext::default())
+        .unwrap();
+    let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+    assert_eq!(card["snapshot"]["source"], json!("geo_compute"));
+    assert_eq!(card["snapshot"]["output_dir"], json!("scratch/outputs"));
+    assert_eq!(card["snapshot"]["tool_id"], json!("geo_compute"));
+
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+    f.host
+        .plan_approve(&plan_id, card["snapshot"].clone(), None)
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    let calls = f.fake.extension_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "geo_compute");
+
+    let run_id = f.host.runs_list(&f.session).unwrap()[0].run_id.clone();
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert!(
+        !detail
+            .events
+            .iter()
+            .any(|e| e.kind == "error" && e.payload["code"] == "AGENT_RECORD_FAILED"),
+        "geo_compute post-approval trace recording must not fail with AGENT_RECORD_FAILED: {:?}",
+        detail.events
+    );
+}
+
+#[test]
+fn stream_poll_never_emits_soft_stall_error_or_cancels_parked_plan() {
+    let f = fixture("watchdog-parked", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "geo_compute".into(),
+        description: "controlled local python compute".into(),
+        parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+    }];
+    f.replay.turns.lock().unwrap().push_back(tool_turn(
+        "gc-park",
+        "propose_plan",
+        json!({
+            "steps": [{
+                "tool_id": "geo_compute",
+                "input": {
+                    "workspace_id": "ws-default",
+                    "script_rel_path": "scripts/long.py"
+                }
+            }]
+        }),
+    ));
+    f.host
+        .send(&f.session, "执行耗时计算", SendContext::default())
+        .unwrap();
+    let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+    // Repeated stream_poll calls on a parked confirmation card must never emit error events.
+    for _ in 0..3 {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        assert!(
+            !page.events.iter().any(|e| e.kind == "error"),
+            "parked run must never emit error events during stream_poll: {:?}",
+            page.events
+        );
+    }
+    let plan_id = card["plan_id"].as_str().unwrap();
+    f.host.plan_reject(plan_id).unwrap();
+}

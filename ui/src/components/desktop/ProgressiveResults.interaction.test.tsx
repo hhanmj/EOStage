@@ -395,12 +395,17 @@ test("cancel keeps the arrived rows and marks them possibly incomplete", async (
 
   fireEvent.click(view.getByRole("button", { name: "取消检索", exact: true }));
   await waitFor(() => assert.deepEqual(script.cancels, [REQUEST]));
-  await waitFor(() => assert.ok(view.getByTestId("result-possibly-incomplete")), { timeout: 3000 });
+  await waitFor(
+    () => {
+      assert.ok(view.getByTestId("result-possibly-incomplete"));
+      assert.equal(view.queryByRole("button", { name: "取消检索", exact: true }), null);
+    },
+    { timeout: 3000 },
+  );
   assert.equal(view.getByTestId("result-possibly-incomplete").textContent, "未能完整载入");
   assert.ok(view.getByText("60 / 60 景", { exact: true }));
   assert.equal(view.queryByTestId("result-loaded-count"), null);
   assert.equal(view.queryByRole("button", { name: "全选全部", exact: true }), null);
-  assert.equal(view.queryByRole("button", { name: "取消检索", exact: true }), null);
   assert.ok(row(view, 1));
 });
 

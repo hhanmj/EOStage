@@ -44,7 +44,7 @@ function emitSessionsChanged(sourceId: number): void {
   for (const listener of [...listeners]) listener(sourceId);
 }
 
-/** 外部视图（如 InSAR 抽屉会话提升）改动持久化会话列表后主动触发刷新。 */
+/** 外部操作（如 InSAR 抽屉会话提升、全局命令面板或顶栏切换器创建工作区/会话）完成后广播刷新左侧栏与历史页。 */
 export function notifySessionsChanged(): void {
   emitSessionsChanged(0);
 }

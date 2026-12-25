@@ -25,7 +25,7 @@ export const GLOBE_SKY: SkySpecification = {
   "sky-horizon-blend": 0.5,
   "horizon-fog-blend": 0.6,
   "fog-ground-blend": 0.25,
-  "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 7, 0],
+  "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 6, 0.35, 8.5, 0],
 };
 
 export type MapLibreProjectionType = "mercator" | "globe";
@@ -148,7 +148,7 @@ export function buildGlobeMapStyle(opts: {
         id: "globe-basemap",
         type: "raster",
         source: "basemap",
-        paint: { "raster-fade-duration": 0, "raster-opacity": 1, "raster-resampling": "linear" },
+        paint: { "raster-fade-duration": 150, "raster-opacity": 1, "raster-resampling": "linear" },
       },
       {
         id: "globe-hillshade",

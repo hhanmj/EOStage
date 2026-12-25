@@ -405,6 +405,8 @@ pub struct StreamEvent {
 pub struct StreamPage {
     pub cursor: u64,
     pub events: Vec<StreamEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<crate::ledger::SessionLedgerMeta>,
 }
 /// An image or text/file snippet attached to a user message from the composer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1092,6 +1094,8 @@ struct Live<S> {
     session_epoch: u64,
     cancel: CancellationToken,
     cancel_flag: Arc<AtomicBool>,
+    abort_fence: Arc<crate::ledger::AbortWriteFence>,
+    turn_guard: Arc<crate::turn_guard::TurnExecutionGuard>,
     force_sealed: Arc<AtomicBool>,
     writer: SharedRunWriter,
     truncated: Arc<AtomicBool>,
@@ -1829,7 +1833,7 @@ Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
 用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；scan_local_directory 的 directory 或本地导出工具的 output_dir 也可填 [local-reference:message_dir]，由主机还原成本机目录；导出时省略 output_dir 则使用默认导出目录。不要自己写出任何路径。\
 用户消息、以前各轮摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，回复中不要复述这些标记，改用「你提供的本机文件」或本地工作目录等自然中文指代。\
-propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。在 confirm_changes 模式下创建 NISAR AOI 裁剪下载任务时，请直接通过 propose_plan 提交 create_task，并在 options 中显式填写 nisar_subset=true、subset_mode=\"aoi_subset\"、selected_frequency、selected_polarizations（及可选 aoi_bbox），使确认卡准确显示裁剪频段/极化与子集估算体积，避免退回整景下载。\
+propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），NISAR L 波段 RSLC 的 frame_coverage 仅接受 FULL 或 PARTIAL（检索全部请省略，S 波段不支持 frame_coverage），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。在 confirm_changes 模式下创建 NISAR AOI 裁剪下载任务时，请直接通过 propose_plan 提交 create_task，并在 options 中显式填写 nisar_subset=true、subset_mode=\"aoi_subset\"、selected_frequency、selected_polarizations（及可选 aoi_bbox），使确认卡准确显示裁剪频段/极化与子集估算体积，避免退回整景下载。\
 工具结果的 error 为 plan_refused 时，是主机按 reason 拒绝了这个计划，不是用户拒绝，也没有显示确认卡：\
 把 message_zh 里的原因如实告诉用户；按 hint_zh 以及 unknown_fields、missing_fields、expected_input 修正后可以重新提交。\
 工具结果（或已执行计划的某一步）的 error 为 tool_denied 时，是这次调用没有执行：reason 说明原因（主机检查不通过或服务拒绝），\
@@ -2182,9 +2186,8 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
         _ => (json!([]), json!({})),
     };
     let mut schema = json!({"type": "object", "properties": props, "additionalProperties": false});
-    if required.as_array().is_some_and(|fields| !fields.is_empty()) {
-        schema["required"] = required;
-    }
+    schema["required"] = required;
+    normalize_tool_schema_required(&mut schema);
     schema
 }
 
@@ -2224,6 +2227,48 @@ pub fn add_plannable_extension_plan_steps(
                 "label_zh": {"type": "string"},
             },
         }));
+    }
+}
+
+/// Recursively ensures every JSON Schema object node that declares
+/// `"properties"` explicitly carries a `"required"` array (emitting `[]` when
+/// empty), including union types like `["object", "null"]`. Property-less
+/// free-form object dictionaries are left untouched.
+pub(crate) fn normalize_tool_schema_required(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            let is_object_schema = match map.get("type") {
+                Some(Value::String(t)) => t == "object",
+                Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
+                _ => false,
+            };
+            if is_object_schema && map.contains_key("properties") && !map.contains_key("required") {
+                map.insert("required".to_owned(), json!([]));
+            }
+            for key in ["properties", "$defs", "definitions"] {
+                if let Some(Value::Object(children)) = map.get_mut(key) {
+                    for child in children.values_mut() {
+                        normalize_tool_schema_required(child);
+                    }
+                }
+            }
+            if let Some(items) = map.get_mut("items") {
+                normalize_tool_schema_required(items);
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(Value::Array(variants)) = map.get_mut(key) {
+                    for variant in variants {
+                        normalize_tool_schema_required(variant);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_tool_schema_required(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3960,13 +4005,15 @@ fn card_snapshot(
             Ok((snapshot, "local_files".to_owned(), serde_json::Map::new()))
         }
         Some(
-            tool @ ("gis_local_process"
+            tool @ ("geo_compute"
+            | "gis_local_process"
             | "gis_external_execute"
             | "geo_vector_prepare"
             | "geo_vector_vectorize"
             | "reconstruct_local_s1_burst_safe"),
         ) => {
             let source = match tool {
+                "geo_compute" => "geo_compute".to_owned(),
                 "gis_external_execute" => format!(
                     "external_gis:{}",
                     input
@@ -3979,6 +4026,14 @@ fn card_snapshot(
                 _ => "local_gis".to_owned(),
             };
             let op_or_action = match tool {
+                "geo_compute" => {
+                    let script = field("script_rel_path");
+                    if script.is_empty() {
+                        "geo_compute".to_owned()
+                    } else {
+                        format!("compute: {script}")
+                    }
+                }
                 "gis_external_execute" => format!(
                     "{}{}",
                     field("action"),
@@ -4015,22 +4070,26 @@ fn card_snapshot(
                     }
                 ),
             };
-            let out_name = input
-                .get("output_filename")
-                .or_else(|| input.get("output_name"))
-                .or_else(|| input.get("gis_output_name"))
-                .or_else(|| input.get("gee_artifact_id"))
-                .or_else(|| input.get("job_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    std::path::Path::new(s)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("gis_output")
-                        .to_owned()
-                });
+            let out_name = if tool == "geo_compute" {
+                Some("scratch/outputs".to_owned())
+            } else {
+                input
+                    .get("output_filename")
+                    .or_else(|| input.get("output_name"))
+                    .or_else(|| input.get("gis_output_name"))
+                    .or_else(|| input.get("gee_artifact_id"))
+                    .or_else(|| input.get("job_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        std::path::Path::new(s)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("gis_output")
+                            .to_owned()
+                    })
+            };
             let snapshot = json!({
                 "kind": "extension_gis",
                 "tool_id": tool,
@@ -5325,7 +5384,10 @@ fn geo_vector_has_unverified_dir_override(tool_id: &str, args: &Value) -> bool {
 fn is_side_effect_local_execution_tool(tool_id: &str) -> bool {
     matches!(
         tool_id,
-        "gis_external_execute" | "gis_local_process" | "reconstruct_local_s1_burst_safe"
+        "geo_compute"
+            | "gis_external_execute"
+            | "gis_local_process"
+            | "reconstruct_local_s1_burst_safe"
     )
 }
 
@@ -6528,6 +6590,50 @@ fn host_error_zh(code: &str) -> Option<&'static str> {
 /// refusal and no resend, and its replies are not marked
 /// `reasoning_off_refused` (L4 r10 P2-8: only a run that was refused and
 /// resent says the channel could not turn thinking off).
+/// Maximum number of tools expected on the model wire in a single turn.
+/// Exceeding this threshold triggers a diagnostic warning to catch accidental
+/// full-catalog leakage.
+pub(crate) const MAX_WIRE_TOOLS: usize = 64;
+
+/// Single authoritative entry point for building the model wire tool list.
+///
+/// Guarantees:
+/// - Tools with no required toolset group (core tools) are always preserved.
+/// - Toolset-gated tools (`gee`, `nisar`, `local_gis`, `mcp`) are disclosed
+///   only when their group is active.
+/// - Duplicate tool names are dropped deterministically.
+/// - Every `type: "object"` schema node is normalized to include `"required": []`
+///   when omitted.
+pub(crate) fn build_wire_tool_catalog(
+    tools: &[ToolDescription],
+    active_toolsets: &BTreeSet<String>,
+) -> Vec<ToolDescription> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(tools.len());
+    for td in tools {
+        let allowed = match tool_required_toolset(&td.name) {
+            None => true,
+            Some(group) => active_toolsets.contains(group),
+        };
+        if !allowed {
+            continue;
+        }
+        if !seen.insert(td.name.clone()) {
+            continue;
+        }
+        let mut normalized = td.clone();
+        normalize_tool_schema_required(&mut normalized.parameters);
+        out.push(normalized);
+    }
+    debug_assert!(
+        out.len() <= MAX_WIRE_TOOLS,
+        "wire tool catalog leaked {} tools (cap {})",
+        out.len(),
+        MAX_WIRE_TOOLS
+    );
+    out
+}
+
 fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
     if tool_id.starts_with("gee_") {
         Some("gee")
@@ -6535,7 +6641,10 @@ fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
         Some("hyp3")
     } else if tool_id.starts_with("nisar_") {
         Some("nisar")
-    } else if tool_id.starts_with("gis_") || tool_id.starts_with("geo_vector_") {
+    } else if tool_id == "geo_compute"
+        || tool_id.starts_with("gis_")
+        || tool_id.starts_with("geo_vector_")
+    {
         Some("local_gis")
     } else if tool_id.starts_with("mcp__") {
         Some("mcp")
@@ -6614,6 +6723,9 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
         "提取道路",
         "提取树冠",
         "矢量提取",
+        "geo_compute",
+        "脚本计算",
+        "波段计算",
         "geo_vector",
         "vectorize",
         "polygonize",
@@ -6760,14 +6872,7 @@ impl Model for RecordingModel<'_> {
             // largest-context call never busts the KV prefix cache.
             let disclosed_tools: Vec<ToolDescription> = {
                 let active = lock(self.active_toolsets);
-                tools
-                    .iter()
-                    .filter(|td| match tool_required_toolset(&td.name) {
-                        None => true,
-                        Some(group) => active.contains(group),
-                    })
-                    .cloned()
-                    .collect()
+                build_wire_tool_catalog(tools, &active)
             };
             let effective_tools: &[ToolDescription] = &disclosed_tools;
             self.archive(self.model.request_body(messages, effective_tools))?;
@@ -8413,6 +8518,7 @@ where
         {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
+        let _in_flight_guard = self.host.begin_run_tool_or_plan(&self.run_id);
         if self.force_wrap_up.load(Ordering::Relaxed) {
             let violations = self.wrap_up_violations.fetch_add(1, Ordering::Relaxed) + 1;
             if violations > 1 {
@@ -12777,6 +12883,46 @@ where
             || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
     }
 
+    fn begin_run_tool_or_plan(&self, run_id: &str) -> Option<crate::turn_guard::ToolOrPlanGuard> {
+        let guard = lock(&self.live)
+            .get(run_id)
+            .map(|entry| Arc::clone(&entry.turn_guard));
+        guard.map(|g| g.begin_tool_or_plan())
+    }
+
+    fn record_run_progress(&self, run_id: &str) {
+        if let Some(entry) = lock(&self.live).get(run_id) {
+            entry.turn_guard.record_progress();
+        }
+    }
+
+    fn handle_run_watchdog(&self, run_id: &str) -> crate::turn_guard::WatchdogState {
+        let (state, cancel_token) = {
+            let live = lock(&self.live);
+            let Some(entry) = live.get(run_id) else {
+                return crate::turn_guard::WatchdogState::Healthy;
+            };
+            if entry.parked.is_some()
+                || entry.force_sealed.load(Ordering::Acquire)
+                || entry.turn_guard.is_tool_or_plan_in_flight()
+            {
+                return crate::turn_guard::WatchdogState::Healthy;
+            }
+            let st = entry.turn_guard.evaluate_watchdog();
+            let tok = if st == crate::turn_guard::WatchdogState::HardTimedOut {
+                entry.turn_guard.trigger_hard_cancel();
+                Some(entry.cancel.clone())
+            } else {
+                None
+            };
+            (st, tok)
+        };
+        if let Some(tok) = cancel_token {
+            tok.cancel();
+        }
+        state
+    }
+
     fn notify_for_run(
         &self,
         session_id: &str,
@@ -12799,6 +12945,21 @@ where
     ) -> Result<u64, HostError> {
         if epoch_guard.is_some_and(|(_, truncated)| truncated.load(Ordering::Acquire)) {
             return Ok(0);
+        }
+        // Abort write fence: block delayed non-terminal streaming flushes
+        // once a run has been cancelled or its terminal state claimed.
+        if matches!(
+            kind,
+            "thinking" | "tool_progress" | "tool_round" | "message"
+        ) {
+            if let Some(run_id) = payload.get("run_id").and_then(Value::as_str) {
+                let fence_blocked = lock(&self.live)
+                    .get(run_id)
+                    .is_some_and(|entry| !entry.abort_fence.allow_streaming_flush());
+                if fence_blocked {
+                    return Ok(0);
+                }
+            }
         }
         let dir = self.session_dir(session_id)?;
         let event = {
@@ -13031,7 +13192,58 @@ where
 
     pub fn stream_poll(&self, session_id: &str, cursor: u64) -> Result<StreamPage, HostError> {
         let dir = self.session_dir(session_id)?;
-        let _files = lock(&self.files);
+        let snapshot_at_ms = current_now_ms();
+        let (active_run_id, abort_generation, timed_out_run) = {
+            let live = lock(&self.live);
+            let mut active = (None, 0u64, None);
+            if let Some((rid, run)) = live
+                .iter()
+                .filter(|(_, run)| {
+                    run.session_id == session_id && !run.force_sealed.load(Ordering::Acquire)
+                })
+                .max_by_key(|(_, run)| run.session_epoch)
+            {
+                let mut timed_out = None;
+                // Skip watchdog while parked on user review or while a tool/plan
+                // step holds an active execution guard with its own timeout.
+                if run.parked.is_none() && !run.turn_guard.is_tool_or_plan_in_flight() {
+                    match run.turn_guard.evaluate_watchdog() {
+                        crate::turn_guard::WatchdogState::Healthy => {}
+                        crate::turn_guard::WatchdogState::SoftStalled => {
+                            // Never emit terminal kind="error" for non-terminal soft stall;
+                            // latch once per stall window for diagnostics.
+                            let _ = run.turn_guard.claim_soft_stall_notification();
+                        }
+                        crate::turn_guard::WatchdogState::HardTimedOut => {
+                            run.turn_guard.trigger_hard_cancel();
+                            run.cancel.cancel();
+                            if run.turn_guard.claim_hard_timeout_notification() {
+                                timed_out = Some(rid.clone());
+                            }
+                        }
+                    }
+                }
+                active = (Some(rid.clone()), run.abort_fence.generation(), timed_out);
+            }
+            active
+        };
+        if let Some(timeout_run_id) = timed_out_run {
+            let _ = self.append_event(
+                session_id,
+                "error",
+                json!({
+                    "run_id": timeout_run_id,
+                    "code": "run_watchdog_timeout",
+                    "status": "cancelled",
+                    "message_zh": "当前运行长时间无响应，已自动触发终止",
+                }),
+            );
+        }
+        let files = lock(&self.files);
+        let (last_seq, truncate_epoch) = files
+            .get(session_id)
+            .map(|st| (st.last_seq, st.truncate_epoch))
+            .unwrap_or((0, 0));
         let mut events = Vec::new();
         for line in BufReader::new(fs::File::open(dir.join("events.jsonl"))?).lines() {
             let event: StreamEvent = serde_json::from_str(&line?)?;
@@ -13042,9 +13254,19 @@ where
                 }
             }
         }
+        let effective_last_seq = last_seq.max(events.last().map_or(cursor, |event| event.seq));
         Ok(StreamPage {
             cursor: events.last().map_or(cursor, |event| event.seq),
             events,
+            ledger: Some(crate::ledger::SessionLedgerMeta {
+                session_id: session_id.to_owned(),
+                last_seq: effective_last_seq,
+                truncate_epoch,
+                server_snapshot_at_ms: snapshot_at_ms,
+                tombstoned_ids: Vec::new(),
+                active_run_id,
+                abort_generation,
+            }),
         })
     }
 
@@ -13187,6 +13409,11 @@ where
         let run_id = self.new_id("run");
         let cancel = CancellationToken::new();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let abort_fence = Arc::new(crate::ledger::AbortWriteFence::new(0));
+        let turn_guard = Arc::new(crate::turn_guard::TurnExecutionGuard::with_defaults(
+            Arc::clone(&cancel_flag),
+            Arc::clone(&abort_fence),
+        ));
         let force_sealed = Arc::new(AtomicBool::new(false));
         let shared_writer: SharedRunWriter = Arc::new(Mutex::new(None));
         let truncated = Arc::new(AtomicBool::new(false));
@@ -13222,6 +13449,8 @@ where
                     session_epoch: run_epoch,
                     cancel: cancel.clone(),
                     cancel_flag: Arc::clone(&cancel_flag),
+                    abort_fence: Arc::clone(&abort_fence),
+                    turn_guard: Arc::clone(&turn_guard),
                     force_sealed: Arc::clone(&force_sealed),
                     writer: Arc::clone(&shared_writer),
                     truncated: Arc::clone(&truncated),
@@ -14939,6 +15168,8 @@ where
                         );
                     }
                     ModelEvent::ThinkingDelta(delta) => {
+                        let _ = self.handle_run_watchdog(&run_id);
+                        self.record_run_progress(&run_id);
                         let (safe_delta, started_at_ms) = {
                             let mut buf = lock(&buffer);
                             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
@@ -15038,6 +15269,8 @@ where
                         );
                     }
                     ModelEvent::Text(delta) => {
+                        let _ = self.handle_run_watchdog(&run_id);
+                        self.record_run_progress(&run_id);
                         let safe_delta = {
                             let mut buf = lock(&buffer);
                             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
@@ -15073,7 +15306,11 @@ where
                             );
                         }
                     }
-                    ModelEvent::ToolCall(_) => flush(&buffer),
+                    ModelEvent::ToolCall(_) => {
+                        let _ = self.handle_run_watchdog(&run_id);
+                        self.record_run_progress(&run_id);
+                        flush(&buffer);
+                    }
                 }
             },
         ));
@@ -17012,6 +17249,7 @@ where
         let ParkedKind::Plan { ref plan_id } = parked.kind else {
             return Err(HostError::Invalid);
         };
+        self.record_run_progress(&parked.state.run_id);
         let plan_id = plan_id.clone();
         let plan_id = plan_id.as_str();
         let session_epoch = parked.state.session_epoch;
@@ -17294,6 +17532,7 @@ where
         let plan_id = plan_id.clone();
         let session_id = parked.state.session_id.clone();
         let run_id = parked.state.run_id.clone();
+        let _in_flight_guard = self.begin_run_tool_or_plan(&run_id);
         let session_epoch = parked.state.session_epoch;
         let truncated = Arc::clone(&parked.state.truncated);
         let cancel_tasks_on_truncate = Arc::clone(&parked.state.cancel_tasks_on_truncate);
@@ -17892,6 +18131,7 @@ where
         let (mut parked, _caller_guard) = self.take_parked_question(question_id)?;
         let session_id = parked.state.session_id.clone();
         let run_id = parked.state.run_id.clone();
+        self.record_run_progress(&run_id);
         let session_epoch = parked.state.session_epoch;
         let truncated = Arc::clone(&parked.state.truncated);
         if self.is_run_stale(&session_id, session_epoch, &truncated) {
@@ -18494,7 +18734,7 @@ where
             let Some(run) = live.get_mut(run_id) else {
                 return Ok(false);
             };
-            run.cancel_flag.store(true, Ordering::Release);
+            run.turn_guard.trigger_hard_cancel();
             run.cancel.cancel();
             let parked = run.parked.take();
             let wait_ctx = if parked.is_none() {
@@ -18504,6 +18744,7 @@ where
                     run.session_epoch,
                     Arc::clone(&run.truncated),
                     Arc::clone(&run.force_sealed),
+                    Arc::clone(&run.abort_fence),
                     Arc::clone(&run.writer),
                 ))
             } else {
@@ -18568,8 +18809,15 @@ where
             }
             return Ok(true);
         }
-        if let Some((worker_done, session_id, session_epoch, truncated, force_sealed, writer)) =
-            wait_ctx
+        if let Some((
+            worker_done,
+            session_id,
+            session_epoch,
+            truncated,
+            force_sealed,
+            abort_fence,
+            writer,
+        )) = wait_ctx
         {
             let (count, cvar) = &*worker_done;
             let active = lock(count);
@@ -18598,6 +18846,7 @@ where
                     );
                     if sealed_ok {
                         force_sealed.store(true, Ordering::Release);
+                        let _ = abort_fence.claim_terminal_commit();
                         drop(writer_guard);
                         if !self.is_run_stale(&session_id, session_epoch, &truncated) {
                             self.seal_open_stream_events_for_run(
@@ -20560,6 +20809,170 @@ mod tests {
         assert_eq!(snap_same["output_dir_source"], json!("model_suggested"));
         drop(store);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_tool_schema_emits_empty_required_recursively() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "opt": { "type": "string" }
+                    }
+                },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": { "flag": { "type": "boolean" } }
+                    }
+                },
+                "choice": {
+                    "anyOf": [
+                        { "type": "object", "properties": {} },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        });
+        normalize_tool_schema_required(&mut schema);
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(schema["properties"]["nested"]["required"], json!([]));
+        assert_eq!(
+            schema["properties"]["items"]["items"]["required"],
+            json!([])
+        );
+        assert_eq!(
+            schema["properties"]["choice"]["anyOf"][0]["required"],
+            json!([])
+        );
+
+        // Existing non-empty required arrays are preserved.
+        let working_aoi_schema = input_schema("working_aoi_get");
+        assert_eq!(working_aoi_schema["required"], json!([]));
+
+        // Property-less free-form objects must NOT gain a required array.
+        let mut freeform = json!({
+            "type": "object",
+            "properties": {
+                "params": { "type": "object" },
+                "maybe_nested": {
+                    "type": ["object", "null"],
+                    "properties": { "k": { "type": "string" } }
+                }
+            }
+        });
+        normalize_tool_schema_required(&mut freeform);
+        assert_eq!(freeform["required"], json!([]));
+        assert!(freeform["properties"]["params"].get("required").is_none());
+        assert_eq!(
+            freeform["properties"]["maybe_nested"]["required"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn build_wire_tool_catalog_filters_inactive_toolsets_and_keeps_core_tools() {
+        let mk = |name: &str| ToolDescription {
+            name: name.to_owned(),
+            description: "desc".to_owned(),
+            parameters: json!({"type": "object", "properties": {}}),
+        };
+        let all_tools = vec![
+            mk("service_readiness"),
+            mk("propose_plan"),
+            mk("toolset_activate"),
+            mk("gee_catalog_search"),
+            mk("nisar_subset_preflight"),
+            mk("geo_compute"),
+            mk("mcp__ext__ping"),
+            // Duplicate should be deduped.
+            mk("service_readiness"),
+        ];
+
+        // Inactive toolsets: only core tools appear; gated tools never leak onto the wire.
+        let empty = BTreeSet::new();
+        let wire_empty = build_wire_tool_catalog(&all_tools, &empty);
+        let names_empty: Vec<&str> = wire_empty.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names_empty,
+            vec!["service_readiness", "propose_plan", "toolset_activate"]
+        );
+        for td in &wire_empty {
+            assert_eq!(td.parameters["required"], json!([]));
+        }
+
+        // Activating local_gis discloses geo_compute while keeping gee/nisar/mcp gated.
+        let mut gis_active = BTreeSet::new();
+        gis_active.insert("local_gis".to_owned());
+        let wire_gis = build_wire_tool_catalog(&all_tools, &gis_active);
+        let names_gis: Vec<&str> = wire_gis.iter().map(|t| t.name.as_str()).collect();
+        assert!(names_gis.contains(&"geo_compute"));
+        assert!(!names_gis.contains(&"gee_catalog_search"));
+        assert!(!names_gis.contains(&"nisar_subset_preflight"));
+        assert!(!names_gis.contains(&"mcp__ext__ping"));
+    }
+
+    #[test]
+    fn abort_write_fence_and_turn_guard_block_late_flushes() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let fence = Arc::new(crate::ledger::AbortWriteFence::new(0));
+        let guard = crate::turn_guard::TurnExecutionGuard::with_defaults(
+            Arc::clone(&cancel_flag),
+            Arc::clone(&fence),
+        );
+        assert!(fence.allow_streaming_flush());
+        assert_eq!(fence.generation(), 0);
+        assert!(guard.trigger_hard_cancel());
+        assert!(!fence.allow_streaming_flush());
+        assert_eq!(fence.generation(), 1);
+    }
+
+    #[test]
+    fn watchdog_skips_parked_and_in_flight_and_emits_hard_timeout_once() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let fence = Arc::new(crate::ledger::AbortWriteFence::new(0));
+        let guard = Arc::new(
+            crate::turn_guard::TurnExecutionGuard::new(
+                Arc::clone(&cancel_flag),
+                Arc::clone(&fence),
+                100,
+                2,
+            )
+            .with_stall_thresholds(20, 45),
+        );
+
+        // (a) Parked or (b) in-flight guard suppresses watchdog even past hard threshold.
+        let tool_guard = guard.begin_tool_or_plan();
+        std::thread::sleep(Duration::from_millis(55));
+        assert_eq!(
+            guard.evaluate_watchdog(),
+            crate::turn_guard::WatchdogState::Healthy
+        );
+        drop(tool_guard);
+
+        // (c) SoftStalled claims notification once and does not cancel.
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            guard.evaluate_watchdog(),
+            crate::turn_guard::WatchdogState::SoftStalled
+        );
+        assert!(guard.claim_soft_stall_notification());
+        assert!(!guard.claim_soft_stall_notification());
+        assert!(!guard.is_hard_cancelled());
+
+        // (d) HardTimedOut triggers cancel and latches terminal emission strictly once.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            guard.evaluate_watchdog(),
+            crate::turn_guard::WatchdogState::HardTimedOut
+        );
+        guard.trigger_hard_cancel();
+        assert!(guard.is_hard_cancelled());
+        assert!(guard.claim_hard_timeout_notification());
+        assert!(!guard.claim_hard_timeout_notification());
     }
 }
 

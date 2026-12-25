@@ -161,7 +161,8 @@ pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
     tool_id.starts_with("mcp__")
         || matches!(
             tool_id,
-            "gis_local_process"
+            "geo_compute"
+                | "gis_local_process"
                 | "gis_external_execute"
                 | "geo_vector_prepare"
                 | "geo_vector_vectorize"
@@ -477,5 +478,29 @@ mod geo_vector_plan_tests {
                 Verdict::Card { .. }
             ));
         }
+    }
+
+    #[test]
+    fn geo_compute_forces_confirmation_card_under_confirm_changes_and_web_taint() {
+        assert!(is_plannable_extension_side_effect_tool("geo_compute"));
+        assert_eq!(Tier::of_tool("geo_compute"), Tier::Confirm);
+        assert!(matches!(
+            decide(
+                PermissionMode::ConfirmChanges,
+                Tier::of_tool("geo_compute"),
+                &[Step::Unmapped],
+            ),
+            Verdict::Card { .. }
+        ));
+        assert!(matches!(
+            decide_with_cap_and_taint(
+                PermissionMode::FullAccess,
+                Tier::of_tool("geo_compute"),
+                &[Step::Unmapped],
+                None,
+                true,
+            ),
+            Verdict::Card { .. }
+        ));
     }
 }

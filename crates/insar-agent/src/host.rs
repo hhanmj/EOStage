@@ -719,6 +719,9 @@ pub fn host_filled(tool_id: &str) -> &'static [&'static str] {
 /// may name: the fields of each tool's input type above, without
 /// `host_filled` ones. `None` for any other tool.
 pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
+    if tool_id == "geo_compute" {
+        return Some(crate::geo_compute::geo_compute_tool_schema());
+    }
     if matches!(
         tool_id,
         "export_local_table" | "write_local_document" | "export_spatial_vector"
@@ -743,7 +746,7 @@ pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
                     },
                     "description": "获取时间范围：start 与 end 为 RFC 3339 UTC 时间，例如 2026-07-26T00:00:00Z 与 2026-10-26T23:59:59Z"},
                 "filters": {"type": "object",
-                    "description": "数据源筛选条件，可省略；键名以 capabilities_get 为准。SAR（Sentinel-1 等）各键的取值类型：flight_direction 是单个字符串，取 ASCENDING 或 DESCENDING，不是数组；processing_levels、beam_modes、polarizations、platforms 是字符串数组，只有一个值也写成数组，例如 processing_levels 写成只含 SLC 一个元素的数组；relative_orbit、frame、path 是整数。Sentinel-1 陆地常规区域（含中国各省及中低纬度大陆）主力采集 IW 模式的 VV+VH 双极化（ASF 检索若只填单个 VV 会仅匹配罕见单极化而漏掉全部 VV+VH 常规产品），HH 与 HH+HV 仅用于极地冰盖和海冰海域；除非用户明确要求单极化或 HH，陆地常规检索请省略 polarizations，或同时填写 VV+VH 与 VV"},
+                    "description": "数据源筛选条件，可省略；键名以 capabilities_get 为准。SAR（Sentinel-1 等）各键的取值类型：flight_direction 是单个字符串，取 ASCENDING 或 DESCENDING，不是数组；processing_levels、beam_modes、polarizations、platforms 是字符串数组，只有一个值也写成数组，例如 processing_levels 写成只含 SLC 一个元素的数组；relative_orbit、frame、path 是整数。NISAR L 波段 RSLC 的 frame_coverage 仅支持 FULL 或 PARTIAL（检索全部请直接省略该字段，不要填 ALL/ANY/BOTH/空串）；NISAR S 波段（science.nisar.s.ssar.rslc.v1）不支持 frame_coverage。Sentinel-1 陆地常规区域（含中国各省及中低纬度大陆）主力采集 IW 模式的 VV+VH 双极化（ASF 检索若只填单个 VV 会仅匹配罕见单极化而漏掉全部 VV+VH 常规产品），HH 与 HH+HV 仅用于极地冰盖和海冰海域；除非用户明确要求单极化或 HH，陆地常规检索请省略 polarizations，或同时填写 VV+VH 与 VV"},
             }),
         ),
         "working_aoi_set" => (
@@ -1500,5 +1503,23 @@ fn compact_source_list(val: Value) -> Value {
             }
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod nisar_schema_tests {
+    use super::*;
+
+    #[test]
+    fn search_start_schema_documents_nisar_frame_coverage_constraints() {
+        let schema = plan_input_schema("search_start").expect("search_start schema");
+        let desc = schema
+            .pointer("/properties/filters/description")
+            .and_then(Value::as_str)
+            .expect("filters description");
+        assert!(desc.contains("frame_coverage"));
+        assert!(desc.contains("FULL"));
+        assert!(desc.contains("PARTIAL"));
+        assert!(desc.contains("science.nisar.s.ssar.rslc.v1"));
     }
 }

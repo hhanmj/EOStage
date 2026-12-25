@@ -960,6 +960,15 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
         tools.extend(crate::hyp3_agent::extension_tools());
         tools.extend(crate::insar_assistant_tools::extension_tools());
+        if std::env::var_os(insar_agent::geo_compute::DISABLE_GEO_COMPUTE_ENV)
+            .is_none_or(|v| v != "1")
+        {
+            tools.push(ToolDescription {
+                name: "geo_compute".into(),
+                description: "在当前工作区的可写沙盒（scripts/ 与 scratch/）内受控执行 Python 科学计算脚本，支持原地脚本覆写迭代、默认断网、环境变量清洗、自动数值体检与宿主级 .eostage/lineage.jsonl 血缘记录。".into(),
+                parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+            });
+        }
         tools.extend([
             ToolDescription {
                 name: "gis_external_execute".into(),
@@ -1480,6 +1489,35 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
                 None
             }
+            "geo_compute" => {
+                let parsed: Result<insar_agent::geo_compute::GeoComputeInput, _> =
+                    serde_json::from_value(clean);
+                match parsed {
+                    Err(err) => {
+                        return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "TOOL_ARGS_INVALID",
+                            "error": err.to_string(),
+                        })));
+                    }
+                    Ok(input) => {
+                        if let Err(err) =
+                            insar_agent::geo_compute::validate_geo_compute_input(&input)
+                        {
+                            return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                                &json!({
+                                    "ok": false,
+                                    "tool_id": tool_id,
+                                    "code": "TOOL_ARGS_INVALID",
+                                    "error": err.to_string(),
+                                }),
+                            ));
+                        }
+                    }
+                }
+                None
+            }
             "gis_external_execute" => {
                 let app_data_dir = self.inner.data_root()?;
                 let configured_root = self.inner.application_default_output_root().ok().flatten();
@@ -1847,6 +1885,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
             };
             return Some(Ok(result));
         }
+        if tool_id == "geo_compute" {
+            let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            return Some(self.call_geo_compute_extension_tool(input, &cancel_flag));
+        }
         if matches!(
             tool_id,
             "gis_toolchains_status" | "gis_local_process" | "gis_external_execute"
@@ -2056,6 +2098,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 "code": "AGENT_TOOL_CANCELLED",
                 "message_zh": "当前工具执行已取消。",
             })));
+        }
+        if tool_id == "geo_compute" {
+            return Some(self.call_geo_compute_extension_tool(input, cancel_flag));
         }
         if tool_id == "open_geodata_query" {
             let Some(app_data_dir) = self.inner.data_root() else {
@@ -4045,6 +4090,149 @@ impl DesktopGeeAgentService {
             }
             _ => Err(ErrorClass::Unsupported),
         }
+    }
+
+    fn call_geo_compute_extension_tool(
+        &self,
+        input: &Value,
+        cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Value, ErrorClass> {
+        let tool_id = "geo_compute";
+        let clean_input = match self.verify_persisted_extension_approval(tool_id, input) {
+            Ok(v) => v,
+            Err(denied) => return Ok(denied),
+        };
+        let Some(app_data_dir) = self.inner.data_root() else {
+            return Err(ErrorClass::Internal);
+        };
+        let session_id = input
+            .get("_eostage_session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut stripped = clean_input;
+        if let Some(obj) = stripped.as_object_mut() {
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
+            obj.remove("_eostage_approval_plan_id");
+        }
+        let parsed: insar_agent::geo_compute::GeoComputeInput =
+            match serde_json::from_value(stripped) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "error": "TOOL_ARGS_INVALID",
+                        "message": err.to_string(),
+                    }));
+                }
+            };
+        let ws_lookup = self.inner.with_store(|store| {
+            let ws = store.get_workspace(&parsed.workspace_id).map_err(|_| ())?;
+            let mounts = store
+                .list_workspace_mounts(&parsed.workspace_id)
+                .map_err(|_| ())?;
+            Ok::<_, ()>((ws, mounts))
+        });
+        let (ws_rec, mount_recs) = match ws_lookup {
+            Ok(Ok((Some(ws), mounts))) => (ws, mounts),
+            Ok(Ok((None, _))) => {
+                return Ok(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": "WORKSPACE_NOT_FOUND",
+                    "message": format!("workspace '{}' not found", parsed.workspace_id),
+                }));
+            }
+            _ => {
+                return Ok(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": "WORKSPACE_LOOKUP_FAILED",
+                    "message": "failed to load workspace metadata from store",
+                }));
+            }
+        };
+        let ws_root = ws_rec
+            .root_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(&ws_rec.scratch_root)
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from(&ws_rec.scratch_root))
+            });
+        let mut ro_mounts = Vec::new();
+        let mut mount_bindings = Vec::new();
+        for m in mount_recs {
+            if m.access_mode.as_str() == "read_only_mount" {
+                if let Ok(uri) = insar_agent::data_uri::DataURI::parse(&m.uri) {
+                    if let insar_agent::data_uri::DataURI::File { ref path } = uri {
+                        ro_mounts.push(path.clone());
+                    }
+                    mount_bindings.push(insar_agent::compute_target::MountBinding {
+                        alias: m.alias,
+                        uri,
+                        read_only: true,
+                    });
+                }
+            }
+        }
+        let ws_root_for_scrub = ws_root.clone();
+        let policy =
+            insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(ws_root, ro_mounts);
+        Ok(
+            match crate::compute_local::execute_geo_compute_request(
+                &app_data_dir,
+                &policy,
+                &mount_bindings,
+                &parsed,
+                session_id,
+                cancel_flag,
+            ) {
+                Ok(out) => {
+                    let mut val =
+                        serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
+                    // Strip local file:/// URIs and scrub absolute path tokens inline
+                    // inside stdout/stderr so multi-line Python tracebacks survive
+                    // sanitize_for_agent_trace and record_extension_execution cleanly.
+                    if let Some(logs) = val.get_mut("logs").and_then(Value::as_object_mut) {
+                        for key in ["stdout", "stderr"] {
+                            if let Some(s) = logs.get(key).and_then(Value::as_str) {
+                                let scrubbed = crate::compute_local::redact_paths_preserve_trace(
+                                    s,
+                                    Some(&ws_root_for_scrub),
+                                );
+                                logs.insert(key.to_owned(), json!(scrubbed));
+                            }
+                        }
+                    }
+                    if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut)
+                    {
+                        for art in artifacts {
+                            if let Some(obj) = art.as_object_mut() {
+                                obj.remove("uri");
+                                obj.insert("workspace_id".to_owned(), json!(out.workspace_id));
+                            }
+                        }
+                    }
+                    crate::gee_cloud_suite::sanitize_for_agent_trace(&val)
+                }
+                Err(err) => {
+                    let scrubbed_err = crate::compute_local::redact_paths_preserve_trace(
+                        &err,
+                        Some(&ws_root_for_scrub),
+                    );
+                    crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "error": scrubbed_err,
+                    }))
+                }
+            },
+        )
     }
 
     fn call_gis_extension_tool(&self, tool_id: &str, input: &Value) -> Result<Value, ErrorClass> {
@@ -10081,8 +10269,8 @@ data: [DONE]
         // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
         // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
         // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
-        // + 7 InSAR assistant tools (Phase 3B)
-        assert_eq!(tools.len(), 37);
+        // + 7 InSAR assistant tools (Phase 3B) + 1 geo_compute
+        assert_eq!(tools.len(), 38);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
@@ -11598,9 +11786,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 27 base non-plugin tools (including 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 28 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 27, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 28, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -11672,7 +11860,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 35);
+        assert_eq!(svc.application_extension_tools().len(), 36);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -11681,7 +11869,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 36);
+        assert_eq!(svc.application_extension_tools().len(), 37);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -11694,7 +11882,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 37);
+        assert_eq!(svc.application_extension_tools().len(), 38);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -11734,7 +11922,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 29);
+        assert_eq!(svc.application_extension_tools().len(), 30);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -11754,7 +11942,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 27);
+        assert_eq!(svc.application_extension_tools().len(), 28);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -11766,7 +11954,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 25);
+        assert_eq!(tools_web_disabled.len(), 26);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -11784,7 +11972,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 27);
+        assert_eq!(tools_web_reenabled.len(), 28);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -12453,7 +12641,7 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 37);
+        assert_eq!(gee_tools.len(), 38);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
         assert!(gee_tools

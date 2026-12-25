@@ -1709,8 +1709,8 @@ export function DesktopActivityRail({
                           aria-label={t("shell.titlebar.dataCatalog")}
                           title={
                             activeDataSourceLabel
-                              ? `${t("shell.titlebar.dataCatalog")}（${activeDataSourceLabel} · ${modShortcut("K")}）`
-                              : `${t("shell.titlebar.dataCatalog")} (${modShortcut("K")})`
+                              ? `${t("shell.titlebar.dataCatalog")}（${activeDataSourceLabel}）`
+                              : t("shell.titlebar.dataCatalog")
                           }
                           aria-expanded={dataCatalogOpen}
                           className={cn(

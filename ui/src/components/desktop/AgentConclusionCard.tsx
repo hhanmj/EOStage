@@ -36,6 +36,8 @@ export interface AgentConclusionCardProps {
   item: StreamConclusionItem;
   exportedFiles?: readonly AgentExportCard[];
   agentTasks?: ApplicationTask[];
+  /** Task IDs already owned by another card (e.g., an approved confirm card) in this turn or an earlier turn. */
+  suppressedTaskIds?: ReadonlySet<string> | readonly string[];
   isEvidenceExpanded?: boolean;
   onToggleEvidenceExpand?: (runId: string) => void;
   onTaskAction?: (
@@ -99,6 +101,7 @@ export function AgentConclusionCard({
   item,
   exportedFiles = [],
   agentTasks = [],
+  suppressedTaskIds,
   onTaskAction,
   showActionBar,
   evidenceOnly = false,
@@ -184,8 +187,22 @@ export function AgentConclusionCard({
     return null;
   }, [agentTasks, batchLabelsById, displayEvidenceRefs, item.claims, projEvidence.status, summary]);
 
-  const taskRefs = projEvidence.refs.filter((r) => r.kind === "task");
-  const taskModels = buildTaskCardModels(taskRefs, agentTasks);
+  const suppressedTaskIdSet = useMemo(() => {
+    if (!suppressedTaskIds) return null;
+    return suppressedTaskIds instanceof Set ? suppressedTaskIds : new Set(suppressedTaskIds);
+  }, [suppressedTaskIds]);
+  const taskRefs = projEvidence.refs.filter(
+    (r) => r.kind === "task" && (!suppressedTaskIdSet || !suppressedTaskIdSet.has(r.id))
+  );
+  const rawTaskModels = buildTaskCardModels(taskRefs, agentTasks);
+  const taskModels = useMemo(() => {
+    const seen = new Set<string>();
+    return rawTaskModels.filter((m) => {
+      if (seen.has(m.taskId)) return false;
+      seen.add(m.taskId);
+      return true;
+    });
+  }, [rawTaskModels]);
   const shouldRenderActionBar =
     showActionBar ?? Boolean(onRetryTurn || onStopRun || usageTotal || citationEvidence);
 

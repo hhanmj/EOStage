@@ -62,6 +62,7 @@ export function DesktopAssistantWidget({
   // 全局 Ctrl+K / Cmd+K 快捷键监听
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCmdkOpen((prev) => !prev);

@@ -2156,7 +2156,6 @@ export function ManualConditionsPanel({
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between">
         <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.source")}</span>
-        <span className="text-xs text-sp-text-muted font-mono">{modShortcut("K")}</span>
       </div>
 
       <div

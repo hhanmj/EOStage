@@ -84,6 +84,8 @@ export function SharedMapLibreView({
   const styleReadyRef = useRef(false);
   const projectionRef = useRef<MapLibreProjectionType>(projection);
   const prevProjectionRef = useRef<MapLibreProjectionType>(projection);
+  const appliedTerrainActiveRef = useRef<boolean | null>(null);
+  const appliedSkyProjectionRef = useRef<MapLibreProjectionType | null>(null);
   const terrainRef = useRef(terrainEnabled);
   const minTerrainZoomRef = useRef(minTerrainZoom);
   const basemapVisibleRef = useRef(basemapVisible);
@@ -135,9 +137,10 @@ export function SharedMapLibreView({
           ensureTerrainSource(map);
         }
         const previousProjection = prevProjectionRef.current;
-        applyProjectionGuardrails(map, {
+        const result = applyProjectionGuardrails(map, {
           projection: projectionRef.current,
           previousProjection,
+          previousTerrainActive: appliedTerrainActiveRef.current,
           terrainRequested: terrainRef.current,
           terrainSourceId: TERRAIN_SOURCE_ID,
           hillshadeLayerId: "globe-hillshade",
@@ -145,11 +148,18 @@ export function SharedMapLibreView({
           reducedMotion,
           minTerrainZoom: minTerrainZoomRef.current,
         });
+        appliedTerrainActiveRef.current = result.terrainActive;
         if (switchProjection) {
           prevProjectionRef.current = projectionRef.current;
         }
-        if (projectionRef.current === "globe" && typeof map.setSky === "function") {
-          map.setSky(GLOBE_SKY);
+        if (typeof map.setSky === "function") {
+          if (projectionRef.current === "globe" && appliedSkyProjectionRef.current !== "globe") {
+            map.setSky(GLOBE_SKY);
+            appliedSkyProjectionRef.current = "globe";
+          } else if (projectionRef.current === "mercator" && appliedSkyProjectionRef.current === "globe") {
+            map.setSky(undefined as never);
+            appliedSkyProjectionRef.current = "mercator";
+          }
         }
         if (map.getLayer("globe-basemap")) {
           map.setLayoutProperty("globe-basemap", "visibility", basemapVisibleRef.current ? "visible" : "none");
@@ -192,6 +202,7 @@ export function SharedMapLibreView({
             dragPan: MAP_DRAG_PAN_OPTIONS,
             attributionControl: false,
             refreshExpiredTiles: false,
+            maxTileCacheSize: 512,
             trackResize: false,
             canvasContextAttributes: { antialias: true },
           });
@@ -235,6 +246,8 @@ export function SharedMapLibreView({
           map.on("style.load", () => {
             if (disposed) return;
             styleReadyRef.current = true;
+            appliedTerrainActiveRef.current = null;
+            appliedSkyProjectionRef.current = null;
             syncGuardrails(map, true);
             setStyleVersion((v) => v + 1);
           });
@@ -280,6 +293,8 @@ export function SharedMapLibreView({
     if (!mapApi || appliedStyleRef.current === signature) return;
     appliedStyleRef.current = signature;
     styleReadyRef.current = false;
+    appliedTerrainActiveRef.current = null;
+    appliedSkyProjectionRef.current = null;
     mapApi.setStyle(
       buildGlobeMapStyle({
         basemapKey,
