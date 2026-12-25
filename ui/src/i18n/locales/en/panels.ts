@@ -1782,5 +1782,7 @@ layerManagerGeodataMosaic: "Tile mosaic result",
     sbasWarningSeamResidualHigh: "High SBAS stack cross-subswath seam residual (>0.35 rad)",
     sbasWarningLowOverlapPairs: "One or more SBAS pairs have insufficient high-coherence overlap pixels",
     sbasWarningPostMergeRmseHigh: "High SBAS stack post-merge re-wrapped phase RMSE (>0.35 rad)",
+    qcMetricCompletedPairs: "Completed pairs",
+    qcMetricResumedPairs: "Resumed pairs",
   },
 };

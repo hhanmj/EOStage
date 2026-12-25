@@ -1777,5 +1777,7 @@ layerManagerGeodataMosaic: "瓦片拼接成果",
     sbasWarningSeamResidualHigh: "SBAS 栈跨子条带接缝残差偏高（>0.35 rad）",
     sbasWarningLowOverlapPairs: "SBAS 栈存在子条带重叠区高相干像元不足的干涉对",
     sbasWarningPostMergeRmseHigh: "SBAS 栈拼接后重缠绕相位 RMSE 偏高（>0.35 rad）",
+    qcMetricCompletedPairs: "已完成干涉对",
+    qcMetricResumedPairs: "复用缓存对",
   },
 } as const;

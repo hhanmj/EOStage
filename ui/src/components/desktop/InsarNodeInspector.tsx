@@ -109,7 +109,7 @@ export interface InsarNodeInspectorProps {
   onRunLocalBurst?: (inputs: LocalBurstPairInputs) => Promise<void> | void;
   localBurstRunning?: boolean;
   localSbasInputs?: LocalSbasStackInputs | null;
-  onUpdateLocalSbasInputs?: (inputs: LocalSbasStackInputs) => void;
+  onUpdateLocalSbasInputs?: (inputs: LocalSbasStackInputs) => Promise<boolean | void> | void;
   onPreflightLocalSbas?: (inputs: LocalSbasStackInputs) => Promise<void> | void;
   localSbasPreflightResult?: LocalSbasPreflightResponse | null;
   localSbasPreflightError?: string | null;
@@ -168,6 +168,8 @@ const QC_METRIC_LABEL_KEYS: Record<string, MessageKey> = {
   dem_corr_corrected: "panels.insarWorkbench.qcMetricDemCorrCorrected",
   valid_retention_ratio: "panels.insarWorkbench.qcMetricValidRetention",
   pair_count: "panels.insarWorkbench.qcMetricPairCount",
+  completed_pairs: "panels.insarWorkbench.qcMetricCompletedPairs",
+  resumed_pairs: "panels.insarWorkbench.qcMetricResumedPairs",
   epoch_count: "panels.insarWorkbench.qcMetricEpochCount",
   min_mm_yr: "panels.insarWorkbench.qcMetricMinMmYr",
   max_mm_yr: "panels.insarWorkbench.qcMetricMaxMmYr",
@@ -273,6 +275,8 @@ const QC_METRIC_PHYSICAL_ORDER: readonly string[] = [
   "esd_coherence",
   "esd_overlap_pixels",
   // 8. Multi-subswath SBAS stack seam QC
+  "completed_pairs",
+  "resumed_pairs",
   "max_seam_residual_rad",
   "low_overlap_warning_pairs",
   "max_post_merge_rewrap_rmse_rad",
@@ -288,55 +292,66 @@ function formatQcWarningPill(
   demCoverageRatio: unknown,
   t: ReturnType<typeof useI18n>["t"],
 ): string {
-  if (warning === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED") {
-    return t("panels.insarWorkbench.burstWarningNoDemPill");
-  }
-  if (warning === "PARTIAL_DEM_COVERAGE") {
-    if (typeof demCoverageRatio === "number" && Number.isFinite(demCoverageRatio)) {
-      const pct = demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio;
-      return t("panels.insarWorkbench.burstWarningPartialDemPill", {
-        pct: `${pct.toFixed(1)}%`,
-      });
+  const localizeCode = (code: string): string => {
+    if (code === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED") {
+      return t("panels.insarWorkbench.burstWarningNoDemPill");
     }
-    return t("panels.insarWorkbench.burstWarningPartialDemPillShort");
+    if (code === "PARTIAL_DEM_COVERAGE") {
+      if (typeof demCoverageRatio === "number" && Number.isFinite(demCoverageRatio)) {
+        const pct = demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio;
+        return t("panels.insarWorkbench.burstWarningPartialDemPill", {
+          pct: `${pct.toFixed(1)}%`,
+        });
+      }
+      return t("panels.insarWorkbench.burstWarningPartialDemPillShort");
+    }
+    if (code === "MCF_FALLBACK_TO_QGFF") {
+      return t("panels.insarWorkbench.burstWarningMcfFallbackPill");
+    }
+    if (code === "SUBSWATH_SEAM_RESIDUAL_HIGH") {
+      return t("panels.insarWorkbench.burstWarningSeamResidualHigh");
+    }
+    if (code === "SUBSWATH_LOW_OVERLAP_COHERENCE") {
+      return t("panels.insarWorkbench.burstWarningSeamLowOverlap");
+    }
+    if (code === "SUBSWATH_POST_MERGE_RMSE_HIGH") {
+      return t("panels.insarWorkbench.burstWarningPostMergeRmseHigh");
+    }
+    if (code === "SBAS_STACK_SEAM_RESIDUAL_HIGH") {
+      return t("panels.insarWorkbench.sbasWarningSeamResidualHigh");
+    }
+    if (code === "SBAS_STACK_LOW_OVERLAP_PAIRS") {
+      return t("panels.insarWorkbench.sbasWarningLowOverlapPairs");
+    }
+    if (code === "SBAS_STACK_POST_MERGE_RMSE_HIGH") {
+      return t("panels.insarWorkbench.sbasWarningPostMergeRmseHigh");
+    }
+    if (code === "Post-processing QC verdict is stale due to upstream parameter override") {
+      return t("panels.insarWorkbench.qcWarnPostProcessStale");
+    }
+    if (
+      code ===
+      "Stage cache invalidated by current recipe parameter overrides or changed inputs"
+    ) {
+      return t("panels.insarWorkbench.qcWarnStageCacheInvalidated");
+    }
+    if (code === "Stack requires spatial clip/align before inversion") {
+      return t("panels.insarWorkbench.qcWarnClipAlignRequired");
+    }
+    if (code === "One or more pairs lack conncomp layers; keep unwrap_error_method=no") {
+      return t("panels.insarWorkbench.qcWarnConncompMissing");
+    }
+    return code;
+  };
+  const pairMatch = /^(\d{8})_(\d{8}):\s*(.+)$/.exec(warning.trim());
+  if (pairMatch) {
+    return `${pairMatch[1]}→${pairMatch[2]}: ${localizeCode(pairMatch[3].trim())}`;
   }
-  if (warning === "MCF_FALLBACK_TO_QGFF") {
-    return t("panels.insarWorkbench.burstWarningMcfFallbackPill");
+  const genericPrefix = /^([A-Za-z0-9._-]+):\s*([A-Z][A-Z0-9_]+)$/.exec(warning.trim());
+  if (genericPrefix) {
+    return `${genericPrefix[1]}: ${localizeCode(genericPrefix[2])}`;
   }
-  if (warning === "SUBSWATH_SEAM_RESIDUAL_HIGH") {
-    return t("panels.insarWorkbench.burstWarningSeamResidualHigh");
-  }
-  if (warning === "SUBSWATH_LOW_OVERLAP_COHERENCE") {
-    return t("panels.insarWorkbench.burstWarningSeamLowOverlap");
-  }
-  if (warning === "SUBSWATH_POST_MERGE_RMSE_HIGH") {
-    return t("panels.insarWorkbench.burstWarningPostMergeRmseHigh");
-  }
-  if (warning === "SBAS_STACK_SEAM_RESIDUAL_HIGH") {
-    return t("panels.insarWorkbench.sbasWarningSeamResidualHigh");
-  }
-  if (warning === "SBAS_STACK_LOW_OVERLAP_PAIRS") {
-    return t("panels.insarWorkbench.sbasWarningLowOverlapPairs");
-  }
-  if (warning === "SBAS_STACK_POST_MERGE_RMSE_HIGH") {
-    return t("panels.insarWorkbench.sbasWarningPostMergeRmseHigh");
-  }
-  if (warning === "Post-processing QC verdict is stale due to upstream parameter override") {
-    return t("panels.insarWorkbench.qcWarnPostProcessStale");
-  }
-  if (
-    warning ===
-    "Stage cache invalidated by current recipe parameter overrides or changed inputs"
-  ) {
-    return t("panels.insarWorkbench.qcWarnStageCacheInvalidated");
-  }
-  if (warning === "Stack requires spatial clip/align before inversion") {
-    return t("panels.insarWorkbench.qcWarnClipAlignRequired");
-  }
-  if (warning === "One or more pairs lack conncomp layers; keep unwrap_error_method=no") {
-    return t("panels.insarWorkbench.qcWarnConncompMissing");
-  }
-  return warning;
+  return localizeCode(warning);
 }
 
 function formatQcMetricValue(
@@ -630,6 +645,7 @@ export function InsarNodeInspector({
     localSbasInputs ?? { epochs: [], dem_path: null },
   );
   const sbasDraftRevRef = useRef<number>(0);
+  const sbasDraftDirtyRef = useRef<boolean>(false);
   const sbasBrowseGenRef = useRef<number>(0);
   const prevSbasProjectIdRef = useRef<string | null | undefined>(projectId);
   const [expandedSbasEpochSubswaths, setExpandedSbasEpochSubswaths] = useState<
@@ -641,6 +657,7 @@ export function InsarNodeInspector({
     return () => {
       mountedRef.current = false;
       browseGenRef.current += 1;
+      sbasBrowseGenRef.current += 1;
     };
   }, []);
 
@@ -678,9 +695,13 @@ export function InsarNodeInspector({
       prevSbasProjectIdRef.current = projectId;
       sbasBrowseGenRef.current += 1;
       sbasDraftRevRef.current += 1;
+      sbasDraftDirtyRef.current = false;
       sbasDraftRef.current = incoming;
       setSbasDraft(incoming);
       setExpandedSbasEpochSubswaths({});
+      return;
+    }
+    if (sbasDraftDirtyRef.current) {
       return;
     }
     const hasIncompleteLocal = sbasDraftRef.current.epochs.some(
@@ -1977,21 +1998,50 @@ export function InsarNodeInspector({
       const isBlankEpoch = isBlankLocalSbasEpoch;
       const validEpochs = sbasDraft.epochs.filter(isCompleteEpoch);
       const canRunSbas = validEpochs.length >= 2;
-      const updateSbasDraftLocal = (next: LocalSbasStackInputs) => {
+      const updateSbasDraftLocal = (
+        updater:
+          | LocalSbasStackInputs
+          | ((prev: LocalSbasStackInputs) => LocalSbasStackInputs),
+        opts?: { structural?: boolean },
+      ): LocalSbasStackInputs => {
+        const next =
+          typeof updater === "function" ? updater(sbasDraftRef.current) : updater;
         sbasDraftRevRef.current += 1;
+        sbasDraftDirtyRef.current = true;
+        if (opts?.structural) {
+          sbasBrowseGenRef.current += 1;
+        }
         sbasDraftRef.current = next;
         setSbasDraft(next);
+        return next;
       };
-      const persistSbas = (next: LocalSbasStackInputs) => {
-        updateSbasDraftLocal(next);
-        const hasHalfFilled = next.epochs.some((ep) => !isCompleteEpoch(ep) && !isBlankEpoch(ep));
-        if (hasHalfFilled) {
+      const persistSbas = async (next: LocalSbasStackInputs): Promise<void> => {
+        const updated = updateSbasDraftLocal(next);
+        const hasHalfFilled = updated.epochs.some(
+          (ep) => !isCompleteEpoch(ep) && !isBlankEpoch(ep),
+        );
+        if (hasHalfFilled || !onUpdateLocalSbasInputs) {
           return;
         }
-        onUpdateLocalSbasInputs?.({
-          ...next,
-          epochs: next.epochs.filter(isCompleteEpoch),
-        });
+        const callProjectId = activeProjectIdRef.current;
+        const savedRev = sbasDraftRevRef.current;
+        try {
+          const ok = await onUpdateLocalSbasInputs({
+            ...updated,
+            epochs: updated.epochs.filter(isCompleteEpoch),
+          });
+          if (mountedRef.current && activeProjectIdRef.current === callProjectId) {
+            if (ok === false) {
+              sbasDraftDirtyRef.current = true;
+            } else if (sbasDraftRevRef.current === savedRev) {
+              sbasDraftDirtyRef.current = false;
+            }
+          }
+        } catch {
+          if (mountedRef.current && activeProjectIdRef.current === callProjectId) {
+            sbasDraftDirtyRef.current = true;
+          }
+        }
       };
       const browseSbasSubswathFile = async (
         epIdx: number,
@@ -2002,7 +2052,7 @@ export function InsarNodeInspector({
       ) => {
         if (!isTauriDesktopHost()) return;
         const startProjectId = activeProjectIdRef.current;
-        const startGen = sbasBrowseGenRef.current;
+        const startGen = ++sbasBrowseGenRef.current;
         const startRev = sbasDraftRevRef.current;
         const picked = await pickLocalBurstFilePath(exts);
         if (!picked) return;
@@ -2028,7 +2078,7 @@ export function InsarNodeInspector({
           return { ...sw, bursts: nextBursts };
         });
         curEpochs[epIdx] = { ...ep, subswaths: nextSw };
-        persistSbas({ ...sbasDraftRef.current, epochs: curEpochs });
+        void persistSbas({ ...sbasDraftRef.current, epochs: curEpochs });
       };
       if (node.node_id === "l1_rslc_pool") {
         return (
@@ -2041,13 +2091,16 @@ export function InsarNodeInspector({
                 type="button"
                 data-testid="insar-sbas-add-epoch-btn"
                 onClick={() =>
-                  updateSbasDraftLocal({
-                    ...sbasDraftRef.current,
-                    epochs: [
-                      ...sbasDraftRef.current.epochs,
-                      { date: null, tiff_path: "", xml_path: "", eof_path: null },
-                    ],
-                  })
+                  updateSbasDraftLocal(
+                    (prev) => ({
+                      ...prev,
+                      epochs: [
+                        ...prev.epochs,
+                        { date: null, tiff_path: "", xml_path: "", eof_path: null },
+                      ],
+                    }),
+                    { structural: true },
+                  )
                 }
                 className="eo-settings-btn-secondary h-7 px-2 text-xs"
               >
@@ -2057,7 +2110,7 @@ export function InsarNodeInspector({
             {sbasDraft.epochs.map((ep, idx) => {
               const epSubswaths = ep.subswaths ?? [];
               const hasMultiSw = epSubswaths.length > 0;
-              const isSwExpanded = Boolean(expandedSbasEpochSubswaths[idx]) || hasMultiSw;
+              const isSwExpanded = expandedSbasEpochSubswaths[idx] ?? hasMultiSw;
               return (
               <div
                 key={`sbas-epoch-${idx}`}
@@ -2071,12 +2124,13 @@ export function InsarNodeInspector({
                   <button
                     type="button"
                     data-testid={`insar-sbas-remove-epoch-${idx}`}
-                    onClick={() =>
-                      persistSbas({
+                    onClick={() => {
+                      sbasBrowseGenRef.current += 1;
+                      void persistSbas({
                         ...sbasDraftRef.current,
                         epochs: sbasDraftRef.current.epochs.filter((_, i) => i !== idx),
-                      })
-                    }
+                      });
+                    }}
                     className="text-xs text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
                   >
                     {t("panels.insarWorkbench.sbasRemoveEpochBtn")}
@@ -2119,7 +2173,7 @@ export function InsarNodeInspector({
                         onClick={() => {
                           if (!isTauriDesktopHost()) return;
                           const startProjectId = activeProjectIdRef.current;
-                          const startGen = sbasBrowseGenRef.current;
+                          const startGen = ++sbasBrowseGenRef.current;
                           const startRev = sbasDraftRevRef.current;
                           void pickLocalBurstFilePath([...exts]).then((picked) => {
                             if (
@@ -2133,7 +2187,7 @@ export function InsarNodeInspector({
                             }
                             const nextEpochs = sbasDraftRef.current.epochs.slice();
                             nextEpochs[idx] = { ...nextEpochs[idx], [field]: picked };
-                            persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                            void persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
                           });
                         }}
                         className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
@@ -2150,7 +2204,7 @@ export function InsarNodeInspector({
                     onClick={() =>
                       setExpandedSbasEpochSubswaths((prev) => ({
                         ...prev,
-                        [idx]: !prev[idx],
+                        [idx]: !(prev[idx] ?? hasMultiSw),
                       }))
                     }
                     className="text-xs text-sp-text-muted hover:text-sp-text cursor-pointer"
@@ -2185,7 +2239,8 @@ export function InsarNodeInspector({
                                       },
                                     ].sort((a, b) => a.subswath.localeCompare(b.subswath));
                                 nextEpochs[idx] = { ...cur, subswaths: nextSw };
-                                persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                                sbasBrowseGenRef.current += 1;
+                                void persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
                               }}
                               className={cn(
                                 "h-6 rounded-sp-sm border px-2 text-xs font-mono cursor-pointer",
@@ -2236,10 +2291,13 @@ export function InsarNodeInspector({
                                         : g,
                                     ),
                                   };
-                                  updateSbasDraftLocal({
-                                    ...sbasDraftRef.current,
-                                    epochs: nextEpochs,
-                                  });
+                                  updateSbasDraftLocal(
+                                    {
+                                      ...sbasDraftRef.current,
+                                      epochs: nextEpochs,
+                                    },
+                                    { structural: true },
+                                  );
                                 }}
                                 className="text-xs text-sp-accent hover:underline cursor-pointer"
                               >
@@ -2271,7 +2329,8 @@ export function InsarNodeInspector({
                                             : g,
                                         ),
                                       };
-                                      persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                                      sbasBrowseGenRef.current += 1;
+                                      void persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
                                     }}
                                     className="text-xs text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
                                   >
@@ -2349,12 +2408,13 @@ export function InsarNodeInspector({
                                             : g,
                                         ),
                                       };
-                                      persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
+                                      void persistSbas({ ...sbasDraftRef.current, epochs: nextEpochs });
                                     }}
                                     className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
                                   />
                                   <button
                                     type="button"
+                                    data-testid={`insar-sbas-epoch-${idx}-sw-${sw.subswath}-burst-${bIdx}-browse-${field}`}
                                     onClick={() =>
                                       void browseSbasSubswathFile(idx, sw.subswath, bIdx, field, [
                                         ...exts,
@@ -2409,11 +2469,23 @@ export function InsarNodeInspector({
                 />
                 <button
                   type="button"
+                  data-testid="insar-sbas-dem-browse-btn"
                   onClick={() => {
                     if (!isTauriDesktopHost()) return;
+                    const startProjectId = activeProjectIdRef.current;
+                    const startGen = ++sbasBrowseGenRef.current;
+                    const startRev = sbasDraftRevRef.current;
                     void pickLocalBurstFilePath(["tif", "tiff"]).then((picked) => {
-                      if (!picked) return;
-                      persistSbas({ ...sbasDraft, dem_path: picked });
+                      if (
+                        !picked ||
+                        !mountedRef.current ||
+                        activeProjectIdRef.current !== startProjectId ||
+                        sbasBrowseGenRef.current !== startGen ||
+                        sbasDraftRevRef.current !== startRev
+                      ) {
+                        return;
+                      }
+                      void persistSbas({ ...sbasDraftRef.current, dem_path: picked });
                     });
                   }}
                   className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
@@ -3038,12 +3110,24 @@ export function InsarNodeInspector({
                     (qcReport.metrics.subswath_merge_qc as { subswaths?: unknown[] }).subswaths,
                   ),
               );
+              const hasSbasSubswathSummaryCard = Boolean(
+                Array.isArray(qcReport?.metrics?.subswaths) &&
+                  qcReport.metrics.subswaths.length >= 2,
+              );
+              const sbasDuplicateKeys = new Set([
+                "subswaths",
+                "max_seam_residual_rad",
+                "low_overlap_warning_pairs",
+                "max_post_merge_rewrap_rmse_rad",
+              ]);
               const visibleMetricEntries = qcReport
                 ? Object.entries(qcReport.metrics)
                     .filter(
-                      ([k]) =>
+                      ([k, v]) =>
                         !k.endsWith("_data_url") &&
-                        !(hasSubswathSummaryCard && k === "subswath_merge_qc"),
+                        !(hasSubswathSummaryCard && k === "subswath_merge_qc") &&
+                        !(hasSbasSubswathSummaryCard && sbasDuplicateKeys.has(k)) &&
+                        !(v !== null && typeof v === "object" && !Array.isArray(v)),
                     )
                     .sort(([a], [b]) => getMetricOrderIndex(a) - getMetricOrderIndex(b))
                 : [];

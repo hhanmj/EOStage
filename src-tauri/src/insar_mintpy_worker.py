@@ -220,13 +220,16 @@ def analyze_pair_stack_geometry(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     has_overlap = crs_consistent and (max_x > min_x) and (max_y > min_y)
 
     all_clipped = all(p["is_clipped"] for p in pairs)
+    any_clipped = any(p["is_clipped"] for p in pairs)
     same_dims = all(m["width"] == ref["width"] and m["height"] == ref["height"] for m in metas)
     same_bounds = all(
         abs(m["bounds"][i] - ref["bounds"][i]) <= max(ref["dx"], ref["dy"]) * 0.25
         for m in metas
         for i in range(4)
     )
-    needs_clip_align = not (same_dims and same_bounds and crs_consistent)
+    needs_clip_align = not (
+        same_dims and same_bounds and crs_consistent and (all_clipped or not any_clipped)
+    )
 
     epochs = sorted(
         {

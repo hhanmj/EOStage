@@ -206,6 +206,7 @@ export function InsarStandardWorkbenchView({
   const [burstRunningByProject, setBurstRunningByProject] = useState<Record<string, boolean>>({});
   const [burstLogsByProject, setBurstLogsByProject] = useState<Record<string, string[]>>({});
   const activeProjectIdRef = useRef<string | null>(null);
+  const sbasSaveReqIdByProjectRef = useRef<Record<string, number>>({});
   const sbasPreflightReqIdByProjectRef = useRef<Record<string, number>>({});
   const sbasPreflightGenByProjectRef = useRef<Record<string, number>>({});
   const lastHydratedKeyRef = useRef<string | null>(null);
@@ -998,23 +999,30 @@ export function InsarStandardWorkbenchView({
   }, [canCallProjectApi]);
 
   const handleUpdateLocalSbasInputs = useCallback(
-    async (inputs: LocalSbasStackInputs) => {
-      if (!canCallProjectApi || !inspection) return;
+    async (inputs: LocalSbasStackInputs): Promise<boolean> => {
+      if (!canCallProjectApi || !inspection) return false;
       const targetProjectId = inspection.manifest.project_id;
+      const myReqId = (sbasSaveReqIdByProjectRef.current[targetProjectId] ?? 0) + 1;
+      sbasSaveReqIdByProjectRef.current[targetProjectId] = myReqId;
       invalidateSbasPreflight(targetProjectId);
       try {
         const next = await updateInsarProjectRecipe({
           project_id: targetProjectId,
           local_sbas_inputs: inputs,
         });
-        if (activeProjectIdRef.current === targetProjectId) {
+        if (
+          activeProjectIdRef.current === targetProjectId &&
+          sbasSaveReqIdByProjectRef.current[targetProjectId] === myReqId
+        ) {
           applyInspection(next);
         }
+        return true;
       } catch (err) {
         emitTopToast({
           tone: "danger",
           text: err instanceof Error ? err.message : String(err),
         });
+        return false;
       }
     },
     [applyInspection, canCallProjectApi, inspection, invalidateSbasPreflight],
@@ -1701,7 +1709,7 @@ export function InsarStandardWorkbenchView({
             onRunLocalBurst={handleRunLocalBurst}
             localBurstRunning={activeBurstRunning}
             localSbasInputs={inspection?.manifest.local_sbas_inputs ?? null}
-            onUpdateLocalSbasInputs={(inp) => void handleUpdateLocalSbasInputs(inp)}
+            onUpdateLocalSbasInputs={(inp) => handleUpdateLocalSbasInputs(inp)}
             onPreflightLocalSbas={handlePreflightLocalSbas}
             localSbasPreflightResult={activeSbasPreflightResult}
             localSbasPreflightError={activeSbasPreflightError}

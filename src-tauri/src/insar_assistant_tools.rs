@@ -1249,6 +1249,24 @@ fn validate_sbas_epochs_arg(
                 false,
             )?;
         } else {
+            if !ep.tiff_path.trim().is_empty() {
+                validate_safe_path(
+                    tool_id,
+                    &format!("epochs[{i}].tiff_path"),
+                    &ep.tiff_path,
+                    false,
+                    false,
+                )?;
+            }
+            if !ep.xml_path.trim().is_empty() {
+                validate_safe_path(
+                    tool_id,
+                    &format!("epochs[{i}].xml_path"),
+                    &ep.xml_path,
+                    false,
+                    false,
+                )?;
+            }
             if !(2..=3).contains(&ep.subswaths.len()) {
                 return Err(err_response(
                     tool_id,
@@ -2384,55 +2402,91 @@ fn exec_create_or_configure(
                 None
             });
 
-        let local_sbas_inputs = args
-            .epochs
-            .map(|eps| {
-                Some(LocalSbasStackInputs {
-                    epochs: eps
-                        .into_iter()
-                        .map(|e| LocalSbasEpochInput {
+        let has_sbas_option_only = args.esd_enabled.is_some()
+            || args.seam_blend_mode.is_some()
+            || args.seam_feather_half_width_px.is_some();
+        let local_sbas_inputs = if let Some(eps) = args.epochs {
+            Some(Some(LocalSbasStackInputs {
+                epochs: eps
+                    .into_iter()
+                    .map(|e| {
+                        let is_ms = !e.subswaths.is_empty();
+                        LocalSbasEpochInput {
                             date: e.date,
-                            tiff_path: e.tiff_path,
-                            xml_path: e.xml_path,
+                            tiff_path: if is_ms && e.tiff_path.trim().is_empty() {
+                                String::new()
+                            } else {
+                                e.tiff_path
+                            },
+                            xml_path: if is_ms && e.xml_path.trim().is_empty() {
+                                String::new()
+                            } else {
+                                e.xml_path
+                            },
                             eof_path: e.eof_path,
                             subswaths: e.subswaths,
-                        })
-                        .collect(),
-                    dem_path: args.dem_path.clone(),
+                        }
+                    })
+                    .collect(),
+                dem_path: args.dem_path.clone(),
+                esd_enabled: args.esd_enabled,
+                seam_blend_mode: args.seam_blend_mode.clone(),
+                seam_feather_half_width_px: args.seam_feather_half_width_px,
+            }))
+        } else if let (Some(ref dem), Some(ref m)) = (&args.dem_path, &existing_manifest) {
+            if let Some(mut cur) = m.local_sbas_inputs.clone() {
+                cur.dem_path = Some(dem.clone());
+                if args.esd_enabled.is_some() {
+                    cur.esd_enabled = args.esd_enabled;
+                }
+                if args.seam_blend_mode.is_some() {
+                    cur.seam_blend_mode = args.seam_blend_mode.clone();
+                }
+                if args.seam_feather_half_width_px.is_some() {
+                    cur.seam_feather_half_width_px = args.seam_feather_half_width_px;
+                }
+                Some(Some(cur))
+            } else if args.active_recipe_id.unwrap_or(m.active_recipe_id)
+                == InsarSopRecipeId::Sop02LocalSbas
+            {
+                Some(Some(LocalSbasStackInputs {
+                    epochs: Vec::new(),
+                    dem_path: Some(dem.clone()),
                     esd_enabled: args.esd_enabled,
                     seam_blend_mode: args.seam_blend_mode.clone(),
                     seam_feather_half_width_px: args.seam_feather_half_width_px,
-                })
-            })
-            .or_else(|| {
-                if let (Some(ref dem), Some(ref m)) = (&args.dem_path, &existing_manifest) {
-                    if let Some(mut cur) = m.local_sbas_inputs.clone() {
-                        cur.dem_path = Some(dem.clone());
-                        if args.esd_enabled.is_some() {
-                            cur.esd_enabled = args.esd_enabled;
-                        }
-                        if args.seam_blend_mode.is_some() {
-                            cur.seam_blend_mode = args.seam_blend_mode.clone();
-                        }
-                        if args.seam_feather_half_width_px.is_some() {
-                            cur.seam_feather_half_width_px = args.seam_feather_half_width_px;
-                        }
-                        return Some(Some(cur));
-                    }
-                    if args.active_recipe_id.unwrap_or(m.active_recipe_id)
-                        == InsarSopRecipeId::Sop02LocalSbas
-                    {
-                        return Some(Some(LocalSbasStackInputs {
-                            epochs: Vec::new(),
-                            dem_path: Some(dem.clone()),
-                            esd_enabled: args.esd_enabled,
-                            seam_blend_mode: args.seam_blend_mode.clone(),
-                            seam_feather_half_width_px: args.seam_feather_half_width_px,
-                        }));
-                    }
-                }
+                }))
+            } else {
                 None
-            });
+            }
+        } else if has_sbas_option_only {
+            match existing_manifest
+                .as_ref()
+                .and_then(|m| m.local_sbas_inputs.clone())
+            {
+                Some(mut cur) => {
+                    if args.esd_enabled.is_some() {
+                        cur.esd_enabled = args.esd_enabled;
+                    }
+                    if args.seam_blend_mode.is_some() {
+                        cur.seam_blend_mode = args.seam_blend_mode.clone();
+                    }
+                    if args.seam_feather_half_width_px.is_some() {
+                        cur.seam_feather_half_width_px = args.seam_feather_half_width_px;
+                    }
+                    Some(Some(cur))
+                }
+                None => {
+                    return err_response(
+                        tool_id,
+                        "TOOL_ARGS_INVALID",
+                        "cannot update esd_enabled/seam_blend_mode/seam_feather_half_width_px without existing local_sbas_inputs or epochs",
+                    );
+                }
+            }
+        } else {
+            None
+        };
 
         match update_project_recipe(
             &runtime.project_state,
@@ -2946,35 +3000,119 @@ fn exec_run_local_sbas_and_mintpy(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
         }
     }
+    let pre_insp = inspect_project_readonly(
+        &runtime.project_state,
+        &runtime.ifg_state,
+        data_dir,
+        &InsarProjectInspectRequest {
+            project_id: Some(project_id.clone()),
+            root_dir: None,
+        },
+    )
+    .ok();
+    let prev_sbas = pre_insp
+        .as_ref()
+        .and_then(|i| i.manifest.local_sbas_inputs.as_ref());
+    let prev_overrides = pre_insp.as_ref().map(|i| &i.manifest.param_overrides);
+    let eff_dem = args
+        .dem_path
+        .clone()
+        .or_else(|| prev_sbas.and_then(|s| s.dem_path.clone()));
+    let eff_esd = args
+        .esd_enabled
+        .or_else(|| prev_sbas.and_then(|s| s.esd_enabled));
+    let eff_blend = args
+        .seam_blend_mode
+        .clone()
+        .or_else(|| prev_sbas.and_then(|s| s.seam_blend_mode.clone()));
+    let eff_feather = args
+        .seam_feather_half_width_px
+        .or_else(|| prev_sbas.and_then(|s| s.seam_feather_half_width_px));
+    let eff_max_dt = args.max_temporal_baseline_days.or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("max_temporal_baseline_days"))
+            .and_then(|v| v.as_f64())
+    });
+    let eff_max_bp = args.max_perp_baseline_m.or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("max_perp_baseline_m"))
+            .and_then(|v| v.as_f64())
+    });
+    let eff_k = args.k_nearest.or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("k_nearest"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+    });
+    let eff_ml_rg = args.multilook_range.or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("multilook_range"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+    });
+    let eff_ml_az = args.multilook_azimuth.or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("multilook_azimuth"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+    });
+    let eff_unwrap = args.unwrap_method.clone().or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("unwrap_method"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+    });
+    let eff_coh = args.coherence_threshold.or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("coherence_threshold"))
+            .and_then(|v| v.as_f64())
+    });
+    let eff_geo_res = args.geocode_resolution_deg.or_else(|| {
+        prev_overrides
+            .and_then(|p| p.get("geocode_resolution_deg"))
+            .and_then(|v| v.as_f64())
+    });
+    let executed_epochs: Vec<LocalSbasEpochInput> = args
+        .epochs
+        .into_iter()
+        .map(|e| {
+            let is_ms = !e.subswaths.is_empty();
+            LocalSbasEpochInput {
+                date: e.date,
+                tiff_path: if is_ms && e.tiff_path.trim().is_empty() {
+                    String::new()
+                } else {
+                    e.tiff_path
+                },
+                xml_path: if is_ms && e.xml_path.trim().is_empty() {
+                    String::new()
+                } else {
+                    e.xml_path
+                },
+                eof_path: e.eof_path,
+                subswaths: e.subswaths,
+            }
+        })
+        .collect();
     let ipc_req = LocalSbasStackIpcRequest {
         project_id: Some(project_id.clone()),
         root_dir: args.root_dir.clone(),
-        epochs: args
-            .epochs
-            .into_iter()
-            .map(|e| LocalSbasEpochInput {
-                date: e.date,
-                tiff_path: e.tiff_path,
-                xml_path: e.xml_path,
-                eof_path: e.eof_path,
-                subswaths: e.subswaths,
-            })
-            .collect(),
-        dem_path: args.dem_path.clone(),
-        max_temporal_baseline_days: args.max_temporal_baseline_days,
-        max_perp_baseline_m: args.max_perp_baseline_m,
-        k_nearest: args.k_nearest,
+        epochs: executed_epochs.clone(),
+        dem_path: eff_dem.clone(),
+        max_temporal_baseline_days: eff_max_dt,
+        max_perp_baseline_m: eff_max_bp,
+        k_nearest: eff_k,
         ensure_connected_mst: Some(true),
-        multilook_range: args.multilook_range,
-        multilook_azimuth: args.multilook_azimuth,
-        unwrap_method: args.unwrap_method.clone(),
-        coherence_threshold: args.coherence_threshold,
-        geocode_resolution_deg: args.geocode_resolution_deg,
+        multilook_range: eff_ml_rg,
+        multilook_azimuth: eff_ml_az,
+        unwrap_method: eff_unwrap.clone(),
+        coherence_threshold: eff_coh,
+        geocode_resolution_deg: eff_geo_res,
         resume_skip_valid: Some(true),
         overwrite: Some(false),
-        esd_enabled: args.esd_enabled,
-        seam_blend_mode: args.seam_blend_mode.clone(),
-        seam_feather_half_width_px: args.seam_feather_half_width_px,
+        esd_enabled: eff_esd,
+        seam_blend_mode: eff_blend.clone(),
+        seam_feather_half_width_px: eff_feather,
     };
     let (mut engine_req, sig) = match build_sbas_engine_request(&ipc_req, preview_out_dir) {
         Ok(pair) => pair,
@@ -3015,6 +3153,57 @@ fn exec_run_local_sbas_and_mintpy(
     }
 
     let out_dir_str = out_dir.to_string_lossy().into_owned();
+    let fresh_manifest = match inspect_project_readonly(
+        &runtime.project_state,
+        &runtime.ifg_state,
+        data_dir,
+        &InsarProjectInspectRequest {
+            project_id: Some(project_id.clone()),
+            root_dir: None,
+        },
+    ) {
+        Ok(i) => i.manifest,
+        Err(err) => {
+            let detail = err.context.unwrap_or(err.message_key);
+            return err_response(
+                tool_id,
+                "INSAR_PROJECT_PERSIST_FAILED",
+                format!("failed to re-read project manifest after SBAS run: {detail}"),
+            );
+        }
+    };
+    let mut merged_overrides = fresh_manifest.param_overrides.clone();
+    if let Some(v) = eff_max_dt {
+        merged_overrides.insert("max_temporal_baseline_days".to_owned(), json!(v));
+    }
+    if let Some(v) = eff_max_bp {
+        merged_overrides.insert("max_perp_baseline_m".to_owned(), json!(v));
+    }
+    if let Some(v) = eff_k {
+        merged_overrides.insert("k_nearest".to_owned(), json!(v));
+    }
+    if let Some(v) = eff_ml_rg {
+        merged_overrides.insert("multilook_range".to_owned(), json!(v));
+    }
+    if let Some(v) = eff_ml_az {
+        merged_overrides.insert("multilook_azimuth".to_owned(), json!(v));
+    }
+    if let Some(ref v) = eff_unwrap {
+        merged_overrides.insert("unwrap_method".to_owned(), json!(v));
+    }
+    if let Some(v) = eff_coh {
+        merged_overrides.insert("coherence_threshold".to_owned(), json!(v));
+    }
+    if let Some(v) = eff_geo_res {
+        merged_overrides.insert("geocode_resolution_deg".to_owned(), json!(v));
+    }
+    let synced_sbas_inputs = LocalSbasStackInputs {
+        epochs: executed_epochs,
+        dem_path: eff_dem,
+        esd_enabled: eff_esd,
+        seam_blend_mode: eff_blend,
+        seam_feather_half_width_px: eff_feather,
+    };
     if let Err(err) = update_project_recipe(
         &runtime.project_state,
         &runtime.ifg_state,
@@ -3024,11 +3213,11 @@ fn exec_run_local_sbas_and_mintpy(
             root_dir: None,
             active_recipe_id: None,
             active_l2_engine: None,
-            param_overrides: None,
+            param_overrides: Some(merged_overrides),
             linked_manifest_id: None,
             linked_mintpy_workspace_dir: Some(Some(out_dir_str.clone())),
             local_burst_inputs: None,
-            local_sbas_inputs: None,
+            local_sbas_inputs: Some(Some(synced_sbas_inputs)),
             aoi_summary: None,
         },
     ) {
@@ -4945,6 +5134,91 @@ mod tests {
         assert!(codes.contains(&"INSAR_SBAS_STACK_SEAM_RESIDUAL_HIGH"));
         assert!(codes.contains(&"INSAR_SBAS_STACK_LOW_OVERLAP_PAIRS"));
         assert!(codes.contains(&"INSAR_SBAS_STACK_POST_MERGE_RMSE_HIGH"));
+
+        // Option-only configure without existing local_sbas_inputs MUST fail closed (Codex M7).
+        let app_data = base.join("app_data");
+        let proj_root = base.join("proj_opt");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&proj_root).unwrap();
+        let rt = InsarAssistantRuntime::default();
+        let created = create_project(
+            &rt.project_state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Opt Only Test".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let opt_fail = exec_create_or_configure(
+            &json!({
+                "project_id": created.project_id,
+                "seam_blend_mode": "midline_hard_cut"
+            }),
+            &app_data,
+            &rt,
+        );
+        assert_eq!(opt_fail["ok"], false);
+        assert_eq!(opt_fail["code"], "TOOL_ARGS_INVALID");
+
+        // Create real dummy files so strict absolute path check passes.
+        for name in [
+            "e1_iw2.tiff",
+            "e1_iw2.xml",
+            "e1_iw3.tiff",
+            "e1_iw3.xml",
+            "e2_iw2.tiff",
+            "e2_iw2.xml",
+            "e2_iw3.tiff",
+            "e2_iw3.xml",
+        ] {
+            fs::write(base.join(name), b"stub").unwrap();
+        }
+        let cfg_ok = exec_create_or_configure(
+            &json!({
+                "project_id": created.project_id,
+                "epochs": ok_epochs,
+                "esd_enabled": true,
+                "seam_blend_mode": "cosine_feather"
+            }),
+            &app_data,
+            &rt,
+        );
+        assert_eq!(cfg_ok["ok"], true, "{cfg_ok}");
+        // Option-only update now merges into existing local_sbas_inputs cleanly.
+        let opt_ok = exec_create_or_configure(
+            &json!({
+                "project_id": created.project_id,
+                "seam_blend_mode": "midline_hard_cut"
+            }),
+            &app_data,
+            &rt,
+        );
+        assert_eq!(opt_ok["ok"], true, "{opt_ok}");
+        let insp = inspect_project_readonly(
+            &rt.project_state,
+            &rt.ifg_state,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            insp.manifest
+                .local_sbas_inputs
+                .as_ref()
+                .unwrap()
+                .seam_blend_mode
+                .as_deref(),
+            Some("midline_hard_cut")
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

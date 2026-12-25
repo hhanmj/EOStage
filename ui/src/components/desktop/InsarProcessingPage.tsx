@@ -1979,8 +1979,12 @@ export function InsarProcessingPage({
             onPushToMap
               ? async (workspaceDirOverride) => {
                   const proj = activeProjectRef.current;
+                  const safeOverride =
+                    typeof workspaceDirOverride === "string"
+                      ? workspaceDirOverride.trim()
+                      : "";
                   const targetWs =
-                    workspaceDirOverride?.trim() ||
+                    safeOverride ||
                     proj?.manifest.linked_mintpy_workspace_dir?.trim() ||
                     null;
                   const ctrl = workbenchControllerRef.current;

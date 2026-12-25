@@ -1169,6 +1169,20 @@ class AppleDoubleSafetyTests(unittest.TestCase):
             summary_shifted = WORKER.analyze_pair_stack_geometry(pairs)
         self.assertTrue(summary_shifted["needs_clip_align"])
 
+        # Pure clipped uniform stack -> False.
+        clipped_pairs = [dict(p, is_clipped=True) for p in pairs]
+        with mock.patch.object(WORKER, "inspect_raster_meta", side_effect=[dict(meta_a), dict(meta_a)]):
+            summary_clipped = WORKER.analyze_pair_stack_geometry(clipped_pairs)
+        self.assertFalse(summary_clipped["needs_clip_align"])
+        self.assertTrue(summary_clipped["all_clipped"])
+
+        # Mixed clipped + raw stack even with identical grids -> True (Codex M3).
+        mixed_pairs = [dict(pairs[0], is_clipped=True), dict(pairs[1], is_clipped=False)]
+        with mock.patch.object(WORKER, "inspect_raster_meta", side_effect=[dict(meta_a), dict(meta_a)]):
+            summary_mixed = WORKER.analyze_pair_stack_geometry(mixed_pairs)
+        self.assertTrue(summary_mixed["needs_clip_align"])
+        self.assertFalse(summary_mixed["all_clipped"])
+
 
 if __name__ == "__main__":
     unittest.main()

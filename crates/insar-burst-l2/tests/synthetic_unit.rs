@@ -4148,11 +4148,211 @@ fn sbas_multi_subswath_contract_validation_and_unified_grid() {
     dup_req.epochs[0].subswaths[0].bursts.push(dup_b);
     assert!(preflight_local_sbas_stack(&dup_req).is_err());
 
-    // 64M pixel guard rejects excessively fine resolution.
-    let mut fine_req = valid_req;
-    fine_req.network.geocode_resolution_deg = 0.00001;
+    // 64M pixel guard rejects oversized grid with valid geocode_resolution_deg = 5e-5 (0.3°x0.8° => 96M px).
+    let mut fine_req = valid_req.clone();
+    fine_req.network.geocode_resolution_deg = 5e-5;
     fine_req.network.geocode_resolution_explicit = true;
-    assert!(preflight_local_sbas_stack(&fine_req).is_err());
+    let fine_err = preflight_local_sbas_stack(&fine_req).unwrap_err();
+    assert!(
+        fine_err
+            .to_string()
+            .contains("exceeds safety limit 64000000"),
+        "expected 64M safety limit error, got: {fine_err}"
+    );
+
+    // Non-anchor subswath burst orbit insufficiency & conflicting per-epoch EOFs fail closed.
+    let mut bad_orb_req = valid_req.clone();
+    let (short_orb_t, short_orb_x) = {
+        let d = base.join("e1_iw3_short_orb");
+        fs::create_dir_all(&d).unwrap();
+        write_synthetic_burst_files(
+            &d,
+            "S1A",
+            "IW3",
+            "VV",
+            "2026-10-19T11:50:28.000000",
+            32,
+            64,
+            5,
+        )
+    };
+    bad_orb_req.epochs[0].subswaths[1].bursts[0].tiff_path = short_orb_t;
+    bad_orb_req.epochs[0].subswaths[1].bursts[0].xml_path = short_orb_x;
+    assert!(preflight_local_sbas_stack(&bad_orb_req).is_err());
+
+    let mk_eof = |name: &str, mission: &str, start_iso: &str| {
+        let p = base.join(name);
+        let t0 = UtcTimestamp::parse(start_iso).unwrap();
+        let mut osv = String::new();
+        for i in 0..9 {
+            let dt = (i as f64 - 4.0) * 10.0;
+            let t = t0.add_seconds(dt).unwrap();
+            osv.push_str(&format!(
+                "<OSV><UTC>UTC={}</UTC><X unit=\"m\">168800</X><Y unit=\"m\">6243100</Y><Z unit=\"m\">3318600</Z><VX unit=\"m/s\">1570</VX><VY unit=\"m/s\">-3530</VY><VZ unit=\"m/s\">6540</VZ></OSV>",
+                t.format_iso_micros()
+            ));
+        }
+        let eof = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Earth_Explorer_File>
+  <Earth_Explorer_Header><Fixed_Header><Mission>{mission}</Mission></Fixed_Header></Earth_Explorer_Header>
+  <Data_Block><List_of_OSVs count="9">{osv}</List_of_OSVs></Data_Block>
+</Earth_Explorer_File>"#
+        );
+        fs::write(&p, eof).unwrap();
+        p
+    };
+    let eof_a = mk_eof("s1a_e1_a.EOF", "Sentinel-1A", "2026-10-19T11:50:24.000000");
+    let eof_b = mk_eof("s1a_e1_b.EOF", "Sentinel-1A", "2026-10-19T11:50:24.000000");
+    let mut conflict_eof_req = valid_req.clone();
+    conflict_eof_req.epochs[0].subswaths[0].bursts[0].eof_path = Some(eof_a.clone());
+    conflict_eof_req.epochs[0].subswaths[1].bursts[0].eof_path = Some(eof_b);
+    let conflict_err = preflight_local_sbas_stack(&conflict_eof_req).unwrap_err();
+    assert!(
+        conflict_err.to_string().contains("conflicting EOF"),
+        "expected conflicting EOF error, got: {conflict_err}"
+    );
+
+    // Nested-only EOF converges onto the epoch and preflight succeeds without top-level eof_path.
+    let mut nested_eof_req = valid_req;
+    nested_eof_req.epochs[0].subswaths[0].bursts[0].eof_path = Some(eof_a.clone());
+    let plan_eof = preflight_local_sbas_stack(&nested_eof_req).expect("nested-only EOF preflight");
+    assert_eq!(plan_eof.epochs[0].orbit_source, "esa_pod_eof");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sbas_multi_subswath_e2e_run_resume_and_nested_eof_parity() {
+    let base = make_temp_dir("sbas_ms_e2e");
+    let mk_b = |name: &str, sw: &str, iso: &str| {
+        let d = base.join(name);
+        fs::create_dir_all(&d).unwrap();
+        write_synthetic_burst_files(&d, "S1A", sw, "VV", iso, 32, 64, 9)
+    };
+    let (e1_iw1_t, e1_iw1_x) = mk_b("e1_iw1", "IW1", "2026-10-19T11:50:24.000000");
+    let (e1_iw2_t, e1_iw2_x) = mk_b("e1_iw2", "IW2", "2026-10-19T11:50:26.000000");
+    let (e2_iw1_t, e2_iw1_x) = mk_b("e2_iw1", "IW1", "2026-10-31T11:50:24.000000");
+    let (e2_iw2_t, e2_iw2_x) = mk_b("e2_iw2", "IW2", "2026-10-31T11:50:26.000000");
+
+    let mk_eof = |name: &str, start_iso: &str| {
+        let p = base.join(name);
+        let t0 = UtcTimestamp::parse(start_iso).unwrap();
+        let mut osv = String::new();
+        for i in 0..9 {
+            let dt = (i as f64 - 4.0) * 10.0;
+            let t = t0.add_seconds(dt).unwrap();
+            osv.push_str(&format!(
+                "<OSV><UTC>UTC={}</UTC><X unit=\"m\">168800</X><Y unit=\"m\">6243100</Y><Z unit=\"m\">3318600</Z><VX unit=\"m/s\">1570</VX><VY unit=\"m/s\">-3530</VY><VZ unit=\"m/s\">6540</VZ></OSV>",
+                t.format_iso_micros()
+            ));
+        }
+        let eof = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Earth_Explorer_File>
+  <Earth_Explorer_Header><Fixed_Header><Mission>Sentinel-1A</Mission></Fixed_Header></Earth_Explorer_Header>
+  <Data_Block><List_of_OSVs count="9">{osv}</List_of_OSVs></Data_Block>
+</Earth_Explorer_File>"#
+        );
+        fs::write(&p, eof).unwrap();
+        p
+    };
+    let e1_eof = mk_eof("s1a_e1.EOF", "2026-10-19T11:50:24.000000");
+    let e2_eof = mk_eof("s1a_e2.EOF", "2026-10-31T11:50:24.000000");
+    let out_dir = base.join("stack_out");
+
+    let req = LocalSbasStackRequest {
+        epochs: vec![
+            LocalEpochBurstInput {
+                date: None,
+                tiff_path: PathBuf::new(),
+                xml_path: PathBuf::new(),
+                eof_path: None, // Nested-only EOF must converge and reach solver!
+                burst_selector: None,
+                subswaths: vec![
+                    LocalSubswathBursts {
+                        subswath: "IW1".to_owned(),
+                        bursts: vec![LocalEpochBurstInput {
+                            date: None,
+                            tiff_path: e1_iw1_t,
+                            xml_path: e1_iw1_x,
+                            eof_path: Some(e1_eof),
+                            burst_selector: None,
+                            subswaths: Vec::new(),
+                        }],
+                    },
+                    LocalSubswathBursts {
+                        subswath: "IW2".to_owned(),
+                        bursts: vec![LocalEpochBurstInput {
+                            date: None,
+                            tiff_path: e1_iw2_t,
+                            xml_path: e1_iw2_x,
+                            eof_path: None,
+                            burst_selector: None,
+                            subswaths: Vec::new(),
+                        }],
+                    },
+                ],
+            },
+            LocalEpochBurstInput {
+                date: None,
+                tiff_path: PathBuf::new(),
+                xml_path: PathBuf::new(),
+                eof_path: None,
+                burst_selector: None,
+                subswaths: vec![
+                    LocalSubswathBursts {
+                        subswath: "IW1".to_owned(),
+                        bursts: vec![LocalEpochBurstInput {
+                            date: None,
+                            tiff_path: e2_iw1_t,
+                            xml_path: e2_iw1_x,
+                            eof_path: None,
+                            burst_selector: None,
+                            subswaths: Vec::new(),
+                        }],
+                    },
+                    LocalSubswathBursts {
+                        subswath: "IW2".to_owned(),
+                        bursts: vec![LocalEpochBurstInput {
+                            date: None,
+                            tiff_path: e2_iw2_t,
+                            xml_path: e2_iw2_x,
+                            eof_path: Some(e2_eof),
+                            burst_selector: None,
+                            subswaths: Vec::new(),
+                        }],
+                    },
+                ],
+            },
+        ],
+        dem_path: None,
+        output_dir: out_dir.clone(),
+        network: LocalStackNetworkConfig {
+            multilook_range: 4,
+            multilook_azimuth: 2,
+            geocode_resolution_deg: 0.01,
+            geocode_resolution_explicit: true,
+            merge: SubswathMergeConfig {
+                min_overlap_pixels: 1,
+                ..SubswathMergeConfig::default()
+            },
+            ..LocalStackNetworkConfig::default()
+        },
+    };
+
+    let rep1 = insar_burst_l2::run_local_sbas_stack(&req, None, None).expect("run 1 succeeds");
+    assert_eq!(rep1.completed_pairs, 1);
+    assert_eq!(rep1.resumed_pairs, 0);
+    assert_eq!(rep1.subswaths, vec!["IW1".to_owned(), "IW2".to_owned()]);
+    assert_eq!(rep1.network.epochs[0].orbit_source, "esa_pod_eof");
+    assert_eq!(rep1.network.epochs[1].orbit_source, "esa_pod_eof");
+    assert!(rep1.pairs[0].subswath_merge_qc.is_some());
+
+    let rep2 = insar_burst_l2::run_local_sbas_stack(&req, None, None).expect("run 2 resumes");
+    assert_eq!(rep2.completed_pairs, 0);
+    assert_eq!(rep2.resumed_pairs, 1);
+    assert!(rep2.pairs[0].subswath_merge_qc.is_some());
 
     let _ = fs::remove_dir_all(&base);
 }

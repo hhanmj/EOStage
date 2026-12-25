@@ -329,7 +329,7 @@ export function InsarSyncedViewport({
                   <button
                     type="button"
                     data-testid="insar-push-to-map-btn"
-                    onClick={onPushToMap}
+                    onClick={() => onPushToMap?.()}
                     className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
                   >
                     <MapIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
@@ -401,36 +401,54 @@ export function InsarSyncedViewport({
 
               {warnings.length > 0 && (
                 <div className="space-y-1.5" data-testid="insar-burst-warnings">
-                  {warnings.map((w) => (
-                    <p
-                      key={w}
-                      className="rounded-sp-sm bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
-                    >
-                      {w === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED"
-                        ? t("panels.insarWorkbench.burstWarningNoDem")
-                        : w === "MCF_FALLBACK_TO_QGFF"
-                          ? t("panels.insarWorkbench.burstWarningMcfFallback")
-                          : w === "SUBSWATH_SEAM_RESIDUAL_HIGH"
-                            ? t("panels.insarWorkbench.burstWarningSeamResidualHigh")
-                            : w === "SUBSWATH_LOW_OVERLAP_COHERENCE"
-                              ? t("panels.insarWorkbench.burstWarningSeamLowOverlap")
-                              : w === "SUBSWATH_POST_MERGE_RMSE_HIGH"
-                                ? t("panels.insarWorkbench.burstWarningPostMergeRmseHigh")
-                                : w === "SBAS_STACK_SEAM_RESIDUAL_HIGH"
-                                  ? t("panels.insarWorkbench.sbasWarningSeamResidualHigh")
-                                  : w === "SBAS_STACK_LOW_OVERLAP_PAIRS"
-                                    ? t("panels.insarWorkbench.sbasWarningLowOverlapPairs")
-                                    : w === "SBAS_STACK_POST_MERGE_RMSE_HIGH"
-                                      ? t("panels.insarWorkbench.sbasWarningPostMergeRmseHigh")
-                                      : w === "PARTIAL_DEM_COVERAGE"
-                                ? demCoverageRatio !== null
-                                  ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
-                                      pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,
-                                    })
-                                  : t("panels.insarWorkbench.burstWarningPartialDem")
-                                : w}
-                    </p>
-                  ))}
+                  {warnings.map((w) => {
+                    const localizeCode = (code: string): string => {
+                      if (code === "NO_EXTERNAL_DEM_TOPO_PHASE_UNREMOVED") {
+                        return t("panels.insarWorkbench.burstWarningNoDem");
+                      }
+                      if (code === "MCF_FALLBACK_TO_QGFF") {
+                        return t("panels.insarWorkbench.burstWarningMcfFallback");
+                      }
+                      if (code === "SUBSWATH_SEAM_RESIDUAL_HIGH") {
+                        return t("panels.insarWorkbench.burstWarningSeamResidualHigh");
+                      }
+                      if (code === "SUBSWATH_LOW_OVERLAP_COHERENCE") {
+                        return t("panels.insarWorkbench.burstWarningSeamLowOverlap");
+                      }
+                      if (code === "SUBSWATH_POST_MERGE_RMSE_HIGH") {
+                        return t("panels.insarWorkbench.burstWarningPostMergeRmseHigh");
+                      }
+                      if (code === "SBAS_STACK_SEAM_RESIDUAL_HIGH") {
+                        return t("panels.insarWorkbench.sbasWarningSeamResidualHigh");
+                      }
+                      if (code === "SBAS_STACK_LOW_OVERLAP_PAIRS") {
+                        return t("panels.insarWorkbench.sbasWarningLowOverlapPairs");
+                      }
+                      if (code === "SBAS_STACK_POST_MERGE_RMSE_HIGH") {
+                        return t("panels.insarWorkbench.sbasWarningPostMergeRmseHigh");
+                      }
+                      if (code === "PARTIAL_DEM_COVERAGE") {
+                        return demCoverageRatio !== null
+                          ? t("panels.insarWorkbench.burstWarningPartialDemPct", {
+                              pct: `${(demCoverageRatio <= 1 ? demCoverageRatio * 100 : demCoverageRatio).toFixed(1)}%`,
+                            })
+                          : t("panels.insarWorkbench.burstWarningPartialDem");
+                      }
+                      return code;
+                    };
+                    const pairMatch = /^(\d{8})_(\d{8}):\s*(.+)$/.exec(w.trim());
+                    const label = pairMatch
+                      ? `${pairMatch[1]}→${pairMatch[2]}: ${localizeCode(pairMatch[3].trim())}`
+                      : localizeCode(w);
+                    return (
+                      <p
+                        key={w}
+                        className="rounded-sp-sm bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+                      >
+                        {label}
+                      </p>
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -700,7 +718,7 @@ export function InsarSyncedViewport({
               <button
                 type="button"
                 data-testid="insar-viewport-push-to-map-btn"
-                onClick={onPushToMap}
+                onClick={() => onPushToMap()}
                 className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
               >
                 {t("panels.hyp3.pushToMapBtn")}

@@ -471,7 +471,11 @@ fn load_single_epoch_burst(
         ep.burst_selector.as_ref(),
     )?;
     validate_hyp3_compat_polarization(meta.polarization.as_str())?;
-    let eff_eof = ep.eof_path.as_ref().or(fallback_eof);
+    let eff_eof = ep
+        .eof_path
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| fallback_eof.filter(|p| !p.as_os_str().is_empty()));
     let mut eff_input = ep.clone();
     eff_input.eof_path = eff_eof.cloned();
     if let Some(eof_path) = eff_eof {
@@ -584,6 +588,22 @@ fn load_and_validate_epochs(
                 f64::NEG_INFINITY,
                 f64::NEG_INFINITY,
             ];
+            let ep_top_eof = ep.eof_path.as_ref().filter(|p| !p.as_os_str().is_empty());
+            let mut ep_effective_eof: Option<PathBuf> = ep_top_eof.cloned();
+            let mut ep_effective_eof_canon: Option<PathBuf> =
+                if let Some(p) = ep_top_eof {
+                    if !p.is_file() {
+                        return Err(BurstL2Error::InvalidRequest(format!(
+                            "epoch_{idx} EOF does not exist: {}",
+                            p.display()
+                        )));
+                    }
+                    Some(fs::canonicalize(p).map_err(|e| {
+                        BurstL2Error::io(format!("canonicalize epoch_{idx} EOF"), e)
+                    })?)
+                } else {
+                    None
+                };
 
             for sw_in in &ep.subswaths {
                 let sw_name = sw_in.subswath.trim().to_ascii_uppercase();
@@ -604,11 +624,44 @@ fn load_and_validate_epochs(
                     let label = format!("epoch_{idx}_{sw_name}_burst_{bidx}");
                     let (eff_b, meta, bb) = load_single_epoch_burst(
                         b,
-                        ep.eof_path.as_ref(),
+                        ep_effective_eof.as_ref(),
                         &label,
                         &mut seen_tiffs,
                         &mut warnings,
                     )?;
+                    if let Some(ref b_eof) = eff_b.eof_path {
+                        let b_eof_canon = fs::canonicalize(b_eof).map_err(|e| {
+                            BurstL2Error::io(format!("canonicalize {label} EOF"), e)
+                        })?;
+                        if let Some(ref existing_canon) = ep_effective_eof_canon {
+                            if *existing_canon != b_eof_canon {
+                                return Err(BurstL2Error::InvalidRequest(format!(
+                                    "epoch_{idx} contains conflicting EOF files ({} vs {})",
+                                    existing_canon.display(),
+                                    b_eof_canon.display()
+                                )));
+                            }
+                        } else {
+                            ep_effective_eof = Some(b_eof.clone());
+                            ep_effective_eof_canon = Some(b_eof_canon);
+                        }
+                    }
+                    // Validate orbit coverage & non-zero multilooked dims for EVERY burst of EVERY subswath.
+                    let burst_orb = meta.build_orbit_interpolator()?;
+                    let burst_stop = meta.burst_stop_time()?;
+                    burst_orb.evaluate(meta.burst_start_time)?;
+                    burst_orb.evaluate(burst_stop)?;
+                    if meta.lines_per_burst < req.network.multilook_azimuth
+                        || meta.samples_per_burst < req.network.multilook_range
+                    {
+                        return Err(BurstL2Error::InvalidRequest(format!(
+                            "{label} dimensions ({}x{}) are smaller than multilook ({}x{})",
+                            meta.lines_per_burst,
+                            meta.samples_per_burst,
+                            req.network.multilook_azimuth,
+                            req.network.multilook_range
+                        )));
+                    }
                     if meta.subswath.as_str() != sw_name {
                         return Err(BurstL2Error::IncompatiblePair {
                             field: format!("{label}_subswath"),
@@ -707,8 +760,10 @@ fn load_and_validate_epochs(
             let anchor_meta = anchor_grp.bursts[0].meta.clone();
             let anchor_orbit = anchor_meta.build_orbit_interpolator()?;
             let date_compact = anchor_meta.acquisition_date_compact();
+            let mut eff_ep_input = ep.clone();
+            eff_ep_input.eof_path = ep_effective_eof;
             loaded.push(LoadedEpoch {
-                input: ep.clone(),
+                input: eff_ep_input,
                 meta: anchor_meta,
                 orbit: anchor_orbit,
                 bbox_wsen: union_bbox,
@@ -799,6 +854,32 @@ fn load_and_validate_epochs(
                         master: rg.bursts.len().to_string(),
                         secondary: eg.bursts.len().to_string(),
                     });
+                }
+                for (bidx, (rb, eb)) in rg.bursts.iter().zip(eg.bursts.iter()).enumerate() {
+                    if let (Some(r_rel), Some(e_rel)) =
+                        (rb.meta.relative_burst_id, eb.meta.relative_burst_id)
+                    {
+                        if r_rel != e_rel {
+                            return Err(BurstL2Error::IncompatiblePair {
+                                field: format!(
+                                    "epoch_{}_{}_burst_{bidx}_relative_burst_id",
+                                    ep.date_compact, eg.subswath
+                                ),
+                                master: r_rel.to_string(),
+                                secondary: e_rel.to_string(),
+                            });
+                        }
+                    }
+                    let ix0 = rb._bbox_wsen[0].max(eb._bbox_wsen[0]);
+                    let iy0 = rb._bbox_wsen[1].max(eb._bbox_wsen[1]);
+                    let ix1 = rb._bbox_wsen[2].min(eb._bbox_wsen[2]);
+                    let iy1 = rb._bbox_wsen[3].min(eb._bbox_wsen[3]);
+                    if !(ix1 > ix0 && iy1 > iy0) {
+                        return Err(BurstL2Error::InvalidRequest(format!(
+                            "epoch_{}_{}_burst_{bidx} has no geographic overlap with reference epoch {}",
+                            ep.date_compact, eg.subswath, ref_ep.date_compact
+                        )));
+                    }
                 }
             }
         }
@@ -1015,6 +1096,11 @@ fn compute_pair_signature(
             }
         }
     };
+    let feed_selector = |h: &mut Sha256, label: &str, sel: Option<&BurstSelector>| {
+        feed_lp(h, label.as_bytes());
+        let bytes = serde_json::to_vec(&sel).unwrap_or_else(|_| b"null".to_vec());
+        feed_lp(h, &bytes);
+    };
     h.update(2u32.to_le_bytes()); // signature_version = 2
     if m.subswath_groups.is_empty() {
         feed_path(&mut h, "mtiff", &m.input.tiff_path);
@@ -1022,11 +1108,13 @@ fn compute_pair_signature(
         if let Some(ref p) = m.input.eof_path {
             feed_path(&mut h, "meof", p);
         }
+        feed_selector(&mut h, "msel", m.input.burst_selector.as_ref());
         feed_path(&mut h, "stiff", &s.input.tiff_path);
         feed_path(&mut h, "sxml", &s.input.xml_path);
         if let Some(ref p) = s.input.eof_path {
             feed_path(&mut h, "seof", p);
         }
+        feed_selector(&mut h, "ssel", s.input.burst_selector.as_ref());
     } else {
         for (mg, sg) in m.subswath_groups.iter().zip(s.subswath_groups.iter()) {
             feed_lp(&mut h, mg.subswath.as_bytes());
@@ -1037,11 +1125,13 @@ fn compute_pair_signature(
                 if let Some(ref p) = mb.input.eof_path {
                     feed_path(&mut h, "meof", p);
                 }
+                feed_selector(&mut h, "msel", mb.input.burst_selector.as_ref());
                 feed_path(&mut h, "stiff", &sb.input.tiff_path);
                 feed_path(&mut h, "sxml", &sb.input.xml_path);
                 if let Some(ref p) = sb.input.eof_path {
                     feed_path(&mut h, "seof", p);
                 }
+                feed_selector(&mut h, "ssel", sb.input.burst_selector.as_ref());
             }
         }
     }
@@ -2689,6 +2779,19 @@ Unwrapping type: rust_costantini_mcf\n";
         assert_ne!(
             sig_base,
             compute_pair_signature(&ep_m, &ep_s, None, &net, &grid)
+        );
+        // Changing burst_selector on a nested multi-subswath burst must change signature.
+        let mut ep_m_sel = make_epoch(&f_tiff, &f_xml, &m_meta);
+        ep_m_sel.subswath_groups[0].bursts[0].input.burst_selector = Some(BurstSelector {
+            relative_burst_id: Some(42),
+            burst_index: None,
+            azimuth_time: None,
+            polarization: None,
+            subswath: None,
+        });
+        assert_ne!(
+            sig_base,
+            compute_pair_signature(&ep_m_sel, &ep_s, None, &net, &grid)
         );
         let _ = fs::remove_dir_all(&base);
     }

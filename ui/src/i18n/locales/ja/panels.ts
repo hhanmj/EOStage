@@ -1779,5 +1779,7 @@ layerManagerGeodataMosaic: "タイル貼り合わせ成果",
     sbasWarningSeamResidualHigh: "SBAS スタックのサブスワス継ぎ目残差が高いです（>0.35 rad）",
     sbasWarningLowOverlapPairs: "SBAS スタックにサブスワス重複域の高相関画素が不足するペアがあります",
     sbasWarningPostMergeRmseHigh: "SBAS スタックのマージ後再ラップ位相 RMSE が高いです（>0.35 rad）",
+    qcMetricCompletedPairs: "完了ペア数",
+    qcMetricResumedPairs: "再利用ペア数",
   },
 };

@@ -4758,3 +4758,354 @@ test("SOP-01 loaded local results show localLoadedNoLiveLog when live logs are e
   });
   setInsarProjectTestAdapterForTests(null);
 });
+
+test("Round-1 SOP-02: deferred DEM/nested picker isolation, in-flight save dirty retention, collapse toggle, pair-prefixed warnings, and no [object Object]", async () => {
+  setCurrentLocale("en");
+  const { registerTestDesktopShellBridge, clearTestDesktopShellBridge } = await import(
+    "@/lib/desktopShellBridge"
+  );
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  const poolNode = sop02.nodes.find((n) => n.node_id === "l1_rslc_pool")!;
+  const stackNode = sop02.nodes.find((n) => n.node_id === "l2_local_ifg_stack")!;
+  const win = window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> };
+  const prevTauri = win.__TAURI_INTERNALS__;
+  const resolvers: Array<(val: string | null) => void> = [];
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => {
+      if (cmd !== "plugin:dialog|open") return null;
+      return new Promise<string | null>((resolve) => {
+        resolvers.push(resolve);
+      });
+    },
+  };
+  registerTestDesktopShellBridge({ kind: "tauri" } as Parameters<
+    typeof registerTestDesktopShellBridge
+  >[0]);
+
+  try {
+    let resolveSaveA!: (ok: boolean) => void;
+    const baseSbas: LocalSbasStackInputs = {
+      epochs: [
+        {
+          date: "20201011",
+          tiff_path: "",
+          xml_path: "",
+          subswaths: [
+            { subswath: "IW2", bursts: [{ tiff_path: "/d/e1_iw2.tiff", xml_path: "/d/e1_iw2.xml" }] },
+            { subswath: "IW3", bursts: [{ tiff_path: "/d/e1_iw3.tiff", xml_path: "/d/e1_iw3.xml" }] },
+          ],
+        },
+        {
+          date: "20201104",
+          tiff_path: "",
+          xml_path: "",
+          subswaths: [
+            { subswath: "IW2", bursts: [{ tiff_path: "/d/e2_iw2.tiff", xml_path: "/d/e2_iw2.xml" }] },
+            { subswath: "IW3", bursts: [{ tiff_path: "/d/e2_iw3.tiff", xml_path: "/d/e2_iw3.xml" }] },
+          ],
+        },
+      ],
+      dem_path: "/d/dem_v1.tif",
+    };
+
+    const view = render(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_sbas_r1_a",
+        recipe: sop02,
+        node: poolNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+        onUpdateLocalSbasInputs: async () =>
+          new Promise<boolean>((resolve) => {
+            resolveSaveA = resolve;
+          }),
+        localSbasInputs: baseSbas,
+      }),
+    );
+
+    // (c) Populated multi-subswath panel starts expanded AND can be collapsed.
+    assert.ok(view.getByTestId("insar-sbas-epoch-0-subswaths-panel"));
+    fireEvent.click(view.getByTestId("insar-sbas-epoch-0-subswaths-toggle"));
+    assert.equal(view.queryByTestId("insar-sbas-epoch-0-subswaths-panel"), null);
+    fireEvent.click(view.getByTestId("insar-sbas-epoch-0-subswaths-toggle"));
+    assert.ok(view.getByTestId("insar-sbas-epoch-0-subswaths-panel"));
+
+    // (b) Save A in flight -> edit B -> resolve A -> refresh with A -> edit B stays dirty.
+    fireEvent.change(view.getByTestId("insar-sbas-dem-input"), {
+      target: { value: "/d/dem_save_a.tif" },
+    });
+    fireEvent.blur(view.getByTestId("insar-sbas-dem-input"));
+    fireEvent.change(view.getByTestId("insar-sbas-dem-input"), {
+      target: { value: "/d/dem_edit_b.tif" },
+    });
+    resolveSaveA(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_sbas_r1_a",
+        recipe: sop02,
+        node: poolNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+        onUpdateLocalSbasInputs: async () => true,
+        localSbasInputs: { ...baseSbas, dem_path: "/d/dem_save_a.tif" },
+      }),
+    );
+    assert.equal(
+      (view.getByTestId("insar-sbas-dem-input") as HTMLInputElement).value,
+      "/d/dem_edit_b.tif",
+    );
+
+    // (a) Launch DEM picker and nested picker concurrently; earlier picker & post-switch picker are discarded.
+    fireEvent.click(view.getByTestId("insar-sbas-dem-browse-btn"));
+    await waitFor(() => assert.equal(resolvers.length, 1));
+    fireEvent.click(view.getByTestId("insar-sbas-epoch-0-sw-IW2-burst-0-browse-tiff_path"));
+    await waitFor(() => assert.equal(resolvers.length, 2));
+    resolvers[0]("/d/STALE_CONCURRENT_DEM.tif");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+      (view.getByTestId("insar-sbas-dem-input") as HTMLInputElement).value,
+      "/d/dem_edit_b.tif",
+      "concurrent later picker launch must cancel earlier DEM picker",
+    );
+
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_sbas_r1_b",
+        recipe: sop02,
+        node: poolNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+        onUpdateLocalSbasInputs: async () => true,
+        localSbasInputs: { epochs: [], dem_path: "/d/proj_b_dem.tif" },
+      }),
+    );
+    resolvers[1]("/d/STALE_PROJ_A_NESTED.tiff");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+      (view.getByTestId("insar-sbas-dem-input") as HTMLInputElement).value,
+      "/d/proj_b_dem.tif",
+      "switching project must discard deferred nested picker result",
+    );
+
+    // (d) Pair-prefixed warning localization + no duplicate seam rows + no [object Object] + completed_pairs localized.
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_sbas_r1_qc",
+        recipe: sop02,
+        node: stackNode,
+        activeL2Engine: "rust_local",
+        qcReport: {
+          node_id: "l2_local_ifg_stack",
+          layer: "L2",
+          status: "warn",
+          stale_due_to_override: false,
+          metrics: {
+            subswaths: ["IW2", "IW3"],
+            max_seam_residual_rad: 0.41,
+            low_overlap_warning_pairs: 1,
+            max_post_merge_rewrap_rmse_rad: 0.39,
+            completed_pairs: 12,
+            resumed_pairs: 3,
+            sbas_network: { epochs: [], pairs: [] },
+            target_grid: { width: 100, height: 100 },
+          },
+          warnings: [
+            "20210115_20210304: SUBSWATH_SEAM_RESIDUAL_HIGH",
+            "SBAS_STACK_SEAM_RESIDUAL_HIGH",
+          ],
+          evidence_paths: [],
+        },
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onSwitchToHyp3Cloud: () => undefined,
+        onOpenClassicStep: () => undefined,
+      }),
+    );
+    fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
+    await waitFor(() => assert.ok(view.getByTestId("insar-qc-sbas-subswath-summary")));
+    const txt = view.container.textContent ?? "";
+    assert.ok(txt.includes("20210115→20210304: High subswath seam residual"), txt);
+    assert.ok(!txt.includes("SUBSWATH_SEAM_RESIDUAL_HIGH"), "raw warning code must not leak");
+    assert.ok(!txt.includes("[object Object]"), "nested objects must be filtered from QC table");
+    assert.ok(txt.includes("Completed pairs"), "completed_pairs must be localized");
+    assert.ok(txt.includes("Resumed pairs"), "resumed_pairs must be localized");
+    assert.equal(view.queryByTestId("insar-qc-metric-max_seam_residual_rad"), null);
+    assert.equal(view.queryByTestId("insar-qc-metric-low_overlap_warning_pairs"), null);
+    assert.equal(view.queryByTestId("insar-qc-metric-max_post_merge_rewrap_rmse_rad"), null);
+  } finally {
+    clearTestDesktopShellBridge();
+    if (prevTauri === undefined) {
+      delete win.__TAURI_INTERNALS__;
+    } else {
+      win.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("Round-1 Live QA #1: clicking insar-viewport-push-to-map-btn on SOP-02 MintPy view succeeds without TypeError", async () => {
+  setCurrentLocale("en");
+  const baseSop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  const sop02: InsarSopRecipe = {
+    ...baseSop02,
+    nodes: [
+      ...baseSop02.nodes,
+      {
+        node_id: "post_process",
+        layer: "L3",
+        order: 90,
+        label_key: "panels.insarPipeline.nodePostProcess",
+        locked_params: [],
+        default_params: {},
+        upstream_node_ids: ["l2_local_ifg_stack"],
+        affected_param_keys: [],
+      },
+    ],
+  };
+  const wsDir = "/tmp/xiongba_iw23_ws";
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_push_r1",
+    name: "Xiongba IW23",
+    root_dir: wsDir,
+    created_at: "2026-12-23T00:00:00Z",
+    updated_at: "2026-12-23T00:00:00Z",
+    active_recipe_id: "sop_02_local_sbas",
+    active_l2_engine: "rust_local",
+    linked_mintpy_workspace_dir: wsDir,
+    param_overrides: {},
+    runs: [
+      {
+        run_id: "run_1",
+        status: "completed",
+        created_at: "2026-12-23T00:00:00Z",
+        finished_at: "2026-12-23T00:05:00Z",
+        workspace_dir: wsDir,
+        recipe_id: "sop_02_local_sbas",
+        l2_engine: "rust_local",
+        param_overrides: {},
+        metrics: { valid_sampled_pixels: 50386 },
+      },
+    ],
+  };
+  const insp: InsarProjectInspection = {
+    manifest,
+    recipe: sop02,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: wsDir,
+      scanned_at: "2026-12-23T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop02.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: n.layer === "L3" ? "pass" : "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {},
+  };
+  let pushedTitle: string | null = null;
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    openProject: async () => manifest,
+    inspectProject: async () => insp,
+  });
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async () => ({
+      workspace_dir: wsDir,
+      state: "completed",
+      current_step: "post_process",
+      progress_pct: 100,
+      logs_tail: [],
+      steps: [],
+      mode_quality: null,
+    }),
+    queryResult: async () => ({
+      ok: true,
+      preview_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+      map_overlay_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+      map_overlay_bounds_latlon: [31.0, 98.0, 32.0, 99.0],
+      bounds_latlon: [31.0, 98.0, 32.0, 99.0],
+      map_overlay_vabs_mm_yr: 50,
+      stats: {
+        min_mm_yr: -120,
+        max_mm_yr: 20,
+        mean_mm_yr: -2,
+        p98_abs_mm_yr: 50,
+        valid_sampled_pixels: 50386,
+      },
+      dates: ["20201011", "20201104"],
+      attrs: {},
+      mode_quality: null,
+    }),
+  });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        initialViewMode: "workbench",
+        onPushToMap: (layer) => {
+          pushedTitle = layer.title;
+        },
+      }),
+    );
+    const l3Node = await waitFor(() => view.getByTestId("insar-pipeline-node-post_process"));
+    fireEvent.click(l3Node);
+    const btn = await waitFor(() => view.getByTestId("insar-viewport-push-to-map-btn"));
+    fireEvent.click(btn);
+    await waitFor(() => {
+      assert.ok(pushedTitle !== null, "onPushToMap must be called after clicking Push to Map");
+    });
+    assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${String(unhandled[0])}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    setInsarProjectTestAdapterForTests(null);
+    setInsarMintpyTestAdapterForTests(null);
+  }
+});
