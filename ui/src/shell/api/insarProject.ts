@@ -616,6 +616,31 @@ export interface InsarProjectTestAdapter {
   subscribeLocalSbasProgress?: (
     handler: (event: LocalSbasProgressEvent) => void,
   ) => Promise<() => void>;
+  subscribeInsarProjectUpdated?: (
+    handler: (event: InsarProjectUpdatedEvent) => void,
+  ) => Promise<() => void>;
+  subscribeInsarMapOverlayReady?: (
+    handler: (event: InsarMapOverlayReadyEvent) => void,
+  ) => Promise<() => void>;
+}
+
+export interface InsarProjectUpdatedEvent {
+  project_id: string;
+  reason:
+    | "created"
+    | "configured"
+    | "local_dinsar_done"
+    | "local_sbas_done"
+    | "mintpy_done";
+  run_id?: string | null;
+  timestamp_ms: number;
+}
+
+export interface InsarMapOverlayReadyEvent {
+  project_id: string;
+  source_kind: "local_burst_dinsar" | "local_sbas_mintpy";
+  layer_kind: "los_displacement" | "wrapped_phase" | "coherence" | "velocity";
+  run_id?: string | null;
 }
 
 let projectTestAdapter: InsarProjectTestAdapter | null = null;
@@ -778,6 +803,38 @@ export async function subscribeLocalSbasProgress(
   try {
     const { listen } = await import("@tauri-apps/api/event");
     return await listen<LocalSbasProgressEvent>("insar:l2-sbas-progress", (evt) => {
+      if (evt.payload) handler(evt.payload);
+    });
+  } catch {
+    return () => undefined;
+  }
+}
+
+export async function subscribeInsarProjectUpdated(
+  handler: (event: InsarProjectUpdatedEvent) => void,
+): Promise<() => void> {
+  if (projectTestAdapter?.subscribeInsarProjectUpdated) {
+    return await projectTestAdapter.subscribeInsarProjectUpdated(handler);
+  }
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<InsarProjectUpdatedEvent>("insar:project-updated", (evt) => {
+      if (evt.payload) handler(evt.payload);
+    });
+  } catch {
+    return () => undefined;
+  }
+}
+
+export async function subscribeInsarMapOverlayReady(
+  handler: (event: InsarMapOverlayReadyEvent) => void,
+): Promise<() => void> {
+  if (projectTestAdapter?.subscribeInsarMapOverlayReady) {
+    return await projectTestAdapter.subscribeInsarMapOverlayReady(handler);
+  }
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<InsarMapOverlayReadyEvent>("insar:map-overlay-ready", (evt) => {
       if (evt.payload) handler(evt.payload);
     });
   } catch {

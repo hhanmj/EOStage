@@ -982,3 +982,112 @@ test("Phase 2 R2 (P2-6/7/8): scrubs diagnostic prompts, respects backend disable
   assert.ok(summary.includes("maxBperp="), summary);
   assert.ok(summary.includes("step04(tropo="), summary);
 });
+
+test("Phase 3B: local_qc_diagnose and local_l2_orchestrate triggers localize tool names, apply insar-params suggestions, and gate confirm cards", async () => {
+  const { resolveAgentToolDisplayName } = await import("@/shell/api/agentLogic");
+  const { InsarAssistantTrigger } = await import("./InsarAssistantTrigger");
+
+  for (const tid of [
+    "insar_project_inspect_qc",
+    "insar_preflight_local_dinsar",
+    "insar_preflight_local_sbas",
+    "insar_project_create_or_configure",
+    "insar_run_local_dinsar",
+    "insar_run_local_sbas_and_mintpy",
+    "insar_push_result_to_map",
+  ]) {
+    const zhLabel = resolveAgentToolDisplayName(tid);
+    assert.notEqual(zhLabel, tid, `missing zh-CN display name for ${tid}`);
+  }
+  setCurrentLocale("en");
+  for (const tid of [
+    "insar_project_inspect_qc",
+    "insar_run_local_sbas_and_mintpy",
+    "insar_push_result_to_map",
+  ]) {
+    const enLabel = resolveAgentToolDisplayName(tid);
+    assert.equal(/[\u4e00-\u9fff]/.test(enLabel), false, `en tool label has CJK: ${enLabel}`);
+  }
+  setCurrentLocale("zh-CN");
+
+  let triggeredScenario: string | null = null;
+  const triggerView = render(
+    React.createElement(
+      "div",
+      null,
+      React.createElement(InsarAssistantTrigger, {
+        scenario: "local_qc_diagnose",
+        onTrigger: () => {
+          triggeredScenario = "local_qc_diagnose";
+        },
+      }),
+      React.createElement(InsarAssistantTrigger, {
+        scenario: "local_l2_orchestrate",
+        onTrigger: () => {
+          triggeredScenario = "local_l2_orchestrate";
+        },
+      }),
+    ),
+  );
+  fireEvent.click(triggerView.getByTestId("insar-assistant-trigger-local_qc_diagnose"));
+  assert.equal(triggeredScenario, "local_qc_diagnose");
+  fireEvent.click(triggerView.getByTestId("insar-assistant-trigger-local_l2_orchestrate"));
+  assert.equal(triggeredScenario, "local_l2_orchestrate");
+  triggerView.unmount();
+
+  let appliedPatch: Record<string, unknown> | null = null;
+  const { bridge, sentRequests } = createAssistantBridgeMock({
+    replyText: () =>
+      [
+        "检测到对流层高程相关显著（r = 0.706），建议开启 height_correlation。",
+        "```insar-params",
+        JSON.stringify({
+          rationale: "Xiongba stratified delay |r| >= 0.45",
+          params: { tropoMethod: "height_correlation" },
+        }),
+        "```",
+      ].join("\n"),
+    extraEvents: (runId) => [
+      {
+        seq: 10,
+        timestamp: "2026-12-25T00:00:01Z",
+        kind: "confirm_required",
+        plan_id: `plan-${runId}`,
+        title: "执行已审批的本地 SBAS 与 MintPy",
+        steps: [
+          {
+            tool_id: "insar_run_local_sbas_and_mintpy",
+            summary: "运行 SOP-02 SBAS 栈",
+            tier: 2,
+          },
+        ],
+        reasons: ["plan_confirm"],
+      } as unknown as AgentStreamEvent,
+    ],
+  });
+
+  const drawerView = render(
+    React.createElement(InsarAssistantDrawer, {
+      open: true,
+      onClose: () => undefined,
+      insarContext: null,
+      currentParams: { tropoMethod: "no" },
+      onApplyParamSuggestions: (patch) => {
+        appliedPatch = patch as unknown as Record<string, unknown>;
+      },
+      pendingPromptRequest: {
+        nonce: 1,
+        scenario: "local_qc_diagnose",
+        prompt: buildInsarScenarioPrompt("local_qc_diagnose", i18nT),
+      },
+      bridgeOverride: bridge,
+    }),
+  );
+
+  await waitFor(() => {
+    assert.equal(sentRequests.length, 1);
+    assert.ok(drawerView.queryByTestId("insar-param-apply-btn"));
+  });
+  fireEvent.click(drawerView.getByTestId("insar-param-apply-btn"));
+  assert.deepEqual(appliedPatch, { tropoMethod: "height_correlation" });
+});

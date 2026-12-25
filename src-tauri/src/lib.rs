@@ -22,6 +22,7 @@ pub mod geodata_tools;
 mod hyp3;
 mod hyp3_agent;
 mod ifg_manifest;
+mod insar_assistant_tools;
 mod insar_burst_l2_cmd;
 mod insar_burst_safe;
 mod insar_mintpy;
@@ -2161,9 +2162,18 @@ fn run_desktop_with_application_service(
 ) -> tauri::Result<()> {
     let ifg_manifest_state = ifg_manifest::IfgManifestRuntimeState::new();
     let hyp3_state = hyp3::Hyp3RuntimeState::new_with_manifest(ifg_manifest_state.clone());
-    let agent_state = agent::AgentHostState::new(state.agent_application(), hyp3_state.clone());
     let insar_mintpy_runtime = insar_mintpy::InsarMintpyRuntimeState::new();
     let insar_project_state = insar_project::InsarProjectRuntimeState::new();
+    let insar_assistant_runtime = insar_assistant_tools::InsarAssistantRuntime::new(
+        insar_project_state.clone(),
+        ifg_manifest_state.clone(),
+        insar_mintpy_runtime.clone(),
+    );
+    let agent_state = agent::AgentHostState::new(
+        state.agent_application(),
+        hyp3_state.clone(),
+        insar_assistant_runtime,
+    );
     let insar_burst_safe_runtime = insar_burst_safe::InsarBurstSafeRuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)
@@ -2314,6 +2324,11 @@ fn run_desktop_with_application_service(
                 );
             }
             let agent_emit_handle = app.handle().clone();
+            let insar_emit_handle = app.handle().clone();
+            app.state::<agent::AgentHostState>()
+                .set_insar_emitter(std::sync::Arc::new(move |event, payload| {
+                    emit_host_event(&insar_emit_handle, event, payload);
+                }));
             app.state::<agent::AgentHostState>()
                 .set_notifier(std::sync::Arc::new(
                     move |note: agent::AgentHostNotification| match note {

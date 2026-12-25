@@ -19,6 +19,8 @@ import {
   openInsarProjectDir,
   subscribeLocalBurstProgress,
   subscribeLocalSbasProgress,
+  subscribeInsarProjectUpdated,
+  subscribeInsarMapOverlayReady,
   updateInsarProjectRecipe,
   type InsarAssetNode,
   type InsarL2EngineKind,
@@ -1212,6 +1214,62 @@ export function InsarStandardWorkbenchView({
       if (layer) onPushLocalBurstToMap(layer);
     };
   }, [inspection, isSop01Local, localBurstCoregQc, onPushLocalBurstToMap]);
+
+  useEffect(() => {
+    if (!canCallProjectApi) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeInsarProjectUpdated((evt) => {
+      if (disposed || !evt.project_id) return;
+      if (evt.reason === "created") {
+        void refreshProjectListAndActive(evt.project_id);
+        return;
+      }
+      if (activeProjectIdRef.current !== evt.project_id) return;
+      void inspectInsarProject({ project_id: evt.project_id })
+        .then((next) => {
+          if (!disposed && activeProjectIdRef.current === evt.project_id) {
+            applyInspection(next);
+          }
+        })
+        .catch(() => undefined);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyInspection, canCallProjectApi, refreshProjectListAndActive]);
+
+  useEffect(() => {
+    if (!canCallProjectApi) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeInsarMapOverlayReady((evt) => {
+      if (disposed || !evt.project_id) return;
+      if (activeProjectIdRef.current !== evt.project_id) return;
+      if (evt.source_kind === "local_burst_dinsar" && handlePushLocalBurstOverlay) {
+        handlePushLocalBurstOverlay();
+      } else {
+        onRequestPushToMap?.();
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [canCallProjectApi, handlePushLocalBurstOverlay, onRequestPushToMap]);
 
   const totalOverridesCount = Object.keys(inspection?.manifest.param_overrides ?? {}).length;
 

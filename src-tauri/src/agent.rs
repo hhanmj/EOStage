@@ -51,6 +51,7 @@ GEE 云端计算与分块下载套件（内置算子免 Python；若已设置工
 pub struct DesktopGeeAgentService {
     pub inner: AgentApplication,
     pub hyp3_runtime: Option<crate::hyp3::Hyp3RuntimeState>,
+    pub insar_runtime: Option<crate::insar_assistant_tools::InsarAssistantRuntime>,
 }
 
 fn nisar_subset_error_class(code: &str) -> ErrorClass {
@@ -958,6 +959,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             });
         }
         tools.extend(crate::hyp3_agent::extension_tools());
+        tools.extend(crate::insar_assistant_tools::extension_tools());
         tools.extend([
             ToolDescription {
                 name: "gis_external_execute".into(),
@@ -1401,6 +1403,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if let Some(denied) = crate::hyp3_agent::validate_input(tool_id, input) {
             return Some(denied);
         }
+        if let Some(denied) = crate::insar_assistant_tools::validate_input(tool_id, input) {
+            return Some(denied);
+        }
         let host_session_id = host_session_scope_from_input(input);
         let mut clean = input.clone();
         if let Some(obj) = clean.as_object_mut() {
@@ -1536,6 +1541,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tool_id: &str,
         host_input: &Value,
     ) -> Result<Option<serde_json::Map<String, Value>>, Value> {
+        if crate::insar_assistant_tools::is_insar_tool(tool_id) {
+            return crate::insar_assistant_tools::annotate_plan_step(tool_id, host_input);
+        }
         if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
             let Some(data_dir) = self.inner.data_root() else {
                 return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1612,6 +1620,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
     }
     fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
+        if crate::insar_assistant_tools::is_read_only(tool_id) {
+            return true;
+        }
         if tool_id.starts_with("mcp__") {
             let Some(dir) = self.inner.data_root() else {
                 return false;
@@ -1630,6 +1641,43 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tool_id: &str,
         input: &Value,
     ) -> Option<Result<Value, ErrorClass>> {
+        if tool_id.starts_with("insar_") && crate::insar_assistant_tools::is_insar_tool(tool_id) {
+            if let Some(denied) =
+                crate::insar_assistant_tools::validate_execution_input(tool_id, input)
+            {
+                return Some(Ok(denied));
+            }
+            let clean = if crate::insar_assistant_tools::is_side_effect(tool_id) {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(value) => value,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                    obj.remove(crate::insar_assistant_tools::PLAN_DIGEST_FIELD);
+                }
+                clean
+            };
+            let Some(data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let Some(runtime) = self.insar_runtime.clone() else {
+                return Some(Ok(crate::insar_assistant_tools::sanitize(
+                    &json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "INSAR_ASSISTANT_RUNTIME_UNAVAILABLE",
+                        "error": "INSAR_ASSISTANT_RUNTIME_UNAVAILABLE",
+                    }),
+                    crate::insar_assistant_tools::MAX_SANITIZED_OUTPUT_BYTES,
+                )));
+            };
+            return Some(Ok(crate::insar_assistant_tools::execute(
+                tool_id, &clean, &data_dir, &runtime,
+            )));
+        }
         if tool_id.starts_with("hyp3_") {
             // Typed validation precedes state access, approval lookup, disk,
             // and provider work. The approval token is stripped only after the
@@ -2149,6 +2197,8 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     let gdal_stream_active = is_plugin_active(app_data_dir, "eostage-gdal-stream-plugin");
     let open_geodata_active = is_plugin_active(app_data_dir, "eostage-open-geodata-plugin");
     prompt.push_str(crate::hyp3_agent::HYP3_AGENT_SYSTEM_PROMPT);
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::insar_assistant_tools::INSAR_ASSISTANT_SYSTEM_PROMPT);
     prompt.push_str("\n\n");
     if gee_active {
         prompt.push_str(GEE_AGENT_SYSTEM_PROMPT);
@@ -5758,6 +5808,7 @@ type GuestCacheCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct AgentHostState {
     application: AgentApplication,
     hyp3_runtime: crate::hyp3::Hyp3RuntimeState,
+    insar_runtime: crate::insar_assistant_tools::InsarAssistantRuntime,
     root: Option<PathBuf>,
     host: Mutex<Option<Arc<DesktopAgentHost>>>,
     notifier: Mutex<Option<AgentHostNotifier>>,
@@ -5770,11 +5821,16 @@ pub struct AgentHostState {
 }
 
 impl AgentHostState {
-    pub fn new(application: AgentApplication, hyp3_runtime: crate::hyp3::Hyp3RuntimeState) -> Self {
+    pub fn new(
+        application: AgentApplication,
+        hyp3_runtime: crate::hyp3::Hyp3RuntimeState,
+        insar_runtime: crate::insar_assistant_tools::InsarAssistantRuntime,
+    ) -> Self {
         let root = application.data_root();
         Self {
             application,
             hyp3_runtime,
+            insar_runtime,
             root,
             host: Mutex::new(None),
             notifier: Mutex::new(None),
@@ -5783,6 +5839,10 @@ impl AgentHostState {
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn set_insar_emitter(&self, emitter: crate::insar_assistant_tools::InsarEventEmitter) {
+        self.insar_runtime.set_emitter(emitter);
     }
 
     pub fn set_notifier(&self, notifier: AgentHostNotifier) {
@@ -5847,6 +5907,7 @@ impl AgentHostState {
             DesktopGeeAgentService {
                 inner: self.application.clone(),
                 hyp3_runtime: Some(self.hyp3_runtime.clone()),
+                insar_runtime: Some(self.insar_runtime.clone()),
             },
             DesktopModels {
                 root,
@@ -8610,6 +8671,7 @@ mod tests {
                 ),
             )),
             Default::default(),
+            Default::default(),
         )
     }
 
@@ -8872,7 +8934,8 @@ mod tests {
                 ),
             ),
         ));
-        let state = AgentHostState::new(application.clone(), Default::default());
+        let state =
+            AgentHostState::new(application.clone(), Default::default(), Default::default());
         let notifications = Arc::new(AtomicUsize::new(0));
         let callback_notifications = Arc::clone(&notifications);
         state
@@ -9019,6 +9082,7 @@ mod tests {
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(service)),
             hyp3_runtime: Some(crate::hyp3::Hyp3RuntimeState::new()),
+            insar_runtime: None,
         };
         (root, svc)
     }
@@ -9439,6 +9503,7 @@ data: [DONE]
         ));
         let state = AgentHostState {
             hyp3_runtime: Default::default(),
+            insar_runtime: Default::default(),
             application,
             root: Some(root.clone()),
             host: Mutex::new(None),
@@ -9513,6 +9578,7 @@ data: [DONE]
         ));
         let state = AgentHostState {
             hyp3_runtime: Default::default(),
+            insar_runtime: Default::default(),
             application,
             root: Some(root.clone()),
             host: Mutex::new(None),
@@ -9565,6 +9631,7 @@ data: [DONE]
         ));
         let state = AgentHostState {
             hyp3_runtime: Default::default(),
+            insar_runtime: Default::default(),
             application,
             root: Some(root.clone()),
             host: Mutex::new(None),
@@ -10008,6 +10075,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: application,
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let tools = svc.application_extension_tools();
         // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
@@ -10182,6 +10250,7 @@ data: [DONE]
         let stubbed_svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(stubbed_app)),
             hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
         let admin_only = stubbed_svc
             .application_call_extension_tool(
@@ -10481,6 +10550,7 @@ data: [DONE]
         svc_inner.startup().expect("business_store startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -10556,6 +10626,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: application,
             hyp3_runtime: None,
+            insar_runtime: None,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10803,6 +10874,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: application,
             hyp3_runtime: None,
+            insar_runtime: None,
         };
 
         // 1. Verify all advertised GEE extension schemas enforce additionalProperties: false
@@ -11190,6 +11262,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -11376,6 +11449,7 @@ data: [DONE]
         svc_inner.startup().expect("business_store startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -11519,6 +11593,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -11743,6 +11818,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -12324,6 +12400,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
         let tools = svc.application_extension_tools();
@@ -12856,6 +12933,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13091,6 +13169,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13306,6 +13385,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13600,6 +13680,7 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13860,6 +13941,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
@@ -14163,6 +14245,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
@@ -14522,6 +14605,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
@@ -14778,6 +14862,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
@@ -15052,6 +15137,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
@@ -15262,6 +15348,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
@@ -15454,6 +15541,7 @@ data: [DONE]
         let service = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host =
@@ -15630,6 +15718,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
 
         let batch_id = "nisar-subset-flag-batch";
@@ -15851,6 +15940,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
             hyp3_runtime: None,
+            insar_runtime: None,
         };
         let batch_id = "nisar-no-aoi-batch";
         let item_id =
@@ -16031,6 +16121,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
             hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let batch_id = "nisar-freqnorm-batch";
@@ -16262,6 +16353,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
             hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let tools = svc.application_extension_tools();
@@ -16611,6 +16703,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
             hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         // 1. Dry-run plan tool runs read-only without approval
@@ -16712,6 +16805,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
             hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let batch_id = "nisar-explicit-subset-batch";
@@ -16897,6 +16991,7 @@ data: [DONE]
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
             hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let fp = json!({
@@ -17046,6 +17141,91 @@ data: [DONE]
         );
 
         let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase3b_insar_side_effect_tools_reject_unapproved_without_side_effects() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_phase3b_unapproved_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let proj_root = root.join("never_created_proj");
+        let rt = crate::insar_assistant_tools::InsarAssistantRuntime::new(
+            crate::insar_project::InsarProjectRuntimeState::new(),
+            crate::ifg_manifest::IfgManifestRuntimeState::new(),
+            crate::insar_mintpy::InsarMintpyRuntimeState::new(),
+        );
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: None,
+            insar_runtime: Some(rt),
+        };
+        assert!(svc.application_extension_tool_is_read_only("insar_project_inspect_qc"));
+        assert!(svc.application_extension_tool_is_read_only("insar_preflight_local_dinsar"));
+        assert!(svc.application_extension_tool_is_read_only("insar_preflight_local_sbas"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_project_create_or_configure"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_run_local_dinsar"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_run_local_sbas_and_mintpy"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_push_result_to_map"));
+
+        let cases = [
+            (
+                "insar_project_create_or_configure",
+                json!({ "name": "blocked", "root_dir": proj_root.to_string_lossy() }),
+            ),
+            (
+                "insar_run_local_dinsar",
+                json!({
+                    "root_dir": proj_root.to_string_lossy(),
+                    "master_tiff": root.join("m.tiff").to_string_lossy(),
+                    "master_xml": root.join("m.xml").to_string_lossy(),
+                    "secondary_tiff": root.join("s.tiff").to_string_lossy(),
+                    "secondary_xml": root.join("s.xml").to_string_lossy()
+                }),
+            ),
+            (
+                "insar_run_local_sbas_and_mintpy",
+                json!({
+                    "root_dir": proj_root.to_string_lossy(),
+                    "epochs": [
+                        { "tiff_path": root.join("e1.tiff").to_string_lossy(), "xml_path": root.join("e1.xml").to_string_lossy() },
+                        { "tiff_path": root.join("e2.tiff").to_string_lossy(), "xml_path": root.join("e2.xml").to_string_lossy() }
+                    ]
+                }),
+            ),
+            (
+                "insar_push_result_to_map",
+                json!({
+                    "root_dir": proj_root.to_string_lossy(),
+                    "source_kind": "local_burst_dinsar",
+                    "layer_kind": "los_displacement"
+                }),
+            ),
+        ];
+        for (tool_id, payload) in cases {
+            let res = svc
+                .application_call_extension_tool(tool_id, &payload)
+                .expect("insar tool must be handled")
+                .expect("returns structured denial");
+            assert_eq!(
+                res["ok"], false,
+                "{tool_id} must be rejected without approval"
+            );
+            assert_eq!(res["code"], "AGENT_APPROVAL_REQUIRED", "{tool_id}: {res}");
+        }
+        assert!(!proj_root.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

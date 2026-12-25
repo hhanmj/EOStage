@@ -1,4 +1,4 @@
-import { Bot, Stethoscope } from "lucide-react";
+import { Bot, SlidersHorizontal, Stethoscope } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { sanitizeInsarLiveContextText } from "@/lib/insarLiveContext";
 import { cn } from "@/lib/utils";
@@ -8,7 +8,9 @@ export type InsarAssistantScenario =
   | "failed_job"
   | "tropo_mode"
   | "pipeline_error"
-  | "interpret_result";
+  | "interpret_result"
+  | "local_qc_diagnose"
+  | "local_l2_orchestrate";
 
 export interface InsarAssistantTriggerProps {
   scenario: InsarAssistantScenario;
@@ -26,6 +28,8 @@ const SCENARIO_LABEL_KEY: Record<InsarAssistantScenario, MessageKey> = {
   tropo_mode: "panels.hyp3.insarAssistantTriggerTropoMode",
   pipeline_error: "panels.hyp3.insarAssistantTriggerPipelineError",
   interpret_result: "panels.hyp3.insarAssistantTriggerInterpretResult",
+  local_qc_diagnose: "panels.hyp3.insarAssistantTriggerLocalQcDiagnose",
+  local_l2_orchestrate: "panels.hyp3.insarAssistantTriggerLocalL2Orchestrate",
 };
 
 const SCENARIO_PROMPT_KEY: Record<InsarAssistantScenario, MessageKey> = {
@@ -34,6 +38,8 @@ const SCENARIO_PROMPT_KEY: Record<InsarAssistantScenario, MessageKey> = {
   tropo_mode: "panels.hyp3.insarAssistantScenarioPromptTropoMode",
   pipeline_error: "panels.hyp3.insarAssistantScenarioPromptPipelineError",
   interpret_result: "panels.hyp3.insarAssistantScenarioPromptInterpretResult",
+  local_qc_diagnose: "panels.hyp3.insarAssistantScenarioPromptLocalQcDiagnose",
+  local_l2_orchestrate: "panels.hyp3.insarAssistantScenarioPromptLocalL2Orchestrate",
 };
 
 export function buildInsarScenarioPrompt(
@@ -65,8 +71,15 @@ export function InsarAssistantTrigger({
 }: InsarAssistantTriggerProps) {
   const { t } = useI18n();
   const label = t(SCENARIO_LABEL_KEY[scenario]);
-  const isDiagnostic = scenario === "failed_job" || scenario === "pipeline_error";
-  const Icon = isDiagnostic ? Stethoscope : Bot;
+  const isDiagnostic =
+    scenario === "failed_job" ||
+    scenario === "pipeline_error" ||
+    scenario === "local_qc_diagnose";
+  const Icon = isDiagnostic
+    ? Stethoscope
+    : scenario === "local_l2_orchestrate"
+      ? SlidersHorizontal
+      : Bot;
 
   return (
     <button

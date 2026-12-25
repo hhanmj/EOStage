@@ -168,6 +168,10 @@ pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
                 | "hyp3_submit_jobs"
                 | "hyp3_download_job"
                 | "reconstruct_local_s1_burst_safe"
+                | "insar_project_create_or_configure"
+                | "insar_run_local_dinsar"
+                | "insar_run_local_sbas_and_mintpy"
+                | "insar_push_result_to_map"
         )
 }
 

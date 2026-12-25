@@ -3115,7 +3115,8 @@ test("R2-3 & R2-7: SBAS preflight clears busy state when invalidated mid-flight 
     React.createElement(InsarProcessingPage, { scenes: [], initialViewMode: "workbench" }),
   );
   await waitFor(() => {
-    assert.ok(view.getByTestId("insar-sbas-preflight-btn"));
+    const pfBtn = view.getByTestId("insar-sbas-preflight-btn") as HTMLButtonElement;
+    assert.equal(pfBtn.disabled, false);
   });
 
   // Start slow preflight, then click Reset SOP Defaults mid-flight to bump invalidation gen.
@@ -3321,4 +3322,142 @@ test("Carbon M-1: adding and half-filling an SBAS epoch row stays local with zer
     "",
   );
   assert.ok(view.getByTestId("insar-sbas-epoch-0-incomplete-hint"));
+});
+
+test("Phase 3B: insar:project-updated scopes refresh by project_id, insar:map-overlay-ready pushes overlay, and unmount cleans up listeners", async () => {
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_p3b_live",
+    name: "Phase 3B Live Sync",
+    root_dir: "/tmp/proj_p3b_live",
+    created_at: "2026-12-25T00:00:00Z",
+    updated_at: "2026-12-25T00:00:00Z",
+    active_recipe_id: "sop_02_local_sbas",
+    active_l2_engine: "rust_local",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    local_sbas_inputs: { epochs: [], dem_path: null },
+    param_overrides: {},
+    runs: [],
+  };
+  const makeInspection = (): InsarProjectInspection => ({
+    manifest,
+    recipe: sop02,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-25T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop02.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {},
+    overall_qc_status: "pending",
+  });
+
+  const inspectIds: string[] = [];
+  let updatedHandler: ((evt: { project_id: string; reason: "configured"; timestamp_ms: number }) => void) | null = null;
+  let overlayHandler: ((evt: { project_id: string; source_kind: "local_sbas_mintpy"; layer_kind: "velocity" }) => void) | null = null;
+  let updatedCleaned = false;
+  let overlayCleaned = false;
+  let pushCalls = 0;
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        active_recipe_id: manifest.active_recipe_id,
+        active_l2_engine: manifest.active_l2_engine,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    createProject: async () => makeInspection(),
+    inspectProject: async (req) => {
+      if (req.project_id) inspectIds.push(req.project_id);
+      return makeInspection();
+    },
+    updateRecipe: async () => makeInspection(),
+    recordRun: async () => makeInspection(),
+    openProjectDir: async () => undefined,
+    subscribeInsarProjectUpdated: async (handler) => {
+      updatedHandler = handler;
+      return () => {
+        updatedCleaned = true;
+      };
+    },
+    subscribeInsarMapOverlayReady: async (handler) => {
+      overlayHandler = handler;
+      return () => {
+        overlayCleaned = true;
+      };
+    },
+  });
+
+  const view = render(
+    React.createElement(InsarStandardWorkbenchView, {
+      active: true,
+      onSwitchToClassicStep: () => undefined,
+      earthdataReady: false,
+      creditsSummary: "0",
+      mintpyReady: true,
+      mintpyLabel: "MintPy 1.6.4",
+      assistantOpen: false,
+      onToggleAssistant: () => undefined,
+      onOpenAccountSettings: () => undefined,
+      scenes: [],
+      pairingNetwork: null,
+      availableStacks: [],
+      jobsPanelNode: null,
+      pipelineState: "idle",
+      hasResults: true,
+      resultMeta: null,
+      modeQuality: null,
+      workspaceDir: null,
+      logsTail: [],
+      logsByStep: [],
+      onRequestPushToMap: () => {
+        pushCalls += 1;
+      },
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(updatedHandler);
+    assert.ok(overlayHandler);
+    assert.ok(inspectIds.includes("proj_p3b_live"));
+  });
+
+  const countBefore = inspectIds.length;
+  // Foreign project event MUST be ignored.
+  updatedHandler!({ project_id: "proj_other", reason: "configured", timestamp_ms: 1 });
+  overlayHandler!({ project_id: "proj_other", source_kind: "local_sbas_mintpy", layer_kind: "velocity" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(inspectIds.length, countBefore);
+  assert.equal(pushCalls, 0);
+
+  // Matching project event refreshes inspection and forwards map overlay push.
+  updatedHandler!({ project_id: "proj_p3b_live", reason: "configured", timestamp_ms: 2 });
+  overlayHandler!({ project_id: "proj_p3b_live", source_kind: "local_sbas_mintpy", layer_kind: "velocity" });
+  await waitFor(() => {
+    assert.equal(inspectIds.length, countBefore + 1);
+    assert.equal(pushCalls, 1);
+  });
+
+  // Unmount MUST clean up both event listeners.
+  view.unmount();
+  assert.equal(updatedCleaned, true);
+  assert.equal(overlayCleaned, true);
 });

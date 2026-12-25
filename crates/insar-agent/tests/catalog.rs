@@ -387,13 +387,20 @@ fn runtime_tool_boundaries_are_declared_and_consistent() {
         "open_geodata_query",
         "web_search",
         "web_fetch",
+        "insar_project_inspect_qc",
+        "insar_preflight_local_dinsar",
+        "insar_preflight_local_sbas",
+        "insar_project_create_or_configure",
+        "insar_run_local_dinsar",
+        "insar_run_local_sbas_and_mintpy",
+        "insar_push_result_to_map",
     ] {
         assert!(
             runtime_ids.contains(expected),
             "{expected} must declare boundaries"
         );
     }
-    assert_eq!(runtime_ids.len(), 27);
+    assert_eq!(runtime_ids.len(), 34);
     for tool in &catalog.runtime_tools {
         assert!(
             !tool.capability_boundaries.not_supported.is_empty(),

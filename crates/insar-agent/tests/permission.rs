@@ -572,3 +572,30 @@ fn web_taint_forces_confirmation_card_even_under_auto_approve_and_full_access() 
         expected
     );
 }
+
+#[test]
+fn phase3b_insar_side_effect_tools_require_confirm_tier() {
+    for tool_id in [
+        "insar_project_create_or_configure",
+        "insar_run_local_dinsar",
+        "insar_run_local_sbas_and_mintpy",
+        "insar_push_result_to_map",
+    ] {
+        assert_eq!(
+            Tier::of_tool(tool_id),
+            Tier::Confirm,
+            "{tool_id} must require Tier::Confirm approval"
+        );
+    }
+    for ro_tool in [
+        "insar_project_inspect_qc",
+        "insar_preflight_local_dinsar",
+        "insar_preflight_local_sbas",
+    ] {
+        assert_ne!(
+            Tier::of_tool(ro_tool),
+            Tier::Confirm,
+            "{ro_tool} must not be classified as a side-effect confirm tool"
+        );
+    }
+}

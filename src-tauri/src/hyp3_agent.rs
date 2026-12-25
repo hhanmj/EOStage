@@ -840,6 +840,7 @@ mod tests {
         let svc = DesktopGeeAgentService {
             inner: app.clone(),
             hyp3_runtime: Some(runtime),
+            insar_runtime: None,
         };
         let turns = Arc::new(Mutex::new(VecDeque::new()));
         let schemas = Arc::new(Mutex::new(Vec::new()));

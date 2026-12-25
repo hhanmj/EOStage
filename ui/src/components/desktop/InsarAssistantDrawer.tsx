@@ -1280,7 +1280,11 @@ export function InsarAssistantDrawer({
         );
         break;
       default:
-        prompts.push(t("panels.hyp3.insarAssistantPrompt01A"));
+        prompts.push(
+          t("panels.hyp3.insarAssistantScenarioPromptLocalQcDiagnose"),
+          t("panels.hyp3.insarAssistantScenarioPromptLocalL2Orchestrate"),
+          t("panels.hyp3.insarAssistantPrompt01A"),
+        );
     }
     return prompts.slice(0, 3);
   }, [latestRecentError, statusPill.tone, stepBadge, t]);
