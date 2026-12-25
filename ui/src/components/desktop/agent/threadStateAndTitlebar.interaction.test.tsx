@@ -352,7 +352,20 @@ test("DesktopAgentWorkbench wires ThreadStateLedger, TaskCardLedger, partial str
   assert.match(workbenchSrc, /capturePartialStreamOnTerminal/);
   assert.match(workbenchSrc, /retained-partial-assistant-msg/);
   assert.match(workbenchSrc, /eventsSessionIdRef\.current === sessionId \? eventsRef\.current : \[\]/);
-  assert.match(workbenchSrc, /threadLedger\.tombstoneEventsFrom/);
+  assert.match(workbenchSrc, /threadLedger\.truncateSessionEventsFrom/);
+  assert.doesNotMatch(workbenchSrc, /threadLedger\.tombstoneEventsFrom/);
+  assert.match(workbenchSrc, /clearRetainedPartialsForSession/);
+  assert.match(workbenchSrc, /threadLedger\.evictSession/);
   assert.match(workbenchSrc, /programmaticScrollUntilRef\.current\s*=\s*Date\.now\(\)\s*\+\s*150/);
   assert.match(workbenchSrc, /pinDisengagedRef\.current\s*=\s*false/);
+});
+
+test("retainedPartials clears immediately on retry, revert-and-edit, and sending Turn 2 (behavioral source contract)", () => {
+  const workbenchSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/desktop/DesktopAgentWorkbench.tsx"),
+    "utf8"
+  );
+  // Every truncate/send/retry/delete lifecycle path clears retained partials for the session
+  const matches = workbenchSrc.match(/clearRetainedPartialsForSession\(/g) ?? [];
+  assert.ok(matches.length >= 6, `expected >= 6 clearRetainedPartialsForSession call sites, found ${matches.length}`);
 });

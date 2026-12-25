@@ -1987,6 +1987,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [liveDeltaStore]
   );
+  const clearRetainedPartialsForSession = useCallback((targetSessionId: string) => {
+    if (!targetSessionId) return;
+    setRetainedPartials((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (entry.sessionId === targetSessionId) {
+          changed = true;
+          continue;
+        }
+        next[key] = entry;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
   // Active session whose history has finished loading; while it does not match
   // `activeSessionId`, events from a previous session must not replay as live.
   const loadedHistorySessionRef = useRef<string>("");
@@ -3556,7 +3571,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setLoadingSessions(true);
         // 底层对应 agent_sessions_list
         const list = await bridge.agent.sessionsList();
-        setSessions(list);
+        const liveIds = new Set(list.map((s) => s.session_id));
+        setSessions((prev) => {
+          for (const existing of prev) {
+            if (!liveIds.has(existing.session_id)) {
+              threadLedger.evictSession(existing.session_id);
+              clearRetainedPartialsForSession(existing.session_id);
+            }
+          }
+          return list;
+        });
         // 请求期间点过「新对话」：不再选中旧会话
         if (targetSelectId && sessionGuard.noNewChatSince(token)) {
           setActiveSessionId(targetSelectId);
@@ -5748,6 +5772,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           },
         },
       ]);
+      clearRetainedPartialsForSession(demoSessId);
       if (options?.clearComposerOnSuccess) {
         setInputText("");
       }
@@ -5942,6 +5967,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (options?.clearWorkbenchHandoffSnapshotId) {
         onDismissWorkbenchHandoff?.(options.clearWorkbenchHandoffSnapshotId);
       }
+      clearRetainedPartialsForSession(targetSessionId);
       liveDeltaStore.setImmediate(null);
       ensureCachedRunStartedAt(runId, Date.now());
       setActiveRunId(runId);
@@ -6211,8 +6237,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     streamEpochRef.current += 1;
     if (isFixtureMode) {
       const fixtureSid = activeSessionId || "demo-session";
+      clearRetainedPartialsForSession(fixtureSid);
       setEvents(keptEvents);
-      threadLedger.tombstoneEventsFrom(fixtureSid, eventsRef.current, beforeSeq);
+      threadLedger.truncateSessionEventsFrom(fixtureSid, eventsRef.current, beforeSeq);
       authoritativeResetSessionRef.current = fixtureSid;
       eventsSessionIdRef.current = fixtureSid;
       eventsRef.current = keptEvents;
@@ -6246,8 +6273,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
           void onSyncWorkingAoi?.();
         }
       }
+      clearRetainedPartialsForSession(turnToken.sessionId!);
       setEvents(keptEvents);
-      threadLedger.tombstoneEventsFrom(turnToken.sessionId!, eventsRef.current, beforeSeq);
+      threadLedger.truncateSessionEventsFrom(turnToken.sessionId!, eventsRef.current, beforeSeq);
       authoritativeResetSessionRef.current = turnToken.sessionId!;
       eventsSessionIdRef.current = turnToken.sessionId!;
       eventsRef.current = keptEvents;
@@ -6304,8 +6332,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
     if (isFixtureMode) {
       const fixtureSid = activeSessionId || "demo-session";
+      clearRetainedPartialsForSession(fixtureSid);
       setEvents(keptEvents);
-      threadLedger.tombstoneEventsFrom(fixtureSid, eventsRef.current, beforeSeq);
+      threadLedger.truncateSessionEventsFrom(fixtureSid, eventsRef.current, beforeSeq);
       authoritativeResetSessionRef.current = fixtureSid;
       eventsSessionIdRef.current = fixtureSid;
       eventsRef.current = keptEvents;
@@ -6350,8 +6379,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         lastProcessedWorkspaceSeqRef.current,
         Math.max(0, beforeSeq - 1)
       );
+      clearRetainedPartialsForSession(turnToken.sessionId!);
       setEvents(keptEvents);
-      threadLedger.tombstoneEventsFrom(turnToken.sessionId!, eventsRef.current, beforeSeq);
+      threadLedger.truncateSessionEventsFrom(turnToken.sessionId!, eventsRef.current, beforeSeq);
       authoritativeResetSessionRef.current = turnToken.sessionId!;
       eventsSessionIdRef.current = turnToken.sessionId!;
       eventsRef.current = keptEvents;
@@ -6532,6 +6562,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 重试指定运行（或最后一轮用户提问）
   const handleRetryTurn = useCallback(async (runId?: string) => {
     if (activeRunIdRef.current) return;
+    if (activeSessionIdRef.current) {
+      clearRetainedPartialsForSession(activeSessionIdRef.current);
+    }
     const userMessages = classifiedItemsRef.current.filter(
       (it): it is StreamMessageItem => it.kind === "message" && it.role === "user"
     );

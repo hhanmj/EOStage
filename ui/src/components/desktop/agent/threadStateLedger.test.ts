@@ -396,8 +396,8 @@ test("T29: per-session bucket isolation prevents seq:N collisions between Sessio
   const evA5 = { seq: 5, kind: "message", payload: { role: "assistant", text: "A-5" } };
   const evB5 = { seq: 5, kind: "message", payload: { role: "assistant", text: "B-5" } };
 
-  // Session A tombstones seq:5 (e.g. revert/edit)
-  ledger.tombstoneEventsFrom("sess-A", [evA5], 5);
+  // Session A explicitly tombstones seq:5
+  ledger.addTombstone("seq:5", "sess-A");
   assert.equal(ledger.isTombstoned("seq:5", "sess-A"), true);
   assert.equal(ledger.isTombstoned("seq:5", "sess-B"), false);
 
@@ -488,4 +488,139 @@ test("T32: monotonic entry fence rejects stale pre-switch stamps without timesta
 
   const postSwitchStamp = ledger.nextMonotonicStamp();
   assert.equal(postSwitchStamp > fence, true);
+});
+
+test("T33: truncateSessionEventsFrom lets recycled seq >= beforeSeq reconcile in incremental and full modes while blocking stale pre-truncate polls", () => {
+  let clockMs = 1_798_180_000_000;
+  const ledger = new ThreadStateLedger(() => clockMs);
+  const oldEvents = [
+    { seq: 1, kind: "message", payload: { role: "user", text: "turn 1" } },
+    { seq: 2, kind: "message", payload: { role: "assistant", text: "answer 1" } },
+    { seq: 3, kind: "message", payload: { role: "user", text: "turn 2" } },
+    { seq: 4, kind: "message", payload: { role: "assistant", text: "answer 2" } },
+    { seq: 5, kind: "conclusion", payload: { run_id: "r2", text: "done 2" } },
+  ];
+
+  // Initial hydration + in-flight stamp captured BEFORE truncate
+  const initialStamp = ledger.nextMonotonicStamp();
+  const initialFence = ledger.recordSessionEntry("sess-trunc");
+  const loaded = reconcileStreamEventsWithLedger(ledger, "sess-trunc", [], oldEvents, {
+    requestedAt: Math.max(initialStamp, initialFence + 1),
+    entryFenceMs: initialFence,
+    mode: "full",
+  });
+  assert.equal(loaded.events.length, 5);
+  const preTruncateInflightStamp = ledger.nextMonotonicStamp();
+
+  // Truncate at beforeSeq = 3: clears transient state for seq 3,4,5 and advances fence
+  const truncateFence = ledger.truncateSessionEventsFrom("sess-trunc", oldEvents, 3);
+  assert.equal(ledger.isTombstoned("seq:3", "sess-trunc"), false);
+  assert.equal(ledger.getLiveWriteTime("seq:3", "sess-trunc"), 0);
+  assert.equal(ledger.getLiveWriteTime("seq:1", "sess-trunc") > 0, true);
+
+  // Stale in-flight pre-truncate poll MUST be blocked
+  const stalePoll = reconcileStreamEventsWithLedger(
+    ledger,
+    "sess-trunc",
+    oldEvents.slice(0, 2),
+    oldEvents.slice(2),
+    {
+      requestedAt: preTruncateInflightStamp,
+      entryFenceMs: truncateFence,
+      mode: "incremental",
+    }
+  );
+  assert.equal(stalePoll.blocked, true);
+
+  // Retried turn re-mints recycled seq 3, 4, 5 — both incremental and full MUST keep all of them!
+  const recycledEvents = [
+    { seq: 3, kind: "message", payload: { role: "user", text: "turn 2 retry" } },
+    { seq: 4, kind: "message", payload: { role: "assistant", text: "answer 2 retry" } },
+    { seq: 5, kind: "conclusion", payload: { run_id: "r2-retry", text: "done 2 retry" } },
+  ];
+  const afterIncremental = reconcileStreamEventsWithLedger(
+    ledger,
+    "sess-trunc",
+    oldEvents.slice(0, 2),
+    recycledEvents,
+    {
+      requestedAt: ledger.nextMonotonicStamp(),
+      entryFenceMs: truncateFence,
+      mode: "incremental",
+    }
+  );
+  assert.equal(afterIncremental.blocked, false);
+  assert.deepEqual(
+    afterIncremental.events.map((e) => e.seq),
+    [1, 2, 3, 4, 5]
+  );
+
+  const afterFull = reconcileStreamEventsWithLedger(
+    ledger,
+    "sess-trunc",
+    afterIncremental.events,
+    [...oldEvents.slice(0, 2), ...recycledEvents],
+    {
+      requestedAt: ledger.nextMonotonicStamp(),
+      entryFenceMs: truncateFence,
+      mode: "full",
+    }
+  );
+  assert.equal(afterFull.blocked, false);
+  assert.deepEqual(
+    afterFull.events.map((e) => e.seq),
+    [1, 2, 3, 4, 5]
+  );
+});
+
+test("T34: nextMonotonicStamp stays in epoch-ms clock domain so VanishGuard and server_snapshot_at_ms work in production", () => {
+  const epochMs = 1_798_180_000_000;
+  const reports: VanishRecoveryReport[] = [];
+  const ledger = new ThreadStateLedger(() => epochMs);
+
+  // Same-millisecond calls remain strictly monotonic in epoch-ms domain
+  const s1 = ledger.nextMonotonicStamp();
+  const s2 = ledger.nextMonotonicStamp();
+  assert.ok(s1 >= epochMs);
+  assert.equal(s2, s1 + 1);
+
+  const fence = ledger.recordSessionEntry("sess-epoch");
+  const e1 = { seq: 1, kind: "message", payload: { role: "user", text: "u1" } };
+  const e2 = { seq: 2, kind: "message", payload: { role: "assistant", text: "a1" } };
+
+  // Seed live write for e1 and e2 with default epoch-ms stamp (no explicit nowMs!)
+  const inc = reconcileStreamEventsWithLedger(ledger, "sess-epoch", [], [e1, e2], {
+    requestedAt: ledger.nextMonotonicStamp(),
+    entryFenceMs: fence,
+    mode: "incremental",
+    ledgerMeta: { server_snapshot_at_ms: epochMs },
+  });
+  assert.equal(inc.events.length, 2);
+
+  // Direct transition dropping e2 WITHOUT explicit nowMs MUST trigger VanishGuard recovery!
+  const prevState: SessionThreadState = {
+    sessionId: "sess-epoch",
+    isGenerating: false,
+    lastSeq: 2,
+    truncateEpoch: 0,
+    abortGeneration: 0,
+    activeRunId: null,
+    messages: [
+      makeMsg("seq:1", "sess-epoch", { seq: 1 }),
+      makeMsg("seq:2", "sess-epoch", { seq: 2 }),
+    ],
+  };
+  const droppedNext: SessionThreadState = {
+    ...prevState,
+    messages: [makeMsg("seq:1", "sess-epoch", { seq: 1 })],
+  };
+  const healed = ledger.commitThreadTransition(prevState, droppedNext, {
+    onVanishRecovered: (r) => reports.push(r),
+  });
+  assert.deepEqual(healed.recoveredIds, ["seq:2"]);
+  assert.equal(reports.length, 1);
+  assert.deepEqual(
+    healed.thread.messages.map((m) => m.id),
+    ["seq:1", "seq:2"]
+  );
 });

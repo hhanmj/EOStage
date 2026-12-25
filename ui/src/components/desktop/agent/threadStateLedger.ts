@@ -323,9 +323,10 @@ export class ThreadStateLedger {
     }
   }
 
-  /** Record a strictly monotonic request sequence stamp for causal fencing. */
+  /** Record a strictly monotonic epoch-ms request stamp for causal fencing. */
   nextMonotonicStamp(): number {
-    this.monotonicFenceSeq += 1;
+    const now = this.clock();
+    this.monotonicFenceSeq = now > this.monotonicFenceSeq ? now : this.monotonicFenceSeq + 1;
     return this.monotonicFenceSeq;
   }
 
@@ -471,20 +472,33 @@ export class ThreadStateLedger {
   }
 
   /**
-   * Clear transient tracking for a session during an authoritative reset
-   * (such as explicit turn edit/revert truncation).
+   * Reset transient ledger state for truncated events (`seq >= beforeSeq`)
+   * without adding recycled per-epoch `"seq:N"` keys to permanent tombstones.
+   *
+   * Backend `session_truncate` resets `last_seq` to `< beforeSeq`, so the very
+   * next retried/edited/reverted turn re-mints `seq = beforeSeq, beforeSeq+1, ...`.
+   * Advancing the session fence blocks any in-flight pre-truncate poll while
+   * deleting only transient records lets the recycled turn reconcile cleanly.
    */
-  tombstoneEventsFrom(
+  truncateSessionEventsFrom(
     sessionId: string,
     events: ReadonlyArray<{ seq: number; kind: string; payload?: unknown }>,
     beforeSeq: number
-  ): void {
+  ): number {
+    const trimmed = sessionId.trim();
+    const bucket = this.getBucket(trimmed, true)!;
+    const fence = this.recordSessionEntry(trimmed);
+    this.lastAppliedFetchBySession.delete(trimmed);
+
     for (const ev of events) {
       if (typeof ev.seq === "number" && ev.seq >= beforeSeq) {
         const key = streamEventLedgerKey(ev);
-        this.addTombstone(key, sessionId);
+        bucket.liveWriteAtMs.delete(key);
+        bucket.pathDroppedAtMs.delete(key);
+        bucket.pendingReplacements.delete(key);
       }
     }
+    return fence;
   }
 
   /**
