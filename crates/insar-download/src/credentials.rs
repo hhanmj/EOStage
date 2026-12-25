@@ -2003,9 +2003,10 @@ mod platform_keyring {
 
     use super::DesktopCredentialError;
 
-    /// Returns `true` when executing inside a Cargo unit or integration test binary
-    /// (`<target>/<profile>/deps/...`), isolating headless Linux tests to a
-    /// process-local in-memory store unless `EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS=1`.
+    /// Returns `true` when executing inside a Cargo or nextest unit/integration
+    /// test binary (`<target>/<profile>/deps/...` or `NEXTEST=1`), isolating
+    /// headless Linux tests to a process-local in-memory store unless
+    /// `EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS=1`.
     fn is_cargo_test_binary() -> bool {
         if cfg!(test) {
             return true;
@@ -2014,6 +2015,12 @@ mod platform_keyring {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         {
             return false;
+        }
+        if std::env::var_os("NEXTEST").is_some()
+            || std::env::var_os("NEXTEST_RUN_ID").is_some()
+            || std::env::var_os("NEXTEST_EXECUTION_MODE").is_some()
+        {
+            return true;
         }
         let in_deps_dir = std::env::current_exe()
             .ok()
@@ -2031,6 +2038,31 @@ mod platform_keyring {
     fn test_store() -> &'static Mutex<BTreeMap<(String, String), String>> {
         static TEST_STORE: OnceLock<Mutex<BTreeMap<(String, String), String>>> = OnceLock::new();
         TEST_STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    pub(super) fn get_raw(
+        service: &str,
+        username: &str,
+    ) -> Result<Option<String>, DesktopCredentialError> {
+        if super::is_isolated_empty_keychain_mode() {
+            return Ok(None);
+        }
+        if is_cargo_test_binary() {
+            let guard = test_store()
+                .lock()
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            return Ok(guard
+                .get(&(service.to_owned(), username.to_owned()))
+                .cloned());
+        }
+        match Entry::new(service, username)
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?
+            .get_password()
+        {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(DesktopCredentialError::StoreUnavailable),
+        }
     }
 
     pub(super) fn get(

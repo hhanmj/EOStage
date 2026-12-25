@@ -187,13 +187,8 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         run: node scripts/check_tauri_single_host_bundle.mjs
 
-  rust-and-licenses:
+  rust-ubuntu-build:
     needs: changes
-    # Keep the established docs-only convention: GitHub treats an if-skipped
-    # pull-request job as a successful required check, without allocating a VM.
-    # Run the full workspace test suite on ubuntu-latest for fast PR feedback
-    # (~5-8 min); Windows MSVC compile/lint safety runs in parallel below and
-    # full Windows workspace nextest runs post-merge and nightly.
     if: github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_needed == 'true'
     runs-on: ubuntu-latest
     env:
@@ -265,15 +260,23 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Run Rust workspace tests in isolated processes (optional native GIS tests remain ignored without runtime/gis)
+      - name: Build Rust workspace nextest archive
         run: |
           . scripts/initialize_linux_native_build.sh
-          cargo nextest run --profile ci --locked --workspace --no-fail-fast
+          cargo nextest archive --locked --workspace --archive-file nextest-archive.tar.zst
+
+      - name: Upload nextest test archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-nextest-archive
+          path: nextest-archive.tar.zst
+          retention-days: 1
+          compression-level: 0
 
       - name: Run Rust documentation tests
         run: |
           . scripts/initialize_linux_native_build.sh
-          cargo test --locked --workspace --doc
+          cargo test --doc --locked --workspace
 
       - name: Build GeoAgent replay harness
         run: |
@@ -290,6 +293,75 @@ jobs:
 
       - name: Audit distribution dependency licenses
         run: python3 scripts/audit_tauri_host_licenses.py --mode distribution
+
+  rust-ubuntu-tests:
+    needs: [changes, rust-ubuntu-build]
+    if: github.event_name != 'schedule' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_needed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      HDF5_PLUGIN_PRELOAD: "::"
+      HDF5_USE_FILE_LOCKING: "FALSE"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install lightweight Linux runtime shared libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-0 \
+            libayatana-appindicator3-1 \
+            libxdo3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Download nextest test archive
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-nextest-archive
+
+      - name: Run Rust workspace tests in isolated processes (shard ${{ matrix.shard }}/3)
+        run: |
+          unset HDF5_PLUGIN_PATH HDF5_VOL_CONNECTOR HDF5_DRIVER HDF5_DRIVER_CONFIG
+          cargo nextest run \
+            --archive-file nextest-archive.tar.zst \
+            --workspace-remap . \
+            --partition hash:${{ matrix.shard }}/3 \
+            --profile ci \
+            --no-fail-fast \
+            --status-level fail \
+            --final-status-level flaky
+
+  rust-and-licenses:
+    # Preserve the exact required branch-protection check name while running
+    # Ubuntu Rust build/lint/licenses once and sharding workspace tests 3 ways.
+    needs: [changes, rust-ubuntu-build, rust-ubuntu-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Ubuntu Rust build and sharded test gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          RUST_NEEDED: ${{ needs.changes.outputs.rust_needed }}
+          BUILD_RESULT: ${{ needs.rust-ubuntu-build.result }}
+          TESTS_RESULT: ${{ needs.rust-ubuntu-tests.result }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$DOCS_ONLY" = "true" ] || [ "$RUST_NEEDED" != "true" ]; then
+            echo "Rust checks skipped (no Rust changes)"
+            exit 0
+          fi
+          echo "rust-ubuntu-build: $BUILD_RESULT"
+          echo "rust-ubuntu-tests: $TESTS_RESULT"
+          if [ "$BUILD_RESULT" != "success" ] || [ "$TESTS_RESULT" != "success" ]; then
+            echo "Ubuntu Rust CI gate failed" >&2
+            exit 1
+          fi
 
   windows-compile-check:
     needs: changes
