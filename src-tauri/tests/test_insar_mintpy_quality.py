@@ -1545,6 +1545,20 @@ class AppleDoubleSafetyTests(unittest.TestCase):
             self.assertTrue(str(ctx_b.exception).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"))
             self.assertIs(ctx_b.exception.__cause__, io_err)
 
+            # (c) HDF5 OSError during read-mode inspection (_read_ref_yx) is wrapped preserving __cause__.
+            read_err = OSError("header read failed")
+
+            def fail_ts_read(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                if Path(path).name == "timeseries.h5" and mode == "r":
+                    raise read_err
+                return real_file(path, mode, *args, **kwargs)
+
+            with mock.patch.object(h5py, "File", side_effect=fail_ts_read):
+                with self.assertRaises(RuntimeError) as ctx_c:
+                    WORKER.ensure_finite_height_reference_point(mintpy_dir, cfg_path)
+            self.assertTrue(str(ctx_c.exception).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"))
+            self.assertIs(ctx_c.exception.__cause__, read_err)
+
 
 if __name__ == "__main__":
     unittest.main()

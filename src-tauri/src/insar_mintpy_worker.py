@@ -904,8 +904,23 @@ def ensure_finite_height_reference_point(
        (`timeseries.h5`, `.eostage/no_timeseries_source.h5`, `timeseries_*.h5`)
        in place without deleting `no_timeseries_source.h5`.
     4. Fails closed with `RuntimeError("MINTPY_REFERENCE_REPAIR_FAILED: ...")`
-       whenever a required repair or in-place sync cannot complete cleanly.
+       whenever any read, discovery, repair, or in-place sync fails.
     """
+    try:
+        return _ensure_finite_height_reference_point_impl(
+            mintpy_dir, cfg_path, run_ref_step=run_ref_step
+        )
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and str(exc).startswith("MINTPY_REFERENCE_REPAIR_FAILED:"):
+            raise
+        raise RuntimeError(f"MINTPY_REFERENCE_REPAIR_FAILED: {exc}") from exc
+
+
+def _ensure_finite_height_reference_point_impl(
+    mintpy_dir: Path,
+    cfg_path: Path,
+    run_ref_step: Any | None = None,
+) -> dict[str, Any] | None:
     raw_yx = read_cfg_value(cfg_path, "mintpy.reference.yx")
     if raw_yx and raw_yx.strip().lower() not in ("auto", "no", "none"):
         return None
