@@ -2822,7 +2822,8 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
     // Earthdata and MintPy are ready (the snapshot has no synthetic `ready`).
     fireEvent.click(view.getByTestId("insar-assistant-trigger"));
     await waitFor(() => {
-      assert.ok(view.getByTestId("insar-assistant-model-pill") !== null);
+      assert.ok(view.getByTestId("insar-assistant-status-capsule") !== null);
+      assert.equal(view.queryByTestId("insar-assistant-no-model-banner"), null);
       assert.equal(
         view.getByTestId("insar-assistant-status-capsule").getAttribute("data-tone"),
         "ready",
@@ -3198,7 +3199,10 @@ test("page keeps newest-first real error identities and forwards production read
     await waitForAccountError(0);
     assert.equal(accountCalls, 1, "the initial mount refreshes the account only once");
     fireEvent.click(view.getByTestId("insar-assistant-trigger"));
-    await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-model-pill")));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-assistant-status-capsule"));
+      assert.equal(view.queryByTestId("insar-assistant-no-model-banner"), null);
+    });
     const firstContext = await captureContext();
     const firstError = firstContext.recent_errors?.[0];
     assert.ok(firstError?.includes("[01/HYP3_ACCOUNT_1]"));
@@ -3364,7 +3368,10 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
     await waitForAccountError(0);
     assert.equal(accountCalls, 1, "the initial mount refreshes the account only once");
     fireEvent.click(view.getByTestId("insar-assistant-trigger"));
-    await waitFor(() => assert.ok(view.queryByTestId("insar-assistant-model-pill")));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-assistant-status-capsule"));
+      assert.equal(view.queryByTestId("insar-assistant-no-model-banner"), null);
+    });
     const firstContext = await captureContext();
     assert.ok(firstContext.recent_errors?.[0]?.includes("[01/HYP3_ACCOUNT_A]"));
 
