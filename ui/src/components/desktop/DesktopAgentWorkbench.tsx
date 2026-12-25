@@ -8,6 +8,12 @@ import {
   useLiveDelta,
   type LiveDeltaStore,
 } from "./agent/liveDeltaStore";
+import {
+  ThreadStateLedger,
+  reconcileStreamEventsWithLedger,
+  type SessionLedgerMeta,
+} from "./agent/threadStateLedger";
+import { buildSessionTaskCardLedger } from "./agent/taskCardLedger";
 
 /**
  * DesktopAgentWorkbench.tsx
@@ -1936,6 +1942,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const lastProcessedWorkspaceSeqRef = useRef<number>(0);
   const liveDeltaStore = useMemo(() => createLiveDeltaStore(), []);
   useEffect(() => () => liveDeltaStore.dispose(), [liveDeltaStore]);
+  const threadLedgerRef = useRef<ThreadStateLedger | null>(null);
+  if (threadLedgerRef.current === null) {
+    threadLedgerRef.current = new ThreadStateLedger();
+  }
+  const threadLedger = threadLedgerRef.current;
   // Active session whose history has finished loading; while it does not match
   // `activeSessionId`, events from a previous session must not replay as live.
   const loadedHistorySessionRef = useRef<string>("");
@@ -1964,6 +1975,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
       loadedHistorySessionRef.current = "";
+      threadLedger.recordSessionEntry(openSessionId || "__switch__");
+      pinDisengagedRef.current = false;
+      userScrollIntentRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+      setShouldAutoScroll(true);
+      setShowScrollBottomBtn(false);
       setEvents([]);
       setRuns([]);
       setActiveRunId(null);
@@ -1973,6 +1990,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
       loadedHistorySessionRef.current = "";
+      threadLedger.recordSessionEntry("__new__");
+      pinDisengagedRef.current = false;
+      userScrollIntentRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+      setShouldAutoScroll(true);
+      setShowScrollBottomBtn(false);
       sessionDraftsRef.current["__new__"] = "";
       saveStoredSessionDraft("__new__", "");
       setInputTextState("");
@@ -3393,6 +3416,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 10. 滚动跟随与跳至最新 (基线 4b-2)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [shouldAutoScroll, setShouldAutoScroll] = useState<boolean>(true);
+  const pinDisengagedRef = useRef<boolean>(false);
+  const userScrollIntentRef = useRef<boolean>(false);
+  const programmaticScrollUntilRef = useRef<number>(0);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState<boolean>(false);
 
   // 11. 临时状态提示与错误
@@ -3941,6 +3967,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
 
     const token = sessionGuard.capture();
+    const initialEntryFenceMs = threadLedger.getSessionEntryFence(sessionId);
+    const requestStartedAt =
+      initialEntryFenceMs > 0 ? Math.max(Date.now(), initialEntryFenceMs + 1) : Date.now();
     setLoadingSessionHistory(true);
     try {
       cursorRef.current = 0;
@@ -3948,7 +3977,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const page = await bridge.agent.streamPoll(sessionId, 0);
       // 期间换了会话或点了「新对话」：丢弃
       if (token.sessionId !== sessionId || !sessionGuard.stillCurrent(token)) return;
-      for (const cid of newlySettledSearchCallIds(page.events, seenSearchCallIdsRef.current)) {
+      const pageMeta = (page as { ledger_meta?: SessionLedgerMeta | null }).ledger_meta ?? null;
+      const currentEntryFenceMs = threadLedger.getSessionEntryFence(sessionId);
+      const reconciledHistory = reconcileStreamEventsWithLedger(
+        threadLedger,
+        sessionId,
+        [],
+        page.events,
+        {
+          requestedAt: requestStartedAt,
+          entryFenceMs: currentEntryFenceMs,
+          mode: "full",
+          ledgerMeta: pageMeta,
+        }
+      );
+      if (reconciledHistory.blocked) return;
+      const historyPageEvents = reconciledHistory.events as AgentStreamEvent[];
+      for (const cid of newlySettledSearchCallIds(historyPageEvents, seenSearchCallIdsRef.current)) {
         seenSearchCallIdsRef.current.add(cid);
       }
       // 仅对刚创建/正在运行的会话允许首包触发面板同步；历史已完成会话静默回填
@@ -3957,7 +4002,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const runningRun = runList.find((r) => r.status === "running");
       const runningRunId =
         typeof runningRun?.run_id === "string" ? runningRun.run_id.trim() : "";
-      const maxLoadedSeq = page.events.reduce(
+      const maxLoadedSeq = historyPageEvents.reduce(
         (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
         0
       );
@@ -3973,7 +4018,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       // history tail so only newer streaming events arrive from streamPoll.
       let firstRunningRunSeq: number | null = null;
       if (runningRunId) {
-        for (const event of page.events) {
+        for (const event of historyPageEvents) {
           if (typeof event.seq !== "number" || eventRunId(event) !== runningRunId) continue;
           firstRunningRunSeq =
             firstRunningRunSeq === null ? event.seq : Math.min(firstRunningRunSeq, event.seq);
@@ -3983,7 +4028,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         firstRunningRunSeq !== null ? Math.max(0, firstRunningRunSeq - 1) : maxLoadedSeq;
       cursorRef.current = maxLoadedSeq;
       loadedHistorySessionRef.current = sessionId;
-      setEvents(page.events);
+      setEvents(historyPageEvents);
       setRuns(runList);
 
       // Replay persisted artifacts from prior turns silently into `agent:<sid>`
@@ -3991,8 +4036,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
       // The active running run's events are excluded here and processed live so
       // their existing auto-focus behaviour stays intact without duplicating them.
       const historyEvents = runningRunId
-        ? page.events.filter((event) => eventRunId(event) !== runningRunId)
-        : page.events;
+        ? historyPageEvents.filter((event) => eventRunId(event) !== runningRunId)
+        : historyPageEvents;
       const readSessionArtifact = bridge?.agent?.readSessionArtifact;
       const historyStreamEpoch = streamEpochRef.current;
       if (typeof readSessionArtifact === "function") {
@@ -4124,6 +4169,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       isPolling = true;
       const token = sessionGuard.capture();
       const pollEpoch = streamEpochRef.current;
+      const pollEntryFence = threadLedger.getSessionEntryFence(activeSessionId);
+      const pollRequestedAt =
+        pollEntryFence > 0 ? Math.max(Date.now(), pollEntryFence + 1) : Date.now();
       try {
         const page = await bridge.agent!.streamPoll(activeSessionId, cursorRef.current);
         if (
@@ -4134,8 +4182,50 @@ function saveStoredSessionDraft(key: string, value: string): void {
           return;
         }
         if (page.events.length > 0) {
+          const pollMeta = (page as { ledger_meta?: SessionLedgerMeta | null }).ledger_meta ?? null;
+          if (
+            pollMeta?.abort_generation !== undefined &&
+            pollMeta.abort_generation < threadLedger.getAbortGeneration(activeSessionId)
+          ) {
+            return;
+          }
+          if (pollMeta?.abort_generation !== undefined) {
+            threadLedger.bumpAbortGeneration(activeSessionId, pollMeta.abort_generation);
+          }
+          if (pollMeta?.tombstoned_ids?.length) {
+            threadLedger.addTombstones(pollMeta.tombstoned_ids);
+          }
+          // Flush any pending streaming delta right before surfacing confirm/tool/terminal cards
+          if (
+            page.events.some(
+              (e) =>
+                e.kind === "confirm_card" ||
+                e.kind === "tool_round" ||
+                e.kind === "conclusion" ||
+                e.kind === "error"
+            )
+          ) {
+            liveDeltaStore.flush();
+          }
           cursorRef.current = page.cursor;
-          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
+          const currentPollFence = threadLedger.getSessionEntryFence(activeSessionId);
+          setEvents((prev) => {
+            const reconciled = reconcileStreamEventsWithLedger(
+              threadLedger,
+              activeSessionId,
+              prev,
+              page.events,
+              {
+                requestedAt: pollRequestedAt,
+                entryFenceMs: currentPollFence,
+                mode: "incremental",
+                ledgerMeta: pollMeta,
+              }
+            );
+            return reconciled.blocked
+              ? prev
+              : (reconciled.events as AgentStreamEvent[]);
+          });
 
           // 若本批事件已固化 message 或 conclusion，清空对应的临时增量缓冲
           if (
@@ -4334,6 +4424,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
     return map;
   }, [classifiedItems]);
+
+  // Single-owner arbitration so the same task_id never mounts duplicate <AgentTaskCard>
+  const taskCardLedger = useMemo(
+    () => buildSessionTaskCardLedger(classifiedItems as unknown as ReadonlyArray<{ kind: string; run_id?: string; plan_id?: string; claims?: ReadonlyArray<{ refs?: ReadonlyArray<{ kind?: string; id?: string }> }> }>, createdTaskIdsByPlan),
+    [classifiedItems, createdTaskIdsByPlan]
+  );
 
   // Owner 决策 2026-11-16：回复底栏模型用量直接展示本轮汇总（usage_total），不再逐次读取或展开第 1/2 次子调用明细
   const usageTotalByRun = useMemo(() => {
@@ -5391,18 +5487,47 @@ function saveStoredSessionDraft(key: string, value: string): void {
     return { activeTaskCount, completedTaskCount };
   }, [agentTasks, events, sessionWork]);
 
-  // 滚动监听与跟随
+  // 滚动监听与跟随（带 150ms 程序滚动保护窗口，避免布局重排误中断自动跟随）
+  const handleScrollWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      programmaticScrollUntilRef.current = 0;
+      userScrollIntentRef.current = true;
+    }
+  };
+
+  const handleScrollTouchMove = () => {
+    programmaticScrollUntilRef.current = 0;
+    userScrollIntentRef.current = true;
+  };
+
   const handleScroll = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShouldAutoScroll(distanceToBottom <= 40);
+    const inProtectedWindow =
+      Date.now() < programmaticScrollUntilRef.current && !userScrollIntentRef.current;
+    if (inProtectedWindow) {
+      setShowScrollBottomBtn(distanceToBottom > 120);
+      return;
+    }
+    const nearBottom = distanceToBottom <= 40;
+    if (nearBottom) {
+      pinDisengagedRef.current = false;
+      userScrollIntentRef.current = false;
+      setShouldAutoScroll(true);
+    } else if (userScrollIntentRef.current || distanceToBottom > 40) {
+      pinDisengagedRef.current = true;
+      setShouldAutoScroll(false);
+    }
     setShowScrollBottomBtn(distanceToBottom > 120);
   };
 
   const scrollToBottom = (smooth = true) => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    pinDisengagedRef.current = false;
+    userScrollIntentRef.current = false;
+    programmaticScrollUntilRef.current = Date.now() + 150;
     el.scrollTo({
       top: el.scrollHeight,
       behavior: smooth ? "smooth" : "instant",
@@ -5412,7 +5537,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
   };
 
   useEffect(() => {
-    if (shouldAutoScroll) {
+    pinDisengagedRef.current = false;
+    userScrollIntentRef.current = false;
+    programmaticScrollUntilRef.current = 0;
+    setShouldAutoScroll(true);
+    setShowScrollBottomBtn(false);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (shouldAutoScroll && !pinDisengagedRef.current) {
       scrollToBottom(false);
     }
   }, [classifiedItems.length, shouldAutoScroll]);
@@ -6249,6 +6382,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     const frozenNow = Date.now();
+    if (activeSessionIdRef.current) {
+      threadLedger.bumpAbortGeneration(activeSessionIdRef.current);
+    }
     setCancellingRunFrozenAt((prev) =>
       prev[targetRunId] !== undefined ? prev : { ...prev, [targetRunId]: frozenNow }
     );
@@ -7539,6 +7675,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <div
                   ref={scrollContainerRef}
                   onScroll={handleScroll}
+                  onWheel={handleScrollWheel}
+                  onTouchMove={handleScrollTouchMove}
                   className="cds-scroll-fade-y flex-1 min-h-0 overflow-y-auto sp-scroll-gutter"
                 >
                 <div className="w-full max-w-[760px] mx-auto px-6 pt-6 pb-12 flex flex-col gap-4">
@@ -8031,6 +8169,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 approvedOutputDir={recallApprovedOutputDir(item.plan_id)}
                                 subsequentProgress={subsequentProgress}
                                 createdTaskIds={taskIds}
+                                suppressedTaskIds={taskCardLedger.suppressedTaskIdsByConfirmIdx.get(idx)}
                                 agentTasks={agentTasks}
                                 onTaskAction={onTaskAction}
                                 autoCancelOutcome={outcome}
@@ -8078,6 +8217,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 item={item}
                                 exportedFiles={exportedFilesByReplyIndex.get(idx) ?? []}
                                 agentTasks={agentTasks}
+                                suppressedTaskIds={taskCardLedger.suppressedTaskIdsByConclusionIdx.get(idx)}
                                 isEvidenceExpanded={expandedEvidences[item.run_id] || false}
                                 onToggleEvidenceExpand={toggleEvidenceExpand}
                                 onTaskAction={onTaskAction}

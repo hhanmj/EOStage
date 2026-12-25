@@ -23,7 +23,12 @@ import {
   CornerDownLeft,
   X,
   Plus,
+  Folder,
+  FolderPlus,
+  MapPin,
 } from "lucide-react";
+import { useI18n, type MessageKey } from "@/i18n";
+import { modShortcut } from "@/lib/platformShortcuts";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { cn } from "@/lib/utils";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -60,11 +65,12 @@ import {
   type AgentSkill,
 } from "@/lib/agentSkills";
 import { historyTitle } from "@/shell/api/agentHistoryLogic";
-import type { AgentSessionSummary } from "@/lib/generated/v3-contracts";
+import type { AgentSessionSummary, AgentWorkspace } from "@/lib/generated/v3-contracts";
 import type { ApplicationTask } from "@/shell/api/types";
 
 export type CommandPaletteTabKey =
   | "all"
+  | "workspaces"
   | "workbench"
   | "catalog"
   | "sessions_tasks"
@@ -93,6 +99,11 @@ export interface GlobalCommandPaletteProps {
   onSelectSkill?: (skill: AgentSkill) => void;
   onOpenTask?: (taskId: string) => void;
   onOpenLocalPath?: (path: string) => void;
+  onOpenAoiSearch?: () => void;
+  workspaces?: AgentWorkspace[];
+  activeWorkspaceId?: string | null;
+  onSelectWorkspace?: (workspaceId: string) => void;
+  onCreateWorkspace?: () => void;
   sessions?: AgentSessionSummary[];
   tasks?: ApplicationTask[];
   skills?: AgentSkill[];
@@ -109,29 +120,45 @@ interface PaletteCommandItem {
   subtitle: string;
   badge?: string;
   keywords: string;
-  icon: "workbench" | "dem" | "gee" | "download" | "plugins" | "settings" | "source" | "skill" | "session" | "task" | "folder" | "chat";
+  icon:
+    | "workbench"
+    | "dem"
+    | "gee"
+    | "download"
+    | "plugins"
+    | "settings"
+    | "source"
+    | "skill"
+    | "session"
+    | "task"
+    | "folder"
+    | "chat"
+    | "workspace"
+    | "workspace_add"
+    | "aoi";
   disabled?: boolean;
   onSelect: () => void;
 }
 
-const PALETTE_TABS: ReadonlyArray<{
+const PALETTE_TAB_KEYS: ReadonlyArray<{
   key: CommandPaletteTabKey;
-  label: string;
+  labelKey: MessageKey;
 }> = [
-  { key: "all", label: "全部" },
-  { key: "workbench", label: "功能与工作台" },
-  { key: "catalog", label: "数据源与技能" },
-  { key: "sessions_tasks", label: "对话与下载任务" },
-  { key: "artifacts", label: "本地成果文件" },
+  { key: "all", labelKey: "shell.commandPalette.tabs.all" },
+  { key: "workspaces", labelKey: "shell.commandPalette.tabs.workspaces" },
+  { key: "workbench", labelKey: "shell.commandPalette.tabs.workbench" },
+  { key: "catalog", labelKey: "shell.commandPalette.tabs.catalog" },
+  { key: "sessions_tasks", labelKey: "shell.commandPalette.tabs.sessionsTasks" },
+  { key: "artifacts", labelKey: "shell.commandPalette.tabs.artifacts" },
 ];
 
-const TASK_STATUS_LABEL_MAP: Record<string, string> = {
-  queued: "排队中",
-  running: "进行中",
-  paused: "已暂停",
-  completed: "已完成",
-  failed: "失败",
-  cancelled: "已取消",
+const TASK_STATUS_KEY_MAP: Record<string, MessageKey> = {
+  queued: "shell.commandPalette.taskStatus.queued",
+  running: "shell.commandPalette.taskStatus.running",
+  paused: "shell.commandPalette.taskStatus.paused",
+  completed: "shell.commandPalette.taskStatus.completed",
+  failed: "shell.commandPalette.taskStatus.failed",
+  cancelled: "shell.commandPalette.taskStatus.cancelled",
 };
 
 function renderCommandIcon(kind: PaletteCommandItem["icon"]) {
@@ -161,6 +188,12 @@ function renderCommandIcon(kind: PaletteCommandItem["icon"]) {
       return <FolderOpen className={cls} strokeWidth={1.75} />;
     case "chat":
       return <Plus className={cls} strokeWidth={1.75} />;
+    case "workspace":
+      return <Folder className={cls} strokeWidth={1.75} />;
+    case "workspace_add":
+      return <FolderPlus className={cls} strokeWidth={1.75} />;
+    case "aoi":
+      return <MapPin className={cls} strokeWidth={1.75} />;
     default:
       return <FileText className={cls} strokeWidth={1.75} />;
   }
@@ -179,6 +212,11 @@ export function GlobalCommandPalette({
   onSelectSkill,
   onOpenTask,
   onOpenLocalPath,
+  onOpenAoiSearch,
+  workspaces = [],
+  activeWorkspaceId = null,
+  onSelectWorkspace,
+  onCreateWorkspace,
   sessions = [],
   tasks = [],
   skills: providedSkills,
@@ -186,6 +224,7 @@ export function GlobalCommandPalette({
   localPaths: providedLocalPaths = [],
   disabledSourceIds,
 }: GlobalCommandPaletteProps) {
+  const { t } = useI18n();
   const [internalOpen, setInternalOpen] = useState(false);
   const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
 
@@ -287,7 +326,7 @@ export function GlobalCommandPalette({
         if (!byPath.has(dir)) {
           byPath.set(dir, {
             id: `dir-${task.task_id}`,
-            title: task.name || task.dataset || "下载任务输出目录",
+            title: task.name || task.dataset || t("shell.commandPalette.items.defaultDownloadDirTitle"),
             path: dir,
             source: task.provider || task.category,
           });
@@ -301,14 +340,14 @@ export function GlobalCommandPalette({
               id: `file-${task.task_id}-${item.scene_id}`,
               title: item.scene_id || task.name,
               path: dest,
-              source: task.provider || "本地成果",
+              source: task.provider || t("shell.commandPalette.items.defaultArtifactSource"),
             });
           }
         }
       }
     }
     return Array.from(byPath.values());
-  }, [providedLocalPaths, tasks]);
+  }, [providedLocalPaths, t, tasks]);
 
   const closeAndRun = useCallback(
     (action: () => void) => {
@@ -320,17 +359,73 @@ export function GlobalCommandPalette({
 
   const allCommands = useMemo<PaletteCommandItem[]>(() => {
     const items: PaletteCommandItem[] = [];
+    const wsGroupLabel = t("shell.commandPalette.groups.workspaces");
+    const wbGroupLabel = t("shell.commandPalette.groups.workbench");
+    const catalogGroupLabel = t("shell.commandPalette.groups.catalog");
+    const sessionGroupLabel = t("shell.commandPalette.groups.sessionsTasks");
+    const artifactGroupLabel = t("shell.commandPalette.groups.artifacts");
+
+    // 0. 工作区快速切换与新建
+    for (const ws of workspaces) {
+      const isActiveWs = ws.workspace_id === activeWorkspaceId;
+      items.push({
+        id: `cmd-workspace-${ws.workspace_id}`,
+        group: "workspaces",
+        groupLabel: wsGroupLabel,
+        title: ws.name,
+        subtitle: ws.folder || t("shell.commandPalette.items.switchWorkspaceSubtitle"),
+        badge: isActiveWs
+          ? t("shell.commandPalette.badges.active")
+          : t("shell.commandPalette.badges.workspace"),
+        keywords: `workspace 工作区 ワークスペース ${ws.name} ${ws.workspace_id} ${ws.folder || ""}`,
+        icon: "workspace",
+        onSelect: () => {
+          onSelectWorkspace?.(ws.workspace_id);
+        },
+      });
+    }
+    if (onCreateWorkspace) {
+      items.push({
+        id: "cmd-workspace-create",
+        group: "workspaces",
+        groupLabel: wsGroupLabel,
+        title: t("shell.commandPalette.items.createWorkspaceTitle"),
+        subtitle: t("shell.commandPalette.items.createWorkspaceSubtitle"),
+        badge: t("shell.commandPalette.badges.workspace"),
+        keywords: "new create workspace 新建工作区 新規ワークスペース",
+        icon: "workspace_add",
+        onSelect: () => {
+          onCreateWorkspace();
+        },
+      });
+    }
 
     // 1. 功能与工作台
+    if (onOpenAoiSearch) {
+      items.push({
+        id: "cmd-aoi-search",
+        group: "workbench",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.aoiJumpTitle"),
+        subtitle: t("shell.commandPalette.items.aoiJumpSubtitle"),
+        badge: t("shell.commandPalette.badges.aoi"),
+        keywords: "aoi place boundary locate region 研究区 行政区 地名 定位 範囲 境界",
+        icon: "aoi",
+        onSelect: () => {
+          onOpenAoiSearch();
+        },
+      });
+    }
+
     items.push(
       {
         id: "cmd-new-chat",
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: "新建智能会话",
-        subtitle: "开启新的 EOStage Agent 遥感科研与下载对话",
-        badge: "工作台",
-        keywords: "new chat agent 对话 新建会话 智能体",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.newChatTitle"),
+        subtitle: t("shell.commandPalette.items.newChatSubtitle"),
+        badge: t("shell.commandPalette.badges.workspace"),
+        keywords: "new chat agent 对话 新建会话 智能体 チャット",
         icon: "chat",
         onSelect: () => {
           if (onNewChat) onNewChat();
@@ -340,11 +435,11 @@ export function GlobalCommandPalette({
       {
         id: "cmd-workbench-search",
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: "数据检索与地图工作台",
-        subtitle: "按研究区 AOI、时相与传感器检索 SAR / 光学 / DEM 数据",
-        badge: "核心",
-        keywords: "search map aoi 数据检索 地图工作台 sentinel landsat",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.workbenchTitle"),
+        subtitle: t("shell.commandPalette.items.workbenchSubtitle"),
+        badge: t("shell.commandPalette.badges.core"),
+        keywords: "search map aoi 数据检索 地图工作台 sentinel landsat 検索",
         icon: "workbench",
         onSelect: () => {
           if (onOpenScientificMode) onOpenScientificMode("sar");
@@ -354,11 +449,11 @@ export function GlobalCommandPalette({
       {
         id: "cmd-dem-convert",
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: "DEM 转换",
-        subtitle: "高程基准正高转 WGS84 椭球高及 SARscape (.dem / .hdr) 格式转换",
-        badge: "DEM 工具",
-        keywords: "dem convert sarscape hdr envi ellipsoid egm96 egm2008 椭球高 正高 格式转换 基准转换 高程",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.demConvertTitle"),
+        subtitle: t("shell.commandPalette.items.demConvertSubtitle"),
+        badge: t("shell.commandPalette.badges.demTool"),
+        keywords: "dem convert sarscape hdr envi ellipsoid egm96 egm2008 椭球高 正高 格式转换 基准转换 高程 変換",
         icon: "dem",
         onSelect: () => {
           if (onOpenScientificMode) onOpenScientificMode("convert");
@@ -368,11 +463,11 @@ export function GlobalCommandPalette({
       {
         id: "cmd-gee-cloud",
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: "GEE 云端计算与制图",
-        subtitle: "Google Earth Engine 科学目录检索、AOI 在线裁剪与光谱指数计算",
-        badge: "云端",
-        keywords: "gee google earth engine 云端计算 制图 ndvi 指数",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.geeTitle"),
+        subtitle: t("shell.commandPalette.items.geeSubtitle"),
+        badge: t("shell.commandPalette.badges.cloud"),
+        keywords: "gee google earth engine 云端计算 制图 ndvi 指数 クラウド",
         icon: "gee",
         onSelect: () => {
           if (onOpenScientificMode) onOpenScientificMode("gee");
@@ -382,11 +477,11 @@ export function GlobalCommandPalette({
       {
         id: "cmd-orbit-aux",
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: "精密轨道与大气辅助产品",
-        subtitle: "Sentinel-1 POEORB/RESORB 精轨与对流层延迟辅助检索",
-        badge: "辅助",
-        keywords: "orbit poeorb resorb 精密轨道 gacos 辅助",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.orbitTitle"),
+        subtitle: t("shell.commandPalette.items.orbitSubtitle"),
+        badge: t("shell.commandPalette.badges.aux"),
+        keywords: "orbit poeorb resorb 精密轨道 gacos 辅助 軌道",
         icon: "dem",
         onSelect: () => {
           if (onOpenScientificMode) onOpenScientificMode("orbit");
@@ -396,22 +491,22 @@ export function GlobalCommandPalette({
       {
         id: "cmd-downloads",
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: "下载与任务中心",
-        subtitle: "查看实时分景下载队列、速率曲线与历史任务记录",
-        badge: "任务",
-        keywords: "downloads queue task 下载中心 任务队列 传输",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.downloadsTitle"),
+        subtitle: t("shell.commandPalette.items.downloadsSubtitle"),
+        badge: t("shell.commandPalette.badges.task"),
+        keywords: "downloads queue task 下载中心 任务队列 传输 ダウンロード",
         icon: "download",
         onSelect: () => onNavigate?.("downloads"),
       },
       {
         id: "cmd-plugins",
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: "插件与技能",
-        subtitle: "管理分析技能提示词、扩展插件包与外部 MCP 工具连接",
-        badge: "扩展",
-        keywords: "plugins skills mcp 分析技能 插件包 连接器",
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.pluginsTitle"),
+        subtitle: t("shell.commandPalette.items.pluginsSubtitle"),
+        badge: t("shell.commandPalette.badges.extension"),
+        keywords: "plugins skills mcp 分析技能 插件包 连接器 スキル",
         icon: "plugins",
         onSelect: () => onNavigate?.("plugins"),
       },
@@ -423,11 +518,11 @@ export function GlobalCommandPalette({
       items.push({
         id: `cmd-settings-${cat.key}`,
         group: "workbench",
-        groupLabel: "功能与工作台",
-        title: `设置 · ${label}`,
-        subtitle: `打开系统设置中的「${label}」分页`,
-        badge: "设置",
-        keywords: `settings 设置 ${cat.key} ${label}`,
+        groupLabel: wbGroupLabel,
+        title: t("shell.commandPalette.items.settingsTitle", { label }),
+        subtitle: t("shell.commandPalette.items.settingsSubtitle", { label }),
+        badge: t("shell.commandPalette.badges.settings"),
+        keywords: `settings 设置 設定 ${cat.key} ${label}`,
         icon: "settings",
         onSelect: () => {
           if (onOpenSettingsCategory) {
@@ -445,10 +540,14 @@ export function GlobalCommandPalette({
       items.push({
         id: `cmd-source-${src.resourceId}`,
         group: "catalog",
-        groupLabel: "数据源与技能",
+        groupLabel: catalogGroupLabel,
         title: src.name,
         subtitle: `${src.subtitle}${src.provider ? ` · ${src.provider}` : ""}`,
-        badge: isRecent ? "最近使用" : src.band ? `${src.band} 波段` : src.provider || "数据源",
+        badge: isRecent
+          ? t("shell.commandPalette.badges.recent")
+          : src.band
+            ? t("shell.commandPalette.badges.band", { band: src.band })
+            : src.provider || t("shell.commandPalette.badges.defaultSource"),
         keywords: `${src.resourceId} ${src.name} ${src.subtitle} ${src.provider || ""} ${src.satellites || ""} ${src.description}`,
         icon: "source",
         disabled: src.disabled,
@@ -467,10 +566,12 @@ export function GlobalCommandPalette({
       items.push({
         id: `cmd-skill-${skill.id}`,
         group: "catalog",
-        groupLabel: "数据源与技能",
+        groupLabel: catalogGroupLabel,
         title: skill.name,
         subtitle: skill.description,
-        badge: isOff ? "技能（已停用）" : "分析技能",
+        badge: isOff
+          ? t("shell.commandPalette.badges.skillDisabled")
+          : t("shell.commandPalette.badges.skillActive"),
         keywords: `${skill.id} ${skill.name} ${skill.nameEn || ""} ${skill.description} ${skill.author || ""} ${(skill.tags || []).join(" ")}`,
         icon: "skill",
         onSelect: () => {
@@ -488,24 +589,24 @@ export function GlobalCommandPalette({
       const title = historyTitle(session.title);
       const runBadge =
         session.last_run_status === "running"
-          ? "进行中"
+          ? t("shell.commandPalette.badges.sessionRunning")
           : session.last_run_status === "awaiting_approval"
-            ? "等待确认"
+            ? t("shell.commandPalette.badges.sessionAwaiting")
             : session.last_run_status === "failed"
-              ? "执行失败"
+              ? t("shell.commandPalette.badges.sessionFailed")
               : session.last_run_status === "cancelled"
-                ? "已取消"
+                ? t("shell.commandPalette.badges.sessionCancelled")
                 : session.run_ids.length > 0
-                  ? `${session.run_ids.length} 轮执行`
-                  : "空闲会话";
+                  ? t("shell.commandPalette.badges.sessionRuns", { count: session.run_ids.length })
+                  : t("shell.commandPalette.badges.sessionIdle");
       items.push({
         id: `cmd-session-${session.session_id}`,
         group: "sessions_tasks",
-        groupLabel: "对话与下载任务",
+        groupLabel: sessionGroupLabel,
         title,
-        subtitle: `会话 · ${session.session_id}`,
+        subtitle: t("shell.commandPalette.items.sessionSubtitle", { id: session.session_id }),
         badge: runBadge,
-        keywords: `${title} ${session.session_id} session 对话`,
+        keywords: `${title} ${session.session_id} session 对话 チャット`,
         icon: "session",
         onSelect: () => {
           if (onOpenSession) onOpenSession(session.session_id);
@@ -515,11 +616,12 @@ export function GlobalCommandPalette({
     }
 
     for (const task of tasks) {
-      const statusText = TASK_STATUS_LABEL_MAP[task.status] ?? task.status;
+      const statusKey = TASK_STATUS_KEY_MAP[task.status];
+      const statusText = statusKey ? t(statusKey) : task.status;
       items.push({
         id: `cmd-task-${task.task_id}`,
         group: "sessions_tasks",
-        groupLabel: "对话与下载任务",
+        groupLabel: sessionGroupLabel,
         title: task.name || task.dataset || task.task_id,
         subtitle: `${task.provider || task.category} · ${task.output_dir || task.task_id}`,
         badge: statusText,
@@ -537,11 +639,11 @@ export function GlobalCommandPalette({
       items.push({
         id: `cmd-artifact-${artifact.id}`,
         group: "artifacts",
-        groupLabel: "本地成果文件",
+        groupLabel: artifactGroupLabel,
         title: artifact.title,
         subtitle: artifact.path,
-        badge: artifact.source || "本地路径",
-        keywords: `${artifact.title} ${artifact.path} ${artifact.source || ""} 本地 文件 目录`,
+        badge: artifact.source || t("shell.commandPalette.badges.localPath"),
+        keywords: `${artifact.title} ${artifact.path} ${artifact.source || ""} 本地 文件 目录 ローカル`,
         icon: "folder",
         onSelect: () => {
           if (onOpenLocalPath) onOpenLocalPath(artifact.path);
@@ -552,12 +654,15 @@ export function GlobalCommandPalette({
 
     return items;
   }, [
+    activeWorkspaceId,
     allSkills,
     catalogSources,
     derivedArtifacts,
     disabledSkills,
+    onCreateWorkspace,
     onNavigate,
     onNewChat,
+    onOpenAoiSearch,
     onOpenLocalPath,
     onOpenScientificMode,
     onOpenSession,
@@ -565,8 +670,12 @@ export function GlobalCommandPalette({
     onOpenTask,
     onSelectDataSource,
     onSelectSkill,
+    onSelectWorkspace,
+    recentSourceIds,
     sessions,
+    t,
     tasks,
+    workspaces,
   ]);
 
   const tabCounts = useMemo(() => {
@@ -578,6 +687,7 @@ export function GlobalCommandPalette({
       item.keywords.toLowerCase().includes(q);
     const counts: Record<CommandPaletteTabKey, number> = {
       all: 0,
+      workspaces: 0,
       workbench: 0,
       catalog: 0,
       sessions_tasks: 0,
@@ -904,7 +1014,7 @@ export function GlobalCommandPalette({
       onClose={() => setOpen(false)}
       role="dialog"
       aria-modal={true}
-      aria-label="EOStage 全局命令与工作区面板"
+      aria-label={t("shell.commandPalette.dialogAria")}
       data-testid="global-command-palette-overlay"
       className="items-start pt-[8vh] p-4 sm:p-6"
     >
@@ -923,15 +1033,15 @@ export function GlobalCommandPalette({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索工作台功能、DEM 转换、GEE、数据源、分析技能、历史会话或本地成果路径…"
-            aria-label="全局搜索指令"
+            placeholder={t("shell.commandPalette.placeholder")}
+            aria-label={t("shell.commandPalette.searchAria")}
             data-testid="command-palette-search-input"
             className="flex-1 min-w-0 bg-transparent text-sm text-sp-text placeholder:text-sp-text-muted focus:outline-none"
           />
           {query && (
             <button
               type="button"
-              aria-label="清空搜索"
+              aria-label={t("shell.commandPalette.clearSearch")}
               onClick={() => {
                 setQuery("");
                 inputRef.current?.focus();
@@ -943,7 +1053,7 @@ export function GlobalCommandPalette({
           )}
           <button
             type="button"
-            aria-label="关闭命令面板"
+            aria-label={t("shell.commandPalette.close")}
             data-testid="command-palette-close-btn"
             onClick={() => setOpen(false)}
             className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text-muted hover:text-sp-text whitespace-nowrap shrink-0 cursor-pointer"
@@ -956,7 +1066,7 @@ export function GlobalCommandPalette({
         <div
           ref={tabListRef}
           role="tablist"
-          aria-label="命令分类"
+          aria-label={t("shell.commandPalette.tabsAria")}
           className="relative shrink-0 flex items-center gap-1.5 border-b border-sp-line bg-sp-card/60 px-4 py-2 overflow-x-auto"
         >
           <div
@@ -965,7 +1075,7 @@ export function GlobalCommandPalette({
             aria-hidden="true"
             className="pointer-events-none absolute top-0 left-0 rounded-sp-sm border border-sp-text-secondary bg-sp-surface opacity-0"
           />
-          {PALETTE_TABS.map((tab) => {
+          {PALETTE_TAB_KEYS.map((tab) => {
             const active = activeTab === tab.key;
             return (
               <button
@@ -993,7 +1103,7 @@ export function GlobalCommandPalette({
                     : "border-transparent bg-transparent text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
                 )}
               >
-                <span>{tab.label}</span>
+                <span>{t(tab.labelKey)}</span>
                 <span className="text-xs font-normal text-sp-text-muted tabular-nums">
                   {tabCounts[tab.key]}
                 </span>
@@ -1006,7 +1116,7 @@ export function GlobalCommandPalette({
         <div
           ref={resultsRef}
           role="listbox"
-          aria-label="搜索结果"
+          aria-label={t("shell.commandPalette.resultsAria")}
           data-testid="command-palette-results"
           className="relative flex-1 min-h-0 overflow-y-auto p-2.5 space-y-1"
         >
@@ -1024,8 +1134,8 @@ export function GlobalCommandPalette({
                 testId="command-palette-empty"
                 title={
                   query.trim()
-                    ? `未找到匹配「${query.trim()}」的命令、数据源或会话`
-                    : "未找到匹配的命令、数据源或会话"
+                    ? t("shell.commandPalette.emptyQuery", { query: query.trim() })
+                    : t("shell.commandPalette.empty")
                 }
               />
             </div>
@@ -1102,12 +1212,13 @@ export function GlobalCommandPalette({
         {/* 底部键盘引导条 */}
         <div className="shrink-0 flex items-center justify-between gap-3 border-t border-sp-line bg-sp-canvas px-4 py-2 text-xs text-sp-text-muted">
           <div className="flex items-center gap-3 whitespace-nowrap">
-            <span>↑ / ↓ 选择</span>
-            <span>Enter 执行</span>
-            <span>Esc 关闭</span>
+            <span>{t("shell.commandPalette.footerSelect")}</span>
+            <span>{t("shell.commandPalette.footerRun")}</span>
+            <span>{t("shell.commandPalette.footerClose")}</span>
           </div>
           <span className="whitespace-nowrap">
-            快捷键 <kbd className="font-mono text-sp-text">Ctrl / ⌘ + K</kbd>
+            {t("shell.commandPalette.footerShortcut")}{" "}
+            <kbd className="font-mono text-sp-text">{modShortcut("K")}</kbd>
           </span>
         </div>
       </div>

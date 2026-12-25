@@ -196,6 +196,8 @@ export interface AgentConfirmCardProps {
   approvedOutputDir?: string | null;
   subsequentProgress?: StreamProgressCardItem | null;
   createdTaskIds?: string[];
+  /** Task IDs owned elsewhere in this turn or an earlier turn (single-owner arbitration). */
+  suppressedTaskIds?: ReadonlySet<string> | readonly string[];
   agentTasks?: ApplicationTask[];
   onTaskAction?: (
     taskId: string,
@@ -228,6 +230,7 @@ export function AgentConfirmCard({
   approvedOutputDir = null,
   subsequentProgress = null,
   createdTaskIds = [],
+  suppressedTaskIds,
   agentTasks = [],
   onTaskAction,
   autoCancelOutcome = null,
@@ -437,9 +440,16 @@ export function AgentConfirmCard({
   const approvalProj = projectApproval(approvalForDisplay, item.auto_executed);
   const isAuto = approvalProj.kind === "auto";
   const hasReasons = approvalProj.kind === "reasons";
+  const suppressedTaskIdSet = useMemo(() => {
+    if (!suppressedTaskIds) return null;
+    return suppressedTaskIds instanceof Set ? suppressedTaskIds : new Set(suppressedTaskIds);
+  }, [suppressedTaskIds]);
+  const ownedTaskIds = suppressedTaskIdSet
+    ? effectiveCreatedTaskIds.filter((id) => !suppressedTaskIdSet.has(id))
+    : effectiveCreatedTaskIds;
   const approvedTaskModels =
     proj.state === "approved"
-      ? buildConfirmCardTaskModels(effectiveCreatedTaskIds, agentTasks, {
+      ? buildConfirmCardTaskModels(ownedTaskIds, agentTasks, {
           sourceNames,
           sourceLabel: sourceText,
           estimatedSizeZh: proj.estimatedSizeZh,
