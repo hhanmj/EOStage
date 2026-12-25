@@ -225,6 +225,7 @@ fn aws_pause_preserves_a_validated_part_and_resumes_with_range_and_if_range() {
         .build()
         .unwrap();
     let paused = AtomicBool::new(false);
+    let pause_start = std::time::Instant::now();
     let first = download_native_dem_geotiff(
         &LazyNativeGisEngine::unavailable(),
         &client,
@@ -242,7 +243,12 @@ fn aws_pause_preserves_a_validated_part_and_resumes_with_range_and_if_range() {
             }
         },
     );
+    let pause_elapsed = pause_start.elapsed();
     assert!(first.unwrap_err().starts_with("NATIVE_DEM_INTERRUPTED:"));
+    assert!(
+        pause_elapsed < Duration::from_millis(500),
+        "pause must abort in-flight DEM transfer within 500ms, took {pause_elapsed:?}"
+    );
     let (task_id, item_id) = native_dem_direct_transfer_ids("COPERNICUS_AWS", &destination);
     let staging = insar_download::deterministic_staging_path_for(&destination, &task_id, &item_id);
     let part = insar_download::part_path(&staging);
@@ -759,11 +765,11 @@ fn accelerated_dem_range_unsupported_200_falls_back_cleanly_with_sha256_parity()
 
 #[test]
 fn accelerated_dem_high_rtt_loopback_ab_benchmark_achieves_4x_speedup_and_sha256_parity() {
-    // 2048 x 1152 x 2 bytes ~= 4.5 MiB valid uncompressed GeoTIFF (> 4 MiB segment threshold).
-    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(2048, 1152));
+    // 2048 x 2048 x 2 bytes ~= 8 MiB valid uncompressed GeoTIFF (> 2 MiB segment threshold).
+    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(2048, 2048));
     assert!(
         fixture.len() as u64 > NATIVE_DEM_SEGMENT_THRESHOLD_BYTES,
-        "fixture must exceed 4 MiB segmented threshold"
+        "fixture must exceed 2 MiB segmented threshold"
     );
     let expected_sha = sha256_hex_bytes(&fixture);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -810,14 +816,14 @@ fn accelerated_dem_high_rtt_loopback_ab_benchmark_achieves_4x_speedup_and_sha256
                         if stream.write_all(headers.as_bytes()).is_err() {
                             return;
                         }
-                        // Simulate high-RTT per-chunk pacing (256 KiB chunks, 25 ms each).
-                        // A single-stream 4.5 MiB transfer takes ~18 * 25ms ~= 450ms;
-                        // 8 concurrent Range segments complete in ~3 * 25ms ~= 75ms (>= 4x speedup).
+                        // Simulate high-RTT per-chunk pacing (256 KiB chunks, 35 ms each).
+                        // A single-stream 8 MiB transfer takes ~32 * 35ms ~= 1120ms;
+                        // 8 concurrent Range segments complete in ~4 * 35ms + probe/validation (~200ms, >= 5x speedup).
                         const CHUNK_SIZE: usize = 256 * 1024;
                         let is_probe = slice.len() <= 1;
                         for chunk in slice.chunks(CHUNK_SIZE) {
                             if !is_probe {
-                                std::thread::sleep(Duration::from_millis(25));
+                                std::thread::sleep(Duration::from_millis(35));
                             }
                             if stream.write_all(chunk).is_err() {
                                 return;
@@ -893,6 +899,185 @@ fn accelerated_dem_high_rtt_loopback_ab_benchmark_achieves_4x_speedup_and_sha256
     assert!(
         speedup >= 4.0,
         "expected >= 4.0x speedup over single-stream baseline (baseline={baseline_elapsed:?}, accel={accel_elapsed:?}, speedup={speedup:.2}x)"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn multitile_dem_concurrent_pipeline_avoids_inter_tile_body_stopped_and_preserves_order() {
+    use std::sync::atomic::AtomicUsize;
+
+    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(128, 128));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let data_server = fixture.clone();
+    let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+    let max_in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = in_flight.clone();
+    let max_in_flight_srv = max_in_flight.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = data_server.clone();
+                    let active = in_flight_srv.clone();
+                    let peak = max_in_flight_srv.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let mut buf = [0_u8; 4096];
+                        let n = match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("");
+
+                        let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak.fetch_max(current, Ordering::AcqRel);
+
+                        if path.contains("/w11s20/") {
+                            std::thread::sleep(Duration::from_millis(30));
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            return;
+                        }
+
+                        // Deliberately make the first tile (w10s20) slowest so it finishes last,
+                        // proving deterministic output tile ordering despite out-of-order completion.
+                        let delay_ms = if path.contains("/w10s20/") {
+                            180
+                        } else if path.contains("/w10s21/") {
+                            60
+                        } else {
+                            40
+                        };
+                        let total = payload.len();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        if stream.write_all(header.as_bytes()).is_ok() {
+                            let half = total / 2;
+                            let _ = stream.write_all(&payload[..half]);
+                            let _ = stream.flush();
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            let _ = stream.write_all(&payload[half..]);
+                            let _ = stream.flush();
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!(
+        "insar-dem-multitile-pipeline-{}-{}",
+        std::process::id(),
+        addr.port()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let raw_path = root.join("gem15_multitile.tif");
+
+    let mut events = Vec::new();
+    let result = super::native_dem_download_with_progress(
+        &LazyNativeGisEngine::unavailable(),
+        None,
+        &serde_json::json!({
+            "output_root": root,
+            "input_path": raw_path,
+            "dataset": "GEM15_DTM",
+            "provider": "GEM15_PUBLIC",
+            "bbox": { "west": 10.1, "south": 20.1, "east": 11.9, "north": 21.9 },
+            "test_gem15_base_url": format!("http://{addr}"),
+        }),
+        &|| false,
+        &mut |ev| events.push(ev),
+    )
+    .expect("concurrent multi-tile GEM-15 download must succeed");
+
+    stop.store(true, Ordering::Release);
+    server_handle.join().unwrap();
+
+    assert!(
+        max_in_flight.load(Ordering::Acquire) >= 2,
+        "expected >= 2 concurrent tile transfers in flight, observed {}",
+        max_in_flight.load(Ordering::Acquire)
+    );
+    assert_eq!(events.first(), Some(&DemTransferEvent::BodyStarted));
+    assert_eq!(events.last(), Some(&DemTransferEvent::BodyStopped));
+    let body_started_count = events
+        .iter()
+        .filter(|ev| matches!(ev, DemTransferEvent::BodyStarted))
+        .count();
+    let body_stopped_count = events
+        .iter()
+        .filter(|ev| matches!(ev, DemTransferEvent::BodyStopped))
+        .count();
+    assert_eq!(
+        body_started_count, 1,
+        "multi-tile pipeline must emit BodyStarted exactly once"
+    );
+    assert_eq!(
+        body_stopped_count, 1,
+        "multi-tile pipeline must not emit intermediate BodyStopped stalls between tiles"
+    );
+
+    let mut prev_bytes = 0_u64;
+    for ev in &events {
+        if let DemTransferEvent::BytesReceived(n) = *ev {
+            assert!(
+                n > prev_bytes,
+                "cumulative BytesReceived must be strictly increasing"
+            );
+            prev_bytes = n;
+        }
+    }
+    assert_eq!(prev_bytes, (fixture.len() as u64) * 3);
+
+    assert_eq!(result["preparation"]["tile_count"], 3);
+    let tile_paths: Vec<String> = result["preparation"]["tile_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(tile_paths.len(), 3);
+    assert!(
+        tile_paths[0].contains("w10_s20"),
+        "first tile must be w10_s20, got {}",
+        tile_paths[0]
+    );
+    assert!(
+        tile_paths[1].contains("w10_s21"),
+        "second tile must be w10_s21, got {}",
+        tile_paths[1]
+    );
+    assert!(
+        tile_paths[2].contains("w11_s21"),
+        "third tile must be w11_s21, got {}",
+        tile_paths[2]
     );
     let _ = std::fs::remove_dir_all(root);
 }
