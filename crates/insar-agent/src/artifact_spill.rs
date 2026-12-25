@@ -31,16 +31,23 @@ pub const DEFAULT_ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_ARTIFACT_HEAD_BYTES: usize = 3 * 1024 * 1024;
 /// Default Base64 payload character threshold (1024 chars) for blob spillover.
 pub const DEFAULT_BLOB_B64_THRESHOLD_CHARS: usize = 1_024;
+/// Default maximum decoded blob size (16 MiB) for Base64/binary spillover.
+pub const DEFAULT_MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 /// Default hard cap (64 KiB) for a single bounded handle range read.
 pub const DEFAULT_MAX_READ_HANDLE_BYTES: usize = 65_536;
 
 const MAX_RUN_ID_LEN: usize = 128;
 const MAX_ITEM_ID_LEN: usize = 256;
 const MAX_MIME_TYPE_LEN: usize = 128;
+const MAX_NEXT_SEQ_PROBES: u64 = 10_000;
 const TRUNCATION_MARKER: &str =
     "\n...[artifact truncated: middle bytes omitted; head and rolling tail preserved]...\n";
 
 static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn default_max_blob_bytes() -> usize {
+    DEFAULT_MAX_BLOB_BYTES
+}
 
 /// Errors returned by handle parsing, spillover writes, and bounded range reads.
 #[derive(Debug, Error)]
@@ -53,6 +60,8 @@ pub enum ArtifactSpillError {
     InvalidMimeType(String),
     #[error("invalid base64 payload: {0}")]
     InvalidBase64(String),
+    #[error("blob payload exceeds max_blob_bytes ({size} > {limit})")]
+    BlobTooLarge { size: usize, limit: usize },
     #[error("unsupported handle scheme for range read: {0}")]
     UnsupportedHandleScheme(String),
     #[error("symlink escape rejected inside cache root: {0}")]
@@ -197,6 +206,8 @@ pub struct SpilloverPolicy {
     pub artifact_max_bytes: usize,
     pub artifact_head_bytes: usize,
     pub blob_b64_threshold_chars: usize,
+    #[serde(default = "default_max_blob_bytes")]
+    pub max_blob_bytes: usize,
     pub max_read_handle_bytes: usize,
 }
 
@@ -209,6 +220,7 @@ impl Default for SpilloverPolicy {
             artifact_max_bytes: DEFAULT_ARTIFACT_MAX_BYTES,
             artifact_head_bytes: DEFAULT_ARTIFACT_HEAD_BYTES,
             blob_b64_threshold_chars: DEFAULT_BLOB_B64_THRESHOLD_CHARS,
+            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
             max_read_handle_bytes: DEFAULT_MAX_READ_HANDLE_BYTES,
         }
     }
@@ -311,8 +323,42 @@ impl ArtifactSpiller {
         verify_leaf_not_symlink_or_dir(&target)?;
         write_atomic_file(&dir, &target, bounded.as_bytes())?;
 
-        let raw_head = slice_head_utf8(&bounded, self.policy.preview_head_bytes);
-        let raw_tail = slice_tail_utf8(&bounded, self.policy.preview_tail_bytes);
+        Ok(self.build_local_log_handle_and_ref(run_id, seq, content.len(), &bounded, truncated))
+    }
+
+    /// Atomically allocates the next unused `{seq}.log` inside
+    /// `<workspace_root>/.eostage/cache/logs/<run_id>/` without ever
+    /// overwriting an existing log artifact from online spillover or prior
+    /// compaction passes.
+    pub fn spill_text_next(
+        &self,
+        run_id: &str,
+        content: &str,
+    ) -> Result<(ArtifactHandle, String), ArtifactSpillError> {
+        validate_run_id(run_id)?;
+        let (bounded, truncated) = bound_log_content(
+            content,
+            self.policy.artifact_max_bytes,
+            self.policy.artifact_head_bytes,
+        );
+
+        let dir = self.ensure_safe_dir(&[".eostage", "cache", "logs", run_id])?;
+        let start_seq = next_available_log_seq(&dir)?;
+        let seq = write_atomic_next_log(&dir, start_seq, bounded.as_bytes())?;
+
+        Ok(self.build_local_log_handle_and_ref(run_id, seq, content.len(), &bounded, truncated))
+    }
+
+    fn build_local_log_handle_and_ref(
+        &self,
+        run_id: &str,
+        seq: u64,
+        original_len: usize,
+        bounded: &str,
+        truncated: bool,
+    ) -> (ArtifactHandle, String) {
+        let raw_head = slice_head_utf8(bounded, self.policy.preview_head_bytes);
+        let raw_tail = slice_tail_utf8(bounded, self.policy.preview_tail_bytes);
         let head_preview = history::outbound_text(raw_head);
         let tail_preview = history::outbound_text(raw_tail);
 
@@ -326,7 +372,7 @@ impl ArtifactSpiller {
         };
         let uri = handle.uri();
         let truncated_note = if truncated {
-            format!(" (truncated from {} bytes)", content.len())
+            format!(" (truncated from {original_len} bytes)")
         } else {
             String::new()
         };
@@ -342,7 +388,7 @@ impl ArtifactSpiller {
             self.policy.max_read_handle_bytes
         );
 
-        Ok((handle, compact_reference))
+        (handle, compact_reference)
     }
 
     /// Stores raw bytes in the content-addressed blob store at
@@ -352,6 +398,12 @@ impl ArtifactSpiller {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<ArtifactHandle, ArtifactSpillError> {
+        if bytes.len() > self.policy.max_blob_bytes {
+            return Err(ArtifactSpillError::BlobTooLarge {
+                size: bytes.len(),
+                limit: self.policy.max_blob_bytes,
+            });
+        }
         let normalized_mime = validate_mime_type(mime_type)?;
         let sha256 = sha256_hex_bytes(bytes);
         let prefix = &sha256[..2];
@@ -366,13 +418,17 @@ impl ArtifactSpiller {
                         target.display().to_string(),
                     ));
                 }
-                if meta.is_dir() {
+                if !meta.is_file() {
                     return Err(ArtifactSpillError::Io(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "blob target path is a directory",
+                        "blob target path is not a regular file",
                     )));
                 }
-                // Content-addressed blob already exists; deduplicate without rewriting.
+                // Content-addressed blob exists; rewrite atomically if its byte
+                // length does not match (e.g., previously truncated on disk).
+                if meta.len() != bytes.len() as u64 {
+                    write_atomic_file(&dir, &target, bytes)?;
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 write_atomic_file(&dir, &target, bytes)?;
@@ -392,6 +448,10 @@ impl ArtifactSpiller {
     /// or `base64` fields whose payload length exceeds
     /// `policy.blob_b64_threshold_chars`. Replaces matched strings in place
     /// with `blob:sha256:<hex>`.
+    ///
+    /// Invalid Base64 strings, payloads failing image magic-byte checks, or
+    /// payloads exceeding `policy.max_blob_bytes` are left untouched in place
+    /// for downstream text spillover rather than aborting traversal mid-mutation.
     pub fn externalize_base64_in_json(
         &self,
         value: &mut Value,
@@ -415,7 +475,18 @@ impl ArtifactSpiller {
                 }
                 if let Some((mime, b64_payload)) = parse_image_data_uri(s) {
                     if b64_payload.len() > self.policy.blob_b64_threshold_chars {
-                        let decoded = decode_base64_strict(b64_payload)?;
+                        let decoded =
+                            match decode_base64_strict(b64_payload, self.policy.max_blob_bytes) {
+                                Ok(bytes) => bytes,
+                                Err(
+                                    ArtifactSpillError::InvalidBase64(_)
+                                    | ArtifactSpillError::BlobTooLarge { .. },
+                                ) => return Ok(()),
+                                Err(err) => return Err(err),
+                            };
+                        if !has_valid_image_magic(&decoded) {
+                            return Ok(());
+                        }
                         let handle = self.spill_blob_bytes(&mime, &decoded)?;
                         *s = handle.uri();
                         handles.push(handle);
@@ -435,7 +506,17 @@ impl ArtifactSpiller {
                                     "application/octet-stream".to_owned()
                                 }
                             });
-                        let decoded = decode_base64_strict(s)?;
+                        let decoded = match decode_base64_strict(s, self.policy.max_blob_bytes) {
+                            Ok(bytes) => bytes,
+                            Err(
+                                ArtifactSpillError::InvalidBase64(_)
+                                | ArtifactSpillError::BlobTooLarge { .. },
+                            ) => return Ok(()),
+                            Err(err) => return Err(err),
+                        };
+                        if key == "image_base64" && !has_valid_image_magic(&decoded) {
+                            return Ok(());
+                        }
                         let handle = self.spill_blob_bytes(&mime, &decoded)?;
                         *s = handle.uri();
                         handles.push(handle);
@@ -466,7 +547,9 @@ impl ArtifactSpiller {
     ///
     /// `max_bytes` is strictly clamped to `policy.max_read_handle_bytes` (64 KiB
     /// by default) and reads via `Seek` + `Read::take` so large artifacts are
-    /// never loaded wholly into memory.
+    /// never loaded wholly into memory. For `local://` text logs, pagination
+    /// snaps non-EOF reads back to a UTF-8 character boundary so multi-byte
+    /// CJK/emoji logs paginate losslessly with `text: Some(...)`.
     pub fn read_handle_range(
         &self,
         uri: &str,
@@ -522,9 +605,24 @@ impl ArtifactSpiller {
         let mut bytes = Vec::with_capacity(to_read);
         file.take(to_read as u64).read_to_end(&mut bytes)?;
 
-        let next_offset_bytes = offset_bytes.saturating_add(bytes.len() as u64);
-        let eof = next_offset_bytes >= total_bytes;
-        let text = String::from_utf8(bytes.clone()).ok();
+        let mut next_offset_bytes = offset_bytes.saturating_add(bytes.len() as u64);
+        let mut eof = bytes.is_empty() || next_offset_bytes >= total_bytes;
+
+        let text = match &parsed {
+            ParsedHandleUri::LocalLog { .. } => {
+                if !eof {
+                    if let Err(err) = std::str::from_utf8(&bytes) {
+                        if err.error_len().is_none() && err.valid_up_to() > 0 {
+                            bytes.truncate(err.valid_up_to());
+                            next_offset_bytes = offset_bytes.saturating_add(bytes.len() as u64);
+                            eof = bytes.is_empty() || next_offset_bytes >= total_bytes;
+                        }
+                    }
+                }
+                decode_log_chunk_utf8(&bytes, eof)
+            }
+            _ => String::from_utf8(bytes.clone()).ok(),
+        };
 
         Ok(HandleReadChunk {
             uri: parsed.uri(),
@@ -537,9 +635,31 @@ impl ArtifactSpiller {
         })
     }
 
+    /// Verifies via `lstat` that `workspace_root` itself is a non-symlink
+    /// directory (while allowing OS ancestor symlinks such as `/tmp`).
+    fn verify_workspace_root(&self) -> Result<(), ArtifactSpillError> {
+        let meta = fs::symlink_metadata(&self.workspace_root)?;
+        if meta.file_type().is_symlink() {
+            return Err(ArtifactSpillError::SymlinkViolation(
+                self.workspace_root.display().to_string(),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(ArtifactSpillError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "workspace_root is not a directory: {}",
+                    self.workspace_root.display()
+                ),
+            )));
+        }
+        Ok(())
+    }
+
     /// Walks relative components inside `workspace_root`, rejecting any symlink
     /// component while creating missing directories along the way.
     fn ensure_safe_dir(&self, rel_components: &[&str]) -> Result<PathBuf, ArtifactSpillError> {
+        self.verify_workspace_root()?;
         let mut cur = self.workspace_root.clone();
         for comp in rel_components {
             cur.push(comp);
@@ -583,12 +703,13 @@ impl ArtifactSpiller {
     }
 
     /// Verifies that every relative component inside `workspace_root` (including
-    /// the leaf file) exists and is not a symlink.
+    /// the leaf file) exists, is not a symlink, and the leaf is a regular file.
     fn verify_existing_safe_path(
         &self,
         rel_components: &[&str],
         uri: &str,
     ) -> Result<PathBuf, ArtifactSpillError> {
+        self.verify_workspace_root()?;
         let mut cur = self.workspace_root.clone();
         let last_idx = rel_components.len().saturating_sub(1);
         for (idx, comp) in rel_components.iter().enumerate() {
@@ -609,10 +730,10 @@ impl ArtifactSpiller {
                 if !meta.is_dir() {
                     return Err(ArtifactSpillError::NotFound(uri.to_owned()));
                 }
-            } else if meta.is_dir() {
+            } else if !meta.is_file() {
                 return Err(ArtifactSpillError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "artifact handle resolves to a directory",
+                    "artifact handle does not resolve to a regular file",
                 )));
             }
         }
@@ -694,10 +815,133 @@ fn parse_image_data_uri(s: &str) -> Option<(String, &str)> {
     Some((normalized, payload))
 }
 
-fn decode_base64_strict(input: &str) -> Result<Vec<u8>, ArtifactSpillError> {
-    base64::engine::general_purpose::STANDARD
-        .decode(input)
-        .map_err(|err| ArtifactSpillError::InvalidBase64(err.to_string()))
+fn has_valid_image_magic(bytes: &[u8]) -> bool {
+    // PNG
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    // JPEG
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    // WebP
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    // GIF
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    // TIFF (little-endian or big-endian, standard or BigTIFF)
+    if bytes.starts_with(&[b'I', b'I', 0x2A, 0x00])
+        || bytes.starts_with(&[b'M', b'M', 0x00, 0x2A])
+        || bytes.starts_with(&[b'I', b'I', 0x2B, 0x00])
+        || bytes.starts_with(&[b'M', b'M', 0x00, 0x2B])
+    {
+        return true;
+    }
+    // BMP
+    if bytes.len() >= 14 && bytes.starts_with(b"BM") {
+        return true;
+    }
+    false
+}
+
+fn is_b64_mime_whitespace(b: u8) -> bool {
+    matches!(b, b'\r' | b'\n' | b' ' | b'\t')
+}
+
+fn decode_base64_strict(
+    input: &str,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, ArtifactSpillError> {
+    let mut non_ws_len = 0usize;
+    let mut has_ws = false;
+    let mut trailing_pad = 0usize;
+    for &b in input.as_bytes() {
+        if is_b64_mime_whitespace(b) {
+            has_ws = true;
+            continue;
+        }
+        non_ws_len += 1;
+        if b == b'=' {
+            trailing_pad += 1;
+        } else {
+            trailing_pad = 0;
+        }
+    }
+
+    if non_ws_len == 0 {
+        return Err(ArtifactSpillError::InvalidBase64(
+            "base64 payload is empty".to_owned(),
+        ));
+    }
+    if !non_ws_len.is_multiple_of(4) {
+        return Err(ArtifactSpillError::InvalidBase64(
+            "base64 payload length must be a multiple of 4".to_owned(),
+        ));
+    }
+
+    let estimated_decoded = (non_ws_len / 4)
+        .saturating_mul(3)
+        .saturating_sub(trailing_pad.min(2));
+    if estimated_decoded > max_decoded_bytes {
+        return Err(ArtifactSpillError::BlobTooLarge {
+            size: estimated_decoded,
+            limit: max_decoded_bytes,
+        });
+    }
+
+    let decoded = if has_ws {
+        let mut cleaned = Vec::with_capacity(non_ws_len);
+        for &b in input.as_bytes() {
+            if !is_b64_mime_whitespace(b) {
+                cleaned.push(b);
+            }
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|err| ArtifactSpillError::InvalidBase64(err.to_string()))?
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(input)
+            .map_err(|err| ArtifactSpillError::InvalidBase64(err.to_string()))?
+    };
+
+    if decoded.len() > max_decoded_bytes {
+        return Err(ArtifactSpillError::BlobTooLarge {
+            size: decoded.len(),
+            limit: max_decoded_bytes,
+        });
+    }
+    Ok(decoded)
+}
+
+fn decode_log_chunk_utf8(bytes: &[u8], eof: bool) -> Option<String> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_owned());
+    }
+    let mut lead_skip = 0usize;
+    while lead_skip < bytes.len()
+        && lead_skip < 3
+        && (bytes[lead_skip] & 0b1100_0000) == 0b1000_0000
+    {
+        lead_skip += 1;
+    }
+    let slice = &bytes[lead_skip..];
+    match std::str::from_utf8(slice) {
+        Ok(s) => Some(s.to_owned()),
+        Err(err)
+            if !eof
+                && err.error_len().is_none()
+                && slice.len().saturating_sub(err.valid_up_to()) <= 3 =>
+        {
+            std::str::from_utf8(&slice[..err.valid_up_to()])
+                .ok()
+                .map(str::to_owned)
+        }
+        Err(_) => None,
+    }
 }
 
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
@@ -720,10 +964,10 @@ fn verify_leaf_not_symlink_or_dir(target: &Path) -> Result<(), ArtifactSpillErro
                     target.display().to_string(),
                 ));
             }
-            if meta.is_dir() {
+            if !meta.is_file() {
                 return Err(ArtifactSpillError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "artifact target path is a directory",
+                    "artifact target path is not a regular file",
                 )));
             }
             Ok(())
@@ -731,6 +975,112 @@ fn verify_leaf_not_symlink_or_dir(target: &Path) -> Result<(), ArtifactSpillErro
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(ArtifactSpillError::Io(err)),
     }
+}
+
+fn next_available_log_seq(dir: &Path) -> Result<u64, ArtifactSpillError> {
+    let mut max_seq: u64 = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(seq_str) = name_str.strip_suffix(".log") else {
+            continue;
+        };
+        if !seq_str.is_empty() && seq_str.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(seq) = seq_str.parse::<u64>() {
+                if seq > max_seq {
+                    max_seq = seq;
+                }
+            }
+        }
+    }
+    Ok(max_seq.saturating_add(1).max(1))
+}
+
+fn write_atomic_next_log(
+    dir: &Path,
+    start_seq: u64,
+    payload: &[u8],
+) -> Result<u64, ArtifactSpillError> {
+    let temp_seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let temp_path = dir.join(format!(".next.log.tmp-{pid}-{temp_seq}"));
+
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp_path)?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(payload)?;
+        file.flush()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(ArtifactSpillError::Io(err));
+    }
+
+    let mut seq = start_seq.max(1);
+    for _ in 0..MAX_NEXT_SEQ_PROBES {
+        let target = dir.join(format!("{seq}.log"));
+        match fs::hard_link(&temp_path, &target) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp_path);
+                return Ok(seq);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                seq = seq.saturating_add(1);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                match OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&target)
+                {
+                    Ok(mut direct) => {
+                        let res = (|| -> io::Result<()> {
+                            direct.write_all(payload)?;
+                            direct.flush()?;
+                            Ok(())
+                        })();
+                        drop(direct);
+                        let _ = fs::remove_file(&temp_path);
+                        if let Err(io_err) = res {
+                            let _ = fs::remove_file(&target);
+                            return Err(ArtifactSpillError::Io(io_err));
+                        }
+                        return Ok(seq);
+                    }
+                    Err(open_err) if open_err.kind() == io::ErrorKind::AlreadyExists => {
+                        seq = seq.saturating_add(1);
+                    }
+                    Err(open_err) => {
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(ArtifactSpillError::Io(open_err));
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(ArtifactSpillError::Io(err));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&temp_path);
+    Err(ArtifactSpillError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted log sequence allocation attempts",
+    )))
 }
 
 fn write_atomic_file(dir: &Path, target: &Path, payload: &[u8]) -> Result<(), ArtifactSpillError> {
@@ -1003,7 +1353,8 @@ mod tests {
         let small_b64 = base64::engine::general_purpose::STANDARD.encode(&small_bytes);
         assert!(small_b64.len() <= DEFAULT_BLOB_B64_THRESHOLD_CHARS);
 
-        let large_bytes = vec![0xABu8; 900]; // 1200 base64 chars (> 1024)
+        let mut large_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        large_bytes.resize(900, 0xAB); // 1200 base64 chars (> 1024)
         let large_b64 = base64::engine::general_purpose::STANDARD.encode(&large_bytes);
         assert!(large_b64.len() > DEFAULT_BLOB_B64_THRESHOLD_CHARS);
 
@@ -1167,5 +1518,259 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn spilled_references_and_externalized_blobs_survive_outbound_and_safe_value() {
+        use insar_agent_model::Message;
+
+        let ws = temp_workspace("wire-gate");
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+
+        let big_log = format!("START-LOG\n{}END-LOG", "log-entry-line\n".repeat(3_000));
+        let compact_ref = match spiller
+            .spill_text_if_needed("run-wire", 1, &big_log)
+            .unwrap()
+        {
+            SpillOutcome::Spilled {
+                compact_reference, ..
+            } => compact_reference,
+            SpillOutcome::Inline(_) => panic!("expected spill"),
+        };
+
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.resize(1_024, 0x42);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let mut tool_json = json!({
+            "summary": compact_ref,
+            "quicklook": format!("data:image/png;base64,{b64}"),
+        });
+        let handles = spiller.externalize_base64_in_json(&mut tool_json).unwrap();
+        assert_eq!(handles.len(), 1);
+        let blob_uri = handles[0].uri();
+
+        let msgs = vec![
+            Message {
+                role: "assistant".into(),
+                content: format!("Spilled output: {compact_ref}\nBlob: {blob_uri}"),
+            },
+            Message {
+                role: "tool".into(),
+                content: json!({"id": "call-wire", "result": tool_json}).to_string(),
+            },
+        ];
+        let outbound_msgs = crate::outbound::messages(&msgs);
+        assert!(outbound_msgs[0].content.contains("local://run-wire/1.log"));
+        assert!(outbound_msgs[0].content.contains(&blob_uri));
+        assert!(!outbound_msgs[0]
+            .content
+            .contains(crate::outbound::TEXT_MARKER));
+        assert!(outbound_msgs[1].content.contains("local://run-wire/1.log"));
+        assert!(outbound_msgs[1].content.contains(&blob_uri));
+        assert!(!outbound_msgs[1]
+            .content
+            .contains(crate::outbound::VALUE_MARKER));
+
+        for m in &outbound_msgs {
+            assert_eq!(
+                crate::run::safe_value(&json!(m.content)).expect("must pass safe_value"),
+                json!(m.content)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn spill_text_next_allocates_monotonic_collision_free_sequences() {
+        let ws = temp_workspace("next-seq");
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+
+        // Online spill writes seq=1.
+        let (h1, _) = spiller.spill_text_always("run-seq", 1, "online-1").unwrap();
+        assert_eq!(h1.uri(), "local://run-seq/1.log");
+
+        // Subsequent spill_text_next calls allocate 2 and 3 without overwriting 1.
+        let (h2, _) = spiller.spill_text_next("run-seq", "pass1-entry").unwrap();
+        let (h3, _) = spiller.spill_text_next("run-seq", "pass2-entry").unwrap();
+        assert_eq!(h2.uri(), "local://run-seq/2.log");
+        assert_eq!(h3.uri(), "local://run-seq/3.log");
+
+        assert_eq!(
+            spiller
+                .read_handle_range(&h1.uri(), 0, 1024)
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("online-1")
+        );
+        assert_eq!(
+            spiller
+                .read_handle_range(&h2.uri(), 0, 1024)
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("pass1-entry")
+        );
+        assert_eq!(
+            spiller
+                .read_handle_range(&h3.uri(), 0, 1024)
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("pass2-entry")
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn read_handle_range_paginates_150kb_cjk_and_emoji_losslessly_and_handles_mid_codepoint_offsets(
+    ) {
+        let ws = temp_workspace("utf8-pagination");
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+
+        // 3-byte CJK + 4-byte emoji + ASCII repeated to >150 KB.
+        let unit = "🛰️遥感干涉图处理结果🔥OK!";
+        let mut payload = String::with_capacity(160_000);
+        while payload.len() < 155_000 {
+            payload.push_str(unit);
+        }
+        let (handle, _) = spiller.spill_text_next("run-utf8-page", &payload).unwrap();
+        let uri = handle.uri();
+
+        let mut offset = 0u64;
+        let mut reassembled = String::new();
+        let mut pages = 0usize;
+        loop {
+            let chunk = spiller.read_handle_range(&uri, offset, 65_536).unwrap();
+            let text = chunk
+                .text
+                .expect("every sequential LocalLog page must decode to valid UTF-8");
+            reassembled.push_str(&text);
+            pages += 1;
+            if chunk.eof {
+                break;
+            }
+            assert!(chunk.next_offset_bytes > offset);
+            offset = chunk.next_offset_bytes;
+            assert!(pages < 10, "pagination did not converge");
+        }
+        assert!(pages >= 3);
+        assert_eq!(reassembled, payload);
+
+        // Arbitrary mid-codepoint offset (byte 1 inside 4-byte emoji) still yields text: Some(...).
+        let mid_chunk = spiller.read_handle_range(&uri, 1, 128).unwrap();
+        assert!(mid_chunk.text.is_some());
+        assert!(!mid_chunk.text.as_deref().unwrap_or_default().is_empty());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn base64_externalization_tolerates_mime_whitespace_enforces_max_blob_bytes_and_skips_invalid_inputs(
+    ) {
+        let ws = temp_workspace("b64-hardening");
+        let policy = SpilloverPolicy {
+            blob_b64_threshold_chars: 64,
+            max_blob_bytes: 2_048,
+            ..SpilloverPolicy::default()
+        };
+        let spiller = ArtifactSpiller::new(ws.clone(), policy);
+
+        // Valid PNG wrapped with RFC 2045 CRLF line breaks.
+        let mut valid_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        valid_png.resize(300, 0x33);
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_png);
+        let wrapped_b64 = raw_b64
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+
+        // Oversized PNG exceeding max_blob_bytes (2048).
+        let mut oversized_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        oversized_png.resize(3_000, 0x55);
+        let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized_png);
+        assert!(matches!(
+            spiller.spill_blob_bytes("image/png", &oversized_png),
+            Err(ArtifactSpillError::BlobTooLarge {
+                size: 3_000,
+                limit: 2_048
+            })
+        ));
+
+        // Non-image bytes masquerading as image_base64.
+        let fake_image_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x11u8; 200]);
+        // Invalid base64 string.
+        let invalid_b64 = format!("not-valid-base64!!!{}", "@".repeat(100));
+
+        let mut doc = json!({
+            "wrapped_valid": format!("data:image/png;base64,{wrapped_b64}"),
+            "oversized": {
+                "image_base64": oversized_b64
+            },
+            "bad_magic": {
+                "image_base64": fake_image_b64
+            },
+            "broken": {
+                "base64": invalid_b64
+            }
+        });
+
+        let handles = spiller.externalize_base64_in_json(&mut doc).unwrap();
+        assert_eq!(handles.len(), 1);
+        assert_eq!(doc["wrapped_valid"], json!(handles[0].uri()));
+        // Invalid, oversized, and non-image strings are left untouched instead of aborting.
+        assert_eq!(doc["oversized"]["image_base64"], json!(oversized_b64));
+        assert_eq!(doc["bad_magic"]["image_base64"], json!(fake_image_b64));
+        assert_eq!(doc["broken"]["base64"], json!(invalid_b64));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn security_rejects_symlink_workspace_root_and_rewrites_truncated_blobs() {
+        let ws = temp_workspace("ws-root-check");
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+
+        // Truncated existing blob is repaired atomically on next spill_blob_bytes.
+        let payload = b"coherent-blob-payload-bytes";
+        let handle = spiller
+            .spill_blob_bytes("application/octet-stream", payload)
+            .unwrap();
+        let sha = match &handle {
+            ArtifactHandle::Blob { sha256, .. } => sha256.clone(),
+            other => panic!("expected Blob handle, got {other:?}"),
+        };
+        let blob_path = ws.join(".eostage/cache/blobs").join(&sha[..2]).join(&sha);
+        fs::write(&blob_path, b"short").unwrap();
+        assert_eq!(fs::metadata(&blob_path).unwrap().len(), 5);
+
+        let repaired = spiller
+            .spill_blob_bytes("application/octet-stream", payload)
+            .unwrap();
+        assert_eq!(repaired.uri(), handle.uri());
+        assert_eq!(fs::read(&blob_path).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            let link_parent = temp_workspace("ws-symlink-parent");
+            let link_ws = link_parent.join("symlink-ws");
+            std::os::unix::fs::symlink(&ws, &link_ws).unwrap();
+            let bad_spiller = ArtifactSpiller::with_default_policy(link_ws);
+            let err = bad_spiller
+                .spill_text_next("run-root", "hello")
+                .unwrap_err();
+            assert!(matches!(err, ArtifactSpillError::SymlinkViolation(_)));
+            let read_err = bad_spiller
+                .read_handle_range(&handle.uri(), 0, 64)
+                .unwrap_err();
+            assert!(matches!(read_err, ArtifactSpillError::SymlinkViolation(_)));
+            let _ = fs::remove_dir_all(&link_parent);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }
