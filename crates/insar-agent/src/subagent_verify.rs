@@ -588,42 +588,74 @@ fn is_handle_delimiter(c: char) -> bool {
         )
 }
 
+fn flush_handle_token(slice: &str, out: &mut String) {
+    let core = slice.trim_end_matches(['.', ':', '!']);
+    let trailing_punct = &slice[core.len()..];
+    if is_safe_artifact_handle_token(core) {
+        out.push_str("[artifact-handle]");
+        out.push_str(trailing_punct);
+    } else {
+        out.push_str(slice);
+    }
+}
+
 /// Replaces strictly validated canonical artifact/subagent handle tokens in `text`
 /// with `[artifact-handle]` so `run::safe_value` does not misclassify them on `:/`
 /// while continuing to block `file://`, `C:/`, and malformed `local://../...`.
+///
+/// Recognizes single-backslash JSON escape sequences (`\"`, `\n`, `\r`, `\t`, `\/` —
+/// never `\\` double-backslash, so raw/JSON Windows backslash paths such as
+/// `local://scratch\\..\\x` stay unstripped and blocked) as token terminators, and
+/// preserves trailing sentence punctuation (`.`, `:`, `!`).
 pub(crate) fn strip_safe_artifact_handle_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut token_start: Option<usize> = None;
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
 
-    for (idx, ch) in text.char_indices() {
+    while idx < text.len() {
+        if bytes[idx] == b'\\' {
+            if let Some(&next) = bytes.get(idx + 1) {
+                if next == b'\\' {
+                    if token_start.is_none() {
+                        token_start = Some(idx);
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if matches!(next, b'"' | b'n' | b'r' | b't' | b'/') {
+                    if let Some(start) = token_start.take() {
+                        flush_handle_token(&text[start..idx], &mut out);
+                    }
+                    out.push_str(&text[idx..idx + 2]);
+                    idx += 2;
+                    continue;
+                }
+            }
+            if token_start.is_none() {
+                token_start = Some(idx);
+            }
+            idx += 1;
+            continue;
+        }
+
+        let Some(ch) = text[idx..].chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
         if is_handle_delimiter(ch) {
             if let Some(start) = token_start.take() {
-                let slice = &text[start..idx];
-                let core = slice.trim_end_matches('.');
-                let trailing_dots = &slice[core.len()..];
-                if is_safe_artifact_handle_token(core) {
-                    out.push_str("[artifact-handle]");
-                    out.push_str(trailing_dots);
-                } else {
-                    out.push_str(slice);
-                }
+                flush_handle_token(&text[start..idx], &mut out);
             }
             out.push(ch);
         } else if token_start.is_none() {
             token_start = Some(idx);
         }
+        idx += ch_len;
     }
 
     if let Some(start) = token_start {
-        let slice = &text[start..];
-        let core = slice.trim_end_matches('.');
-        let trailing_dots = &slice[core.len()..];
-        if is_safe_artifact_handle_token(core) {
-            out.push_str("[artifact-handle]");
-            out.push_str(trailing_dots);
-        } else {
-            out.push_str(slice);
-        }
+        flush_handle_token(&text[start..], &mut out);
     }
 
     out
@@ -1209,6 +1241,23 @@ impl VerifierReadonlyComputeRequest {
                 "verifier geo_compute requires readonly_verify=true with zero writes".to_owned(),
             );
         }
+        if let Some(raw_ws) = req.workspace_id.as_deref() {
+            let ws = raw_ws.trim();
+            if ws.is_empty()
+                || raw_ws.len() > 128
+                || raw_ws.chars().any(char::is_control)
+                || ws.contains('/')
+                || ws.contains('\\')
+                || ws.contains("..")
+            {
+                return Err("invalid workspace_id".to_owned());
+            }
+        }
+        if let Some(raw_env) = req.env_name.as_deref() {
+            if raw_env.len() > 128 || raw_env.chars().any(char::is_control) {
+                return Err("invalid env_name".to_owned());
+            }
+        }
         if !matches!(req.target.as_deref(), None | Some("local")) {
             return Err("verifier geo_compute allows only local execution target".to_owned());
         }
@@ -1295,21 +1344,22 @@ fn contains_forbidden_fs_target(raw_path: &str) -> bool {
     {
         return true;
     }
-    let body = if let Some((scheme, rest)) = trimmed.split_once("://") {
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
         let lower = scheme.to_ascii_lowercase();
-        if !matches!(lower.as_str(), "local" | "stac" | "s3" | "gee") {
-            return true;
-        }
-        rest
-    } else {
-        trimmed
-    };
-    for seg in body.split(['/', '\\']) {
+        return !matches!(lower.as_str(), "local" | "stac" | "s3" | "gee")
+            || !validate_canonical_scheme_body(&lower, rest);
+    }
+    for seg in trimmed.split(['/', '\\']) {
         if seg.is_empty() {
             continue;
         }
         let cleaned = seg.trim_end_matches(['.', ' ']);
-        if cleaned == ".." || seg == ".." || is_sensitive_dotfile_segment(seg) {
+        if cleaned == ".."
+            || seg == ".."
+            || is_sensitive_dotfile_segment(seg)
+            || is_forbidden_os_root_segment(seg)
+            || is_windows_reserved_or_trailing_dot(seg)
+        {
             return true;
         }
     }
@@ -2237,15 +2287,16 @@ impl SubagentTranscriptStore {
             }
         }
 
-        let (content, clipped_incomplete_utf8) = utf8_prefix_linear(&window[start..]);
-        let bytes_read = content.len();
-        let next_offset_bytes = offset_bytes.saturating_add((start + bytes_read) as u64);
-        let truncated = has_more_bytes || clipped_incomplete_utf8;
-        let eof = !truncated;
+        let (content, consumed_raw, held_back_incomplete_utf8) =
+            decode_utf8_window_linear(&window[start..], has_more_bytes);
+        let bytes_read = consumed_raw;
+        let next_offset_bytes = offset_bytes.saturating_add((start + consumed_raw) as u64);
+        let truncated = has_more_bytes || held_back_incomplete_utf8;
+        let eof = !has_more_bytes;
 
         Ok(BoundedTranscriptRangeRead {
             handle,
-            content: content.to_owned(),
+            content,
             offset_bytes,
             next_offset_bytes,
             bytes_read,
@@ -2311,23 +2362,64 @@ fn reject_symlink_file(path: &Path) -> Result<(), SubagentError> {
     }
 }
 
-/// Linear-time UTF-8 prefix extraction via `Utf8Error::valid_up_to()`.
-/// Returns `(valid_str, clipped)` where `clipped` is `true` if trailing bytes were dropped.
-fn utf8_prefix_linear(bytes: &[u8]) -> (&str, bool) {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => (s, false),
-        Err(err) => {
-            let valid_len = err.valid_up_to();
-            let valid_str = std::str::from_utf8(&bytes[..valid_len]).unwrap_or("");
-            (valid_str, valid_len < bytes.len())
+/// Linear-time UTF-8 window decoder via `Utf8Error::valid_up_to()` and `error_len()`.
+///
+/// Returns `(decoded_text, consumed_raw_bytes, held_back_incomplete_utf8)`:
+/// - Only holds back trailing incomplete UTF-8 bytes (`err.error_len().is_none()`)
+///   when `has_more_bytes == true` so the next paginated read starts cleanly on the
+///   multi-byte codepoint's lead byte.
+/// - For internal invalid UTF-8 (`err.error_len().is_some()`, e.g., an `append_event`-healed
+///   mid-codepoint crash tail) or an incomplete tail at physical EOF (`!has_more_bytes`),
+///   decodes lossily with `U+FFFD` while advancing `consumed_raw_bytes` across all consumed
+///   window bytes so healed subsequent JSONL lines remain readable and pagination terminates.
+fn decode_utf8_window_linear(bytes: &[u8], has_more_bytes: bool) -> (String, usize, bool) {
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        return (valid.to_owned(), bytes.len(), false);
+    }
+
+    let mut out = String::with_capacity(bytes.len());
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        match std::str::from_utf8(&bytes[cursor..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                cursor = bytes.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&bytes[cursor..cursor + valid_len]) {
+                        out.push_str(valid);
+                    }
+                    cursor += valid_len;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        cursor += bad_len.max(1).min(bytes.len() - cursor);
+                    }
+                    None => {
+                        if has_more_bytes {
+                            return (out, cursor, true);
+                        }
+                        out.push('\u{FFFD}');
+                        cursor = bytes.len();
+                        break;
+                    }
+                }
+            }
         }
     }
+
+    (out, cursor, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use insar_agent_model::Message;
+    use insar_agent_model::{privacy, transport::ModelRoute, Message, Protocol};
     use serde_json::json;
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2766,13 +2858,18 @@ mod tests {
             .expect("blind prompt must pass run::safe_value");
         assert_eq!(safe_prompt.as_str(), Some(blind_prompt.as_str()));
 
-        // 2. Must survive outbound::messages intact (including blob:sha256:<64-hex>!).
+        // 2. Must survive outbound::messages AND ModelRoute::request + run::safe_value
+        //    across ALL 4 protocols (including multiline + quoted handles, multi-report
+        //    MergedWaveReport with handles at line ends, blob:sha256:<64-hex>, and numeric
+        //    u64 input_tokens / output_tokens / max_input_tokens).
         let report = SubagentReport::new(
             "sub_verify_int_01",
             SubagentRole::Verifier,
             SubagentStatus::Completed,
             VerificationVerdict::Pass,
-            format!("Verified {stac_handle}, {local_handle}, and {sha_handle}."),
+            format!(
+                "Line 1 verified {stac_handle}\nLine 2 quoted \"{local_handle}\" and {sha_handle}: ok!"
+            ),
             vec![SubagentFinding {
                 code: "OK".into(),
                 severity: FindingSeverity::Info,
@@ -2781,19 +2878,84 @@ mod tests {
             }],
             vec![stac_handle.into(), local_handle.into(), sha_handle.clone()],
             false,
-            SubagentUsage::default(),
+            SubagentUsage {
+                input_tokens: 12_345,
+                output_tokens: 678,
+                steps_executed: 3,
+                elapsed_ms: 4_500,
+            },
         )
         .expect("report");
 
+        let scout_report = SubagentReport::new(
+            "sub_scout_int_02",
+            SubagentRole::Scout,
+            SubagentStatus::Completed,
+            VerificationVerdict::NotApplicable,
+            format!("Discovered {s3_handle} and {gee_handle}"),
+            vec![],
+            vec![s3_handle.into(), gee_handle.into()],
+            false,
+            SubagentUsage {
+                input_tokens: 3_210,
+                output_tokens: 456,
+                steps_executed: 2,
+                elapsed_ms: 2_100,
+            },
+        )
+        .expect("scout report");
+
+        let mut batcher = SubagentWaveBatcher::new(WaveHoldPolicy::default(), 4);
+        batcher.push(report.clone()).expect("push verifier");
+        batcher.push(scout_report.clone()).expect("push scout");
+        let merged_wave = batcher.merge();
+        assert!(merged_wave.compact_summary.contains('\n'));
+        assert!(merged_wave.compact_summary.contains(stac_handle));
+        assert!(merged_wave.compact_summary.contains(gee_handle));
+
         let report_val = serde_json::to_value(&report).expect("serialize report");
+        let merged_val = serde_json::to_value(&merged_wave).expect("serialize merged wave");
+        let budget_val =
+            serde_json::to_value(SubagentBudget::verifier_default()).expect("serialize budget");
+
         let sent_msgs = outbound::messages(&[
             Message {
                 role: "user".into(),
                 content: blind_prompt.clone(),
             },
             Message {
+                role: "assistant_tool_calls".into(),
+                content: json!({
+                    "text": "Dispatching isolated verification wave.",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "name": "subagent_verify",
+                            "arguments": {
+                                "budget": budget_val,
+                                "brief": brief
+                            }
+                        },
+                        {
+                            "id": "c2",
+                            "name": "subagent_verify",
+                            "arguments": {
+                                "role": "scout"
+                            }
+                        }
+                    ]
+                })
+                .to_string(),
+            },
+            Message {
                 role: "tool".into(),
-                content: json!({"id": "c1", "result": report_val}).to_string(),
+                content: json!({"id": "c1", "name": "subagent_verify", "result": report_val})
+                    .to_string(),
+            },
+            Message {
+                role: "tool".into(),
+                content: json!({"id": "c2", "name": "subagent_verify", "result": merged_val})
+                    .to_string(),
             },
         ]);
         for h in [
@@ -2809,13 +2971,87 @@ mod tests {
                 sent_msgs[0].content
             );
         }
-        assert!(sent_msgs[1]
+        assert!(sent_msgs[2]
             .content
             .contains(&report.full_transcript_handle));
-        assert!(sent_msgs[1].content.contains(&sha_handle));
-        assert!(sent_msgs[1].content.contains(local_handle));
+        assert!(sent_msgs[2].content.contains(&sha_handle));
+        assert!(sent_msgs[2].content.contains(local_handle));
+        assert!(!sent_msgs[2].content.contains("[local]"));
+        assert!(!sent_msgs[3].content.contains("[local]"));
+        assert!(sent_msgs[3].content.contains(stac_handle));
+        assert!(sent_msgs[3].content.contains(gee_handle));
 
-        // 3. Bare 32+ hex secret MUST STILL be redacted, and file:// / C:/ / local://../ MUST STILL be blocked!
+        // 2b. Full cross-crate wire roundtrip across ALL 4 protocols:
+        //     outbound::messages -> ModelRoute::request (privacy::scrub) -> run::safe_value.
+        let protocol_routes = [
+            (
+                Protocol::ChatCompletions,
+                "https://api.example.com/v1",
+                "gpt-5",
+            ),
+            (Protocol::Responses, "https://api.example.com/v1", "gpt-5"),
+            (
+                Protocol::AnthropicMessages,
+                "https://api.example.com/v1",
+                "claude-sonnet-4-5",
+            ),
+            (
+                Protocol::GoogleGemini,
+                "https://api.example.com/v1beta",
+                "gemini-2.5-pro",
+            ),
+        ];
+        for (protocol, base, model) in protocol_routes {
+            let route = ModelRoute::new(protocol, base, model).expect("valid route");
+            let (_url, body) = route
+                .request(&sent_msgs, &[])
+                .expect("ModelRoute::request must succeed");
+            let safe_body = run::safe_value(&body).unwrap_or_else(|err| {
+                panic!("protocol {protocol:?} outbound body failed run::safe_value: {err:?}")
+            });
+            assert_eq!(
+                safe_body, body,
+                "protocol {protocol:?} outbound body must pass run::safe_value unchanged"
+            );
+            let wire = body.to_string();
+            assert!(
+                !wire.contains("[redacted]"),
+                "protocol {protocol:?} unexpectedly redacted u64 usage/budget fields: {wire}"
+            );
+            assert!(
+                !wire.contains("[local]"),
+                "protocol {protocol:?} wiped multiline/quoted handle summary to [local]: {wire}"
+            );
+            for h in [
+                stac_handle,
+                local_handle,
+                s3_handle,
+                gee_handle,
+                &sha_handle,
+                report.full_transcript_handle.as_str(),
+                scout_report.full_transcript_handle.as_str(),
+            ] {
+                assert!(
+                    wire.contains(h),
+                    "protocol {protocol:?} corrupted handle `{h}` in wire body"
+                );
+            }
+            assert!(
+                wire.contains("12345") && wire.contains("678"),
+                "protocol {protocol:?} lost numeric input_tokens/output_tokens"
+            );
+            assert!(
+                wire.contains("15555") && wire.contains("1134"),
+                "protocol {protocol:?} lost merged total_usage token counters"
+            );
+            assert!(
+                wire.contains("48000"),
+                "protocol {protocol:?} lost numeric max_input_tokens"
+            );
+        }
+
+        // 3. Bare 32+ hex secret MUST STILL be redacted, and file:// / C:/ / local://../ /
+        //    double-backslash Windows paths MUST STILL be blocked!
         let bare_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert_eq!(
             outbound::redact_words(&format!("secret {bare_hex} end")),
@@ -2825,9 +3061,52 @@ mod tests {
         assert!(run::safe_value(&Value::String(file_uri)).is_err());
         assert!(run::safe_value(&Value::String("C:/Users/demo/a.tif".into())).is_err());
         assert!(run::safe_value(&Value::String("local://scratch/../escape.tif".into())).is_err());
-        // String-valued usage token keys must remain blocked even though numeric u64 counters pass.
+        assert!(
+            run::safe_value(&Value::String(r#"local://scratch\\..\\escape.tif"#.into())).is_err()
+        );
+        assert!(run::safe_value(&Value::String(r#"local://scratch\\notes.txt"#.into())).is_err());
+        assert!(
+            run::safe_value(&Value::String(r#"local://scratch\..\escape.tif"#.into())).is_err()
+        );
+
+        // Numeric u64 usage/budget keys pass privacy::scrub, while non-u64 values stay redacted
+        // and blocked by run::safe_value.
+        let scrubbed_ok = privacy::scrub(&json!({
+            "input_tokens": 12_345_u64,
+            "output_tokens": 678_u64,
+            "max_input_tokens": 48_000_u64
+        }));
+        assert_eq!(scrubbed_ok["input_tokens"], json!(12_345));
+        assert_eq!(scrubbed_ok["output_tokens"], json!(678));
+        assert_eq!(scrubbed_ok["max_input_tokens"], json!(48_000));
+
+        let scrubbed_bad = privacy::scrub(&json!({
+            "input_tokens": "opaque-secret",
+            "output_tokens": -5,
+            "max_input_tokens": 1.5,
+            "INPUT_TOKENS": true,
+            "OUTPUT_TOKENS": {"nested": 1},
+            "MAX_INPUT_TOKENS": [1, 2],
+            "api_token": 123_u64
+        }));
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "max_input_tokens",
+            "INPUT_TOKENS",
+            "OUTPUT_TOKENS",
+            "MAX_INPUT_TOKENS",
+            "api_token",
+        ] {
+            assert_eq!(
+                scrubbed_bad[key],
+                json!("[redacted]"),
+                "privacy::scrub must redact non-u64 or non-exempt key `{key}`"
+            );
+        }
         assert!(run::safe_value(&json!({"input_tokens": "opaque-secret"})).is_err());
         assert!(run::safe_value(&json!({"output_tokens": "opaque-secret"})).is_err());
+        assert!(run::safe_value(&scrubbed_bad).is_err());
 
         // 4. Report persists cleanly via SubagentTranscriptStore::append_event.
         let ws = temp_workspace("p1-1-roundtrip");
@@ -3271,5 +3550,287 @@ mod tests {
             report.full_transcript_handle,
             "agent://sub_verify_utf8.jsonl"
         );
+    }
+
+    #[test]
+    fn r2_p2_1_crash_tail_and_healed_mid_codepoint_pagination_terminates() {
+        let ws = temp_workspace("r2-p2-1-utf8-crash");
+        let store = SubagentTranscriptStore::new(&ws);
+
+        // Scenario 1: Physical-EOF 2-byte incomplete UTF-8 tail (truncated '遥' = [0xE9, 0x81, 0xA5]).
+        let eof_path = store
+            .transcript_path("sub_eof_tail")
+            .expect("eof tail path");
+        let mut eof_bytes = br#"{"seq":0,"t":""#.to_vec();
+        eof_bytes.extend_from_slice(&[0xE9, 0x81]);
+        fs::write(&eof_path, &eof_bytes).expect("write eof crash tail");
+        let eof_len = eof_bytes.len() as u64;
+
+        let single = store
+            .read_range_bounded("sub_eof_tail", 0, 1_024)
+            .expect("single read eof tail");
+        assert!(single.eof);
+        assert!(!single.truncated);
+        assert_eq!(single.next_offset_bytes, eof_len);
+        assert!(single.content.starts_with(r#"{"seq":0,"t":""#));
+        assert!(single.content.ends_with('\u{FFFD}'));
+
+        // Paginated loop with chunk boundary landing inside the 2-byte incomplete tail MUST terminate.
+        let mut offset = 0u64;
+        let mut collected = String::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(
+                pages <= 10,
+                "pagination over physical-EOF UTF-8 tail must terminate"
+            );
+            let page = store
+                .read_range_bounded("sub_eof_tail", offset, eof_bytes.len() - 1)
+                .expect("paginated eof read");
+            assert!(
+                page.next_offset_bytes > offset || page.eof,
+                "next_offset_bytes must strictly advance"
+            );
+            collected.push_str(&page.content);
+            offset = page.next_offset_bytes;
+            if page.eof {
+                break;
+            }
+        }
+        assert_eq!(offset, eof_len);
+        assert!(collected.starts_with(r#"{"seq":0,"t":""#));
+        assert!(collected.ends_with('\u{FFFD}'));
+
+        // Scenario 2: append_event-healed mid-UTF-8 crash tail followed by a valid JSONL event.
+        let healed_path = store
+            .transcript_path("sub_healed_utf8")
+            .expect("healed path");
+        let mut crash_bytes = br#"{"seq":0,"t":""#.to_vec();
+        crash_bytes.extend_from_slice(&[0xE9, 0x81]);
+        fs::write(&healed_path, &crash_bytes).expect("write mid-codepoint crash tail");
+
+        store
+            .append_event(
+                "sub_healed_utf8",
+                &json!({"seq": 1, "msg": "healed_after_utf8_crash"}),
+            )
+            .expect("append healed event");
+        let healed_len = fs::metadata(&healed_path).expect("meta").len();
+
+        let full = store
+            .read_bounded("sub_healed_utf8", 4_096)
+            .expect("read_bounded healed");
+        assert!(!full.truncated);
+        assert!(full.content.contains('\u{FFFD}'));
+        let lines: Vec<&str> = full.content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let second_ev: Value =
+            serde_json::from_str(lines[1]).expect("healed second JSONL line must parse");
+        assert_eq!(second_ev["seq"], json!(1));
+        assert_eq!(second_ev["msg"], json!("healed_after_utf8_crash"));
+
+        // Paginated read with boundary splitting between 0xE9 and 0x81 must recover line 2 and terminate.
+        let mut offset = 0u64;
+        let mut combined = String::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(
+                pages <= 16,
+                "pagination over healed mid-UTF-8 crash tail must terminate"
+            );
+            let page = store
+                .read_range_bounded("sub_healed_utf8", offset, crash_bytes.len() - 1)
+                .expect("paginated healed read");
+            assert!(
+                page.next_offset_bytes > offset || page.eof,
+                "next_offset_bytes must strictly advance on healed tail"
+            );
+            combined.push_str(&page.content);
+            offset = page.next_offset_bytes;
+            if page.eof {
+                break;
+            }
+        }
+        assert_eq!(offset, healed_len);
+        assert!(combined.contains("healed_after_utf8_crash"));
+        let combined_lines: Vec<&str> = combined.lines().collect();
+        assert_eq!(combined_lines.len(), 2);
+        let parsed_line2: Value =
+            serde_json::from_str(combined_lines[1]).expect("paginated healed line 2 must parse");
+        assert_eq!(parsed_line2["seq"], json!(1));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn r2_p2_2_policy_path_parity_and_verifier_compute_workspace_env_validation() {
+        let forbidden_targets = [
+            "local:///etc/passwd",
+            "local://Users/demo/a.tif",
+            "local://C:/Windows/win.ini",
+            "local://scratch/CON.tif",
+            "Users/demo/a.tif",
+            "scratch/CON.tif",
+            "file:///etc/passwd",
+        ];
+
+        for bad_target in forbidden_targets {
+            assert!(
+                matches!(
+                    SubagentToolPolicy::authorize_tool_call(
+                        SubagentRole::Scout,
+                        0,
+                        8,
+                        "workspace_fs",
+                        &json!({"op": "scan", "path": bad_target}),
+                        None,
+                        false
+                    ),
+                    ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::OperationNotAllowed,
+                        ..
+                    }
+                ),
+                "scout workspace_fs must reject `{bad_target}`"
+            );
+            assert!(
+                matches!(
+                    SubagentToolPolicy::authorize_tool_call(
+                        SubagentRole::Verifier,
+                        0,
+                        6,
+                        "workspace_fs",
+                        &json!({"op": "read_range", "path": bad_target}),
+                        None,
+                        false
+                    ),
+                    ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::OperationNotAllowed,
+                        ..
+                    }
+                ),
+                "verifier workspace_fs must reject `{bad_target}`"
+            );
+            assert!(
+                matches!(
+                    SubagentToolPolicy::authorize_tool_call(
+                        SubagentRole::Verifier,
+                        1,
+                        6,
+                        "geo_compute",
+                        &json!({
+                            "script_rel_path": "scripts/verify_coh.py",
+                            "readonly_verify": true,
+                            "target": "local",
+                            "input_mounts": [bad_target]
+                        }),
+                        None,
+                        false
+                    ),
+                    ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
+                        ..
+                    }
+                ),
+                "verifier geo_compute input_mounts must reject `{bad_target}`"
+            );
+        }
+
+        // Valid workspace_id and env_name are accepted.
+        assert_eq!(
+            SubagentToolPolicy::authorize_tool_call(
+                SubagentRole::Verifier,
+                1,
+                6,
+                "geo_compute",
+                &json!({
+                    "workspace_id": "ws_insar_01",
+                    "env_name": "geo-py-311",
+                    "script_rel_path": "scripts/verify_coh.py",
+                    "readonly_verify": true,
+                    "target": "local",
+                    "input_mounts": ["local://scratch/coherence.tif"]
+                }),
+                None,
+                false
+            ),
+            ToolAuthorizationDecision::Allow
+        );
+
+        let oversized_ws = "w".repeat(129);
+        let oversized_env = "e".repeat(129);
+        let bad_workspace_ids = [
+            "",
+            "   ",
+            "../escape",
+            "a/b",
+            r"a\b",
+            "ws\nid",
+            "ws\x00id",
+            oversized_ws.as_str(),
+        ];
+        for bad_ws in bad_workspace_ids {
+            let payload = json!({
+                "workspace_id": bad_ws,
+                "script_rel_path": "scripts/verify_coh.py",
+                "readonly_verify": true,
+                "target": "local"
+            });
+            assert!(
+                VerifierReadonlyComputeRequest::parse_and_validate(&payload).is_err(),
+                "expected bad workspace_id `{bad_ws:?}` rejected"
+            );
+            assert!(matches!(
+                SubagentToolPolicy::authorize_tool_call(
+                    SubagentRole::Verifier,
+                    1,
+                    6,
+                    "geo_compute",
+                    &payload,
+                    None,
+                    false
+                ),
+                ToolAuthorizationDecision::Deny {
+                    reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
+                    ..
+                }
+            ));
+        }
+
+        let bad_env_names = [
+            "geo\nenv",
+            "geo\r\nenv",
+            "geo\x00env",
+            oversized_env.as_str(),
+        ];
+        for bad_env in bad_env_names {
+            let payload = json!({
+                "env_name": bad_env,
+                "script_rel_path": "scripts/verify_coh.py",
+                "readonly_verify": true,
+                "target": "local"
+            });
+            assert!(
+                VerifierReadonlyComputeRequest::parse_and_validate(&payload).is_err(),
+                "expected bad env_name `{bad_env:?}` rejected"
+            );
+            assert!(matches!(
+                SubagentToolPolicy::authorize_tool_call(
+                    SubagentRole::Verifier,
+                    1,
+                    6,
+                    "geo_compute",
+                    &payload,
+                    None,
+                    false
+                ),
+                ToolAuthorizationDecision::Deny {
+                    reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
+                    ..
+                }
+            ));
+        }
     }
 }
