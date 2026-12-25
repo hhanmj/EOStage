@@ -242,6 +242,7 @@ import {
 } from "@/shell/components/settings/AccountsSettingsTab";
 import {
   reconcilePendingPreparations,
+  runDedicatedDownloadPreparation,
   upsertFailedPendingPreparation,
   type DesktopPendingDownloadPreparation,
   type DownloadTaskItem,
@@ -7496,8 +7497,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           } else {
             const errMsg = String(res?.error || `GEE 高程提取失败`);
+            lastTriggerErrorRef.current = errMsg;
             if (canUpdateActiveView() && isCurrentResultContext()) {
-              lastTriggerErrorRef.current = errMsg;
               setInlineToolResult({ ok: false, message: errMsg });
               setSearchError(errMsg);
             }
@@ -7871,8 +7872,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return true;
             }
             const failMsg = orbitDownloadResultLine((startRes ?? {}) as Record<string, unknown>, targetScenes.length);
+            lastTriggerErrorRef.current = failMsg;
             if (activeOrbitCtx) {
-              lastTriggerErrorRef.current = failMsg;
               setInlineToolResult({ ok: false, message: failMsg });
             }
             finishSearchBusy();
@@ -15867,43 +15868,88 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 void runXyzPreparation();
                 return;
               }
-              setDownloadConfirmationDraft(null);
               if (
                 dedicatedAction === "dem_download" ||
                 dedicatedAction === "orbit_download"
               ) {
-                setDownloadDrawerOpen(true);
-                setDownloadBusy(true);
-                try {
-                  const dedicatedOk = Boolean(await handleTriggerSearch({
-                    forceDownload: true,
-                    overrideOutputDir: cleanOut,
-                    overrideAutoConvertEllipsoid:
-                      typeof frozen?.auto_convert_ellipsoid === "boolean"
-                        ? frozen.auto_convert_ellipsoid
-                        : undefined,
-                    overrideExportSarscape:
-                      typeof frozen?.export_sarscape === "boolean"
-                        ? frozen.export_sarscape
-                        : undefined,
-                    frozenDemSnapshot:
-                      dedicatedAction === "dem_download"
-                        ? ((frozen?.frozen_dem_snapshot ?? undefined) as FrozenDemSnapshot | undefined)
-                        : undefined,
-                    frozenOrbitSnapshot:
-                      dedicatedAction === "orbit_download"
-                        ? ((frozen?.frozen_orbit_snapshot ?? undefined) as FrozenOrbitSnapshot | undefined)
-                        : undefined,
-                  }));
-                  if (dedicatedOk) {
+                const reqSourceGen = sourceSwitchGenerationRef.current;
+                const reqModeGen = modeSwitchGenerationRef.current;
+                const frozenDemSnap =
+                  dedicatedAction === "dem_download"
+                    ? ((frozen?.frozen_dem_snapshot ?? undefined) as FrozenDemSnapshot | undefined)
+                    : undefined;
+                const frozenOrbitSnap =
+                  dedicatedAction === "orbit_download"
+                    ? ((frozen?.frozen_orbit_snapshot ?? undefined) as FrozenOrbitSnapshot | undefined)
+                    : undefined;
+                const dedicatedResourceId =
+                  frozenDemSnap?.resourceId ||
+                  frozenOrbitSnap?.resourceId ||
+                  (typeof frozen?.resource_id === "string" && frozen.resource_id.trim()
+                    ? frozen.resource_id.trim()
+                    : activeResourceIdRef.current);
+                const dedicatedTitle =
+                  typeof frozen?.dataset_label === "string" && frozen.dataset_label.trim()
+                    ? frozen.dataset_label.trim()
+                    : humanPreparationTitle(dedicatedResourceId);
+                const dedicatedCount =
+                  dedicatedAction === "orbit_download"
+                    ? frozenOrbitSnap?.targetScenes.length || targetIds.length || 1
+                    : targetIds.length || 1;
+                const prepPrefix = dedicatedAction === "dem_download" ? "prep-dem" : "prep-orbit";
+                const prepId = `${prepPrefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+                const dedicatedAutoConvert =
+                  typeof frozen?.auto_convert_ellipsoid === "boolean"
+                    ? frozen.auto_convert_ellipsoid
+                    : undefined;
+                const dedicatedExportSarscape =
+                  typeof frozen?.export_sarscape === "boolean"
+                    ? frozen.export_sarscape
+                    : undefined;
+                // Immediately close modal, insert optimistic preparing card, and open Download Drawer before any await.
+                setDownloadConfirmationDraft(null);
+                const prepPromise = runDedicatedDownloadPreparation({
+                  prepId,
+                  title: dedicatedTitle,
+                  count: dedicatedCount,
+                  outputRoot: cleanOut,
+                  resourceId: dedicatedResourceId,
+                  snapshotBaselineTaskIds,
+                  setPendingPreparations: setPendingDownloadPreparations,
+                  setDownloadBusy,
+                  clearLastTriggerError: () => {
+                    lastTriggerErrorRef.current = null;
+                  },
+                  getLastTriggerError: () => lastTriggerErrorRef.current,
+                  fallbackErrorText: translate("mapWorkbench.desktop.actionFailed"),
+                  formatError: formatBridgeErrorValue,
+                  resolveAccountAction: resolveAccountActionFromError,
+                  execute: async () =>
+                    Boolean(await handleTriggerSearch({
+                      forceDownload: true,
+                      overrideOutputDir: cleanOut,
+                      overrideAutoConvertEllipsoid: dedicatedAutoConvert,
+                      overrideExportSarscape: dedicatedExportSarscape,
+                      frozenDemSnapshot: frozenDemSnap,
+                      frozenOrbitSnapshot: frozenOrbitSnap,
+                    })),
+                  isMounted: () => isMountedRef.current,
+                  isStaleContext: () =>
+                    sourceSwitchGenerationRef.current !== reqSourceGen ||
+                    modeSwitchGenerationRef.current !== reqModeGen,
+                  onSuccess: () => {
                     rememberLastDownloadDir(cleanOut);
-                  }
-                  void taskOverviewSource.refreshNow().catch(() => {});
-                } finally {
-                  setDownloadBusy(false);
-                }
+                    void taskOverviewSource.refreshNow().catch(() => {});
+                  },
+                  onErrorNotice: (message) => {
+                    setTaskOutcomeNotice({ tone: "danger", text: message });
+                  },
+                });
+                setDownloadDrawerOpen(true);
+                void prepPromise;
                 return;
               }
+              setDownloadConfirmationDraft(null);
               if (frozen?.asf_full_scene === true) {
                 const targetIdSet = new Set(targetIds);
                 const selectedScenes = (downloadConfirmationDraft?.frozenSelectedScenes ?? []).filter(

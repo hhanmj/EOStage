@@ -612,13 +612,13 @@ export function resolveEffectiveDemSourceDatum(
     return { datum: requested, inferredByFallback: false };
   }
   const lower = (inputPath || "").toLowerCase();
-  if (lower.includes("ellipsoid") || lower.includes("wgs84")) {
+  if (/ellipsoid|wgs84|nisar[-_ ]?dem/.test(lower)) {
     return { datum: "WGS84_ELLIPSOID", inferredByFallback: false };
   }
-  if (/egm96|nasadem|srtm|aw3d30/.test(lower)) {
+  if (/egm96|nasadem|srtm|aw3d30|aster|astgtm|gem[-_ ]?15/.test(lower)) {
     return { datum: "EGM96", inferredByFallback: false };
   }
-  if (/egm2008|cop30|cop90|copernicus|glo[-_ ]?30|glo[-_ ]?90/.test(lower)) {
+  if (/egm2008|cop30|cop90|copernicus|glo[-_ ]?30|glo[-_ ]?90|fabdem/.test(lower)) {
     return { datum: "EGM2008", inferredByFallback: false };
   }
   return { datum: "EGM2008", inferredByFallback: true };

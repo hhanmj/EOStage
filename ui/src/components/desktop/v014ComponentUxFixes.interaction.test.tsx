@@ -11,12 +11,22 @@ import {
   RuntimeToolsSettingsSection,
 } from "./PluginsAndSkillsPage";
 import { RuntimeComponentPromptModal } from "./RuntimeComponentPromptModal";
-import { StatusBadge } from "./DesktopDownloadDrawer";
+import { DesktopDownloadDrawer, StatusBadge } from "./DesktopDownloadDrawer";
 import { isDemTaskConvertingPhase } from "../../shell/api/accountLogic";
 import {
   ManualConditionsPanel,
+  resolveEffectiveDemSourceDatum,
   type ManualConditionsPanelProps,
 } from "./ManualConditionsPanel";
+import {
+  runDedicatedDownloadPreparation,
+  type DesktopPendingDownloadPreparation,
+} from "../../lib/pendingDownloadPreparations";
+import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
+import {
+  pushGeeMapLayer,
+  resetWorkspaceGeeLayers,
+} from "../../lib/geeCloudSuiteClient";
 import type {
   ExtensionRegistryReport,
   RuntimeComponentInstallRequest,
@@ -28,6 +38,7 @@ import type { SourceDescriptor } from "../../shell/api/types";
 test.afterEach(() => {
   cleanup();
   clearRuntimeRegistryReportCacheForTests();
+  resetWorkspaceGeeLayers("manual");
   window.localStorage.removeItem(LOCALE_STORAGE_KEY);
 });
 
@@ -557,4 +568,435 @@ test("Fix 4b: orthometric DEM (COP30) still renders geoid model and checkable WG
   assert.equal(view.queryByTestId("dem-already-wgs84-ellipsoid-info"), null);
   assert.ok(view.queryByTestId("dem-toggle-wgs84-ellipsoid") !== null);
   assert.ok((view.container.textContent || "").includes("EGM2008"));
+});
+
+// ============================================================================
+// Fix 5: Instant Optimistic Preparation Card for DEM & Orbit Downloads
+// ============================================================================
+
+test("Fix 5a: DEM download inserts optimistic preparing card immediately before backend resolves and clears on success", async () => {
+  let resolveExecute: ((ok: boolean) => void) | null = null;
+  let successCalls = 0;
+  let busyHistory: boolean[] = [];
+
+  function Harness() {
+    const [preps, setPreps] = React.useState<DesktopPendingDownloadPreparation[]>([]);
+    const [drawerOpen, setDrawerOpen] = React.useState(false);
+    const startDem = () => {
+      const p = runDedicatedDownloadPreparation({
+        prepId: "prep-dem-test-1",
+        title: "Copernicus DEM 30m",
+        count: 2,
+        outputRoot: "C:\\EOStage\\DEM",
+        resourceId: "dem.cop30.v1",
+        snapshotBaselineTaskIds: () => [],
+        setPendingPreparations: setPreps,
+        setDownloadBusy: (busy) => busyHistory.push(busy),
+        clearLastTriggerError: () => {},
+        getLastTriggerError: () => null,
+        fallbackErrorText: "操作失败",
+        formatError: (e) => String(e),
+        resolveAccountAction: () => ({}),
+        execute: () =>
+          new Promise<boolean>((resolve) => {
+            resolveExecute = resolve;
+          }),
+        isMounted: () => true,
+        isStaleContext: () => false,
+        onSuccess: () => {
+          successCalls += 1;
+        },
+        onErrorNotice: () => {},
+      });
+      setDrawerOpen(true);
+      void p;
+    };
+    return (
+      <I18nProvider>
+        <button type="button" data-testid="trigger-dem-prep" onClick={startDem}>
+          Start DEM
+        </button>
+        <DesktopDownloadDrawer
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          c1Tasks={[]}
+          pendingPreparations={preps}
+          onTaskAction={async () => {}}
+          onOpenTaskOutput={async () => {}}
+        />
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<Harness />);
+  fireEvent.click(view.getByTestId("trigger-dem-prep"));
+
+  // Optimistic preparing card appears immediately before backend promise settles
+  await waitFor(() => {
+    const card = view.container.querySelector('[data-download-preparation-card="prep-dem-test-1"]');
+    assert.ok(card !== null);
+    assert.ok((card.textContent || "").includes("Copernicus DEM 30m"));
+    assert.ok((card.textContent || "").includes("正在创建下载任务"));
+  });
+  assert.equal(busyHistory[0], true);
+
+  // Backend succeeds -> card clears, onSuccess fires, downloadBusy resets
+  resolveExecute?.(true);
+  await waitFor(() => {
+    const card = view.container.querySelector('[data-download-preparation-card="prep-dem-test-1"]');
+    assert.equal(card, null);
+  });
+  assert.equal(successCalls, 1);
+  assert.equal(busyHistory[busyHistory.length - 1], false);
+});
+
+test("Fix 5b: Orbit download transitions to failed preparation card with retry and recovers cleanly on retry", async () => {
+  let attempt = 0;
+  let lastErr: string | null = null;
+  let successCalls = 0;
+  const notices: string[] = [];
+
+  function Harness() {
+    const [preps, setPreps] = React.useState<DesktopPendingDownloadPreparation[]>([]);
+    const [drawerOpen, setDrawerOpen] = React.useState(false);
+    const startOrbit = () => {
+      const p = runDedicatedDownloadPreparation({
+        prepId: "prep-orbit-test-1",
+        title: "Sentinel-1 精密轨道 (POEORB)",
+        count: 3,
+        outputRoot: "C:\\EOStage\\Orbits",
+        resourceId: "orbit.sentinel-1.poeorb.v1",
+        snapshotBaselineTaskIds: () => [],
+        setPendingPreparations: setPreps,
+        setDownloadBusy: () => {},
+        clearLastTriggerError: () => {
+          lastErr = null;
+        },
+        getLastTriggerError: () => lastErr,
+        fallbackErrorText: "操作失败",
+        formatError: (e) => String(e),
+        resolveAccountAction: () => ({}),
+        execute: async () => {
+          attempt += 1;
+          if (attempt === 1) {
+            lastErr = "CDSE 轨道索引超时";
+            return false;
+          }
+          return true;
+        },
+        isMounted: () => true,
+        isStaleContext: () => false,
+        onSuccess: () => {
+          successCalls += 1;
+        },
+        onErrorNotice: (msg) => notices.push(msg),
+      });
+      setDrawerOpen(true);
+      void p;
+    };
+    return (
+      <I18nProvider>
+        <button type="button" data-testid="trigger-orbit-prep" onClick={startOrbit}>
+          Start Orbit
+        </button>
+        <DesktopDownloadDrawer
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          c1Tasks={[]}
+          pendingPreparations={preps}
+          onTaskAction={async () => {}}
+          onOpenTaskOutput={async () => {}}
+        />
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<Harness />);
+  fireEvent.click(view.getByTestId("trigger-orbit-prep"));
+
+  await waitFor(() => {
+    const card = view.container.querySelector('[data-download-preparation-card="prep-orbit-test-1"]');
+    assert.ok(card !== null);
+    assert.ok((card.textContent || "").includes("CDSE 轨道索引超时"));
+    assert.ok(view.queryByTestId("prep-retry-btn") !== null);
+  });
+  assert.deepEqual(notices, ["CDSE 轨道索引超时"]);
+
+  // Click Retry -> succeeds and clears failed card
+  fireEvent.click(view.getByTestId("prep-retry-btn"));
+  await waitFor(() => {
+    const card = view.container.querySelector('[data-download-preparation-card="prep-orbit-test-1"]');
+    assert.equal(card, null);
+  });
+  assert.equal(attempt, 2);
+  assert.equal(successCalls, 1);
+});
+
+test("Fix 5c: stale-context guard clears preparing card without leaking error", async () => {
+  let preps: DesktopPendingDownloadPreparation[] = [];
+  let stale = false;
+  let errorNotices = 0;
+  let resolveExec: ((ok: boolean) => void) | null = null;
+
+  const promise = runDedicatedDownloadPreparation({
+    prepId: "prep-dem-stale-1",
+    title: "COP30",
+    count: 1,
+    outputRoot: "C:\\EOStage\\DEM",
+    resourceId: "dem.cop30.v1",
+    snapshotBaselineTaskIds: () => [],
+    setPendingPreparations: (updater) => {
+      preps = updater(preps);
+    },
+    setDownloadBusy: () => {},
+    clearLastTriggerError: () => {},
+    getLastTriggerError: () => "stale failure",
+    fallbackErrorText: "操作失败",
+    formatError: (e) => String(e),
+    resolveAccountAction: () => ({}),
+    execute: () =>
+      new Promise<boolean>((resolve) => {
+        resolveExec = resolve;
+      }),
+    isMounted: () => true,
+    isStaleContext: () => stale,
+    onSuccess: () => {},
+    onErrorNotice: () => {
+      errorNotices += 1;
+    },
+  });
+
+  assert.equal(preps.length, 1);
+  assert.equal(preps[0].status, "preparing");
+  stale = true;
+  resolveExec?.(false);
+  const result = await promise;
+  assert.equal(result, false);
+  assert.equal(preps.length, 0);
+  assert.equal(errorNotices, 0);
+});
+
+// ============================================================================
+// Fix 6: Local Dragged-In Layers Never Labeled as "GEE 图层"
+// ============================================================================
+
+test("Fix 6a: local KML/GeoTIFF layer shows neutral Map Layers pill and Local File badge across zh-CN/en/ja, never GEE Layers", async () => {
+  pushGeeMapLayer(
+    {
+      id: "local-kml-1",
+      title: "study_area.kml",
+      datasetId: "local_gis",
+      operation: "local_vector",
+      sourceKind: "local_vector",
+      localPath: "C:\\data\\study_area.kml",
+      bbox: [120.0, 30.0, 121.0, 31.0],
+      visMin: 0,
+      visMax: 1,
+      palette: [],
+      unit: "",
+    },
+    false,
+    "manual",
+  );
+
+  const locales: Array<{
+    locale: "zh-CN" | "en" | "ja";
+    expectedPill: string;
+    forbiddenPill: string;
+    expectedBadge: string;
+    expectedCollapseAria: string;
+  }> = [
+    {
+      locale: "zh-CN",
+      expectedPill: "地图图层 (1)",
+      forbiddenPill: "GEE 图层",
+      expectedBadge: "本地文件",
+      expectedCollapseAria: "收起地图图层栈",
+    },
+    {
+      locale: "en",
+      expectedPill: "Map Layers (1)",
+      forbiddenPill: "GEE Layers",
+      expectedBadge: "Local File",
+      expectedCollapseAria: "Collapse map layer stack",
+    },
+    {
+      locale: "ja",
+      expectedPill: "マップレイヤー (1)",
+      forbiddenPill: "GEE レイヤー",
+      expectedBadge: "ローカルファイル",
+      expectedCollapseAria: "マップレイヤースタックを折りたたむ",
+    },
+  ];
+
+  for (const cfg of locales) {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, cfg.locale);
+    const view = render(
+      <I18nProvider>
+        <GeeLayerStackHud workspaceId="manual" />
+      </I18nProvider>,
+    );
+
+    // Expanded panel shows Local File badge and neutral collapse aria-label
+    const badge = view.getByTestId("gee-layer-source-badge-local-kml-1");
+    assert.equal(badge.textContent?.trim(), cfg.expectedBadge);
+    const collapseBtn = view.getByLabelText(cfg.expectedCollapseAria);
+    fireEvent.click(collapseBtn);
+
+    // Collapsed HUD pill must show neutral Map Layers label, NEVER GEE Layers
+    const pill = view.getByTestId("gee-layer-stack-pill");
+    assert.ok((pill.textContent || "").includes(cfg.expectedPill));
+    assert.equal((pill.textContent || "").includes(cfg.forbiddenPill), false);
+    view.unmount();
+  }
+});
+
+test("Fix 6b: mixed local + GEE layer stack uses neutral pill with distinct Local File and GEE Cloud badges, while pure GEE stack preserves GEE label", () => {
+  pushGeeMapLayer(
+    {
+      id: "gee-ndvi-1",
+      title: "Sentinel-2 NDVI",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      sourceKind: "gee",
+      bbox: [120.0, 30.0, 121.0, 31.0],
+      tileUrlTemplate: "https://example.invalid/{z}/{x}/{y}",
+      visMin: -1,
+      visMax: 1,
+      palette: ["#ffffff", "#00ff00"],
+      unit: "NDVI",
+    },
+    false,
+    "manual",
+  );
+
+  // Pure GEE stack
+  const geeOnlyView = render(
+    <I18nProvider>
+      <GeeLayerStackHud workspaceId="manual" />
+    </I18nProvider>,
+  );
+  assert.equal(
+    geeOnlyView.getByTestId("gee-layer-source-badge-gee-ndvi-1").textContent?.trim(),
+    "GEE 云端",
+  );
+  fireEvent.click(geeOnlyView.getByLabelText("收起 GEE 图层栈"));
+  assert.ok((geeOnlyView.getByTestId("gee-layer-stack-pill").textContent || "").includes("GEE 图层 (1)"));
+  geeOnlyView.unmount();
+
+  // Add local GeoTIFF -> mixed stack must switch to neutral Map Layers (2)
+  pushGeeMapLayer(
+    {
+      id: "local-tif-1",
+      title: "dem_clip.tif",
+      datasetId: "local_gis",
+      operation: "local_raster",
+      sourceKind: "local_raster",
+      localPath: "C:\\data\\dem_clip.tif",
+      bbox: [120.0, 30.0, 121.0, 31.0],
+      visMin: 0,
+      visMax: 1000,
+      palette: [],
+      unit: "m",
+    },
+    false,
+    "manual",
+  );
+
+  const mixedView = render(
+    <I18nProvider>
+      <GeeLayerStackHud workspaceId="manual" />
+    </I18nProvider>,
+  );
+  assert.equal(
+    mixedView.getByTestId("gee-layer-source-badge-local-tif-1").textContent?.trim(),
+    "本地文件",
+  );
+  assert.equal(
+    mixedView.getByTestId("gee-layer-source-badge-gee-ndvi-1").textContent?.trim(),
+    "GEE 云端",
+  );
+  fireEvent.click(mixedView.getByLabelText("收起地图图层栈"));
+  const pillText = mixedView.getByTestId("gee-layer-stack-pill").textContent || "";
+  assert.ok(pillText.includes("地图图层 (2)"));
+  assert.equal(pillText.includes("GEE 图层"), false);
+});
+
+// ============================================================================
+// Fix 7: Full DEM Dataset Vertical-Datum Matrix & Local Datum Inference Audit
+// ============================================================================
+
+test("Fix 7a: full 13-dataset DEM vertical-datum matrix has zero contradictory geoid labels or redundant checkboxes", () => {
+  const matrix: Array<{
+    dataset: string;
+    expectedGeoid: "EGM2008" | "EGM96" | null;
+    isNativeEllipsoid: boolean;
+  }> = [
+    { dataset: "COP30", expectedGeoid: "EGM2008", isNativeEllipsoid: false },
+    { dataset: "COP90", expectedGeoid: "EGM2008", isNativeEllipsoid: false },
+    { dataset: "FABDEM", expectedGeoid: "EGM2008", isNativeEllipsoid: false },
+    { dataset: "GEM15_DTM", expectedGeoid: "EGM96", isNativeEllipsoid: false },
+    { dataset: "GEM15_DSM", expectedGeoid: "EGM96", isNativeEllipsoid: false },
+    { dataset: "SRTM_GL1", expectedGeoid: "EGM96", isNativeEllipsoid: false },
+    { dataset: "SRTM_GL3", expectedGeoid: "EGM96", isNativeEllipsoid: false },
+    { dataset: "NASADEM", expectedGeoid: "EGM96", isNativeEllipsoid: false },
+    { dataset: "AW3D30", expectedGeoid: "EGM96", isNativeEllipsoid: false },
+    { dataset: "ASTER_GDEM_V3", expectedGeoid: "EGM96", isNativeEllipsoid: false },
+    { dataset: "NISAR_DEM", expectedGeoid: null, isNativeEllipsoid: true },
+    { dataset: "SRTM_GL1_ELLIPSOIDAL", expectedGeoid: null, isNativeEllipsoid: true },
+    { dataset: "AW3D30_ELLIPSOIDAL", expectedGeoid: null, isNativeEllipsoid: true },
+  ];
+
+  for (const row of matrix) {
+    const view = render(
+      <I18nProvider>
+        <ManualConditionsPanel {...demPanelProps({ demSource: row.dataset })} />
+      </I18nProvider>,
+    );
+    const text = view.container.textContent || "";
+    if (row.isNativeEllipsoid) {
+      assert.ok(view.queryByTestId("dem-geoid-not-needed-badge") !== null, `${row.dataset} should show no-geoid badge`);
+      assert.equal(view.queryByTestId("dem-toggle-wgs84-ellipsoid"), null, `${row.dataset} must omit ellipsoid checkbox`);
+      assert.ok(view.queryByTestId("dem-already-wgs84-ellipsoid-info") !== null, `${row.dataset} should show read-only ellipsoid info`);
+      assert.equal(text.includes("水准面模型：WGS84"), false, `${row.dataset} must never say geoid model WGS84`);
+    } else {
+      assert.equal(view.queryByTestId("dem-geoid-not-needed-badge"), null, `${row.dataset} should show geoid model`);
+      assert.ok(view.queryByTestId("dem-toggle-wgs84-ellipsoid") !== null, `${row.dataset} should show ellipsoid checkbox`);
+      assert.equal(view.queryByTestId("dem-already-wgs84-ellipsoid-info"), null, `${row.dataset} must not show native ellipsoid info`);
+      assert.ok(text.includes(`水准面模型：${row.expectedGeoid}`), `${row.dataset} should display geoid ${row.expectedGeoid}`);
+    }
+    assert.ok(view.queryByTestId("dem-toggle-export-sarscape") !== null, `${row.dataset} should always keep SARscape export`);
+    view.unmount();
+  }
+});
+
+test("Fix 7b: resolveEffectiveDemSourceDatum accurately infers NISAR, ASTER, GEM-15, FABDEM, SRTM, AW3D30, and Copernicus local DEM files", () => {
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/nisar_dem_30m.tif", "auto"), {
+    datum: "WGS84_ELLIPSOID",
+    inferredByFallback: false,
+  });
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/srtm_gl1_ellipsoidal.tif", "auto"), {
+    datum: "WGS84_ELLIPSOID",
+    inferredByFallback: false,
+  });
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/ASTGTMV003_N30E120_dem.tif", "auto"), {
+    datum: "EGM96",
+    inferredByFallback: false,
+  });
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/aster_gdem_v3_N30E120.tif", "auto"), {
+    datum: "EGM96",
+    inferredByFallback: false,
+  });
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/gem15_dtm_clip.tif", "auto"), {
+    datum: "EGM96",
+    inferredByFallback: false,
+  });
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/fabdem_N30E120.tif", "auto"), {
+    datum: "EGM2008",
+    inferredByFallback: false,
+  });
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/cop90_mosaic.tif", "auto"), {
+    datum: "EGM2008",
+    inferredByFallback: false,
+  });
 });
