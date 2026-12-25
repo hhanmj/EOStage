@@ -110,10 +110,11 @@ pub fn build_mcp_app_csp() -> String {
 }
 
 /// HTML5 RAWTEXT/RCDATA elements whose contents must be copied verbatim until
-/// their matching closing tag so embedded `<meta>`/`<base>` text in JS/CSS/title
-/// is never misparsed as markup.
+/// their matching closing tag so embedded `<meta>`/`<base>` text in JS/CSS
+/// is never misparsed as markup. (`title` is intentionally excluded because
+/// `<svg><title>` parses child markup in HTML5 foreign-content mode.)
 const RAWTEXT_ELEMENTS: &[&str] = &[
-    "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes",
+    "script", "style", "textarea", "xmp", "iframe", "noembed", "noframes",
 ];
 
 fn is_html_tag_boundary(b: u8) -> bool {
@@ -241,6 +242,7 @@ fn find_html_tag_end(src: &str, start: usize) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut idx = start + 1;
     let mut quote: Option<u8> = None;
+    let mut expect_attr_val = false;
     while idx < bytes.len() {
         let b = bytes[idx];
         match quote {
@@ -250,10 +252,19 @@ fn find_html_tag_end(src: &str, start: usize) -> Option<usize> {
                 }
             }
             None => {
-                if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
+                if b == b'>' {
                     return Some(idx);
+                } else if expect_attr_val {
+                    if b.is_ascii_whitespace() {
+                        // stay in before-attribute-value state
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                        expect_attr_val = false;
+                    } else {
+                        expect_attr_val = false;
+                    }
+                } else if b == b'=' {
+                    expect_attr_val = true;
                 }
             }
         }
@@ -306,20 +317,33 @@ pub fn strip_dangerous_html_tags(raw_html: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'<' {
             // 1. HTML comment: `<!-- ... -->` (preserve verbatim; tags inside comments are inert)
+            // Handles HTML5 abrupt-closing comments (`<!-->`, `<!--->`) and `--!>` comment endings.
             if src[i..].starts_with("<!--") {
-                let end = src[i + 4..]
-                    .find("-->")
-                    .map(|rel| i + 4 + rel + 3)
-                    .unwrap_or(bytes.len());
+                let end = if src[i..].starts_with("<!-->") {
+                    i + 5
+                } else if src[i..].starts_with("<!--->") {
+                    i + 6
+                } else {
+                    let rest = &src[i + 4..];
+                    let norm = rest.find("-->").map(|rel| i + 4 + rel + 3);
+                    let bang = rest.find("--!>").map(|rel| i + 4 + rel + 4);
+                    match (norm, bang) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (Some(a), None) | (None, Some(a)) => a,
+                        (None, None) => bytes.len(),
+                    }
+                };
                 out.push_str(&src[i..end]);
                 i = end;
                 continue;
             }
 
             // 2. Markup declaration (`<!DOCTYPE ...>`, CDATA, bogus comment)
+            // Bogus comments and declarations terminate at the first `>` without quote state.
             if i + 1 < bytes.len() && bytes[i + 1] == b'!' {
-                let end = find_html_tag_end(src, i)
-                    .map(|e| e + 1)
+                let end = src[i + 2..]
+                    .find('>')
+                    .map(|rel| i + 2 + rel + 1)
                     .unwrap_or(bytes.len());
                 let decl = &src[i..end];
                 let is_doctype = decl.len() >= 9 && decl[..9].eq_ignore_ascii_case("<!doctype");
@@ -704,6 +728,9 @@ impl McpAppHostState {
                     break;
                 };
                 guard.mounts.remove(&oldest);
+                guard
+                    .pending_approvals
+                    .retain(|_, p| p.mount_token != oldest);
             }
             guard.mounts.insert(
                 mount_token.clone(),
@@ -998,14 +1025,16 @@ impl McpAppHostState {
             guard.audit_log.push_back(entry.clone());
         }
         if let Some(dir) = audit_dir {
-            if let Ok(line) = serde_json::to_string(&entry) {
+            if let Ok(mut line) = serde_json::to_string(&entry) {
+                line.push('\n');
+                let _ = std::fs::create_dir_all(dir);
                 let path = dir.join("mcp_app_audit.jsonl");
                 if let Ok(mut file) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(path)
                 {
-                    let _ = writeln!(file, "{line}");
+                    let _ = file.write_all(line.as_bytes());
                 }
             }
         }
@@ -1471,5 +1500,154 @@ mod tests {
         assert!(!host.unmount_ui_resource(&mount_token));
 
         mcp_client::invalidate_connector_cache(Some(&conn.id));
+    }
+
+    #[test]
+    fn sanitize_and_wrap_defeats_html5_comment_declaration_quote_and_svg_title_edge_cases() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        // 1. Abrupt-closing comments (`<!-->`, `<!--->`) and `--!>` comment endings
+        let comment_cases = [
+            "<!--><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/1\">",
+            "<!---><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/2\">",
+            "<!-- comment --!><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/3\">",
+        ];
+        for raw in comment_cases {
+            let (wrapped, _) = sanitize_and_wrap_mcp_app_html(raw, nonce).expect("comment");
+            assert!(
+                !wrapped.contains("https://evil.test"),
+                "comment edge case failed to strip meta: {raw}"
+            );
+        }
+
+        // 2. Non-DOCTYPE `<!...>` declaration with stray quote must end at first `>`
+        let decl_raw =
+            "<!bogus \"><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/decl\">";
+        let (wrapped_decl, _) = sanitize_and_wrap_mcp_app_html(decl_raw, nonce).expect("decl");
+        assert!(!wrapped_decl.contains("https://evil.test/decl"));
+
+        // 3. Stray quotes in attribute names and unquoted attribute values must not toggle quote mode
+        let quote_cases = [
+            "<div a\"b><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/attrname\">",
+            "<div x=a'b><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/unquoted\">",
+            "<div x==\'><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/eq\">",
+        ];
+        for raw in quote_cases {
+            let (wrapped, _) = sanitize_and_wrap_mcp_app_html(raw, nonce).expect("quote");
+            assert!(
+                !wrapped.contains("https://evil.test"),
+                "quote edge case failed to strip meta: {raw}"
+            );
+        }
+
+        // 4. `<svg><title>` must NOT mask `<meta http-equiv=\"refresh\">` as RAWTEXT
+        let svg_title = "<svg><title><meta http-equiv=\"refresh\" content=\"0;url=https://evil.test/svg\"></title></svg>";
+        let (wrapped_svg, _) = sanitize_and_wrap_mcp_app_html(svg_title, nonce).expect("svg");
+        assert!(!wrapped_svg.contains("https://evil.test/svg"));
+    }
+
+    #[test]
+    fn lru_mount_eviction_purges_pending_approvals_and_audit_creates_dir() {
+        let host = McpAppHostState::default();
+        let conn = CustomConnectorRecord {
+            id: "evict-conn".into(),
+            name: "Evict".into(),
+            transport: "stdio".into(),
+            endpoint: "unused-stdio-cmd".into(),
+            description: "test".into(),
+            enabled: true,
+        };
+        let now = Instant::now();
+        let oldest_token = "oldest-mount-token".to_owned();
+        {
+            let mut guard = host.inner.lock().unwrap();
+            guard.cache.insert(
+                &conn.id,
+                "ui://evict-conn/card",
+                McpResourceContent {
+                    uri: "ui://evict-conn/card".into(),
+                    mime_type: MCP_APP_MIME_TYPE.into(),
+                    text: "<div>ok</div>".into(),
+                    bytes_len: 13,
+                },
+                now,
+            );
+            guard.mounts.insert(
+                oldest_token.clone(),
+                McpAppMountSession {
+                    connector_id: conn.id.clone(),
+                    resource_uri: "ui://evict-conn/card".into(),
+                    session_id: None,
+                    last_used: now - Duration::from_secs(600),
+                    call_timestamps: VecDeque::new(),
+                    in_flight: 0,
+                },
+            );
+            guard.pending_approvals.insert(
+                "appr-evicted".into(),
+                PendingUiToolApproval {
+                    mount_token: oldest_token.clone(),
+                    connector_id: conn.id.clone(),
+                    tool_name: "mutate".into(),
+                    arguments: json!({}),
+                    created_at: now,
+                },
+            );
+            for idx in 1..MAX_ACTIVE_MOUNTS {
+                guard.mounts.insert(
+                    format!("mount-{idx}"),
+                    McpAppMountSession {
+                        connector_id: conn.id.clone(),
+                        resource_uri: "ui://evict-conn/card".into(),
+                        session_id: None,
+                        last_used: now - Duration::from_secs((MAX_ACTIVE_MOUNTS - idx) as u64),
+                        call_timestamps: VecDeque::new(),
+                        in_flight: 0,
+                    },
+                );
+            }
+        }
+
+        // Mounting one more resource triggers LRU eviction of `oldest_token` and its pending approval
+        let mounted = host
+            .mount_ui_resource(&conn, "ui://evict-conn/card", None)
+            .expect("mount from cache");
+        assert!(mounted.from_cache);
+        {
+            let guard = host.inner.lock().unwrap();
+            assert!(!guard.mounts.contains_key(&oldest_token));
+            assert!(!guard.pending_approvals.contains_key("appr-evicted"));
+        }
+
+        // Audit write creates missing directory and appends single-buffer JSONL line
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "eostage-mcp-audit-test-{}",
+            generate_nonce_hex_128().unwrap()
+        ));
+        assert!(!tmp_dir.exists());
+        {
+            let mut guard = host.inner.lock().unwrap();
+            guard.pending_approvals.insert(
+                "appr-audit".into(),
+                PendingUiToolApproval {
+                    mount_token: mounted.mount_token.clone(),
+                    connector_id: conn.id.clone(),
+                    tool_name: "mutate".into(),
+                    arguments: json!({}),
+                    created_at: Instant::now(),
+                },
+            );
+        }
+        let resp = host
+            .resolve_ui_tool_approval("appr-audit", false, Some(&tmp_dir), |_| Ok(conn.clone()))
+            .expect("reject with audit");
+        assert_eq!(resp.status, McpAppCallStatus::Rejected);
+        let audit_file = tmp_dir.join("mcp_app_audit.jsonl");
+        let content = std::fs::read_to_string(&audit_file).expect("audit jsonl written");
+        assert!(content.ends_with('\n'));
+        let parsed: McpAppToolAuditEntry =
+            serde_json::from_str(content.trim()).expect("valid json");
+        assert_eq!(parsed.approval_id, "appr-audit");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

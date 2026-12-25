@@ -12,6 +12,7 @@ export const MCP_APP_MIN_HEIGHT_PX = 80;
 export const MCP_APP_MAX_HEIGHT_PX = 720;
 export const MCP_APP_DEFAULT_HEIGHT_PX = 160;
 export const MCP_APP_PROTOCOL_VERSION = "2025-03-26";
+export const MCP_APP_MAX_SEND_MESSAGE_CHARS = 4000;
 
 export type McpUiDisplayMode = "inline" | "aux_pane";
 
@@ -376,6 +377,14 @@ export function createMcpAppHostMessageHandler(
         const text = typeof params.text === "string" ? params.text.trim() : "";
         if (!text) {
           sendError(msg.id ?? null, -32602, "Empty message text");
+          return true;
+        }
+        if (text.length > MCP_APP_MAX_SEND_MESSAGE_CHARS) {
+          sendError(
+            msg.id ?? null,
+            -32602,
+            `Message text exceeds ${MCP_APP_MAX_SEND_MESSAGE_CHARS} character limit`,
+          );
           return true;
         }
         callbacks.onSendMessage?.(text);

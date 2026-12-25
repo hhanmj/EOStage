@@ -218,7 +218,10 @@ import { AgentExportedFileResults } from "./ExportedFileCard";
 import { ArtifactFilesPanel } from "./artifacts/ArtifactFilesPanel";
 import { McpAppFrame } from "./mcp/McpAppFrame";
 import { McpAuxPaneHost } from "./mcp/McpAuxPaneHost";
-import { extractMcpUiCardsFromToolRounds } from "@/lib/mcpAppBridge";
+import {
+  MCP_APP_MAX_SEND_MESSAGE_CHARS,
+  extractMcpUiCardsFromToolRounds,
+} from "@/lib/mcpAppBridge";
 import { AgentStatusBadge } from "./agent/agentStatusPresentation";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
@@ -6643,14 +6646,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
   classifiedItemsRef.current = classifiedItems;
   const handleEditResendTurnRef = useRef(handleEditResendTurn);
   handleEditResendTurnRef.current = handleEditResendTurn;
-  const handleSendTextRef = useRef(handleSendText);
-  handleSendTextRef.current = handleSendText;
-
-  const handleMcpAppSendMessage = useCallback((text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    void handleSendTextRef.current(trimmed);
-  }, []);
+  const handleMcpAppSendMessage = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const clamped = trimmed.slice(0, MCP_APP_MAX_SEND_MESSAGE_CHARS);
+      setInputText((prev) =>
+        (prev.trim().length > 0 ? `${prev}\n${clamped}` : clamped).slice(
+          0,
+          MCP_APP_MAX_SEND_MESSAGE_CHARS,
+        ),
+      );
+      setComposerFocusNonce((n) => n + 1);
+    },
+    [setInputText],
+  );
 
   // Auto-route MCP App cards with displayMode === "aux_pane" into the right aux pane once per session.
   const autoOpenedAuxCardsRef = useRef<Set<string>>(new Set());

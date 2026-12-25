@@ -60,7 +60,7 @@ test("McpAppFrame enforces strict iframe sandbox without allow-same-origin and c
   const mount = makeMount();
   const unmountedTokens: string[] = [];
   const view = render(
-    <I18nProvider initialLocale="en">
+    <I18nProvider>
       <McpAppFrame
         connectorId={mount.connector_id}
         resourceUri={mount.resource_uri}
@@ -160,7 +160,7 @@ test("McpAppFrame queues concurrent mutating ui/call-tool approvals FIFO without
   let seq = 0;
 
   const view = render(
-    <I18nProvider initialLocale="zh-CN">
+    <I18nProvider>
       <McpAppFrame
         connectorId={mount.connector_id}
         resourceUri={mount.resource_uri}
@@ -255,7 +255,6 @@ test("classifyStreamEvents preserves ui_card end-to-end into extractMcpUiCardsFr
   const items = classifyStreamEvents([
     {
       seq: 1,
-      ts: "2026-12-25T00:00:00Z",
       kind: "tool_round",
       payload: {
         run_id: "run-1",
@@ -302,7 +301,7 @@ test("McpAuxPaneHost keeps inactive aux tabs hidden-mounted and shows active tab
   ];
 
   const view = render(
-    <I18nProvider initialLocale="en">
+    <I18nProvider>
       <McpAuxPaneHost
         tabs={tabs}
         activeTabId={tabs[1].id}
@@ -316,4 +315,137 @@ test("McpAuxPaneHost keeps inactive aux tabs hidden-mounted and shows active tab
   const panelB = view.getByTestId(`mcp-aux-pane-panel-${tabs[1].id}`);
   assert.ok(panelA.className.includes("hidden"));
   assert.ok(panelB.className.includes("flex"));
+});
+
+test("McpAppFrame synchronously resets click-settlement guard across appr-1 -> appr-2 transition", async () => {
+  const mount = makeMount();
+  const approvedCalls: Array<{ id: string; approved: boolean }> = [];
+  let seq = 0;
+
+  const view = render(
+    <I18nProvider>
+      <McpAppFrame
+        connectorId={mount.connector_id}
+        resourceUri={mount.resource_uri}
+        title="Settlement Guard"
+        preloadedMount={mount}
+        approvalSettlementMs={80}
+        onCallToolOverride={async (_mountToken, cid, toolName): Promise<McpAppCallToolResponse> => {
+          seq += 1;
+          return {
+            status: "approval_required",
+            connector_id: cid,
+            tool_name: toolName,
+            approval_id: `appr-${seq}`,
+            reason: "TOOL_REQUIRES_CONFIRM",
+          };
+        }}
+        onApproveToolOverride={async (approvalId, approved): Promise<McpAppCallToolResponse> => {
+          approvedCalls.push({ id: approvalId, approved });
+          return {
+            status: "executed",
+            connector_id: mount.connector_id,
+            tool_name: "mutate",
+            result: { ok: true },
+          };
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  const iframe = view.getByTestId("mcp-app-iframe") as HTMLIFrameElement;
+  const { fakeWin } = attachFakeIframeWindow(iframe);
+
+  dispatchIframeMessage(fakeWin, {
+    jsonrpc: "2.0",
+    id: 30,
+    method: "ui/call-tool",
+    nonce: SAMPLE_NONCE,
+    params: { name: "mutate_a", arguments: {} },
+  });
+  dispatchIframeMessage(fakeWin, {
+    jsonrpc: "2.0",
+    id: 31,
+    method: "ui/call-tool",
+    nonce: SAMPLE_NONCE,
+    params: { name: "mutate_b", arguments: {} },
+  });
+
+  await waitFor(() => {
+    const banner = view.getByTestId("mcp-app-approval-banner");
+    assert.equal(banner.getAttribute("data-approval-id"), "appr-1");
+  });
+
+  // Immediately disabled before settlement window elapses
+  const allowBtn = view.getByTestId("mcp-app-approval-allow") as HTMLButtonElement;
+  assert.equal(allowBtn.disabled, true);
+
+  // Wait for appr-1 to settle, then approve it
+  await waitFor(() => {
+    assert.equal((view.getByTestId("mcp-app-approval-allow") as HTMLButtonElement).disabled, false);
+  });
+  fireEvent.click(view.getByTestId("mcp-app-approval-allow"));
+
+  // As soon as appr-2 becomes active, Allow MUST be disabled synchronously on that render
+  await waitFor(() => {
+    const banner = view.getByTestId("mcp-app-approval-banner");
+    assert.equal(banner.getAttribute("data-approval-id"), "appr-2");
+    assert.equal((view.getByTestId("mcp-app-approval-allow") as HTMLButtonElement).disabled, true);
+  });
+  // Clicking while disabled must NOT invoke appr-2
+  fireEvent.click(view.getByTestId("mcp-app-approval-allow"));
+  assert.deepEqual(approvedCalls, [{ id: "appr-1", approved: true }]);
+});
+
+test("McpAppFrame ui/send-message stages text into composer draft and never auto-submits agent.send", async () => {
+  const mount = makeMount();
+  let agentSendCalls = 0;
+
+  function ComposerHarness() {
+    const [draft, setDraft] = React.useState("");
+    const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+    return (
+      <I18nProvider>
+        <McpAppFrame
+          connectorId={mount.connector_id}
+          resourceUri={mount.resource_uri}
+          title="Draft Staging"
+          preloadedMount={mount}
+          onSendMessage={(text) => {
+            setDraft((prev) => (prev.trim().length > 0 ? `${prev}\n${text}` : text));
+            textareaRef.current?.focus();
+          }}
+        />
+        <textarea ref={textareaRef} data-testid="composer-draft" value={draft} readOnly />
+        <button
+          type="button"
+          data-testid="composer-send"
+          onClick={() => {
+            agentSendCalls += 1;
+          }}
+        >
+          Send
+        </button>
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<ComposerHarness />);
+  const iframe = view.getByTestId("mcp-app-iframe") as HTMLIFrameElement;
+  const { fakeWin, posted } = attachFakeIframeWindow(iframe);
+
+  dispatchIframeMessage(fakeWin, {
+    jsonrpc: "2.0",
+    id: 40,
+    method: "ui/send-message",
+    nonce: SAMPLE_NONCE,
+    params: { text: "Inspect coherence anomaly around AOI-2" },
+  });
+
+  await waitFor(() => {
+    const textarea = view.getByTestId("composer-draft") as HTMLTextAreaElement;
+    assert.equal(textarea.value, "Inspect coherence anomaly around AOI-2");
+  });
+  assert.equal(agentSendCalls, 0);
+  assert.equal(posted.length, 1);
 });

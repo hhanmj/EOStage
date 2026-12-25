@@ -6791,10 +6791,15 @@ pub async fn application_plugin_set_enabled(
         let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
             ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
         })?;
-        crate::application::set_plugin_enabled_at(&app_data, &rt_plugins, &plugin_id, enabled)
-            .map_err(|err| {
-                ShellError::application_service_with_context("V3_PLUGIN_TOGGLE_FAILED", err)
-            })
+        let resp =
+            crate::application::set_plugin_enabled_at(&app_data, &rt_plugins, &plugin_id, enabled)
+                .map_err(|err| {
+                    ShellError::application_service_with_context("V3_PLUGIN_TOGGLE_FAILED", err)
+                })?;
+        crate::mcp_client::invalidate_connector_cache(None);
+        app.state::<crate::mcp_apps::McpAppHostState>()
+            .invalidate_cache(None);
+        Ok(resp)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -6813,9 +6818,15 @@ pub async fn application_plugin_uninstall(
         let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
             ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
         })?;
-        crate::application::uninstall_plugin_package_at(&app_data, &rt_plugins, &plugin_id).map_err(
-            |err| ShellError::application_service_with_context("V3_PLUGIN_UNINSTALL_FAILED", err),
-        )
+        let resp =
+            crate::application::uninstall_plugin_package_at(&app_data, &rt_plugins, &plugin_id)
+                .map_err(|err| {
+                    ShellError::application_service_with_context("V3_PLUGIN_UNINSTALL_FAILED", err)
+                })?;
+        crate::mcp_client::invalidate_connector_cache(None);
+        app.state::<crate::mcp_apps::McpAppHostState>()
+            .invalidate_cache(None);
+        Ok(resp)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?

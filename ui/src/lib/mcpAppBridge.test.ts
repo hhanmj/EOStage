@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   MCP_APP_DEFAULT_HEIGHT_PX,
   MCP_APP_MAX_HEIGHT_PX,
+  MCP_APP_MAX_SEND_MESSAGE_CHARS,
   MCP_APP_MIN_HEIGHT_PX,
   clampMcpAppHeight,
   createMcpAppHostMessageHandler,
@@ -202,5 +203,53 @@ describe("mcpAppBridge", () => {
     assert.equal(cards[0].connectorId, "eo-sar");
     assert.equal(cards[0].resourceUri, "ui://eo-sar/coherence-chart");
     assert.equal(cards[0].displayMode, "aux_pane");
+  });
+
+  it("rejects oversized ui/send-message payloads (> 4000 chars) with -32602", async () => {
+    const fakeIframeWindow = { tag: "iframe" } as unknown as MessageEventSource;
+    const validNonce = "abcdef0123456789abcdef0123456789";
+    const posted: unknown[] = [];
+    const stagedMessages: string[] = [];
+
+    const handler = createMcpAppHostMessageHandler(() => fakeIframeWindow, {
+      connectorId: "eo-analytics",
+      resourceUri: "ui://eo-analytics/chart",
+      nonce: validNonce,
+      locale: "en",
+      getThemeTokens: () => ({
+        theme: "dark",
+        colorScheme: "dark",
+        variables: {},
+      }),
+      postToIframe: (payload) => posted.push(payload),
+      onSendMessage: (text) => stagedMessages.push(text),
+    });
+
+    await handler({
+      source: fakeIframeWindow,
+      data: {
+        jsonrpc: "2.0",
+        id: 21,
+        method: "ui/send-message",
+        params: { text: "x".repeat(MCP_APP_MAX_SEND_MESSAGE_CHARS + 1) },
+        nonce: validNonce,
+      },
+    });
+    assert.equal(stagedMessages.length, 0);
+    const errReply = posted[0] as { id: number; error: { code: number; message: string } };
+    assert.equal(errReply.id, 21);
+    assert.equal(errReply.error.code, -32602);
+
+    await handler({
+      source: fakeIframeWindow,
+      data: {
+        jsonrpc: "2.0",
+        id: 22,
+        method: "ui/send-message",
+        params: { text: "Draft follow-up question" },
+        nonce: validNonce,
+      },
+    });
+    assert.deepEqual(stagedMessages, ["Draft follow-up question"]);
   });
 });

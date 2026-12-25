@@ -110,9 +110,13 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
   const [heightPx, setHeightPx] = useState<number>(MCP_APP_DEFAULT_HEIGHT_PX);
   const [approvalQueue, setApprovalQueue] = useState<PendingApprovalPrompt[]>([]);
   const [approvalBusy, setApprovalBusy] = useState<boolean>(false);
-  const [approvalSettled, setApprovalSettled] = useState<boolean>(false);
+  const [settledApprovalId, setSettledApprovalId] = useState<string | null>(null);
 
   const currentApproval = approvalQueue[0] ?? null;
+  const currentApprovalId = currentApproval?.approvalId ?? null;
+  const isApprovalSettled =
+    currentApprovalId !== null &&
+    (approvalSettlementMs <= 0 || settledApprovalId === currentApprovalId);
 
   useEffect(() => {
     approvalQueueRef.current = approvalQueue;
@@ -120,20 +124,16 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
 
   // Click-settlement guard whenever the active approval prompt changes (prevents clickjacking)
   useEffect(() => {
-    if (!currentApproval) {
-      setApprovalSettled(false);
+    if (!currentApprovalId || approvalSettlementMs <= 0) {
+      setSettledApprovalId(null);
       return;
     }
-    if (approvalSettlementMs <= 0) {
-      setApprovalSettled(true);
-      return;
-    }
-    setApprovalSettled(false);
+    setSettledApprovalId(null);
     const timer = setTimeout(() => {
-      setApprovalSettled(true);
+      setSettledApprovalId(currentApprovalId);
     }, approvalSettlementMs);
     return () => clearTimeout(timer);
-  }, [currentApproval?.approvalId, approvalSettlementMs]);
+  }, [currentApprovalId, approvalSettlementMs]);
 
   const unmountRustSession = useCallback(
     (token: string | null) => {
@@ -325,7 +325,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
 
   const resolvePendingApproval = useCallback(
     async (approved: boolean) => {
-      if (!currentApproval || approvalBusy || !approvalSettled) return;
+      if (!currentApproval || approvalBusy || !isApprovalSettled) return;
       const current = currentApproval;
       setApprovalBusy(true);
       try {
@@ -352,7 +352,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
         setApprovalBusy(false);
       }
     },
-    [approvalBusy, approvalSettled, currentApproval, onApproveToolOverride],
+    [approvalBusy, currentApproval, isApprovalSettled, onApproveToolOverride],
   );
 
   // Strict event.source + 128-bit nonce bidirectional JSON-RPC 2.0 listener
@@ -547,7 +547,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
             <button
               type="button"
               data-testid="mcp-app-approval-deny"
-              disabled={approvalBusy || !approvalSettled}
+              disabled={approvalBusy || !isApprovalSettled}
               onClick={() => void resolvePendingApproval(false)}
               className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50"
             >
@@ -557,7 +557,7 @@ export const McpAppFrame: React.FC<McpAppFrameProps> = ({
             <button
               type="button"
               data-testid="mcp-app-approval-allow"
-              disabled={approvalBusy || !approvalSettled}
+              disabled={approvalBusy || !isApprovalSettled}
               onClick={() => void resolvePendingApproval(true)}
               className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-accent px-3 py-1 text-xs font-semibold text-sp-accent-ink hover:opacity-90 cursor-pointer disabled:opacity-50"
             >
