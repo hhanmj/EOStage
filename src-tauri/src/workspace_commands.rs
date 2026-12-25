@@ -848,6 +848,60 @@ fn list_mounts_sorted(
     Ok(views)
 }
 
+/// Validates `.eostage`, `.eostage/workspace.toml`, and every `[[mounts]]`
+/// entry in the on-disk manifest BEFORE allowing `sync_workspace_manifest_from_disk`
+/// to write anything into SQLite v47.
+pub fn validate_and_sync_workspace_manifest_from_disk(
+    store: &mut TaskStore,
+    data_root: Option<&Path>,
+    workspace_id: &str,
+    updated_at: &str,
+) -> Result<bool, ShellError> {
+    let ws = store
+        .get_workspace(workspace_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?
+        .ok_or_else(|| {
+            ws_err(
+                "WORKSPACE_NOT_FOUND",
+                format!("workspace '{workspace_id}' not found"),
+            )
+        })?;
+    let Some(root_dir) = ws.root_dir.as_deref() else {
+        return Ok(false);
+    };
+    let root_path = Path::new(root_dir);
+    let dot_dir = root_path.join(".eostage");
+    if let Ok(meta) = fs::symlink_metadata(&dot_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(ws_err(
+                "WORKSPACE_SYMLINK_REJECTED",
+                ".eostage directory must not be a symlink",
+            ));
+        }
+    }
+    let manifest_file = root_path.join(WORKSPACE_MANIFEST_REL_PATH);
+    if let Ok(meta) = fs::symlink_metadata(&manifest_file) {
+        if meta.file_type().is_symlink() {
+            return Err(ws_err(
+                "WORKSPACE_SYMLINK_REJECTED",
+                ".eostage/workspace.toml must not be a symlink",
+            ));
+        }
+    }
+    if let Some((manifest, _)) = read_workspace_manifest(root_path)
+        .map_err(|err| ws_err("WORKSPACE_MANIFEST_INVALID", err.to_string()))?
+    {
+        for m in &manifest.mounts {
+            let _ = validate_mount_alias_input(&m.alias, m.access)?;
+            let require_local = m.uri.to_ascii_lowercase().starts_with("file://");
+            let _ = normalize_and_validate_mount_uri_with_root(&m.uri, require_local, data_root)?;
+        }
+    }
+    store
+        .sync_workspace_manifest_from_disk(workspace_id, updated_at)
+        .map_err(|err| ws_err("WORKSPACE_MANIFEST_INVALID", err.to_string()))
+}
+
 fn build_detail_view(
     store: &mut TaskStore,
     data_root: Option<&Path>,
@@ -855,7 +909,12 @@ fn build_detail_view(
     run_sync: bool,
 ) -> Result<WorkspaceDetailView, ShellError> {
     if run_sync {
-        let _ = store.sync_workspace_manifest_from_disk(workspace_id, &now_iso());
+        let _ = validate_and_sync_workspace_manifest_from_disk(
+            store,
+            data_root,
+            workspace_id,
+            &now_iso(),
+        )?;
     }
     let ws = store
         .get_workspace(workspace_id)
@@ -1594,10 +1653,17 @@ pub async fn workspace_v2_mount_upsert(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
-        state
+        let ws_id = payload.workspace_id.clone();
+        let view = state
             .application()
             .with_store(|store| upsert_mount_core_with_root(store, data_root.as_deref(), payload))
-            .map_err(agent_error)?
+            .map_err(agent_error)??;
+        if let Ok(host) = state.host() {
+            if host.active_workspace_id().as_deref() == Some(ws_id.as_str()) {
+                host.bump_envelope_epoch();
+            }
+        }
+        Ok::<_, ShellError>(view)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -1613,10 +1679,18 @@ pub async fn workspace_v2_mount_remove(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
-        state
+        let removed = state
             .application()
             .with_store(|store| remove_mount_core(store, &workspace_id, &alias_or_mount_id))
-            .map_err(agent_error)?
+            .map_err(agent_error)??;
+        if removed {
+            if let Ok(host) = state.host() {
+                if host.active_workspace_id().as_deref() == Some(workspace_id.as_str()) {
+                    host.bump_envelope_epoch();
+                }
+            }
+        }
+        Ok::<_, ShellError>(removed)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -1634,7 +1708,7 @@ pub async fn workspace_v2_spatial_save(
         let state = app.state::<AgentHostState>();
         let now = now_iso();
         let ctx = build_spatial_context_from_payload(&workspace_id, &spatial, &now)?;
-        state
+        let saved = state
             .application()
             .with_store(|store| {
                 let saved = store
@@ -1650,7 +1724,13 @@ pub async fn workspace_v2_spatial_save(
                 }
                 Ok::<_, ShellError>(saved)
             })
-            .map_err(agent_error)?
+            .map_err(agent_error)??;
+        if let Ok(host) = state.host() {
+            if host.active_workspace_id().as_deref() == Some(workspace_id.as_str()) {
+                host.bump_envelope_epoch();
+            }
+        }
+        Ok::<_, ShellError>(saved)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -1677,15 +1757,24 @@ pub async fn workspace_v2_sync_manifest(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
-        state
+        let detail = state
             .application()
             .with_store(|store| {
-                let _ = store
-                    .sync_workspace_manifest_from_disk(&workspace_id, &now_iso())
-                    .map_err(|err| ws_err("WORKSPACE_MANIFEST_INVALID", err.to_string()))?;
+                let _ = validate_and_sync_workspace_manifest_from_disk(
+                    store,
+                    data_root.as_deref(),
+                    &workspace_id,
+                    &now_iso(),
+                )?;
                 build_detail_view(store, data_root.as_deref(), &workspace_id, false)
             })
-            .map_err(agent_error)?
+            .map_err(agent_error)??;
+        if let Ok(host) = state.host() {
+            if host.active_workspace_id().as_deref() == Some(workspace_id.as_str()) {
+                host.bump_envelope_epoch();
+            }
+        }
+        Ok::<_, ShellError>(detail)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -2234,6 +2323,133 @@ note = "Imported from disk"
         // Custom [paths].scripts_dir from disk must be preserved!
         let disk_after = fs::read_to_string(ws_root.join(WORKSPACE_MANIFEST_REL_PATH)).unwrap();
         assert!(disk_after.contains("custom_scripts"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_creation_disk_sync_rejects_symlinks_and_data_root_mounts() {
+        let tmp = temp_dir("sync-sec");
+        let store_dir = tmp.join("store");
+        let ws_root = tmp.join("proj");
+        let external_secret = tmp.join("external_secret");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&ws_root).unwrap();
+        fs::create_dir_all(&external_secret).unwrap();
+
+        let mut store = open_temp_store(&store_dir);
+        let created = create_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceCreatePayload {
+                name: "Sync Guard WS".into(),
+                root_dir: ws_root.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let ws_id = created.workspace.workspace_id;
+
+        // 1. Modifying workspace.toml post-creation to mount EOStage's own data_root MUST fail closed.
+        let store_uri = path_to_file_uri(&store_dir);
+        let evil_vault_toml = format!(
+            r#"schema_version = 1
+
+[workspace]
+id = "{ws_id}"
+name = "Sync Guard WS"
+default_target = "local"
+
+[paths]
+scripts_dir = "scripts"
+scratch_dir = "scratch"
+outputs_dir = "scratch/outputs"
+lineage_log = ".eostage/lineage.jsonl"
+
+[[mounts]]
+alias = "vault"
+uri = "{store_uri}"
+access = "read_only_mount"
+"#
+        );
+        fs::write(ws_root.join(WORKSPACE_MANIFEST_REL_PATH), &evil_vault_toml).unwrap();
+        assert_eq!(
+            validate_and_sync_workspace_manifest_from_disk(
+                &mut store,
+                Some(&store_dir),
+                &ws_id,
+                &now_iso(),
+            )
+            .unwrap_err()
+            .code,
+            "WORKSPACE_SENSITIVE_DIR_REJECTED"
+        );
+        assert_eq!(
+            build_detail_view(&mut store, Some(&store_dir), &ws_id, true)
+                .unwrap_err()
+                .code,
+            "WORKSPACE_SENSITIVE_DIR_REJECTED"
+        );
+        // Ensure no vault mount leaked into SQLite.
+        assert!(!store
+            .list_workspace_mounts(&ws_id)
+            .unwrap()
+            .iter()
+            .any(|m| m.alias == "vault"));
+
+        // 2. Symlinked mount target & symlinked `.eostage` directory MUST fail closed.
+        #[cfg(unix)]
+        {
+            let sym_mount = tmp.join("sym_mount");
+            std::os::unix::fs::symlink(&external_secret, &sym_mount).unwrap();
+            let sym_uri = path_to_file_uri(&sym_mount);
+            let evil_sym_toml = format!(
+                r#"schema_version = 1
+
+[workspace]
+id = "{ws_id}"
+name = "Sync Guard WS"
+default_target = "local"
+
+[paths]
+scripts_dir = "scripts"
+scratch_dir = "scratch"
+outputs_dir = "scratch/outputs"
+lineage_log = ".eostage/lineage.jsonl"
+
+[[mounts]]
+alias = "sym_ext"
+uri = "{sym_uri}"
+access = "read_only_mount"
+"#
+            );
+            fs::write(ws_root.join(WORKSPACE_MANIFEST_REL_PATH), &evil_sym_toml).unwrap();
+            assert_eq!(
+                build_detail_view(&mut store, Some(&store_dir), &ws_id, true)
+                    .unwrap_err()
+                    .code,
+                "WORKSPACE_SYMLINK_REJECTED"
+            );
+
+            // Symlinked `.eostage` directory itself.
+            let _ = fs::remove_dir_all(ws_root.join(".eostage"));
+            std::os::unix::fs::symlink(&external_secret, ws_root.join(".eostage")).unwrap();
+            assert_eq!(
+                validate_and_sync_workspace_manifest_from_disk(
+                    &mut store,
+                    Some(&store_dir),
+                    &ws_id,
+                    &now_iso(),
+                )
+                .unwrap_err()
+                .code,
+                "WORKSPACE_SYMLINK_REJECTED"
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

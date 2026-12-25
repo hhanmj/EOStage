@@ -325,6 +325,120 @@ fn read_lineage_all(
     Ok((entries, chain_verified, chain_error))
 }
 
+/// Resolved provenance metadata derived from verified `LineageEntry` first,
+/// falling back to `run_manifest.json` (supporting both flat `compute_local.rs`
+/// keys `script_rel_path`/`script_sha256` and nested `script.{rel_path,sha256}`).
+struct ResolvedReproMetadata {
+    run_id: String,
+    script_rel_path: Option<String>,
+    script_sha256: Option<String>,
+    lineage_entry_id: String,
+    env_name: String,
+    python_version: String,
+    args: Vec<String>,
+}
+
+fn resolve_repro_metadata(
+    manifest: &Value,
+    lineage_entry: Option<&LineageEntry>,
+) -> ResolvedReproMetadata {
+    let run_id = lineage_entry
+        .map(|e| e.run_id.clone())
+        .or_else(|| {
+            manifest
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let script_rel_path = lineage_entry
+        .map(|e| e.script.rel_path.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            manifest
+                .get("script_rel_path")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            manifest
+                .get("script")
+                .and_then(|s| s.get("rel_path"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let script_sha256 = lineage_entry
+        .map(|e| e.script.sha256.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            manifest
+                .get("script_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            manifest
+                .get("script")
+                .and_then(|s| s.get("sha256"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let lineage_entry_id = lineage_entry
+        .map(|e| e.lineage_entry_id.clone())
+        .or_else(|| {
+            manifest
+                .get("lineage_entry_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let env_name = lineage_entry
+        .map(|e| e.env_fingerprint.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            manifest
+                .get("env_fingerprint")
+                .and_then(|e| e.get("name").or_else(|| e.get("env_name")))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "python3".to_owned());
+    let python_version = lineage_entry
+        .map(|e| e.env_fingerprint.python_version.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            manifest
+                .get("env_fingerprint")
+                .and_then(|e| e.get("python_version"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "3.x".to_owned());
+    let args = if let Some(entry) = lineage_entry {
+        entry.args.clone()
+    } else {
+        manifest
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    ResolvedReproMetadata {
+        run_id,
+        script_rel_path,
+        script_sha256,
+        lineage_entry_id,
+        env_name,
+        python_version,
+        args,
+    }
+}
+
 /// Generates a standalone, zero-EOStage-dependency Python 3 reproduction script
 /// from a `run_manifest.json` value and optional verified script source bytes.
 ///
@@ -335,56 +449,28 @@ pub fn build_standalone_python_repro_script(
     manifest: &Value,
     script_source: Option<&str>,
 ) -> String {
-    let run_id = sanitize_comment_value(
-        manifest
-            .get("run_id")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown"),
-    );
-    let script_rel_raw = manifest
-        .get("script")
-        .and_then(|s| s.get("rel_path"))
-        .and_then(Value::as_str)
+    build_standalone_python_repro_script_with_lineage(manifest, None, script_source)
+}
+
+/// Variant of [`build_standalone_python_repro_script`] that prefers verified
+/// `LineageEntry` fields (`script`, `args`, `env_fingerprint`) over the manifest.
+pub fn build_standalone_python_repro_script_with_lineage(
+    manifest: &Value,
+    lineage_entry: Option<&LineageEntry>,
+    script_source: Option<&str>,
+) -> String {
+    let meta = resolve_repro_metadata(manifest, lineage_entry);
+    let run_id = sanitize_comment_value(&meta.run_id);
+    let script_rel_raw = meta
+        .script_rel_path
+        .as_deref()
         .unwrap_or("scripts/analysis.py");
     let script_rel_comment = sanitize_comment_value(script_rel_raw);
-    let script_sha = sanitize_comment_value(
-        manifest
-            .get("script")
-            .and_then(|s| s.get("sha256"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown"),
-    );
-    let lineage_id = sanitize_comment_value(
-        manifest
-            .get("lineage_entry_id")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown"),
-    );
-    let env_name = sanitize_comment_value(
-        manifest
-            .get("env_fingerprint")
-            .and_then(|e| e.get("name").or_else(|| e.get("env_name")))
-            .and_then(Value::as_str)
-            .unwrap_or("python3"),
-    );
-    let py_version = sanitize_comment_value(
-        manifest
-            .get("env_fingerprint")
-            .and_then(|e| e.get("python_version"))
-            .and_then(Value::as_str)
-            .unwrap_or("3.x"),
-    );
-    let args: Vec<String> = manifest
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_owned());
+    let script_sha = sanitize_comment_value(meta.script_sha256.as_deref().unwrap_or("unknown"));
+    let lineage_id = sanitize_comment_value(&meta.lineage_entry_id);
+    let env_name = sanitize_comment_value(&meta.env_name);
+    let py_version = sanitize_comment_value(&meta.python_version);
+    let args_json = serde_json::to_string(&meta.args).unwrap_or_else(|_| "[]".to_owned());
     let args_b64 = base64::engine::general_purpose::STANDARD.encode(args_json.as_bytes());
     let rel_b64 = base64::engine::general_purpose::STANDARD.encode(script_rel_raw.as_bytes());
 
@@ -467,7 +553,8 @@ pub fn read_run_manifest_core(
         .map_err(|err| compute_err("COMPUTE_MANIFEST_INVALID", format!("invalid JSON: {err}")))?;
     let (entries, chain_verified, _) = read_lineage_all(workspace_root)?;
     let lineage_entry = entries.into_iter().find(|e| e.run_id == r_id);
-    let repro_script = build_standalone_python_repro_script(&manifest, None);
+    let repro_script =
+        build_standalone_python_repro_script_with_lineage(&manifest, lineage_entry.as_ref(), None);
     Ok(RunManifestView {
         workspace_id: ws_id,
         run_id: r_id,
@@ -592,31 +679,23 @@ pub fn export_repro_script_core(
     run_id: &str,
 ) -> Result<ReproScriptExportView, ShellError> {
     let view = read_run_manifest_core(workspace_id, workspace_root, scratch_root, run_id)?;
-    if view.lineage_entry.is_some() && !view.chain_verified {
+    // Fail closed whenever lineage chain verification failed, even if the
+    // target run's entry was deleted or corrupted out of lineage.jsonl.
+    if !view.chain_verified {
         return Err(compute_err(
             "COMPUTE_LINEAGE_CORRUPT",
-            "cannot export repro script from an unverified lineage chain",
+            "cannot export repro script from an unverified or corrupted lineage chain",
         ));
     }
-    let script_rel = view
-        .manifest
-        .get("script")
-        .and_then(|s| s.get("rel_path"))
-        .and_then(Value::as_str)
+    let meta = resolve_repro_metadata(&view.manifest, view.lineage_entry.as_ref());
+    let expected_sha256 = meta
+        .script_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let expected_sha256 = view
-        .lineage_entry
-        .as_ref()
-        .map(|entry| entry.script.sha256.clone())
-        .or_else(|| {
-            view.manifest
-                .get("script")
-                .and_then(|s| s.get("sha256"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let embedded = if let Some(rel) = script_rel.as_deref() {
-        let parts = validate_rel_path_segments(rel, "script.rel_path")?;
+    let embedded = if let Some(rel) = meta.script_rel_path.as_deref() {
+        let parts = validate_rel_path_segments(rel, "script_rel_path")?;
         if parts.len() >= 2 && matches!(parts[0].as_str(), "scripts" | "scratch") {
             match open_confined_regular_file(
                 workspace_root,
@@ -625,18 +704,20 @@ pub fn export_repro_script_core(
                 "script artifact",
             ) {
                 Ok(bytes) => {
+                    let Some(expected) = expected_sha256.as_deref() else {
+                        return Err(compute_err(
+                            "COMPUTE_SCRIPT_SHA_MISSING",
+                            "cannot embed script source without an authoritative script SHA-256",
+                        ));
+                    };
                     let actual_sha = insar_agent::geo_compute::sha256_hex(&bytes);
-                    if let Some(expected) = expected_sha256.as_deref() {
-                        if !expected.trim().is_empty()
-                            && !actual_sha.eq_ignore_ascii_case(expected.trim())
-                        {
-                            return Err(compute_err(
-                                "COMPUTE_SCRIPT_SHA_MISMATCH",
-                                format!(
-                                    "script SHA-256 mismatch (expected {expected}, actual {actual_sha})"
-                                ),
-                            ));
-                        }
+                    if !actual_sha.eq_ignore_ascii_case(expected) {
+                        return Err(compute_err(
+                            "COMPUTE_SCRIPT_SHA_MISMATCH",
+                            format!(
+                                "script SHA-256 mismatch (expected {expected}, actual {actual_sha})"
+                            ),
+                        ));
                     }
                     String::from_utf8(bytes).ok()
                 }
@@ -649,7 +730,11 @@ pub fn export_repro_script_core(
     } else {
         None
     };
-    let python_script = build_standalone_python_repro_script(&view.manifest, embedded.as_deref());
+    let python_script = build_standalone_python_repro_script_with_lineage(
+        &view.manifest,
+        view.lineage_entry.as_ref(),
+        embedded.as_deref(),
+    );
     Ok(ReproScriptExportView {
         workspace_id: view.workspace_id,
         run_id: view.run_id.clone(),
@@ -982,6 +1067,94 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&sym_root);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_repro_script_supports_flat_compute_local_manifest_and_fails_closed_on_corrupt_lineage(
+    ) {
+        let root = temp_ws("flat-manifest");
+        let scratch = root.join("scratch");
+        let script_src = "import sys\nprint('args:', sys.argv[1:])\n";
+        let script_sha = insar_agent::geo_compute::sha256_hex(script_src.as_bytes());
+        let script_path = root.join("scripts/flat_demo.py");
+        fs::write(&script_path, script_src).unwrap();
+
+        // Exact flat schema written by `compute_local::execute_geo_compute_request`
+        // (no nested `script`, no `args`, no `env_fingerprint`).
+        let flat_manifest = json!({
+            "schema_version": 1,
+            "run_id": "run-flat-1",
+            "lineage_entry_id": "lin-flat-1",
+            "workspace_id": "ws-flat",
+            "script_rel_path": "scripts/flat_demo.py",
+            "script_sha256": script_sha,
+            "sandbox_enforcement": "strict",
+            "exit_code": 0,
+            "truncated": false,
+            "complete": true,
+            "duration_ms": 120
+        });
+        fs::create_dir_all(scratch.join(".runs/run-flat-1")).unwrap();
+        fs::write(
+            scratch.join(".runs/run-flat-1/run_manifest.json"),
+            serde_json::to_vec_pretty(&flat_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let lineage_path = root.join(".eostage/lineage.jsonl");
+        let entry = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin-flat-1".into(),
+            run_id: "run-flat-1".into(),
+            workspace_id: "ws-flat".into(),
+            session_id: Some("sess-flat".into()),
+            timestamp_utc: "2026-12-25T00:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/flat_demo.py".into(),
+                sha256: script_sha.clone(),
+            },
+            args: vec!["--tile".into(), "48Q".into()],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".into(),
+                name: "insar-py312".into(),
+                python_version: "3.12".into(),
+                key_packages: Default::default(),
+            },
+            exit_code: 0,
+            duration_ms: 120,
+            outputs: vec![],
+            prev_entry_sha256: String::new(),
+        };
+        append_lineage_entry(&lineage_path, entry).unwrap();
+
+        // Real flat manifest + LineageEntry embeds verified source, preserves args & env.
+        let repro = export_repro_script_core("ws-flat", &root, &scratch, "run-flat-1").unwrap();
+        assert!(repro.embedded_source);
+        assert_eq!(repro.script_sha256.as_deref(), Some(script_sha.as_str()));
+        assert!(repro
+            .python_script
+            .contains("# Environment: insar-py312 (Python 3.12)"));
+        let expected_args_b64 =
+            base64::engine::general_purpose::STANDARD.encode(br#"["--tile","48Q"]"#);
+        assert!(repro.python_script.contains(&expected_args_b64));
+        assert!(repro.python_script.contains("EMBEDDED_SOURCE_B64"));
+
+        // Tampered script file is rejected before embedding.
+        fs::write(&script_path, "print('evil')\n").unwrap();
+        let mismatch =
+            export_repro_script_core("ws-flat", &root, &scratch, "run-flat-1").unwrap_err();
+        assert_eq!(mismatch.code, "COMPUTE_SCRIPT_SHA_MISMATCH");
+
+        // Restore script, then corrupt lineage.jsonl removing target run_id -> MUST fail closed!
+        fs::write(&script_path, script_src).unwrap();
+        fs::write(&lineage_path, "{not-valid-json}\n").unwrap();
+        let corrupt =
+            export_repro_script_core("ws-flat", &root, &scratch, "run-flat-1").unwrap_err();
+        assert_eq!(corrupt.code, "COMPUTE_LINEAGE_CORRUPT");
 
         let _ = fs::remove_dir_all(&root);
     }

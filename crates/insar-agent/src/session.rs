@@ -671,6 +671,8 @@ struct RunState<S> {
     worker_done: Arc<(Mutex<usize>, Condvar)>,
     run_dir: PathBuf,
     steer_queue: Arc<crate::steer::SteerQueue>,
+    /// Envelope epoch rendered onto `checkpoint.messages[0]` for this run.
+    envelope_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1316,6 +1318,8 @@ pub struct AgentHost<S, M> {
     envelope_epoch: AtomicU64,
     /// Per-session token-budget hysteresis compaction controllers.
     compaction_guards: Mutex<HashMap<String, crate::compaction::ContextCompactionGuard>>,
+    /// Sessions whose history has already been loaded warm in this process.
+    warm_sessions: Mutex<std::collections::HashSet<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -10518,6 +10522,7 @@ where
             active_workspace_id: Mutex::new(hydrated_active_ws),
             envelope_epoch: AtomicU64::new(0),
             compaction_guards: Mutex::new(HashMap::new()),
+            warm_sessions: Mutex::new(std::collections::HashSet::new()),
         });
         Ok(host)
     }
@@ -12510,6 +12515,12 @@ where
         self.envelope_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Signals active and parked runs that workspace mounts, spatial context,
+    /// or pinned constraints changed and the next step must refresh its envelope.
+    pub fn bump_envelope_epoch(&self) {
+        self.envelope_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn active_workspace_id(&self) -> Option<String> {
         lock(&self.active_workspace_id).clone()
     }
@@ -13887,10 +13898,12 @@ where
         }
     }
 
-    fn load_earlier_messages(
+    fn load_earlier_messages_with_envelope(
         &self,
         session_id: &str,
         run_ids: &[String],
+        base_system_prompt: &str,
+        envelope: Option<&crate::compaction::PinnedContextEnvelope>,
     ) -> (Vec<Message>, usize, BTreeSet<String>) {
         if run_ids.is_empty() {
             return (Vec::new(), 0, BTreeSet::new());
@@ -13954,12 +13967,18 @@ where
             0
         };
 
+        let is_cold_session = lock(&self.warm_sessions).insert(session_id.to_owned());
         let decision = {
             let mut guards = lock(&self.compaction_guards);
             let guard = guards
                 .entry(session_id.to_owned())
                 .or_insert_with(|| crate::compaction::ContextCompactionGuard::new(128_000));
-            guard.evaluate("", None, &summary_messages, &uncompacted_turns)
+            guard.evaluate(
+                base_system_prompt,
+                envelope,
+                &summary_messages,
+                &uncompacted_turns,
+            )
         };
         let should_compact_by_chars = total_chars > history::APPEND_HISTORY_COMPACT_TRIGGER_CHARS;
 
@@ -13968,9 +13987,10 @@ where
             crate::compaction::CompactionDecision::NoAction { .. }
         ) && !should_compact_by_chars
         {
-            // Enforce 25% cold-replay cap on uncompacted historical turns when
-            // session was not yet compacted.
-            if compacted_prefix_len == 0 && !uncompacted_turns.is_empty() {
+            // Apply the 25% cold-replay cap ONLY on genuine cold-start session
+            // hydration — never on warm live `send()` turns (which would drop
+            // history without a summary and break KV prompt-cache stability).
+            if is_cold_session && compacted_prefix_len == 0 && uncompacted_turns.len() > 1 {
                 let replayed = {
                     let guards = lock(&self.compaction_guards);
                     guards
@@ -14006,6 +14026,12 @@ where
             return (out, history_turns_count, compacted_toolsets);
         }
 
+        let clip_budget_tokens = match decision {
+            crate::compaction::CompactionDecision::ClipOversizedInPlace {
+                budget_tokens, ..
+            } => Some(budget_tokens),
+            _ => None,
+        };
         let mut kept_start = match decision {
             crate::compaction::CompactionDecision::Compact { keep_start, .. }
                 if !should_compact_by_chars =>
@@ -14046,10 +14072,17 @@ where
 
         if kept_start == 0 {
             // Single uncompacted turn (or empty tail) alone exceeds trigger: trim it in place
-            // rather than emitting a bogus 0-turn compaction summary.
-            let budget = history::APPEND_HISTORY_COMPACT_TRIGGER_CHARS
+            // honoring `ClipOversizedInPlace::budget_tokens` rather than hardcoding 96k chars.
+            let char_fallback_budget = history::APPEND_HISTORY_COMPACT_TRIGGER_CHARS
                 .saturating_sub(summary_chars)
                 .max(16_000);
+            let budget = match clip_budget_tokens {
+                Some(tokens) => ((tokens as f64) * 3.2)
+                    .floor()
+                    .max(512.0)
+                    .min(char_fallback_budget as f64) as usize,
+                None => char_fallback_budget,
+            };
             for msgs in &mut uncompacted_turns {
                 if !msgs.is_empty() {
                     let _ = crate::compaction::clip_oversized_turn_70_30(msgs, budget);
@@ -14063,7 +14096,11 @@ where
             return (out, history_turns_count, compacted_toolsets);
         }
 
-        let before_tokens = crate::compaction::estimate_turn_tokens(&summary_messages)
+        let before_tokens = crate::compaction::estimate_text_tokens(base_system_prompt)
+            + envelope
+                .map(|e| crate::compaction::estimate_text_tokens(&e.render_block()))
+                .unwrap_or(0)
+            + crate::compaction::estimate_turn_tokens(&summary_messages)
             + uncompacted_turns
                 .iter()
                 .map(|t| crate::compaction::estimate_turn_tokens(t))
@@ -14073,7 +14110,7 @@ where
             before_tokens,
             before_tokens,
             kept_start,
-            None,
+            envelope,
             None,
         );
         let _ = self.append_event(
@@ -14136,13 +14173,17 @@ where
         for msgs in tail_turns {
             out.extend(msgs);
         }
-        let after_tokens = crate::compaction::estimate_turn_tokens(&out);
+        let after_tokens = crate::compaction::estimate_text_tokens(base_system_prompt)
+            + envelope
+                .map(|e| crate::compaction::estimate_text_tokens(&e.render_block()))
+                .unwrap_or(0)
+            + crate::compaction::estimate_turn_tokens(&out);
         let done_event = crate::compaction::ContextCompactionGuard::build_status_event(
             crate::compaction::CompactionPhase::Completed,
             before_tokens,
             after_tokens,
             kept_start,
-            None,
+            envelope,
             None,
         );
         let _ = self.append_event(
@@ -14309,8 +14350,19 @@ where
             None => (None, outbound_text),
         };
         // Earlier turns of this session, read before this message is added.
-        let (earlier, history_turns_count, compacted_toolsets) =
-            self.load_earlier_messages(&session_id, &summary.run_ids);
+        let pre_sys_prompt = match self.service.application_extension_system_prompt() {
+            Some(ext) if !ext.trim().is_empty() => format!("{SYSTEM_PROMPT}\n{ext}"),
+            _ => SYSTEM_PROMPT.to_owned(),
+        };
+        let pre_toolsets = self.load_session_toolsets(&session_id).unwrap_or_default();
+        let pre_envelope = self.build_pinned_envelope_for_session(summary, &pre_toolsets);
+        let (earlier, history_turns_count, compacted_toolsets) = self
+            .load_earlier_messages_with_envelope(
+                &session_id,
+                &summary.run_ids,
+                &pre_sys_prompt,
+                pre_envelope.as_ref(),
+            );
         let resumed_from = if is_resume_prompt(text) {
             self.load_resume_checkpoint(&session_id)
                 .filter(|cp| !cp.answer_delivered)
@@ -14432,7 +14484,7 @@ where
             }
             *guard = Some(run_writer);
         }
-        let prepared = (|| -> Result<(Checkpoint, usize, Option<Message>), HostError> {
+        let prepared = (|| -> Result<(Checkpoint, usize, Option<Message>, u64), HostError> {
             // The trace keeps sizes, not user prose that may embed local paths;
             // a directory taken from the message is named by its salted hash.
             let mut request = json!({
@@ -14730,6 +14782,7 @@ where
                     _ => SYSTEM_PROMPT.to_owned(),
                 }
             };
+            let rendered_envelope_epoch = self.envelope_epoch.load(Ordering::Acquire);
             let sys_prompt = if let Some(envelope) =
                 self.build_pinned_envelope_for_session(summary, &active_toolsets)
             {
@@ -14786,31 +14839,33 @@ where
                 Checkpoint::new(messages),
                 turn_start_msg_index,
                 initial_user_msg,
+                rendered_envelope_epoch,
             ))
         })();
-        let (checkpoint, turn_start_msg_index, initial_user_msg) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                // The run row exists: seal it rather than leave it running
-                // (or remove the orphaned row cleanly if truncated mid-prepare).
-                if truncated.load(Ordering::Acquire) {
-                    let _ = self
-                        .service
-                        .with_store(|store| store.delete_agent_run(run_id));
-                } else {
-                    let mut guard = lock(&shared_writer);
-                    if !force_sealed.load(Ordering::Acquire) {
-                        if let Some(writer) = guard.take() {
-                            force_sealed.store(true, Ordering::Release);
-                            let _ = self.service.with_store(|store| {
-                                writer.finish(store, run_id, "failed", &now_run(), 0)
-                            });
+        let (checkpoint, turn_start_msg_index, initial_user_msg, rendered_envelope_epoch) =
+            match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    // The run row exists: seal it rather than leave it running
+                    // (or remove the orphaned row cleanly if truncated mid-prepare).
+                    if truncated.load(Ordering::Acquire) {
+                        let _ = self
+                            .service
+                            .with_store(|store| store.delete_agent_run(run_id));
+                    } else {
+                        let mut guard = lock(&shared_writer);
+                        if !force_sealed.load(Ordering::Acquire) {
+                            if let Some(writer) = guard.take() {
+                                force_sealed.store(true, Ordering::Release);
+                                let _ = self.service.with_store(|store| {
+                                    writer.finish(store, run_id, "failed", &now_run(), 0)
+                                });
+                            }
                         }
                     }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let admin_verification = self.load_session_verified_admin_codes(&session_id);
         let web_tainted = self.load_session_web_taint(&session_id);
         let workspace_generation = self.session_workspace_generation(&session_id);
@@ -14852,6 +14907,7 @@ where
             worker_done,
             run_dir,
             steer_queue,
+            envelope_epoch: rendered_envelope_epoch,
         })
     }
 
@@ -14986,6 +15042,7 @@ where
             worker_done,
             run_dir,
             steer_queue,
+            envelope_epoch,
         } = state;
         let _drive_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
         let current_step = Arc::new(AtomicU64::new(checkpoint.steps as u64));
@@ -15193,10 +15250,11 @@ where
         let env_host = Arc::clone(self);
         let env_session_id = session_id.clone();
         let env_toolsets = Arc::clone(&active_toolsets);
-        let last_envelope_epoch = AtomicU64::new(self.envelope_epoch.load(Ordering::Acquire));
+        let last_envelope_epoch = Arc::new(AtomicU64::new(envelope_epoch));
+        let refresh_epoch = Arc::clone(&last_envelope_epoch);
         let on_refresh_envelope = move |sys_msg: &mut Message| {
             let current_epoch = env_host.envelope_epoch.load(Ordering::Acquire);
-            if current_epoch == last_envelope_epoch.swap(current_epoch, Ordering::AcqRel) {
+            if current_epoch == refresh_epoch.swap(current_epoch, Ordering::AcqRel) {
                 return;
             }
             let Ok(summary) = env_host.load_session(&env_session_id) else {
@@ -15514,6 +15572,7 @@ where
             worker_done: Arc::clone(&worker_done),
             run_dir: run_dir.clone(),
             steer_queue: Arc::clone(&steer_queue),
+            envelope_epoch: last_envelope_epoch.load(Ordering::Acquire),
         };
         match outcome {
             Ok(result) => {

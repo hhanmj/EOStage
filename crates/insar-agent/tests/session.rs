@@ -19905,3 +19905,248 @@ fn p1e1_cold_start_hydrates_active_workspace_id_from_disk() {
         Some(ws_id.as_str())
     );
 }
+
+#[test]
+fn p1e1_parked_run_refreshes_pinned_envelope_when_constraints_change_while_parked() {
+    let f = fixture("p1e1-parked-refresh", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "geo_compute".into(),
+        description: "controlled local python compute".into(),
+        parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+    }];
+    {
+        let mut turns = f.replay.turns.lock().unwrap();
+        turns.push_back(tool_turn(
+            "gc-park-env",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "geo_compute",
+                    "input": {
+                        "workspace_id": "ws-default",
+                        "script_rel_path": "scripts/demo.py"
+                    }
+                }]
+            }),
+        ));
+        turns.push_back(text_turn(json!({
+            "text": "Resumed with refreshed pinned envelope.",
+            "claims": []
+        })));
+    }
+
+    f.host
+        .send(&f.session, "Start parked plan", SendContext::default())
+        .unwrap();
+    let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+
+    // Update pinned constraints WHILE the run is parked on the confirmation card.
+    f.host
+        .pinned_constraints_upsert(
+            &f.session,
+            insar_agent::history::PinnedConstraint {
+                id: "pin-parked".into(),
+                text: "PARKED_MUTATION_MUST_APPEAR_ON_RESUME".into(),
+                scope: "session".into(),
+                created_at: "2026-12-25T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+    let snapshot = card.get("snapshot").cloned().unwrap_or_else(|| json!({}));
+    f.host.plan_approve(&plan_id, snapshot, None).unwrap();
+    events_of(&f, "conclusion", 1);
+
+    let seen = f.replay.seen.lock().unwrap();
+    assert!(
+        seen.len() >= 2,
+        "expected initial and resumed model calls, got {}",
+        seen.len()
+    );
+    let resumed_sys = seen[1]
+        .iter()
+        .find(|m| m.role == "system")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    assert!(
+        resumed_sys.contains("PARKED_MUTATION_MUST_APPEAR_ON_RESUME"),
+        "resumed parked run must refresh PinnedContextEnvelope in system prompt"
+    );
+}
+
+#[test]
+fn p1e1_warm_turns_between_25_and_85_preserve_history_and_compaction_reports_envelope() {
+    let f = fixture("p1e1-warm-compact", vec![]);
+    let ws_id = "ws-env-compact".to_owned();
+    let ws_root = f.root.join("ws_env_compact");
+    let ws_scratch = ws_root.join("scratch");
+    std::fs::create_dir_all(&ws_scratch).unwrap();
+    {
+        let mut store = f.fake.store.lock().unwrap();
+        store
+            .create_workspace(&insar_agent::CreateWorkspaceRequest {
+                workspace_id: ws_id.clone(),
+                name: "Envelope Compaction WS".into(),
+                slug: "envelope-compaction-ws".into(),
+                root_dir: Some(ws_root.to_string_lossy().into_owned()),
+                scratch_root: ws_scratch.to_string_lossy().into_owned(),
+                default_target_id: None,
+                timestamp: "2026-12-25T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .save_workspace_spatial_context(&insar_agent::WorkspaceSpatialContext {
+                workspace_id: ws_id.clone(),
+                aoi_name: "Kahramanmaras".into(),
+                aoi_bbox_json: Some(json!([36.2, 36.8, 37.9, 38.2]).to_string()),
+                aoi_geometry_json: None,
+                time_range_json: None,
+                active_basemap: "arcgisSatellite".into(),
+                viewport_json: None,
+                extra_context_json: json!({"preferred_crs": "EPSG:32637"}).to_string(),
+                updated_at: "2026-12-25T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .upsert_workspace_mount(&insar_agent::UpsertDataMountRequest {
+                mount_id: "mnt-env-1".into(),
+                workspace_id: ws_id.clone(),
+                alias: "s1_archive".into(),
+                uri: "s3://eo-archive/turkey".into(),
+                access_mode: insar_agent::DataMountAccessMode::ReadOnlyMount,
+                media_hint: Some("SAR".into()),
+                note: String::new(),
+                timestamp: "2026-12-25T00:00:00Z".into(),
+            })
+            .unwrap();
+    }
+    f.host.set_active_workspace_id(Some(ws_id));
+    f.host
+        .pinned_constraints_upsert(
+            &f.session,
+            insar_agent::history::PinnedConstraint {
+                id: "pin-crs".into(),
+                text: "Use EPSG:32637".into(),
+                scope: "session".into(),
+                created_at: "2026-12-25T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+    // Small window = 4,000 tokens (25% cold cap = 1,000 tokens, 85% soft trigger = 3,400 tokens).
+    f.host.set_session_context_window(&f.session, 4_000);
+
+    // Turn 1 (warms session with a unique marker).
+    let marker = "EARLY_WARM_HISTORY_MARKER_991";
+    f.replay.turns.lock().unwrap().push_back(text_turn(json!({
+        "text": format!("Reply 1: {}", "x".repeat(2_000)),
+        "claims": []
+    })));
+    f.host
+        .send(&f.session, marker, SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    // Turn 2: total history sits >25% (~1,000) and well below 85% (3,400) on a WARM session.
+    // Warm turn MUST preserve Turn 1 verbatim (no cold-replay drop without summary!).
+    f.replay.turns.lock().unwrap().push_back(text_turn(json!({
+        "text": format!("Reply 2: {}", "y".repeat(2_000)),
+        "claims": []
+    })));
+    f.host
+        .send(&f.session, "Second warm question", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+    {
+        let seen = f.replay.seen.lock().unwrap();
+        assert!(
+            seen[1].iter().any(|m| m.content.contains(marker)),
+            "warm turn between 25% and 85% dropped Turn 1 history!"
+        );
+    }
+
+    // Turn 3 + Turn 4: push past 85% soft trigger so compaction emits `compaction_status`
+    // with accurate non-zero preserved AOI, constraints, and mounts!
+    for i in 3..=6 {
+        f.replay.turns.lock().unwrap().push_back(text_turn(json!({
+            "text": format!("Reply {i}: {}", "z".repeat(3_000)),
+            "claims": []
+        })));
+        f.host
+            .send(
+                &f.session,
+                &format!("Push turn {i}: {}", "q".repeat(1_000)),
+                SendContext::default(),
+            )
+            .unwrap();
+        events_of(&f, "conclusion", i);
+    }
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let status_event = page
+        .events
+        .iter()
+        .find(|e| e.kind == "compaction_status")
+        .expect("expected compaction_status event after crossing 0.85 soft trigger");
+    assert_eq!(status_event.payload["preserved_aoi"], json!(true));
+    assert!(
+        status_event.payload["preserved_constraints_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        status_event.payload["preserved_mounts_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[test]
+fn p1e1_clip_oversized_in_place_honors_budget_tokens() {
+    let f = fixture("p1e1-clip-budget", vec![]);
+    // Small 2,048-token window -> soft trigger 1,740 tokens, much smaller than 96k chars!
+    f.host.set_session_context_window(&f.session, 2_048);
+
+    // Single turn with 20,000 ASCII chars (~5,263 tokens > 1,740 soft trigger, < 96k chars).
+    let giant = format!("HEAD-TOKEN-CLIP-{}-TAIL-TOKEN-CLIP", "a".repeat(20_000));
+    f.replay.turns.lock().unwrap().push_back(text_turn(json!({
+        "text": giant,
+        "claims": []
+    })));
+    f.host
+        .send(
+            &f.session,
+            "First giant single turn",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    // Next turn has keep_start == 0 (single uncompacted turn exceeds small window budget).
+    // ClipOversizedInPlace MUST clip it down well below 20,000 chars rather than keeping 96k!
+    f.replay.turns.lock().unwrap().push_back(text_turn(json!({
+        "text": "Done",
+        "claims": []
+    })));
+    f.host
+        .send(
+            &f.session,
+            "Follow-up after giant turn",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    let seen = f.replay.seen.lock().unwrap();
+    let replayed_chars: usize = seen[1]
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .map(|m| m.content.chars().count())
+        .sum();
+    assert!(
+        replayed_chars < 10_000,
+        "expected ClipOversizedInPlace to honor budget_tokens and clip below 10k chars, got {replayed_chars}"
+    );
+}
