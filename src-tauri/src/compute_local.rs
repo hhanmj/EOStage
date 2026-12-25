@@ -42,11 +42,11 @@ use insar_agent::compute_target::{
 use insar_agent::data_uri::DataURI;
 use insar_agent::geo_compute::{
     append_lineage_entry, enforce_truncation_receipt_parity, filter_extra_env, inspect_zip_safety,
-    postflight_geo_compute, preflight_geo_compute, sha256_file_cancellable, sha256_hex,
-    summarize_numeric_samples, validate_geo_compute_input, write_run_manifest, GeoComputeArtifact,
-    GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs, GeoComputeOutput, GeoComputeScriptInfo,
-    GeoComputeStatus, LineageEntry, LineageInput, LineageOutput, DEFAULT_MAX_SCRATCH_BYTES,
-    DEFAULT_MAX_SCRATCH_FILES,
+    postflight_geo_compute_with_options, preflight_geo_compute, sha256_file_cancellable,
+    sha256_hex, summarize_numeric_samples, validate_geo_compute_input, write_run_manifest,
+    GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs, GeoComputeOutput,
+    GeoComputeScriptInfo, GeoComputeStatus, LineageEntry, LineageInput, LineageOutput,
+    DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES,
 };
 use insar_agent::lineage_fingerprint::fingerprint_artifact_cancellable;
 use insar_agent::local_files::{
@@ -1624,11 +1624,12 @@ impl ComputeTarget for LocalHostTarget {
 fn finalize_postflight_guard(
     script_rel_path: &str,
     artifacts: &[GeoComputeArtifact],
+    allow_constant_mask: bool,
     physics_report: &mut insar_agent::physics_guard::PhysicsGuardReport,
     status: &mut GeoComputeStatus,
     circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
 ) {
-    let postflight_report = postflight_geo_compute(artifacts);
+    let postflight_report = postflight_geo_compute_with_options(artifacts, allow_constant_mask);
     let postflight_blocking = postflight_report.has_blocking();
     physics_report.merge(postflight_report);
     if postflight_blocking {
@@ -1934,6 +1935,7 @@ pub fn execute_geo_compute_request_with_context(
     finalize_postflight_guard(
         &normalized_script_rel,
         &artifacts,
+        input.allow_constant_mask,
         &mut physics_report,
         &mut status,
         circuit_breaker,
@@ -2079,6 +2081,7 @@ with open(out, "w", encoding="utf-8") as fh:
                 input_mounts: vec!["raw".into()],
                 timeout_sec: 30,
                 auto_inspect: false,
+                allow_constant_mask: false,
             },
             Some("sess-1"),
             &cancel,
@@ -2110,6 +2113,7 @@ with open(out, "w", encoding="utf-8") as fh:
                 input_mounts: vec![],
                 timeout_sec: 30,
                 auto_inspect: false,
+                allow_constant_mask: false,
             },
             Some("sess-1"),
             &cancel,
@@ -2238,6 +2242,7 @@ print(json.dumps({
                 input_mounts: vec!["raw".into()],
                 timeout_sec: 30,
                 auto_inspect: false,
+                allow_constant_mask: false,
             },
             Some("sess-audit"),
             &cancel,
@@ -2346,6 +2351,7 @@ print(json.dumps({
                 input_mounts: vec!["raw".into()],
                 timeout_sec: 30,
                 auto_inspect: false,
+                allow_constant_mask: false,
             },
             Some("sess-audit-r2"),
             &cancel,
@@ -2452,6 +2458,7 @@ print(json.dumps({{
                 input_mounts: vec!["raw".into()],
                 timeout_sec: 30,
                 auto_inspect: false,
+                allow_constant_mask: false,
             },
             Some("sess-read-ctypes"),
             &cancel,
@@ -2586,6 +2593,7 @@ print("wrote-20")
                 input_mounts: vec![],
                 timeout_sec: 30,
                 auto_inspect: true,
+                allow_constant_mask: false,
             },
             Some("sess-20"),
             &cancel,
@@ -2636,6 +2644,7 @@ print("wrote-20")
             input_mounts: vec![],
             timeout_sec: 30,
             auto_inspect: false,
+            allow_constant_mask: false,
         };
         // Beijing AOI -> UTM Zone 50N (EPSG:32650).
         let beijing_bbox = Some([116.2, 39.8, 116.6, 40.1]);
@@ -2756,6 +2765,7 @@ print("wrote-20")
         finalize_postflight_guard(
             "scripts/post.py",
             &[bad_artifact],
+            false,
             &mut report,
             &mut status,
             Some(&mut breaker),
@@ -2766,5 +2776,72 @@ print("wrote-20")
         assert!(report.rule_ids().contains(&"PHY-OPT-003".to_owned()));
         assert!(!report.circuit_breaker_tripped);
         assert_eq!(report.auto_repair_budget_remaining, Some(2));
+    }
+
+    #[test]
+    fn postflight_guard_allows_constant_mask_and_opt_in_but_blocks_constant_ndvi() {
+        let make_const = |rel_path: &str, val: f64, dtype: &str| GeoComputeArtifact {
+            rel_path: rel_path.to_owned(),
+            uri: format!("file:///ws/{rel_path}"),
+            kind: "geotiff".into(),
+            size_bytes: 256,
+            sha256: "b".repeat(64),
+            fingerprint_strategy: Some(
+                insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full,
+            ),
+            health_check: Some(summarize_numeric_samples(
+                &[val, val, val, val],
+                Some(255.0),
+                Some("EPSG:32650".into()),
+                vec![1, 2, 2],
+                Some(dtype.to_owned()),
+            )),
+            quicklook: None,
+        };
+
+        // 1. Canonical constant mask raster passes without tripping postflight.
+        let mask_art = make_const("scratch/outputs/cloud_mask.tif", 0.0, "uint8");
+        let mut mask_report = insar_agent::physics_guard::PhysicsGuardReport::default();
+        let mut mask_status = GeoComputeStatus::Succeeded;
+        finalize_postflight_guard(
+            "scripts/mask.py",
+            &[mask_art],
+            false,
+            &mut mask_report,
+            &mut mask_status,
+            None,
+        );
+        assert_eq!(mask_status, GeoComputeStatus::Succeeded);
+        assert!(mask_report.passed);
+
+        // 2. Constant non-mask science raster (ndvi.tif) is still blocked by PHY-OPT-003.
+        let ndvi_art = make_const("scratch/outputs/ndvi.tif", 0.5, "float32");
+        let mut ndvi_report = insar_agent::physics_guard::PhysicsGuardReport::default();
+        let mut ndvi_status = GeoComputeStatus::Succeeded;
+        finalize_postflight_guard(
+            "scripts/ndvi.py",
+            std::slice::from_ref(&ndvi_art),
+            false,
+            &mut ndvi_report,
+            &mut ndvi_status,
+            None,
+        );
+        assert_eq!(ndvi_status, GeoComputeStatus::Failed);
+        assert!(ndvi_report.has_blocking());
+        assert!(ndvi_report.rule_ids().contains(&"PHY-OPT-003".to_owned()));
+
+        // 3. Explicit allow_constant_mask=true exempts a custom constant output.
+        let mut opt_in_report = insar_agent::physics_guard::PhysicsGuardReport::default();
+        let mut opt_in_status = GeoComputeStatus::Succeeded;
+        finalize_postflight_guard(
+            "scripts/custom.py",
+            std::slice::from_ref(&ndvi_art),
+            true,
+            &mut opt_in_report,
+            &mut opt_in_status,
+            None,
+        );
+        assert_eq!(opt_in_status, GeoComputeStatus::Succeeded);
+        assert!(opt_in_report.passed);
     }
 }

@@ -527,11 +527,19 @@ pub fn export_entries_to_bundle(
 
         let mut expected_outputs = Vec::with_capacity(entry.outputs.len());
         for out in &entry.outputs {
+            let normalized_rel =
+                validate_confined_rel_path(&out.rel_path, "output.rel_path")?.join("/");
+            let path_discriminant = sha256_hex(normalized_rel.as_bytes());
             let out_entity_id = format!(
-                "urn:eostage:entity:output:{}:{}",
-                entry.lineage_entry_id, out.sha256
+                "urn:eostage:entity:output:{}:{}:{}",
+                entry.lineage_entry_id,
+                out.sha256,
+                &path_discriminant[..16]
             );
-            output_entity_by_rel_path.insert(out.rel_path.clone(), out_entity_id.clone());
+            output_entity_by_rel_path.insert(normalized_rel.clone(), out_entity_id.clone());
+            if normalized_rel != out.rel_path {
+                output_entity_by_rel_path.insert(out.rel_path.clone(), out_entity_id.clone());
+            }
 
             let derived_from: Vec<Value> = if input_entity_ids.is_empty() {
                 vec![json!({ "@id": plan_id })]
@@ -822,6 +830,11 @@ fn build_standalone_reproduce_py(manifest: &StandaloneReproManifest) -> String {
     out.push_str("        os.chdir(scratch)\n");
     out.push_str("        try:\n");
     out.push_str("            runpy.run_path(str(script_path), run_name=\"__main__\")\n");
+    out.push_str("        except SystemExit as exc:\n");
+    out.push_str(
+        "            if not (exc.code is None or (isinstance(exc.code, int) and exc.code == 0)):\n",
+    );
+    out.push_str("                raise\n");
     out.push_str("        finally:\n");
     out.push_str("            os.chdir(bundle_root)\n");
     out.push_str("        if args.verify:\n");
@@ -1640,5 +1653,391 @@ mod tests {
             bundle.repro_manifest.steps[1].expected_outputs[0].fingerprint_strategy,
             Some(FingerprintStrategy::Sha256Full)
         );
+    }
+
+    #[test]
+    fn prov_o_emits_distinct_entities_for_identical_digest_outputs_with_different_paths() {
+        let shared_digest = "c".repeat(64);
+        let s1_sha = sha256_hex(b"print('dup')\n");
+        let s2_sha = sha256_hex(b"print('consume')\n");
+        let e1 = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_dup_1".into(),
+            run_id: "run_dup_1".into(),
+            workspace_id: "ws-dup".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T11:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/dup.py".into(),
+                sha256: s1_sha,
+            },
+            args: vec![],
+            env_fingerprint: EnvFingerprint::default(),
+            exit_code: 0,
+            duration_ms: 25,
+            outputs: vec![
+                LineageOutput {
+                    rel_path: "scratch/outputs/copy_a.tif".into(),
+                    sha256: shared_digest.clone(),
+                    size_bytes: 1024,
+                    fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                    valid_fraction: Some(1.0),
+                    crs: Some("EPSG:32649".into()),
+                },
+                LineageOutput {
+                    rel_path: "scratch/outputs/copy_b.tif".into(),
+                    sha256: shared_digest.clone(),
+                    size_bytes: 1024,
+                    fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                    valid_fraction: Some(1.0),
+                    crs: Some("EPSG:32649".into()),
+                },
+            ],
+            prev_entry_sha256: String::new(),
+        };
+        let e2 = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin_dup_2".into(),
+            run_id: "run_dup_2".into(),
+            workspace_id: "ws-dup".into(),
+            session_id: None,
+            timestamp_utc: "2026-12-25T11:01:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/consume.py".into(),
+                sha256: s2_sha,
+            },
+            args: vec!["scratch/outputs/copy_b.tif".into()],
+            env_fingerprint: EnvFingerprint::default(),
+            exit_code: 0,
+            duration_ms: 15,
+            outputs: vec![LineageOutput {
+                rel_path: "scratch/outputs/downstream.tif".into(),
+                sha256: "d".repeat(64),
+                size_bytes: 512,
+                fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                valid_fraction: Some(1.0),
+                crs: Some("EPSG:32649".into()),
+            }],
+            prev_entry_sha256: String::new(),
+        };
+
+        let bundle = export_entries_to_bundle(&[e1, e2], &LineageExportOptions::default()).unwrap();
+        let graph = bundle.prov_jsonld["@graph"].as_array().unwrap();
+
+        let step1_outputs: Vec<&Value> = graph
+            .iter()
+            .filter(|n| {
+                n["prov:wasGeneratedBy"]["@id"].as_str() == Some("urn:eostage:activity:lin_dup_1")
+            })
+            .collect();
+        assert_eq!(
+            step1_outputs.len(),
+            2,
+            "identical-digest outputs at distinct rel_paths must emit two distinct prov:Entity nodes"
+        );
+        let entity_a = step1_outputs
+            .iter()
+            .find(|n| n["eostage:relPath"].as_str() == Some("scratch/outputs/copy_a.tif"))
+            .expect("copy_a entity present");
+        let entity_b = step1_outputs
+            .iter()
+            .find(|n| n["eostage:relPath"].as_str() == Some("scratch/outputs/copy_b.tif"))
+            .expect("copy_b entity present");
+        let id_a = entity_a["@id"].as_str().unwrap();
+        let id_b = entity_b["@id"].as_str().unwrap();
+        assert_ne!(id_a, id_b);
+        assert_eq!(
+            entity_a["eostage:sha256"].as_str(),
+            Some(shared_digest.as_str())
+        );
+        assert_eq!(
+            entity_b["eostage:sha256"].as_str(),
+            Some(shared_digest.as_str())
+        );
+
+        // Downstream step referencing copy_b.tif must link specifically to entity_b, not entity_a.
+        let step2_activity = graph
+            .iter()
+            .find(|n| n["@id"].as_str() == Some("urn:eostage:activity:lin_dup_2"))
+            .expect("step 2 activity present");
+        let used_ids: Vec<&str> = step2_activity["prov:used"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["@id"].as_str())
+            .collect();
+        assert!(used_ids.contains(&id_b), "used_ids={used_ids:?}");
+        assert!(!used_ids.contains(&id_a), "used_ids={used_ids:?}");
+
+        let downstream_entity = graph
+            .iter()
+            .find(|n| n["eostage:relPath"].as_str() == Some("scratch/outputs/downstream.tif"))
+            .expect("downstream entity present");
+        let derived_ids: Vec<&str> = downstream_entity["prov:wasDerivedFrom"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["@id"].as_str())
+            .collect();
+        assert!(derived_ids.contains(&id_b), "derived_ids={derived_ids:?}");
+        assert!(!derived_ids.contains(&id_a), "derived_ids={derived_ids:?}");
+    }
+
+    #[test]
+    fn replay_runner_continues_after_sys_exit_zero_and_fails_on_nonzero_exit() {
+        let python_bin = ["python3", "python"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        });
+        let Some(python_bin) = python_bin else {
+            return;
+        };
+
+        let ws = temp_ws("sys-exit-replay");
+        let s1 = "import os, sys\nwith open(os.path.join(os.environ['EOSTAGE_OUTPUTS_DIR'], 'step1.txt'), 'w', encoding='utf-8') as fh:\n    fh.write('step1-ok')\nsys.exit(0)\n";
+        let s2 = "import os\nwith open(os.path.join(os.environ['EOSTAGE_OUTPUTS_DIR'], 'step1.txt'), 'r', encoding='utf-8') as fh:\n    prev = fh.read()\nwith open(os.path.join(os.environ['EOSTAGE_OUTPUTS_DIR'], 'step2.txt'), 'w', encoding='utf-8') as fh:\n    fh.write(prev + '+step2-ok')\nraise SystemExit()\n";
+        let s1_sha = sha256_hex(s1.as_bytes());
+        let s2_sha = sha256_hex(s2.as_bytes());
+        fs::write(ws.join("scripts/step1.py"), s1).unwrap();
+        fs::write(ws.join("scripts/step2.py"), s2).unwrap();
+
+        let out1_sha = sha256_hex(b"step1-ok");
+        let out2_sha = sha256_hex(b"step1-ok+step2-ok");
+        let lineage_path = ws.join(".eostage/lineage.jsonl");
+        append_lineage_entry(
+            &lineage_path,
+            LineageEntry {
+                schema_version: 1,
+                lineage_entry_id: "lin_exit_1".into(),
+                run_id: "run_exit_1".into(),
+                workspace_id: "ws-exit".into(),
+                session_id: None,
+                timestamp_utc: "2026-12-25T12:00:00Z".into(),
+                target_id: "local".into(),
+                inputs: vec![],
+                script: GeoComputeScriptInfo {
+                    rel_path: "scripts/step1.py".into(),
+                    sha256: s1_sha,
+                },
+                args: vec![],
+                env_fingerprint: EnvFingerprint::default(),
+                exit_code: 0,
+                duration_ms: 10,
+                outputs: vec![LineageOutput {
+                    rel_path: "scratch/outputs/step1.txt".into(),
+                    sha256: out1_sha,
+                    size_bytes: 8,
+                    fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                    valid_fraction: None,
+                    crs: None,
+                }],
+                prev_entry_sha256: String::new(),
+            },
+        )
+        .unwrap();
+        append_lineage_entry(
+            &lineage_path,
+            LineageEntry {
+                schema_version: 1,
+                lineage_entry_id: "lin_exit_2".into(),
+                run_id: "run_exit_2".into(),
+                workspace_id: "ws-exit".into(),
+                session_id: None,
+                timestamp_utc: "2026-12-25T12:01:00Z".into(),
+                target_id: "local".into(),
+                inputs: vec![],
+                script: GeoComputeScriptInfo {
+                    rel_path: "scripts/step2.py".into(),
+                    sha256: s2_sha,
+                },
+                args: vec![],
+                env_fingerprint: EnvFingerprint::default(),
+                exit_code: 0,
+                duration_ms: 10,
+                outputs: vec![LineageOutput {
+                    rel_path: "scratch/outputs/step2.txt".into(),
+                    sha256: out2_sha,
+                    size_bytes: 17,
+                    fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                    valid_fraction: None,
+                    crs: None,
+                }],
+                prev_entry_sha256: String::new(),
+            },
+        )
+        .unwrap();
+
+        let out_dir = temp_ws("sys-exit-out");
+        let written =
+            write_export_bundle_to_dir(&ws, &out_dir, &LineageExportOptions::default()).unwrap();
+
+        // 1. Both steps run and pass --verify even though step 1 calls sys.exit(0) and step 2 raises SystemExit().
+        let run_ok = std::process::Command::new(python_bin)
+            .arg(&written.reproduce_py_path)
+            .arg("--verify")
+            .current_dir(&written.out_dir)
+            .output()
+            .expect("reproduce.py executes");
+        assert!(
+            run_ok.status.success(),
+            "expected success, stdout={}, stderr={}",
+            String::from_utf8_lossy(&run_ok.stdout),
+            String::from_utf8_lossy(&run_ok.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(written.out_dir.join("scratch/outputs/step1.txt")).unwrap(),
+            "step1-ok"
+        );
+        assert_eq!(
+            fs::read_to_string(written.out_dir.join("scratch/outputs/step2.txt")).unwrap(),
+            "step1-ok+step2-ok"
+        );
+
+        // 2. Verify step 1 output verification actually runs after sys.exit(0): mismatch must fail.
+        let ws_mismatch = temp_ws("sys-exit-mismatch");
+        let bad_s1 = "import os, sys\nwith open(os.path.join(os.environ['EOSTAGE_OUTPUTS_DIR'], 'step1.txt'), 'w', encoding='utf-8') as fh:\n    fh.write('wrong-content')\nsys.exit(0)\n";
+        fs::write(ws_mismatch.join("scripts/step1.py"), bad_s1).unwrap();
+        append_lineage_entry(
+            &ws_mismatch.join(".eostage/lineage.jsonl"),
+            LineageEntry {
+                schema_version: 1,
+                lineage_entry_id: "lin_mis_1".into(),
+                run_id: "run_mis_1".into(),
+                workspace_id: "ws-mis".into(),
+                session_id: None,
+                timestamp_utc: "2026-12-25T12:02:00Z".into(),
+                target_id: "local".into(),
+                inputs: vec![],
+                script: GeoComputeScriptInfo {
+                    rel_path: "scripts/step1.py".into(),
+                    sha256: sha256_hex(bad_s1.as_bytes()),
+                },
+                args: vec![],
+                env_fingerprint: EnvFingerprint::default(),
+                exit_code: 0,
+                duration_ms: 10,
+                outputs: vec![LineageOutput {
+                    rel_path: "scratch/outputs/step1.txt".into(),
+                    sha256: sha256_hex(b"expected-content"),
+                    size_bytes: 16,
+                    fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                    valid_fraction: None,
+                    crs: None,
+                }],
+                prev_entry_sha256: String::new(),
+            },
+        )
+        .unwrap();
+        let out_mismatch = temp_ws("sys-exit-mismatch-out");
+        let written_mismatch = write_export_bundle_to_dir(
+            &ws_mismatch,
+            &out_mismatch,
+            &LineageExportOptions::default(),
+        )
+        .unwrap();
+        let run_mismatch = std::process::Command::new(python_bin)
+            .arg(&written_mismatch.reproduce_py_path)
+            .arg("--verify")
+            .current_dir(&written_mismatch.out_dir)
+            .output()
+            .expect("mismatch reproduce.py executes");
+        assert!(
+            !run_mismatch.status.success(),
+            "output digest mismatch after sys.exit(0) must fail --verify"
+        );
+
+        // 3. Non-zero int and string SystemExit values must fail and abort subsequent steps.
+        for (tag, exit_stmt, expected_code) in [
+            ("nonzero-int", "import sys\nsys.exit(3)\n", Some(3)),
+            (
+                "string-msg",
+                "import sys\nsys.exit('step1 failed')\n",
+                Some(1),
+            ),
+        ] {
+            let ws_fail = temp_ws(tag);
+            let step2_marker = "import os\nwith open(os.path.join(os.environ['EOSTAGE_OUTPUTS_DIR'], 'should_not_run.txt'), 'w', encoding='utf-8') as fh:\n    fh.write('ran')\n";
+            fs::write(ws_fail.join("scripts/fail1.py"), exit_stmt).unwrap();
+            fs::write(ws_fail.join("scripts/never2.py"), step2_marker).unwrap();
+            let lp = ws_fail.join(".eostage/lineage.jsonl");
+            append_lineage_entry(
+                &lp,
+                LineageEntry {
+                    schema_version: 1,
+                    lineage_entry_id: format!("lin_{tag}_1"),
+                    run_id: format!("run_{tag}_1"),
+                    workspace_id: "ws-fail".into(),
+                    session_id: None,
+                    timestamp_utc: "2026-12-25T12:03:00Z".into(),
+                    target_id: "local".into(),
+                    inputs: vec![],
+                    script: GeoComputeScriptInfo {
+                        rel_path: "scripts/fail1.py".into(),
+                        sha256: sha256_hex(exit_stmt.as_bytes()),
+                    },
+                    args: vec![],
+                    env_fingerprint: EnvFingerprint::default(),
+                    exit_code: 0,
+                    duration_ms: 10,
+                    outputs: vec![],
+                    prev_entry_sha256: String::new(),
+                },
+            )
+            .unwrap();
+            append_lineage_entry(
+                &lp,
+                LineageEntry {
+                    schema_version: 1,
+                    lineage_entry_id: format!("lin_{tag}_2"),
+                    run_id: format!("run_{tag}_2"),
+                    workspace_id: "ws-fail".into(),
+                    session_id: None,
+                    timestamp_utc: "2026-12-25T12:04:00Z".into(),
+                    target_id: "local".into(),
+                    inputs: vec![],
+                    script: GeoComputeScriptInfo {
+                        rel_path: "scripts/never2.py".into(),
+                        sha256: sha256_hex(step2_marker.as_bytes()),
+                    },
+                    args: vec![],
+                    env_fingerprint: EnvFingerprint::default(),
+                    exit_code: 0,
+                    duration_ms: 10,
+                    outputs: vec![],
+                    prev_entry_sha256: String::new(),
+                },
+            )
+            .unwrap();
+            let out_fail = temp_ws(&format!("{tag}-out"));
+            let written_fail =
+                write_export_bundle_to_dir(&ws_fail, &out_fail, &LineageExportOptions::default())
+                    .unwrap();
+            let res = std::process::Command::new(python_bin)
+                .arg(&written_fail.reproduce_py_path)
+                .current_dir(&written_fail.out_dir)
+                .output()
+                .expect("failing reproduce.py executes");
+            assert_eq!(res.status.code(), expected_code, "tag={tag}");
+            assert!(
+                !written_fail
+                    .out_dir
+                    .join("scratch/outputs/should_not_run.txt")
+                    .exists(),
+                "step 2 must not execute after non-zero exit for {tag}"
+            );
+            let _ = fs::remove_dir_all(&ws_fail);
+            let _ = fs::remove_dir_all(&out_fail);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::remove_dir_all(&ws_mismatch);
+        let _ = fs::remove_dir_all(&out_mismatch);
     }
 }
