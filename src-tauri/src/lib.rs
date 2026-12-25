@@ -17,6 +17,7 @@ mod error;
 mod event_target_guard;
 pub mod external_gis_bridge;
 mod external_url;
+pub mod file_actions;
 pub mod gcj02_protocol;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
@@ -2159,7 +2160,8 @@ fn run_desktop_with_application_service(
         .manage(agent_state)
         .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
-        .manage(local_file_actions::VerifiedLocalOutputDirectories::default());
+        .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
+        .manage(file_actions::FileThumbnailCache::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
@@ -2548,6 +2550,14 @@ fn run_desktop_with_application_service(
             commands::application_open_local_file,
             commands::application_reveal_local_file,
             commands::application_reveal_local_directory,
+            commands::application_stat_local_files,
+            commands::application_generate_file_thumbnail,
+            commands::application_preview_file_artifact,
+            commands::application_open_local_file_with,
+            commands::application_save_local_file_as,
+            commands::application_copy_local_file_path,
+            commands::application_copy_local_files_to_clipboard,
+            commands::application_open_local_dir_in_terminal,
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,

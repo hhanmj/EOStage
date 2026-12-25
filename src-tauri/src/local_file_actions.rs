@@ -117,6 +117,50 @@ fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Maximum number of local files accepted by a single atomic batch action
+/// (e.g. clipboard multi-file copy or metadata refresh).
+pub const MAX_LOCAL_FILE_BATCH: usize = 64;
+
+/// Strip Windows verbatim drive prefix (`\\?\C:\...` -> `C:\...`) while
+/// preserving non-drive device/UNC prefixes untouched so callers reject them.
+#[cfg(any(windows, test))]
+pub fn strip_verbatim_drive_prefix_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+/// Convert a canonical path to a Win32 Shell-safe display path on Windows
+/// (stripping `\\?\` for drive-letter paths). No-op on Unix.
+pub fn windows_display_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(strip_verbatim_drive_prefix_str(&path.to_string_lossy()))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn is_unc_or_device_path(trimmed: &str) -> bool {
+    let norm = trimmed.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\") || lower.starts_with(r"\??\") {
+        return true;
+    }
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        return !is_drive;
+    }
+    trimmed.starts_with(r"\\") || trimmed.starts_with("//")
+}
+
 /// Validate an existing real directory before revealing it in the OS file manager.
 ///
 /// The renderer cannot ask the host to open an arbitrary directory: the target
@@ -130,7 +174,11 @@ pub fn validate_local_directory_action_target(
     approved_directories: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.chars().any(char::is_control)
+        || is_unc_or_device_path(trimmed)
+    {
         return Err("V3_LOCAL_DIRECTORY_INVALID_PATH".to_string());
     }
     let requested = PathBuf::from(trimmed);
@@ -155,7 +203,7 @@ pub fn validate_local_directory_action_target(
     if !approved && !inside_export_root {
         return Err("V3_LOCAL_DIRECTORY_ROOT_DENIED".to_string());
     }
-    Ok(resolved)
+    Ok(windows_display_path(&resolved))
 }
 
 /// Directories this desktop host verified as the output of a local write. Only
@@ -206,7 +254,11 @@ pub fn validate_local_file_action_target(
     approved_exports: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.chars().any(char::is_control)
+        || is_unc_or_device_path(trimmed)
+    {
         return Err("V3_LOCAL_FILE_INVALID_PATH".to_string());
     }
     let requested = PathBuf::from(trimmed);
@@ -214,6 +266,9 @@ pub fn validate_local_file_action_target(
         return Err("V3_LOCAL_FILE_NOT_FOUND".to_string());
     }
     let resolved = canonical(&requested).ok_or("V3_LOCAL_FILE_NOT_FOUND")?;
+    if !resolved.is_file() {
+        return Err("V3_LOCAL_FILE_NOT_FOUND".to_string());
+    }
     if sensitive_reason(&requested) || sensitive_reason(&resolved) {
         return Err("V3_LOCAL_FILE_SENSITIVE_DENIED".to_string());
     }
@@ -235,7 +290,80 @@ pub fn validate_local_file_action_target(
     {
         return Err("V3_LOCAL_FILE_ROOT_DENIED".to_string());
     }
-    Ok(resolved)
+    Ok(windows_display_path(&resolved))
+}
+
+/// Atomically validate a batch of local file targets (`1..=64`), deduplicating
+/// by canonical path while preserving input order. Fails closed if ANY path
+/// fails validation.
+pub fn validate_local_file_batch(
+    paths: &[String],
+    for_open: bool,
+    configured_root: Option<&str>,
+    approved_exports: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    if paths.is_empty() {
+        return Err("V3_LOCAL_FILE_EMPTY_BATCH".to_string());
+    }
+    if paths.len() > MAX_LOCAL_FILE_BATCH {
+        return Err("V3_LOCAL_FILE_BATCH_TOO_LARGE".to_string());
+    }
+    let mut resolved_batch = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let resolved =
+            validate_local_file_action_target(raw, for_open, configured_root, approved_exports)?;
+        if !resolved_batch.contains(&resolved) {
+            resolved_batch.push(resolved);
+        }
+    }
+    Ok(resolved_batch)
+}
+
+/// Resolve and validate a target directory from either a verified directory
+/// path or a verified local file path (returning its real, non-symlink parent
+/// directory outside sensitive trees).
+pub fn resolve_parent_directory(
+    path: &str,
+    configured_root: Option<&str>,
+    approved_exports: &[PathBuf],
+    approved_directories: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.chars().any(char::is_control)
+        || is_unc_or_device_path(trimmed)
+    {
+        return Err("V3_LOCAL_DIRECTORY_INVALID_PATH".to_string());
+    }
+    let requested = PathBuf::from(trimmed);
+    if !requested.is_absolute() {
+        return Err("V3_LOCAL_DIRECTORY_INVALID_PATH".to_string());
+    }
+    let link_meta = std::fs::symlink_metadata(&requested)
+        .map_err(|_| "V3_LOCAL_DIRECTORY_NOT_FOUND".to_string())?;
+    if link_meta.is_dir() && !link_meta.file_type().is_symlink() {
+        return validate_local_directory_action_target(
+            trimmed,
+            configured_root,
+            approved_directories,
+        );
+    }
+    let resolved_file =
+        validate_local_file_action_target(trimmed, false, configured_root, approved_exports)?;
+    let parent = resolved_file
+        .parent()
+        .ok_or_else(|| "V3_LOCAL_DIRECTORY_NOT_FOUND".to_string())?;
+    let parent_meta = std::fs::symlink_metadata(parent)
+        .map_err(|_| "V3_LOCAL_DIRECTORY_NOT_FOUND".to_string())?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err("V3_LOCAL_DIRECTORY_NOT_FOUND".to_string());
+    }
+    let canonical_parent = canonical(parent).ok_or("V3_LOCAL_DIRECTORY_NOT_FOUND")?;
+    if sensitive_reason(&canonical_parent) {
+        return Err("V3_LOCAL_DIRECTORY_SENSITIVE_DENIED".to_string());
+    }
+    Ok(windows_display_path(&canonical_parent))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -300,21 +428,64 @@ fn preview_read_error(error: std::io::Error) -> String {
 /// a shell in between.
 pub fn open_local_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open")
-        .arg(path)
-        .output()
-        .map_err(|error| error.to_string())?;
+    {
+        let result = std::process::Command::new("open")
+            .arg("--")
+            .arg(path)
+            .output()
+            .map_err(|error| error.to_string())?;
+        command_result(result, "open the file")
+    }
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer.exe")
-        .arg(path.to_string_lossy().as_ref())
-        .output()
-        .map_err(|error| error.to_string())?;
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let display_path = windows_display_path(path);
+        let wide_op: Vec<u16> = "open\0".encode_utf16().collect();
+        let mut wide_path: Vec<u16> = display_path.as_os_str().encode_wide().collect();
+        wide_path.push(0);
+        let co_hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        let should_uninit = co_hr == 0 || co_hr == 1;
+        // SAFETY: Both strings are valid NUL-terminated UTF-16 buffers living
+        // for the full duration of ShellExecuteW; no shell command interpolation occurs.
+        let code = unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                wide_op.as_ptr(),
+                wide_path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            )
+        } as isize;
+        if should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "the operating system could not open the file (ShellExecuteW code {code})"
+            ))
+        }
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(path)
-        .output()
-        .map_err(|error| error.to_string())?;
-    command_result(result, "open the file")
+    {
+        let result = std::process::Command::new("xdg-open")
+            .arg(path)
+            .output()
+            .map_err(|error| error.to_string())?;
+        command_result(result, "open the file")
+    }
 }
 
 /// Reveal one file in Finder (macOS) / Explorer (Windows) / the file manager.
@@ -322,12 +493,13 @@ pub fn reveal_local_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("open")
         .arg("-R")
+        .arg("--")
         .arg(path)
         .output()
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     let result = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
+        .arg(format!("/select,{}", windows_display_path(path).display()))
         .output()
         .map_err(|error| error.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -342,12 +514,13 @@ pub fn reveal_local_file(path: &Path) -> Result<(), String> {
 pub fn reveal_local_directory(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("open")
+        .arg("--")
         .arg(path)
         .output()
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     let result = std::process::Command::new("explorer.exe")
-        .arg(path.to_string_lossy().as_ref())
+        .arg(windows_display_path(path).to_string_lossy().as_ref())
         .output()
         .map_err(|error| error.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -372,6 +545,24 @@ fn command_result(result: std::process::Output, action: &str) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_verbatim_drive_prefix_normalized_and_unc_rejected() {
+        assert_eq!(
+            strip_verbatim_drive_prefix_str(r"\\?\C:\Users\demo\plot.png"),
+            r"C:\Users\demo\plot.png"
+        );
+        assert_eq!(
+            strip_verbatim_drive_prefix_str(r"\\?\UNC\server\share\plot.png"),
+            r"\\?\UNC\server\share\plot.png"
+        );
+        assert!(!is_unc_or_device_path(r"\\?\C:\Users\demo\plot.png"));
+        assert!(is_unc_or_device_path(r"\\?\UNC\server\share\plot.png"));
+        assert!(is_unc_or_device_path(r"\\.\PhysicalDrive0"));
+        assert!(is_unc_or_device_path(r"\??\C:\Windows"));
+        assert!(is_unc_or_device_path(r"\\server\share\file.png"));
+        assert!(is_unc_or_device_path("//server/share/file.png"));
+    }
 
     #[test]
     fn sensitive_roots_include_macos_library_and_windows_spellings() {
@@ -418,7 +609,7 @@ mod tests {
                 &registry.snapshot(),
             )
             .unwrap(),
-            canonical_output
+            windows_display_path(&canonical_output)
         );
         // A recorded .SAFE inside the recorded output directory stays openable.
         let safe_dir = output_dir
@@ -563,7 +754,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(resolved, canonical(&file).unwrap());
+        assert_eq!(resolved, windows_display_path(&canonical(&file).unwrap()));
         assert_ne!(alias, resolved);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -578,7 +769,7 @@ mod tests {
         let resolved =
             validate_local_file_action_target(file.to_str().unwrap(), true, dir.to_str(), &[])
                 .unwrap();
-        assert_eq!(resolved, canonical(&file).unwrap());
+        assert_eq!(resolved, windows_display_path(&canonical(&file).unwrap()));
         let outside =
             std::env::temp_dir().join(format!("eostage-outside-{}.csv", std::process::id()));
         std::fs::write(&outside, b"id\n").unwrap();

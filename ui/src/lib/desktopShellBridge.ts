@@ -2246,6 +2246,31 @@ export type DesktopApplicationBridge = {
   revealLocalDirectory?(
     path: string,
   ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  statLocalFiles?(
+    paths: string[],
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  generateFileThumbnail?(
+    path: string,
+    maxEdgePx?: number,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  previewFileArtifact?(
+    path: string,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  openLocalFileWith?(
+    path: string,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  saveLocalFileAs?(
+    path: string,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  copyLocalFilePath?(
+    path: string,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  copyLocalFilesToClipboard?(
+    paths: string[],
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  openLocalDirInTerminal?(
+    path: string,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   standaloneDem?(
     request: DesktopStandaloneDemRequest,
   ): Promise<DesktopNativeJsonResult>;

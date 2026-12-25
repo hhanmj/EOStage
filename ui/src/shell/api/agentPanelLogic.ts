@@ -4,9 +4,10 @@
  * 规范：W5-2c
  */
 
-export type PanelTab = "map" | "results" | "task";
+export type BuiltinPanelTab = "map" | "results" | "task" | "files";
+export type PanelTab = BuiltinPanelTab;
 export type PanelMode = "docked" | "overlay";
-export type PanelOpenIntent = "map-view" | "rect-draw" | null;
+export type PanelOpenIntent = "map-view" | "rect-draw" | "file-preview" | null;
 export type PanelTransitionSource = "button" | "drag";
 
 export const PANEL_MIN_WIDTH = 360;
@@ -23,11 +24,15 @@ export interface ResolvePanelOpenParams {
 /**
  * 裁决面板是否处于打开状态：
  * - 默认关闭
- * - map-view 或 rect-draw 意图强制打开
+ * - map-view、rect-draw 或 file-preview 意图强制打开
  * - requested 为 true 时打开
  */
 export function resolvePanelOpen(params: ResolvePanelOpenParams): boolean {
-  if (params.openIntent === "map-view" || params.openIntent === "rect-draw") {
+  if (
+    params.openIntent === "map-view" ||
+    params.openIntent === "rect-draw" ||
+    params.openIntent === "file-preview"
+  ) {
     return true;
   }
   return Boolean(params.requested);
@@ -47,7 +52,7 @@ export function resolvePanelTab(
   activeTab: unknown,
   _payloadCount?: number
 ): PanelTab {
-  if (activeTab === "results" || activeTab === "task") {
+  if (activeTab === "results" || activeTab === "task" || activeTab === "files") {
     return activeTab;
   }
   return "map";

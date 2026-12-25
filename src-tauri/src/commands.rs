@@ -12541,6 +12541,329 @@ pub async fn application_reveal_local_directory(
     }))
 }
 
+#[tauri::command]
+pub async fn application_stat_local_files(
+    window: tauri::WebviewWindow,
+    paths: Vec<String>,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    if paths.len() > crate::local_file_actions::MAX_LOCAL_FILE_BATCH {
+        return Err(ShellError::application_service_with_context(
+            "V3_LOCAL_FILE_ERROR",
+            "V3_LOCAL_FILE_BATCH_TOO_LARGE".to_string(),
+        ));
+    }
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let items = tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(paths.len());
+        for raw in paths {
+            match crate::local_file_actions::validate_local_file_action_target(
+                &raw,
+                false,
+                default_root.as_deref(),
+                &approved_exports,
+            ) {
+                Ok(resolved) => out.push(crate::file_actions::stat_single_file(&raw, &resolved)),
+                Err(_) => out.push(crate::file_actions::stat_missing_file_hint(&raw)),
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "items": items,
+    }))
+}
+
+#[tauri::command]
+pub async fn application_generate_file_thumbnail(
+    window: tauri::WebviewWindow,
+    path: String,
+    max_edge_px: Option<u32>,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        false,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let resp = tauri::async_runtime::spawn_blocking(move || {
+        let cache = app.try_state::<crate::file_actions::FileThumbnailCache>();
+        crate::file_actions::generate_file_thumbnail(&resolved, max_edge_px, cache.as_deref())
+            .map_err(|e| {
+                ShellError::application_service_with_context("V3_LOCAL_FILE_THUMBNAIL_FAILED", e)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    serde_json::to_value(resp).map_err(|e| {
+        ShellError::application_service_with_context("V3_SERIALIZATION_ERROR", e.to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn application_preview_file_artifact(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        false,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        crate::file_actions::preview_file_artifact(&resolved).map_err(|e| {
+            ShellError::application_service_with_context("V3_LOCAL_FILE_PREVIEW_FAILED", e)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    let mut value = serde_json::to_value(payload).map_err(|e| {
+        ShellError::application_service_with_context("V3_SERIALIZATION_ERROR", e.to_string())
+    })?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+pub async fn application_open_local_file_with(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    #[cfg(target_os = "windows")]
+    let parent_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(target_os = "windows"))]
+    let parent_hwnd: Option<isize> = None;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::file_actions::open_local_file_with(&app, &resolved, parent_hwnd).map_err(|error| {
+            ShellError::application_service_with_context("V3_OPEN_LOCAL_FILE_WITH_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+    }))
+}
+
+#[tauri::command]
+pub async fn application_save_local_file_as(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        false,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let file_name = resolved
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "artifact".to_string());
+    let app_for_dialog = app.clone();
+    let window_for_dialog = window.clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_parent(&window_for_dialog)
+            .set_file_name(&file_name)
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
+    let Some(destination_fp) = chosen else {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "cancelled": true,
+        }));
+    };
+    let destination = destination_fp.into_path().map_err(|e| {
+        ShellError::application_service_with_context(
+            "V3_SAVE_AS_INVALID_DESTINATION",
+            e.to_string(),
+        )
+    })?;
+    let source_for_ack = resolved.clone();
+    let dest_for_ack = destination.clone();
+    let bytes_written = tauri::async_runtime::spawn_blocking(move || {
+        crate::file_actions::atomic_copy_file(&resolved, &destination).map_err(|error| {
+            ShellError::application_service_with_context("V3_SAVE_AS_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "cancelled": false,
+        "source_path": source_for_ack.to_string_lossy().to_string(),
+        "destination_path": dest_for_ack.to_string_lossy().to_string(),
+        "bytes_written": bytes_written,
+    }))
+}
+
+#[tauri::command]
+pub async fn application_copy_local_file_path(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        false,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    #[cfg(target_os = "windows")]
+    let parent_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(target_os = "windows"))]
+    let parent_hwnd: Option<isize> = None;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::file_actions::copy_local_file_path(&app, &resolved, parent_hwnd).map_err(|error| {
+            ShellError::application_service_with_context("V3_CLIPBOARD_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+    }))
+}
+
+#[tauri::command]
+pub async fn application_copy_local_files_to_clipboard(
+    window: tauri::WebviewWindow,
+    paths: Vec<String>,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved_batch = crate::local_file_actions::validate_local_file_batch(
+        &paths,
+        false,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let count = resolved_batch.len();
+    let ack_paths: Vec<String> = resolved_batch
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    #[cfg(target_os = "windows")]
+    let parent_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(target_os = "windows"))]
+    let parent_hwnd: Option<isize> = None;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::file_actions::copy_local_files_to_clipboard(&app, &resolved_batch, parent_hwnd)
+            .map_err(|error| {
+                ShellError::application_service_with_context("V3_CLIPBOARD_FAILED", error)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "count": count,
+        "paths": ack_paths,
+    }))
+}
+
+#[tauri::command]
+pub async fn application_open_local_dir_in_terminal(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let approved_directories = app
+        .try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+        .map(|state| state.snapshot())
+        .unwrap_or_default();
+    let dir = crate::local_file_actions::resolve_parent_directory(
+        &path,
+        default_root.as_deref(),
+        &approved_exports,
+        &approved_directories,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let dir_for_ack = dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::file_actions::open_local_dir_in_terminal(&dir).map_err(|error| {
+            ShellError::application_service_with_context("V3_OPEN_TERMINAL_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "directory": dir_for_ack.to_string_lossy().to_string(),
+    }))
+}
+
 #[cfg(test)]
 mod perf_w1a_credential_cache_tests {
     use super::*;

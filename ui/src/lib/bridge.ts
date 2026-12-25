@@ -1062,6 +1062,99 @@ export type LocalFilePreviewResult =
       size_bytes: number;
     }
   | ApiError;
+export type FileArtifactCategory =
+  | "image"
+  | "geo_raster"
+  | "geo_vector"
+  | "table"
+  | "document"
+  | "log"
+  | "archive"
+  | "other";
+export type FileArtifactMeta = {
+  path: string;
+  file_name: string;
+  directory: string;
+  extension: string;
+  size_bytes: number;
+  modified_at_ms: number | null;
+  category: FileArtifactCategory;
+  exists: boolean;
+};
+export type StatLocalFilesResult =
+  | { ok: true; items: FileArtifactMeta[] }
+  | ApiError;
+export type FileThumbnailResult =
+  | {
+      ok: true;
+      path: string;
+      data_url: string | null;
+      width: number | null;
+      height: number | null;
+      natural_width: number | null;
+      natural_height: number | null;
+      fallback_reason: string | null;
+    }
+  | ApiError;
+export type FilePreviewPayloadResult =
+  | {
+      ok: true;
+      kind: "text";
+      path: string;
+      content: string;
+      truncated: boolean;
+      size_bytes: number;
+      language_hint: string;
+    }
+  | {
+      ok: true;
+      kind: "table";
+      path: string;
+      headers: string[];
+      rows: string[][];
+      total_rows_estimate: number | null;
+      truncated: boolean;
+    }
+  | {
+      ok: true;
+      kind: "image";
+      path: string;
+      data_url: string;
+      natural_width: number;
+      natural_height: number;
+      size_bytes: number;
+    }
+  | {
+      ok: true;
+      kind: "geo_quicklook";
+      path: string;
+      data_url: string | null;
+      crs: string | null;
+      bounds: [number, number, number, number] | null;
+      summary: string;
+      size_bytes: number;
+    }
+  | {
+      ok: true;
+      kind: "unsupported";
+      path: string;
+      size_bytes: number;
+      reason: string;
+    }
+  | ApiError;
+export type SaveLocalFileAsResult =
+  | { ok: true; cancelled: true }
+  | {
+      ok: true;
+      cancelled: false;
+      source_path: string;
+      destination_path: string;
+      bytes_written: number;
+    }
+  | ApiError;
+export type CopyLocalFilesResult =
+  | { ok: true; count: number; paths: string[] }
+  | ApiError;
 export type PublicPreviewSaveResult =
   | {
       ok: true;
@@ -4204,6 +4297,143 @@ export async function revealLocalDirectory(path: string): Promise<SimpleOk> {
     return route(trimmed) as Promise<SimpleOk>;
   }
   return { ok: false, error: "仅桌面端支持打开本机输出目录", code: "GUI003" };
+}
+
+/** Refresh file existence, size, modification time, and category in a batch. */
+export async function statLocalFiles(paths: string[]): Promise<StatLocalFilesResult> {
+  if (!Array.isArray(paths) || paths.length === 0) return { ok: true, items: [] };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.statLocalFiles;
+    if (!route) return demProtocolError("stat_local_files");
+    const result = await route(paths);
+    const record = recordValue(result);
+    if (record?.ok === true && Array.isArray(record.items)) {
+      return { ok: true, items: record.items as FileArtifactMeta[] };
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持查询本机文件状态", code: "GUI003" };
+}
+
+/** Generate a bounded offline thumbnail data URL for a local artifact. */
+export async function generateFileThumbnail(
+  path: string,
+  maxEdgePx?: number,
+): Promise<FileThumbnailResult> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.generateFileThumbnail;
+    if (!route) return demProtocolError("generate_file_thumbnail");
+    const result = await route(trimmed, maxEdgePx);
+    const record = recordValue(result);
+    if (record?.ok === true && typeof record.path === "string") {
+      return {
+        ok: true,
+        path: record.path,
+        data_url: typeof record.data_url === "string" ? record.data_url : null,
+        width: typeof record.width === "number" ? record.width : null,
+        height: typeof record.height === "number" ? record.height : null,
+        natural_width: typeof record.natural_width === "number" ? record.natural_width : null,
+        natural_height: typeof record.natural_height === "number" ? record.natural_height : null,
+        fallback_reason:
+          typeof record.fallback_reason === "string" ? record.fallback_reason : null,
+      };
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持生成本机缩略图", code: "GUI003" };
+}
+
+/** Read a unified, read-only artifact preview payload for the right-side pane. */
+export async function previewFileArtifact(path: string): Promise<FilePreviewPayloadResult> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.previewFileArtifact;
+    if (!route) return demProtocolError("preview_file_artifact");
+    const result = await route(trimmed);
+    const record = recordValue(result);
+    if (record?.ok === true && typeof record.kind === "string") {
+      return record as FilePreviewPayloadResult;
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持预览本机文件", code: "GUI003" };
+}
+
+/** Open an authorized local file with the native OS application picker. */
+export async function openLocalFileWith(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.openLocalFileWith;
+    if (!route) return demProtocolError("open_local_file_with");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持选择应用打开文件", code: "GUI003" };
+}
+
+/** Save an authorized local file to a user-selected path via the native OS dialog. */
+export async function saveLocalFileAs(path: string): Promise<SaveLocalFileAsResult> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.saveLocalFileAs;
+    if (!route) return demProtocolError("save_local_file_as");
+    const result = await route(trimmed);
+    const record = recordValue(result);
+    if (record?.ok === true) {
+      return record as SaveLocalFileAsResult;
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持另存为本机文件", code: "GUI003" };
+}
+
+/** Copy the canonical OS path of a verified local file to the clipboard. */
+export async function copyLocalFilePath(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.copyLocalFilePath;
+    if (!route) return demProtocolError("copy_local_file_path");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持复制本机文件路径", code: "GUI003" };
+}
+
+/** Copy one or more real OS file objects to the system clipboard (CF_HDROP / NSURL). */
+export async function copyLocalFilesToClipboard(paths: string[]): Promise<CopyLocalFilesResult> {
+  const filtered = paths.map((p) => p.trim()).filter(Boolean);
+  if (filtered.length === 0) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.copyLocalFilesToClipboard;
+    if (!route) return demProtocolError("copy_local_files_to_clipboard");
+    const result = await route(filtered);
+    const record = recordValue(result);
+    if (record?.ok === true && typeof record.count === "number") {
+      return {
+        ok: true,
+        count: record.count,
+        paths: Array.isArray(record.paths) ? (record.paths as string[]) : filtered,
+      };
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持复制文件对象到剪贴板", code: "GUI003" };
+}
+
+/** Open the parent directory of an authorized file (or a verified directory) in a terminal. */
+export async function openLocalDirInTerminal(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "目录路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.openLocalDirInTerminal;
+    if (!route) return demProtocolError("open_local_dir_in_terminal");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持在终端中打开目录", code: "GUI003" };
 }
 
 export async function minimizeNativeWindow(): Promise<SimpleOk> {
