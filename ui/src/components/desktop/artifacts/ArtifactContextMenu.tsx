@@ -137,14 +137,24 @@ export function ArtifactContextMenu({
       }
     };
     const onBlurOrScroll = () => onClose();
+    const onScroll = (event: Event) => {
+      if (panelRef.current && event.target instanceof Node && panelRef.current.contains(event.target)) {
+        return;
+      }
+      onClose();
+    };
 
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("resize", onBlurOrScroll);
+    window.addEventListener("blur", onBlurOrScroll);
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", onBlurOrScroll);
+      window.removeEventListener("blur", onBlurOrScroll);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [open, onClose]);
 

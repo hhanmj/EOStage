@@ -118,3 +118,37 @@ test("ArtifactContextMenu closes on Escape key", () => {
   fireEvent.keyDown(document, { key: "Escape" });
   assert.equal(closed, 1);
 });
+
+test("ArtifactContextMenu closes on capture scroll outside menu and window blur", () => {
+  let closed = 0;
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <div data-testid="scroll-container">
+        <ArtifactContextMenu
+          open
+          anchorX={80}
+          anchorY={80}
+          item={SAMPLE_ITEM}
+          onClose={() => {
+            closed += 1;
+          }}
+          onAction={() => {}}
+        />
+      </div>
+    </I18nProvider>,
+  );
+
+  // Scrolling inside the menu itself must NOT dismiss it.
+  const menu = document.body.querySelector('[data-testid="artifact-context-menu"]') as HTMLElement;
+  menu.dispatchEvent(new Event("scroll", { bubbles: false }));
+  assert.equal(closed, 0);
+
+  // Non-bubbling scroll event on a nested container MUST dismiss via capture listener.
+  const container = view.getByTestId("scroll-container");
+  container.dispatchEvent(new Event("scroll", { bubbles: false }));
+  assert.equal(closed, 1);
+
+  // Window blur also dismisses the fixed portal menu.
+  window.dispatchEvent(new Event("blur"));
+  assert.equal(closed, 2);
+});

@@ -84,6 +84,7 @@ impl FileArtifactCategory {
 #[serde(rename_all = "snake_case")]
 pub struct FileArtifactMeta {
     pub path: String,
+    pub canonical_path: Option<String>,
     pub file_name: String,
     pub directory: String,
     pub extension: String,
@@ -256,8 +257,9 @@ fn modified_time_ns_and_ms(meta: &std::fs::Metadata) -> (u128, Option<u64>) {
     (ns, ms)
 }
 
-pub fn stat_single_file(resolved: &Path) -> FileArtifactMeta {
-    let path_str = resolved.to_string_lossy().to_string();
+pub fn stat_single_file(requested_raw: &str, resolved: &Path) -> FileArtifactMeta {
+    let requested_key = requested_raw.trim().to_string();
+    let canonical_str = resolved.to_string_lossy().to_string();
     let file_name = resolved
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -276,7 +278,8 @@ pub fn stat_single_file(resolved: &Path) -> FileArtifactMeta {
         Ok(meta) if meta.is_file() => {
             let (_, modified_at_ms) = modified_time_ns_and_ms(&meta);
             FileArtifactMeta {
-                path: path_str,
+                path: requested_key,
+                canonical_path: Some(canonical_str),
                 file_name,
                 directory,
                 extension,
@@ -287,7 +290,8 @@ pub fn stat_single_file(resolved: &Path) -> FileArtifactMeta {
             }
         }
         _ => FileArtifactMeta {
-            path: path_str,
+            path: requested_key,
+            canonical_path: Some(canonical_str),
             file_name,
             directory,
             extension,
@@ -316,6 +320,7 @@ pub fn stat_missing_file_hint(raw_path: &str) -> FileArtifactMeta {
         .to_ascii_lowercase();
     FileArtifactMeta {
         path: raw_path.trim().to_string(),
+        canonical_path: None,
         file_name,
         directory,
         extension: extension.clone(),
@@ -871,12 +876,166 @@ fn encode_bounded_thumbnail_data_url(
     }
 }
 
-fn is_webp_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*bytes.get(pos)?);
+        pos += 1;
+        if len == 0 {
+            return Some(pos);
+        }
+        pos = pos.checked_add(len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
 }
 
-fn is_gif_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a")
+/// Strictly parse GIF logical screen and frame descriptor dimensions to block
+/// decompression bombs (`> 16384px` per edge or `> 64 MP` single/cumulative).
+fn parse_gif_header_dims(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 13 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
+        return Err("invalid GIF signature".to_string());
+    }
+    let ls_w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let ls_h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    check_image_dims(ls_w, ls_h)?;
+
+    let packed = bytes[10];
+    let mut pos = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct_size = 3usize << ((packed & 0x07) + 1);
+        pos = pos
+            .checked_add(gct_size)
+            .ok_or_else(|| "GIF table overflow".to_string())?;
+        if pos > bytes.len() {
+            return Err("truncated GIF global color table".to_string());
+        }
+    }
+
+    let mut total_pixels: u64 = 0;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x3B => break, // GIF trailer
+            0x21 => {
+                // Extension introducer + label + sub-blocks
+                pos = skip_gif_sub_blocks(bytes, pos + 2)
+                    .ok_or_else(|| "truncated GIF extension".to_string())?;
+            }
+            0x2C => {
+                // Image descriptor: 10 bytes header
+                if pos + 10 > bytes.len() {
+                    return Err("truncated GIF frame descriptor".to_string());
+                }
+                let fw = u32::from(u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]));
+                let fh = u32::from(u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]));
+                check_image_dims(fw, fh)?;
+                total_pixels = total_pixels
+                    .checked_add(u64::from(fw) * u64::from(fh))
+                    .ok_or_else(|| "GIF frame pixel overflow".to_string())?;
+                if total_pixels > MAX_IMAGE_PIXELS {
+                    return Err("GIF cumulative frame pixels exceed safety limit".to_string());
+                }
+                let l_packed = bytes[pos + 9];
+                pos += 10;
+                if (l_packed & 0x80) != 0 {
+                    let lct_size = 3usize << ((l_packed & 0x07) + 1);
+                    pos = pos
+                        .checked_add(lct_size)
+                        .ok_or_else(|| "GIF local table overflow".to_string())?;
+                }
+                // Skip LZW minimum code size + image sub-blocks
+                pos = skip_gif_sub_blocks(bytes, pos + 1)
+                    .ok_or_else(|| "truncated GIF image data".to_string())?;
+            }
+            _ => break,
+        }
+    }
+    Ok((ls_w, ls_h))
+}
+
+/// Strictly parse WebP RIFF container dimensions (`VP8X`, `VP8L`, `VP8 `).
+fn parse_webp_header_dims(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err("invalid WebP signature".to_string());
+    }
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(chunk_size)
+            .ok_or_else(|| "WebP chunk overflow".to_string())?;
+        if data_end > bytes.len() {
+            return Err("truncated WebP chunk".to_string());
+        }
+        let data = &bytes[data_start..data_end];
+        let dims = match fourcc {
+            b"VP8X" if data.len() >= 10 => {
+                let w = 1 + u32::from_le_bytes([data[4], data[5], data[6], 0]);
+                let h = 1 + u32::from_le_bytes([data[7], data[8], data[9], 0]);
+                Some((w, h))
+            }
+            b"VP8L" if data.len() >= 5 && data[0] == 0x2F => {
+                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                Some((w, h))
+            }
+            b"VP8 " if data.len() >= 10 && data[3..6] == [0x9D, 0x01, 0x2A] => {
+                let w = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3FFF);
+                let h = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3FFF);
+                Some((w, h))
+            }
+            _ => None,
+        };
+        if let Some((w, h)) = dims {
+            check_image_dims(w, h)?;
+            return Ok((w, h));
+        }
+        let padded = chunk_size + (chunk_size & 1);
+        offset = data_start
+            .checked_add(padded)
+            .ok_or_else(|| "WebP chunk offset overflow".to_string())?;
+    }
+    Err("missing recognized WebP dimension chunk".to_string())
+}
+
+fn bounded_passthrough_thumbnail(
+    path_str: &str,
+    mime: &str,
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> FileThumbnailResponse {
+    if width > MAX_THUMBNAIL_EDGE || height > MAX_THUMBNAIL_EDGE {
+        return fallback_thumbnail(path_str, "passthrough_dimensions_exceed_cap");
+    }
+    // Check encoded size before allocating base64 string (4/3 expansion + header prefix).
+    let estimated_len = bytes.len().div_ceil(3) * 4 + 32;
+    if estimated_len > MAX_THUMBNAIL_OUTPUT_BYTES {
+        return fallback_thumbnail(path_str, "thumbnail_too_large");
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let data_url = format!("data:{mime};base64,{encoded}");
+    if data_url.len() > MAX_THUMBNAIL_OUTPUT_BYTES {
+        return fallback_thumbnail(path_str, "thumbnail_too_large");
+    }
+    FileThumbnailResponse {
+        ok: true,
+        path: path_str.to_string(),
+        data_url: Some(data_url),
+        width: Some(width),
+        height: Some(height),
+        natural_width: Some(width),
+        natural_height: Some(height),
+        fallback_reason: Some("passthrough_bounded".to_string()),
+    }
 }
 
 fn fallback_thumbnail(path: &str, reason: &str) -> FileThumbnailResponse {
@@ -1004,22 +1163,12 @@ pub fn generate_file_thumbnail(
                             fallback_reason: None,
                         }
                     }
-                    Err(err)
-                        if err.contains("interlaced")
-                            && bytes.len() as u64 <= MAX_PASSTHROUGH_IMAGE_BYTES =>
-                    {
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        FileThumbnailResponse {
-                            ok: true,
-                            path: path_str.clone(),
-                            data_url: Some(format!("data:image/png;base64,{encoded}")),
-                            width: None,
-                            height: None,
-                            natural_width: None,
-                            natural_height: None,
-                            fallback_reason: Some("passthrough_bounded".to_string()),
+                    Err(err) if err.contains("interlaced") => match parse_png_header(&bytes) {
+                        Ok((w, h, _, _, _)) => {
+                            bounded_passthrough_thumbnail(&path_str, "image/png", &bytes, w, h)
                         }
-                    }
+                        Err(_) => return Err("V3_THUMBNAIL_DIMENSION_DENIED".to_string()),
+                    },
                     Err(err) => return Err(err),
                 },
                 "jpg" | "jpeg" => {
@@ -1052,38 +1201,24 @@ pub fn generate_file_thumbnail(
                         fallback_reason: None,
                     }
                 }
-                "webp"
-                    if is_webp_magic(&bytes)
-                        && bytes.len() as u64 <= MAX_PASSTHROUGH_IMAGE_BYTES =>
-                {
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    FileThumbnailResponse {
-                        ok: true,
-                        path: path_str.clone(),
-                        data_url: Some(format!("data:image/webp;base64,{encoded}")),
-                        width: None,
-                        height: None,
-                        natural_width: None,
-                        natural_height: None,
-                        fallback_reason: Some("passthrough_bounded".to_string()),
+                "webp" => match parse_webp_header_dims(&bytes) {
+                    Ok((w, h)) => {
+                        bounded_passthrough_thumbnail(&path_str, "image/webp", &bytes, w, h)
                     }
-                }
-                "gif"
-                    if is_gif_magic(&bytes)
-                        && bytes.len() as u64 <= MAX_PASSTHROUGH_IMAGE_BYTES =>
-                {
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    FileThumbnailResponse {
-                        ok: true,
-                        path: path_str.clone(),
-                        data_url: Some(format!("data:image/gif;base64,{encoded}")),
-                        width: None,
-                        height: None,
-                        natural_width: None,
-                        natural_height: None,
-                        fallback_reason: Some("passthrough_bounded".to_string()),
+                    Err(e) if e.contains("safety limit") => {
+                        return Err("V3_THUMBNAIL_DIMENSION_DENIED".to_string());
                     }
-                }
+                    Err(_) => fallback_thumbnail(&path_str, "icon_fallback"),
+                },
+                "gif" => match parse_gif_header_dims(&bytes) {
+                    Ok((w, h)) => {
+                        bounded_passthrough_thumbnail(&path_str, "image/gif", &bytes, w, h)
+                    }
+                    Err(e) if e.contains("safety limit") => {
+                        return Err("V3_THUMBNAIL_DIMENSION_DENIED".to_string());
+                    }
+                    Err(_) => fallback_thumbnail(&path_str, "icon_fallback"),
+                },
                 _ => fallback_thumbnail(&path_str, "icon_fallback"),
             }
         }
@@ -1392,13 +1527,37 @@ pub fn atomic_copy_file(source: &Path, destination: &Path) -> Result<u64, String
         }
         dst.sync_all()
             .map_err(|e| format!("failed to sync temp destination: {e}"))?;
+        drop(src);
         drop(dst);
         match std::fs::rename(&temp_path, destination) {
             Ok(()) => Ok(written),
             Err(_) => {
-                // Cross-volume fallback: direct copy + sync + cleanup
-                std::fs::copy(&temp_path, destination)
+                // Cross-volume fallback: explicit write + sync_all + cleanup
+                let mut reader = std::fs::File::open(&temp_path)
+                    .map_err(|e| format!("failed to reopen temp destination: {e}"))?;
+                let mut final_dst = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(destination)
                     .map_err(|e| format!("failed to finalize destination: {e}"))?;
+                let mut fb_buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = reader
+                        .read(&mut fb_buf)
+                        .map_err(|e| format!("failed to read temp destination: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    final_dst
+                        .write_all(&fb_buf[..n])
+                        .map_err(|e| format!("failed to write destination: {e}"))?;
+                }
+                final_dst
+                    .sync_all()
+                    .map_err(|e| format!("failed to sync destination: {e}"))?;
+                drop(reader);
+                drop(final_dst);
                 let _ = std::fs::remove_file(&temp_path);
                 Ok(written)
             }
@@ -1480,6 +1639,42 @@ fn alloc_and_copy_hglobal(bytes: &[u8]) -> Result<windows_sys::Win32::Foundation
 }
 
 #[cfg(target_os = "windows")]
+struct ComStaGuard {
+    should_uninit: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl ComStaGuard {
+    fn enter() -> Self {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        // SAFETY: Standard Win32 STA COM initialization for shell UI dialogs on worker threads.
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self {
+            // S_OK (0) and S_FALSE (1) require balanced CoUninitialize on exit.
+            should_uninit: hr == 0 || hr == 1,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows_sys::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::UI::Shell::DROPFILES;
@@ -1492,7 +1687,8 @@ fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
     };
     let mut wide_chars: Vec<u16> = Vec::new();
     for path in paths {
-        wide_chars.extend(path.as_os_str().encode_wide());
+        let display = crate::local_file_actions::windows_display_path(path);
+        wide_chars.extend(display.as_os_str().encode_wide());
         wide_chars.push(0);
     }
     wide_chars.push(0); // Double-NUL list terminator
@@ -1615,7 +1811,8 @@ pub(crate) fn copy_files_to_pasteboard_main_thread(paths: &[PathBuf]) -> Result<
 }
 
 pub fn copy_local_file_path(app: &tauri::AppHandle, resolved: &Path) -> Result<(), String> {
-    let text = resolved.to_string_lossy().to_string();
+    let display = crate::local_file_actions::windows_display_path(resolved);
+    let text = display.to_string_lossy().to_string();
     #[cfg(target_os = "macos")]
     {
         run_on_main_thread_sync(app, move || copy_text_to_pasteboard_main_thread(&text))
@@ -1628,7 +1825,7 @@ pub fn copy_local_file_path(app: &tauri::AppHandle, resolved: &Path) -> Result<(
         use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
         use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
-        let mut wide: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+        let mut wide: Vec<u16> = display.as_os_str().encode_wide().collect();
         wide.push(0);
         let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
         let _guard = ClipboardGuard::open_with_retry()?;
@@ -1709,7 +1906,11 @@ pub fn copy_local_files_to_clipboard(
     }
 }
 
-pub fn open_local_file_with(app: &tauri::AppHandle, resolved: &Path) -> Result<(), String> {
+pub fn open_local_file_with(
+    app: &tauri::AppHandle,
+    resolved: &Path,
+    parent_hwnd: Option<isize>,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let _ = app;
@@ -1718,7 +1919,9 @@ pub fn open_local_file_with(app: &tauri::AppHandle, resolved: &Path) -> Result<(
             SHOpenWithDialog, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
         };
 
-        let mut wide_path: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+        let _com = ComStaGuard::enter();
+        let display_path = crate::local_file_actions::windows_display_path(resolved);
+        let mut wide_path: Vec<u16> = display_path.as_os_str().encode_wide().collect();
         wide_path.push(0);
         let info = OPENASINFO {
             pcszFile: wide_path.as_ptr(),
@@ -1726,16 +1929,21 @@ pub fn open_local_file_with(app: &tauri::AppHandle, resolved: &Path) -> Result<(
             oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
         };
         const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+        const CO_E_NOTINITIALIZED: i32 = 0x8004_01F0u32 as i32;
         const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
-        // SAFETY: wide_path is NUL-terminated UTF-16 and outlives SHOpenWithDialog.
-        let hr = unsafe { SHOpenWithDialog(std::ptr::null_mut(), &info) };
+        let hwnd = parent_hwnd
+            .map(|h| h as *mut core::ffi::c_void)
+            .unwrap_or(std::ptr::null_mut());
+        // SAFETY: wide_path is NUL-terminated UTF-16 and outlives SHOpenWithDialog;
+        // COM STA is initialized by ComStaGuard on this thread.
+        let hr = unsafe { SHOpenWithDialog(hwnd, &info) };
         if hr >= 0 || hr == HRESULT_ERROR_CANCELLED {
             return Ok(());
         }
-        if hr == E_NOTIMPL {
+        if hr == E_NOTIMPL || hr == CO_E_NOTINITIALIZED {
             let status = std::process::Command::new("rundll32.exe")
                 .arg("shell32.dll,OpenAs_RunDLL")
-                .arg(resolved)
+                .arg(&display_path)
                 .spawn()
                 .map_err(|e| format!("failed to open Open With dialog: {e}"))?;
             let _ = status;
@@ -1745,6 +1953,7 @@ pub fn open_local_file_with(app: &tauri::AppHandle, resolved: &Path) -> Result<(
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = parent_hwnd;
         let target = resolved.to_path_buf();
         let chosen_app: Option<PathBuf> = run_on_main_thread_sync(app, move || {
             use objc2::msg_send;
@@ -1852,6 +2061,8 @@ pub fn open_local_dir_in_terminal(dir: &Path) -> Result<(), String> {
     {
         // Note: Do NOT pass CREATE_NO_WINDOW so the interactive terminal window is visible.
         // Never use cmd /C or -Command string interpolation.
+        let dir_owned = crate::local_file_actions::windows_display_path(dir);
+        let dir = dir_owned.as_path();
         let wt_candidate = std::env::var_os("LOCALAPPDATA")
             .map(|local| {
                 PathBuf::from(local)
@@ -2192,22 +2403,123 @@ mod tests {
     #[test]
     fn webp_and_gif_magic_byte_passthrough_bounded() {
         let dir = temp_test_dir("passthrough");
+        // Valid 4x4 VP8X WebP
         let webp = dir.join("sample.webp");
-        let mut fake_webp = b"RIFF\x10\x00\x00\x00WEBP".to_vec();
-        fake_webp.extend_from_slice(&[0u8; 16]);
-        std::fs::write(&webp, fake_webp).unwrap();
+        let mut valid_webp = Vec::new();
+        valid_webp.extend_from_slice(b"RIFF");
+        valid_webp.extend_from_slice(&22u32.to_le_bytes());
+        valid_webp.extend_from_slice(b"WEBP");
+        valid_webp.extend_from_slice(b"VP8X");
+        valid_webp.extend_from_slice(&10u32.to_le_bytes());
+        valid_webp.extend_from_slice(&[0u8; 4]); // flags
+        valid_webp.extend_from_slice(&[3, 0, 0]); // width - 1 = 3 -> 4px
+        valid_webp.extend_from_slice(&[3, 0, 0]); // height - 1 = 3 -> 4px
+        std::fs::write(&webp, &valid_webp).unwrap();
         let resp = generate_file_thumbnail(&webp, Some(160), None).unwrap();
         assert!(resp
             .data_url
             .as_deref()
             .unwrap()
             .starts_with("data:image/webp;base64,"));
+        assert_eq!(resp.natural_width, Some(4));
+        assert_eq!(resp.natural_height, Some(4));
+
+        // Bomb 65535x65535 GIF89a must be rejected before returning any data URL
+        let gif_bomb = dir.join("bomb.gif");
+        let mut bomb_bytes = b"GIF89a".to_vec();
+        bomb_bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        bomb_bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        bomb_bytes.extend_from_slice(&[0u8, 0, 0, 0x3B]);
+        std::fs::write(&gif_bomb, bomb_bytes).unwrap();
+        assert_eq!(
+            generate_file_thumbnail(&gif_bomb, Some(160), None).unwrap_err(),
+            "V3_THUMBNAIL_DIMENSION_DENIED"
+        );
+
+        // Bomb VP8X WebP (20000x20000) must be rejected
+        let webp_bomb = dir.join("bomb.webp");
+        let mut wb = Vec::new();
+        wb.extend_from_slice(b"RIFF");
+        wb.extend_from_slice(&22u32.to_le_bytes());
+        wb.extend_from_slice(b"WEBP");
+        wb.extend_from_slice(b"VP8X");
+        wb.extend_from_slice(&10u32.to_le_bytes());
+        wb.extend_from_slice(&[0u8; 4]);
+        let w_m1 = (20_000u32 - 1).to_le_bytes();
+        wb.extend_from_slice(&w_m1[0..3]);
+        wb.extend_from_slice(&w_m1[0..3]);
+        std::fs::write(&webp_bomb, wb).unwrap();
+        assert_eq!(
+            generate_file_thumbnail(&webp_bomb, Some(160), None).unwrap_err(),
+            "V3_THUMBNAIL_DIMENSION_DENIED"
+        );
+
+        // Oversized > 96 KiB WebP passthrough falls back cleanly to icon_fallback (data_url = None)
+        let big_webp = dir.join("big.webp");
+        let mut big = Vec::new();
+        let pad_len = 80_000u32;
+        big.extend_from_slice(b"RIFF");
+        big.extend_from_slice(&(22 + 8 + pad_len).to_le_bytes());
+        big.extend_from_slice(b"WEBP");
+        big.extend_from_slice(b"VP8X");
+        big.extend_from_slice(&10u32.to_le_bytes());
+        big.extend_from_slice(&[0u8; 4]);
+        big.extend_from_slice(&[15, 0, 0]); // 16px
+        big.extend_from_slice(&[15, 0, 0]); // 16px
+        big.extend_from_slice(b"JUNK");
+        big.extend_from_slice(&pad_len.to_le_bytes());
+        big.extend(std::iter::repeat_n(0u8, pad_len as usize));
+        std::fs::write(&big_webp, big).unwrap();
+        let big_resp = generate_file_thumbnail(&big_webp, Some(160), None).unwrap();
+        assert!(big_resp.data_url.is_none());
+        assert_eq!(
+            big_resp.fallback_reason.as_deref(),
+            Some("thumbnail_too_large")
+        );
+
+        // Interlaced PNG larger than 512px must fall back instead of passing raw full-res bytes
+        let interlaced = dir.join("interlaced.png");
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&1024u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&1024u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        ihdr[12] = 1; // Adam7 interlace
+        let mut ipng = Vec::new();
+        ipng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_write_chunk(&mut ipng, b"IHDR", &ihdr);
+        png_write_chunk(&mut ipng, b"IDAT", &[]);
+        png_write_chunk(&mut ipng, b"IEND", &[]);
+        std::fs::write(&interlaced, ipng).unwrap();
+        let ipng_resp = generate_file_thumbnail(&interlaced, Some(160), None).unwrap();
+        assert!(ipng_resp.data_url.is_none());
+        assert_eq!(
+            ipng_resp.fallback_reason.as_deref(),
+            Some("passthrough_dimensions_exceed_cap")
+        );
 
         let bad_webp = dir.join("bad.webp");
         std::fs::write(&bad_webp, b"not actually webp").unwrap();
         let fallback = generate_file_thumbnail(&bad_webp, Some(160), None).unwrap();
         assert!(fallback.data_url.is_none());
         assert_eq!(fallback.fallback_reason.as_deref(), Some("icon_fallback"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_single_file_preserves_requested_path_key() {
+        let dir = temp_test_dir("stat-key");
+        let f = dir.join("plot.csv");
+        std::fs::write(&f, "a,b\n1,2\n").unwrap();
+        let canonical = std::fs::canonicalize(&f).unwrap();
+        let requested_alias = f.to_string_lossy().to_string();
+        let meta = stat_single_file(&requested_alias, &canonical);
+        assert_eq!(meta.path, requested_alias);
+        assert_eq!(
+            meta.canonical_path.as_deref(),
+            Some(canonical.to_string_lossy().as_ref())
+        );
+        assert!(meta.exists);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

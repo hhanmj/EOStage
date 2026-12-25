@@ -48,6 +48,21 @@ export interface ArtifactFilesPanelProps {
   files: readonly AgentExportCard[];
   selectedPath: string | null;
   onSelectPath: (path: string) => void;
+  onPreviewFile?: (path: string) => Promise<FilePreviewPayloadResult>;
+  onStatFiles?: (paths: string[]) => Promise<{ ok: true; items: FileArtifactMeta[] } | { ok: false; error: string }>;
+  onLoadThumbnail?: (path: string, maxEdgePx?: number) => Promise<{ ok: true; data_url: string | null } | { ok: false; error: string }>;
+}
+
+function fileFormatOf(file: Pick<AgentExportCard, "format" | "filename">): string {
+  const explicit = (file.format || "").trim().replace(/^\./, "");
+  if (explicit) return explicit;
+  const idx = (file.filename || "").lastIndexOf(".");
+  return idx >= 0 && idx + 1 < file.filename.length ? file.filename.slice(idx + 1) : "";
+}
+
+function isMacHost(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /mac/i.test(navigator.platform || navigator.userAgent || "");
 }
 
 function matchesCategory(format: string, filter: ArtifactFilterCategory): boolean {
@@ -69,6 +84,9 @@ export function ArtifactFilesPanel({
   files,
   selectedPath,
   onSelectPath,
+  onPreviewFile = previewFileArtifact,
+  onStatFiles,
+  onLoadThumbnail = generateFileThumbnail,
 }: ArtifactFilesPanelProps) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -104,7 +122,7 @@ export function ArtifactFilesPanel({
   const filteredFiles = useMemo(() => {
     const q = query.trim().toLowerCase();
     return uniqueFiles.filter((f) => {
-      const ext = f.format || f.filename.split(".").pop() || "";
+      const ext = fileFormatOf(f);
       if (!matchesCategory(ext, category)) return false;
       if (!q) return true;
       return (
@@ -126,7 +144,7 @@ export function ArtifactFilesPanel({
   const refreshMetadata = useCallback(async () => {
     const paths = uniqueFiles.map((f) => f.path).filter(Boolean);
     if (paths.length === 0) return;
-    const res = await statLocalFiles(paths);
+    const res = onStatFiles ? await onStatFiles(paths) : await statLocalFiles(paths);
     if (res.ok) {
       const next: Record<string, FileArtifactMeta> = {};
       for (const item of res.items) next[item.path] = item;
@@ -134,13 +152,13 @@ export function ArtifactFilesPanel({
     }
     setThumbs({});
     setReloadNonce((n) => n + 1);
-  }, [uniqueFiles]);
+  }, [onStatFiles, uniqueFiles]);
 
   useEffect(() => {
     let cancelled = false;
     for (const file of uniqueFiles) {
-      if (!isVisualArtifactFormat(file.format || "")) continue;
-      void generateFileThumbnail(file.path, 96)
+      if (!isVisualArtifactFormat(fileFormatOf(file))) continue;
+      void onLoadThumbnail(file.path, 96)
         .then((res) => {
           if (cancelled || !res.ok) return;
           setThumbs((prev) => ({ ...prev, [file.path]: res.data_url }));
@@ -150,7 +168,7 @@ export function ArtifactFilesPanel({
     return () => {
       cancelled = true;
     };
-  }, [uniqueFiles, reloadNonce]);
+  }, [onLoadThumbnail, uniqueFiles, reloadNonce]);
 
   useEffect(() => {
     if (!activeFile) {
@@ -160,7 +178,7 @@ export function ArtifactFilesPanel({
     let cancelled = false;
     setPreview({ status: "loading" });
     setZoomFull(false);
-    void previewFileArtifact(activeFile.path)
+    void onPreviewFile(activeFile.path)
       .then((res) => {
         if (cancelled) return;
         if (!res.ok) {
@@ -179,7 +197,7 @@ export function ArtifactFilesPanel({
     return () => {
       cancelled = true;
     };
-  }, [activeFile?.path, reloadNonce]);
+  }, [activeFile?.path, onPreviewFile, reloadNonce]);
 
   const flashNotice = (msg: string) => {
     setStatusNotice(msg);
@@ -337,8 +355,9 @@ export function ArtifactFilesPanel({
               const meta = metaMap[file.path];
               const missing = meta?.exists === false;
               const isSelected = activeFile?.path === file.path;
-              const Icon = artifactCategoryIcon(file.format || "");
+              const Icon = artifactCategoryIcon(fileFormatOf(file));
               const thumb = thumbs[file.path] ?? null;
+              const displayFormat = fileFormatOf(file) || meta?.extension || "";
 
               return (
                 <li key={file.path}>
@@ -386,7 +405,7 @@ export function ArtifactFilesPanel({
                         {file.filename}
                       </span>
                       <span className="block truncate text-xs text-sp-text-muted tabular-nums">
-                        {(file.format || "").toUpperCase()} ·{" "}
+                        {displayFormat.toUpperCase()} ·{" "}
                         {formatArtifactSize(meta?.size_bytes ?? file.size_bytes)}
                         {missing ? ` · ${t("agent.fileActions.missing")}` : ""}
                       </span>
@@ -454,12 +473,12 @@ export function ArtifactFilesPanel({
               </button>
               <button
                 type="button"
-                title={t("agent.fileActions.revealWin")}
+                title={isMacHost() ? t("agent.fileActions.revealMac") : t("agent.fileActions.revealWin")}
                 onClick={() =>
                   void runAction("reveal", {
                     path: activeFile.path,
                     filename: activeFile.filename,
-                    format: activeFile.format,
+                    format: fileFormatOf(activeFile),
                     sizeBytes: activeFile.size_bytes,
                   })
                 }
@@ -549,7 +568,7 @@ export function ArtifactFilesPanel({
                   ) : (
                     <Maximize2 className="h-3 w-3" aria-hidden="true" />
                   )}
-                  <span>{zoomFull ? "Fit" : "100%"}</span>
+                  <span>{zoomFull ? t("agent.filesPanel.zoomFit") : t("agent.filesPanel.zoomActual")}</span>
                 </button>
               </div>
               <div
@@ -674,7 +693,7 @@ export function ArtifactFilesPanel({
                 <div className="flex flex-col items-start gap-2 rounded-sp-card border border-sp-line bg-sp-surface p-4 text-xs text-sp-text-secondary">
                   <p className="m-0">
                     {t("agent.exportedFile.previewUnsupported", {
-                      format: activeFile.format.toUpperCase(),
+                      format: fileFormatOf(activeFile).toUpperCase(),
                     })}
                   </p>
                   <button

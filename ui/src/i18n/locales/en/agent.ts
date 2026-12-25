@@ -548,6 +548,8 @@ export const agent: Messages["agent"] = {
     tableStats: "{cols} cols · {rows} rows shown",
     tableTruncated: "Showing first 200 rows",
     geoNoQuicklook: "No raster quicklook available. Open with the default app to inspect full geospatial data.",
+    zoomFit: "Fit",
+    zoomActual: "100%",
   },
   sceneDrawer: {
     title: "Selected Scene",

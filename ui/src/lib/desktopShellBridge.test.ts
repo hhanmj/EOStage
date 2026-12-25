@@ -3180,6 +3180,69 @@ test("Tauri Open and Reveal accept the host-validated canonical identity", async
   });
 });
 
+test("Tauri Slice A native file action commands route through named commands", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge(
+    {
+      invoke: async (command, args) => {
+        calls.push({ command, args });
+        switch (command) {
+          case "application_stat_local_files":
+            return { ok: true, items: [] };
+          case "application_generate_file_thumbnail":
+            return { ok: true, path: "/tmp/a.png", data_url: null };
+          case "application_preview_file_artifact":
+            return { ok: true, kind: "text", path: "/tmp/a.txt", content: "ok", truncated: false, size_bytes: 2, language_hint: "text" };
+          case "application_open_local_file_with":
+          case "application_copy_local_file_path":
+            return { ok: true, path: "/tmp/a.txt" };
+          case "application_save_local_file_as":
+            return { ok: true, cancelled: true };
+          case "application_copy_local_files_to_clipboard":
+            return { ok: true, count: 1, paths: ["/tmp/a.txt"] };
+          case "application_open_local_dir_in_terminal":
+            return { ok: true, directory: "/tmp" };
+          default:
+            throw new Error(`unexpected command ${command}`);
+        }
+      },
+      getCurrentWindow: () => ({
+        minimize: async () => undefined,
+        toggleMaximize: async () => undefined,
+        close: async () => undefined,
+        innerSize: async () => ({ width: 100, height: 100 }),
+        startResizeDragging: async () => undefined,
+      }),
+      open: async () => null,
+    },
+    "tauri://localhost/",
+    false,
+  );
+
+  assert.equal((await bridge.application.statLocalFiles!(["/tmp/a.txt"])).ok, true);
+  assert.equal((await bridge.application.generateFileThumbnail!("/tmp/a.png", 160)).ok, true);
+  assert.equal((await bridge.application.previewFileArtifact!("/tmp/a.txt")).ok, true);
+  assert.equal((await bridge.application.openLocalFileWith!("/tmp/a.txt")).ok, true);
+  assert.equal((await bridge.application.saveLocalFileAs!("/tmp/a.txt")).ok, true);
+  assert.equal((await bridge.application.copyLocalFilePath!("/tmp/a.txt")).ok, true);
+  assert.equal((await bridge.application.copyLocalFilesToClipboard!(["/tmp/a.txt"])).ok, true);
+  assert.equal((await bridge.application.openLocalDirInTerminal!("/tmp/a.txt")).ok, true);
+
+  assert.deepEqual(
+    calls.map((c) => c.command),
+    [
+      "application_stat_local_files",
+      "application_generate_file_thumbnail",
+      "application_preview_file_artifact",
+      "application_open_local_file_with",
+      "application_save_local_file_as",
+      "application_copy_local_file_path",
+      "application_copy_local_files_to_clipboard",
+      "application_open_local_dir_in_terminal",
+    ],
+  );
+});
+
 test("Tauri raster probe availability uses the named native command", async () => {
   const calls: Array<{ command: string; args: unknown }> = [];
   const bridge = createTauriDesktopShellBridge({

@@ -547,6 +547,8 @@ export const agent: Messages["agent"] = {
     tableStats: "{cols} 列 · {rows} 行を表示",
     tableTruncated: "先頭 200 行のみ表示",
     geoNoQuicklook: "ラスタのクイックルックは利用できません。既定のアプリで開いて確認してください。",
+    zoomFit: "全体表示",
+    zoomActual: "100%",
   },
   sceneDrawer: {
     title: "選択シーン詳細",

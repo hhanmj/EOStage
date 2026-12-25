@@ -545,6 +545,8 @@ export const agent = {
     tableStats: "{cols} 列 · {rows} 行预览",
     tableTruncated: "仅显示前 200 行",
     geoNoQuicklook: "暂无可用的栅格快视图，可使用默认应用打开查看完整空间数据。",
+    zoomFit: "适应",
+    zoomActual: "100%",
   },
   sceneDrawer: {
     title: "已选景详情",

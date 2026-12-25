@@ -12567,7 +12567,7 @@ pub async fn application_stat_local_files(
                 default_root.as_deref(),
                 &approved_exports,
             ) {
-                Ok(resolved) => out.push(crate::file_actions::stat_single_file(&resolved)),
+                Ok(resolved) => out.push(crate::file_actions::stat_single_file(&raw, &resolved)),
                 Err(_) => out.push(crate::file_actions::stat_missing_file_hint(&raw)),
             }
         }
@@ -12667,8 +12667,12 @@ pub async fn application_open_local_file_with(
     )
     .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
+    #[cfg(target_os = "windows")]
+    let parent_hwnd = window.hwnd().ok().map(|h| h.0 as isize);
+    #[cfg(not(target_os = "windows"))]
+    let parent_hwnd: Option<isize> = None;
     tauri::async_runtime::spawn_blocking(move || {
-        crate::file_actions::open_local_file_with(&app, &resolved).map_err(|error| {
+        crate::file_actions::open_local_file_with(&app, &resolved, parent_hwnd).map_err(|error| {
             ShellError::application_service_with_context("V3_OPEN_LOCAL_FILE_WITH_FAILED", error)
         })
     })
@@ -12705,10 +12709,12 @@ pub async fn application_save_local_file_as(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "artifact".to_string());
     let app_for_dialog = app.clone();
+    let window_for_dialog = window.clone();
     let chosen = tauri::async_runtime::spawn_blocking(move || {
         app_for_dialog
             .dialog()
             .file()
+            .set_parent(&window_for_dialog)
             .set_file_name(&file_name)
             .blocking_save_file()
     })

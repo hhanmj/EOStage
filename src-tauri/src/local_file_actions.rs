@@ -121,8 +121,44 @@ fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
 /// (e.g. clipboard multi-file copy or metadata refresh).
 pub const MAX_LOCAL_FILE_BATCH: usize = 64;
 
+/// Strip Windows verbatim drive prefix (`\\?\C:\...` -> `C:\...`) while
+/// preserving non-drive device/UNC prefixes untouched so callers reject them.
+#[cfg(any(windows, test))]
+pub fn strip_verbatim_drive_prefix_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+/// Convert a canonical path to a Win32 Shell-safe display path on Windows
+/// (stripping `\\?\` for drive-letter paths). No-op on Unix.
+pub fn windows_display_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(strip_verbatim_drive_prefix_str(&path.to_string_lossy()))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 fn is_unc_or_device_path(trimmed: &str) -> bool {
-    trimmed.starts_with(r"\\") || trimmed.starts_with("//") || trimmed.starts_with(r"\??\")
+    let norm = trimmed.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\") || lower.starts_with(r"\??\") {
+        return true;
+    }
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        return !is_drive;
+    }
+    trimmed.starts_with(r"\\") || trimmed.starts_with("//")
 }
 
 /// Validate an existing real directory before revealing it in the OS file manager.
@@ -167,7 +203,7 @@ pub fn validate_local_directory_action_target(
     if !approved && !inside_export_root {
         return Err("V3_LOCAL_DIRECTORY_ROOT_DENIED".to_string());
     }
-    Ok(resolved)
+    Ok(windows_display_path(&resolved))
 }
 
 /// Directories this desktop host verified as the output of a local write. Only
@@ -254,7 +290,7 @@ pub fn validate_local_file_action_target(
     {
         return Err("V3_LOCAL_FILE_ROOT_DENIED".to_string());
     }
-    Ok(resolved)
+    Ok(windows_display_path(&resolved))
 }
 
 /// Atomically validate a batch of local file targets (`1..=64`), deduplicating
@@ -327,7 +363,7 @@ pub fn resolve_parent_directory(
     if sensitive_reason(&canonical_parent) {
         return Err("V3_LOCAL_DIRECTORY_SENSITIVE_DENIED".to_string());
     }
-    Ok(canonical_parent)
+    Ok(windows_display_path(&canonical_parent))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -403,9 +439,20 @@ pub fn open_local_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let display_path = windows_display_path(path);
         let wide_op: Vec<u16> = "open\0".encode_utf16().collect();
-        let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let mut wide_path: Vec<u16> = display_path.as_os_str().encode_wide().collect();
         wide_path.push(0);
+        let co_hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        let should_uninit = co_hr == 0 || co_hr == 1;
         // SAFETY: Both strings are valid NUL-terminated UTF-16 buffers living
         // for the full duration of ShellExecuteW; no shell command interpolation occurs.
         let code = unsafe {
@@ -418,6 +465,11 @@ pub fn open_local_file(path: &Path) -> Result<(), String> {
                 windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
             )
         } as isize;
+        if should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
         if code > 32 {
             Ok(())
         } else {
@@ -447,7 +499,7 @@ pub fn reveal_local_file(path: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     let result = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
+        .arg(format!("/select,{}", windows_display_path(path).display()))
         .output()
         .map_err(|error| error.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -468,7 +520,7 @@ pub fn reveal_local_directory(path: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     let result = std::process::Command::new("explorer.exe")
-        .arg(path.to_string_lossy().as_ref())
+        .arg(windows_display_path(path).to_string_lossy().as_ref())
         .output()
         .map_err(|error| error.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -493,6 +545,24 @@ fn command_result(result: std::process::Output, action: &str) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_verbatim_drive_prefix_normalized_and_unc_rejected() {
+        assert_eq!(
+            strip_verbatim_drive_prefix_str(r"\\?\C:\Users\demo\plot.png"),
+            r"C:\Users\demo\plot.png"
+        );
+        assert_eq!(
+            strip_verbatim_drive_prefix_str(r"\\?\UNC\server\share\plot.png"),
+            r"\\?\UNC\server\share\plot.png"
+        );
+        assert!(!is_unc_or_device_path(r"\\?\C:\Users\demo\plot.png"));
+        assert!(is_unc_or_device_path(r"\\?\UNC\server\share\plot.png"));
+        assert!(is_unc_or_device_path(r"\\.\PhysicalDrive0"));
+        assert!(is_unc_or_device_path(r"\??\C:\Windows"));
+        assert!(is_unc_or_device_path(r"\\server\share\file.png"));
+        assert!(is_unc_or_device_path("//server/share/file.png"));
+    }
 
     #[test]
     fn sensitive_roots_include_macos_library_and_windows_spellings() {
