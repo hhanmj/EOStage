@@ -88,7 +88,7 @@ impl EsdConfig {
 }
 
 /// Quality control report for multi-burst stitching and ESD estimation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EsdQcReport {
     pub burst_count: usize,
     pub esd_applied: bool,

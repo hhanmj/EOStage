@@ -329,6 +329,9 @@ function formatQcWarningPill(
     if (code === "SBAS_STACK_POST_MERGE_RMSE_HIGH") {
       return t("panels.insarWorkbench.sbasWarningPostMergeRmseHigh");
     }
+    if (code === "SBAS_NETWORK_DISCONNECTED") {
+      return t("panels.insarWorkbench.sbasWarningNetworkDisconnected");
+    }
     if (code === "Post-processing QC verdict is stale due to upstream parameter override") {
       return t("panels.insarWorkbench.qcWarnPostProcessStale");
     }
@@ -3048,18 +3051,36 @@ export function InsarNodeInspector({
                     <span className="font-mono text-sp-text">{blendLabel}</span>
                   </div>
                   {(() => {
-                    const esdElig = Boolean(
-                      (mqc as { esd_eligible?: boolean }).esd_eligible,
+                    const mqcRec = mqc as {
+                      esd_eligible?: boolean;
+                      esd_enabled?: boolean;
+                      esd_qc?: {
+                        esd_applied?: boolean;
+                        esd_azimuth_offset_px?: number;
+                        esd_coherence?: number;
+                      };
+                    };
+                    const esdElig = Boolean(mqcRec.esd_eligible);
+                    const esdEnabled = mqcRec.esd_enabled !== false;
+                    const esdApplied = Boolean(
+                      mqcRec.esd_qc?.esd_applied ?? qcReport?.metrics?.esd_applied,
                     );
-                    const esdApplied = Boolean(qcReport?.metrics?.esd_applied);
                     const esdOff =
-                      typeof qcReport?.metrics?.esd_azimuth_offset_px === "number"
-                        ? qcReport.metrics.esd_azimuth_offset_px
+                      typeof (mqcRec.esd_qc?.esd_azimuth_offset_px ??
+                        qcReport?.metrics?.esd_azimuth_offset_px) === "number"
+                        ? (mqcRec.esd_qc?.esd_azimuth_offset_px ??
+                            (qcReport?.metrics?.esd_azimuth_offset_px as number))
                         : null;
                     const esdCoh =
-                      typeof qcReport?.metrics?.esd_coherence === "number"
-                        ? qcReport.metrics.esd_coherence
+                      typeof (mqcRec.esd_qc?.esd_coherence ??
+                        qcReport?.metrics?.esd_coherence) === "number"
+                        ? (mqcRec.esd_qc?.esd_coherence ??
+                            (qcReport?.metrics?.esd_coherence as number))
                         : null;
+                    const esdHasMeta =
+                      typeof mqcRec.esd_eligible === "boolean" ||
+                      mqcRec.esd_qc != null ||
+                      qcReport?.metrics?.esd_applied !== undefined;
                     return (
                       <div
                         data-testid="insar-qc-subswath-esd-status"
@@ -3067,14 +3088,18 @@ export function InsarNodeInspector({
                       >
                         <span>{t("panels.insarWorkbench.esdRowLabel")}</span>
                         <span className="font-mono text-sp-text text-right">
-                          {!esdElig
-                            ? t("panels.insarWorkbench.esdNotTriggered")
-                            : esdApplied && esdOff !== null && esdCoh !== null
-                              ? t("panels.insarWorkbench.esdAppliedSingle", {
-                                  offset: `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`,
-                                  coh: esdCoh.toFixed(2),
-                                })
-                              : t("panels.insarWorkbench.esdSkippedLowConf")}
+                          {!esdHasMeta
+                            ? t("panels.insarWorkbench.esdLegacyUnknown")
+                            : !esdElig
+                              ? t("panels.insarWorkbench.esdNotTriggered")
+                              : !esdEnabled
+                                ? t("panels.insarWorkbench.esdDisabledManual")
+                                : esdApplied && esdOff !== null && esdCoh !== null
+                                  ? t("panels.insarWorkbench.esdAppliedSingle", {
+                                      offset: `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`,
+                                      coh: esdCoh.toFixed(2),
+                                    })
+                                  : t("panels.insarWorkbench.esdSkippedLowConf")}
                         </span>
                       </div>
                     );
@@ -3124,6 +3149,11 @@ export function InsarNodeInspector({
                     </div>
                     {(() => {
                       const esdElig = Boolean(qcReport.metrics.esd_eligible);
+                      const esdEnabled = qcReport.metrics.esd_enabled !== false;
+                      const esdMetaPresent =
+                        qcReport.metrics.esd_metadata_present === undefined
+                          ? typeof qcReport.metrics.esd_eligible === "boolean"
+                          : Boolean(qcReport.metrics.esd_metadata_present);
                       const esdApplied =
                         typeof qcReport.metrics.esd_applied_pairs === "number"
                           ? qcReport.metrics.esd_applied_pairs
@@ -3147,19 +3177,23 @@ export function InsarNodeInspector({
                         >
                           <span>{t("panels.insarWorkbench.esdRowLabel")}</span>
                           <span className="font-mono text-sp-text text-right">
-                            {!esdElig
-                              ? t("panels.insarWorkbench.esdNotTriggered")
-                              : esdApplied > 0
-                                ? t("panels.insarWorkbench.esdAppliedStack", {
-                                    applied: String(esdApplied),
-                                    total: String(totalPairs),
-                                    offset:
-                                      esdOff !== null
-                                        ? `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`
-                                        : "—",
-                                    coh: esdCoh !== null ? esdCoh.toFixed(2) : "—",
-                                  })
-                                : t("panels.insarWorkbench.esdSkippedLowConf")}
+                            {!esdMetaPresent && !esdElig && esdApplied === 0
+                              ? t("panels.insarWorkbench.esdLegacyUnknown")
+                              : !esdElig
+                                ? t("panels.insarWorkbench.esdNotTriggered")
+                                : !esdEnabled
+                                  ? t("panels.insarWorkbench.esdDisabledManual")
+                                  : esdApplied > 0
+                                    ? t("panels.insarWorkbench.esdAppliedStack", {
+                                        applied: String(esdApplied),
+                                        total: String(totalPairs),
+                                        offset:
+                                          esdOff !== null
+                                            ? `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`
+                                            : "—",
+                                        coh: esdCoh !== null ? esdCoh.toFixed(2) : "—",
+                                      })
+                                    : t("panels.insarWorkbench.esdSkippedLowConf")}
                           </span>
                         </div>
                       );
@@ -3247,6 +3281,8 @@ export function InsarNodeInspector({
                 "low_overlap_warning_pairs",
                 "max_post_merge_rewrap_rmse_rad",
                 "esd_eligible",
+                "esd_enabled",
+                "esd_metadata_present",
                 "esd_applied_pairs",
                 "esd_median_offset_px",
                 "esd_median_coherence",

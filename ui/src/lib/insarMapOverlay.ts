@@ -356,6 +356,7 @@ export function buildInsarMapOverlayFromLocalBurst(
     opacity: 0.85,
     unit,
     layerKind,
+    colormap: !isPhase && !isCoherence ? "rdbu_r" : undefined,
     p98AbsMmYr: p98,
     minMmYr:
       !isPhase && !isCoherence && typeof params.minMm === "number" && Number.isFinite(params.minMm)

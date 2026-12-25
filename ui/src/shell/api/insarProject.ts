@@ -76,6 +76,7 @@ export interface InsarRunMetricsSnapshot {
   p98_abs_mm_yr?: number | null;
   valid_sampled_pixels?: number | null;
   duration_ms_total?: number | null;
+  colormap?: string | null;
 }
 
 export interface InsarProjectRunEntry {

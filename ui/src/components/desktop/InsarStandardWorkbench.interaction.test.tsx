@@ -5470,3 +5470,198 @@ test("Scientific upgrades: colormap switcher, denoise/scale controls, info_notes
   assert.ok(pTxt.includes("QC Contract Version"), pTxt);
   assert.ok(!pTxt.includes("mode_quality_contract_version"), "raw snake_case must not leak");
 });
+
+test("Carbon R1 + Codex R1: local burst rdbu_r sign parity, compare legacy default, true P95 floor, fail-closed RISK badge, and 4 ESD states", async () => {
+  setCurrentLocale("en");
+  const { buildInsarMapOverlayFromLocalBurst } = await import("@/lib/insarMapOverlay");
+  const { InsarRunCompareView } = await import("./InsarRunCompareView");
+  const { InsarModeQualityCard } = await import("./InsarModeQualityCard");
+  const { InsarSyncedViewport } = await import("./InsarSyncedViewport");
+
+  // (1) Carbon Blocker-1: local burst LOS overlay MUST explicitly use rdbu_r!
+  const localOv = buildInsarMapOverlayFromLocalBurst({
+    projectId: "p_local",
+    title: "Local Pair",
+    workspaceDir: "/tmp/local",
+    pngDataUrl: "data:image/png;base64,AAAA",
+    wgs84Bbox: [98.0, 31.0, 99.0, 32.0],
+    layerKind: "los_displacement",
+    p98AbsMm: 20,
+  });
+  assert.equal(localOv?.colormap, "rdbu_r");
+
+  // (2) Codex M1: legacy run snapshot without colormap defaults to rdbu_r in RunCompareView!
+  const cmpView = render(
+    React.createElement(InsarRunCompareView, {
+      runs: [
+        {
+          run_id: "r_legacy",
+          recipe_id: "sop_02_local_sbas",
+          l2_engine: "rust_local",
+          created_at: "2026-12-20T00:00:00Z",
+          final_state: "completed",
+          param_overrides_snapshot: {},
+          metrics: { p98_abs_mm_yr: 18 },
+          preview_png_data_url: "data:image/png;base64,AAAA",
+        },
+        {
+          run_id: "r_turbo",
+          recipe_id: "sop_02_local_sbas",
+          l2_engine: "rust_local",
+          created_at: "2026-12-25T00:00:00Z",
+          final_state: "completed",
+          param_overrides_snapshot: {},
+          metrics: { p98_abs_mm_yr: 18, colormap: "turbo_r" },
+          preview_png_data_url: "data:image/png;base64,AAAA",
+        },
+      ],
+      selectedRunIds: ["r_legacy", "r_turbo"],
+    }),
+  );
+  assert.equal(
+    cmpView.getByTestId("insar-run-compare-colorbar-r_legacy").getAttribute("data-colormap"),
+    "rdbu_r",
+  );
+  assert.equal(
+    cmpView.getByTestId("insar-run-compare-colorbar-r_turbo").getAttribute("data-colormap"),
+    "turbo_r",
+  );
+
+  // (3) Carbon Minor-1: missing stable_rms MUST keep RISK badge (not calm unverified-ROI info)!
+  const mqView = render(
+    React.createElement(InsarModeQualityCard, {
+      verdict: {
+        contract_version: 2,
+        schema_version: 2,
+        base_mode: "no",
+        corrected_mode: "height_correlation",
+        mode: "height_correlation",
+        comparison_scope: "no_vs_corrected_mintpy_products",
+        status: "RISK",
+        verdict_id: "v1",
+        provenance: {},
+        reasons: [
+          {
+            code: "SIGNAL_RETENTION_UNVERIFIED",
+            severity: "RISK",
+            message: "no ROI",
+          },
+        ],
+        metrics: {
+          valid_pixels: { retention_ratio: 0.95 },
+        },
+        thresholds: {},
+        inputs: {},
+      },
+    }),
+  );
+  assert.ok((mqView.getByTestId("insar-mode-quality-badge").textContent ?? "").includes("RISK"));
+
+  // (4) Codex m2: KPI shows true P95 (2.00 mm/yr) while colorbar safely uses display_vabs_mm_yr (10).
+  const vpView = render(
+    React.createElement(InsarSyncedViewport, {
+      activeNodeId: "post_process",
+      activeRecipeId: "sop_02_local_sbas",
+      compareMode: false,
+      runs: [],
+      selectedCompareRunIds: [],
+      scenes: [],
+      pairingNetwork: null,
+      linkedStack: null,
+      jobsPanelNode: null,
+      hasResults: true,
+      resultMeta: "Low motion",
+      overviewPreviewDataUrl: "data:image/png;base64,AAAA",
+      overviewStats: {
+        min_mm_yr: -2.0,
+        max_mm_yr: 2.0,
+        p95_abs_mm_yr: 2.0,
+        display_vabs_mm_yr: 10.0,
+        p98_abs_mm_yr: 10.0,
+        full_valid_pixels: 1200,
+      },
+      logs: [],
+      workspaceDir: "/tmp/ws",
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.equal(
+    vpView.getByTestId("insar-viewport-velocity-colorbar").getAttribute("data-vabs"),
+    "10",
+  );
+  assert.ok((vpView.container.textContent ?? "").includes("2.00 mm/yr"));
+
+  // (5) Carbon Major-2 / Codex m1: ESD manually disabled & legacy cache without ESD metadata.
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  const stackNode = sop02.nodes.find((n) => n.node_id === "l2_local_ifg_stack")!;
+  const esdView = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "p_esd",
+      recipe: sop02,
+      node: stackNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l2_local_ifg_stack",
+        layer: "L2",
+        status: "pass",
+        stale_due_to_override: false,
+        metrics: {
+          subswaths: ["IW2", "IW3"],
+          pair_count: 5,
+          esd_eligible: true,
+          esd_enabled: false,
+          esd_metadata_present: true,
+          esd_applied_pairs: 0,
+        },
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  fireEvent.click(esdView.getByTestId("insar-inspector-tab-qc"));
+  assert.ok(
+    (esdView.getByTestId("insar-qc-sbas-esd-status").textContent ?? "").includes(
+      "Disabled manually",
+    ),
+  );
+  esdView.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "p_esd",
+      recipe: sop02,
+      node: stackNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l2_local_ifg_stack",
+        layer: "L2",
+        status: "pass",
+        stale_due_to_override: false,
+        metrics: {
+          subswaths: ["IW2", "IW3"],
+          pair_count: 5,
+          esd_eligible: false,
+          esd_metadata_present: false,
+          esd_applied_pairs: 0,
+        },
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.ok(
+    (esdView.getByTestId("insar-qc-sbas-esd-status").textContent ?? "").includes("Legacy cache"),
+  );
+});

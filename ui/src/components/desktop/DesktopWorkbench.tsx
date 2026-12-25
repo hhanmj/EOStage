@@ -4835,11 +4835,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             snapshotLayer.provenance.topographicResidual !== "false",
         });
         if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
+        const displayGen = ++insarMapDisplayGenRef.current;
         const ov = (await insarMintpyQueryResult({
           workspace_dir: snapshotLayer.workspaceDir,
           conda_env_path: snapshotLayer.condaEnvPath,
+          colormap: normalizeVelocityColormap(snapshotLayer.colormap),
+          min_spatial_coh: snapshotLayer.minSpatialCoh ?? 0.4,
+          max_velocity_std_mm_yr: snapshotLayer.maxVelocityStdMmYr ?? 15.0,
+          vabs_override_mm_yr: snapshotLayer.vabsOverrideMmYr ?? null,
         })) as MintpyOverviewData;
-        if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
+        if (
+          !insarMapGenTrackerRef.current.isRefApplyCurrent(refToken) ||
+          insarMapDisplayGenRef.current !== displayGen
+        ) {
+          return;
+        }
         const rebuilt = buildInsarMapOverlayFromResult({
           overview: ov,
           workspaceDir: snapshotLayer.workspaceDir,
@@ -4901,17 +4911,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ? patch.vabsOverrideMmYr
           : (snapshot.vabsOverrideMmYr ?? null);
       const gen = ++insarMapDisplayGenRef.current;
-      // Optimistically update the active colormap & filter tags so UI stays snappy
-      setInsarMapOverlay((prev) =>
-        prev && prev.id === snapshot.id
-          ? {
-              ...prev,
-              colormap: nextColormap,
-              minSpatialCoh: nextMinCoh,
-              vabsOverrideMmYr: nextVabsOverride,
-            }
-          : prev,
-      );
+      // Carbon Major-1 / Codex M3: NEVER mutate rendered legend/colormap before the
+      // replacement PNG returns from the worker; keep legend locked to rendered PNG.
       try {
         const ov = (await insarMintpyQueryResult({
           workspace_dir: snapshot.workspaceDir,
@@ -4946,7 +4947,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             : prev,
         );
       } catch {
-        // Keep previous rendered overlay on transient worker failure.
+        // Keep previous rendered overlay & legend in lockstep on worker failure.
       }
     },
     [insarMapOverlay],

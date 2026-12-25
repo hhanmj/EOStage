@@ -328,6 +328,10 @@ pub struct SbasStackReport {
     pub max_post_merge_rewrap_rmse_rad: Option<f64>,
     #[serde(default)]
     pub esd_eligible: bool,
+    #[serde(default = "default_true")]
+    pub esd_enabled: bool,
+    #[serde(default)]
+    pub esd_metadata_present: bool,
     #[serde(default)]
     pub esd_applied_pairs: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2286,6 +2290,8 @@ pub fn run_local_sbas_stack(
         low_overlap_warning_pairs,
         max_post_merge_rewrap_rmse_rad,
         esd_eligible: stack_esd_eligible,
+        esd_enabled: req.network.esd.enabled,
+        esd_metadata_present: true,
         esd_applied_pairs,
         esd_median_offset_px,
         esd_median_coherence,
@@ -2576,6 +2582,8 @@ Unwrapping type: rust_costantini_mcf\n";
             low_overlap_warning_pairs: 0,
             max_post_merge_rewrap_rmse_rad: None,
             esd_eligible: false,
+            esd_enabled: true,
+            esd_metadata_present: true,
             esd_applied_pairs: 0,
             esd_median_offset_px: None,
             esd_median_coherence: None,
@@ -2748,6 +2756,8 @@ Unwrapping type: rust_costantini_mcf\n";
             subswaths: vec!["IW2".to_owned(), "IW3".to_owned()],
             total_burst_count: 2,
             esd_eligible: false,
+            esd_enabled: true,
+            esd_qc: None,
             blend_mode: SeamBlendMode::CosineFeather { half_width_px: 6 },
             allow_subcycle_bias: false,
             seams: vec![SubswathSeamQc {

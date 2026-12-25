@@ -3617,24 +3617,36 @@ pub fn query_result(
     app_data_dir: &Path,
     req: &InsarQueryResultRequest,
 ) -> Result<serde_json::Value, ShellError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_QUERY_PNG_ID: AtomicU64 = AtomicU64::new(1);
+
     let allow_temp = cfg!(test);
     let ws = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
     let mintpy_dir = ws.join("mintpy");
+    let derived_dir = mintpy_dir.join("derived");
+    let req_uid = format!(
+        "{}_{}",
+        std::process::id(),
+        NEXT_QUERY_PNG_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let ephemeral_preview = req.preview_path.is_none();
     let preview_path = match req.preview_path.as_deref() {
         Some(raw) => validate_insar_dir(raw, allow_temp, "预览图像输出路径")?,
-        None => mintpy_dir.join("derived").join("velocity_preview.png"),
+        None => derived_dir.join(format!("velocity_preview_{req_uid}.png")),
     };
+    let map_overlay_path = derived_dir.join(format!("velocity_map_3857_{req_uid}.png"));
     let controller = ProcessTreeController::new();
     let cfg = serde_json::json!({
         "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
         "preview_path": preview_path.to_string_lossy().to_string(),
+        "map_overlay_path": map_overlay_path.to_string_lossy().to_string(),
         "signal_mask": req.signal_mask,
         "colormap": req.colormap,
         "min_spatial_coh": req.min_spatial_coh,
         "max_velocity_std_mm_yr": req.max_velocity_std_mm_yr,
         "vabs_override_mm_yr": req.vabs_override_mm_yr,
     });
-    let (mut val, _) = run_worker_sync(
+    let worker_res = run_worker_sync(
         app_data_dir,
         req.conda_env_path.as_deref(),
         "query_result",
@@ -3642,10 +3654,20 @@ pub fn query_result(
         Duration::from_secs(120),
         &controller,
         None,
-    )?;
+    );
+    let (mut val, _) = match worker_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            if ephemeral_preview {
+                let _ = fs::remove_file(&preview_path);
+            }
+            let _ = fs::remove_file(&map_overlay_path);
+            return Err(err);
+        }
+    };
     canonicalize_result_mode_quality(&mintpy_dir, &mut val, true)?;
     sync_runtime_mode_quality(runtime, &ws, &mintpy_dir)?;
-    let derived_dir_canon = fs::canonicalize(mintpy_dir.join("derived")).ok();
+    let derived_dir_canon = fs::canonicalize(&derived_dir).ok();
     for (path_key, url_key) in [
         ("preview_png_path", "preview_png_data_url"),
         ("map_overlay_png_path", "map_overlay_png_data_url"),
@@ -3664,6 +3686,32 @@ pub fn query_result(
                     }
                 }
             }
+        }
+    }
+    if ephemeral_preview {
+        let canonical_preview = derived_dir.join("velocity_preview.png");
+        if fs::rename(&preview_path, &canonical_preview).is_ok() {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "preview_png_path".to_owned(),
+                    serde_json::json!(canonical_preview.to_string_lossy().to_string()),
+                );
+            }
+        } else {
+            let _ = fs::remove_file(&preview_path);
+        }
+    }
+    let canonical_map = derived_dir.join("velocity_map_3857.png");
+    if map_overlay_path.is_file() {
+        if fs::rename(&map_overlay_path, &canonical_map).is_ok() {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "map_overlay_png_path".to_owned(),
+                    serde_json::json!(canonical_map.to_string_lossy().to_string()),
+                );
+            }
+        } else {
+            let _ = fs::remove_file(&map_overlay_path);
         }
     }
     Ok(val)

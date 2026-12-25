@@ -32,9 +32,9 @@ import {
   formatPixelSeriesTsv,
   selectTimeSeriesXAxisLabelIndexes,
   MINTPY_PLOT_COLORS,
-  RDBU_R_LEGEND_GRADIENT,
   type PinnedPixelSeriesInput,
 } from "@/lib/insarMintpyPlot";
+import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarMapPreview } from "./InsarMapPreview";
@@ -88,6 +88,7 @@ export interface MintpyOverviewData {
     max_mm_yr?: number | null;
     mean_mm_yr?: number | null;
     p95_abs_mm_yr?: number | null;
+    display_vabs_mm_yr?: number | null;
     p98_abs_mm_yr?: number | null;
     vabs_applied_mm_yr?: number | null;
     vabs_override_mm_yr?: number | null;
@@ -261,10 +262,14 @@ export function InsarMintpyResultPanel({
   const nRows = overview.shape?.[0] ?? 0;
   const nCols = overview.shape?.[1] ?? 0;
   const epochCount = overview.dates?.length ?? pixelData?.dates?.length ?? 0;
-  const p98Abs = overview.stats?.p98_abs_mm_yr ?? 20;
+  const p98Abs = overview.stats?.display_vabs_mm_yr ?? overview.stats?.p98_abs_mm_yr ?? 20;
   const shpDisabled = willShapefileExceedDbfLimit(epochCount);
   const csvDisabled = !pixelData || pixelData.status !== "ok";
-  const validPixelCount = correctionsReport?.valid_pixel_count ?? overview.stats?.valid_sampled_pixels ?? null;
+  const validPixelCount =
+    overview.stats?.full_valid_pixels ??
+    correctionsReport?.valid_pixel_count ??
+    overview.stats?.valid_sampled_pixels ??
+    null;
 
   // Reset stale overlays/pins whenever workspace changes or derived corrections change
   useEffect(() => {
@@ -814,22 +819,13 @@ export function InsarMintpyResultPanel({
           </div>
           )}
 
-          {/* RdBu_r Legend + Sign Convention + Spatial Stats */}
+          {/* Synced velocity colorbar + Spatial Stats */}
           <div className="space-y-2">
-            <div className="space-y-1">
-              <div
-                className="h-2 w-full rounded-sp-sm border border-sp-line"
-                style={{ background: RDBU_R_LEGEND_GRADIENT }}
-              />
-              <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted tabular-nums font-mono whitespace-nowrap">
-                <span>-{p98Abs.toFixed(1)} mm/yr</span>
-                <span>0</span>
-                <span>+{p98Abs.toFixed(1)} mm/yr</span>
-              </div>
-              <div className="text-xs text-sp-text-muted leading-snug">
-                {t("panels.hyp3.inversionLosSignNote")}
-              </div>
-            </div>
+            <InsarVelocityColorbar
+              vabs={p98Abs}
+              colormap={overview.colormap}
+              data-testid="insar-result-panel-colorbar"
+            />
 
             {overview.stats && (
               <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">

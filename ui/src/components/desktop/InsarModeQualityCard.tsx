@@ -139,7 +139,15 @@ export function InsarModeQualityCard({
     verdict.status === "RISK" &&
     verdict.reasons.length > 0 &&
     verdict.reasons.every((r) => r.code === "SIGNAL_RETENTION_UNVERIFIED") &&
-    (valid?.retention_ratio == null || valid.retention_ratio >= 0.8);
+    typeof valid?.retention_ratio === "number" &&
+    Number.isFinite(valid.retention_ratio) &&
+    valid.retention_ratio >= 0.8 &&
+    typeof stable?.median_ratio === "number" &&
+    Number.isFinite(stable.median_ratio) &&
+    stable.median_ratio <= 1.1 &&
+    typeof stable?.p95_ratio === "number" &&
+    Number.isFinite(stable.p95_ratio) &&
+    stable.p95_ratio <= 1.1;
   const badgeTone = isUnverifiedRoiOnly
     ? "border-sp-line bg-sp-card text-sp-text-secondary"
     : qualityTone(verdict.status);

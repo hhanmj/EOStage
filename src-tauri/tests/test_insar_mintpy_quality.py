@@ -1622,6 +1622,8 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 for k, v in base_attrs.items():
                     fv.attrs[k] = v
                 fv.create_dataset("velocity", data=vel_m)
+                # Codex M2: real MintPy layout stores velocityStd inside velocity.h5!
+                fv.create_dataset("velocityStd", data=vel_std)
             with h5py.File(mintpy_dir / "timeseries.h5", "w") as ft:
                 for k, v in base_attrs.items():
                     ft.attrs[k] = v
@@ -1632,8 +1634,6 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 fm.create_dataset("mask", data=mask)
             with h5py.File(mintpy_dir / "avgSpatialCoh.h5", "w") as fa:
                 fa.create_dataset("coherence", data=avg_coh)
-            with h5py.File(mintpy_dir / "velocityStd.h5", "w") as fs:
-                fs.create_dataset("velocityStd", data=vel_std)
 
             with mock.patch.object(WORKER, "build_web_mercator_overlay", return_value=None):
                 res_std = WORKER.mode_query_result(
@@ -1646,18 +1646,25 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 self.assertAlmostEqual(res_std["stats"]["applied_max_velocity_std_mm_yr"], 15.0, places=3)
                 self.assertAlmostEqual(res_std["stats"]["max_mm_yr"], 12.0, places=2)
                 self.assertAlmostEqual(res_std["stats"]["p95_abs_mm_yr"], 12.0, places=2)
+                self.assertAlmostEqual(res_std["stats"]["display_vabs_mm_yr"], 12.0, places=2)
 
                 # Explicit colormap & override stretch
+                custom_prev = mintpy_dir / "derived" / "preview_req_custom.png"
+                custom_map = mintpy_dir / "derived" / "map_req_custom.png"
                 res_jet = WORKER.mode_query_result(
                     {
                         "mintpy_dir": str(mintpy_dir),
-                        "preview_path": str(preview_path),
+                        "preview_path": str(custom_prev),
+                        "map_overlay_path": str(custom_map),
                         "colormap": "jet_r",
                         "vabs_override_mm_yr": 50.0,
                     }
                 )
                 self.assertEqual(res_jet["colormap"], "jet_r")
+                self.assertEqual(Path(res_jet["preview_png_path"]), custom_prev)
+                self.assertTrue(custom_prev.is_file())
                 self.assertAlmostEqual(res_jet["stats"]["p98_abs_mm_yr"], 50.0, places=3)
+                self.assertAlmostEqual(res_jet["stats"]["display_vabs_mm_yr"], 50.0, places=3)
                 self.assertAlmostEqual(res_jet["stats"]["vabs_override_mm_yr"], 50.0, places=3)
 
                 # Graceful relaxation when strict filter leaves < 500 pixels
@@ -1671,6 +1678,15 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 self.assertTrue(res_relax["stats"]["filter_relaxed"])
                 self.assertEqual(res_relax["stats"]["applied_min_spatial_coh"], 0.25)
                 self.assertEqual(res_relax["stats"]["full_valid_pixels"], 600)
+
+                # Codex m2: raw p95_abs_mm_yr (2.0) is reported truthfully without 10 mm/yr display floor.
+                with h5py.File(mintpy_dir / "velocity.h5", "r+") as fv:
+                    fv["velocity"][:20, :] = 0.002
+                res_low = WORKER.mode_query_result(
+                    {"mintpy_dir": str(mintpy_dir), "preview_path": str(preview_path)}
+                )
+                self.assertAlmostEqual(res_low["stats"]["p95_abs_mm_yr"], 2.0, places=2)
+                self.assertAlmostEqual(res_low["stats"]["display_vabs_mm_yr"], 10.0, places=2)
 
 
 if __name__ == "__main__":

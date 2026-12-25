@@ -215,6 +215,8 @@ pub struct InsarRunMetricsSnapshot {
     pub valid_sampled_pixels: Option<u64>,
     #[serde(default)]
     pub duration_ms_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colormap: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2922,6 +2924,27 @@ fn aggregate_stage_qc_reports(
                                 if let Ok(val) = serde_json::to_value(mqc) {
                                     metrics.insert(s("subswath_merge_qc"), val);
                                 }
+                                metrics
+                                    .insert(s("esd_eligible"), serde_json::json!(mqc.esd_eligible));
+                                metrics
+                                    .insert(s("esd_enabled"), serde_json::json!(mqc.esd_enabled));
+                                if let Some(eqc) =
+                                    mqc.esd_qc.as_ref().or(bqc.report.esd_qc.as_ref())
+                                {
+                                    metrics.insert(
+                                        s("esd_applied"),
+                                        serde_json::json!(eqc.esd_applied),
+                                    );
+                                    metrics.insert(
+                                        s("esd_azimuth_offset_px"),
+                                        json_f64(eqc.esd_azimuth_offset_px),
+                                    );
+                                    metrics.insert(s("esd_coherence"), json_f64(eqc.esd_coherence));
+                                    metrics.insert(
+                                        s("esd_overlap_pixels"),
+                                        serde_json::json!(eqc.esd_overlap_pixels),
+                                    );
+                                }
                                 for w in &mqc.warnings {
                                     if !warnings.contains(w) {
                                         warnings.push(w.clone());
@@ -3052,6 +3075,11 @@ fn aggregate_stage_qc_reports(
                         s("esd_eligible"),
                         serde_json::json!(sqc.report.esd_eligible),
                     );
+                    metrics.insert(s("esd_enabled"), serde_json::json!(sqc.report.esd_enabled));
+                    metrics.insert(
+                        s("esd_metadata_present"),
+                        serde_json::json!(sqc.report.esd_metadata_present),
+                    );
                     metrics.insert(
                         s("esd_applied_pairs"),
                         serde_json::json!(sqc.report.esd_applied_pairs),
@@ -3070,7 +3098,14 @@ fn aggregate_stage_qc_reports(
                     }
                     duration_ms = Some(sqc.report.total_elapsed_ms);
                     evidence_paths.push(sqc.qc_path.to_string_lossy().into_owned());
-                    if sqc.report.warnings.is_empty() {
+                    let is_connected = sqc.report.network.connected_components <= 1;
+                    if !is_connected {
+                        warnings.push("SBAS_NETWORK_DISCONNECTED".to_owned());
+                        for w in &sqc.report.warnings {
+                            warnings.push(w.clone());
+                        }
+                        StageQcStatus::Warn
+                    } else if sqc.report.warnings.is_empty() {
                         StageQcStatus::Pass
                     } else {
                         let is_localized_seam_notice = |w: &str| {
@@ -3084,7 +3119,6 @@ fn aggregate_stage_qc_reports(
                         let total_pairs = sqc.report.pair_count.max(sqc.report.pairs.len());
                         let completed_or_resumed =
                             sqc.report.completed_pairs + sqc.report.resumed_pairs;
-                        let is_connected = sqc.report.network.connected_components <= 1;
                         let flagged_pair_count = if !sqc.report.pairs.is_empty() {
                             sqc.report
                                 .pairs
@@ -3503,18 +3537,18 @@ fn aggregate_stage_qc_reports(
                         .and_then(|v| v.get("retention_ratio"))
                         .and_then(|x| x.as_f64())
                         .filter(|x| x.is_finite())
-                        .is_none_or(|r| r >= 0.80);
-                    let stable_ok = verdict.metrics.get("stable_rms").is_none_or(|s_obj| {
+                        .is_some_and(|r| r >= 0.80);
+                    let stable_ok = verdict.metrics.get("stable_rms").is_some_and(|s_obj| {
                         let med_ok = s_obj
                             .get("median_ratio")
                             .and_then(|x| x.as_f64())
                             .filter(|x| x.is_finite())
-                            .is_none_or(|r| r <= 1.10);
+                            .is_some_and(|r| r <= 1.10);
                         let p95_ok = s_obj
                             .get("p95_ratio")
                             .and_then(|x| x.as_f64())
                             .filter(|x| x.is_finite())
-                            .is_none_or(|r| r <= 1.10);
+                            .is_some_and(|r| r <= 1.10);
                         med_ok && p95_ok
                     });
                     if status_upper == "RISK" && only_signal_unverified && retention_ok && stable_ok
@@ -9583,7 +9617,7 @@ mod tests {
             &ifg,
             &app_data,
             &InsarProjectInspectRequest {
-                project_id: Some(created.project_id),
+                project_id: Some(created.project_id.clone()),
                 root_dir: None,
             },
         )
@@ -9595,5 +9629,98 @@ mod tests {
             .unwrap();
         assert_eq!(l2_warn.status, StageQcStatus::Warn);
         assert!(!l2_warn.warnings.is_empty());
+
+        // Codex M7: disconnected network with EMPTY warnings still returns Warn!
+        fs::write(
+            stack_dir.join("sbas_stack_qc.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "epoch_count": 5,
+                "pair_count": 2,
+                "completed_pairs": 2,
+                "resumed_pairs": 0,
+                "target_grid": { "west_deg": 98.0, "north_deg": 32.0, "width": 64, "height": 64, "resolution_deg": 0.001 },
+                "dem_source": "copdem.tif",
+                "subswaths": ["IW2", "IW3"],
+                "esd_eligible": false,
+                "esd_enabled": true,
+                "esd_metadata_present": true,
+                "esd_applied_pairs": 0,
+                "pairs": [],
+                "network": {
+                    "epochs": [],
+                    "pairs": [],
+                    "reference_epoch_index": 0,
+                    "connected_components": 2,
+                    "target_grid": { "west_deg": 98.0, "north_deg": 32.0, "width": 64, "height": 64, "resolution_deg": 0.001 },
+                    "dem_source": "copdem.tif",
+                    "subswaths": ["IW2", "IW3"],
+                    "effective_geocode_resolution_deg": 0.001,
+                    "warnings": []
+                },
+                "total_elapsed_ms": 100,
+                "cancelled": false,
+                "warnings": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Carbon Minor-1: missing stable_rms MUST fail closed (stays Warn, NOT Pass)!
+        fs::write(
+            mintpy_dir
+                .join(EOSTAGE_META_DIR)
+                .join(MODE_QUALITY_FILENAME),
+            serde_json::json!({
+                "contract_version": 2,
+                "schema_version": 2,
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "mode": "height_correlation",
+                "comparison_scope": "no_vs_corrected_mintpy_products",
+                "status": "RISK",
+                "verdict_id": "vq_missing_rms",
+                "reasons": [
+                    {
+                        "code": "SIGNAL_RETENTION_UNVERIFIED",
+                        "severity": "RISK",
+                        "message": "No external signal mask provided"
+                    }
+                ],
+                "metrics": {
+                    "valid_pixels": { "retention_ratio": 0.96 }
+                },
+                "thresholds": {},
+                "inputs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let insp_disc = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let l2_disc = insp_disc
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_ifg_stack")
+            .unwrap();
+        assert_eq!(l2_disc.status, StageQcStatus::Warn);
+        assert!(l2_disc
+            .warnings
+            .iter()
+            .any(|w| w == "SBAS_NETWORK_DISCONNECTED"));
+        let pp_missing_rms = insp_disc
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "post_process")
+            .unwrap();
+        assert_eq!(pp_missing_rms.status, StageQcStatus::Warn);
+        assert!(pp_missing_rms.info_notes.is_empty());
     }
 }

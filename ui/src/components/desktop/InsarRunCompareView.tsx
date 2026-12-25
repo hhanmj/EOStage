@@ -177,6 +177,7 @@ export function InsarRunCompareView({
             />
             <InsarVelocityColorbar
               vabs={run.metrics.p98_abs_mm_yr}
+              colormap={run.metrics.colormap ?? "rdbu_r"}
               scaleTag={colorbarScaleTag}
               data-testid={`insar-run-compare-colorbar-${run.run_id}`}
             />

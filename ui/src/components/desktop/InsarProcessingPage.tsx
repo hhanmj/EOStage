@@ -289,6 +289,7 @@ export function InsarProcessingPage({
             p98_abs_mm_yr: evt.p98AbsMmYr,
             valid_sampled_pixels: evt.validSampledPixels,
             duration_ms_total: evt.durationMsTotal,
+            colormap: evt.colormap ?? null,
           },
           mode_quality_status: evt.modeQualityStatus,
           mode_quality_verdict_id: evt.modeQualityVerdictId,

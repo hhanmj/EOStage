@@ -51,6 +51,7 @@ export interface InsarViewportVelocityStats {
   max_mm_yr?: number | null;
   mean_mm_yr?: number | null;
   p95_abs_mm_yr?: number | null;
+  display_vabs_mm_yr?: number | null;
   p98_abs_mm_yr?: number | null;
   vabs_applied_mm_yr?: number | null;
   vabs_override_mm_yr?: number | null;
@@ -697,7 +698,7 @@ export function InsarSyncedViewport({
                     className="w-full max-h-[300px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
                   />
                   <InsarVelocityColorbar
-                    vabs={effectiveStats?.p98_abs_mm_yr}
+                    vabs={effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr}
                     colormap={velocityColormap}
                     data-testid="insar-viewport-ws-colorbar"
                   />
@@ -781,7 +782,7 @@ export function InsarSyncedViewport({
               )}
             />
             <InsarVelocityColorbar
-              vabs={effectiveStats?.p98_abs_mm_yr}
+              vabs={effectiveStats?.display_vabs_mm_yr ?? effectiveStats?.p98_abs_mm_yr}
               colormap={velocityColormap}
               data-testid="insar-viewport-velocity-colorbar"
             />
@@ -913,7 +914,9 @@ export function InsarSyncedViewport({
                       : "P95 |v|"}
                   </div>
                   <div className="font-mono font-medium text-sp-text">
-                    ±{formatStatNum(effectiveStats.p98_abs_mm_yr)} mm/yr
+                    {velocityVabsOverride !== null
+                      ? `±${formatStatNum(effectiveStats.display_vabs_mm_yr ?? effectiveStats.p98_abs_mm_yr)} mm/yr`
+                      : `${formatStatNum(effectiveStats.p95_abs_mm_yr ?? effectiveStats.p98_abs_mm_yr)} mm/yr`}
                   </div>
                 </div>
                 <div className="rounded-sp-sm bg-sp-surface px-2.5 py-1.5 border border-sp-divider">

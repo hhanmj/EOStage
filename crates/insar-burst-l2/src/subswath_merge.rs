@@ -182,6 +182,10 @@ pub struct SubswathMergeQcReport {
     pub total_burst_count: usize,
     #[serde(default)]
     pub esd_eligible: bool,
+    #[serde(default = "default_true")]
+    pub esd_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esd_qc: Option<EsdQcReport>,
     pub blend_mode: SeamBlendMode,
     pub allow_subcycle_bias: bool,
     pub seams: Vec<SubswathSeamQc>,
@@ -1125,6 +1129,8 @@ pub fn merge_geocoded_subswath_inputs(
             .collect(),
         total_burst_count: 0, // Populated by run_multi_subswath_dinsar
         esd_eligible: false,  // Populated by run_multi_subswath_pair_on_grid
+        esd_enabled: true,    // Populated by run_multi_subswath_pair_on_grid
+        esd_qc: None,         // Populated by run_multi_subswath_pair_on_grid
         blend_mode: cfg.blend_mode,
         allow_subcycle_bias: cfg.allow_subcycle_bias,
         seams,
@@ -1516,8 +1522,21 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
                 all_warnings.push(w);
             }
         }
+        // Carbon Major-2: never let an unapplied IW2 overwrite an applied IW1/IW3 ESD report.
         if let Some(eqc) = solved.esd_qc {
-            if sw_name == "IW2" || rep_esd_qc.is_none() {
+            let should_take = match rep_esd_qc.as_ref() {
+                None => true,
+                Some(prev) => {
+                    if eqc.esd_applied && !prev.esd_applied {
+                        true
+                    } else if prev.esd_applied && !eqc.esd_applied {
+                        false
+                    } else {
+                        sw_name == "IW2"
+                    }
+                }
+            };
+            if should_take {
                 rep_esd_qc = Some(eqc);
             }
         }
@@ -1598,14 +1617,16 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
 
     merge_qc.total_burst_count = total_bursts;
     merge_qc.esd_eligible = esd_eligible;
+    merge_qc.esd_enabled = req.esd.enabled;
+    if let Some(ref mut eqc) = rep_esd_qc {
+        eqc.burst_count = total_bursts;
+    }
+    merge_qc.esd_qc = rep_esd_qc.clone();
     if let Some(anchor_uqc) = unwrap_qc_by_sw.get(&merge_qc.anchor_subswath) {
         rep_unwrap_method = anchor_uqc.unwrap_method;
         rep_unwrapper_name = anchor_uqc.unwrapper.clone();
         rep_ref_latlon = anchor_uqc.reference_latlon;
         rep_ref_wrapped_rad = anchor_uqc.reference_wrapped_phase_rad;
-    }
-    if let Some(ref mut eqc) = rep_esd_qc {
-        eqc.burst_count = total_bursts;
     }
     for w in &merge_qc.warnings {
         if !all_warnings.contains(w) {
