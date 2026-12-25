@@ -670,6 +670,7 @@ struct RunState<S> {
     force_sealed: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
     run_dir: PathBuf,
+    steer_queue: Arc<crate::steer::SteerQueue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1039,6 +1040,7 @@ struct Live<S> {
     cancel_flag: Arc<AtomicBool>,
     abort_fence: Arc<crate::ledger::AbortWriteFence>,
     turn_guard: Arc<crate::turn_guard::TurnExecutionGuard>,
+    steer_queue: Arc<crate::steer::SteerQueue>,
     force_sealed: Arc<AtomicBool>,
     writer: SharedRunWriter,
     truncated: Arc<AtomicBool>,
@@ -1308,6 +1310,8 @@ pub struct AgentHost<S, M> {
     tool_exec_timeout_ms: AtomicU64,
     /// Incremental `(session_id, last_seq)` cache for history toolset/step parsing.
     history_parse_cache: Mutex<HashMap<String, SessionHistoryParseCache>>,
+    /// Active v47 Workspace id selected by the desktop shell for pinned envelope assembly.
+    active_workspace_id: Mutex<Option<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -6521,6 +6525,7 @@ struct RecordingModel<'m> {
     max_steps: usize,
     force_wrap_up: &'m std::sync::atomic::AtomicBool,
     active_toolsets: &'m Arc<Mutex<BTreeSet<String>>>,
+    steer_queue: Option<&'m Arc<crate::steer::SteerQueue>>,
 }
 impl RecordingModel<'_> {
     fn refuse(&self, code: &'static str) -> ModelError {
@@ -6591,6 +6596,47 @@ impl Model for RecordingModel<'_> {
             // What the host can make safe is made safe before the check
             // (`outbound`); the same messages are archived and sent.
             let mut prepared = outbound::messages(messages);
+            if let Some(steer_queue) = self.steer_queue {
+                let (steers, asides) = steer_queue.drain_step_guidance();
+                for item in steers {
+                    let clean = history::outbound_text(&item.text);
+                    if !clean.is_empty() {
+                        let _ = self.trace(
+                            "steer_applied",
+                            json!({
+                                "steer_id": item.steer_id,
+                                "channel": "steer",
+                                "optimistic_id": item.optimistic_id,
+                                "text": clean,
+                                "enqueued_at_ms": item.enqueued_at_ms,
+                            }),
+                        );
+                        prepared.push(Message {
+                            role: "user".into(),
+                            content: format!("[Mid-turn guidance] {clean}"),
+                        });
+                    }
+                }
+                for item in asides {
+                    let clean = history::outbound_text(&item.text);
+                    if !clean.is_empty() {
+                        let _ = self.trace(
+                            "steer_applied",
+                            json!({
+                                "steer_id": item.steer_id,
+                                "channel": "aside",
+                                "optimistic_id": item.optimistic_id,
+                                "text": clean,
+                                "enqueued_at_ms": item.enqueued_at_ms,
+                            }),
+                        );
+                        prepared.push(Message {
+                            role: "user".into(),
+                            content: format!("[Side note (non-destructive)] {clean}"),
+                        });
+                    }
+                }
+            }
             if wrap_up {
                 const WRAP_UP_HINT: &str = "[系统提示] 已达单轮工具调用上限，请停止调用工具，直接基于已有信息向用户输出中文总结结论。";
                 match prepared.last_mut().map(|m| m.role.as_str()) {
@@ -10270,10 +10316,12 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
         }
         if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
             if compact_scene_page_tool_message(&mut payload, tool_budget) {
+                crate::geo_compute::enforce_truncation_receipt_parity(&mut payload, true);
                 msg.content = payload.to_string();
             } else {
                 let snippet = clip_summary_text(&payload["result"].to_string(), 1_200);
                 payload["result"] = json!({"truncated_for_budget": true, "summary": snippet});
+                crate::geo_compute::enforce_truncation_receipt_parity(&mut payload, true);
                 msg.content = payload.to_string();
             }
         }
@@ -10412,6 +10460,7 @@ where
             workspace_publication: Mutex::new(()),
             tool_exec_timeout_ms: AtomicU64::new(DEFAULT_TOOL_EXEC_TIMEOUT_MS),
             history_parse_cache: Mutex::new(HashMap::new()),
+            active_workspace_id: Mutex::new(None),
         });
         Ok(host)
     }
@@ -12392,6 +12441,291 @@ where
         Ok(self.current_session_epoch(session_id))
     }
 
+    /// Updates the active v47 Workspace id used when assembling
+    /// `PinnedContextEnvelope` for subsequent model calls.
+    pub fn set_active_workspace_id(&self, workspace_id: Option<String>) {
+        let normalized = workspace_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        *lock(&self.active_workspace_id) = normalized;
+    }
+
+    pub fn active_workspace_id(&self) -> Option<String> {
+        lock(&self.active_workspace_id).clone()
+    }
+
+    pub fn pinned_constraints_list(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<history::PinnedConstraint>, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        Ok(self.load_session(session_id)?.pinned_constraints)
+    }
+
+    pub fn pinned_constraints_upsert(
+        &self,
+        session_id: &str,
+        mut constraint: history::PinnedConstraint,
+    ) -> Result<Vec<history::PinnedConstraint>, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        let clean_text = constraint.text.trim();
+        if clean_text.is_empty()
+            || clean_text.chars().count() > history::MAX_PINNED_CONSTRAINT_TEXT_CHARS
+        {
+            return Err(HostError::Invalid);
+        }
+        constraint.text = clean_text.to_owned();
+        if constraint.id.trim().is_empty() {
+            constraint.id = self.new_id("pin");
+        } else {
+            let trimmed_id = constraint.id.trim();
+            if trimmed_id.chars().count() > history::MAX_PINNED_CONSTRAINT_ID_CHARS
+                || trimmed_id.chars().any(char::is_control)
+            {
+                return Err(HostError::Invalid);
+            }
+            constraint.id = trimmed_id.to_owned();
+        }
+        if constraint.scope.trim().is_empty() {
+            constraint.scope = "session".to_owned();
+        } else {
+            let trimmed_scope = constraint.scope.trim();
+            if trimmed_scope.chars().count() > history::MAX_PINNED_CONSTRAINT_SCOPE_CHARS
+                || trimmed_scope.chars().any(char::is_control)
+            {
+                return Err(HostError::Invalid);
+            }
+            constraint.scope = trimmed_scope.to_owned();
+        }
+        if constraint.created_at.trim().is_empty() {
+            constraint.created_at = now_run();
+        }
+        let _files = lock(&self.files);
+        let mut summary = self.load_session(session_id)?;
+        if let Some(existing) = summary
+            .pinned_constraints
+            .iter_mut()
+            .find(|c| c.id == constraint.id)
+        {
+            *existing = constraint;
+        } else {
+            if summary.pinned_constraints.len() >= history::MAX_PINNED_CONSTRAINTS {
+                return Err(HostError::Invalid);
+            }
+            summary.pinned_constraints.push(constraint);
+        }
+        self.save_session(&summary)?;
+        Ok(summary.pinned_constraints)
+    }
+
+    pub fn pinned_constraints_remove(
+        &self,
+        session_id: &str,
+        constraint_id: &str,
+    ) -> Result<Vec<history::PinnedConstraint>, HostError> {
+        if !valid_id(session_id) || constraint_id.trim().is_empty() {
+            return Err(HostError::Invalid);
+        }
+        let target = constraint_id.trim();
+        let _files = lock(&self.files);
+        let mut summary = self.load_session(session_id)?;
+        summary.pinned_constraints.retain(|c| c.id != target);
+        self.save_session(&summary)?;
+        Ok(summary.pinned_constraints)
+    }
+
+    pub fn run_steer_enqueue(
+        &self,
+        run_id: &str,
+        channel: crate::steer::SteerChannel,
+        text: String,
+        optimistic_id: Option<String>,
+    ) -> Result<crate::steer::SteerItem, HostError> {
+        if !valid_id(run_id) {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id) else {
+                return Err(HostError::NotFound);
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        queue
+            .enqueue(channel, text, optimistic_id)
+            .map_err(|err| match err {
+                crate::steer::SteerError::RunAborted => HostError::Expired,
+                crate::steer::SteerError::QueueFull { .. } => HostError::Busy,
+                crate::steer::SteerError::EmptyText
+                | crate::steer::SteerError::TextTooLong { .. } => HostError::Invalid,
+            })
+    }
+
+    pub fn run_steer_list(
+        &self,
+        run_id: &str,
+        channel: Option<crate::steer::SteerChannel>,
+    ) -> Result<Vec<crate::steer::SteerItem>, HostError> {
+        if !valid_id(run_id) {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id) else {
+                return Ok(Vec::new());
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        Ok(queue.list(channel))
+    }
+
+    pub fn run_steer_withdraw(&self, run_id: &str, steer_id: &str) -> Result<bool, HostError> {
+        if !valid_id(run_id) || steer_id.trim().is_empty() {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id) else {
+                return Ok(false);
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        Ok(queue.withdraw(steer_id.trim()))
+    }
+
+    pub fn run_steer_clear(
+        &self,
+        run_id: &str,
+        channel: Option<crate::steer::SteerChannel>,
+    ) -> Result<usize, HostError> {
+        if !valid_id(run_id) {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id) else {
+                return Ok(0);
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        Ok(queue.clear(channel))
+    }
+
+    fn build_pinned_envelope_for_session(
+        &self,
+        summary: &SessionSummary,
+        active_toolsets: &BTreeSet<String>,
+    ) -> Option<crate::compaction::PinnedContextEnvelope> {
+        let preferred_ws_id = self.active_workspace_id();
+        let store_data = self.service.with_store(|store| {
+            let ws = preferred_ws_id
+                .as_deref()
+                .and_then(|id| store.get_workspace(id).ok().flatten())
+                .filter(|w| !w.archived)
+                .or_else(|| store.get_default_workspace().ok())?;
+            let mounts = store
+                .list_workspace_mounts(&ws.workspace_id)
+                .unwrap_or_default();
+            let spatial = store
+                .get_workspace_spatial_context(&ws.workspace_id)
+                .ok()
+                .flatten();
+            Some((ws, mounts, spatial))
+        });
+        let Ok(Some((ws, mounts, spatial_ctx))) = store_data else {
+            return None;
+        };
+        let has_ro_mounts = mounts
+            .iter()
+            .any(|m| m.access_mode == insar_store::DataMountAccessMode::ReadOnlyMount);
+        let should_attach = !ws.is_default
+            || ws.root_dir.is_some()
+            || spatial_ctx.is_some()
+            || has_ro_mounts
+            || !summary.pinned_constraints.is_empty();
+        if !should_attach {
+            return None;
+        }
+        let pinned_mounts = mounts
+            .into_iter()
+            .map(|m| crate::compaction::PinnedMountSummary {
+                alias: m.alias,
+                zone: if m.access_mode == insar_store::DataMountAccessMode::ScratchRoot {
+                    "W".to_owned()
+                } else {
+                    "R".to_owned()
+                },
+                uri_redacted: m.uri,
+                media_hint: m.media_hint,
+            })
+            .collect();
+        let pinned_spatial = spatial_ctx.map(|ctx| {
+            let bbox_wgs84 = ctx
+                .aoi_bbox_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|val| {
+                    if let Some(arr) = val.as_array() {
+                        if arr.len() == 4 {
+                            return Some([
+                                arr[0].as_f64()?,
+                                arr[1].as_f64()?,
+                                arr[2].as_f64()?,
+                                arr[3].as_f64()?,
+                            ]);
+                        }
+                    }
+                    Some([
+                        val.get("west")?.as_f64()?,
+                        val.get("south")?.as_f64()?,
+                        val.get("east")?.as_f64()?,
+                        val.get("north")?.as_f64()?,
+                    ])
+                });
+            let preferred_crs = serde_json::from_str::<Value>(&ctx.extra_context_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("preferred_crs")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            let time_range = ctx
+                .time_range_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|val| {
+                    let start = val.get("start").and_then(Value::as_str)?.to_owned();
+                    let end = val.get("end").and_then(Value::as_str)?.to_owned();
+                    Some((start, end))
+                });
+            crate::compaction::PinnedSpatialSnapshot {
+                aoi_name: ctx.aoi_name,
+                bbox_wgs84,
+                preferred_crs,
+                time_range,
+            }
+        });
+        Some(crate::compaction::PinnedContextEnvelope::build(
+            &ws.workspace_id,
+            &ws.name,
+            &ws.default_target_id,
+            &ws.scratch_root,
+            vec![
+                "scripts/".to_owned(),
+                "scratch/".to_owned(),
+                "scratch/outputs/".to_owned(),
+            ],
+            pinned_mounts,
+            pinned_spatial,
+            summary.pinned_constraints.clone(),
+            active_toolsets.iter().cloned().collect(),
+        ))
+    }
+
     /// Appends a `workspace_sync(artifact_registered)` event only when its
     /// originating event/run is still present in the kept session stream.
     /// Holding `self.files` across the origin check and append keeps this
@@ -12992,6 +13326,7 @@ where
             Arc::clone(&cancel_flag),
             Arc::clone(&abort_fence),
         ));
+        let steer_queue = Arc::new(crate::steer::SteerQueue::new(Arc::clone(&turn_guard)));
         let force_sealed = Arc::new(AtomicBool::new(false));
         let shared_writer: SharedRunWriter = Arc::new(Mutex::new(None));
         let truncated = Arc::new(AtomicBool::new(false));
@@ -13024,6 +13359,7 @@ where
                     cancel_flag: Arc::clone(&cancel_flag),
                     abort_fence: Arc::clone(&abort_fence),
                     turn_guard: Arc::clone(&turn_guard),
+                    steer_queue: Arc::clone(&steer_queue),
                     force_sealed: Arc::clone(&force_sealed),
                     writer: Arc::clone(&shared_writer),
                     truncated: Arc::clone(&truncated),
@@ -13049,6 +13385,7 @@ where
             shared_writer,
             &cancel,
             worker_done,
+            Arc::clone(&steer_queue),
             &superseded_slot,
         ) {
             Ok(state) => {
@@ -13768,6 +14105,7 @@ where
         shared_writer: SharedRunWriter,
         cancel: &CancellationToken,
         worker_done: Arc<(Mutex<usize>, Condvar)>,
+        steer_queue: Arc<crate::steer::SteerQueue>,
         superseded_slot: &Mutex<Vec<(String, Live<S>)>>,
     ) -> Result<RunState<S>, HostError> {
         let session_id = summary.session_id.clone();
@@ -14213,10 +14551,16 @@ where
                     _ => SYSTEM_PROMPT.to_owned(),
                 }
             };
-            let sys_prompt = history::append_pinned_constraints_to_system_prompt(
-                &base_sys_prompt,
-                &summary.pinned_constraints,
-            );
+            let sys_prompt = if let Some(envelope) =
+                self.build_pinned_envelope_for_session(summary, &active_toolsets)
+            {
+                envelope.append_to_system_prompt(&base_sys_prompt)
+            } else {
+                history::append_pinned_constraints_to_system_prompt(
+                    &base_sys_prompt,
+                    &summary.pinned_constraints,
+                )
+            };
             let mut messages = vec![Message {
                 role: "system".into(),
                 content: sys_prompt,
@@ -14328,6 +14672,7 @@ where
             force_sealed,
             worker_done,
             run_dir,
+            steer_queue,
         })
     }
 
@@ -14461,6 +14806,7 @@ where
             force_sealed,
             worker_done,
             run_dir,
+            steer_queue,
         } = state;
         let _drive_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
         let current_step = Arc::new(AtomicU64::new(checkpoint.steps as u64));
@@ -14654,6 +15000,7 @@ where
                 max_steps,
                 force_wrap_up: &dispatcher.inner.force_wrap_up,
                 active_toolsets: &active_toolsets,
+                steer_queue: Some(&steer_queue),
             },
             &dispatcher,
             &tools,
@@ -14912,6 +15259,7 @@ where
             force_sealed: Arc::clone(&force_sealed),
             worker_done: Arc::clone(&worker_done),
             run_dir: run_dir.clone(),
+            steer_queue: Arc::clone(&steer_queue),
         };
         match outcome {
             Ok(result) => {
@@ -18251,6 +18599,7 @@ where
                 return Ok(false);
             };
             run.turn_guard.trigger_hard_cancel();
+            run.steer_queue.clear_on_abort();
             run.cancel.cancel();
             let parked = run.parked.take();
             let wait_ctx = if parked.is_none() {
