@@ -23,6 +23,7 @@ pub mod plan;
 pub mod run;
 pub mod session;
 pub mod steer;
+pub mod subagent_verify;
 pub mod turn_guard;
 pub mod web;
 
