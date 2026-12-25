@@ -2099,7 +2099,7 @@ pub fn open_local_file_with(
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = (app, parent_hwnd);
-        crate::local_file_actions::open_local_file(resolved)
+        open_local_file_with_linux(resolved)
     }
 }
 
@@ -2416,6 +2416,17 @@ pub fn select_linux_trash_command(
     }
     Err(
         "V3_LINUX_TRASH_TOOL_MISSING: install gio (glib2), kioclient6/kioclient5, or trash-cli to move files to trash"
+            .to_string(),
+    )
+}
+
+/// Linux desktop environments have no standard cross-DE native "Open With..."
+/// application chooser CLI. Return an explicit unsupported-action error instead
+/// of silently invoking `xdg-open` (which launches the default application).
+pub fn open_local_file_with_linux(resolved: &Path) -> Result<(), String> {
+    let _ = resolved;
+    Err(
+        "V3_LINUX_OPEN_WITH_UNSUPPORTED: Open With is only supported on macOS and Windows; use Open to launch the default application"
             .to_string(),
     )
 }
@@ -3124,5 +3135,15 @@ mod tests {
 
         let err = select_linux_trash_command(target, |_| false).unwrap_err();
         assert!(err.starts_with("V3_LINUX_TRASH_TOOL_MISSING"));
+    }
+
+    #[test]
+    fn linux_open_with_returns_explicit_unsupported_error() {
+        let target = Path::new("/home/alice/exports/scene.tif");
+        let err = open_local_file_with_linux(target)
+            .expect_err("Linux Open With must return an explicit unsupported error");
+        assert!(err.starts_with("V3_LINUX_OPEN_WITH_UNSUPPORTED"));
+        assert!(err.contains("macOS and Windows"));
+        assert!(err.contains("use Open"));
     }
 }
