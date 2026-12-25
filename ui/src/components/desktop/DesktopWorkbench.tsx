@@ -1673,8 +1673,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const detail = (ev as CustomEvent<{ tab?: BillingModalTab }>).detail;
       setEostageBillingState({ open: true, tab: detail?.tab ?? "balance" });
     };
+    const onOpenNetworkSettings = () => {
+      setSettingsCategory("network_proxy");
+      navigate("settings");
+    };
     window.addEventListener("eostage:open-eostage-login", onOpenLogin);
     window.addEventListener("eostage:open-eostage-billing", onOpenBilling);
+    window.addEventListener("eostage:open-network-settings", onOpenNetworkSettings);
     return () => {
       active = false;
       accountSectionMountedRef.current = false;
@@ -1682,6 +1687,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       unsub();
       window.removeEventListener("eostage:open-eostage-login", onOpenLogin);
       window.removeEventListener("eostage:open-eostage-billing", onOpenBilling);
+      window.removeEventListener("eostage:open-network-settings", onOpenNetworkSettings);
     };
   }, [syncOfficialModels]);
   const [workingAoi, setWorkingAoiState] = useState<Bbox | null>(null);

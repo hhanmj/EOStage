@@ -15,6 +15,8 @@ import { cn } from "@/lib/utils";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { useDelayedFlag, useFullTurnSpin } from "@/hooks/useLoadingPrimitives";
+import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
+import { isNetworkTransportFailure } from "@/shell/api/networkSettingsLogic";
 import { formatBytes } from "@/shell/api/agentStreamLogic";
 import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
 import { GEE_PUBLIC_CATALOG_INDEX, isStaticGeeAssetId } from "@/lib/geePublicCatalogIndex";
@@ -490,7 +492,13 @@ export function GeeWorkbenchPanel({
   const [elapsedMs, setElapsedMs] = useState(0);
   const geePanelRef = useRef<HTMLDivElement | null>(null);
   const requestGenRef = useRef(0);
-  const [statusNote, setStatusNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const lastFailedActionRef = useRef<(() => void) | null>(null);
+  const [statusNote, setStatusNote] = useState<{
+    ok: boolean;
+    text: string;
+    rawCode?: string | null;
+    rawText?: string | null;
+  } | null>(null);
   const [workbenchQuota, setWorkbenchQuota] = useState<GeeQuotaStatusResponse | null>(null);
   const [refreshingWorkbenchQuota, setRefreshingWorkbenchQuota] = useState(false);
   const { spinClass: quotaRefreshSpinClass } = useFullTurnSpin(refreshingWorkbenchQuota);
@@ -840,7 +848,27 @@ export function GeeWorkbenchPanel({
       });
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      setStatusNote({ ok: false, text: extractGeeErrorMessage(err, 0, locale) });
+      lastFailedActionRef.current = () => {
+        void handlePreflight();
+      };
+      const rawCode =
+        err && typeof err === "object" && typeof (err as Record<string, unknown>).code === "string"
+          ? String((err as Record<string, unknown>).code)
+          : null;
+      const rawText =
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : err && typeof err === "object" && typeof (err as Record<string, unknown>).context === "string"
+              ? String((err as Record<string, unknown>).context)
+              : null;
+      setStatusNote({
+        ok: false,
+        text: extractGeeErrorMessage(err, 0, locale),
+        rawCode,
+        rawText,
+      });
     } finally {
       if (requestGenRef.current === gen) {
         setBusyMode(null);
@@ -992,12 +1020,78 @@ export function GeeWorkbenchPanel({
       }
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      setStatusNote({ ok: false, text: extractGeeErrorMessage(err, 0, locale) });
+      lastFailedActionRef.current = () => {
+        void runCloudMapAnalysis(mode, optionOverride);
+      };
+      const rawCode =
+        err && typeof err === "object" && typeof (err as Record<string, unknown>).code === "string"
+          ? String((err as Record<string, unknown>).code)
+          : null;
+      const rawText =
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : err && typeof err === "object" && typeof (err as Record<string, unknown>).context === "string"
+              ? String((err as Record<string, unknown>).context)
+              : null;
+      setStatusNote({
+        ok: false,
+        text: extractGeeErrorMessage(err, 0, locale),
+        rawCode,
+        rawText,
+      });
     } finally {
       if (requestGenRef.current === gen) {
         setBusyMode(null);
         void refreshWorkbenchQuota(false);
       }
+    }
+  };
+
+  const geeErrorDiagnosticText = [
+    statusNote?.rawCode && statusNote.rawCode !== "V3_OPEN_GEODATA_QUERY_FAILED"
+      ? statusNote.rawCode
+      : "",
+    statusNote?.rawText ?? "",
+    statusNote?.text ?? "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const geeErrorFilteredCodes =
+    statusNote?.rawCode && statusNote.rawCode !== "V3_OPEN_GEODATA_QUERY_FAILED"
+      ? [statusNote.rawCode]
+      : null;
+  const hasGeeErrorBanner = Boolean(statusNote && !statusNote.ok && !tooLargeError);
+  const {
+    canSwitchToSystemProxyAndRetry: canSwitchGeeProxyAndRetry,
+    switchingProxy: switchingGeeProxy,
+    switchToSystemProxyAndRetry: switchGeeProxyAndRetry,
+  } = useNetworkProxyRetry({
+    enabled: hasGeeErrorBanner,
+    context: {
+      channelId: "gee",
+      errorText: geeErrorDiagnosticText || null,
+    },
+    codes: geeErrorFilteredCodes,
+    message: geeErrorDiagnosticText || null,
+  });
+  const isGeeNetworkOrOauthFailure =
+    hasGeeErrorBanner &&
+    isNetworkTransportFailure({
+      codes: geeErrorFilteredCodes,
+      message: geeErrorDiagnosticText || null,
+    });
+  const handleOpenNetworkSettings = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new window.CustomEvent("eostage:open-network-settings"));
+    }
+  };
+  const handleGeeRetryLastAction = () => {
+    if (lastFailedActionRef.current) {
+      lastFailedActionRef.current();
+    } else {
+      void handlePreflight();
     }
   };
 
@@ -1051,8 +1145,23 @@ export function GeeWorkbenchPanel({
       });
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
+      lastFailedActionRef.current = () => {
+        void handleChunkedDownload(opts);
+      };
       const message = extractGeeErrorMessage(err, 0, locale);
-      setStatusNote({ ok: false, text: message });
+      const rawCode =
+        err && typeof err === "object" && typeof (err as Record<string, unknown>).code === "string"
+          ? String((err as Record<string, unknown>).code)
+          : null;
+      const rawText =
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : err && typeof err === "object" && typeof (err as Record<string, unknown>).context === "string"
+              ? String((err as Record<string, unknown>).context)
+              : null;
+      setStatusNote({ ok: false, text: message, rawCode, rawText });
       if (isTooLargeGridError(err, message)) {
         const errObj =
           err && typeof err === "object" ? (err as Record<string, any>) : {};
@@ -1777,7 +1886,48 @@ export function GeeWorkbenchPanel({
                     : "bg-sp-danger-bg text-sp-danger-text"
               )}
             >
-              {displayStatusText}
+              <div>{displayStatusText}</div>
+              {!statusNote.ok && !isGuardrailNote && (canSwitchGeeProxyAndRetry || isGeeNetworkOrOauthFailure) && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {canSwitchGeeProxyAndRetry && (
+                    <button
+                      type="button"
+                      data-testid="gee-switch-proxy-retry-btn"
+                      disabled={busyMode !== null || switchingGeeProxy}
+                      onClick={() => {
+                        void switchGeeProxyAndRetry(handleGeeRetryLastAction);
+                      }}
+                      className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={cn("h-3 w-3", switchingGeeProxy && "animate-spin")} />
+                      <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
+                    </button>
+                  )}
+                  {!canSwitchGeeProxyAndRetry && isGeeNetworkOrOauthFailure && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="gee-proxy-retry-btn"
+                        disabled={busyMode !== null}
+                        onClick={handleGeeRetryLastAction}
+                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>{t("mapWorkbench.gee.retryProxyCheck")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="gee-open-network-settings-btn"
+                        onClick={handleOpenNetworkSettings}
+                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                      >
+                        <Globe className="h-3 w-3" />
+                        <span>{t("mapWorkbench.gee.openNetworkSettings")}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           );
         })()}

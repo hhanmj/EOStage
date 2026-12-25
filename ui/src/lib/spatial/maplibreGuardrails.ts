@@ -131,6 +131,7 @@ export function applyProjectionGuardrails(
   opts: {
     projection: MapLibreProjectionType;
     previousProjection?: MapLibreProjectionType;
+    previousTerrainActive?: boolean | null;
     terrainRequested: boolean;
     terrainSourceId: string;
     hillshadeLayerId?: string;
@@ -163,12 +164,18 @@ export function applyProjectionGuardrails(
     zoom,
     minTerrainZoom: opts.minTerrainZoom,
   });
-  if (typeof map.setTerrain === "function") {
+  // Only push terrain/hillshade updates when effective state changes so zoomend
+  // never triggers redundant tile-cache / render-state resets (e.g., Z10 -> Z8).
+  const terrainChanged =
+    opts.previousTerrainActive === undefined
+    || opts.previousTerrainActive === null
+    || opts.previousTerrainActive !== terrainActive;
+  if (terrainChanged && typeof map.setTerrain === "function") {
     map.setTerrain(
       terrainActive ? { source: opts.terrainSourceId, exaggeration: 1.0 } : null,
     );
   }
-  if (opts.hillshadeLayerId && map.getLayer?.(opts.hillshadeLayerId)) {
+  if (terrainChanged && opts.hillshadeLayerId && map.getLayer?.(opts.hillshadeLayerId)) {
     map.setLayoutProperty?.(
       opts.hillshadeLayerId,
       "visibility",

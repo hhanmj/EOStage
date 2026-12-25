@@ -710,9 +710,18 @@ export function buildGlobeLayers(input: {
         hovered: id === input.hoveredSceneId,
         color,
         isGeneral,
-        bbox: validBbox(scene.footprint_bbox)
-          ? [scene.footprint_bbox.west, scene.footprint_bbox.south, scene.footprint_bbox.east, scene.footprint_bbox.north]
-          : null,
+        bbox: (() => {
+          const fb = scene.footprint_bbox;
+          if (
+            fb &&
+            [fb.west, fb.south, fb.east, fb.north].every(Number.isFinite) &&
+            fb.south < fb.north &&
+            fb.west !== fb.east
+          ) {
+            return [fb.west, fb.south, fb.east, fb.north];
+          }
+          return null;
+        })(),
       },
     }];
   });
@@ -734,6 +743,25 @@ export function buildGlobeLayers(input: {
     aoiOpacity: input.aoiOpacity,
     scenesOpacity: input.scenesOpacity,
   };
+}
+
+export const DEFAULT_QUICKLOOK_OVERLAY_OPACITY = 0.85;
+export const MAX_QUICKLOOK_LON_SPAN_DEG = 60;
+export const MAX_QUICKLOOK_LAT_SPAN_DEG = 60;
+
+/**
+ * Guards static single-scene quicklook / preview raster overlays against
+ * antimeridian-wrapped (`west >= east` or `[-179, +179]`) or globe-spanning
+ * bounding boxes that would otherwise stretch across the entire map.
+ */
+export function isSafeQuicklookOverlayBbox(bbox: Bbox | null | undefined): bbox is Bbox {
+  if (!bbox) return false;
+  if (![bbox.west, bbox.south, bbox.east, bbox.north].every(Number.isFinite)) return false;
+  if (bbox.west < -540 || bbox.east > 540 || bbox.south < -90 || bbox.north > 90) return false;
+  if (bbox.west >= bbox.east || bbox.south >= bbox.north) return false;
+  if (bbox.east - bbox.west > MAX_QUICKLOOK_LON_SPAN_DEG) return false;
+  if (bbox.north - bbox.south > MAX_QUICKLOOK_LAT_SPAN_DEG) return false;
+  return true;
 }
 
 export function imageCoordinates(bbox: Bbox): Position[][] {

@@ -12,6 +12,7 @@ import {
   Layers3,
   LocateFixed,
   Map as MapIcon,
+  PencilRuler,
   Pin,
   PinOff,
   Trash2,
@@ -84,6 +85,12 @@ export interface GisLayerManagerPanelProps {
   onClearPinnedPreviews?: () => void;
   /** Per-ID removal so a mixed pinned/unpinned clear keeps pinned previews. */
   onRemovePinnedPreview?: (sceneId: string) => void;
+  /** Whether the active AOI geometry supports interactive vertex editing. */
+  canEditAoi?: boolean;
+  /** Whether interactive AOI vertex-edit mode is currently active. */
+  editingVertices?: boolean;
+  /** Toggles interactive AOI vertex-edit mode from the `aoi:active` layer row. */
+  onToggleEditVertices?: () => void;
 }
 
 function originLabelKey(origin: MapLayerOrigin) {
@@ -480,6 +487,25 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           </button>
 
           <div className="flex shrink-0 items-center gap-0.5">
+            {layer.kind === "aoi" && props.canEditAoi && props.onToggleEditVertices && (
+              <button
+                type="button"
+                data-testid="gis-layer-aoi-edit-vertices-btn"
+                aria-label={t("panels.map.editAoiVertices")}
+                aria-pressed={Boolean(props.editingVertices)}
+                title={t("panels.map.editAoiVertices")}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  props.onToggleEditVertices?.();
+                }}
+                className={cn(
+                  "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer",
+                  props.editingVertices ? "bg-sp-accent/15 text-sp-accent" : "text-sp-text-secondary hover:text-sp-text",
+                )}
+              >
+                <PencilRuler className="h-3 w-3" />
+              </button>
+            )}
             {layer.persistence === "ephemeral" && (
               <button
                 type="button"
