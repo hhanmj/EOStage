@@ -20582,6 +20582,7 @@ mod ws1_contract_tests {
             ephemeral,
             promoted_at: None,
             last_run_status: None,
+            pinned_constraints: Vec::new(),
         }
     }
 
