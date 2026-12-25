@@ -3999,32 +3999,11 @@ impl Sentinel2L1cBandWorker {
             };
         }
 
-        let client = match sentinel2_band_delivery::build_optical_http_client(
-            *self
-                .network_policy
-                .read()
-                .unwrap_or_else(|e| e.into_inner()),
-            "EOStage/Sentinel2L1cTransfer",
-            std::time::Duration::from_secs(300),
-        ) {
-            Ok(client) => client,
-            Err(_) => {
-                return DownloadItemResult {
-                    task_id,
-                    item_id,
-                    outcome: DownloadOutcome::Failed,
-                    destination,
-                    bytes_written: 0,
-                    attempt_count: 1,
-                    failure: Some(DownloadFailure {
-                        code: "S2_L1C_HTTP_UNAVAILABLE".to_owned(),
-                        reason_zh: "无法初始化 Sentinel-2 L1C 下载客户端".to_owned(),
-                        retryable: false,
-                    }),
-                    finished_at: now(),
-                };
-            }
-        };
+        let proxy_policy = self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .route();
 
         let part_path = destination.with_file_name(format!("{file_name}.part"));
         let _ =
@@ -4032,12 +4011,14 @@ impl Sentinel2L1cBandWorker {
                 .body_started(&task_id, &item_id, 1, std::time::Instant::now());
         let mut received = 0u64;
         let dl_res = sentinel2_band_delivery::download_http_asset_to_path_with_cdse_retry(
-            &client,
+            proxy_policy,
             source_url,
             &part_path,
+            expected_size_bytes,
             self.cdse_session.as_ref(),
             requires_cdse_auth,
-            &|| control.is_cancelled() || control.is_paused(),
+            &|| control.is_cancelled(),
+            &|| control.is_paused(),
             &mut |delta| {
                 received = received.saturating_add(delta);
                 let observed_at = std::time::Instant::now();
@@ -4069,6 +4050,7 @@ impl Sentinel2L1cBandWorker {
 
         if control.is_cancelled() {
             let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(insar_download::part_path(&part_path));
             return DownloadItemResult {
                 task_id,
                 item_id,
@@ -4081,7 +4063,6 @@ impl Sentinel2L1cBandWorker {
             };
         }
         if control.is_paused() {
-            let _ = std::fs::remove_file(&part_path);
             return DownloadItemResult {
                 task_id,
                 item_id,

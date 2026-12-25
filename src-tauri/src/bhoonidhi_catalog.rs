@@ -642,82 +642,6 @@ fn parse_retry_after_bounded(resp: &reqwest::blocking::Response) -> Duration {
     Duration::from_secs(secs)
 }
 
-fn check_binary_download_headers(
-    resp: &reqwest::blocking::Response,
-    item_id: &str,
-) -> Result<(), String> {
-    check_response_headers_safe(resp, &format!("BHOONIDHI_DOWNLOAD ({item_id})"), false)?;
-    if let Some(ct_raw) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
-        let ct_val = ct_raw
-            .to_str()
-            .map_err(|_| format!("BHOONIDHI_DOWNLOAD ({item_id}): MALFORMED_CONTENT_TYPE"))?;
-        let media = ct_val
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if media.starts_with("text/")
-            || media == "application/json"
-            || media == "application/problem+json"
-            || media == "application/xml"
-            || media == "text/xml"
-            || media.ends_with("+json")
-            || media.ends_with("+xml")
-        {
-            return Err(format!(
-                "BHOONIDHI_UNEXPECTED_CONTENT_TYPE ({item_id}): 服务端返回了非二进制载荷 ({media})"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn hint_ext_from_response(resp: &reqwest::blocking::Response) -> Option<&'static str> {
-    if let Some(cd) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let lower = cd.to_ascii_lowercase();
-        if lower.contains(".tar.gz") || lower.contains(".tgz") {
-            return Some("tar.gz");
-        }
-        if lower.contains(".zip") {
-            return Some("zip");
-        }
-        if lower.contains(".tiff") || lower.contains(".tif") {
-            return Some("tif");
-        }
-        if lower.contains(".h5") || lower.contains(".hdf5") {
-            return Some("h5");
-        }
-        if lower.contains(".tar") {
-            return Some("tar");
-        }
-    }
-    if let Some(ct) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        let lower = ct.to_ascii_lowercase();
-        if lower.contains("zip") {
-            return Some("zip");
-        }
-        if lower.contains("tiff") {
-            return Some("tif");
-        }
-        if lower.contains("gzip") {
-            return Some("tar.gz");
-        }
-        if lower.contains("hdf5") {
-            return Some("h5");
-        }
-    }
-    None
-}
-
 fn validate_staged_bhoonidhi_archive(
     open_file: &mut fs::File,
     cd_hint: Option<&'static str>,
@@ -1284,20 +1208,46 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                 .append_pair("collection", &col);
             let dl_url = dl_url_parsed.to_string();
 
-            let mut dl_resp = None;
+            fs::create_dir_all(out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
+            let canonical_stem = canonical_bhoonidhi_asset_stem(&col, &item_id);
+            let staging_dest = out_dir.join(format!("{canonical_stem}.bhoonidhi-dl.tmp"));
+            let context_tag = format!("BHOONIDHI_DOWNLOAD ({item_id})");
+            let mut verified_ext_opt: Option<String> = None;
+            let mut written_opt: Option<u64> = None;
             for attempt in 0..2 {
-                let r = execute_ssrf_guarded_get(
-                    app_data_dir,
-                    &dl_url,
-                    Some(bearer_tok.as_str()),
-                    None,
-                    Some(is_trusted_builtin_geodata_host),
-                    allow_debug_loopback,
-                    BHOONIDHI_DOWNLOAD_TIMEOUT_SECS,
-                    "BHOONIDHI_CATALOG_DOWNLOAD",
+                let auth = insar_download::TransferAuth::bearer(bearer_tok.as_str())
+                    .map_err(|e| format!("BHOONIDHI_UNAUTHORIZED: {e}"))?;
+                let mut attempt_ext: Option<String> = None;
+                let res = crate::direct_download_bridge::download_direct_validated(
+                    crate::direct_download_bridge::DirectBridgeParams {
+                        app_data_dir,
+                        url: &dl_url,
+                        dest: &staging_dest,
+                        domain_profile: insar_download::DomainProfile::IsroBhoonidhi,
+                        max_bytes: BHOONIDHI_MAX_ARCHIVE_BYTES,
+                        expected_size: None,
+                        checksum: None,
+                        strict_part_context: false,
+                        allow_loopback: allow_debug_loopback,
+                        timeout_secs: BHOONIDHI_DOWNLOAD_TIMEOUT_SECS,
+                        context_tag: &context_tag,
+                        host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                        cancel_flag: None,
+                    },
+                    &auth,
+                    |open_file, _| {
+                        let ext = validate_staged_bhoonidhi_archive(open_file, None, &item_id)?;
+                        attempt_ext = Some(ext.to_owned());
+                        Ok(())
+                    },
                 );
-                match r {
-                    Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                match res {
+                    Ok(done) => {
+                        verified_ext_opt = attempt_ext;
+                        written_opt = Some(done.bytes_written);
+                        break;
+                    }
+                    Err(err) if err.http_status == Some(401) => {
                         if attempt == 0 {
                             let (nt, ng) = session.refresh_after_rejection(tok_gen)?;
                             bearer_tok = nt;
@@ -1309,25 +1259,29 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                                 .to_owned(),
                         );
                     }
-                    Ok(resp) if resp.status() == reqwest::StatusCode::FORBIDDEN => {
+                    Err(err) if err.http_status == Some(403) => {
                         return Err(format!(
                             "BHOONIDHI_FORBIDDEN: Bhoonidhi 拒绝下载 {item_id}（HTTP 403），该景可能已过期或无访问权限"
                         ));
                     }
-                    Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                    Err(err) if err.http_status == Some(404) => {
                         return Err(format!(
                             "BHOONIDHI_PRODUCT_NOT_FOUND: Bhoonidhi 未找到在线归档 {item_id}（HTTP 404）"
                         ));
                     }
-                    Ok(resp) if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED => {
+                    Err(err) if err.http_status == Some(412) => {
                         return Err(format!(
                             "BHOONIDHI_CONCURRENT_LIMIT: Bhoonidhi 并发下载数超过上限（HTTP 412），请等待当前下载完成后再试 ({item_id})"
                         ));
                     }
-                    Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    Err(err) if err.http_status == Some(429) => {
                         if attempt == 0 {
-                            let wait = rate_limit_backoff_override
-                                .unwrap_or_else(|| parse_retry_after_bounded(&resp));
+                            let wait = rate_limit_backoff_override.unwrap_or_else(|| {
+                                Duration::from_secs(
+                                    insar_download::bhoonidhi_rate_limit_cooldown_remaining_secs()
+                                        .unwrap_or(5),
+                                )
+                            });
                             std::thread::sleep(wait);
                             continue;
                         }
@@ -1335,63 +1289,27 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                             "BHOONIDHI_RATE_LIMITED: Bhoonidhi 下载触发限流（HTTP 429），请稍后再试 ({item_id})"
                         ));
                     }
-                    Ok(resp) if resp.status().is_success() => {
-                        dl_resp = Some(resp);
-                        break;
+                    Err(err) if err.code == "VALIDATION_FAILED" => {
+                        return Err(err.reason_zh);
                     }
-                    Ok(resp) => {
-                        let st = resp.status();
-                        let snippet = read_bounded_error_snippet(resp);
+                    Err(err) => {
                         return Err(format!(
-                            "BHOONIDHI_DOWNLOAD_HTTP_ERROR ({item_id}): HTTP {st} {snippet}"
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "BHOONIDHI_DOWNLOAD_NETWORK_FAILED ({item_id}): {e}"
+                            "BHOONIDHI_DOWNLOAD_NETWORK_FAILED ({item_id}): {}",
+                            err.reason_zh
                         ));
                     }
                 }
             }
-            let resp =
-                dl_resp.ok_or_else(|| format!("BHOONIDHI_RATE_LIMITED: 下载失败 ({item_id})"))?;
-            check_binary_download_headers(&resp, &item_id)?;
-            let cd_hint = hint_ext_from_response(&resp);
-
-            fs::create_dir_all(out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-            let canonical_stem = canonical_bhoonidhi_asset_stem(&col, &item_id);
-            let staging_path = make_unique_tmp_path(out_dir, &canonical_stem, "download.tmp");
-            let (mut open_file, written) = stream_http_to_verified_open_file(
-                resp,
-                &staging_path,
-                BHOONIDHI_MAX_ARCHIVE_BYTES,
-                &format!("BHOONIDHI_DOWNLOAD ({item_id})"),
-            )?;
-
-            let verified_ext =
-                match validate_staged_bhoonidhi_archive(&mut open_file, cd_hint, &item_id) {
-                    Ok(ext) => ext,
-                    Err(err) => {
-                        drop(open_file);
-                        let _ = fs::remove_file(&staging_path);
-                        return Err(err);
-                    }
-                };
+            let verified_ext = verified_ext_opt
+                .ok_or_else(|| format!("BHOONIDHI_RATE_LIMITED: 下载失败 ({item_id})"))?;
+            let written = written_opt
+                .ok_or_else(|| format!("BHOONIDHI_RATE_LIMITED: 下载失败 ({item_id})"))?;
             let dest_path = out_dir.join(format!("{canonical_stem}.{verified_ext}"));
-            let expected_dev_ino = file_dev_ino(&open_file);
-            #[cfg(not(unix))]
-            drop(open_file);
-            atomic_replace_verified_file(
-                &staging_path,
-                &dest_path,
-                expected_dev_ino,
-                &format!("BHOONIDHI_DOWNLOAD ({item_id})"),
-            )
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&staging_path);
+            preflight_safe_output_file(&dest_path, &context_tag)?;
+            fs::rename(&staging_dest, &dest_path).map_err(|e| {
+                let _ = fs::remove_file(&staging_dest);
+                format!("{context_tag}: 原子替换目标文件失败 ({e})")
             })?;
-            #[cfg(unix)]
-            drop(open_file);
 
             downloaded_bytes = written;
             downloaded_file = Some(dest_path.to_string_lossy().to_string());

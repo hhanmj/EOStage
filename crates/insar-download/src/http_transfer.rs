@@ -84,6 +84,14 @@ pub struct TransferRequest {
     /// When set, a recovered `.part` is only resumed or promoted after its
     /// recorded sidecar context verifies (see `inspect_destination_verified`).
     pub strict_part_context: bool,
+    /// Optional hard upper bound on response/transferred bytes. When exceeded
+    /// (via `Content-Length`, `Content-Range`, or streamed byte count), the
+    /// transfer aborts cleanly with `PAYLOAD_TOO_LARGE` and removes `.part`.
+    pub max_bytes: Option<u64>,
+    /// When `expected_size` is unknown, issue a single `Range: bytes=0-0` probe
+    /// to discover the authoritative remote size and unlock segmented Range
+    /// delivery when the server supports `206 Partial Content`.
+    pub probe_unknown_size_for_segmented: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -322,6 +330,8 @@ impl TransferRequest {
             expected_size,
             checksum: None,
             strict_part_context: false,
+            max_bytes: None,
+            probe_unknown_size_for_segmented: false,
         })
     }
 
@@ -335,6 +345,19 @@ impl TransferRequest {
     /// promotion (checksum-verified resumable downloads).
     pub fn with_strict_part_context(mut self, strict: bool) -> Self {
         self.strict_part_context = strict;
+        self
+    }
+
+    /// Enforces a hard upper bound on response and streamed bytes.
+    pub fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Enables a `Range: bytes=0-0` discovery probe when `expected_size` is unknown
+    /// so direct transfers can use multi-segment Range downloads when supported.
+    pub fn with_probe_unknown_size_for_segmented(mut self, probe: bool) -> Self {
+        self.probe_unknown_size_for_segmented = probe;
         self
     }
 
@@ -5442,19 +5465,25 @@ impl HttpTransfer {
             // concurrency safely: sidecars persist verification context and the
             // completed `.part` is verified via `verify_and_hash_part` before
             // atomic promotion and `.sha256` sidecar publication.
+            let probe_unknown =
+                request.expected_size.is_none() && request.probe_unknown_size_for_segmented;
             if !is_stall_retry
-                && self.should_attempt_segmented(
+                && self.should_attempt_segmented_with_authority(
                     &request.destination,
                     &request.url,
                     request.expected_size,
+                    None,
+                    probe_unknown,
                     resume_from,
                     allow_resume_existing_meta,
                 )
             {
-                match self.try_segmented_download(
+                match self.try_segmented_download_with_authority(
                     request,
                     final_destination,
                     request.expected_size,
+                    None,
+                    probe_unknown,
                     request.checksum.as_ref(),
                     CompletedArtifactValidationInvocation::none(),
                     attempt,
@@ -6314,6 +6343,12 @@ impl HttpTransfer {
                     if count == 0 {
                         break;
                     }
+                    if let Some(limit) = request.max_bytes {
+                        let next_written = written.saturating_add(count as u64);
+                        if next_written > limit {
+                            return Err(AttemptError::payload_too_large(next_written, limit));
+                        }
+                    }
                     writer
                         .write_all(&buffer[..count])
                         .map_err(AttemptError::file_io)?;
@@ -6633,6 +6668,11 @@ impl HttpTransfer {
             return Err(AttemptError::credential());
         }
         if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
+                &request.url,
+                status.as_u16(),
+                response.headers(),
+            );
             let retry_after =
                 Self::bhoonidhi_aware_retry_after(&request.url, status, response.headers());
             if matches!(
@@ -6664,7 +6704,7 @@ impl HttpTransfer {
             prepare_response_file(resume_from, overlap_bytes, &response)?;
         if matches!((request.expected_size, remote_total), (Some(left), Some(right)) if left != right)
         {
-            return Err(AttemptError::integrity(
+            return Err(AttemptError::integrity_fatal(
                 false,
                 IntegrityDiagnostic::for_response(
                     IntegritySubtype::ExpectedRemoteTotalMismatch,
@@ -6676,6 +6716,11 @@ impl HttpTransfer {
             ));
         }
         let expected = request.expected_size.or(remote_total);
+        if let (Some(limit), Some(actual)) = (request.max_bytes, expected) {
+            if actual > limit {
+                return Err(AttemptError::payload_too_large(actual, limit));
+            }
+        }
         self.recheck_ssd_staging_headroom(
             &request.destination,
             final_destination,
@@ -6687,7 +6732,7 @@ impl HttpTransfer {
         // A chunked / unknown-length response is refused instead of being
         // written unverified.
         if request.strict_part_context && request.checksum.is_none() && expected.is_none() {
-            return Err(AttemptError::integrity(
+            return Err(AttemptError::integrity_fatal(
                 false,
                 IntegrityDiagnostic::for_response(
                     IntegritySubtype::UnverifiableResponse,
@@ -6725,25 +6770,6 @@ impl HttpTransfer {
                 .record_clean_completion(&request.url);
         }
         Ok(result)
-    }
-
-    fn should_attempt_segmented(
-        &self,
-        destination: &Path,
-        url: &Url,
-        expected_size: Option<u64>,
-        resume_from: u64,
-        allow_resume_existing_meta: bool,
-    ) -> bool {
-        self.should_attempt_segmented_with_authority(
-            destination,
-            url,
-            expected_size,
-            expected_size,
-            false,
-            resume_from,
-            allow_resume_existing_meta,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6828,57 +6854,12 @@ impl HttpTransfer {
         } else {
             None
         }) else {
-            return false;
+            return remote_size_authoritative && resume_from == 0 && effective_segments > 1;
         };
         if resume_from > 0 {
             return false;
         }
         effective_segments > 1 && len >= self.engine_config.segment_threshold_bytes
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_segmented_download(
-        &self,
-        request: &TransferRequest,
-        final_destination: &Path,
-        expected_size: Option<u64>,
-        checksum: Option<&ExpectedChecksum>,
-        validation: CompletedArtifactValidationInvocation<'_>,
-        attempt: u32,
-        allow_resume_existing_meta: bool,
-        auth_refresh_policy: Option<AuthRefreshPolicyId>,
-        expected_remote_validator: Option<&RemoteValidator>,
-        session: Option<&mut ResolvedTransferSession>,
-        auth_context_tag: &str,
-        cancelled: &(dyn Fn() -> bool + Sync),
-        paused: &(dyn Fn() -> bool + Sync),
-        progress: &mut dyn FnMut(TransferUpdate),
-        apply_access: &(dyn Fn(RequestBuilder, &Url) -> Result<RequestBuilder, AttemptError>
-              + Sync),
-        redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
-        can_carry_credentials: &(dyn Fn(&Url, &Url) -> bool + Sync),
-    ) -> Result<SegmentedAttemptOutcome, AttemptError> {
-        self.try_segmented_download_with_authority(
-            request,
-            final_destination,
-            expected_size,
-            expected_size,
-            false,
-            checksum,
-            validation,
-            attempt,
-            allow_resume_existing_meta,
-            auth_refresh_policy,
-            expected_remote_validator,
-            session,
-            auth_context_tag,
-            cancelled,
-            paused,
-            progress,
-            apply_access,
-            redirect_allowed,
-            can_carry_credentials,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6919,17 +6900,25 @@ impl HttpTransfer {
             } else {
                 None
             };
-        let Some(mut total_length) =
-            expected_size
+        let mut total_length =
+            match expected_size
                 .or(resumed_total_from_meta)
                 .or(if remote_size_authoritative {
                     size_hint
                 } else {
                     None
-                })
-        else {
-            return Ok(SegmentedAttemptOutcome::NotApplicable);
-        };
+                }) {
+                Some(len) => len,
+                None if remote_size_authoritative && !allow_resume_existing_meta => 0,
+                None => return Ok(SegmentedAttemptOutcome::NotApplicable),
+            };
+        if total_length > 0 {
+            if let Some(limit) = request.max_bytes {
+                if total_length > limit {
+                    return Err(AttemptError::payload_too_large(total_length, limit));
+                }
+            }
+        }
         let prior_validator: Option<RemoteValidator> = session
             .as_deref()
             .and_then(|s| s.prior_response_validator())
@@ -7005,19 +6994,22 @@ impl HttpTransfer {
             None
         };
         let legacy_upgrade_tail_start = legacy_single_stream_meta.as_ref().map(|m| m.file_len);
+        let probing_unknown_size =
+            total_length == 0 && remote_size_authoritative && !allow_resume_existing_meta;
         if existing_meta.is_none()
             && legacy_single_stream_meta.is_none()
+            && !probing_unknown_size
             && (requested_level == SegmentLevel::One
                 || total_length < self.engine_config.segment_threshold_bytes)
         {
             return Ok(SegmentedAttemptOutcome::NotApplicable);
         }
-        let part_verification_ctx =
+        let mut part_verification_ctx =
             PartVerificationContext::for_transfer(Some(total_length), checksum, None);
         let scope = self.presigned_cache_scope(effective_profile, &request.url, auth_context_tag);
         let presigned_key = PresignedCacheKey::new(&request.url, &scope);
         let refused_resume_restarts = checksum.is_some();
-        let frozen_checksum = checksum.and_then(|c| {
+        let mut frozen_checksum = checksum.and_then(|c| {
             let algorithm = match c.algorithm() {
                 ChecksumAlgorithm::Md5 => FrozenChecksumAlgorithm::Md5,
                 ChecksumAlgorithm::Sha1 => FrozenChecksumAlgorithm::Sha1,
@@ -7358,6 +7350,11 @@ impl HttpTransfer {
                 return Ok(SegmentedAttemptOutcome::AuthRejected(probe_resp));
             }
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
+                    &request.url,
+                    status.as_u16(),
+                    probe_resp.headers(),
+                );
                 let retry_after =
                     Self::bhoonidhi_aware_retry_after(&request.url, status, probe_resp.headers());
                 if matches!(
@@ -7430,6 +7427,11 @@ impl HttpTransfer {
                 let Some(authoritative_total) = parsed_content_range.and_then(|cr| cr.total) else {
                     return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
                 };
+                if let Some(limit) = request.max_bytes {
+                    if authoritative_total > limit {
+                        return Err(AttemptError::payload_too_large(authoritative_total, limit));
+                    }
+                }
                 if authoritative_total < self.engine_config.segment_threshold_bytes {
                     return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
                 }
@@ -7453,6 +7455,14 @@ impl HttpTransfer {
                     }
                 }
                 total_length = authoritative_total;
+                part_verification_ctx = PartVerificationContext::for_transfer(
+                    Some(authoritative_total),
+                    checksum,
+                    None,
+                );
+                if let Some(fc) = frozen_checksum.as_mut() {
+                    fc.expected_size = Some(authoritative_total);
+                }
                 if probe_resp.url() != &request.url
                     && redirect_allowed(&request.url, probe_resp.url())
                 {
@@ -7463,7 +7473,7 @@ impl HttpTransfer {
                     .and_then(|cr| cr.total)
                     .or(Some(total_length));
                 if remote_total != Some(total_length) {
-                    return Err(AttemptError::integrity(
+                    return Err(AttemptError::integrity_fatal(
                         false,
                         IntegrityDiagnostic::for_response(
                             IntegritySubtype::ExpectedRemoteTotalMismatch,
@@ -10072,6 +10082,20 @@ impl AttemptError {
         )
     }
 
+    fn payload_too_large(actual_bytes: u64, max_bytes: u64) -> Self {
+        Self::from_parts(
+            DownloadFailure {
+                code: "PAYLOAD_TOO_LARGE".to_string(),
+                reason_zh: format!(
+                    "远端响应大小 ({actual_bytes} bytes) 超过单文件上限 ({max_bytes} bytes)，已中止并清理临时文件。"
+                ),
+                retryable: false,
+            },
+            false,
+            PartAction::Remove,
+        )
+    }
+
     fn http_status(status: StatusCode) -> Self {
         let code_u16 = status.as_u16();
         let canonical = status.canonical_reason().unwrap_or("unknown");
@@ -10099,6 +10123,13 @@ impl AttemptError {
             false,
             PartAction::Keep,
         )
+    }
+
+    fn integrity_fatal(clear_part: bool, diagnostic: IntegrityDiagnostic) -> Self {
+        let mut err = Self::integrity(clear_part, diagnostic);
+        err.failure.retryable = false;
+        err.retryable = false;
+        err
     }
 
     fn integrity(clear_part: bool, diagnostic: IntegrityDiagnostic) -> Self {

@@ -24,6 +24,7 @@ mod cdse_quicklook;
 mod checksum;
 mod credentials;
 mod destination_lease;
+pub mod direct_transfer;
 pub mod disk_guard;
 mod execution_policy;
 mod execution_policy_registry;
@@ -223,6 +224,10 @@ pub use credentials::{
 pub use destination_lease::{
     destination_lease_key_for_qualification_test, DestinationLeaseController,
     DestinationLeaseError, DestinationLeaseGuard, DestinationLeaseSnapshot, OpaqueDestinationKey,
+};
+pub use direct_transfer::{
+    DirectTransferError, DirectTransferFacade, DirectTransferProgress, DirectTransferRequest,
+    DirectTransferResult,
 };
 pub(crate) use execution_policy::evaluate_resolver_cutover_eligibility_with_artifact_validators;
 pub use execution_policy::{

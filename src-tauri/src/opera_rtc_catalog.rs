@@ -894,32 +894,46 @@ pub(crate) fn execute_opera_rtc_query_with_hooks(
         target_item_id_out = Some(target_id.to_owned());
 
         let auth = if let Some((u, p)) = auth_override {
-            EarthdataAuthMaterials {
-                bearer: None,
-                basic: Some((u.to_owned(), p.to_owned())),
-            }
+            insar_download::TransferAuth::basic(u, p)
+                .map_err(|e| format!("OPERA_RTC_AUTH_ERR: {e}"))?
         } else {
-            resolve_earthdata_auth_materials(OPERA_RTC_AUTH_ERR_MSG)?
+            let m = resolve_earthdata_auth_materials(OPERA_RTC_AUTH_ERR_MSG)?;
+            crate::direct_download_bridge::transfer_auth_from_parts(
+                m.bearer.as_deref(),
+                m.basic.as_ref(),
+            )?
         };
-        let resp = execute_edl_manual_get_with_loopback(
-            app_data_dir,
-            &data_url,
+        let done = crate::direct_download_bridge::download_direct_validated(
+            crate::direct_download_bridge::DirectBridgeParams {
+                app_data_dir,
+                url: &data_url,
+                dest: &dest,
+                domain_profile: insar_download::DomainProfile::AsfEarthdata,
+                max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                expected_size: None,
+                checksum: None,
+                strict_part_context: false,
+                allow_loopback: allow_debug_loopback,
+                timeout_secs: 600,
+                context_tag: &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
+                host_allowlist_fn: None,
+                cancel_flag: None,
+            },
             &auth,
-            OPERA_RTC_AUTH_ERR_MSG,
-            allow_debug_loopback,
-        )?;
-        let written = stream_http_to_validated_dest(
-            resp,
-            &dest,
-            MAX_SCIENCE_DOWNLOAD_BYTES,
-            &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
-            |f| {
+            |f, _| {
                 validate_science_artifact_open_file(f, "tif")
                     .map(|_| ())
                     .map_err(|err| map_earthdata_download_stream_error(err, target_id))
             },
         )
-        .map_err(|err| map_earthdata_download_stream_error(err, target_id))?;
+        .map_err(|err| {
+            let formatted = crate::direct_download_bridge::format_direct_error(
+                &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
+                err,
+            );
+            map_earthdata_download_stream_error(formatted, target_id)
+        })?;
+        let written = done.bytes_written;
 
         downloaded_bytes = written;
         downloaded_file = Some(dest.to_string_lossy().to_string());
@@ -979,32 +993,49 @@ pub(crate) fn execute_opera_rtc_query_with_hooks(
                 downloaded_file = Some(dest.to_string_lossy().to_string());
             } else {
                 let auth = if let Some((u, p)) = auth_override {
-                    EarthdataAuthMaterials {
-                        bearer: None,
-                        basic: Some((u.to_owned(), p.to_owned())),
-                    }
+                    insar_download::TransferAuth::basic(u, p)
+                        .map_err(|e| format!("OPERA_RTC_AUTH_ERR: {e}"))?
                 } else {
-                    resolve_earthdata_auth_materials(OPERA_RTC_AUTH_ERR_MSG)?
+                    let m = resolve_earthdata_auth_materials(OPERA_RTC_AUTH_ERR_MSG)?;
+                    crate::direct_download_bridge::transfer_auth_from_parts(
+                        m.bearer.as_deref(),
+                        m.basic.as_ref(),
+                    )?
                 };
-                let resp = execute_edl_manual_get_with_loopback(
-                    app_data_dir,
-                    &data_url,
+                let done = crate::direct_download_bridge::download_direct_validated(
+                    crate::direct_download_bridge::DirectBridgeParams {
+                        app_data_dir,
+                        url: &data_url,
+                        dest: &dest,
+                        domain_profile: insar_download::DomainProfile::AsfEarthdata,
+                        max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                        expected_size: None,
+                        checksum: None,
+                        strict_part_context: false,
+                        allow_loopback: allow_debug_loopback,
+                        timeout_secs: 600,
+                        context_tag: &format!(
+                            "OPERA_RTC_DOWNLOAD ({}/{target_id})",
+                            parsed.layer.slug()
+                        ),
+                        host_allowlist_fn: None,
+                        cancel_flag: None,
+                    },
                     &auth,
-                    OPERA_RTC_AUTH_ERR_MSG,
-                    allow_debug_loopback,
-                )?;
-                let written = stream_http_to_validated_dest(
-                    resp,
-                    &dest,
-                    MAX_SCIENCE_DOWNLOAD_BYTES,
-                    &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
-                    |f| {
+                    |f, _| {
                         validate_science_artifact_open_file(f, "tif")
                             .map(|_| ())
                             .map_err(|err| map_earthdata_download_stream_error(err, &target_id))
                     },
                 )
-                .map_err(|err| map_earthdata_download_stream_error(err, &target_id))?;
+                .map_err(|err| {
+                    let formatted = crate::direct_download_bridge::format_direct_error(
+                        &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
+                        err,
+                    );
+                    map_earthdata_download_stream_error(formatted, &target_id)
+                })?;
+                let written = done.bytes_written;
                 downloaded_bytes = written;
                 downloaded_file = Some(dest.to_string_lossy().to_string());
             }

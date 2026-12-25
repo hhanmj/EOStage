@@ -802,18 +802,52 @@ pub(crate) fn prepare_sentinel2_l1c_band_items(
     Ok((directory, items))
 }
 
+pub(crate) const SENTINEL2_BAND_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn download_http_asset_to_path_with_cdse_retry(
-    client: &reqwest::blocking::Client,
+    proxy_policy: insar_core::ProxyPolicy,
     url: &str,
     part_path: &Path,
+    expected_size_bytes: Option<u64>,
     cdse_session: Option<&Arc<insar_download::CdseOAuthSession>>,
     requires_cdse_auth: bool,
-    interrupted: &(dyn Fn() -> bool + Sync),
+    cancelled: &(dyn Fn() -> bool + Sync),
+    paused: &(dyn Fn() -> bool + Sync),
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<u64, (String, String, bool)> {
-    use std::io::{Read, Write};
+    download_http_asset_with_facade(
+        insar_download::DirectTransferFacade::global(),
+        proxy_policy,
+        url,
+        part_path,
+        expected_size_bytes,
+        cdse_session,
+        requires_cdse_auth,
+        None,
+        !requires_cdse_auth,
+        cancelled,
+        paused,
+        on_bytes,
+    )
+}
 
-    if let Some(parent) = part_path.parent() {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_http_asset_with_facade(
+    facade: &insar_download::DirectTransferFacade,
+    proxy_policy: insar_core::ProxyPolicy,
+    url: &str,
+    part_path: &Path,
+    expected_size_bytes: Option<u64>,
+    cdse_session: Option<&Arc<insar_download::CdseOAuthSession>>,
+    requires_cdse_auth: bool,
+    domain_profile_override: Option<insar_download::DomainProfile>,
+    allow_loopback: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    paused: &(dyn Fn() -> bool + Sync),
+    on_bytes: &mut dyn FnMut(u64),
+) -> Result<u64, (String, String, bool)> {
+    if let Some(parent) = part_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             (
                 "S2_L1C_OUTPUT_UNAVAILABLE".to_owned(),
@@ -823,173 +857,257 @@ pub(crate) fn download_http_asset_to_path_with_cdse_retry(
         })?;
     }
 
+    let domain_profile = domain_profile_override.or_else(|| {
+        if requires_cdse_auth {
+            Some(insar_download::DomainProfile::CdseCopernicus)
+        } else {
+            url::Url::parse(url)
+                .ok()
+                .map(|parsed| insar_download::DomainProfile::classify_url(&parsed))
+        }
+    });
+    let item_id = part_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("s2_band")
+        .to_owned();
+    let max_bytes = Some(SENTINEL2_BAND_MAX_BYTES);
     let mut refreshed_after_401 = false;
     loop {
-        if interrupted() {
+        if cancelled() || paused() {
             return Err((
                 "S2_L1C_INTERRUPTED".to_owned(),
                 "下载已暂停或取消".to_owned(),
                 true,
             ));
         }
-        let mut token_gen = None;
-        let mut current_url = url.to_owned();
-        let mut send_auth = requires_cdse_auth;
-        let mut resp = None;
-        for _redirect_hop in 0..=3 {
-            let mut req = client.get(&current_url);
-            if send_auth {
-                let session = cdse_session.ok_or_else(|| {
-                    (
-                        "CDSE_CREDENTIALS_MISSING".to_owned(),
-                        "该最新 L1C 影像尚未同步至公开镜像，需要配置并登录 CDSE 账号以下载波段"
-                            .to_owned(),
-                        false,
-                    )
-                })?;
-                let (gen, bearer) = session.bearer_token_for_download().map_err(|err| {
-                    (
-                        err.code().to_owned(),
-                        format!("CDSE 认证不可用（{}），请检查账号连接", err.code()),
-                        false,
-                    )
-                })?;
-                token_gen = Some(gen);
-                req = req.bearer_auth(bearer.as_str());
-            }
-            let r = req.send().map_err(|_| {
+
+        let (token_gen, auth) = if requires_cdse_auth {
+            let session = cdse_session.ok_or_else(|| {
                 (
-                    "S2_L1C_NETWORK_FAILED".to_owned(),
-                    "波段下载网络请求失败，请检查网络连接或代理设置".to_owned(),
-                    true,
+                    "CDSE_CREDENTIALS_MISSING".to_owned(),
+                    "该最新 L1C 影像尚未同步至公开镜像，需要配置并登录 CDSE 账号以下载波段"
+                        .to_owned(),
+                    false,
                 )
             })?;
-            if r.status().is_redirection() {
-                if let Some(loc) = r
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    let parsed_loc = url::Url::parse(loc)
-                        .or_else(|_| url::Url::parse(&current_url).and_then(|base| base.join(loc)))
-                        .map_err(|_| {
-                            (
-                                "S2_L1C_REDIRECT_INVALID".to_owned(),
-                                "下载重定向地址无效".to_owned(),
-                                false,
-                            )
-                        })?;
-                    if parsed_loc.scheme() != "https" && !cfg!(test) {
-                        return Err((
-                            "S2_L1C_REDIRECT_INSECURE".to_owned(),
-                            "拒绝非 HTTPS 的下载重定向".to_owned(),
-                            false,
-                        ));
-                    }
-                    send_auth = parsed_loc.host_str() == Some("download.dataspace.copernicus.eu");
-                    current_url = parsed_loc.into();
-                    continue;
-                }
-            }
-            resp = Some(r);
-            break;
-        }
-        let mut resp = resp.ok_or_else(|| {
-            (
-                "S2_L1C_REDIRECT_LIMIT".to_owned(),
-                "下载重定向次数过多".to_owned(),
-                true,
-            )
-        })?;
+            let (gen, bearer) = session.bearer_token_for_download().map_err(|err| {
+                (
+                    err.code().to_owned(),
+                    format!("CDSE 认证不可用（{}），请检查账号连接", err.code()),
+                    false,
+                )
+            })?;
+            let transfer_auth =
+                insar_download::TransferAuth::bearer(bearer.as_str()).map_err(|_| {
+                    (
+                        "CDSE_AUTH_INVALID".to_owned(),
+                        "CDSE 认证令牌格式无效".to_owned(),
+                        false,
+                    )
+                })?;
+            (Some(gen), transfer_auth)
+        } else {
+            (None, insar_download::TransferAuth::None)
+        };
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            && requires_cdse_auth
-            && !refreshed_after_401
-        {
-            refreshed_after_401 = true;
-            if let (Some(session), Some(gen)) = (cdse_session, token_gen) {
-                match session.refresh_after_rejection(gen) {
-                    Ok(_) => continue,
-                    Err(err) => {
-                        let retryable = matches!(
-                            err,
-                            insar_download::CdseAuthError::Transport
-                                | insar_download::CdseAuthError::Timeout
-                        );
-                        return Err((
-                            err.code().to_owned(),
-                            format!("CDSE 认证令牌刷新失败：{err}"),
-                            retryable,
-                        ));
+        let request = insar_download::DirectTransferRequest::new(
+            "sentinel2_band_delivery",
+            &item_id,
+            url,
+            part_path.to_path_buf(),
+        )
+        .with_expected_size(expected_size_bytes)
+        .with_max_bytes(max_bytes)
+        .with_domain_profile(domain_profile)
+        .with_proxy_policy(proxy_policy)
+        .with_allow_loopback(allow_loopback)
+        .with_probe_unknown_size_for_segmented(true);
+
+        let mut last_bytes = 0u64;
+        let res = facade.transfer_to_dest(&request, &auth, cancelled, paused, &mut |p| {
+            let delta = p.bytes_completed.saturating_sub(last_bytes);
+            if delta > 0 {
+                last_bytes = p.bytes_completed;
+                on_bytes(delta);
+            }
+        });
+
+        match res {
+            Ok(done) => {
+                if done.bytes_written > last_bytes {
+                    on_bytes(done.bytes_written - last_bytes);
+                }
+                return Ok(done.bytes_written);
+            }
+            Err(err)
+                if err.http_status == Some(401) && requires_cdse_auth && !refreshed_after_401 =>
+            {
+                refreshed_after_401 = true;
+                if let (Some(session), Some(gen)) = (cdse_session, token_gen) {
+                    match session.refresh_after_rejection(gen) {
+                        Ok(_) => continue,
+                        Err(refresh_err) => {
+                            let retryable = matches!(
+                                refresh_err,
+                                insar_download::CdseAuthError::Transport
+                                    | insar_download::CdseAuthError::Timeout
+                            );
+                            return Err((
+                                refresh_err.code().to_owned(),
+                                format!("CDSE 认证令牌刷新失败：{refresh_err}"),
+                                retryable,
+                            ));
+                        }
                     }
                 }
+                return Err((err.code, err.reason_zh, false));
             }
-        }
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let retryable = status == 429 || status >= 500;
-            return Err((
-                format!("S2_L1C_HTTP_{status}"),
-                format!("远端返回 HTTP {status}"),
-                retryable,
-            ));
-        }
-
-        let mut file = std::fs::File::create(part_path).map_err(|e| {
-            (
-                "S2_L1C_OUTPUT_UNAVAILABLE".to_owned(),
-                format!("无法创建临时下载文件: {e}"),
-                false,
-            )
-        })?;
-        let mut written = 0u64;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            if interrupted() {
-                drop(file);
-                let _ = std::fs::remove_file(part_path);
+            Err(err) if err.cancelled || err.paused => {
                 return Err((
                     "S2_L1C_INTERRUPTED".to_owned(),
                     "下载已暂停或取消".to_owned(),
                     true,
                 ));
             }
-            let n = match resp.read(&mut buf) {
-                Ok(n) => n,
-                Err(_) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(part_path);
-                    return Err((
-                        "S2_L1C_READ_FAILED".to_owned(),
-                        "读取波段数据流失败，请检查网络连接".to_owned(),
-                        true,
-                    ));
-                }
-            };
-            if n == 0 {
-                break;
+            Err(err) => {
+                let code = if let Some(status) = err.http_status {
+                    format!("S2_L1C_HTTP_{status}")
+                } else {
+                    err.code
+                };
+                return Err((code, err.reason_zh, err.retryable));
             }
-            if let Err(e) = file.write_all(&buf[..n]) {
-                drop(file);
-                let _ = std::fs::remove_file(part_path);
-                return Err((
-                    "S2_L1C_WRITE_FAILED".to_owned(),
-                    format!("写入磁盘失败: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn sentinel2_band_delivery_respects_cdse_4_connection_cap_via_facade() {
+        let size = 2 * 1024 * 1024;
+        let payload = Arc::new(vec![0x42u8; size]);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_bg = Arc::clone(&payload);
+        let active_bg = Arc::clone(&active);
+        let peak_bg = Arc::clone(&peak);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(12) {
+                let Ok(mut stream) = stream else { break };
+                let payload = Arc::clone(&payload_bg);
+                let active = Arc::clone(&active_bg);
+                let peak = Arc::clone(&peak_bg);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    let mut range_start = 0usize;
+                    let mut range_end = payload.len() - 1;
+                    let mut is_range = false;
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("range") {
+                                if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                    if let Some((s, e)) = spec.split_once('-') {
+                                        if let Ok(sv) = s.parse::<usize>() {
+                                            range_start = sv;
+                                            range_end = e
+                                                .parse::<usize>()
+                                                .unwrap_or(payload.len() - 1)
+                                                .min(payload.len() - 1);
+                                            is_range = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        line.clear();
+                    }
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    let slice = &payload[range_start..=range_end];
+                    let hdr = if is_range {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range_start}-{range_end}/{}\r\nContent-Length: {}\r\nETag: \"s2-etag\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            payload.len(),
+                            slice.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"s2-etag\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        )
+                    };
+                    let _ = stream.write_all(hdr.as_bytes());
+                    for chunk in slice.chunks(256 * 1024) {
+                        std::thread::sleep(Duration::from_millis(10));
+                        if stream.write_all(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("eostage_s2_band_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let facade = Arc::new(
+            insar_download::DirectTransferFacade::new()
+                .with_host_concurrency_tracker(Arc::new(
+                    insar_download::HostConcurrencyTracker::default(),
+                ))
+                .with_presigned_cache(Arc::new(insar_download::PresignedUrlCache::new())),
+        );
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let facade = Arc::clone(&facade);
+            let url = format!("http://{addr}/B0{i}.jp2");
+            let dest = tmp.join(format!("B0{i}.jp2.part"));
+            handles.push(std::thread::spawn(move || {
+                let mut seen = 0u64;
+                let n = download_http_asset_with_facade(
+                    &facade,
+                    insar_core::ProxyPolicy::Direct,
+                    &url,
+                    &dest,
+                    Some(size as u64),
+                    None,
                     false,
-                ));
-            }
-            written = written.saturating_add(n as u64);
-            on_bytes(n as u64);
+                    Some(insar_download::DomainProfile::CdseCopernicus),
+                    true,
+                    &|| false,
+                    &|| false,
+                    &mut |delta| seen = seen.saturating_add(delta),
+                )
+                .expect("band download succeeds");
+                assert_eq!(n, size as u64);
+                assert_eq!(seen, size as u64);
+                assert_eq!(std::fs::metadata(&dest).unwrap().len(), size as u64);
+            }));
         }
-        if let Err(e) = file.flush() {
-            drop(file);
-            let _ = std::fs::remove_file(part_path);
-            return Err((
-                "S2_L1C_WRITE_FAILED".to_owned(),
-                format!("刷新文件缓冲失败: {e}"),
-                false,
-            ));
+        for h in handles {
+            h.join().unwrap();
         }
-        return Ok(written);
+        let observed = peak.load(Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            observed <= 4,
+            "CDSE band concurrency exceeded 4: {observed}"
+        );
     }
 }

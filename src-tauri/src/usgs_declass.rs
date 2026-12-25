@@ -29,7 +29,6 @@ const MAX_M2M_AUTH_JSON_BYTES: usize = 64 * 1024;
 const MAX_M2M_SEARCH_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_M2M_DOWNLOAD_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEARCH_RESULTS_CAP: usize = 60;
-const MAX_DECLASS_REDIRECT_HOPS: usize = 8;
 const MAX_PREPARE_POLL_ATTEMPTS: usize = 15;
 const PREPARE_POLL_SLEEP_MS: u64 = 3_000;
 const M2M_CONTROL_TIMEOUT_SECS: u64 = 45;
@@ -1091,28 +1090,6 @@ fn canonical_declass_filename(
     format!("{clean_alias}__{clean_entity}__{clean_prod}__{hash8}{ext}")
 }
 
-fn build_verified_download_client_for_hop(
-    app_data_dir: &Path,
-    url: &Url,
-    is_loopback_test: bool,
-) -> Result<super::GuardedHopClient, String> {
-    if is_loopback_test {
-        #[cfg(test)]
-        {
-            return build_no_redirect_client(app_data_dir, url.as_str(), 1800, true);
-        }
-    }
-    super::build_ssrf_guarded_hop_client(
-        app_data_dir,
-        url,
-        Some(is_usgs_declass_download_host),
-        false,
-        1800,
-        None,
-    )
-    .map_err(|e| format!("USGS_DECLASS_SSRF_GUARD: {e}"))
-}
-
 fn download_declass_url_verified(
     app_data_dir: &Path,
     initial_url: &str,
@@ -1121,50 +1098,15 @@ fn download_declass_url_verified(
     entity_id: &str,
     product_code: &str,
 ) -> Result<(PathBuf, u64, bool), String> {
-    let mut current_url = validate_usgs_declass_download_url(initial_url)?;
-    let mut final_resp = None;
-    for _hop in 0..=MAX_DECLASS_REDIRECT_HOPS {
-        let is_loopback = cfg!(test)
-            && matches!(
-                current_url.host_str(),
-                Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-            );
-        let client =
-            build_verified_download_client_for_hop(app_data_dir, &current_url, is_loopback)?;
-        let resp = client.get(current_url.as_str()).send().map_err(|e| {
-            format!(
-                "USGS_DECLASS_DOWNLOAD_TRANSPORT: {}",
-                sanitize_error_text(&e.to_string())
-            )
-        })?;
-        if resp.status().is_redirection() {
-            let loc = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "USGS_DECLASS_REDIRECT_MISSING_LOCATION".to_owned())?;
-            let next = current_url
-                .join(loc)
-                .map_err(|e| format!("USGS_DECLASS_INVALID_REDIRECT ({e})"))?;
-            current_url = validate_usgs_declass_download_url(next.as_str())?;
-            continue;
-        }
-        final_resp = Some(resp);
-        break;
-    }
-
-    let resp = final_resp.ok_or_else(|| {
-        format!("USGS_DECLASS_TOO_MANY_REDIRECTS (> {MAX_DECLASS_REDIRECT_HOPS})")
-    })?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "USGS_DECLASS_DOWNLOAD_HTTP_ERROR: HTTP {}",
-            resp.status().as_u16()
-        ));
-    }
-
+    let current_url = validate_usgs_declass_download_url(initial_url)?;
+    let is_loopback = cfg!(test)
+        && matches!(
+            current_url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        );
+    let empty_hdrs = reqwest::header::HeaderMap::new();
     let file_name =
-        canonical_declass_filename(resp.headers(), &current_url, alias, entity_id, product_code);
+        canonical_declass_filename(&empty_hdrs, &current_url, alias, entity_id, product_code);
     let final_path = out_dir.join(&file_name);
     super::preflight_safe_output_file(
         &final_path,
@@ -1174,36 +1116,44 @@ fn download_declass_url_verified(
         return Ok((final_path, existing_bytes, true));
     }
 
-    let staging_path = super::make_unique_tmp_path(out_dir, &file_name, "download.tmp");
-    let (mut open_file, written) = super::stream_http_to_verified_open_file(
-        resp,
-        &staging_path,
-        super::MAX_SCIENCE_DOWNLOAD_BYTES,
-        &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
-    )?;
     let canonical_ext = super::canonical_science_artifact_ext(&final_path);
-    if let Err(err) = super::validate_science_artifact_open_file(&mut open_file, &canonical_ext) {
-        drop(open_file);
-        let _ = fs::remove_file(&staging_path);
-        return Err(format!(
-            "USGS_DECLASS_INVALID_ARTIFACT ({entity_id}): {err}"
-        ));
-    }
-    let expected_dev_ino = super::file_dev_ino(&open_file);
-    #[cfg(not(unix))]
-    drop(open_file);
-    super::atomic_replace_verified_file(
-        &staging_path,
-        &final_path,
-        expected_dev_ino,
-        &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
+    let context_tag = format!("USGS_DECLASS_DOWNLOAD ({entity_id})");
+    let done = crate::direct_download_bridge::download_direct_validated(
+        crate::direct_download_bridge::DirectBridgeParams {
+            app_data_dir,
+            url: current_url.as_str(),
+            dest: &final_path,
+            domain_profile: insar_download::DomainProfile::UsgsM2mEros,
+            max_bytes: super::MAX_SCIENCE_DOWNLOAD_BYTES,
+            expected_size: None,
+            checksum: None,
+            strict_part_context: false,
+            allow_loopback: is_loopback,
+            timeout_secs: 1800,
+            context_tag: &context_tag,
+            host_allowlist_fn: None,
+            cancel_flag: None,
+        },
+        &insar_download::TransferAuth::None,
+        |open_file, _| {
+            super::validate_science_artifact_open_file(open_file, &canonical_ext)
+                .map(|_| ())
+                .map_err(|err| format!("USGS_DECLASS_INVALID_ARTIFACT ({entity_id}): {err}"))
+        },
     )
-    .inspect_err(|_e| {
-        let _ = fs::remove_file(&staging_path);
+    .map_err(|err| {
+        if err.code == "VALIDATION_FAILED" {
+            err.reason_zh
+        } else if let Some(status) = err.http_status {
+            format!("USGS_DECLASS_DOWNLOAD_HTTP_ERROR: HTTP {status}")
+        } else {
+            format!(
+                "USGS_DECLASS_DOWNLOAD_TRANSPORT: {}",
+                sanitize_error_text(&err.reason_zh)
+            )
+        }
     })?;
-    #[cfg(unix)]
-    drop(open_file);
-    Ok((final_path, written, false))
+    Ok((final_path, done.bytes_written, false))
 }
 
 fn strip_declass_filename_ext(name: &str) -> Option<&str> {
