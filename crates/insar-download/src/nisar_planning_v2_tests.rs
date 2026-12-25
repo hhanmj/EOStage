@@ -3790,6 +3790,7 @@ fn writer_v2_crash_windows_rebuild_without_second_plan_and_copy_promotion_reanch
             Error::InjectedFailure,
             "{label}"
         );
+        #[cfg(any(windows, target_os = "macos"))]
         let prevalidated = matches!(
             label,
             "post-building-cas"
