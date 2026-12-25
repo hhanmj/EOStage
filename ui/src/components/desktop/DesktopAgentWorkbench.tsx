@@ -219,8 +219,13 @@ import { AgentStatusBadge } from "./agent/agentStatusPresentation";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
   AgentThinkingCard,
+  TurnLiveStatusFooter,
   UnifiedTurnProcessHeader,
 } from "./agent/AgentThinkingCard";
+import {
+  extractConciseFileLabel,
+  isFileReadOrInspectTool,
+} from "./agent/agentToolSemantics";
 import { AgentTaskProgressCard } from "./agent/AgentTaskProgressCard";
 import { AgentMessageActionBar } from "./agent/AgentMessageActionBar";
 import { AgentRevertConfirmDialog } from "./agent/AgentRevertConfirmDialog";
@@ -694,7 +699,9 @@ interface TurnWorkProcessTreeProps {
   durationMs: number;
   toolStepCount: number;
   runningToolHint: string | null;
+  latestActionSummary?: string | null;
   liveSummaryPreview?: string | null;
+  liveReasoningText?: string | null;
   liveDeltaStore?: LiveDeltaStore;
   isContinuation?: boolean;
   children: React.ReactNode;
@@ -716,6 +723,7 @@ interface ActiveTurnLiveHeaderProps {
   durationMs: number;
   toolStepCount: number;
   runningToolHint: string | null;
+  latestActionSummary?: string | null;
   liveDeltaStore: LiveDeltaStore;
   isContinuation?: boolean;
 }
@@ -758,6 +766,45 @@ const ActiveTurnLiveHeader = React.memo(function ActiveTurnLiveHeader({
   );
 });
 
+const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
+  liveDeltaStore,
+  turnRunId,
+  activeSessionId,
+  isActive,
+  isPaused,
+  isCancelling,
+}: {
+  liveDeltaStore: LiveDeltaStore;
+  turnRunId?: string | null;
+  activeSessionId?: string | null;
+  isActive: boolean;
+  isPaused?: boolean;
+  isCancelling?: boolean;
+}) {
+  const effectiveActive = isActive && !isPaused && !isCancelling;
+  const getLiveThinking = useCallback(() => {
+    if (!effectiveActive) return null;
+    const snap = liveDeltaStore.getSnapshot();
+    if (!snap) return null;
+    if (turnRunId && snap.runId !== turnRunId) return null;
+    if (activeSessionId && snap.sessionId && snap.sessionId !== activeSessionId) return null;
+    return snap.thinkingText.trim().length > 0 ? snap.thinkingText : null;
+  }, [effectiveActive, liveDeltaStore, turnRunId, activeSessionId]);
+  const liveReasoningText = React.useSyncExternalStore(
+    effectiveActive ? liveDeltaStore.subscribe : NOOP_LIVE_DELTA_SUBSCRIBE,
+    effectiveActive ? getLiveThinking : NULL_LIVE_DELTA_SNAPSHOT,
+    NULL_LIVE_DELTA_SNAPSHOT
+  );
+  return (
+    <TurnLiveStatusFooter
+      isActive={isActive}
+      isPaused={isPaused}
+      isCancelling={isCancelling}
+      liveReasoningText={liveReasoningText}
+    />
+  );
+});
+
 export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   turnKey,
   turnRunId,
@@ -775,7 +822,9 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   durationMs,
   toolStepCount,
   runningToolHint,
+  latestActionSummary = null,
   liveSummaryPreview = null,
+  liveReasoningText = null,
   liveDeltaStore,
   isContinuation = false,
   children,
@@ -792,7 +841,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
     <div
       data-testid="agent-turn-process-block"
       data-turn-continuation={isContinuation ? "true" : "false"}
-      className="flex flex-col gap-1 w-full"
+      className="flex flex-col gap-0.5 w-full"
     >
       {/* liveDeltaStore 存在时统一使用 ActiveTurnLiveHeader（叶子订阅 liveDeltaStore）；
           不能在 isActive 变化时切换组件类型，否则头部会被卸载重挂载（丢失焦点/状态、测试引用失效） */}
@@ -814,6 +863,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           durationMs={durationMs}
           toolStepCount={toolStepCount}
           runningToolHint={runningToolHint}
+          latestActionSummary={latestActionSummary}
           liveDeltaStore={liveDeltaStore}
           isContinuation={isContinuation}
         />
@@ -833,6 +883,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           durationMs={durationMs}
           toolStepCount={toolStepCount}
           runningToolHint={runningToolHint}
+          latestActionSummary={latestActionSummary}
           liveSummaryPreview={liveSummaryPreview}
           isContinuation={isContinuation}
         />
@@ -840,10 +891,27 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
       {isExpanded && (
         <div
           data-testid="agent-turn-process-tree-body"
-          className="ml-[7px] border-l border-sp-line pl-3 flex flex-col gap-1.5 pt-1 w-full"
+          className="ml-[6px] border-l border-black/10 dark:border-white/10 pl-3.5 flex flex-col gap-0.5 py-1 w-full"
         >
           {children}
         </div>
+      )}
+      {liveDeltaStore ? (
+        <ActiveTurnLiveFooter
+          liveDeltaStore={liveDeltaStore}
+          turnRunId={turnRunId}
+          activeSessionId={activeSessionId}
+          isActive={isActive}
+          isPaused={isPaused}
+          isCancelling={isCancelling}
+        />
+      ) : (
+        <TurnLiveStatusFooter
+          isActive={isActive}
+          isPaused={isPaused}
+          isCancelling={isCancelling}
+          liveReasoningText={liveReasoningText}
+        />
       )}
     </div>
   );
@@ -4890,6 +4958,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         durationMs: number;
         toolStepCount: number;
         runningToolHint: string | null;
+        latestActionSummary: string | null;
         itemIndices: number[];
         leadingInlineThinking: { text: string; durationMs: number | null } | null;
         trailingInlineThinking: { text: string; durationMs: number | null } | null;
@@ -5514,6 +5583,31 @@ function saveStoredSessionDraft(key: string, value: string): void {
           durationMs: segDurationMs,
           toolStepCount: segToolStepCount,
           runningToolHint: segIsActive ? segRunningToolHint : null,
+          latestActionSummary: (() => {
+            let latest: string | null = null;
+            for (const sIdx of segIndices) {
+              const sit = classifiedItems[sIdx];
+              if (sit.kind === "tool_group") {
+                for (const round of sit.rounds) {
+                  const rec = round as unknown as { target_label?: unknown };
+                  const target = typeof rec.target_label === "string" ? rec.target_label.trim() : "";
+                  if (isFileReadOrInspectTool(round.tool_id) && target) {
+                    const shortName = extractConciseFileLabel(target) ?? target;
+                    latest = t("agent.toolSteps.readFileSummary", { name: shortName });
+                  } else {
+                    const display = resolveAgentToolDisplayName(round.tool_id);
+                    latest = target ? `${display} · ${target}` : display;
+                  }
+                }
+              } else if (sit.kind === "plan_card") {
+                const activePlanStep = sit.steps.find((st) => st.status === "running") ?? sit.steps[sit.steps.length - 1];
+                if (activePlanStep) {
+                  latest = activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id);
+                }
+              }
+            }
+            return latest;
+          })(),
           itemIndices: [...segIndices],
           leadingInlineThinking: isLastSegment ? effectiveLeadingInlineThinking : null,
           trailingInlineThinking: isLastSegment ? effectiveTrailingInlineThinking : null,
@@ -8884,6 +8978,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               durationMs={processGroup.durationMs}
                               toolStepCount={processGroup.toolStepCount}
                               runningToolHint={processGroup.runningToolHint}
+                              latestActionSummary={processGroup.latestActionSummary}
                               liveDeltaStore={liveDeltaStore}
                               isContinuation={processGroup.isContinuation}
                             >

@@ -7,7 +7,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, ExternalLink, FileText, LockKeyhole, MapPin } from "lucide-react";
+import { Bot, ChevronRight, ExternalLink, FileText, LockKeyhole, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { openExternalUrl } from "@/lib/bridge";
@@ -30,6 +30,9 @@ import {
   renderToolSemanticGlyph,
   resolveToolSemanticMeta,
   isLocalControlledExecutionTool,
+  isFileReadOrInspectTool,
+  isSubagentTool,
+  extractConciseFileLabel,
   EO_MONOCHROME_ICON_CLASS,
 } from "./agent/agentToolSemantics";
 import {
@@ -37,7 +40,11 @@ import {
   AgentToolStepStatus,
   resolveAgentStatusPresentation,
 } from "./agent/agentStatusPresentation";
-import { formatThinkingElapsed, renderWidthLockedTimerText } from "./agent/AgentThinkingCard";
+import {
+  formatThinkingElapsed,
+  formatWorkElapsed,
+  renderWidthLockedTimerText,
+} from "./agent/AgentThinkingCard";
 
 const LOCATABLE_TOOL_IDS = new Set([
   "working_aoi_set",
@@ -185,6 +192,7 @@ export function AgentToolGroupCard({
     });
   }, [defaultExpanded, hasSubsequentUserInput, item.status, propCollapseTiming, propStepMode]);
 
+  const [subagentGroupExpanded, setSubagentGroupExpanded] = useState(false);
   const isExpanded = headless
     ? true
     : controlledExpanded !== undefined
@@ -412,296 +420,416 @@ export function AgentToolGroupCard({
           )}
 
           <div className="min-w-0 flex-1 space-y-0.5">
-            {proj.rows.map((row, rIdx) => {
-              const rawRound = rawRounds[rIdx];
-              const toolId = rawRound?.tool_id;
-              const meta = resolveToolSemanticMeta(toolId);
-              const isLocalExecution = isLocalControlledExecutionTool(toolId);
-              const localScopeLabel = isLocalExecution
-                ? t("agent.toolSteps.localControlledScope")
-                : null;
-              const rowStatusLabel = t(resolveAgentStatusPresentation(row.status).labelKey);
-              const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
-              const displayBrief = row.summaryZh || meta.defaultBriefZh;
-              const rawRec = rawRound as Record<string, unknown> | undefined;
-              const exportCard =
-                rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
-                  ? (rawRec.export_card as { filename?: unknown })
+            {(() => {
+              const subagentRowIndices = proj.rows
+                .map((_, idx) => (isSubagentTool(rawRounds[idx]?.tool_id) ? idx : -1))
+                .filter((idx) => idx >= 0);
+              const allRowsAreMultiSubagents =
+                subagentRowIndices.length >= 2 && subagentRowIndices.length === proj.rows.length;
+              const subagentRunningCount = subagentRowIndices.filter(
+                (idx) => proj.rows[idx]?.status === "running"
+              ).length;
+              const subagentFailedCount = subagentRowIndices.filter(
+                (idx) => proj.rows[idx]?.status === "failed"
+              ).length;
+              const subagentDoneCount = Math.max(
+                0,
+                subagentRowIndices.length - subagentRunningCount - subagentFailedCount
+              );
+              const subagentDurationMs = subagentRowIndices.reduce((sum, idx) => {
+                const d = rawRounds[idx]?.duration_ms;
+                return typeof d === "number" && d > 0 ? sum + d : sum;
+              }, 0);
+              const subagentSummaryParts = [
+                t("agent.toolSteps.subagentGroupSummary", { count: subagentRowIndices.length }),
+                ...(subagentRunningCount > 0
+                  ? [t("agent.toolSteps.subagentRunningCount", { count: subagentRunningCount })]
+                  : []),
+                ...(subagentDoneCount > 0 && subagentRunningCount === 0
+                  ? [t("agent.toolSteps.subagentDoneCount", { count: subagentDoneCount })]
+                  : []),
+                ...(subagentFailedCount > 0
+                  ? [t("agent.toolSteps.subagentFailedCount", { count: subagentFailedCount })]
+                  : []),
+                ...(subagentDurationMs > 0
+                  ? [formatWorkElapsed(subagentDurationMs, t, subagentRunningCount > 0)]
+                  : []),
+              ];
+              const subagentGroupSummaryText = subagentSummaryParts.join(" · ");
+
+              const renderToolRow = (row: (typeof proj.rows)[number], rIdx: number) => {
+                const rawRound = rawRounds[rIdx];
+                const toolId = rawRound?.tool_id;
+                const meta = resolveToolSemanticMeta(toolId);
+                const isLocalExecution = isLocalControlledExecutionTool(toolId);
+                const isFileRead = isFileReadOrInspectTool(toolId);
+                const localScopeLabel = isLocalExecution
+                  ? t("agent.toolSteps.localControlledScope")
                   : null;
-              const exportedFilename =
-                exportCard && typeof exportCard.filename === "string" ? exportCard.filename : "";
-              const targetLabel =
-                row.targetLabel ??
-                (typeof rawRec?.target_label === "string" && rawRec.target_label.trim()
-                  ? rawRec.target_label.trim()
-                  : null);
-              const inputSummary =
-                row.inputSummary ??
-                (typeof rawRec?.input_summary === "string" && rawRec.input_summary.trim()
-                  ? rawRec.input_summary.trim()
-                  : null);
-              const commandPreview = isLocalExecution
-                ? inputSummary ?? targetLabel
-                : null;
-              const outputSummary =
-                row.outputSummary ??
-                (typeof rawRec?.output_summary === "string" && rawRec.output_summary.trim()
-                  ? rawRec.output_summary.trim()
-                  : null);
-              const rawRoundWithSources = rawRound as StreamToolRoundPayload | undefined;
-              const rowWebSources = Array.isArray(rawRoundWithSources?.web_sources)
-                ? rawRoundWithSources.web_sources
-                : [];
-              const hasExpandableDetail = Boolean(
-                inputSummary ||
-                  outputSummary ||
-                  rowWebSources.length > 0 ||
-                  (row.summaryZh && row.summaryZh.trim().length > 0) ||
-                  (displayBrief && displayBrief.trim().length > 0)
-              );
+                const rowStatusLabel = t(resolveAgentStatusPresentation(row.status).labelKey);
+                const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
+                const displayBrief = row.summaryZh || meta.defaultBriefZh;
+                const rawRec = rawRound as Record<string, unknown> | undefined;
+                const exportCard =
+                  rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
+                    ? (rawRec.export_card as { filename?: unknown })
+                    : null;
+                const exportedFilename =
+                  exportCard && typeof exportCard.filename === "string" ? exportCard.filename : "";
+                const targetLabel =
+                  row.targetLabel ??
+                  (typeof rawRec?.target_label === "string" && rawRec.target_label.trim()
+                    ? rawRec.target_label.trim()
+                    : null);
+                const inputSummary =
+                  row.inputSummary ??
+                  (typeof rawRec?.input_summary === "string" && rawRec.input_summary.trim()
+                    ? rawRec.input_summary.trim()
+                    : null);
+                const commandPreview = isLocalExecution
+                  ? inputSummary ?? targetLabel
+                  : null;
+                const outputSummary =
+                  row.outputSummary ??
+                  (typeof rawRec?.output_summary === "string" && rawRec.output_summary.trim()
+                    ? rawRec.output_summary.trim()
+                    : null);
+                const rawRoundWithSources = rawRound as StreamToolRoundPayload | undefined;
+                const rowWebSources = Array.isArray(rawRoundWithSources?.web_sources)
+                  ? rawRoundWithSources.web_sources
+                  : [];
+                const hasExpandableDetail = Boolean(
+                  inputSummary ||
+                    outputSummary ||
+                    rowWebSources.length > 0 ||
+                    (row.summaryZh && row.summaryZh.trim().length > 0) ||
+                    (displayBrief && displayBrief.trim().length > 0)
+                );
+                const canLocate = Boolean(
+                  onLocateOnMap && canLocateToolRoundOnMap(rawRound, row.status)
+                );
+                const conciseFileTarget = isFileRead
+                  ? extractConciseFileLabel(targetLabel)
+                  : null;
+                const readFileTemplate = conciseFileTarget
+                  ? t("agent.toolSteps.readFileSummary", { name: "__EO_FILE__" })
+                  : null;
+                const [readPrefix, readSuffix] = readFileTemplate
+                  ? readFileTemplate.split("__EO_FILE__")
+                  : ["", ""];
+                const fullRowTooltip = conciseFileTarget
+                  ? t("agent.toolSteps.readFileSummary", { name: targetLabel || conciseFileTarget })
+                  : [row.name_zh, commandPreview || targetLabel || displayBrief]
+                      .filter(Boolean)
+                      .join(" · ");
 
-              const canLocate = Boolean(
-                onLocateOnMap && canLocateToolRoundOnMap(rawRound, row.status)
-              );
-
-              return (
-                <div
-                  key={rIdx}
-                  data-testid="eo-chat-event-item"
-                  data-tool-id={toolId}
-                  data-tool-status={row.status}
-                  style={{ "--sp-step-idx": rIdx } as React.CSSProperties}
-                  className={cn(
-                    "sp-tool-step-card relative flex items-start gap-2 rounded-md px-1.5 py-1 text-xs transition-colors duration-fast hover:bg-sp-hover/65",
-                    row.status === "running" && "sp-task-shimmer-line bg-sp-hover/35"
-                  )}
-                >
-                  {/* 左侧定宽制表耗时列（杜绝右端抖动，严格统一交互布局 竖向单色时间轴） */}
-                  <span
-                    data-testid="agent-tool-left-duration"
-                    className="w-[58px] shrink-0 text-right font-mono text-xs tabular-nums text-sp-text-muted pt-[2px]"
+                return (
+                  <div
+                    key={rIdx}
+                    data-testid="eo-chat-event-item"
+                    data-timeline-kind={isSubagentTool(toolId) ? "subagent" : isFileRead ? "file_read" : "tool"}
+                    data-tool-id={toolId}
+                    data-tool-status={row.status}
+                    style={{ "--sp-step-idx": rIdx } as React.CSSProperties}
+                    className={cn(
+                      "sp-tool-step-card relative flex items-start gap-2 rounded-md px-1.5 -ml-1.5 py-0.5 text-[12.5px] leading-5 transition-colors duration-150",
+                      "hover:bg-black/[0.03] dark:hover:bg-white/[0.04]",
+                      row.status === "running" && "sp-task-shimmer-line bg-black/[0.02] dark:bg-white/[0.03]"
+                    )}
                   >
-                    {row.durationZh
-                      ? renderWidthLockedTimerText(row.durationZh)
-                      : row.status === "running"
-                        ? "…"
-                        : ""}
-                  </span>
+                    {/* 统一 14px 单色语义图标列（与思考行 Brain 严格垂直对齐） */}
+                    <div className="flex h-5 w-3.5 shrink-0 items-center justify-center">
+                      {renderToolSemanticGlyph(toolId, {
+                        status: row.status,
+                        resultCount: rawRound?.result_count,
+                        className: "h-3.5 w-3.5 shrink-0 text-zinc-500 dark:text-zinc-400",
+                      })}
+                    </div>
 
-                  {/* 左侧单色无底框 EOStage 语义图标轴（白底灰黑线 / 黑底灰白线） */}
-                  <div className="flex w-4 shrink-0 items-center justify-center pt-[3px]">
-                    {renderToolSemanticGlyph(toolId, {
-                      status: row.status,
-                      resultCount: rawRound?.result_count,
-                      className: "h-3.5 w-3.5 shrink-0",
-                    })}
-                  </div>
-
-                  {/* 右侧内容：工具名称 + 操作对象标签 + 简短说明 + 点击展开参数与结果抽屉 */}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2 min-h-[20px]">
-                      {(() => {
-                        const triggerInner = (
-                          <>
-                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                              <span
-                                title={row.name_zh}
-                                className="max-w-64 min-w-0 truncate font-medium text-sp-text-secondary"
+                    {/* 单行简洁摘要 + 右侧轻量化耗时与折叠箭头 */}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2 min-h-[22px]">
+                        {(() => {
+                          const triggerInner = (
+                            <>
+                              <div
+                                title={fullRowTooltip}
+                                className="flex items-center gap-1.5 min-w-0 flex-1"
                               >
-                                {row.name_zh}
-                              </span>
-                              {localScopeLabel && (
+                                {conciseFileTarget ? (
+                                  <span className="inline-flex items-baseline gap-0.5 min-w-0 truncate text-zinc-700 dark:text-zinc-300">
+                                    {readPrefix && (
+                                      <span className="shrink-0 text-zinc-600 dark:text-zinc-400">
+                                        {readPrefix}
+                                      </span>
+                                    )}
+                                    <span
+                                      data-testid="agent-tool-target-label"
+                                      title={targetLabel ?? conciseFileTarget}
+                                      className="min-w-0 truncate font-mono text-[12px] text-zinc-800 dark:text-zinc-200"
+                                    >
+                                      {conciseFileTarget}
+                                    </span>
+                                    {readSuffix && (
+                                      <span className="shrink-0 text-zinc-600 dark:text-zinc-400">
+                                        {readSuffix}
+                                      </span>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span
+                                      title={row.name_zh}
+                                      className="max-w-64 min-w-0 truncate font-normal text-zinc-700 dark:text-zinc-300"
+                                    >
+                                      {row.name_zh}
+                                    </span>
+                                    {localScopeLabel && (
+                                      <span
+                                        data-testid="agent-tool-local-scope"
+                                        title={localScopeLabel}
+                                        className="inline-flex max-w-36 shrink-0 items-center gap-1 text-xs text-zinc-500 dark:text-zinc-400"
+                                      >
+                                        <LockKeyhole className="h-3 w-3 shrink-0 text-zinc-400 dark:text-zinc-500" />
+                                        <span className="truncate">{localScopeLabel}</span>
+                                      </span>
+                                    )}
+                                    {commandPreview && (
+                                      <code
+                                        data-testid="agent-tool-command-preview"
+                                        title={commandPreview}
+                                        className="max-w-72 min-w-0 truncate font-mono text-xs text-zinc-600 dark:text-zinc-400"
+                                      >
+                                        {commandPreview}
+                                      </code>
+                                    )}
+                                    {targetLabel && (
+                                      <code
+                                        data-testid="agent-tool-target-label"
+                                        title={targetLabel}
+                                        className="max-w-64 min-w-0 truncate font-mono text-xs text-zinc-700 dark:text-zinc-300"
+                                      >
+                                        {targetLabel}
+                                      </code>
+                                    )}
+                                    {isDetailed && toolId && (
+                                      <code
+                                        title={toolId}
+                                        className="max-w-44 truncate font-mono text-xs text-zinc-500 dark:text-zinc-400"
+                                      >
+                                        {toolId}
+                                      </code>
+                                    )}
+                                    {!isRowDetailOpen && displayBrief && !commandPreview && !targetLabel && (
+                                      <span className="min-w-0 truncate text-zinc-500 dark:text-zinc-400">
+                                        {displayBrief}
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                                {row.status === "failed" && (
+                                  <span className="shrink-0 text-xs text-zinc-500 dark:text-zinc-400 underline decoration-zinc-400/50 underline-offset-2">
+                                    {t("agent.status.failure")}
+                                  </span>
+                                )}
+                                {row.status === "running" && (
+                                  <span className="shrink-0 text-xs text-zinc-500 dark:text-zinc-400">
+                                    {t("agent.status.running")}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 text-xs text-zinc-400 dark:text-zinc-500 shrink-0 tabular-nums">
+                                {row.resultCountZh && (
+                                  <span className="text-zinc-500 dark:text-zinc-400 tabular-nums">
+                                    {row.resultCountZh}
+                                  </span>
+                                )}
                                 <span
-                                  data-testid="agent-tool-local-scope"
-                                  title={localScopeLabel}
-                                  className="inline-flex max-w-40 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-1.5 py-0.5 text-xs text-sp-text-secondary"
+                                  data-testid="agent-tool-left-duration"
+                                  className="shrink-0 text-right font-mono text-xs tabular-nums text-zinc-400 dark:text-zinc-500"
                                 >
-                                  <LockKeyhole className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
-                                  <span className="truncate">{localScopeLabel}</span>
+                                  {row.durationZh
+                                    ? renderWidthLockedTimerText(row.durationZh)
+                                    : row.status === "running"
+                                      ? "…"
+                                      : ""}
                                 </span>
-                              )}
-                              {commandPreview && (
-                                <code
-                                  data-testid="agent-tool-command-preview"
-                                  title={commandPreview}
-                                  className="max-w-64 min-w-0 truncate rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary"
-                                >
-                                  {commandPreview}
-                                </code>
-                              )}
-                              {targetLabel && (
-                                <code
-                                  data-testid="agent-tool-target-label"
-                                  title={targetLabel}
-                                  className="max-w-64 min-w-0 truncate rounded-sp-sm bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text border border-sp-line/70"
-                                >
-                                  {targetLabel}
-                                </code>
-                              )}
-                              {isDetailed && toolId && (
-                                <code
-                                  title={toolId}
-                                  className="max-w-48 truncate rounded-sp-sm bg-sp-surface-muted px-1.5 py-0.5 font-mono text-xs text-sp-text-muted"
-                                >
-                                  {toolId}
-                                </code>
-                              )}
-                              {!isRowDetailOpen && displayBrief && !commandPreview && (
-                                <span className="min-w-0 truncate text-sp-text-muted">
-                                  {displayBrief}
-                                </span>
-                              )}
-                              {row.status === "failed" && (
-                                <span className="shrink-0 text-xs text-sp-text-muted underline decoration-sp-line underline-offset-2">
-                                  {t("agent.status.failure")}
-                                </span>
-                              )}
-                              {row.status === "running" && (
-                                <span className="shrink-0 text-xs text-sp-text-muted">
-                                  {t("agent.status.running")}
-                                </span>
-                              )}
-                            </div>
+                                {isDetailed && row.timeZh && <span>{row.timeZh}</span>}
 
-                            <div className="flex items-center gap-2 text-xs text-sp-text-muted shrink-0 tabular-nums">
-                              {row.resultCountZh && (
-                                <span className="text-sp-text-muted tabular-nums">
-                                  {row.resultCountZh}
-                                </span>
-                              )}
-                              {isDetailed && row.timeZh && <span>{row.timeZh}</span>}
+                                {hasExpandableDetail && (
+                                  <ChevronRight
+                                    className={cn(
+                                      "h-3 w-3 text-zinc-400 dark:text-zinc-500 transition-transform duration-150 shrink-0",
+                                      isRowDetailOpen && "rotate-90"
+                                    )}
+                                  />
+                                )}
 
-                              {hasExpandableDetail && (
-                                <ChevronRight
-                                  className={cn(
-                                    "h-3 w-3 text-sp-text-muted transition-transform duration-fast ease-sp shrink-0",
-                                    isRowDetailOpen && "rotate-90"
-                                  )}
+                                <AgentToolStepStatus
+                                  status={row.status}
+                                  freshlyDone={freshlyDoneRowKeys.has(rawRound?.call_id || `row-${rIdx}`)}
                                 />
-                              )}
-
-                              <AgentToolStepStatus
-                                status={row.status}
-                                freshlyDone={freshlyDoneRowKeys.has(rawRound?.call_id || `row-${rIdx}`)}
-                              />
+                              </div>
+                            </>
+                          );
+                          return hasExpandableDetail ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleRowDetail(rIdx)}
+                              aria-expanded={isRowDetailOpen}
+                              aria-label={`${row.name_zh}，${rowStatusLabel}${localScopeLabel ? `，${localScopeLabel}` : ""}`}
+                              data-testid="agent-tool-row-trigger"
+                              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent rounded"
+                            >
+                              {triggerInner}
+                            </button>
+                          ) : (
+                            <div
+                              data-testid="agent-tool-row-trigger"
+                              className="flex min-w-0 flex-1 items-center justify-between gap-2"
+                            >
+                              {triggerInner}
                             </div>
-                          </>
-                        );
-                        return hasExpandableDetail ? (
-                          <button
-                            type="button"
-                            onClick={() => toggleRowDetail(rIdx)}
-                            aria-expanded={isRowDetailOpen}
-                            aria-label={`${row.name_zh}，${rowStatusLabel}${localScopeLabel ? `，${localScopeLabel}` : ""}`}
-                            data-testid="agent-tool-row-trigger"
-                            className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent rounded"
-                          >
-                            {triggerInner}
-                          </button>
-                        ) : (
-                          <div
-                            data-testid="agent-tool-row-trigger"
-                            className="flex min-w-0 flex-1 items-center justify-between gap-2"
-                          >
-                            {triggerInner}
-                          </div>
-                        );
-                      })()}
+                          );
+                        })()}
 
-                      {canLocate && rawRound && (
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            data-testid="btn-tool-locate-map"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onLocateOnMap?.(rawRound);
-                            }}
-                            className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
-                          >
-                            <MapPin className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
-                            <span>{t("agent.toolSteps.locateOnMap")}</span>
-                          </button>
+                        {canLocate && rawRound && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              data-testid="btn-tool-locate-map"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onLocateOnMap?.(rawRound);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-full border border-black/10 dark:border-white/10 bg-transparent px-2 py-0.5 text-xs font-normal text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] cursor-pointer select-none"
+                            >
+                              <MapPin className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
+                              <span>{t("agent.toolSteps.locateOnMap")}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <CollapsiblePanel
+                        open={Boolean(
+                          isRowDetailOpen &&
+                            (inputSummary ||
+                              outputSummary ||
+                              displayBrief ||
+                              row.summaryZh ||
+                              rowWebSources.length > 0)
+                        )}
+                        duration="fast"
+                      >
+                        <div
+                          data-testid="agent-tool-row-detail-drawer"
+                          className="mt-1 mb-1.5 rounded-md border border-black/[0.08] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.03] px-2.5 py-2 space-y-1 text-[12px] leading-relaxed text-zinc-600 dark:text-zinc-300 break-words whitespace-normal select-text"
+                        >
+                          {inputSummary && (
+                            <div>
+                              <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
+                                传入参数：
+                              </span>
+                              <code className="font-mono break-all text-zinc-800 dark:text-zinc-200">
+                                {inputSummary}
+                              </code>
+                            </div>
+                          )}
+                          {(outputSummary || displayBrief) && (
+                            <div>
+                              <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
+                                返回结果：
+                              </span>
+                              <span className="text-zinc-800 dark:text-zinc-200">
+                                {outputSummary || displayBrief}
+                              </span>
+                            </div>
+                          )}
+                          {rowWebSources.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-1">
+                              {rowWebSources.map((src) => (
+                                <button
+                                  key={src.source_id}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (/^https?:\/\//i.test(src.url)) {
+                                      void openExternalUrl(src.url);
+                                    }
+                                  }}
+                                  title={`${src.title} — ${src.url}`}
+                                  className="inline-flex items-center gap-1 rounded border border-black/10 dark:border-white/10 bg-transparent px-1.5 py-0.5 text-xs text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                                >
+                                  <code className="font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                                    [{src.source_id}]
+                                  </code>
+                                  <span className="max-w-36 truncate">{src.domain}</span>
+                                  <ExternalLink className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </CollapsiblePanel>
+                      {exportedFilename && (
+                        <div
+                          data-testid="agent-tool-file-activity"
+                          className="mt-1 flex min-w-0 items-center gap-1.5 text-[12px] text-zinc-500 dark:text-zinc-400"
+                        >
+                          <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate" title={exportedFilename}>
+                            {t("agent.exportedFile.activity", { name: exportedFilename })}
+                          </span>
                         </div>
                       )}
                     </div>
+                  </div>
+                );
+              };
 
-                    <CollapsiblePanel
-                      open={Boolean(
-                        isRowDetailOpen &&
-                          (inputSummary ||
-                            outputSummary ||
-                            displayBrief ||
-                            row.summaryZh ||
-                            rowWebSources.length > 0)
+              if (allRowsAreMultiSubagents) {
+                return (
+                  <div data-testid="agent-subagent-group" className="flex flex-col w-full">
+                    <button
+                      type="button"
+                      data-testid="agent-subagent-group-toggle"
+                      aria-expanded={subagentGroupExpanded}
+                      title={subagentGroupSummaryText}
+                      onClick={() => setSubagentGroupExpanded((prev) => !prev)}
+                      className={cn(
+                        "group inline-flex items-center gap-2 min-h-[26px] py-0.5 px-1.5 -ml-1.5 rounded-md text-left w-fit max-w-full cursor-pointer select-none",
+                        "text-[12.5px] leading-5 text-zinc-700 dark:text-zinc-300",
+                        "hover:text-zinc-900 dark:hover:text-zinc-100",
+                        "hover:bg-black/[0.03] dark:hover:bg-white/[0.04]",
+                        "transition-colors duration-150"
                       )}
-                      duration="fast"
                     >
-                      <div
-                        data-testid="agent-tool-row-detail-drawer"
-                        className="mt-1.5 rounded-md border border-sp-line bg-sp-card/70 px-2.5 py-2 space-y-1 text-xs leading-relaxed text-sp-text-secondary break-words whitespace-normal select-text"
-                      >
-                        {inputSummary && (
-                          <div>
-                            <span className="font-semibold text-sp-text-muted mr-1.5">
-                              传入参数：
-                            </span>
-                            <code className="font-mono break-all text-sp-text">
-                              {inputSummary}
-                            </code>
-                          </div>
+                      <Bot
+                        className="h-3.5 w-3.5 shrink-0 stroke-[1.7] text-zinc-500 dark:text-zinc-400"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{subagentGroupSummaryText}</span>
+                      <ChevronRight
+                        className={cn(
+                          "h-3 w-3 shrink-0 text-zinc-400 dark:text-zinc-500 transition-transform duration-150",
+                          subagentGroupExpanded && "rotate-90"
                         )}
-                        {(outputSummary || displayBrief) && (
-                          <div>
-                            <span className="font-semibold text-sp-text-muted mr-1.5">
-                              返回结果：
-                            </span>
-                            <span className="text-sp-text">
-                              {outputSummary || displayBrief}
-                            </span>
-                          </div>
-                        )}
-                        {rowWebSources.length > 0 && (
-                          <div className="flex flex-wrap gap-1 pt-1">
-                            {rowWebSources.map((src) => (
-                              <button
-                                key={src.source_id}
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (/^https?:\/\//i.test(src.url)) {
-                                    void openExternalUrl(src.url);
-                                  }
-                                }}
-                                title={`${src.title} — ${src.url}`}
-                                className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer"
-                              >
-                                <code className="font-mono text-xs font-semibold text-sp-text">
-                                  [{src.source_id}]
-                                </code>
-                                <span className="max-w-36 truncate">{src.domain}</span>
-                                <ExternalLink className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </CollapsiblePanel>
-                    {exportedFilename && (
-                      <div
-                        data-testid="agent-tool-file-activity"
-                        className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-sp-text-muted"
-                      >
-                        <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        <span className="truncate" title={exportedFilename}>
-                          {t("agent.exportedFile.activity", { name: exportedFilename })}
-                        </span>
+                        aria-hidden="true"
+                      />
+                    </button>
+                    {subagentGroupExpanded && (
+                      <div className="ml-[6px] border-l border-black/10 dark:border-white/10 pl-3.5 pt-0.5 flex flex-col gap-0.5">
+                        {proj.rows.map((row, rIdx) => renderToolRow(row, rIdx))}
                       </div>
                     )}
                   </div>
-                </div>
-              );
-            })}
+                );
+              }
+
+              return proj.rows.map((row, rIdx) => renderToolRow(row, rIdx));
+            })()}
           </div>
         </div>
       </CollapsiblePanel>

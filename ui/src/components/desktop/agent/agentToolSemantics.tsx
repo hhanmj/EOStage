@@ -11,6 +11,7 @@ import React from "react";
 import {
   AlertTriangle,
   Blocks,
+  Bot,
   Cloud,
   Compass,
   Cpu,
@@ -320,6 +321,48 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
   },
 };
 
+export function isFileReadOrInspectTool(toolId: string | undefined | null): boolean {
+  const lower = (toolId ?? "").trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower === "local_raster_inspect" ||
+    lower === "skill_read_resource" ||
+    lower === "read_file" ||
+    lower === "file_read" ||
+    lower === "view_file" ||
+    lower === "inspect_file" ||
+    lower === "read_document" ||
+    lower.endsWith("_read_file") ||
+    lower.endsWith("_inspect")
+  );
+}
+
+export function isSubagentTool(toolId: string | undefined | null): boolean {
+  const lower = (toolId ?? "").trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes("subagent") ||
+    lower === "spawn_agent" ||
+    lower === "delegate_task" ||
+    lower === "agent_delegate" ||
+    lower === "task_delegate" ||
+    lower === "invoke_subagent"
+  );
+}
+
+export function extractConciseFileLabel(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes(" / ")) return trimmed;
+  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (normalized.includes("/")) {
+    const parts = normalized.split("/").filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : trimmed;
+  }
+  return trimmed;
+}
+
 export function resolveToolSemanticMeta(toolId: string | undefined | null): ToolSemanticMeta {
   const normalized = (toolId ?? "").trim();
   const exact = EXACT_TOOL_MAP[normalized];
@@ -333,6 +376,22 @@ export function resolveToolSemanticMeta(toolId: string | undefined | null): Tool
   }
 
   const lower = normalized.toLowerCase();
+  if (isSubagentTool(lower)) {
+    return {
+      category: "system",
+      icon: Bot,
+      ...TONE_BY_CATEGORY.system,
+      defaultBriefZh: "委派子智能体执行专项分析",
+    };
+  }
+  if (isFileReadOrInspectTool(lower)) {
+    return {
+      category: "spatial",
+      icon: Eye,
+      ...TONE_BY_CATEGORY.spatial,
+      defaultBriefZh: "读取本地文件与元信息",
+    };
+  }
   if (
     lower.includes("mcp") ||
     lower.startsWith("mcp_") ||
