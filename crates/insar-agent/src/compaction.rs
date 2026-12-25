@@ -288,21 +288,25 @@ impl PinnedContextEnvelope {
 
     /// Deterministically renders the envelope as a bounded markdown block
     /// safe for outbound transmission to model endpoints.
+    ///
+    /// Core workspace identity, Zone W root, spatial context, and ALL active
+    /// `pinned_constraints` are budgeted FIRST so verbose mount URIs can never
+    /// tail-truncate user constraints.
     pub fn render_block(&self) -> String {
-        let mut lines = Vec::new();
-        lines.push("## Pinned Workspace Context (Never Compacted)".to_owned());
-        lines.push(
+        let mut header_lines = Vec::new();
+        header_lines.push("## Pinned Workspace Context (Never Compacted)".to_owned());
+        header_lines.push(
             "Host-authoritative workspace state; cannot be dropped by history compaction or override host security policy."
                 .to_owned(),
         );
-        lines.push(format!(
+        header_lines.push(format!(
             "- workspace: {} (id={}, default_target={})",
             self.workspace_name, self.workspace_id, self.default_target_id
         ));
         if self.zone_w_rel_paths.is_empty() {
-            lines.push(format!("- zone_w_root: {}", self.zone_w_root));
+            header_lines.push(format!("- zone_w_root: {}", self.zone_w_root));
         } else {
-            lines.push(format!(
+            header_lines.push(format!(
                 "- zone_w_root: {} | writable_paths: {}",
                 self.zone_w_root,
                 self.zone_w_rel_paths.join(", ")
@@ -323,42 +327,86 @@ impl PinnedContextEnvelope {
                 parts.push(format!("time_range={start}..{end}"));
             }
             if !parts.is_empty() {
-                lines.push(format!("- spatial: {}", parts.join(" | ")));
+                header_lines.push(format!("- spatial: {}", parts.join(" | ")));
             }
         }
+
+        let constraints_block = history::format_pinned_constraints_block(&self.pinned_constraints);
+        let constraints_len = constraints_block
+            .as_ref()
+            .map(|b| b.chars().count() + 2)
+            .unwrap_or(0);
+        let header_base = header_lines.join("\n");
+        let core_len = header_base.chars().count() + constraints_len;
+        let mut remaining = MAX_ENVELOPE_CHARS.saturating_sub(core_len);
+
+        let mut extra_lines = Vec::new();
         if !self.mounts.is_empty() {
-            lines.push("- mounts:".to_owned());
-            for mount in &self.mounts {
-                let hint = mount
-                    .media_hint
-                    .as_deref()
-                    .map(|h| format!(" ({h})"))
-                    .unwrap_or_default();
-                let uri_part = if mount.uri_redacted.is_empty() {
-                    String::new()
-                } else {
-                    format!(" -> {}", mount.uri_redacted)
-                };
-                lines.push(format!(
-                    "  - [Zone {}] {}{}{}",
-                    mount.zone, mount.alias, hint, uri_part
-                ));
+            let mounts_hdr = "- mounts:".to_owned();
+            if remaining > mounts_hdr.chars().count() + 1 {
+                remaining -= mounts_hdr.chars().count() + 1;
+                extra_lines.push(mounts_hdr);
+                let mut included = 0usize;
+                for (idx, mount) in self.mounts.iter().enumerate() {
+                    let hint = mount
+                        .media_hint
+                        .as_deref()
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
+                    let uri_part = if mount.uri_redacted.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" -> {}", mount.uri_redacted)
+                    };
+                    let line = format!(
+                        "  - [Zone {}] {}{}{}",
+                        mount.zone, mount.alias, hint, uri_part
+                    );
+                    let omitted_after = self.mounts.len().saturating_sub(idx + 1);
+                    let reserve_omitted = if omitted_after > 0 {
+                        format!("\n  - ... (+{omitted_after} additional mounts omitted)")
+                            .chars()
+                            .count()
+                    } else {
+                        0
+                    };
+                    let line_cost = line.chars().count() + 1;
+                    if line_cost + reserve_omitted <= remaining {
+                        remaining -= line_cost;
+                        extra_lines.push(line);
+                        included += 1;
+                    } else {
+                        let omitted = self.mounts.len() - included;
+                        let summary_line =
+                            format!("  - ... (+{omitted} additional mounts omitted)");
+                        let sc = summary_line.chars().count() + 1;
+                        if sc <= remaining {
+                            remaining -= sc;
+                            extra_lines.push(summary_line);
+                        }
+                        break;
+                    }
+                }
             }
         }
         if !self.active_toolsets.is_empty() {
-            lines.push(format!(
-                "- active_toolsets: {}",
-                self.active_toolsets.join(", ")
-            ));
+            let toolset_line = format!("- active_toolsets: {}", self.active_toolsets.join(", "));
+            let tc = toolset_line.chars().count() + 1;
+            if tc <= remaining {
+                extra_lines.push(toolset_line);
+            }
         }
-        let mut rendered = lines.join("\n");
-        if let Some(constraints_block) =
-            history::format_pinned_constraints_block(&self.pinned_constraints)
-        {
+
+        let mut rendered = header_base;
+        if !extra_lines.is_empty() {
+            rendered.push('\n');
+            rendered.push_str(&extra_lines.join("\n"));
+        }
+        if let Some(block) = constraints_block {
             rendered.push_str("\n\n");
-            rendered.push_str(&constraints_block);
+            rendered.push_str(&block);
         }
-        if rendered.chars().count() > MAX_ENVELOPE_CHARS {
+        if rendered.chars().count() > MAX_ENVELOPE_CHARS && constraints_len == 0 {
             rendered = clip_chars(&rendered, MAX_ENVELOPE_CHARS);
         }
         rendered
@@ -475,9 +523,45 @@ fn is_cjk_char(ch: char) -> bool {
 }
 
 /// Estimates tokens for a single conversation message including role framing.
+///
+/// Accounts for dense JSON tokenization on `tool` / `assistant_tool_calls`
+/// roles (~0.35 tokens/char for ASCII) and fixed per-image vision budgets on
+/// `user_multimodal` payloads rather than counting raw base64 characters.
 pub fn estimate_message_tokens(msg: &Message) -> usize {
-    // 4 tokens overhead per message frame is a conservative cross-provider estimate.
-    estimate_text_tokens(&msg.content).saturating_add(4)
+    const VISION_TOKENS_PER_IMAGE: usize = 1_200;
+    match msg.role.as_str() {
+        "user_multimodal" => {
+            if let Ok(payload) = serde_json::from_str::<Value>(&msg.content) {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let img_count = payload
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                return estimate_text_tokens(text)
+                    .saturating_add(img_count.saturating_mul(VISION_TOKENS_PER_IMAGE))
+                    .saturating_add(4);
+            }
+            estimate_text_tokens(&msg.content).saturating_add(4)
+        }
+        "tool" | "assistant_tool_calls" => {
+            let mut cjk_chars = 0usize;
+            let mut other_chars = 0usize;
+            for ch in msg.content.chars() {
+                if is_cjk_char(ch) {
+                    cjk_chars += 1;
+                } else {
+                    other_chars += 1;
+                }
+            }
+            let cjk_tokens = (cjk_chars as f64) / 1.5;
+            let json_tokens = (other_chars as f64) * 0.35;
+            ((cjk_tokens + json_tokens).ceil() as usize).saturating_add(4)
+        }
+        _ => estimate_text_tokens(&msg.content).saturating_add(4),
+    }
 }
 
 /// Estimates tokens for an entire turn group (user + assistant/tool messages).
@@ -536,9 +620,11 @@ pub fn clip_text_70_30(text: &str, max_chars: usize) -> (String, bool) {
     (format!("{head}{MARKER}{tail}"), true)
 }
 
-/// Applies 70/30 clipping to oversized messages inside a single turn while
-/// enforcing `geo_compute::enforce_truncation_receipt_parity` on any truncated
-/// JSON tool payload so `complete: true` can never survive truncation.
+/// Applies JSON-safe 70/30 clipping to oversized messages inside a single turn
+/// while enforcing `geo_compute::enforce_truncation_receipt_parity` directly on
+/// `payload["result"]` so `complete: true` can never survive truncation and
+/// structured roles (`tool`, `assistant_tool_calls`, `user_multimodal`) always
+/// remain valid JSON.
 ///
 /// Returns `true` if any message in `msgs` was truncated.
 pub fn clip_oversized_turn_70_30(msgs: &mut [Message], max_chars: usize) -> bool {
@@ -549,7 +635,8 @@ pub fn clip_oversized_turn_70_30(msgs: &mut [Message], max_chars: usize) -> bool
     let mut excess = total_chars - max_chars;
     let mut any_truncated = false;
 
-    // First trim oversized tool outputs (largest impact, lowest narrative loss).
+    // Pass 1: trim oversized `tool` result envelopes WITHOUT touching `id`/`name`
+    // and applying truncation receipt parity directly to `payload["result"]`.
     for msg in msgs.iter_mut() {
         if excess == 0 {
             break;
@@ -563,46 +650,81 @@ pub fn clip_oversized_turn_70_30(msgs: &mut [Message], max_chars: usize) -> bool
         }
         let target = len.saturating_sub(excess).max(512);
         if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
-            let truncated = clip_json_tool_payload_70_30(&mut payload, target);
+            let truncated = if let Some(result) = payload.get_mut("result") {
+                let did = if let Value::String(s) = result {
+                    let (clipped, c) = clip_text_70_30(s, target.max(256));
+                    if c {
+                        *s = clipped;
+                    }
+                    c
+                } else {
+                    clip_json_tool_payload_70_30(result, target)
+                };
+                if did {
+                    enforce_truncation_receipt_parity(result, true);
+                }
+                did
+            } else {
+                let did = clip_json_tool_payload_70_30(&mut payload, target);
+                if did {
+                    enforce_truncation_receipt_parity(&mut payload, true);
+                }
+                did
+            };
             if truncated {
-                enforce_truncation_receipt_parity(&mut payload, true);
                 let next = payload.to_string();
                 let next_len = next.chars().count();
                 excess = excess.saturating_sub(len.saturating_sub(next_len));
                 msg.content = next;
                 any_truncated = true;
-                continue;
             }
-        }
-        let (clipped, did_clip) = clip_text_70_30(&msg.content, target);
-        if did_clip {
-            let next_len = clipped.chars().count();
-            excess = excess.saturating_sub(len.saturating_sub(next_len));
-            msg.content = clipped;
-            any_truncated = true;
         }
     }
 
-    // If still above budget, clip remaining large text messages cleanly.
+    // Pass 2: trim plain text messages and ONLY the `text` leaf inside
+    // `user_multimodal` (never slicing raw JSON on `assistant_tool_calls` or
+    // `user_multimodal`!).
     if excess > 0 {
         for msg in msgs.iter_mut() {
             if excess == 0 {
                 break;
             }
-            if msg.role == "tool" {
-                continue;
-            }
-            let len = msg.content.chars().count();
-            if len <= 512 {
-                continue;
-            }
-            let target = len.saturating_sub(excess).max(512);
-            let (clipped, did_clip) = clip_text_70_30(&msg.content, target);
-            if did_clip {
-                let next_len = clipped.chars().count();
-                excess = excess.saturating_sub(len.saturating_sub(next_len));
-                msg.content = clipped;
-                any_truncated = true;
+            match msg.role.as_str() {
+                "tool" | "assistant_tool_calls" => continue,
+                "user_multimodal" => {
+                    let len = msg.content.chars().count();
+                    if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
+                        if let Some(Value::String(text)) = payload.get_mut("text") {
+                            let text_len = text.chars().count();
+                            if text_len > 512 {
+                                let target = text_len.saturating_sub(excess).max(512);
+                                let (clipped, did_clip) = clip_text_70_30(text, target);
+                                if did_clip {
+                                    *text = clipped;
+                                    let next = payload.to_string();
+                                    let next_len = next.chars().count();
+                                    excess = excess.saturating_sub(len.saturating_sub(next_len));
+                                    msg.content = next;
+                                    any_truncated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let len = msg.content.chars().count();
+                    if len <= 512 {
+                        continue;
+                    }
+                    let target = len.saturating_sub(excess).max(512);
+                    let (clipped, did_clip) = clip_text_70_30(&msg.content, target);
+                    if did_clip {
+                        let next_len = clipped.chars().count();
+                        excess = excess.saturating_sub(len.saturating_sub(next_len));
+                        msg.content = clipped;
+                        any_truncated = true;
+                    }
+                }
             }
         }
     }
@@ -654,7 +776,8 @@ fn clip_json_tool_payload_70_30(payload: &mut Value, target_chars: usize) -> boo
                 .filter(|(k, _)| {
                     !matches!(
                         k.as_str(),
-                        "complete"
+                        "id" | "name"
+                            | "complete"
                             | "stdout_complete"
                             | "stderr_complete"
                             | "truncated"
@@ -1103,19 +1226,41 @@ mod tests {
     fn zero_group_preflight_clips_in_place_and_enforces_truncation_receipt_parity() {
         let mut guard = ContextCompactionGuard::new(1_024);
         let huge_payload = json!({
-            "ok": true,
-            "complete": true,
-            "truncated": false,
-            "logs": {
+            "id": "call-42",
+            "name": "geo_compute",
+            "result": {
+                "ok": true,
                 "complete": true,
                 "truncated": false,
-                "stdout": format!("HEAD-MARKER-{}-TAIL-MARKER", "z".repeat(8_000))
+                "logs": {
+                    "complete": true,
+                    "truncated": false,
+                    "stdout": format!("HEAD-MARKER-{}-TAIL-MARKER", "z".repeat(8_000))
+                }
             }
         });
-        let mut single_turn = vec![Message {
-            role: "tool".into(),
-            content: huge_payload.to_string(),
-        }];
+        let mut single_turn = vec![
+            Message {
+                role: "assistant_tool_calls".into(),
+                content: json!({
+                    "text": "",
+                    "calls": [{ "id": "call-42", "name": "geo_compute", "input": { "blob": "a".repeat(2_000) } }]
+                })
+                .to_string(),
+            },
+            Message {
+                role: "tool".into(),
+                content: huge_payload.to_string(),
+            },
+            Message {
+                role: "user_multimodal".into(),
+                content: json!({
+                    "text": format!("IMG-HEAD-{}-IMG-TAIL", "m".repeat(4_000)),
+                    "images": [{ "mime_type": "image/png", "data_base64": "AAAA" }]
+                })
+                .to_string(),
+            },
+        ];
 
         let decision = guard.evaluate("sys", None, &[], std::slice::from_ref(&single_turn));
         assert!(matches!(
@@ -1125,15 +1270,96 @@ mod tests {
 
         let did_truncate = clip_oversized_turn_70_30(&mut single_turn, 2_000);
         assert!(did_truncate);
-        let parsed: Value = serde_json::from_str(&single_turn[0].content).unwrap();
-        assert_eq!(parsed["complete"], json!(false));
-        assert_eq!(parsed["truncated"], json!(true));
-        assert_eq!(parsed["logs"]["complete"], json!(false));
-        assert_eq!(parsed["logs"]["truncated"], json!(true));
-        let stdout = parsed["logs"]["stdout"].as_str().unwrap();
+        // assistant_tool_calls must remain valid JSON untouched.
+        let calls_val: Value = serde_json::from_str(&single_turn[0].content).unwrap();
+        assert_eq!(calls_val["calls"][0]["id"], json!("call-42"));
+        // tool envelope preserves id/name and flips receipt parity INSIDE `result`.
+        let parsed: Value = serde_json::from_str(&single_turn[1].content).unwrap();
+        assert_eq!(parsed["id"], json!("call-42"));
+        assert_eq!(parsed["name"], json!("geo_compute"));
+        assert_eq!(parsed["result"]["complete"], json!(false));
+        assert_eq!(parsed["result"]["truncated"], json!(true));
+        assert_eq!(parsed["result"]["logs"]["complete"], json!(false));
+        assert_eq!(parsed["result"]["logs"]["truncated"], json!(true));
+        let stdout = parsed["result"]["logs"]["stdout"].as_str().unwrap();
         assert!(stdout.starts_with("HEAD-MARKER-"));
         assert!(stdout.ends_with("-TAIL-MARKER"));
         assert!(stdout.contains("omitted for context budget"));
+        // user_multimodal preserves valid JSON + images array.
+        let mm_val: Value = serde_json::from_str(&single_turn[2].content).unwrap();
+        assert_eq!(mm_val["images"].as_array().unwrap().len(), 1);
+        assert!(mm_val["text"].as_str().unwrap().starts_with("IMG-HEAD-"));
+        assert!(mm_val["text"].as_str().unwrap().ends_with("-IMG-TAIL"));
+    }
+
+    #[test]
+    fn verbose_mounts_never_tail_truncate_pinned_constraints() {
+        let mounts: Vec<PinnedMountSummary> = (0..16)
+            .map(|i| PinnedMountSummary {
+                alias: format!("archive_{i:02}"),
+                zone: "R".into(),
+                uri_redacted: format!("eo-bucket-{i:02}-{}", "v".repeat(480)),
+                media_hint: Some("SAR".into()),
+            })
+            .collect();
+        let constraints: Vec<PinnedConstraint> = (0..8)
+            .map(|i| PinnedConstraint {
+                id: format!("pin-{i}"),
+                text: format!("MUST_SURVIVE_CONSTRAINT_{i}: preserve exact CRS and datum"),
+                scope: "session".into(),
+                created_at: "2026-12-25T00:00:00Z".into(),
+            })
+            .collect();
+        let env = PinnedContextEnvelope::build(
+            "ws-verbose",
+            "Verbose Mounts Workspace",
+            "local",
+            "scratch",
+            vec!["scripts/".into(), "scratch/".into()],
+            mounts,
+            Some(PinnedSpatialSnapshot {
+                aoi_name: "Yunnan".into(),
+                bbox_wgs84: Some([97.5, 21.1, 106.2, 29.3]),
+                preferred_crs: Some("EPSG:32648".into()),
+                time_range: Some(("2025-01-01".into(), "2026-01-01".into())),
+            }),
+            constraints,
+            vec!["geo_compute".into()],
+        );
+        let rendered = env.render_block();
+        assert!(rendered.chars().count() <= MAX_ENVELOPE_CHARS);
+        assert!(rendered.contains("additional mounts omitted"));
+        for i in 0..8 {
+            assert!(
+                rendered.contains(&format!("MUST_SURVIVE_CONSTRAINT_{i}")),
+                "constraint {i} was lost!"
+            );
+        }
+    }
+
+    #[test]
+    fn multimodal_and_json_token_estimates_avoid_base64_and_json_skew() {
+        let mm = Message {
+            role: "user_multimodal".into(),
+            content: json!({
+                "text": "Inspect this quicklook.",
+                "images": [{ "mime_type": "image/png", "data_base64": "A".repeat(40_000) }]
+            })
+            .to_string(),
+        };
+        let mm_tokens = estimate_message_tokens(&mm);
+        // Should be ~1,200 + short text tokens, NOT ~10,500 from base64 bytes.
+        assert!(mm_tokens > 1_100 && mm_tokens < 2_000);
+
+        let prose = Message {
+            role: "assistant".into(),
+            content: "a".repeat(1_000),
+        };
+        let tool_json = Message {
+            role: "tool".into(),
+            content: "a".repeat(1_000),
+        };
+        assert!(estimate_message_tokens(&tool_json) > estimate_message_tokens(&prose));
     }
 
     #[test]

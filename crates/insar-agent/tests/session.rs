@@ -19737,3 +19737,171 @@ fn stream_poll_never_emits_soft_stall_error_or_cancels_parked_plan() {
     let plan_id = card["plan_id"].as_str().unwrap();
     f.host.plan_reject(plan_id).unwrap();
 }
+
+#[test]
+fn p1e1_steer_enforces_session_ownership_persists_checkpoint_and_runs_follow_up() {
+    use insar_agent::steer::SteerChannel;
+
+    let f = fixture("p1e1-steer-followup", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "geo_compute".into(),
+        description: "controlled local python compute".into(),
+        parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+    }];
+    {
+        let mut turns = f.replay.turns.lock().unwrap();
+        // Turn 1 Step 1: propose a plan so run parks deterministically while live.
+        turns.push_back(tool_turn(
+            "gc-steer-1",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "geo_compute",
+                    "input": {
+                        "workspace_id": "ws-default",
+                        "script_rel_path": "scripts/demo.py"
+                    }
+                }]
+            }),
+        ));
+        // Turn 1 Step 2 (after approve + steer): model issues one more read tool call to prove step k+1 retention.
+        turns.push_back(tool_turn(
+            "gc-steer-check",
+            "application_service_readiness",
+            json!({}),
+        ));
+        // Turn 1 Step 3: conclude turn 1.
+        turns.push_back(text_turn(json!({
+            "text": "First turn complete",
+            "claims": []
+        })));
+        // Turn 2 (auto-dispatched FollowUp): conclude turn 2.
+        turns.push_back(text_turn(json!({
+            "text": "Follow-up executed",
+            "claims": []
+        })));
+    }
+    let other_session = f.host.session_create(None).unwrap().session_id;
+    let run_id = f
+        .host
+        .send(&f.session, "Run initial check", SendContext::default())
+        .unwrap();
+    let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+
+    // Cross-session steer operations MUST fail closed with NotFound.
+    assert!(matches!(
+        f.host.run_steer_enqueue(
+            &other_session,
+            &run_id,
+            SteerChannel::Steer,
+            "hijack".into(),
+            None
+        ),
+        Err(HostError::NotFound)
+    ));
+    assert!(matches!(
+        f.host.run_steer_list(&other_session, &run_id, None),
+        Err(HostError::NotFound)
+    ));
+    assert!(matches!(
+        f.host.run_steer_clear(&other_session, &run_id, None),
+        Err(HostError::NotFound)
+    ));
+
+    // Enqueue both mid-turn Steer and post-turn FollowUp while run is deterministically parked.
+    let steer_item = f
+        .host
+        .run_steer_enqueue(
+            &f.session,
+            &run_id,
+            SteerChannel::Steer,
+            "USE_COPERNICUS_GLO30_ONLY".into(),
+            Some("opt-steer-1".into()),
+        )
+        .unwrap();
+    assert_eq!(steer_item.channel, SteerChannel::Steer);
+    f.host
+        .run_steer_enqueue(
+            &f.session,
+            &run_id,
+            SteerChannel::FollowUp,
+            "Run follow-up summary".into(),
+            Some("opt-followup-1".into()),
+        )
+        .unwrap();
+
+    // Approve plan -> turn resumes, drains Steer durably into checkpoint.messages,
+    // emits steer_applied StreamEvent, finishes turn 1, then auto-dispatches FollowUp turn 2!
+    let snapshot = card.get("snapshot").cloned().unwrap_or_else(|| json!({}));
+    f.host.plan_approve(&plan_id, snapshot, None).unwrap();
+    let conclusions = events_of(&f, "conclusion", 2);
+    assert_eq!(conclusions.len(), 2);
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(
+        page.events.iter().any(|e| {
+            e.kind == "steer_applied"
+                && e.payload.get("optimistic_id").and_then(Value::as_str) == Some("opt-steer-1")
+        }),
+        "steer_applied StreamEvent missing: {:?}",
+        page.events
+    );
+    assert!(
+        page.events.iter().any(|e| {
+            e.kind == "steer_follow_up_ready"
+                && e.payload.get("optimistic_id").and_then(Value::as_str) == Some("opt-followup-1")
+        }),
+        "steer_follow_up_ready StreamEvent missing: {:?}",
+        page.events
+    );
+
+    // Verify Step k+1 (Turn 1 Step 3, seen index 2) STILL retained the drained Steer guidance in checkpoint.messages!
+    let seen = f.replay.seen.lock().unwrap();
+    assert!(
+        seen.len() >= 3,
+        "expected at least 3 model calls, got {}",
+        seen.len()
+    );
+    assert!(
+        seen[2]
+            .iter()
+            .any(|m| m.content.contains("USE_COPERNICUS_GLO30_ONLY")),
+        "Step k+1 forgot mid-turn steer guidance!"
+    );
+}
+
+#[test]
+fn p1e1_cold_start_hydrates_active_workspace_id_from_disk() {
+    let f = fixture("p1e1-hydrate", vec![]);
+    let ws_id = "ws-hydrated-1".to_owned();
+    let ws_root = f.root.join("ws_hydrated");
+    let ws_scratch = ws_root.join("scratch");
+    std::fs::create_dir_all(&ws_scratch).unwrap();
+    {
+        let mut store = f.fake.store.lock().unwrap();
+        store
+            .create_workspace(&insar_agent::CreateWorkspaceRequest {
+                workspace_id: ws_id.clone(),
+                name: "Hydrated Workspace".into(),
+                slug: "hydrated-workspace".into(),
+                root_dir: Some(ws_root.to_string_lossy().into_owned()),
+                scratch_root: ws_scratch.to_string_lossy().into_owned(),
+                default_target_id: None,
+                timestamp: "2026-12-25T00:00:00Z".into(),
+            })
+            .unwrap();
+    }
+    std::fs::write(f.root.join("active_workspace_id"), &ws_id).unwrap();
+
+    let reopened = AgentHost::open(
+        f.root.clone(),
+        f.fake.clone(),
+        Source(Arc::clone(&f.replay)),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.active_workspace_id().as_deref(),
+        Some(ws_id.as_str())
+    );
+}

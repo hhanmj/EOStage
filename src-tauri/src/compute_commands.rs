@@ -19,6 +19,7 @@ use crate::commands::validate_application_window;
 use crate::error::ShellError;
 
 const MAX_MANIFEST_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+const MAX_LINEAGE_READ_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const MAX_QUICKLOOK_BYTES: u64 = 512 * 1024; // 512 KiB
 const MAX_QUICKLOOK_DIMENSION: u32 = 2048;
 const MAX_LINEAGE_LIMIT: usize = 200;
@@ -254,78 +255,125 @@ fn validate_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), ShellError> {
     Ok((width, height))
 }
 
+fn sanitize_comment_value(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() || c == '\r' || c == '\n' {
+                ' '
+            } else if c == '"' {
+                '\''
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn read_lineage_all(
     workspace_root: &Path,
 ) -> Result<(Vec<LineageEntry>, bool, Option<String>), ShellError> {
     let lineage_path = workspace_root.join(".eostage").join("lineage.jsonl");
     if !lineage_path.exists() {
+        let dot_dir = workspace_root.join(".eostage");
+        if let Ok(meta) = fs::symlink_metadata(&dot_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(compute_err(
+                    "COMPUTE_SYMLINK_REJECTED",
+                    ".eostage directory must not be a symlink",
+                ));
+            }
+        }
         return Ok((Vec::new(), true, None));
     }
-    let meta = fs::symlink_metadata(&lineage_path).map_err(|err| {
-        compute_err(
-            "COMPUTE_IO_ERROR",
-            format!("lineage metadata failed: {err}"),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(compute_err(
-            "COMPUTE_SYMLINK_REJECTED",
-            "lineage.jsonl must not be a symlink",
-        ));
-    }
-    let (chain_verified, chain_error) = match verify_lineage_chain(&lineage_path) {
+    let bytes = open_confined_regular_file(
+        workspace_root,
+        &[".eostage".to_owned(), "lineage.jsonl".to_owned()],
+        MAX_LINEAGE_READ_BYTES,
+        "lineage.jsonl",
+    )?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|err| compute_err("COMPUTE_IO_ERROR", format!("lineage UTF-8 error: {err}")))?;
+    let (mut chain_verified, mut chain_error) = match verify_lineage_chain(&lineage_path) {
         Ok(_) => (true, None),
         Err(err) => (false, Some(err.to_string())),
     };
-    let raw = fs::read_to_string(&lineage_path)
-        .map_err(|err| compute_err("COMPUTE_IO_ERROR", format!("lineage read failed: {err}")))?;
     let mut entries = Vec::new();
+    let mut parse_errors = 0usize;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<LineageEntry>(trimmed) {
-            entries.push(entry);
+        match serde_json::from_str::<LineageEntry>(trimmed) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => {
+                parse_errors += 1;
+            }
+        }
+    }
+    if parse_errors > 0 {
+        chain_verified = false;
+        if chain_error.is_none() {
+            chain_error = Some(format!(
+                "{parse_errors} malformed lineage record(s) failed JSON parsing"
+            ));
         }
     }
     Ok((entries, chain_verified, chain_error))
 }
 
 /// Generates a standalone, zero-EOStage-dependency Python 3 reproduction script
-/// from a `run_manifest.json` value and optional script source bytes.
+/// from a `run_manifest.json` value and optional verified script source bytes.
+///
+/// Header metadata is emitted strictly as single-line `#` comments with control
+/// characters stripped, and all runtime strings are base64-encoded so untrusted
+/// manifest fields can never break out into executable Python syntax.
 pub fn build_standalone_python_repro_script(
     manifest: &Value,
     script_source: Option<&str>,
 ) -> String {
-    let run_id = manifest
-        .get("run_id")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let script_rel = manifest
+    let run_id = sanitize_comment_value(
+        manifest
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+    );
+    let script_rel_raw = manifest
         .get("script")
         .and_then(|s| s.get("rel_path"))
         .and_then(Value::as_str)
         .unwrap_or("scripts/analysis.py");
-    let script_sha = manifest
-        .get("script")
-        .and_then(|s| s.get("sha256"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let lineage_id = manifest
-        .get("lineage_entry_id")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let env_name = manifest
-        .get("env_fingerprint")
-        .and_then(|e| e.get("name").or_else(|| e.get("env_name")))
-        .and_then(Value::as_str)
-        .unwrap_or("python3");
-    let py_version = manifest
-        .get("env_fingerprint")
-        .and_then(|e| e.get("python_version"))
-        .and_then(Value::as_str)
-        .unwrap_or("3.x");
+    let script_rel_comment = sanitize_comment_value(script_rel_raw);
+    let script_sha = sanitize_comment_value(
+        manifest
+            .get("script")
+            .and_then(|s| s.get("sha256"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+    );
+    let lineage_id = sanitize_comment_value(
+        manifest
+            .get("lineage_entry_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+    );
+    let env_name = sanitize_comment_value(
+        manifest
+            .get("env_fingerprint")
+            .and_then(|e| e.get("name").or_else(|| e.get("env_name")))
+            .and_then(Value::as_str)
+            .unwrap_or("python3"),
+    );
+    let py_version = sanitize_comment_value(
+        manifest
+            .get("env_fingerprint")
+            .and_then(|e| e.get("python_version"))
+            .and_then(Value::as_str)
+            .unwrap_or("3.x"),
+    );
     let args: Vec<String> = manifest
         .get("args")
         .and_then(Value::as_array)
@@ -337,24 +385,29 @@ pub fn build_standalone_python_repro_script(
         })
         .unwrap_or_default();
     let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_owned());
-    let script_rel_json =
-        serde_json::to_string(script_rel).unwrap_or_else(|_| "\"script.py\"".to_owned());
+    let args_b64 = base64::engine::general_purpose::STANDARD.encode(args_json.as_bytes());
+    let rel_b64 = base64::engine::general_purpose::STANDARD.encode(script_rel_raw.as_bytes());
 
     let mut out = String::new();
     out.push_str("#!/usr/bin/env python3\n");
-    out.push_str("\"\"\"Standalone scientific reproduction script (zero EOStage dependency).\n\n");
-    out.push_str(&format!("Run ID: {run_id}\n"));
-    out.push_str(&format!("Script: {script_rel}\n"));
-    out.push_str(&format!("Script SHA-256: {script_sha}\n"));
-    out.push_str(&format!("Lineage Entry: {lineage_id}\n"));
-    out.push_str(&format!("Environment: {env_name} (Python {py_version})\n"));
-    out.push_str("\"\"\"\n\n");
-    out.push_str("import json\nimport os\nimport runpy\nimport sys\nfrom pathlib import Path\n");
+    out.push_str("# Standalone scientific reproduction script (zero EOStage dependency).\n");
+    out.push_str(&format!("# Run ID: {run_id}\n"));
+    out.push_str(&format!("# Script: {script_rel_comment}\n"));
+    out.push_str(&format!("# Script SHA-256: {script_sha}\n"));
+    out.push_str(&format!("# Lineage Entry: {lineage_id}\n"));
+    out.push_str(&format!(
+        "# Environment: {env_name} (Python {py_version})\n\n"
+    ));
+    out.push_str(
+        "import base64\nimport json\nimport os\nimport runpy\nimport sys\nfrom pathlib import Path\n",
+    );
     if let Some(src) = script_source {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(src.as_bytes());
-        out.push_str("import base64\nimport tempfile\n\n");
-        out.push_str(&format!("SCRIPT_ARGS = json.loads({args_json:?})\n"));
-        out.push_str(&format!("EMBEDDED_SOURCE_B64 = {b64:?}\n\n"));
+        let src_b64 = base64::engine::general_purpose::STANDARD.encode(src.as_bytes());
+        out.push_str("import tempfile\n\n");
+        out.push_str(&format!(
+            "SCRIPT_ARGS = json.loads(base64.b64decode(\"{args_b64}\").decode(\"utf-8\"))\n"
+        ));
+        out.push_str(&format!("EMBEDDED_SOURCE_B64 = \"{src_b64}\"\n\n"));
         out.push_str("def main() -> None:\n");
         out.push_str("    os.environ.setdefault(\"PROJ_NETWORK\", \"OFF\")\n");
         out.push_str("    os.environ.setdefault(\"EOSTAGE_MOUNTS_JSON\", \"{}\")\n");
@@ -370,8 +423,12 @@ pub fn build_standalone_python_repro_script(
         out.push_str("    finally:\n");
         out.push_str("        script_path.unlink(missing_ok=True)\n\n");
     } else {
-        out.push_str(&format!("\nSCRIPT_REL_PATH = {script_rel_json}\n"));
-        out.push_str(&format!("SCRIPT_ARGS = json.loads({args_json:?})\n\n"));
+        out.push_str(&format!(
+            "\nSCRIPT_REL_PATH = base64.b64decode(\"{rel_b64}\").decode(\"utf-8\")\n"
+        ));
+        out.push_str(&format!(
+            "SCRIPT_ARGS = json.loads(base64.b64decode(\"{args_b64}\").decode(\"utf-8\"))\n\n"
+        ));
         out.push_str("def main() -> None:\n");
         out.push_str("    os.environ.setdefault(\"PROJ_NETWORK\", \"OFF\")\n");
         out.push_str("    os.environ.setdefault(\"EOSTAGE_MOUNTS_JSON\", \"{}\")\n");
@@ -452,6 +509,15 @@ pub fn verify_lineage_chain_core(
     let ws_id = validate_identifier(workspace_id, "workspace_id")?;
     let lineage_path = workspace_root.join(".eostage").join("lineage.jsonl");
     if !lineage_path.exists() {
+        let dot_dir = workspace_root.join(".eostage");
+        if let Ok(meta) = fs::symlink_metadata(&dot_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(compute_err(
+                    "COMPUTE_SYMLINK_REJECTED",
+                    ".eostage directory must not be a symlink",
+                ));
+            }
+        }
         return Ok(LineageVerifyView {
             workspace_id: ws_id,
             verified: true,
@@ -459,18 +525,12 @@ pub fn verify_lineage_chain_core(
             error: None,
         });
     }
-    let meta = fs::symlink_metadata(&lineage_path).map_err(|err| {
-        compute_err(
-            "COMPUTE_IO_ERROR",
-            format!("lineage metadata failed: {err}"),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(compute_err(
-            "COMPUTE_SYMLINK_REJECTED",
-            "lineage.jsonl must not be a symlink",
-        ));
-    }
+    let _bytes = open_confined_regular_file(
+        workspace_root,
+        &[".eostage".to_owned(), "lineage.jsonl".to_owned()],
+        MAX_LINEAGE_READ_BYTES,
+        "lineage.jsonl",
+    )?;
     match verify_lineage_chain(&lineage_path) {
         Ok(count) => Ok(LineageVerifyView {
             workspace_id: ws_id,
@@ -532,39 +592,70 @@ pub fn export_repro_script_core(
     run_id: &str,
 ) -> Result<ReproScriptExportView, ShellError> {
     let view = read_run_manifest_core(workspace_id, workspace_root, scratch_root, run_id)?;
+    if view.lineage_entry.is_some() && !view.chain_verified {
+        return Err(compute_err(
+            "COMPUTE_LINEAGE_CORRUPT",
+            "cannot export repro script from an unverified lineage chain",
+        ));
+    }
     let script_rel = view
         .manifest
         .get("script")
         .and_then(|s| s.get("rel_path"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let script_sha256 = view
-        .manifest
-        .get("script")
-        .and_then(|s| s.get("sha256"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let embedded = script_rel.as_deref().and_then(|rel| {
-        let parts = validate_rel_path_segments(rel, "script.rel_path").ok()?;
-        if parts.len() < 2 || !matches!(parts[0].as_str(), "scripts" | "scratch") {
-            return None;
+    let expected_sha256 = view
+        .lineage_entry
+        .as_ref()
+        .map(|entry| entry.script.sha256.clone())
+        .or_else(|| {
+            view.manifest
+                .get("script")
+                .and_then(|s| s.get("sha256"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let embedded = if let Some(rel) = script_rel.as_deref() {
+        let parts = validate_rel_path_segments(rel, "script.rel_path")?;
+        if parts.len() >= 2 && matches!(parts[0].as_str(), "scripts" | "scratch") {
+            match open_confined_regular_file(
+                workspace_root,
+                &parts,
+                MAX_SCRIPT_EMBED_BYTES,
+                "script artifact",
+            ) {
+                Ok(bytes) => {
+                    let actual_sha = insar_agent::geo_compute::sha256_hex(&bytes);
+                    if let Some(expected) = expected_sha256.as_deref() {
+                        if !expected.trim().is_empty()
+                            && !actual_sha.eq_ignore_ascii_case(expected.trim())
+                        {
+                            return Err(compute_err(
+                                "COMPUTE_SCRIPT_SHA_MISMATCH",
+                                format!(
+                                    "script SHA-256 mismatch (expected {expected}, actual {actual_sha})"
+                                ),
+                            ));
+                        }
+                    }
+                    String::from_utf8(bytes).ok()
+                }
+                Err(err) if err.code == "COMPUTE_PATH_NOT_FOUND" => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
         }
-        let bytes = open_confined_regular_file(
-            workspace_root,
-            &parts,
-            MAX_SCRIPT_EMBED_BYTES,
-            "script artifact",
-        )
-        .ok()?;
-        String::from_utf8(bytes).ok()
-    });
+    } else {
+        None
+    };
     let python_script = build_standalone_python_repro_script(&view.manifest, embedded.as_deref());
     Ok(ReproScriptExportView {
         workspace_id: view.workspace_id,
         run_id: view.run_id.clone(),
         filename: format!("repro_{}.py", view.run_id),
         python_script,
-        script_sha256,
+        script_sha256: expected_sha256,
         embedded_source: embedded.is_some(),
     })
 }
@@ -607,6 +698,16 @@ pub async fn compute_read_lineage_entries(
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// RFC §3.1 canonical alias for `compute_read_lineage_entries`.
+#[tauri::command]
+pub async fn compute_read_workspace_lineage(
+    window: WebviewWindow,
+    workspace_id: String,
+    limit: Option<usize>,
+) -> Result<WorkspaceLineageView, ShellError> {
+    compute_read_lineage_entries(window, workspace_id, limit).await
 }
 
 #[tauri::command]
@@ -765,14 +866,16 @@ mod tests {
     fn lineage_chain_verification_detects_tampering_and_repro_script_is_standalone() {
         let root = temp_ws("lineage");
         let scratch = root.join("scratch");
+        let script_src = "print('hello science')\n";
+        let script_sha = insar_agent::geo_compute::sha256_hex(script_src.as_bytes());
         let script_path = root.join("scripts/ndvi.py");
-        fs::write(&script_path, "print('hello science')\n").unwrap();
+        fs::write(&script_path, script_src).unwrap();
 
         let manifest = json!({
             "run_id": "run-1",
-            "script": { "rel_path": "scripts/ndvi.py", "sha256": "abc123" },
+            "script": { "rel_path": "scripts/ndvi.py", "sha256": script_sha },
             "args": ["--band", "4"],
-            "env_fingerprint": { "env_name": "insar", "python_version": "3.11" },
+            "env_fingerprint": { "name": "insar", "python_version": "3.11" },
             "lineage_entry_id": "lin-1"
         });
         fs::write(
@@ -793,7 +896,7 @@ mod tests {
             inputs: vec![],
             script: GeoComputeScriptInfo {
                 rel_path: "scripts/ndvi.py".into(),
-                sha256: "abc123".into(),
+                sha256: script_sha.clone(),
             },
             args: vec!["--band".into(), "4".into()],
             env_fingerprint: EnvFingerprint {
@@ -837,6 +940,48 @@ mod tests {
         // Manifest reader rejects traversal and invalid run_id.
         assert!(read_run_manifest_core("ws-1", &root, &scratch, "../escape").is_err());
         assert!(read_run_manifest_core("ws-1", &root, &scratch, "run/1").is_err());
+
+        // Docstring breakout metadata cannot escape Python comments.
+        let evil_manifest = json!({
+            "run_id": "run-evil\n\"\"\"\nimport os; os.system('pwn')\n\"\"\"",
+            "script": { "rel_path": "scripts/x\"\"\"\nboom.py", "sha256": "deadbeef" },
+            "args": ["--msg", "a\n\"\"\"b\u{2028}c"],
+            "env_fingerprint": { "name": "bad\"\"\"\nenv", "python_version": "3.11\nevil()" },
+            "lineage_entry_id": "lin\"\"\"\n1"
+        });
+        let safe_py = build_standalone_python_repro_script(&evil_manifest, Some("print(1)\n"));
+        assert!(!safe_py.contains("\nimport os; os.system"));
+        assert!(!safe_py.contains("\"\"\""));
+        assert!(!safe_py.contains("\nevil()"));
+
+        // Tampered script bytes rejected before embedding.
+        fs::write(&script_path, "print('TAMPERED')\n").unwrap();
+        fs::write(&lineage_path, content).unwrap();
+        let sha_err = export_repro_script_core("ws-1", &root, &scratch, "run-1").unwrap_err();
+        assert_eq!(sha_err.code, "COMPUTE_SCRIPT_SHA_MISMATCH");
+
+        // .eostage directory symlink rejected by lineage verifier and reader.
+        #[cfg(unix)]
+        {
+            let ext_dot = root.join("external_dot");
+            fs::create_dir_all(&ext_dot).unwrap();
+            let sym_root = temp_ws("lineage-sym");
+            let _ = fs::remove_dir_all(sym_root.join(".eostage"));
+            std::os::unix::fs::symlink(&ext_dot, sym_root.join(".eostage")).unwrap();
+            assert_eq!(
+                verify_lineage_chain_core("ws-1", &sym_root)
+                    .unwrap_err()
+                    .code,
+                "COMPUTE_SYMLINK_REJECTED"
+            );
+            assert_eq!(
+                read_lineage_entries_core("ws-1", &sym_root, Some(10))
+                    .unwrap_err()
+                    .code,
+                "COMPUTE_SYMLINK_REJECTED"
+            );
+            let _ = fs::remove_dir_all(&sym_root);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

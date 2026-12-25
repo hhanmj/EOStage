@@ -375,6 +375,20 @@ pub trait Model: Sync {
         tools: &[ToolDescription],
     ) -> Option<Result<Value, ModelError>>;
 
+    /// Optional hook returning durable mid-turn guidance messages (e.g.
+    /// drained soft-steer or aside notes) to append to `checkpoint.messages`
+    /// right before the next step call.
+    fn drain_step_guidance(&self) -> Vec<Message> {
+        Vec::new()
+    }
+
+    /// Optional hook allowing the host to refresh an uncompactable pinned
+    /// context envelope on `checkpoint.messages[0]` before each step call.
+    fn refresh_pinned_envelope(&self, _system_message: &mut Message) {}
+
+    /// Optional hook reporting actual provider token usage after a step completes.
+    fn on_completion_usage(&self, _messages: &[Message], _usage: &crate::Usage) {}
+
     /// After `complete` failed with `ErrorKind::ReasoningSwitchRefused`: the
     /// same model without its reasoning switch, for exactly one resend. The
     /// caller archives the returned model's `request_body` before calling its
@@ -1250,6 +1264,15 @@ impl AgentLoop {
                     checkpoint,
                 ));
             }
+            if let Some(sys_msg) = checkpoint.messages.first_mut() {
+                if sys_msg.role == "system" {
+                    model.refresh_pinned_envelope(sys_msg);
+                }
+            }
+            let step_guidance = model.drain_step_guidance();
+            if !step_guidance.is_empty() {
+                checkpoint.messages.extend(step_guidance);
+            }
             let completion = match model
                 .complete(&checkpoint.messages, tools, cancel, &mut emit)
                 .await
@@ -1264,6 +1287,7 @@ impl AgentLoop {
                     return Err(error);
                 }
             };
+            model.on_completion_usage(&checkpoint.messages, &completion.usage);
             checkpoint.steps += 1;
             if completion.tool_calls.is_empty() {
                 let inline_norm = think_normalizer::strip_think_blocks(&completion.text);
