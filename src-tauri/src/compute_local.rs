@@ -842,6 +842,7 @@ fn build_sandboxed_python_command(
             }
             cmd.args([
                 "--die-with-parent",
+                "--unshare-pid",
                 "--new-session",
                 "--ro-bind",
                 "/usr",
@@ -952,9 +953,12 @@ fn terminate_child_with_grace(child: &mut Child, grace: Duration) {
     {
         let pid = child.id() as libc::pid_t;
         if pid > 0 {
-            // Send SIGTERM to the entire process group created with process_group(0).
+            // Send SIGTERM to both the process group created with process_group(0)
+            // and the direct child PID (in case a wrapper such as `bwrap --new-session`
+            // moved into a new session/process group).
             unsafe {
                 libc::kill(-pid, libc::SIGTERM);
+                libc::kill(pid, libc::SIGTERM);
             }
         }
         let start = Instant::now();
@@ -967,8 +971,10 @@ fn terminate_child_with_grace(child: &mut Child, grace: Duration) {
         if pid > 0 {
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
             }
         }
+        let _ = child.kill();
         let _ = child.wait();
     }
     #[cfg(not(unix))]

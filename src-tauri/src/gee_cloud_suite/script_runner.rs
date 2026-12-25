@@ -1646,13 +1646,13 @@ RESULT = {'env_clean': True, 'bbox': BBOX}
                 .unwrap()
                 .ends_with("preview.png"));
 
-            // Regression for [P1-2]: division (`ndvi = (b8 - b4)/denom`) and CJK slash (`# 光学/雷达融合`)
-            // get rewritten to `[local-reference]` by `insar_agent::history::outbound_text`.
+            // Regression for [P1-2]: absolute local paths in comments get rewritten to
+            // `[local-reference]` by `insar_agent::history::outbound_text`.
             // 1) `preview_approved_gee_script` returns the exact uncorrupted script without consuming the token.
             // 2) Genuine tampering is rejected with `GEE_SCRIPT_HASH_MISMATCH` without consuming the token.
             // 3) Executing with EITHER the outbound-scrubbed preview OR the exact script runs the uncorrupted formula cleanly!
             let slash_script = "\
-# 光学/雷达融合
+# 光学/雷达融合 /tmp/demo_scene/ndvi.tif
 b8 = 0.75
 b4 = 0.25
 denom = b8 + b4
@@ -1662,7 +1662,7 @@ RESULT = {'ndvi': ndvi}
             let scrubbed_preview = insar_agent::history::outbound_text(slash_script);
             assert!(
                 scrubbed_preview.contains("[local-reference]"),
-                "precondition: outbound_text scrubs division/CJK slash: {scrubbed_preview}"
+                "precondition: outbound_text scrubs local path reference: {scrubbed_preview}"
             );
 
             let rep_slash = inspect_gee_python_script(&tmp, slash_script);

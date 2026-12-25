@@ -36,6 +36,7 @@ impl PinnedDirectoryPublication {
         &self.component
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn exact_child_path(&self) -> io::Result<PathBuf> {
         self.verify()?;
         Ok(self.path.join(&self.component))

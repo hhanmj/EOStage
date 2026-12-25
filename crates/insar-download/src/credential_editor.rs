@@ -14,14 +14,7 @@ fn read_editor_target(service: &str, key: &str) -> Result<Option<String>, Deskto
 }
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn read_editor_target(service: &str, key: &str) -> Result<Option<String>, DesktopCredentialError> {
-    match keyring::Entry::new(service, key)
-        .map_err(|_| DesktopCredentialError::StoreUnavailable)?
-        .get_password()
-    {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err(DesktopCredentialError::StoreUnavailable),
-    }
+    platform_keyring::get_raw(service, key)
 }
 
 fn validate_edit(value: &str) -> Result<(), DesktopCredentialError> {

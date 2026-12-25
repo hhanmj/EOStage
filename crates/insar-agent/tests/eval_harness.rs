@@ -578,7 +578,9 @@ fn replay_bin_rejects_traversal_case_ids_and_writes_nothing() {
         "unexpected error: {err}"
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_eval_replay"))
+    let eval_replay_bin = std::env::var("CARGO_BIN_EXE_eval_replay")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_eval_replay").to_owned());
+    let output = Command::new(eval_replay_bin)
         .arg("--cases-dir")
         .arg(&cases_dir)
         .arg("--out-dir")
@@ -611,7 +613,9 @@ fn replay_bin_treats_an_empty_cases_dir_as_an_error() {
     let out_dir = root.join("out");
     fs::create_dir_all(&cases_dir).expect("create cases dir");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_eval_replay"))
+    let eval_replay_bin = std::env::var("CARGO_BIN_EXE_eval_replay")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_eval_replay").to_owned());
+    let output = Command::new(eval_replay_bin)
         .arg("--cases-dir")
         .arg(&cases_dir)
         .arg("--out-dir")
