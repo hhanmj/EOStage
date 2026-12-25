@@ -554,7 +554,7 @@ export const shell: Messages["shell"] = {
     mapWorkbench: "マップワークベンチ",
     downloads: "ダウンロードセンター",
     plugins: "プラグインとスキル",
-    settings: "設定",
+    settings: "環境設定",
     backToWorkspace: "ワークスペースに戻る",
     back: "戻る",
     collapseSidebar: "サイドバーを折りたたむ",

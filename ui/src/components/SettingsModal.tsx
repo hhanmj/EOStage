@@ -359,14 +359,13 @@ export function SettingsModal({
                       key={cat.key}
                       type="button"
                       data-testid={`settings-nav-${cat.key}`}
+                      data-active={isActive ? "true" : "false"}
                       aria-current={isActive ? "page" : undefined}
                       onClick={() => handleSelectCategory(cat.key)}
                       title={catLabel}
                       className={cn(
-                        "flex h-[30px] w-full items-center gap-2 rounded-sp-sm px-3 text-[13px] transition-colors duration-fast ease-sp whitespace-nowrap cursor-pointer select-none",
-                        isActive
-                          ? "bg-sp-selected font-semibold text-sp-text"
-                          : "text-sp-text/90 hover:bg-sp-hover hover:text-sp-text"
+                        "eo-settings-nav-item flex h-[30px] w-full items-center gap-2 rounded-sp-sm px-3 text-[13px] transition-colors duration-fast ease-sp whitespace-nowrap cursor-pointer select-none",
+                        isActive ? "font-semibold text-sp-text" : "font-normal text-sp-text-secondary"
                       )}
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -884,9 +883,6 @@ function BusySendSettingsSection() {
           <div className="eo-settings-card-row">
             <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <h4 className="text-[14px] font-normal text-sp-text">
-                  {t("settings.busySend.title")}
-                </h4>
                 <div className="text-[12.5px] text-sp-text-secondary">
                   {t("settings.busySend.description")}
                 </div>

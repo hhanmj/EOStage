@@ -366,7 +366,7 @@ test("stalled requestAnimationFrame settles sidebar width deterministically via 
     assert.equal(navEl.style.width, "52px", "stalled rAF must collapse nav width back to 52px via timer guard");
     assert.ok(container.querySelector('[aria-label="地图工作台"]'), "primary icons remain mounted when collapsed");
     assert.ok(container.querySelector('[aria-label="下载中心"]'));
-    assert.ok(container.querySelector('[aria-label="设置"]'));
+    assert.ok(container.querySelector('[aria-label="偏好设置"]'));
   } finally {
     window.requestAnimationFrame = origRaf;
     window.cancelAnimationFrame = origCancelRaf;

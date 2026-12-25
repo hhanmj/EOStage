@@ -66,17 +66,19 @@ test("account-backed sources (including OpenTopography, GACOS, GEE) precede anon
   assert.ok(ids.indexOf("account-card-gee") < ids.indexOf("account-card-mpc"));
   assert.ok(ids.indexOf("account-card-tianditu") < ids.indexOf("account-card-mpc"));
 
-  // Unconfigured providers render yellow "未配置" warning badge
+  // Unconfigured providers render quiet muted plain text "未配置" without amber pill or key icon
   const cdseCard = view.container.querySelector("#account-card-cdse") as HTMLElement;
   const cdseBadge = within(cdseCard).getByText("未配置");
   assert.ok(cdseBadge);
-  assert.ok(cdseBadge.className.includes("bg-sp-warning-bg"));
-  assert.ok(cdseBadge.className.includes("text-sp-warning-text"));
+  assert.equal(cdseBadge.className.includes("bg-sp-warning-bg"), false);
+  assert.equal(cdseBadge.className.includes("text-sp-warning-text"), false);
+  assert.ok(cdseBadge.className.includes("text-sp-text-muted"));
+  assert.ok(cdseBadge.querySelector("svg") === null);
 
   assert.ok(view.queryByTestId("accounts-51-channel-summary") === null);
   const bhoonidhiCard = view.container.querySelector("#account-card-bhoonidhi") as HTMLElement;
   assert.ok(within(bhoonidhiCard).queryByText("覆盖 1 个数据源") === null);
-  assert.ok(within(bhoonidhiCard).getByText("NISAR S-Band（8 级）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学"));
+  assert.ok(within(bhoonidhiCard).getByText("NISAR S-Band（8 级产品）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学"));
   assert.ok(view.getByTestId("open-direct-channels-summary").textContent?.includes("COMET-LiCSAR"));
 
   assert.equal(view.queryByText("默认数据落盘存储根路径"), null);

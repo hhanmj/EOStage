@@ -110,7 +110,7 @@ const VALID_CATALOG_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
   "auxiliary-geodesy",
   "gee-catalog",
 ]);
-const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S", "X", "optical"]);
+const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S", "X"]);
 const VALID_ACCOUNT_TAGS: ReadonlySet<CatalogAccountTag> = new Set([
   "all",
   "free",
@@ -190,6 +190,8 @@ export interface DataSourceCatalogModalProps {
   accountStatuses?: Record<string, string>;
   /** Lock modal strictly to Google Earth Engine catalog items (e.g. when opened from GEE mode). */
   lockedToGee?: boolean;
+  /** Auto-close the modal when window location hash changes across routes (default true). */
+  closeOnHashChange?: boolean;
 }
 
 export function DataSourceCatalogModal({
@@ -202,6 +204,7 @@ export function DataSourceCatalogModal({
   onOpenAccountSettings,
   accountStatuses: externalAccountStatuses,
   lockedToGee = false,
+  closeOnHashChange = true,
 }: DataSourceCatalogModalProps) {
   const { t, locale } = useI18n();
 
@@ -214,6 +217,8 @@ export function DataSourceCatalogModal({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const geeAssetInputRef = useRef<HTMLInputElement | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   // 1. 最近使用 ID 列表与实时账号会话状态
   const [recentIds, setRecentIds] = useState<string[]>([]);
@@ -553,40 +558,25 @@ export function DataSourceCatalogModal({
     [geeTheme, searchQuery]
   );
 
-  // 8. 键盘交互（全局 Esc, 上下移动, Enter 确认）
+  // 8. 键盘交互（全局 Esc 立即关闭, 上下移动, Enter 确认）与路由切换自动关闭
+  useEffect(() => {
+    if (!isOpen || !closeOnHashChange || typeof window === "undefined") return;
+    const handleHashChange = () => {
+      onCloseRef.current();
+    };
+    window.addEventListener("hashchange", handleHashChange);
+    return () => window.removeEventListener("hashchange", handleHashChange);
+  }, [isOpen, closeOnHashChange]);
+
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented) return;
       if (e.key === "Escape") {
-        const activeEl = document.activeElement;
-        if (
-          (activeEl instanceof HTMLInputElement ||
-            activeEl instanceof HTMLTextAreaElement) &&
-          Boolean(activeEl.closest("[data-testid='data-source-catalog-modal']"))
-        ) {
-          e.preventDefault();
-          if (activeEl.value.length > 0) {
-            if (activeEl === searchInputRef.current) {
-              setSearchQuery("");
-            } else if (activeEl === geeAssetInputRef.current) {
-              setCustomGeeAssetId("");
-            } else {
-              const proto =
-                activeEl instanceof HTMLTextAreaElement
-                  ? HTMLTextAreaElement.prototype
-                  : HTMLInputElement.prototype;
-              const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
-              descriptor?.set?.call(activeEl, "");
-              activeEl.dispatchEvent(new Event("input", { bubbles: true }));
-            }
-          } else {
-            activeEl.blur();
-          }
-          return;
-        }
         e.preventDefault();
-        onClose();
+        e.stopPropagation();
+        onCloseRef.current();
         return;
       }
 
@@ -970,19 +960,26 @@ export function DataSourceCatalogModal({
 
             {!lockedToGee && (
               <>
-            {/* 波段筛选标签 */}
-            <div className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none">
+            {/* 波段筛选标签（仅保留雷达频段，光学归属于上方主数据类别） */}
+            <div
+              data-testid="catalog-band-filter-heading"
+              className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none"
+            >
               {t("panels.catalogModal.band")}
             </div>
-            <div className="flex flex-wrap gap-1 px-1">
-              {(["all", "C", "L", "S", "optical"] as CatalogBandTag[]).map((b) => (
+            <div
+              data-testid="catalog-band-filter-group"
+              className="flex flex-wrap gap-1 px-1"
+            >
+              {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
                 <button
                   key={b}
                   type="button"
+                  data-testid={`catalog-band-chip-${b}`}
                   className={chipClass(bandFilter === b)}
                   onClick={() => setBandFilter(b)}
                 >
-                  {b === "all" ? allChipLabel : b === "optical" ? t("panels.catalogModal.optical") : b}
+                  {b === "all" ? allChipLabel : b}
                 </button>
               ))}
             </div>
@@ -1451,16 +1448,9 @@ export function DataSourceCatalogModal({
                       data-testid="catalog-credential-guidance-card"
                       className="rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 flex flex-col gap-2 text-xs text-sp-text-secondary"
                     >
-                      <div className="flex items-start gap-1.5">
-                        <KeyRound className="h-3.5 w-3.5 shrink-0 mt-0.5 text-sp-text-muted" />
-                        <span className="leading-relaxed">
-                          {t("panels.catalogModal.channelCredentialsNeeded", {
-                            accounts: currentItem.accountText
-                              .replace(/（(?:待配置凭据|验证未通过|認証情報未設定|認証未確認)）|\((?:Pending credentials|Verification failed)\)/g, "")
-                              .trim(),
-                          })}
-                        </span>
-                      </div>
+                      <span className="leading-relaxed">
+                        {t("panels.catalogModal.channelCredentialsNeeded")}
+                      </span>
                       <button
                         type="button"
                         data-testid="catalog-open-account-settings-btn"
