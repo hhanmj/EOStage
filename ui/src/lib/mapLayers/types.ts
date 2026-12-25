@@ -10,7 +10,9 @@ export type MapWorkspaceId =
   | "agent:draft"
   | `agent:${string}`
   | `insar:${string}`
-  | "agent";
+  | `session:${string}`
+  | "agent"
+  | (string & {});
 
 export type MapLayerSourceKind =
   | "local_file"
@@ -29,6 +31,7 @@ export type MapLayerAnchorSlot =
   | "basemap"
   | "raster_bottom"
   | "raster_top"
+  | "swipe_clip"
   | "place_labels"
   | "catalog_footprints"
   | "vector_top"
@@ -190,17 +193,30 @@ export type MapLayerRecord =
   | CatalogOverlayLayerRecord
   | InsarDeckLayerRecord;
 
+type MapLayerInputOptionalFields =
+  | "anchorSlot"
+  | "status"
+  | "style"
+  | "visible"
+  | "opacity"
+  | "pinned"
+  | "removable"
+  | "reorderable"
+  | "swipeEligible"
+  | "legend";
+
+type MapLayerInputVariant<T extends MapLayerRecordBase> =
+  Omit<T, "workspaceId" | "zIndex" | "provenance" | MapLayerInputOptionalFields> &
+    Partial<Pick<T, MapLayerInputOptionalFields>> & {
+      provenance?: Partial<MapLayerProvenance>;
+    };
+
 export type MapLayerInput =
-  | (Omit<LocalFileLayerRecord, "workspaceId" | "anchorSlot" | "zIndex" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend"> &
-      Partial<Pick<LocalFileLayerRecord, "anchorSlot" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend">>)
-  | (Omit<GeeCloudLayerRecord, "workspaceId" | "anchorSlot" | "zIndex" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend"> &
-      Partial<Pick<GeeCloudLayerRecord, "anchorSlot" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend">>)
-  | (Omit<GeoComputeLayerRecord, "workspaceId" | "anchorSlot" | "zIndex" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend"> &
-      Partial<Pick<GeoComputeLayerRecord, "anchorSlot" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend">>)
-  | (Omit<CatalogOverlayLayerRecord, "workspaceId" | "anchorSlot" | "zIndex" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend"> &
-      Partial<Pick<CatalogOverlayLayerRecord, "anchorSlot" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend">>)
-  | (Omit<InsarDeckLayerRecord, "workspaceId" | "anchorSlot" | "zIndex" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend"> &
-      Partial<Pick<InsarDeckLayerRecord, "anchorSlot" | "status" | "style" | "provenance" | "visible" | "opacity" | "pinned" | "removable" | "reorderable" | "swipeEligible" | "legend">>);
+  | MapLayerInputVariant<LocalFileLayerRecord>
+  | MapLayerInputVariant<GeeCloudLayerRecord>
+  | MapLayerInputVariant<GeoComputeLayerRecord>
+  | MapLayerInputVariant<CatalogOverlayLayerRecord>
+  | MapLayerInputVariant<InsarDeckLayerRecord>;
 
 export interface MapWorkspaceSwipeState {
   enabled: boolean;
@@ -247,4 +263,5 @@ export type MapLayerUpdatePatch = Partial<
   >
 > & {
   style?: Partial<MapLayerStyle>;
+  renderSpec?: MapLayerRenderSpec;
 };

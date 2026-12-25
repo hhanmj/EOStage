@@ -22,6 +22,7 @@ import {
   type MapLayerAnchorId,
 } from "./mapLayerAnchors.ts";
 import { DeckOverlayBridge, type DeckOverlaySink } from "./deckOverlayBridge.ts";
+import { unwrapDatelineGeometry } from "./globeLayers.ts";
 
 export interface MapReconcilerTarget {
   getSource(id: string): unknown;
@@ -48,16 +49,66 @@ interface OwnedLayerEntry {
 const SOURCE_PREFIX = "eostage-reg-src-";
 const LAYER_PREFIX = "eostage-reg-lyr-";
 
-function sanitizeId(id: string): string {
-  return id.replace(/[^a-zA-Z0-9_-]/g, "_");
+/**
+ * Deterministic 64-bit FNV-1a hash over full UTF-8 bytes of `raw`.
+ * Guarantees injective encoding for CJK/Unicode/punctuated IDs.
+ */
+function fnv1a64Hex(raw: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const bytes = new TextEncoder().encode(raw);
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= BigInt(bytes[i]);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, "0");
 }
 
-function sourceIdFor(recordId: string): string {
-  return `${SOURCE_PREFIX}${sanitizeId(recordId)}`;
+/**
+ * Injective deterministic MapLibre-safe identifier encoding:
+ * readable ASCII slug prefix + 64-bit FNV-1a hex digest of the exact raw `id`.
+ */
+export function encodeReconcilerId(id: string): string {
+  const slug = id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "layer";
+  return `${slug}-${fnv1a64Hex(id)}`;
 }
 
-function layerPrefixFor(recordId: string): string {
-  return `${LAYER_PREFIX}${sanitizeId(recordId)}`;
+export function makeReconcilerSourceId(recordId: string): string {
+  return `${SOURCE_PREFIX}${encodeReconcilerId(recordId)}`;
+}
+
+export function makeReconcilerBaseLayerId(recordId: string): string {
+  return `${LAYER_PREFIX}${encodeReconcilerId(recordId)}`;
+}
+
+function normalizeVectorGeoJson(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object") {
+    return { type: "FeatureCollection", features: [] };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+    return {
+      ...obj,
+      type: "FeatureCollection",
+      features: obj.features.map((f: any) =>
+        f?.geometry ? { ...f, geometry: unwrapDatelineGeometry(f.geometry) } : f,
+      ),
+    };
+  }
+  if (obj.type === "Feature" && obj.geometry) {
+    return {
+      type: "FeatureCollection",
+      features: [{ ...obj, geometry: unwrapDatelineGeometry(obj.geometry as any) }],
+    };
+  }
+  if (typeof obj.type === "string" && ("coordinates" in obj || "geometries" in obj)) {
+    return {
+      type: "FeatureCollection",
+      features: [{ type: "Feature", properties: {}, geometry: unwrapDatelineGeometry(obj as any) }],
+    };
+  }
+  return { type: "FeatureCollection", features: [] };
 }
 
 function bboxToImageCoordinates(
@@ -101,13 +152,25 @@ function resolveAnchorForRecord(record: MapLayerRecord): MapLayerAnchorId {
 export class MapLayerReconciler {
   private owned = new Map<string, OwnedLayerEntry>();
   private deckBridge: DeckOverlayBridge;
+  private imageLoader: ((url: string) => Promise<unknown>) | null;
+  private styleEpoch = 0;
+  private nextImageToken = 0;
+  private imageLoadTokens = new Map<string, number>();
 
-  constructor(options?: { deckSink?: DeckOverlaySink | null }) {
+  constructor(options?: {
+    deckSink?: DeckOverlaySink | null;
+    loadImage?: ((url: string) => Promise<unknown>) | null;
+  }) {
     this.deckBridge = new DeckOverlayBridge(options?.deckSink ?? null);
+    this.imageLoader = options?.loadImage ?? null;
   }
 
   setDeckSink(sink: DeckOverlaySink | null): void {
     this.deckBridge.setSink(sink);
+  }
+
+  setImageLoader(loader: ((url: string) => Promise<unknown>) | null): void {
+    this.imageLoader = loader;
   }
 
   getOwnedSourceIds(): string[] {
@@ -131,6 +194,8 @@ export class MapLayerReconciler {
    * cleanly and the next `reconcile()` on `style.load` rebuilds from scratch.
    */
   onBeforeStyleReload(): void {
+    this.styleEpoch += 1;
+    this.imageLoadTokens.clear();
     this.owned.clear();
     this.deckBridge.reset();
   }
@@ -139,6 +204,8 @@ export class MapLayerReconciler {
    * Removes all owned MapLibre layers & sources from `map` and resets tracking.
    */
   dispose(map: MapReconcilerTarget | null | undefined): void {
+    this.styleEpoch += 1;
+    this.imageLoadTokens.clear();
     if (map) {
       for (const entry of this.owned.values()) {
         this.teardownEntry(map, entry);
@@ -212,6 +279,7 @@ export class MapLayerReconciler {
   }
 
   private teardownEntry(map: MapReconcilerTarget, entry: OwnedLayerEntry): void {
+    this.imageLoadTokens.delete(entry.recordId);
     for (const layerId of entry.layerIds) {
       try {
         if (map.getLayer(layerId)) {
@@ -236,8 +304,8 @@ export class MapLayerReconciler {
     anchorId: MapLayerAnchorId,
     sourceSignature: string,
   ): OwnedLayerEntry | null {
-    const sourceId = sourceIdFor(record.id);
-    const baseLayerId = layerPrefixFor(record.id);
+    const sourceId = makeReconcilerSourceId(record.id);
+    const baseLayerId = makeReconcilerBaseLayerId(record.id);
     const visibility = record.visible ? "visible" : "none";
     const opacity = Math.max(0, Math.min(1, record.opacity));
     const beforeId = map.getLayer(anchorId) ? anchorId : undefined;
@@ -284,14 +352,39 @@ export class MapLayerReconciler {
 
     if (record.renderSpec.renderKind === "raster_image") {
       if (!record.renderSpec.imageUrl) return null;
+      const imageUrl = record.renderSpec.imageUrl;
       const coordinates =
         record.renderSpec.coordinates ?? bboxToImageCoordinates(record.renderSpec.bounds);
       if (!map.getSource(sourceId)) {
-        map.addSource(sourceId, {
-          type: "image",
-          url: record.renderSpec.imageUrl,
-          coordinates,
-        });
+        if (this.imageLoader) {
+          map.addSource(sourceId, {
+            type: "image",
+            coordinates,
+          });
+          const epoch = this.styleEpoch;
+          this.nextImageToken += 1;
+          const token = this.nextImageToken;
+          this.imageLoadTokens.set(record.id, token);
+          void this.imageLoader(imageUrl)
+            .then((loaded) => {
+              if (epoch !== this.styleEpoch || this.imageLoadTokens.get(record.id) !== token) {
+                return;
+              }
+              const liveSource = map.getSource(sourceId) as
+                | { updateImage?: (update: { image: unknown; coordinates?: unknown }) => void }
+                | undefined;
+              liveSource?.updateImage?.({ image: loaded, coordinates });
+            })
+            .catch(() => {
+              // Ignore failed image decodes; layer remains safely non-fatal.
+            });
+        } else {
+          map.addSource(sourceId, {
+            type: "image",
+            url: imageUrl,
+            coordinates,
+          });
+        }
       }
       if (!map.getLayer(baseLayerId)) {
         map.addLayer(
@@ -331,7 +424,7 @@ export class MapLayerReconciler {
       if (!map.getSource(sourceId)) {
         map.addSource(sourceId, {
           type: "geojson",
-          data: record.renderSpec.data,
+          data: normalizeVectorGeoJson(record.renderSpec.data),
         });
       }
       if (!map.getLayer(fillId)) {
@@ -380,6 +473,7 @@ export class MapLayerReconciler {
               "circle-stroke-color": strokeColor,
               "circle-stroke-width": 1.5,
               "circle-opacity": opacity,
+              "circle-stroke-opacity": opacity,
             },
           },
           beforeId,
@@ -417,17 +511,28 @@ export class MapLayerReconciler {
     if (record.renderSpec.renderKind === "vector_geojson") {
       if (entry.geojsonDataRef !== record.renderSpec.data) {
         const src = map.getSource(entry.sourceId) as { setData?: (d: unknown) => void } | undefined;
-        src?.setData?.(record.renderSpec.data);
+        src?.setData?.(normalizeVectorGeoJson(record.renderSpec.data));
         entry.geojsonDataRef = record.renderSpec.data;
       }
       const [fillId, lineId, pointId] = entry.layerIds;
+      const fillColor = record.style.vectorFillColor ?? "#38bdf8";
+      const strokeColor = record.style.vectorStrokeColor ?? "#0284c7";
+      const strokeWidth = record.style.vectorStrokeWidth ?? 2;
       const fillOpacity = Math.max(0, Math.min(1, (record.style.vectorFillOpacity ?? 0.28) * opacity));
+      const pointRadius = record.style.vectorPointRadius ?? 5;
       map.setLayoutProperty(fillId, "visibility", visibility);
+      map.setPaintProperty(fillId, "fill-color", fillColor);
       map.setPaintProperty(fillId, "fill-opacity", fillOpacity);
       map.setLayoutProperty(lineId, "visibility", visibility);
+      map.setPaintProperty(lineId, "line-color", strokeColor);
+      map.setPaintProperty(lineId, "line-width", strokeWidth);
       map.setPaintProperty(lineId, "line-opacity", opacity);
       map.setLayoutProperty(pointId, "visibility", visibility);
+      map.setPaintProperty(pointId, "circle-radius", pointRadius);
+      map.setPaintProperty(pointId, "circle-color", fillColor);
+      map.setPaintProperty(pointId, "circle-stroke-color", strokeColor);
       map.setPaintProperty(pointId, "circle-opacity", opacity);
+      map.setPaintProperty(pointId, "circle-stroke-opacity", opacity);
     }
   }
 

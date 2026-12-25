@@ -193,6 +193,7 @@ export const panels = {
     layerManagerOriginLocal: "本地",
     layerManagerOriginAgent: "对话同步",
     layerManagerOriginGee: "GEE",
+    layerManagerOriginGeoCompute: "空间计算",
     layerManagerOriginExternal: "扩展",
     layerManagerDefaultAoiTitle: "当前工作区 AOI",
     layerManagerDefaultFootprintsTitle: "工作台检索足迹",

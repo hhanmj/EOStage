@@ -109,6 +109,8 @@ function originLabelKey(origin: MapLayerOrigin) {
       return "panels.map.layerManagerOriginAgent" as const;
     case "gee":
       return "panels.map.layerManagerOriginGee" as const;
+    case "geo_compute":
+      return "panels.map.layerManagerOriginGeoCompute" as const;
     case "external":
       return "panels.map.layerManagerOriginExternal" as const;
   }

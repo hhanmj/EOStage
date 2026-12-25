@@ -195,6 +195,7 @@ export const panels: Messages["panels"] = {
     layerManagerOriginLocal: "ローカル",
     layerManagerOriginAgent: "会話同期",
     layerManagerOriginGee: "GEE",
+    layerManagerOriginGeoCompute: "空間計算",
     layerManagerOriginExternal: "拡張",
     layerManagerDefaultAoiTitle: "ワークスペース AOI",
     layerManagerDefaultFootprintsTitle: "検索シーン足跡",

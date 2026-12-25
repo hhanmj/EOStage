@@ -30,10 +30,22 @@ import {
   resolveSourceKindFromLegacy,
 } from "./legacyAdapters.ts";
 import {
+  normalizeRegistryWorkspaceId,
+} from "./mapLayerRegistry.ts";
+import {
+  assignSwipeSlot,
+  clearSwipe,
   getWorkspaceCloudSnapshot,
+  moveLayerByDelta,
   pushWorkspaceCloudLayer,
+  reorderLayer as reorderStoreLayer,
   resetMapLayerStoreForTest,
+  setLayerOpacity,
+  setLayerVisibility,
+  setSwipePosition,
+  syncDerivedMapLayers,
   truncateWorkspaceCloudLayersFromSeq,
+  updateWorkspaceCloudLayer,
 } from "../mapLayerStore.ts";
 
 describe("MapLayerRegistry (Slice 1 Single Source of Truth)", () => {
@@ -91,7 +103,7 @@ describe("MapLayerRegistry (Slice 1 Single Source of Truth)", () => {
       title: "LOS Velocity Points",
       sourceKind: "insar_deck",
       renderKind: "deck_layer",
-      projectId: "p1",
+      insarProjectId: "p1",
       productKind: "velocity_points",
       bbox: [116.8, 31.5, 117.6, 32.1],
       renderSpec: {
@@ -480,5 +492,208 @@ describe("MapLayerRegistry (Slice 1 Single Source of Truth)", () => {
     assert.deepEqual(removed, ["local-gis:hefei.tif"]);
     assert.equal(getWorkspaceCloudSnapshot("agent:s1").layers.length, 0);
     assert.equal(selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "agent:s1").length, 0);
+  });
+
+  it("[P0-2] preserves arbitrary non-empty workspace namespaces verbatim without folding to manual", () => {
+    assert.equal(normalizeRegistryWorkspaceId("workbench"), "workbench");
+    assert.equal(normalizeRegistryWorkspaceId("agent-chat"), "agent-chat");
+    assert.equal(normalizeRegistryWorkspaceId("gee-workbench"), "gee-workbench");
+    assert.equal(normalizeRegistryWorkspaceId("insar-workbench"), "insar-workbench");
+    assert.equal(normalizeRegistryWorkspaceId("session:abc"), "session:abc");
+    assert.equal(normalizeRegistryWorkspaceId("agent:s1"), "agent:s1");
+    assert.equal(normalizeRegistryWorkspaceId("insar:p1"), "insar:p1");
+    // Empty strings and bare empty-suffix structured prefixes fall back to manual
+    assert.equal(normalizeRegistryWorkspaceId(""), "manual");
+    assert.equal(normalizeRegistryWorkspaceId("   "), "manual");
+    assert.equal(normalizeRegistryWorkspaceId("agent:"), "manual");
+    assert.equal(normalizeRegistryWorkspaceId("insar:"), "manual");
+    assert.equal(normalizeRegistryWorkspaceId("session:"), "manual");
+
+    // Resetting gee-workbench must NEVER clear or pollute manual
+    registerLayer("manual", {
+      id: "manual-stay",
+      title: "Manual Stay",
+      sourceKind: "local_file",
+      renderKind: "raster_image",
+      localSubkind: "local_raster",
+      localPath: "/data/stay.tif",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: { renderKind: "raster_image", imageUrl: "/mock/stay.png", bounds: [116.8, 31.5, 117.6, 32.1] },
+    });
+    registerLayer("gee-workbench", {
+      id: "gee-wb-only",
+      title: "GEE WB Only",
+      sourceKind: "gee_cloud",
+      renderKind: "raster_tiles",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "index_ndvi",
+      unit: "",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      renderSpec: { renderKind: "raster_tiles", tileUrlTemplate: "/mock-tiles/{z}/{x}/{y}.png" },
+    });
+    resetWorkspace("gee-workbench");
+    const snap = getMapLayerRegistrySnapshot();
+    assert.equal(selectRegistryOrderedLayers(snap, "gee-workbench").length, 0);
+    assert.deepEqual(
+      selectRegistryOrderedLayers(snap, "manual").map((r) => r.id),
+      ["manual-stay"],
+    );
+  });
+
+  it("[P1-3] classifies geo_vector / geo-compute layers with a localPath as geo_compute, not local_file", () => {
+    const computeWithLocalPath = {
+      id: "geo-vector:buffer-5km",
+      title: "Buffer 5km",
+      datasetId: "geo_vector",
+      operation: "geo_vector",
+      localPath: "/tmp/eostage/buffer_5km.geojson",
+      tileUrlTemplate: null,
+      vectorGeoJson: { type: "FeatureCollection", features: [] },
+      bbox: [116.8, 31.5, 117.6, 32.1] as [number, number, number, number],
+      palette: [],
+      visMin: 0,
+      visMax: 1,
+      unit: "",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+    };
+    assert.equal(resolveSourceKindFromLegacy(computeWithLocalPath), "geo_compute");
+    assert.equal(getLayerSourceBadgeKind(computeWithLocalPath), "geo_compute");
+  });
+
+  it("[P1-4] syncs restyle tileUrlTemplate/legend, artifactId round-trip, beforeSeq===0, and panel mutations", () => {
+    pushWorkspaceCloudLayer(
+      {
+        id: "restyle-1",
+        title: "NDVI",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index_ndvi",
+        sourceKind: "gee",
+        tileUrlTemplate: "/mock-tiles/old/{z}/{x}/{y}.png",
+        bbox: [116.8, 31.5, 117.6, 32.1],
+        palette: ["#d73027", "#1a9850"],
+        visMin: -0.2,
+        visMax: 0.8,
+        unit: "NDVI",
+        artifactId: "art-ndvi-42",
+        createdAtEventSeq: 0,
+      },
+      false,
+      "manual",
+    );
+    pushWorkspaceCloudLayer(
+      {
+        id: "restyle-2",
+        title: "NDWI",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index_ndwi",
+        sourceKind: "gee",
+        tileUrlTemplate: "/mock-tiles/ndwi/{z}/{x}/{y}.png",
+        bbox: [116.8, 31.5, 117.6, 32.1],
+        palette: ["#eff3ff", "#08519c"],
+        visMin: -0.5,
+        visMax: 0.5,
+        unit: "NDWI",
+        createdAtEventSeq: 1,
+      },
+      false,
+      "manual",
+    );
+
+    // 1. artifactId round-trip
+    const beforeRestyle = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["restyle-1"];
+    assert.equal(beforeRestyle?.provenance.artifactId, "art-ndvi-42");
+    assert.equal(registryRecordToLegacyCloudLayer(beforeRestyle).artifactId, "art-ndvi-42");
+
+    // 2. updateWorkspaceCloudLayer preserves tileUrlTemplate + legend.continuous
+    updateWorkspaceCloudLayer(
+      "restyle-1",
+      {
+        tileUrlTemplate: "/mock-tiles/viridis/{z}/{x}/{y}.png",
+        visMin: 0,
+        visMax: 1,
+        palette: ["#440154", "#fde725"],
+      },
+      "manual",
+    );
+    const afterRestyle = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["restyle-1"];
+    assert.equal(afterRestyle?.renderSpec.renderKind, "raster_tiles");
+    if (afterRestyle?.renderSpec.renderKind === "raster_tiles") {
+      assert.equal(afterRestyle.renderSpec.tileUrlTemplate, "/mock-tiles/viridis/{z}/{x}/{y}.png");
+    }
+    assert.deepEqual(afterRestyle?.legend.continuous?.palette, ["#440154", "#fde725"]);
+    assert.equal(afterRestyle?.legend.continuous?.min, 0);
+    assert.equal(afterRestyle?.legend.continuous?.max, 1);
+
+    // 3. GisLayerManagerPanel mutations (visibility, opacity, reorder, moveLayerByDelta, swipe) sync to MapLayerRegistry
+    syncDerivedMapLayers("manual", [
+      {
+        id: "gee:restyle-2",
+        kind: "gee_raster",
+        group: "overlay",
+        origin: "gee",
+        title: "NDWI",
+        persistence: "ephemeral",
+        visible: true,
+        opacity: 0.88,
+        pinned: false,
+        removable: true,
+        reorderable: true,
+        swipeEligible: true,
+        status: "ready",
+        capabilities: { flat: true, globe: true },
+        legend: {},
+        source: { geeLayerId: "restyle-2" },
+      },
+      {
+        id: "gee:restyle-1",
+        kind: "gee_raster",
+        group: "overlay",
+        origin: "gee",
+        title: "NDVI",
+        persistence: "ephemeral",
+        visible: true,
+        opacity: 0.88,
+        pinned: false,
+        removable: true,
+        reorderable: true,
+        swipeEligible: true,
+        status: "ready",
+        capabilities: { flat: true, globe: true },
+        legend: {},
+        source: { geeLayerId: "restyle-1" },
+      },
+    ]);
+    setLayerVisibility("manual", "gee:restyle-1", false);
+    assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["restyle-1"]?.visible, false);
+    setLayerOpacity("manual", "gee:restyle-1", 0.42);
+    assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById["restyle-1"]?.opacity, 0.42);
+    reorderStoreLayer("manual", "gee:restyle-1", "gee:restyle-2");
+    assert.deepEqual(
+      selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").map((r) => r.id),
+      ["restyle-1", "restyle-2"],
+    );
+    moveLayerByDelta("manual", "gee:restyle-1", 1);
+    assert.deepEqual(
+      selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").map((r) => r.id),
+      ["restyle-2", "restyle-1"],
+    );
+    assignSwipeSlot("manual", "left", "gee:restyle-1");
+    assignSwipeSlot("manual", "right", "gee:restyle-2");
+    setSwipePosition("manual", 33);
+    const swipedBucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual");
+    assert.equal(swipedBucket.swipe.enabled, true);
+    assert.equal(swipedBucket.swipe.leftLayerId, "restyle-1");
+    assert.equal(swipedBucket.swipe.rightLayerId, "restyle-2");
+    assert.equal(swipedBucket.swipe.positionPct, 33);
+    clearSwipe("manual");
+    assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").swipe.enabled, false);
+
+    // 4. Unified beforeSeq === 0 truncation semantics across both stores
+    const removedAll = truncateWorkspaceCloudLayersFromSeq("manual", 0);
+    assert.equal(removedAll.length, 2);
+    assert.equal(getWorkspaceCloudSnapshot("manual").layers.length, 0);
+    assert.equal(selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual").length, 0);
   });
 });

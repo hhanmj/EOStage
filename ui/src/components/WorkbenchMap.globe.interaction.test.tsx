@@ -30,6 +30,7 @@ import {
 } from "../lib/geeCloudSuiteClient";
 import { configureUiSmoke, isUiSmokeMode, uiSmokeReportForTest } from "../lib/uiSmoke";
 import { SWIPE_LEFT_LAYER_ID, SWIPE_RIGHT_LAYER_ID } from "../lib/spatial/maplibreSwipeLayers";
+import { makeReconcilerSourceId } from "../lib/spatial/mapLayerReconciler";
 import type { Bbox } from "../lib/bridge";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
@@ -1812,23 +1813,37 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
         globeImageLoader={fakeImageLoader}
       />,
     );
+    const agentLocalSrcId = makeReconcilerSourceId("local-tif-agent-1");
+    const agentCloudSrcId = makeReconcilerSourceId("agent-cloud-gee-1");
+    const manualLocalSrcId = makeReconcilerSourceId("local-tif-1");
+    const manualCloudSrcId = makeReconcilerSourceId("cloud-gee-1");
     await waitFor(() => {
       assert.ok(
-        [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-agent-1-")),
-        "Agent local_raster previewDataUrl must render in Agent Map",
+        agentGlobe.sources.has(agentLocalSrcId),
+        "Agent local_raster previewDataUrl must render via MapLayerReconciler in Agent Map",
       );
       assert.ok(
-        agentGlobe.sources.has("globe-gee-raster-agent-cloud-gee-1"),
-        "Agent workspace-scoped cloud GEE layer must render in Agent Map",
+        agentGlobe.sources.has(agentCloudSrcId),
+        "Agent workspace-scoped cloud GEE layer must render via MapLayerReconciler in Agent Map",
       );
     });
     assert.equal(
-      agentGlobe.sources.has("globe-gee-raster-cloud-gee-1"),
+      agentGlobe.sources.has("globe-gee-raster-agent-cloud-gee-1"),
+      false,
+      "Legacy globe-gee-raster must NOT double-mount alongside MapLayerReconciler",
+    );
+    assert.equal(
+      [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-agent-1-")),
+      false,
+      "Legacy globe-image-gee-preview must NOT double-mount alongside MapLayerReconciler",
+    );
+    assert.equal(
+      agentGlobe.sources.has(manualCloudSrcId),
       false,
       "Manual cloud GEE layers must NOT leak into Agent Map",
     );
     assert.equal(
-      [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
+      agentGlobe.sources.has(manualLocalSrcId),
       false,
       "Manual local_raster layers must NOT leak into Agent Map",
     );
@@ -1858,12 +1873,12 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
         globeImageLoader={fakeImageLoader}
       />,
     );
-    await waitFor(() => assert.ok(manualGlobe.sources.has("globe-gee-raster-cloud-gee-1")));
+    await waitFor(() => assert.ok(manualGlobe.sources.has(manualCloudSrcId)));
     act(() => setGroupVisibility("manual", "overlay", false));
     await waitFor(() => {
-      assert.equal(manualGlobe.sources.has("globe-gee-raster-cloud-gee-1"), false, "overlay group hide must remove cloud GEE raster");
+      assert.equal(manualGlobe.sources.has(manualCloudSrcId), false, "overlay group hide must remove cloud GEE raster");
       assert.equal(
-        [...manualGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
+        manualGlobe.sources.has(manualLocalSrcId),
         false,
         "overlay group hide must remove local raster preview",
       );
@@ -1927,12 +1942,14 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
       assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "left swipe custom layer must mount");
       assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "right swipe custom layer must mount");
     });
-    assert.equal(globe.sources.has("globe-gee-raster-swipe-left-id"), false, "swiped left layer must not double-render unclipped");
+    assert.equal(globe.sources.has("globe-gee-raster-swipe-left-id"), false, "swiped left layer must not double-render unclipped via legacy");
+    assert.equal(globe.sources.has(makeReconcilerSourceId("swipe-left-id")), false, "swiped left layer must not double-render unclipped via reconciler");
     assert.equal(
       [...globe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-swipe-right-id-")),
       false,
-      "swiped right preview layer must not double-render unclipped",
+      "swiped right preview layer must not double-render unclipped via legacy",
     );
+    assert.equal(globe.sources.has(makeReconcilerSourceId("swipe-right-id")), false, "swiped right preview layer must not double-render unclipped via reconciler");
   } finally {
     resetGeeLayerStoreForTest();
     resetMapLayerStoreForTest();
@@ -3495,12 +3512,14 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
       "manual",
     );
     render(<Harness globe={globe} />);
+    const restyleSrcId = makeReconcilerSourceId("restyle-map-1");
     await waitFor(() => {
-      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
-      assert.ok(src, "initial GEE raster source must mount");
+      const src = globe.sources.get(restyleSrcId);
+      assert.ok(src, "initial GEE raster source must mount via MapLayerReconciler");
       assert.deepEqual(src.tiles, [
         "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
       ]);
+      assert.equal(globe.sources.has("globe-gee-raster-restyle-map-1"), false, "legacy raster must not double-mount");
     });
 
     await act(async () => {
@@ -3514,8 +3533,8 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
       );
     });
     await waitFor(() => {
-      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
-      assert.ok(src, "restyled GEE raster source must stay mounted");
+      const src = globe.sources.get(restyleSrcId);
+      assert.ok(src, "restyled GEE raster source must stay mounted via MapLayerReconciler");
       assert.deepEqual(src.tiles, [
         "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
       ]);

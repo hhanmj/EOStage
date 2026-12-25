@@ -37,6 +37,7 @@ export interface LegacyCloudLayerLike {
   unit: string;
   stats?: Record<string, any> | null;
   createdAtEventSeq?: number | null;
+  artifactId?: string | null;
 }
 
 export type LayerSourceBadgeKind = MapLayerSourceKind;
@@ -44,20 +45,25 @@ export type LayerSourceBadgeKind = MapLayerSourceKind;
 export function resolveSourceKindFromLegacy(layer: {
   id?: string;
   datasetId?: string;
+  operation?: string;
   sourceKind?: string;
   localPath?: string | null;
 }): MapLayerSourceKind {
   if (layer.sourceKind === "local_raster" || layer.sourceKind === "local_vector") {
     return "local_file";
   }
-  if (layer.sourceKind === "geo_compute" || layer.datasetId === "geo_compute") {
+  if (
+    layer.sourceKind === "geo_compute" ||
+    layer.datasetId === "geo_compute" ||
+    layer.datasetId === "geo_vector" ||
+    layer.operation === "geo_vector" ||
+    layer.id?.startsWith("geo-vector:") ||
+    layer.id?.startsWith("geo-compute:")
+  ) {
     return "geo_compute";
   }
   if (layer.id?.startsWith("local-gis:") || Boolean(layer.localPath)) {
     return "local_file";
-  }
-  if (layer.id?.startsWith("geo-vector:") || layer.id?.startsWith("geo-compute:")) {
-    return "geo_compute";
   }
   return "gee_cloud";
 }
@@ -160,6 +166,7 @@ export function legacyCloudLayerToRegistryInput(layer: LegacyCloudLayerLike): Ma
     legend,
     provenance: {
       agentTurnSeq: layer.createdAtEventSeq ?? null,
+      artifactId: layer.artifactId ?? null,
       localPath: layer.localPath ?? null,
       datasetId: layer.datasetId,
       operation: layer.operation,
@@ -302,5 +309,6 @@ export function registryRecordToLegacyCloudLayer(record: MapLayerRecord): Legacy
     unit,
     stats,
     createdAtEventSeq: record.provenance.agentTurnSeq ?? null,
+    artifactId: record.provenance.artifactId ?? null,
   };
 }

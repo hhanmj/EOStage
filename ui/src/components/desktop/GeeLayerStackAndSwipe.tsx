@@ -562,7 +562,19 @@ export function GeeLayerStackHud({
                     ? t("mapWorkbench.gee.sourceBadgeLocalFile")
                     : sourceBadgeKind === "geo_compute"
                       ? t("mapWorkbench.gee.sourceBadgeGeoCompute")
-                      : t("mapWorkbench.gee.sourceBadgeGeeCloud");
+                      : sourceBadgeKind === "catalog_overlay"
+                        ? t("mapWorkbench.gee.sourceBadgeCatalogOverlay")
+                        : sourceBadgeKind === "insar_deck"
+                          ? t("mapWorkbench.gee.sourceBadgeInsarDeck")
+                          : t("mapWorkbench.gee.sourceBadgeGeeCloud");
+                const sourceBadgeToneClass =
+                  sourceBadgeKind === "gee_cloud"
+                    ? "border-sp-accent/35 bg-sp-accent/15 text-sp-accent"
+                    : sourceBadgeKind === "geo_compute"
+                      ? "border-sp-token-skill-border bg-sp-token-skill-bg text-sp-token-skill-ink"
+                      : sourceBadgeKind === "local_file"
+                        ? "border-sp-token-aoi-border bg-sp-token-aoi-bg text-sp-token-aoi-ink"
+                        : "border-sp-token-dataset-border bg-sp-token-dataset-bg text-sp-token-dataset-ink";
                 const gradientCss =
                   layer.palette && layer.palette.length >= 2
                     ? `linear-gradient(to right, ${layer.palette.join(", ")})`
@@ -603,9 +615,7 @@ export function GeeLayerStackHud({
                         data-testid={`gee-layer-source-badge-${layer.id}`}
                         className={cn(
                           "shrink-0 rounded-full border px-2 py-1 text-xs font-semibold leading-none",
-                          sourceBadgeKind === "gee_cloud"
-                            ? "border-sp-accent/30 bg-sp-accent/10 text-sp-accent"
-                            : "border-sp-line bg-sp-surface-muted text-sp-text-secondary"
+                          sourceBadgeToneClass
                         )}
                       >
                         {sourceBadgeLabel}
@@ -703,7 +713,7 @@ export function GeeLayerStackHud({
                         }
                         className="flex-1 accent-sp-accent cursor-pointer h-1.5"
                       />
-                      <span className="w-8 text-right font-mono">
+                      <span className="w-8 text-right font-mono tabular-nums">
                         {Math.round(layer.opacity * 100)}%
                       </span>
                     </div>
@@ -769,7 +779,7 @@ export function GeeLayerStackHud({
                           className="h-2 w-full rounded-full border border-sp-line"
                           style={{ background: gradientCss }}
                         />
-                        <div className="flex items-center justify-between text-xs font-mono text-sp-text-muted">
+                        <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
                           <span>{Number(layer.visMin).toFixed(2)}</span>
                           {layer.unit && <span>{layer.unit}</span>}
                           <span>{Number(layer.visMax).toFixed(2)}</span>
@@ -872,7 +882,7 @@ export function GeeLayerStackHud({
             className="h-7 rounded-full border border-sp-line bg-sp-surface/92 px-3 text-[13px] font-semibold text-sp-text shadow-overlay hover:bg-sp-surface inline-flex items-center gap-2 cursor-pointer"
           >
             <Layers className="h-3.5 w-3.5 text-sp-accent" />
-            <span>{t("mapWorkbench.gee.layerPillLabel", { count: layers.length })}</span>
+            <span className="tabular-nums">{t("mapWorkbench.gee.layerPillLabel", { count: layers.length })}</span>
             {activeSwipePair && (
               <span className="text-sp-accent">{t("mapWorkbench.gee.swipingTag")}</span>
             )}

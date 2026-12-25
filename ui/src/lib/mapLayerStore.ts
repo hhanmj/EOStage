@@ -7,7 +7,11 @@ import {
   removeLayer as removeRegistryLayer,
   resetMapLayerRegistryForTest,
   resetWorkspace as resetRegistryWorkspace,
+  setOpacity as setRegistryOpacity,
+  setPinned as setRegistryPinned,
   setSwipeState as setRegistrySwipeState,
+  setVisibility as setRegistryVisibility,
+  syncWorkspaceLayerOrder as syncRegistryWorkspaceLayerOrder,
   truncateWorkspaceFromSeq as truncateRegistryWorkspaceFromSeq,
   updateLayer as updateRegistryLayer,
 } from "./mapLayers/mapLayerRegistry.ts";
@@ -43,6 +47,7 @@ export type MapLayerOrigin =
   | "local"
   | "agent"
   | "gee"
+  | "geo_compute"
   | "external";
 
 export interface MapLayerLegendItem {
@@ -612,16 +617,17 @@ export function syncDerivedMapLayers(
       const fresh = incomingById.get(id);
       if (!fresh) continue;
 
+      const isCloudBacked = isGeeMapLayerId(fresh.id) || fresh.origin === "gee" || fresh.origin === "geo_compute";
       const authoritativeVisible =
         fresh.authoritativeVisible === true ||
-        fresh.origin === "gee" ||
+        isCloudBacked ||
         fresh.origin === "agent" ||
         fresh.origin === "geodata" ||
         fresh.origin === "local"
           ? fresh.visible
           : existing.visible;
-      const authoritativeOpacity = fresh.origin === "gee" ? fresh.opacity : existing.opacity;
-      const authoritativePinned = fresh.origin === "gee" ? fresh.pinned : existing.pinned;
+      const authoritativeOpacity = isCloudBacked ? fresh.opacity : existing.opacity;
+      const authoritativePinned = isCloudBacked ? fresh.pinned : existing.pinned;
 
       nextLayersById[id] = {
         ...fresh,
@@ -780,15 +786,23 @@ export function setLayerVisibility(
   layerId: string,
   visible: boolean,
 ): void {
+  const cloudId = cloudIdFromMapLayerId(layerId);
+  if (cloudId) {
+    setRegistryVisibility(workspaceId, cloudId, visible);
+  }
   updateWorkspace(workspaceId, (current) => {
     const layer = current.layersById[layerId];
     if (!layer || layer.visible === visible) return null;
+    const nextCloudLayers = cloudId
+      ? current.cloud.layers.map((item) => (item.id === cloudId ? { ...item, visible } : item))
+      : current.cloud.layers;
     return {
       ...current,
       layersById: {
         ...current.layersById,
         [layerId]: { ...layer, visible },
       },
+      cloud: cloudId ? { ...current.cloud, layers: nextCloudLayers } : current.cloud,
     };
   });
 }
@@ -816,15 +830,23 @@ export function setLayerOpacity(
   opacity: number,
 ): void {
   const clamped = clamp(opacity, 0, 1);
+  const cloudId = cloudIdFromMapLayerId(layerId);
+  if (cloudId) {
+    setRegistryOpacity(workspaceId, cloudId, clamped);
+  }
   updateWorkspace(workspaceId, (current) => {
     const layer = current.layersById[layerId];
     if (!layer || layer.opacity === clamped) return null;
+    const nextCloudLayers = cloudId
+      ? current.cloud.layers.map((item) => (item.id === cloudId ? { ...item, opacity: clamped } : item))
+      : current.cloud.layers;
     return {
       ...current,
       layersById: {
         ...current.layersById,
         [layerId]: { ...layer, opacity: clamped },
       },
+      cloud: cloudId ? { ...current.cloud, layers: nextCloudLayers } : current.cloud,
     };
   });
 }
@@ -834,9 +856,16 @@ export function setLayerPinned(
   layerId: string,
   pinned: boolean,
 ): void {
+  const cloudId = cloudIdFromMapLayerId(layerId);
+  if (cloudId) {
+    setRegistryPinned(workspaceId, cloudId, pinned);
+  }
   updateWorkspace(workspaceId, (current) => {
     const layer = current.layersById[layerId];
     if (!layer || layer.persistence !== "ephemeral" || layer.pinned === pinned) return null;
+    const nextCloudLayers = cloudId
+      ? current.cloud.layers.map((item) => (item.id === cloudId ? { ...item, pinned } : item))
+      : current.cloud.layers;
     // Pin is strictly clear-protection and never mutates orderedLayerIds.
     return {
       ...current,
@@ -844,6 +873,7 @@ export function setLayerPinned(
         ...current.layersById,
         [layerId]: { ...layer, pinned },
       },
+      cloud: cloudId ? { ...current.cloud, layers: nextCloudLayers } : current.cloud,
     };
   });
 }
@@ -854,6 +884,7 @@ export function moveLayerByDelta(
   delta: -1 | 1,
 ): boolean {
   let moved = false;
+  let nextCloudOrder: string[] | null = null;
   updateWorkspace(workspaceId, (current) => {
     const idx = current.orderedLayerIds.indexOf(layerId);
     const targetIdx = idx + delta;
@@ -865,11 +896,17 @@ export function moveLayerByDelta(
     const nextOrder = [...current.orderedLayerIds];
     [nextOrder[idx], nextOrder[targetIdx]] = [nextOrder[targetIdx], nextOrder[idx]];
     moved = true;
+    nextCloudOrder = nextOrder
+      .map((id) => cloudIdFromMapLayerId(id))
+      .filter((id): id is string => Boolean(id));
     return {
       ...current,
       orderedLayerIds: nextOrder,
     };
   });
+  if (moved && nextCloudOrder && (nextCloudOrder as string[]).length >= 2) {
+    syncRegistryWorkspaceLayerOrder(workspaceId, nextCloudOrder);
+  }
   return moved;
 }
 
@@ -880,6 +917,7 @@ export function reorderLayer(
 ): boolean {
   if (fromId === toId) return false;
   let moved = false;
+  let nextCloudOrder: string[] | null = null;
   updateWorkspace(workspaceId, (current) => {
     const fromIdx = current.orderedLayerIds.indexOf(fromId);
     const toIdx = current.orderedLayerIds.indexOf(toId);
@@ -891,29 +929,49 @@ export function reorderLayer(
     const [item] = nextOrder.splice(fromIdx, 1);
     nextOrder.splice(toIdx, 0, item);
     moved = true;
+    nextCloudOrder = nextOrder
+      .map((id) => cloudIdFromMapLayerId(id))
+      .filter((id): id is string => Boolean(id));
     return {
       ...current,
       orderedLayerIds: nextOrder,
     };
   });
+  if (moved && nextCloudOrder && (nextCloudOrder as string[]).length >= 2) {
+    syncRegistryWorkspaceLayerOrder(workspaceId, nextCloudOrder);
+  }
   return moved;
 }
 
 export function removeLayer(workspaceId: MapWorkspaceId, layerId: string): boolean {
+  const cloudId = cloudIdFromMapLayerId(layerId);
   let removed = false;
   updateWorkspace(workspaceId, (current) => {
     const layer = current.layersById[layerId];
     if (!layer || !layer.removable) return null;
     const nextLayersById = { ...current.layersById };
     delete nextLayersById[layerId];
+    const nextCloudLayers = cloudId
+      ? current.cloud.layers.filter((item) => item.id !== cloudId)
+      : current.cloud.layers;
     removed = true;
     return {
       ...current,
       orderedLayerIds: current.orderedLayerIds.filter((id) => id !== layerId),
       layersById: nextLayersById,
       swipe: reconcileSwipe(current.swipe, nextLayersById),
+      cloud: cloudId
+        ? {
+            ...current.cloud,
+            layers: nextCloudLayers,
+            swipe: reconcileCloudSwipe(current.cloud.swipe, nextCloudLayers),
+          }
+        : current.cloud,
     };
   });
+  if (removed && cloudId) {
+    removeRegistryLayer(workspaceId, cloudId);
+  }
   return removed;
 }
 
@@ -948,7 +1006,7 @@ export function assignSwipeSlot(
   side: "left" | "right",
   layerId: string | null,
 ): void {
-  updateWorkspace(workspaceId, (current) => {
+  const next = updateWorkspace(workspaceId, (current) => {
     if (layerId) {
       const target = current.layersById[layerId];
       if (!target || !target.swipeEligible) return null;
@@ -976,11 +1034,12 @@ export function assignSwipeSlot(
       },
     };
   });
+  setRegistrySwipeState(workspaceId, next.cloud.swipe);
 }
 
 export function setSwipePosition(workspaceId: MapWorkspaceId, positionPct: number): void {
   const clamped = clamp(positionPct, 2, 98);
-  updateWorkspace(workspaceId, (current) => {
+  const next = updateWorkspace(workspaceId, (current) => {
     if (current.swipe.positionPct === clamped) return null;
     return {
       ...current,
@@ -990,10 +1049,11 @@ export function setSwipePosition(workspaceId: MapWorkspaceId, positionPct: numbe
       },
     };
   });
+  setRegistrySwipeState(workspaceId, next.cloud.swipe);
 }
 
 export function clearSwipe(workspaceId: MapWorkspaceId): void {
-  updateWorkspace(workspaceId, (current) => {
+  const next = updateWorkspace(workspaceId, (current) => {
     if (
       !current.swipe.enabled &&
       current.swipe.leftLayerId === null &&
@@ -1012,6 +1072,7 @@ export function clearSwipe(workspaceId: MapWorkspaceId): void {
       },
     };
   });
+  setRegistrySwipeState(workspaceId, next.cloud.swipe);
 }
 
 let focusSequence = 0;
@@ -1165,18 +1226,46 @@ export function updateWorkspaceCloudLayer(
   >,
   workspaceId: MapWorkspaceId = "manual",
 ): void {
+  const existing = storeSnapshot.workspaces[workspaceId]?.cloud.layers.find((l) => l.id === id);
+  const nextPalette = patch.palette !== undefined ? [...patch.palette] : existing?.palette;
+  const nextVisMin = patch.visMin !== undefined ? patch.visMin : existing?.visMin;
+  const nextVisMax = patch.visMax !== undefined ? patch.visMax : existing?.visMax;
+  const hasLegendPatch =
+    patch.visMin !== undefined || patch.visMax !== undefined || patch.palette !== undefined;
   updateRegistryLayer(workspaceId, id, {
     ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.visible !== undefined ? { visible: patch.visible } : {}),
     ...(patch.opacity !== undefined ? { opacity: patch.opacity } : {}),
     ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
-    ...(patch.visMin !== undefined || patch.visMax !== undefined || patch.palette !== undefined
+    ...(typeof patch.tileUrlTemplate === "string" && patch.tileUrlTemplate.length > 0
+      ? {
+          renderSpec: {
+            renderKind: "raster_tiles" as const,
+            tileUrlTemplate: patch.tileUrlTemplate,
+            previewDataUrl: existing?.previewDataUrl ?? null,
+            bounds: existing?.bbox,
+          },
+        }
+      : {}),
+    ...(hasLegendPatch
       ? {
           style: {
             ...(patch.visMin !== undefined ? { visMin: patch.visMin } : {}),
             ...(patch.visMax !== undefined ? { visMax: patch.visMax } : {}),
             ...(patch.palette !== undefined ? { palette: [...patch.palette] } : {}),
           },
+          ...(nextPalette && nextPalette.length > 0
+            ? {
+                legend: {
+                  continuous: {
+                    min: nextVisMin ?? 0,
+                    max: nextVisMax ?? 1,
+                    unit: existing?.unit || undefined,
+                    palette: [...nextPalette],
+                  },
+                },
+              }
+            : {}),
         }
       : {}),
   });
@@ -1436,7 +1525,7 @@ export function truncateWorkspaceCloudLayersFromSeq(
   workspaceId: MapWorkspaceId,
   beforeSeq: number,
 ): string[] {
-  if (!Number.isFinite(beforeSeq) || beforeSeq <= 0) return [];
+  if (!Number.isFinite(beforeSeq) || beforeSeq < 0) return [];
   const registryRemoved = truncateRegistryWorkspaceFromSeq(workspaceId, beforeSeq);
   const removedSet = new Set<string>(registryRemoved);
   updateWorkspace(workspaceId, (current) => {

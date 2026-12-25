@@ -7,6 +7,7 @@ import {
   ANCHOR_PLACE_LABELS,
   ANCHOR_RASTER_BOTTOM,
   ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
   ANCHOR_VECTOR_TOP,
   createAnchorLayerSpec,
 } from "./mapLayerAnchors.ts";
@@ -175,6 +176,7 @@ export function buildGlobeMapStyle(opts: {
       createAnchorLayerSpec(ANCHOR_BASEMAP),
       createAnchorLayerSpec(ANCHOR_RASTER_BOTTOM),
       createAnchorLayerSpec(ANCHOR_RASTER_TOP),
+      createAnchorLayerSpec(ANCHOR_SWIPE_CLIP),
       {
         id: GLOBE_PLACE_LABEL_LAYER_IDS.image,
         type: "raster",

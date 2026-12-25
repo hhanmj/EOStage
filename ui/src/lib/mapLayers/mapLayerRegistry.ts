@@ -68,9 +68,11 @@ function notify(): void {
 export function normalizeRegistryWorkspaceId(workspaceId?: MapWorkspaceId | string | null): MapWorkspaceId {
   const raw = typeof workspaceId === "string" ? workspaceId.trim() : "";
   if (!raw || raw === "manual") return "manual";
-  if (raw === "agent" || raw === "agent:draft") return raw as MapWorkspaceId;
-  if (raw.startsWith("agent:") || raw.startsWith("insar:")) return raw as MapWorkspaceId;
-  return "manual";
+  // Reject empty-suffix structured prefixes (e.g. "agent:", "insar:", "session:").
+  if (/^(?:agent|insar|session):$/i.test(raw)) return "manual";
+  // Preserve arbitrary valid non-empty workspace namespaces verbatim to maintain
+  // 100% bucketing parity with mapLayerStore.ts.
+  return raw as MapWorkspaceId;
 }
 
 function clampOpacity(value: number): number {
@@ -381,9 +383,12 @@ export function updateLayer(
     const nextVisible = patch.visible ?? existing.visible;
     const nextOpacity =
       patch.opacity !== undefined ? clampOpacity(patch.opacity) : existing.opacity;
+    const nextRenderSpec = patch.renderSpec ? deepCloneValue(patch.renderSpec) : existing.renderSpec;
     const nextLayer: MapLayerRecord = {
       ...existing,
       ...patch,
+      renderKind: nextRenderSpec.renderKind,
+      renderSpec: nextRenderSpec,
       visible: nextVisible,
       opacity: nextOpacity,
       style: {
@@ -473,6 +478,40 @@ export function reorderLayer(
     };
   });
   return moved;
+}
+
+/**
+ * Reorders a subset of layers in `workspaceId` to match `desiredTopDownOrder`,
+ * preserving any other registry layers in their relative positions.
+ */
+export function syncWorkspaceLayerOrder(
+  workspaceId: MapWorkspaceId,
+  desiredTopDownOrder: readonly string[],
+): boolean {
+  const key = normalizeRegistryWorkspaceId(workspaceId);
+  let changed = false;
+  commitWorkspace(key, (bucket) => {
+    const validDesired = desiredTopDownOrder.filter((id) => Boolean(bucket.layersById[id]));
+    if (validDesired.length < 2) return bucket;
+    const desiredSet = new Set(validDesired);
+    let cursor = 0;
+    const nextOrder = bucket.order.map((id) => {
+      if (!desiredSet.has(id)) return id;
+      const replacement = validDesired[cursor];
+      cursor += 1;
+      return replacement ?? id;
+    });
+    if (nextOrder.every((id, idx) => id === bucket.order[idx])) {
+      return bucket;
+    }
+    changed = true;
+    return {
+      ...bucket,
+      order: nextOrder,
+      layersById: recomputeZIndices(nextOrder, bucket.layersById),
+    };
+  });
+  return changed;
 }
 
 /** Moves a layer 1 step toward the top of the visual stack (index - 1 in top-down order). */
@@ -671,7 +710,7 @@ export function truncateWorkspaceFromSeq(
   beforeSeq: number,
 ): string[] {
   const key = normalizeRegistryWorkspaceId(workspaceId);
-  if (!Number.isFinite(beforeSeq)) return [];
+  if (!Number.isFinite(beforeSeq) || beforeSeq < 0) return [];
   const removedIds: string[] = [];
 
   commitWorkspace(key, (bucket) => {

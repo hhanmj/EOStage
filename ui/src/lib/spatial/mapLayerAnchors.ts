@@ -13,6 +13,7 @@ import type { MapLayerAnchorSlot } from "../mapLayers/types.ts";
 export const ANCHOR_BASEMAP = "eostage-anchor-basemap" as const;
 export const ANCHOR_RASTER_BOTTOM = "eostage-anchor-raster-bottom" as const;
 export const ANCHOR_RASTER_TOP = "eostage-anchor-raster-top" as const;
+export const ANCHOR_SWIPE_CLIP = "eostage-anchor-swipe-clip" as const;
 export const ANCHOR_PLACE_LABELS = "eostage-anchor-place-labels" as const;
 export const ANCHOR_CATALOG_FOOTPRINTS = "eostage-anchor-catalog-footprints" as const;
 export const ANCHOR_VECTOR_TOP = "eostage-anchor-vector-top" as const;
@@ -23,6 +24,7 @@ export const MAP_LAYER_ANCHOR_IDS = [
   ANCHOR_BASEMAP,
   ANCHOR_RASTER_BOTTOM,
   ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
   ANCHOR_PLACE_LABELS,
   ANCHOR_CATALOG_FOOTPRINTS,
   ANCHOR_VECTOR_TOP,
@@ -31,6 +33,13 @@ export const MAP_LAYER_ANCHOR_IDS = [
 ] as const;
 
 export type MapLayerAnchorId = (typeof MAP_LAYER_ANCHOR_IDS)[number];
+
+const PRE_LABEL_ANCHOR_SET = new Set<MapLayerAnchorId>([
+  ANCHOR_BASEMAP,
+  ANCHOR_RASTER_BOTTOM,
+  ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
+]);
 
 export function createAnchorLayerSpec(id: MapLayerAnchorId): BackgroundLayerSpecification {
   return {
@@ -46,8 +55,11 @@ export function resolveBeforeAnchorId(slot: MapLayerAnchorSlot): MapLayerAnchorI
     case "basemap":
       return ANCHOR_BASEMAP;
     case "raster_bottom":
+      return ANCHOR_RASTER_BOTTOM;
     case "raster_top":
       return ANCHOR_RASTER_TOP;
+    case "swipe_clip":
+      return ANCHOR_SWIPE_CLIP;
     case "place_labels":
       return ANCHOR_PLACE_LABELS;
     case "catalog_footprints":
@@ -66,13 +78,21 @@ export function resolveBeforeAnchorId(slot: MapLayerAnchorSlot): MapLayerAnchorI
 export interface MinimalAnchorMap {
   getLayer(id: string): unknown;
   addLayer(layer: BackgroundLayerSpecification, beforeId?: string): void;
+  getStyle?: () => { layers?: Array<{ id: string; type?: string }> } | undefined;
 }
 
 /**
- * Ensures all 8 canonical anchor layers exist on a MapLibre instance in order.
- * Safe to call repeatedly (idempotent).
+ * Ensures all canonical anchor layers exist on a MapLibre instance in strict
+ * bottom-to-top order. On custom styles without pre-inserted anchors, places
+ * basemap/raster/swipe anchors strictly below the first existing symbol/label
+ * layer so rasters and swipe never bury map labels. Safe to call repeatedly.
  */
 export function ensureMapLayerAnchors(map: MinimalAnchorMap): void {
+  const styleLayers = typeof map.getStyle === "function" ? map.getStyle()?.layers : undefined;
+  const firstSymbolLayerId = Array.isArray(styleLayers)
+    ? styleLayers.find((layer) => layer && layer.type === "symbol")?.id
+    : undefined;
+
   for (let i = 0; i < MAP_LAYER_ANCHOR_IDS.length; i += 1) {
     const id = MAP_LAYER_ANCHOR_IDS[i];
     if (map.getLayer(id)) continue;
@@ -82,6 +102,9 @@ export function ensureMapLayerAnchors(map: MinimalAnchorMap): void {
         beforeId = MAP_LAYER_ANCHOR_IDS[j];
         break;
       }
+    }
+    if (!beforeId && firstSymbolLayerId && PRE_LABEL_ANCHOR_SET.has(id)) {
+      beforeId = firstSymbolLayerId;
     }
     map.addLayer(createAnchorLayerSpec(id), beforeId);
   }

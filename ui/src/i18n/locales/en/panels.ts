@@ -196,6 +196,7 @@ export const panels: Messages["panels"] = {
     layerManagerOriginLocal: "Local",
     layerManagerOriginAgent: "Agent sync",
     layerManagerOriginGee: "GEE",
+    layerManagerOriginGeoCompute: "GeoCompute",
     layerManagerOriginExternal: "Extension",
     layerManagerDefaultAoiTitle: "Workspace AOI",
     layerManagerDefaultFootprintsTitle: "Search footprints",
