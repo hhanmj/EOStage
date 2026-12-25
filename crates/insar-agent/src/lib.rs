@@ -3,6 +3,7 @@
 pub mod aoi;
 pub mod catalog;
 pub mod citation;
+pub mod compaction;
 pub mod compute_target;
 pub mod data_uri;
 pub mod eval_harness;
@@ -21,7 +22,14 @@ pub mod permission;
 pub mod plan;
 pub mod run;
 pub mod session;
+pub mod steer;
 pub mod turn_guard;
 pub mod web;
 
-pub use insar_store::{AgentApprovalRow, AgentPlanRow};
+pub use insar_store::{
+    read_workspace_manifest, sha256_hex_of_str, write_workspace_manifest_atomic, AgentApprovalRow,
+    AgentPlanRow, CreateWorkspaceRequest, DataMountAccessMode, StoreError, TaskStore,
+    UpdateWorkspaceRequest, UpsertDataMountRequest, WorkspaceDataMount, WorkspaceManifest,
+    WorkspaceRecord, WorkspaceSpatialContext, DEFAULT_BASEMAP_ID, DEFAULT_SCRATCH_MOUNT_ALIAS,
+    DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_TARGET_ID, WORKSPACE_MANIFEST_REL_PATH,
+};

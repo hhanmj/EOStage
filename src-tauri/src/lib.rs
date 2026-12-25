@@ -8,6 +8,7 @@ mod application;
 mod cli_console;
 mod commands;
 mod compat_worker;
+pub mod compute_commands;
 pub mod compute_local;
 pub mod control_plane;
 mod desktop_ui_prefs;
@@ -35,6 +36,7 @@ mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
 pub mod web_tools;
+pub mod workspace_commands;
 
 use tauri::{Emitter, Manager};
 
@@ -2788,6 +2790,35 @@ fn run_desktop_with_application_service(
             commands::agent_plan_reject,
             commands::agent_question_answer,
             commands::agent_run_cancel,
+            workspace_commands::workspace_v2_list,
+            workspace_commands::workspace_v2_get_detail,
+            workspace_commands::workspace_v2_create,
+            workspace_commands::workspace_v2_update,
+            workspace_commands::workspace_v2_archive,
+            workspace_commands::workspace_v2_delete,
+            workspace_commands::workspace_v2_select_active,
+            workspace_commands::workspace_v2_mounts_list,
+            workspace_commands::workspace_v2_mount_upsert,
+            workspace_commands::workspace_v2_mount_remove,
+            workspace_commands::workspace_v2_spatial_save,
+            workspace_commands::workspace_v2_spatial_update,
+            workspace_commands::workspace_v2_sync_manifest,
+            workspace_commands::workspace_v2_list_python_envs,
+            workspace_commands::workspace_v2_pick_directory,
+            workspace_commands::agent_run_steer,
+            workspace_commands::agent_run_steer_enqueue,
+            workspace_commands::agent_run_steer_list,
+            workspace_commands::agent_run_steer_withdraw,
+            workspace_commands::agent_run_steer_clear,
+            workspace_commands::agent_session_pinned_constraints_list,
+            workspace_commands::agent_session_pinned_constraints_upsert,
+            workspace_commands::agent_session_pinned_constraints_remove,
+            compute_commands::compute_read_run_manifest,
+            compute_commands::compute_read_lineage_entries,
+            compute_commands::compute_read_workspace_lineage,
+            compute_commands::compute_verify_lineage_chain,
+            compute_commands::compute_read_quicklook_data_url,
+            compute_commands::compute_export_repro_script,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,
