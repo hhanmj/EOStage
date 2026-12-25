@@ -64,9 +64,18 @@ test("Plugins & Skills toolbar consolidates import/export menu and removes dupli
     pluginsPanel.querySelector('[data-testid="import-plugin-bundle-btn"]') === null,
   );
 
-  // Menu is collapsed by default.
+  // Menu is collapsed by default and uses neutral focus-visible ring tokens.
   const trigger = view.getByTestId("skills-import-export-menu-btn");
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.ok(trigger.className.includes("outline-none"));
+  assert.ok(trigger.className.includes("focus-visible:ring-1"));
+  assert.ok(trigger.className.includes("focus-visible:ring-sp-text-secondary"));
+  const createBtn = view.getByTestId("create-skill-btn");
+  assert.ok(createBtn.className.includes("outline-none"));
+  assert.ok(createBtn.className.includes("focus-visible:ring-1"));
+  const syncBtn = view.getByTestId("sync-plugin-registry-btn");
+  assert.ok(syncBtn.className.includes("outline-none"));
+  assert.ok(syncBtn.className.includes("focus-visible:ring-1"));
   assert.ok(view.queryByTestId("skills-import-export-menu") === null);
 
   // Opening dropdown reveals import & export actions cleanly in one place.
@@ -104,6 +113,18 @@ test("4 plugin cards render in a 2x2 symmetric grid with Secondary outlined add 
 
   assert.equal(MARKETPLACE_PLUGIN_SUITES.length, 4);
   for (const suite of MARKETPLACE_PLUGIN_SUITES) {
+    const card = view.getByTestId(`browse-plugin-card-${suite.id}`);
+    const titleHeading = card.querySelector("h3");
+    assert.ok(titleHeading !== null);
+    const titleRow = titleHeading!.parentElement?.parentElement;
+    assert.ok(titleRow !== null);
+    assert.ok(titleRow!.className.includes("flex-nowrap"));
+    assert.ok(titleRow!.className.includes("items-start"));
+    const pkgIcon = titleRow!.querySelector("svg");
+    assert.ok(pkgIcon !== null);
+    assert.ok((pkgIcon!.getAttribute("class") || "").includes("shrink-0"));
+    assert.ok((pkgIcon!.getAttribute("class") || "").includes("mt-0.5"));
+
     const addBtn = view.getByTestId(`browse-install-plugin-btn-${suite.id}`);
     assert.ok(
       addBtn.className.includes("border-sp-line") &&
@@ -190,6 +211,8 @@ test("Skill detail modal widens references tree and preserves .md extension via 
       `Expected pinned tail to end with .md for ${relPath}, got "${tailSpan!.textContent}"`,
     );
     assert.ok(tailSpan!.className.includes("shrink-0"));
+    assert.ok(tailSpan!.className.includes("whitespace-nowrap"));
+    assert.ok(tailSpan!.parentElement?.className.includes("gap-0"));
   }
 
   // Also verify helper outputs directly for English and Chinese boundaries.

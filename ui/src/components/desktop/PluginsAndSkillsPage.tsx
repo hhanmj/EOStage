@@ -2917,7 +2917,7 @@ export function PluginsAndSkillsPage({
                     type="button"
                     onClick={handleOpenCreateSkill}
                     data-testid="create-skill-btn"
-                    className="inline-flex h-8 items-center gap-1 rounded-[7px] bg-[#18181b] px-3 text-xs font-medium text-white hover:bg-[#27272a] transition-colors cursor-pointer dark:bg-[#f4f4f5] dark:text-[#18181b]"
+                    className="inline-flex h-8 items-center gap-1 rounded-[7px] bg-[#18181b] px-3 text-xs font-medium text-white hover:bg-[#27272a] transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary focus-visible:ring-offset-1 focus-visible:ring-offset-sp-surface dark:bg-[#f4f4f5] dark:text-[#18181b]"
                   >
                     <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>{t("shell.pluginsPage.newSkillBtn")}</span>
@@ -2931,7 +2931,7 @@ export function PluginsAndSkillsPage({
                       aria-expanded={importExportMenuOpen}
                       data-testid="skills-import-export-menu-btn"
                       onClick={() => setImportExportMenuOpen((v) => !v)}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer whitespace-nowrap"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer whitespace-nowrap outline-none focus-visible:border-sp-text-secondary focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                     >
                       <span>{t("shell.pluginsPage.importExportMenuBtn")}</span>
                       <ChevronDown
@@ -2962,7 +2962,7 @@ export function PluginsAndSkillsPage({
                           setAddSkillByUrlOpen((v) => !v);
                           setImportPanelOpen(false);
                         }}
-                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap outline-none focus-visible:bg-sp-hover"
                       >
                         <Link2 className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
                         <span>{t("shell.pluginsPage.addByUrlBtn")}</span>
@@ -2976,7 +2976,7 @@ export function PluginsAndSkillsPage({
                           setImportPanelOpen((v) => !v);
                           setAddSkillByUrlOpen(false);
                         }}
-                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap outline-none focus-visible:bg-sp-hover"
                       >
                         <FileUp className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
                         <span>{t("shell.pluginsPage.importLocalBtn")}</span>
@@ -2990,7 +2990,7 @@ export function PluginsAndSkillsPage({
                           setImportExportMenuOpen(false);
                           void handleImportSkillFolder();
                         }}
-                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap disabled:opacity-50"
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap outline-none focus-visible:bg-sp-hover disabled:opacity-50"
                       >
                         <FolderOpen className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
                         <span>
@@ -3008,7 +3008,7 @@ export function PluginsAndSkillsPage({
                           setImportExportMenuOpen(false);
                           setPluginImportModalOpen((v) => !v);
                         }}
-                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap outline-none focus-visible:bg-sp-hover"
                       >
                         <Package className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
                         <span>{t("shell.pluginsPage.importZipBtn")}</span>
@@ -3027,7 +3027,7 @@ export function PluginsAndSkillsPage({
                           setImportExportMenuOpen(false);
                           handleExportSkills();
                         }}
-                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
+                        className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap outline-none focus-visible:bg-sp-hover"
                       >
                         <Download className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
                         <span>{t("shell.pluginsPage.exportCustomBtn")}</span>
@@ -3042,7 +3042,7 @@ export function PluginsAndSkillsPage({
                       disabled={registryLoading}
                       aria-busy={registryLoading}
                       data-testid="sync-plugin-registry-btn"
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap outline-none focus-visible:border-sp-text-secondary focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                     >
                       <RefreshCw className={cn("h-3.5 w-3.5 shrink-0", registrySpinClass)} strokeWidth={1.75} />
                       <span>{t("shell.pluginsPage.syncRemoteBtn")}</span>
@@ -3322,11 +3322,11 @@ export function PluginsAndSkillsPage({
                                   strokeWidth={1.75}
                                 />
                                 {tail ? (
-                                  <span className="inline-flex min-w-0 flex-1 items-baseline">
+                                  <span className="inline-flex min-w-0 flex-1 items-baseline gap-0">
                                     <span className="min-w-0 truncate">{head}</span>
                                     <span
                                       data-filename-tail="true"
-                                      className="shrink-0 whitespace-pre"
+                                      className="shrink-0 whitespace-nowrap"
                                     >
                                       {tail}
                                     </span>
@@ -3366,11 +3366,11 @@ export function PluginsAndSkillsPage({
                               strokeWidth={1.75}
                             />
                             {tail ? (
-                              <span className="inline-flex min-w-0 flex-1 items-baseline">
+                              <span className="inline-flex min-w-0 flex-1 items-baseline gap-0">
                                 <span className="min-w-0 truncate">{head}</span>
                                 <span
                                   data-filename-tail="true"
-                                  className="shrink-0 whitespace-pre"
+                                  className="shrink-0 whitespace-nowrap"
                                 >
                                   {tail}
                                 </span>
@@ -3798,23 +3798,25 @@ export function PluginsAndSkillsPage({
                     >
                       <div>
                         <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start gap-2 flex-nowrap">
                               <Package
-                                className="h-4 w-4 text-sp-text-secondary shrink-0"
+                                className="h-4 w-4 mt-0.5 text-sp-text-secondary shrink-0"
                                 strokeWidth={1.75}
                               />
-                              <h3 className="text-sm font-semibold text-sp-text leading-snug">
-                                {suite.name}
-                              </h3>
-                              {RETIRED_MARKETPLACE_PLUGIN_IDS.has(suite.id) && (
-                                <span
-                                  data-testid={`plugin-retired-badge-${suite.id}`}
-                                  className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text-muted whitespace-nowrap"
-                                >
-                                  {t("shell.pluginsPage.archivedPluginBadge")}
-                                </span>
-                              )}
+                              <div className="min-w-0 flex-1 flex flex-wrap items-center gap-2">
+                                <h3 className="text-sm font-semibold text-sp-text leading-snug break-words">
+                                  {suite.name}
+                                </h3>
+                                {RETIRED_MARKETPLACE_PLUGIN_IDS.has(suite.id) && (
+                                  <span
+                                    data-testid={`plugin-retired-badge-${suite.id}`}
+                                    className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text-muted whitespace-nowrap"
+                                  >
+                                    {t("shell.pluginsPage.archivedPluginBadge")}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </div>
 
