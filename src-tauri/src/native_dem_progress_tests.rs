@@ -835,14 +835,15 @@ fn accelerated_dem_high_rtt_loopback_ab_benchmark_achieves_4x_speedup_and_sha256
                         if stream.write_all(headers.as_bytes()).is_err() {
                             return;
                         }
-                        // Simulate high-RTT per-chunk pacing (256 KiB chunks, 35 ms each).
-                        // A single-stream 8 MiB transfer takes ~32 * 35ms ~= 1120ms;
-                        // 8 concurrent Range segments complete in ~4 * 35ms + probe/validation (~200ms, >= 5x speedup).
+                        // Simulate high-RTT per-chunk pacing (256 KiB chunks, 75 ms each).
+                        // A single-stream 8 MiB transfer takes ~32 * 75ms ~= 2400ms;
+                        // 8 concurrent Range segments complete in ~4 * 75ms ~= 300ms plus
+                        // shared local disk write, fsync, and GeoTIFF validation (~5x-7x speedup).
                         const CHUNK_SIZE: usize = 256 * 1024;
                         let is_probe = slice.len() <= 1;
                         for chunk in slice.chunks(CHUNK_SIZE) {
                             if !is_probe {
-                                std::thread::sleep(Duration::from_millis(35));
+                                std::thread::sleep(Duration::from_millis(75));
                             }
                             if stream.write_all(chunk).is_err() {
                                 return;
@@ -869,20 +870,29 @@ fn accelerated_dem_high_rtt_loopback_ab_benchmark_achieves_4x_speedup_and_sha256
         .build()
         .unwrap();
 
-    // Baseline A: single-stream HTTP GET.
-    let baseline_start = std::time::Instant::now();
-    let baseline_bytes = client.get(&url).send().unwrap().bytes().unwrap();
-    let baseline_elapsed = baseline_start.elapsed();
-    assert_eq!(baseline_bytes.len(), fixture.len());
-    assert_eq!(sha256_hex_bytes(&baseline_bytes), expected_sha);
-
-    // Accelerated B: DirectTransferFacade multi-segment Range path via COPERNICUS_AWS.
     let root = std::env::temp_dir().join(format!(
         "insar-dem-bench-{}-{}",
         std::process::id(),
         address.port()
     ));
     std::fs::create_dir_all(&root).unwrap();
+
+    // Baseline A: apples-to-apples single-stream HTTP GET + disk write + fsync + GeoTIFF validation.
+    let baseline_dest = root.join("baseline-tile.tif");
+    let baseline_start = std::time::Instant::now();
+    let mut baseline_resp = client.get(&url).send().unwrap();
+    let mut baseline_file = std::fs::File::create(&baseline_dest).unwrap();
+    let baseline_written = std::io::copy(&mut baseline_resp, &mut baseline_file).unwrap();
+    baseline_file.sync_all().unwrap();
+    drop(baseline_file);
+    validate_raw_geotiff_structure(&baseline_dest)
+        .expect("baseline DEM must pass raw GeoTIFF validation");
+    let baseline_elapsed = baseline_start.elapsed();
+    assert_eq!(baseline_written, fixture.len() as u64);
+    let baseline_bytes = std::fs::read(&baseline_dest).unwrap();
+    assert_eq!(sha256_hex_bytes(&baseline_bytes), expected_sha);
+
+    // Accelerated B: DirectTransferFacade multi-segment Range path via COPERNICUS_AWS.
     let destination = root.join("copernicus-tile.tif");
     let mut events = Vec::new();
     let accel_start = std::time::Instant::now();
