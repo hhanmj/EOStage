@@ -2069,7 +2069,14 @@ fn compute_sop01_stale_flags(
     } else {
         cur_geo_res
     };
-    let cur_esd_en = inputs.map(|i| i.esd_enabled).unwrap_or(true);
+    let cur_esd_en = match inputs {
+        Some(i) => i.esd_enabled,
+        None => bqc
+            .signature
+            .as_ref()
+            .map(|s| s.esd_enabled)
+            .unwrap_or(true),
+    };
     let has_multi_burst = match inputs {
         Some(_) => !cur_extra.is_empty() || cur_sw_groups.iter().any(|g| g.pairs.len() > 1),
         None => bqc.signature.as_ref().is_some_and(|sig| {
@@ -2730,6 +2737,13 @@ fn aggregate_stage_qc_reports(
                                     if !warnings.contains(w) {
                                         warnings.push(w.clone());
                                     }
+                                }
+                                if mqc.post_merge_rewrapped_rmse_rad.is_some_and(|v| v > 0.35)
+                                    && !warnings
+                                        .iter()
+                                        .any(|w| w == "SUBSWATH_POST_MERGE_RMSE_HIGH")
+                                {
+                                    warnings.push("SUBSWATH_POST_MERGE_RMSE_HIGH".to_owned());
                                 }
                             }
                             duration_ms = bqc.report.elapsed_ms_by_stage.get("geocode").copied();
@@ -8309,6 +8323,142 @@ mod tests {
             .unwrap();
         assert!(!coreg_ov.stale_due_to_override);
         assert!(!geo_ov.stale_due_to_override);
+
+        // [Codex R3-6] inputs == None with multi-burst sig.esd_enabled == false must inspect fresh.
+        let p3_root = base.join("proj_none_esd_false");
+        fs::create_dir_all(&p3_root).unwrap();
+        let created3 = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "ms-none-esd-false".to_owned(),
+                root_dir: p3_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let pair_dir3 = p3_root.join("03_Ifg_Stacks/20250105_20250117_VV_IW1_IW2_sw2_cafebabe");
+        fs::create_dir_all(&pair_dir3).unwrap();
+        let mut sig_esd_false = sig.clone();
+        sig_esd_false.esd_enabled = false;
+        fs::write(
+            pair_dir3.join(".eostage_l2_run_signature.json"),
+            serde_json::to_vec(&sig_esd_false).unwrap(),
+        )
+        .unwrap();
+        // Dual RMSE separation: slant-range 1e-14 rad + post_merge 0.0879 rad -> both PASS!
+        let mut qc_dual = qc.clone();
+        qc_dual["unwrap_qc"] = serde_json::json!({
+            "unwrapper": "mcf",
+            "unwrap_method": "mcf",
+            "unwrapped_valid_ratio": 0.9,
+            "residue_count": 4,
+            "residue_density": 0.001,
+            "connected_components": 1,
+            "main_component_ratio": 1.0,
+            "re_wrapped_rmse_rad": 1e-14,
+            "reference_pixel": [10, 10],
+            "reference_latlon": [28.5, 87.5],
+            "los_min_mm": -10.0,
+            "los_max_mm": 10.0,
+            "los_mean_mm": 0.0,
+            "los_p98_abs_mm": 8.0
+        });
+        qc_dual["subswath_merge_qc"] = serde_json::json!({
+            "anchor_subswath": "IW2",
+            "subswaths": ["IW1", "IW2"],
+            "total_burst_count": 3,
+            "blend_mode": { "kind": "cosine_feather", "half_width_px": 6 },
+            "allow_subcycle_bias": false,
+            "seams": [{
+                "anchor_subswath": "IW2",
+                "target_subswath": "IW1",
+                "overlap_pixels_total": 1000,
+                "overlap_pixels_high_coh": 800,
+                "median_diff_rad": 0.0,
+                "applied_integer_cycles": 0,
+                "applied_shift_rad": 0.0,
+                "post_align_residual_rad": 0.02,
+                "post_align_mad_rad": 0.03,
+                "used_subcycle_bias": false,
+                "aligned_ok": true,
+                "warnings": []
+            }],
+            "merged_valid_pixel_ratio": 0.9,
+            "post_merge_rewrapped_rmse_rad": 0.0879,
+            "warnings": []
+        });
+        fs::write(
+            pair_dir3.join("burst_ifg_qc.json"),
+            serde_json::to_vec(&qc_dual).unwrap(),
+        )
+        .unwrap();
+        let insp3 = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created3.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let coreg3 = insp3
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_coreg_ifg")
+            .unwrap();
+        let unw3 = insp3
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_unwrap")
+            .unwrap();
+        let geo3 = insp3
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l3_dinsar_geocode_qc")
+            .unwrap();
+        assert!(!coreg3.stale_due_to_override);
+        assert!(!geo3.stale_due_to_override);
+        assert_eq!(unw3.status, StageQcStatus::Pass);
+        assert_eq!(geo3.status, StageQcStatus::Pass);
+
+        // Post-merge RMSE > 0.35 rad warns on l3_dinsar_geocode_qc without failing l2_local_unwrap.
+        qc_dual["subswath_merge_qc"]["post_merge_rewrapped_rmse_rad"] = serde_json::json!(0.45);
+        fs::write(
+            pair_dir3.join("burst_ifg_qc.json"),
+            serde_json::to_vec(&qc_dual).unwrap(),
+        )
+        .unwrap();
+        let insp3_hi = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created3.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let unw3_hi = insp3_hi
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_unwrap")
+            .unwrap();
+        let geo3_hi = insp3_hi
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l3_dinsar_geocode_qc")
+            .unwrap();
+        assert_eq!(unw3_hi.status, StageQcStatus::Pass);
+        assert_eq!(geo3_hi.status, StageQcStatus::Warn);
+        assert!(geo3_hi
+            .warnings
+            .contains(&"SUBSWATH_POST_MERGE_RMSE_HIGH".to_owned()));
 
         let _ = fs::remove_dir_all(&base);
     }

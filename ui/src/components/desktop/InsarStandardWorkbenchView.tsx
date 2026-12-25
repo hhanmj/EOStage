@@ -584,6 +584,7 @@ export function InsarStandardWorkbenchView({
     };
   }, [canCallProjectApi]);
 
+  const burstSaveReqIdRef = useRef(0);
   const handleUpdateLocalBurstInputs = useCallback(
     async (inputs: LocalBurstPairInputs): Promise<boolean> => {
       if (!canCallProjectApi || !inspection) return false;
@@ -605,12 +606,16 @@ export function InsarStandardWorkbenchView({
         return false;
       }
       const targetProjectId = inspection.manifest.project_id;
+      const reqId = ++burstSaveReqIdRef.current;
       try {
         const next = await updateInsarProjectRecipe({
           project_id: targetProjectId,
           local_burst_inputs: inputs,
         });
-        if (activeProjectIdRef.current === targetProjectId) {
+        if (
+          activeProjectIdRef.current === targetProjectId &&
+          burstSaveReqIdRef.current === reqId
+        ) {
           applyInspection(next);
         }
         return true;

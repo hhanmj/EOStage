@@ -974,11 +974,11 @@ fn validate_subswaths(
             ));
         }
     }
-    if !allow_multi && list.len() >= 2 {
+    if !allow_multi && !list.is_empty() {
         return Err(err_response(
             tool_id,
             "TOOL_ARGS_INVALID",
-            "multi-subswath (IW1/IW2/IW3) merging is enabled on D-InSAR tools only; SBAS multi-subswath execution is not yet enabled",
+            "subswaths is not supported on SBAS tools yet; omit subswaths (multi-subswath merging is enabled on D-InSAR tools only)",
         ));
     }
     Ok(())
@@ -1728,7 +1728,7 @@ fn exec_preflight_dinsar(input: &Value) -> Value {
             Err(e) => err_response(tool_id, "INSAR_L2_PREFLIGHT_FAILED", e),
         };
     }
-    if args.subswaths.as_deref().is_some_and(|s| s.len() >= 2) {
+    if args.subswaths.as_deref().is_some_and(|s| !s.is_empty()) {
         return err_response(
             tool_id,
             "TOOL_ARGS_INVALID",
@@ -2294,9 +2294,36 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
                         err.context.unwrap_or(err.message_key),
                     );
                 }
-                if let Some(mut cur_lbi) = existing_manifest.and_then(|m| m.local_burst_inputs) {
-                    cur_lbi.subswath_groups = ms_groups_sig;
-                    cur_lbi.esd_enabled = ms_esd_enabled;
+                // [Codex R3-3] Re-read current on-disk manifest instead of writing a stale
+                // pre-run snapshot, and sync the actual executed fields matching the signature.
+                let latest_manifest = inspect_project_readonly(
+                    &runtime.project_state,
+                    &runtime.ifg_state,
+                    data_dir,
+                    &InsarProjectInspectRequest {
+                        project_id: Some(project_id.clone()),
+                        root_dir: None,
+                    },
+                )
+                .ok()
+                .map(|i| i.manifest);
+                if latest_manifest
+                    .as_ref()
+                    .and_then(|m| m.local_burst_inputs.as_ref())
+                    .is_some()
+                {
+                    let synced_lbi = LocalBurstPairInputs {
+                        master_tiff: Some(sig.master_tiff.clone()),
+                        master_xml: Some(sig.master_xml.clone()),
+                        secondary_tiff: Some(sig.secondary_tiff.clone()),
+                        secondary_xml: Some(sig.secondary_xml.clone()),
+                        dem_path: sig.dem_path.clone(),
+                        master_eof: sig.master_eof.clone(),
+                        secondary_eof: sig.secondary_eof.clone(),
+                        extra_burst_pairs: Vec::new(),
+                        subswath_groups: ms_groups_sig,
+                        esd_enabled: ms_esd_enabled,
+                    };
                     if let Err(err) = update_project_recipe(
                         &runtime.project_state,
                         &runtime.ifg_state,
@@ -2309,7 +2336,7 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
                             param_overrides: None,
                             linked_manifest_id: None,
                             linked_mintpy_workspace_dir: None,
-                            local_burst_inputs: Some(Some(cur_lbi)),
+                            local_burst_inputs: Some(Some(synced_lbi)),
                             local_sbas_inputs: None,
                             aoi_summary: None,
                         },
@@ -2353,6 +2380,15 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
         }
     };
     let single_geo_res = override_geo_res.unwrap_or(DEFAULT_GEOCODE_RESOLUTION_DEG);
+    // [Codex R3-1] Compute planned RSLC path with create=false so BurstIfgRequest::validate()
+    // accepts write_rslc=true during read-only preflight without creating directories yet.
+    let planned_rslc_dir =
+        match resolve_contained_output_dir(&canon_root, "02_RSLC_Pool", &rslc_slug, false) {
+            Ok(p) => p,
+            Err(err) => {
+                return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+            }
+        };
     let mut req = BurstIfgRequest::new(
         master_tiff,
         master_xml,
@@ -2369,6 +2405,7 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
     req.multilook_range = args.multilook_range.unwrap_or(10);
     req.multilook_azimuth = args.multilook_azimuth.unwrap_or(2);
     req.write_rslc = true;
+    req.rslc_output_dir = Some(planned_rslc_dir);
     req.include_preview_legend = false;
     req.unwrap = unwrap_cfg;
     req.geocode.resolution_deg = single_geo_res;
@@ -4283,6 +4320,53 @@ mod tests {
         );
         assert!(!proj_root.join("02_RSLC_Pool").exists());
         assert!(!proj_root.join("03_Ifg_Stacks").exists());
+
+        // [Codex R3-7] Bare singleton ["IW3"] rejected in both D-InSAR preflight and SBAS.
+        let pf_one = exec_preflight_dinsar(&json!({
+            "master_tiff": dummy.to_string_lossy(),
+            "master_xml": dummy_x.to_string_lossy(),
+            "secondary_tiff": dummy.to_string_lossy(),
+            "secondary_xml": dummy_x.to_string_lossy(),
+            "subswaths": ["IW3"]
+        }));
+        assert_eq!(pf_one["ok"], false);
+        assert_eq!(pf_one["code"], "TOOL_ARGS_INVALID");
+        assert!(pf_one["error"]
+            .as_str()
+            .unwrap()
+            .contains("subswath_groups"));
+
+        let sbas_one = validate_input(
+            "insar_preflight_local_sbas",
+            &json!({
+                "epochs": [],
+                "subswaths": ["IW3"]
+            }),
+        )
+        .expect("bare singleton subswaths must fail on SBAS preflight");
+        assert_eq!(sbas_one["code"], "TOOL_ARGS_INVALID");
+
+        // [Codex R3-1] Planned rslc_output_dir with create=false satisfies preflight_burst_pair's
+        // write_rslc=true check without creating 02_RSLC_Pool on disk.
+        let canon_proj = fs::canonicalize(&proj_root).unwrap();
+        let planned_rslc =
+            resolve_contained_output_dir(&canon_proj, "02_RSLC_Pool", "20250105_IW2_rslc", false)
+                .unwrap();
+        let mut r3_1_req = BurstIfgRequest::new(
+            dummy.clone(),
+            dummy_x.clone(),
+            dummy.clone(),
+            dummy_x.clone(),
+            canon_proj.join("03_Ifg_Stacks/20250105_20250117_IW2"),
+        );
+        r3_1_req.write_rslc = true;
+        r3_1_req.rslc_output_dir = Some(planned_rslc);
+        let r3_1_err = preflight_burst_pair(&r3_1_req).unwrap_err().to_string();
+        assert!(
+            !r3_1_err.contains("rslc_output_dir"),
+            "unexpected rslc_output_dir error: {r3_1_err}"
+        );
+        assert!(!proj_root.join("02_RSLC_Pool").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

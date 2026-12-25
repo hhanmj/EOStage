@@ -3931,7 +3931,7 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
   await waitFor(() => {
     assert.equal(
       view.getByTestId("insar-subswath-summary-badge").textContent,
-      "IW1(1) · IW2(1) · IW3(1)",
+      "IW1\u00d71 \u00b7 IW2\u00d71 \u00b7 IW3\u00d71",
     );
   });
 
@@ -3999,6 +3999,7 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
         status: "warn",
         stale_due_to_override: false,
         metrics: {
+          geocode_crs_epsg: 4326,
           subswath_merge_qc: {
             anchor_subswath: "IW2",
             subswaths: ["IW1", "IW2", "IW3"],
@@ -4033,6 +4034,9 @@ test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3
     assert.match(view.container.textContent ?? "", /IW1\+IW2\+IW3/);
     assert.match(view.container.textContent ?? "", /0\.420 rad/);
     assert.match(view.container.textContent ?? "", /48,117 px/);
+    assert.equal(view.getByTestId("insar-qc-metric-geocode_crs_epsg").textContent?.includes("4326"), true);
+    assert.equal(view.container.textContent?.includes("4,326"), false);
+    assert.equal(view.queryByTestId("insar-qc-metric-subswath_merge_qc"), null);
     assert.match(view.container.textContent ?? "", /High subswath seam residual/);
     assert.match(view.container.textContent ?? "", /Insufficient high-coherence overlap pixels/);
     assert.doesNotMatch(view.container.textContent ?? "", /SUBSWATH_SEAM_RESIDUAL_HIGH/);
@@ -4092,12 +4096,18 @@ test("Round-2: deferred nested picker isolation, failed save keeps dirty draft, 
   const { InsarAssetExplorer } = await import("./InsarAssetExplorer");
 
   let resolvePick!: (val: string | null) => void;
+  let pickCalled = false;
   const pickPromise = new Promise<string | null>((resolve) => {
     resolvePick = resolve;
   });
-  const prevTauri = (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
-  (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = {
-    invoke: async (cmd: string) => (cmd === "plugin:dialog|open" ? pickPromise : null),
+  const win = window as unknown as Record<string, unknown>;
+  const prevTauri = win.__TAURI_INTERNALS__;
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => {
+      if (cmd !== "plugin:dialog|open") return null;
+      pickCalled = true;
+      return pickPromise;
+    },
   };
   registerTestDesktopShellBridge({ kind: "tauri" } as Parameters<
     typeof registerTestDesktopShellBridge
@@ -4163,6 +4173,9 @@ test("Round-2: deferred nested picker isolation, failed save keeps dirty draft, 
 
     // [Codex R2-4] Open nested file picker on project A, switch to project B mid-flight, then resolve.
     fireEvent.click(view.getByTestId("insar-subswath-IW1-pair-0-browse-master_tiff"));
+    await waitFor(() => {
+      assert.equal(pickCalled, true);
+    });
     view.rerender(
       React.createElement(InsarNodeInspector, {
         projectId: "proj_B",
@@ -4335,9 +4348,177 @@ test("Round-2: deferred nested picker isolation, failed save keeps dirty draft, 
   } finally {
     clearTestDesktopShellBridge();
     if (prevTauri === undefined) {
-      delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+      delete win.__TAURI_INTERNALS__;
     } else {
-      (globalThis as Record<string, unknown>).__TAURI_INTERNALS__ = prevTauri;
+      win.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("Round-3: edit B during save A stays dirty, extra_burst_pairs survive browse, and deleting row cancels open picker", async () => {
+  setCurrentLocale("en");
+  const { registerTestDesktopShellBridge, clearTestDesktopShellBridge } = await import(
+    "@/lib/desktopShellBridge"
+  );
+  const resolvers: Array<(v: string | null) => void> = [];
+  const win = window as unknown as Record<string, unknown>;
+  const prevTauri = win.__TAURI_INTERNALS__;
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => {
+      if (cmd !== "plugin:dialog|open") return null;
+      return new Promise<string | null>((resolve) => {
+        resolvers.push(resolve);
+      });
+    },
+  };
+  registerTestDesktopShellBridge({ kind: "tauri" } as Parameters<
+    typeof registerTestDesktopShellBridge
+  >[0]);
+
+  try {
+    const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+    const rslcNode = sop01.nodes.find((n) => n.node_id === "l1_rslc_select")!;
+    let resolveSaveA!: (ok: boolean) => void;
+    const baseInputs = {
+      master_tiff: "/tmp/init_m.tiff",
+      master_xml: "/tmp/init_m.xml",
+      secondary_tiff: "/tmp/init_s.tiff",
+      secondary_xml: "/tmp/init_s.xml",
+      extra_burst_pairs: [
+        {
+          master_tiff: "/tmp/ext_m.tiff",
+          master_xml: "/tmp/ext_m.xml",
+          secondary_tiff: "/tmp/ext_s.tiff",
+          secondary_xml: "/tmp/ext_s.xml",
+        },
+      ],
+      subswath_groups: [
+        {
+          subswath: "IW1",
+          pairs: [
+            {
+              master_tiff: "/tmp/iw1_0_m.tiff",
+              master_xml: "/tmp/iw1_0_m.xml",
+              secondary_tiff: "/tmp/iw1_0_s.tiff",
+              secondary_xml: "/tmp/iw1_0_s.xml",
+            },
+            {
+              master_tiff: "/tmp/iw1_1_m.tiff",
+              master_xml: "/tmp/iw1_1_m.xml",
+              secondary_tiff: "/tmp/iw1_1_s.tiff",
+              secondary_xml: "/tmp/iw1_1_s.xml",
+            },
+          ],
+        },
+        {
+          subswath: "IW2",
+          pairs: [
+            {
+              master_tiff: "/tmp/iw2_0_m.tiff",
+              master_xml: "/tmp/iw2_0_m.xml",
+              secondary_tiff: "/tmp/iw2_0_s.tiff",
+              secondary_xml: "/tmp/iw2_0_s.xml",
+            },
+          ],
+        },
+      ],
+      esd_enabled: true,
+    };
+
+    const view = render(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r3",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () =>
+          new Promise<boolean>((resolve) => {
+            resolveSaveA = resolve;
+          }),
+        localBurstInputs: baseInputs,
+      }),
+    );
+
+    // [R3-2] Start save A, make edit B while A is in flight, resolve A -> edit B stays dirty.
+    fireEvent.change(view.getByTestId("insar-burst-input-master_tiff"), {
+      target: { value: "/tmp/save_a.tiff" },
+    });
+    fireEvent.click(view.getByTestId("insar-burst-save-inputs-btn"));
+    fireEvent.change(view.getByTestId("insar-burst-input-master_tiff"), {
+      target: { value: "/tmp/edit_b_newer.tiff" },
+    });
+    resolveSaveA(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r3",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => true,
+        localBurstInputs: { ...baseInputs, master_tiff: "/tmp/save_a.tiff" },
+      }),
+    );
+    assert.equal(
+      (view.getByTestId("insar-burst-input-master_tiff") as HTMLInputElement).value,
+      "/tmp/edit_b_newer.tiff",
+      "edit B made during save A must stay dirty after save A resolves",
+    );
+
+    // [R3-4] Edit extra_burst_pairs, then browse primary master_tiff -> extra_burst_pairs kept.
+    fireEvent.change(view.getByTestId("insar-burst-extra-0-master_tiff"), {
+      target: { value: "/tmp/ext_updated.tiff" },
+    });
+    fireEvent.click(view.getByTestId("insar-burst-browse-master_tiff"));
+    await waitFor(() => {
+      assert.equal(resolvers.length, 1);
+    });
+    resolvers[0]("/tmp/browsed_primary.tiff");
+    await waitFor(() => {
+      assert.equal(
+        (view.getByTestId("insar-burst-input-master_tiff") as HTMLInputElement).value,
+        "/tmp/browsed_primary.tiff",
+      );
+    });
+    assert.equal(
+      (view.getByTestId("insar-burst-extra-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/ext_updated.tiff",
+      "browsing primary file must not drop edited extra_burst_pairs",
+    );
+
+    // [R3-5] Open picker on IW1 pair 0, delete pair 0 mid-flight, resolve picker -> discarded.
+    fireEvent.click(view.getByTestId("insar-subswath-IW1-pair-0-browse-master_tiff"));
+    await waitFor(() => {
+      assert.equal(resolvers.length, 2);
+    });
+    fireEvent.click(view.getByTestId("insar-subswath-IW1-remove-pair-0"));
+    resolvers[1]("/tmp/STALE_DELETED_ROW.tiff");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+      (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/iw1_1_m.tiff",
+      "deleting pair row while picker is open must discard stale picker result",
+    );
+  } finally {
+    clearTestDesktopShellBridge();
+    if (prevTauri === undefined) {
+      delete win.__TAURI_INTERNALS__;
+    } else {
+      win.__TAURI_INTERNALS__ = prevTauri;
     }
   }
 });

@@ -601,19 +601,21 @@ pub(crate) fn derive_multi_subswath_slug(
         .iter()
         .map(|g| g.subswath.trim().to_ascii_uppercase())
         .collect();
+    let feed_lp = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
     let mut hasher = Sha256::new();
-    hasher.update(polarization.trim().to_ascii_uppercase().as_bytes());
-    hasher.update(b"\0");
+    feed_lp(&mut hasher, &polarization.trim().to_ascii_uppercase());
+    hasher.update((sorted.len() as u64).to_le_bytes());
     for grp in &sorted {
-        hasher.update(grp.subswath.trim().to_ascii_uppercase().as_bytes());
-        hasher.update(b"\0");
-        let mut pair_keys: Vec<String> = grp
+        feed_lp(&mut hasher, &grp.subswath.trim().to_ascii_uppercase());
+        let mut pair_tuples: Vec<(String, String, String, String)> = grp
             .pairs
             .iter()
             .map(|p| {
                 let norm = |s: &str| s.trim().replace('\\', "/");
-                format!(
-                    "{}|{}|{}|{}",
+                (
                     norm(&p.master_tiff),
                     norm(&p.master_xml),
                     norm(&p.secondary_tiff),
@@ -621,10 +623,13 @@ pub(crate) fn derive_multi_subswath_slug(
                 )
             })
             .collect();
-        pair_keys.sort();
-        for k in pair_keys {
-            hasher.update(k.as_bytes());
-            hasher.update(b"\n");
+        pair_tuples.sort();
+        hasher.update((pair_tuples.len() as u64).to_le_bytes());
+        for (mt, mx, st, sx) in pair_tuples {
+            feed_lp(&mut hasher, &mt);
+            feed_lp(&mut hasher, &mx);
+            feed_lp(&mut hasher, &st);
+            feed_lp(&mut hasher, &sx);
         }
     }
     let digest = hasher.finalize();
@@ -1977,6 +1982,42 @@ mod tests {
         assert_eq!(
             derive_multi_subswath_slug(&dir_a, "20250105", "20250117", "VV"),
             derive_multi_subswath_slug(&dir_a_bs, "20250105", "20250117", "VV"),
+        );
+
+        // [Codex R3-8] Legal POSIX paths containing `|` must not collide under length-prefixed hash.
+        let pipe_a = vec![
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "/a.tif|/b.tif".to_owned(),
+                    master_xml: "/c.xml".to_owned(),
+                    secondary_tiff: "/s.tif".to_owned(),
+                    secondary_xml: "/s.xml".to_owned(),
+                }],
+            },
+            SubswathBurstGroup {
+                subswath: "IW2".to_owned(),
+                pairs: vec![one.clone()],
+            },
+        ];
+        let pipe_b = vec![
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![BurstPairInputPaths {
+                    master_tiff: "/a.tif".to_owned(),
+                    master_xml: "/b.tif|/c.xml".to_owned(),
+                    secondary_tiff: "/s.tif".to_owned(),
+                    secondary_xml: "/s.xml".to_owned(),
+                }],
+            },
+            SubswathBurstGroup {
+                subswath: "IW2".to_owned(),
+                pairs: vec![one],
+            },
+        ];
+        assert_ne!(
+            derive_multi_subswath_slug(&pipe_a, "20250105", "20250117", "VV"),
+            derive_multi_subswath_slug(&pipe_b, "20250105", "20250117", "VV"),
         );
     }
 }

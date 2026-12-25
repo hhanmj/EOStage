@@ -183,6 +183,8 @@ pub struct SubswathMergeQcReport {
     pub allow_subcycle_bias: bool,
     pub seams: Vec<SubswathSeamQc>,
     pub merged_valid_pixel_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_merge_rewrapped_rmse_rad: Option<f64>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -1123,6 +1125,7 @@ pub fn merge_geocoded_subswath_inputs(
         allow_subcycle_bias: cfg.allow_subcycle_bias,
         seams,
         merged_valid_pixel_ratio: valid_pixel_ratio,
+        post_merge_rewrapped_rmse_rad: None,
         warnings: all_warnings,
     };
 
@@ -1702,7 +1705,8 @@ pub fn run_multi_subswath_dinsar(
     } else {
         0.0
     };
-    let re_wrapped_rmse_rad = pre_geocode_weighted_rmse.max(post_merge_primary_rmse);
+    let re_wrapped_rmse_rad = pre_geocode_weighted_rmse;
+    merge_qc.post_merge_rewrapped_rmse_rad = Some(post_merge_primary_rmse);
 
     // Stage outputs atomically.
     emit(
