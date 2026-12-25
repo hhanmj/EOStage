@@ -750,20 +750,47 @@ export async function pickLocalBurstFilePath(
   }
 }
 
+function isTauriEventHost(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function safeTauriListen<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  if (!isTauriEventHost()) {
+    return () => undefined;
+  }
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<T>(eventName, (evt) => {
+      if (evt.payload) handler(evt.payload);
+    });
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        const res = unlisten() as unknown as Promise<void> | undefined;
+        if (res && typeof res.catch === "function") {
+          res.catch(() => undefined);
+        }
+      } catch {
+        // Ignore teardown races when host window unloads or listener registry was cleared.
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
 export async function subscribeLocalBurstProgress(
   handler: (event: LocalBurstProgressEvent) => void,
 ): Promise<() => void> {
   if (projectTestAdapter?.subscribeLocalBurstProgress) {
     return await projectTestAdapter.subscribeLocalBurstProgress(handler);
   }
-  try {
-    const { listen } = await import("@tauri-apps/api/event");
-    return await listen<LocalBurstProgressEvent>("insar:l2-burst-progress", (evt) => {
-      if (evt.payload) handler(evt.payload);
-    });
-  } catch {
-    return () => undefined;
-  }
+  return safeTauriListen<LocalBurstProgressEvent>("insar:l2-burst-progress", handler);
 }
 
 export async function insarPreflightLocalSbasStack(
@@ -800,14 +827,7 @@ export async function subscribeLocalSbasProgress(
   if (projectTestAdapter?.subscribeLocalSbasProgress) {
     return await projectTestAdapter.subscribeLocalSbasProgress(handler);
   }
-  try {
-    const { listen } = await import("@tauri-apps/api/event");
-    return await listen<LocalSbasProgressEvent>("insar:l2-sbas-progress", (evt) => {
-      if (evt.payload) handler(evt.payload);
-    });
-  } catch {
-    return () => undefined;
-  }
+  return safeTauriListen<LocalSbasProgressEvent>("insar:l2-sbas-progress", handler);
 }
 
 export async function subscribeInsarProjectUpdated(
@@ -816,14 +836,7 @@ export async function subscribeInsarProjectUpdated(
   if (projectTestAdapter?.subscribeInsarProjectUpdated) {
     return await projectTestAdapter.subscribeInsarProjectUpdated(handler);
   }
-  try {
-    const { listen } = await import("@tauri-apps/api/event");
-    return await listen<InsarProjectUpdatedEvent>("insar:project-updated", (evt) => {
-      if (evt.payload) handler(evt.payload);
-    });
-  } catch {
-    return () => undefined;
-  }
+  return safeTauriListen<InsarProjectUpdatedEvent>("insar:project-updated", handler);
 }
 
 export async function subscribeInsarMapOverlayReady(
@@ -832,12 +845,5 @@ export async function subscribeInsarMapOverlayReady(
   if (projectTestAdapter?.subscribeInsarMapOverlayReady) {
     return await projectTestAdapter.subscribeInsarMapOverlayReady(handler);
   }
-  try {
-    const { listen } = await import("@tauri-apps/api/event");
-    return await listen<InsarMapOverlayReadyEvent>("insar:map-overlay-ready", (evt) => {
-      if (evt.payload) handler(evt.payload);
-    });
-  } catch {
-    return () => undefined;
-  }
+  return safeTauriListen<InsarMapOverlayReadyEvent>("insar:map-overlay-ready", handler);
 }

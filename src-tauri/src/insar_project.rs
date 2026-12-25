@@ -3093,13 +3093,18 @@ fn find_linked_stack(
     data_dir: &Path,
     ifg_state: &IfgManifestRuntimeState,
     linked_manifest_id: Option<&str>,
+    allow_backfill: bool,
 ) -> Option<IfgStackSummary> {
     let target_id = opt_trimmed(linked_manifest_id)?;
-    let list = ifg_state.list_manifests(data_dir).ok()?;
+    let list = if allow_backfill {
+        ifg_state.list_manifests(data_dir).ok()?
+    } else {
+        ifg_state.list_manifests_readonly(data_dir).ok()?
+    };
     list.stacks.into_iter().find(|s| s.stack_id == target_id)
 }
 
-fn is_disallowed_root_or_system_dir(canon: &Path) -> bool {
+pub(crate) fn is_disallowed_root_or_system_dir(canon: &Path) -> bool {
     if canon.parent().is_none() {
         return true;
     }
@@ -3165,6 +3170,7 @@ fn build_inspection(
     data_dir: &Path,
     ifg_state: &IfgManifestRuntimeState,
     mut manifest: InsarProjectManifest,
+    allow_backfill: bool,
 ) -> InsarProjectInspection {
     let available_recipes = builtin_sop_recipes();
     let recipe = available_recipes
@@ -3176,8 +3182,12 @@ fn build_inspection(
     for (k, v) in &manifest.param_overrides {
         effective_params.insert(k.clone(), v.clone());
     }
-    let linked_stack =
-        find_linked_stack(data_dir, ifg_state, manifest.linked_manifest_id.as_deref());
+    let linked_stack = find_linked_stack(
+        data_dir,
+        ifg_state,
+        manifest.linked_manifest_id.as_deref(),
+        allow_backfill,
+    );
     let assets = scan_project_assets(&manifest, linked_stack.as_ref());
     let qc_reports =
         aggregate_stage_qc_reports(&manifest, &recipe, &effective_params, linked_stack.as_ref());
@@ -3409,7 +3419,30 @@ pub fn inspect_project(
         )?;
         load_manifest_from_root(&root)?
     };
-    Ok(build_inspection(data_dir, ifg_state, manifest))
+    Ok(build_inspection(data_dir, ifg_state, manifest, true))
+}
+
+/// Strictly zero-write inspection variant for read-only agent tools: never
+/// triggers legacy HyP3 manifest backfill writes on disk.
+pub fn inspect_project_readonly(
+    state: &InsarProjectRuntimeState,
+    ifg_state: &IfgManifestRuntimeState,
+    data_dir: &Path,
+    req: &InsarProjectInspectRequest,
+) -> Result<InsarProjectInspection, ShellError> {
+    let manifest = {
+        let _guard = state
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = resolve_target_root_unlocked(
+            data_dir,
+            req.project_id.as_deref(),
+            req.root_dir.as_deref(),
+        )?;
+        load_manifest_from_root(&root)?
+    };
+    Ok(build_inspection(data_dir, ifg_state, manifest, false))
 }
 
 pub fn update_project_recipe(
@@ -3634,7 +3667,7 @@ pub fn update_project_recipe(
         save_index_unlocked(data_dir, &index)?;
         manifest
     };
-    Ok(build_inspection(data_dir, ifg_state, manifest))
+    Ok(build_inspection(data_dir, ifg_state, manifest, true))
 }
 
 /// Counts real interferogram pairs inside `input_root` (or `input_root/clipped`

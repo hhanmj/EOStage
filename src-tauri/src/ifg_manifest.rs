@@ -260,6 +260,23 @@ impl IfgManifestRuntimeState {
 
     pub fn list_manifests(&self, data_dir: &Path) -> Result<IfgManifestListResponse, ShellError> {
         let reconciled = self.reconcile_from_hyp3_store(data_dir).unwrap_or(0);
+        self.list_manifests_inner(data_dir, reconciled)
+    }
+
+    /// Strict zero-write variant used by read-only inspection/agent tools: never
+    /// triggers legacy HyP3 backfill writes to disk.
+    pub fn list_manifests_readonly(
+        &self,
+        data_dir: &Path,
+    ) -> Result<IfgManifestListResponse, ShellError> {
+        self.list_manifests_inner(data_dir, 0)
+    }
+
+    fn list_manifests_inner(
+        &self,
+        data_dir: &Path,
+        reconciled: usize,
+    ) -> Result<IfgManifestListResponse, ShellError> {
         let mut store = {
             let _guard = self
                 .io_lock

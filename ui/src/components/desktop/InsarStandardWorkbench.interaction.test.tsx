@@ -3456,8 +3456,159 @@ test("Phase 3B: insar:project-updated scopes refresh by project_id, insar:map-ov
     assert.equal(pushCalls, 1);
   });
 
+  // local_burst_dinsar MUST NEVER fall back to MintPy onRequestPushToMap!
+  overlayHandler!({ project_id: "proj_p3b_live", source_kind: "local_burst_dinsar", layer_kind: "coherence" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(pushCalls, 1);
+
   // Unmount MUST clean up both event listeners.
   view.unmount();
   assert.equal(updatedCleaned, true);
   assert.equal(overlayCleaned, true);
+});
+
+test("Phase 3B: local_burst_dinsar overlay-ready fetches fresh inspection, honors layer_kind, and mounts live inspector triggers", async () => {
+  const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  const fakePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  let freshReady = false;
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_p3b_dinsar_layer",
+    name: "Dingri Local",
+    root_dir: "/tmp/proj_p3b_dinsar_layer",
+    created_at: "2026-12-25T00:00:00Z",
+    updated_at: "2026-12-25T00:00:00Z",
+    active_recipe_id: "sop_01_local_dinsar",
+    active_l2_engine: "rust_local",
+    linked_manifest_id: null,
+    linked_mintpy_workspace_dir: null,
+    local_burst_inputs: null,
+    param_overrides: {},
+    runs: [],
+  };
+  const makeInspection = (): InsarProjectInspection => ({
+    manifest,
+    recipe: sop01,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: manifest.root_dir,
+      scanned_at: "2026-12-25T00:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop01.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: n.node_id === "l2_local_coreg_ifg" && freshReady ? "pass" : "pending",
+      stale_due_to_override: false,
+      metrics:
+        n.node_id === "l2_local_coreg_ifg" && freshReady
+          ? {
+              map_overlay_coh_3857_data_url: fakePng,
+              geocoded_wgs84_bbox: [87.0, 28.0, 87.5, 28.5],
+            }
+          : {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {},
+    overall_qc_status: freshReady ? "pass" : "pending",
+  });
+
+  let overlayHandler: ((evt: InsarMapOverlayReadyEvent) => void) | null = null;
+  let mintpyPushCalls = 0;
+  let localPushedTitle: string | null = null;
+  let qcTriggerCalls = 0;
+  let l2TriggerCalls = 0;
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: manifest.project_id,
+        name: manifest.name,
+        root_dir: manifest.root_dir,
+        active_recipe_id: manifest.active_recipe_id,
+        active_l2_engine: manifest.active_l2_engine,
+        updated_at: manifest.updated_at,
+        exists_on_disk: true,
+      },
+    ],
+    createProject: async () => makeInspection(),
+    inspectProject: async () => makeInspection(),
+    updateRecipe: async () => makeInspection(),
+    recordRun: async () => makeInspection(),
+    openProjectDir: async () => undefined,
+    subscribeInsarMapOverlayReady: async (handler) => {
+      overlayHandler = handler;
+      return () => undefined;
+    },
+  });
+
+  const view = render(
+    React.createElement(InsarStandardWorkbenchView, {
+      active: true,
+      onSwitchToClassicStep: () => undefined,
+      earthdataReady: false,
+      creditsSummary: "0",
+      mintpyReady: false,
+      mintpyLabel: "—",
+      assistantOpen: false,
+      onToggleAssistant: () => undefined,
+      onOpenAccountSettings: () => undefined,
+      scenes: [],
+      pairingNetwork: null,
+      availableStacks: [],
+      jobsPanelNode: null,
+      pipelineState: "idle",
+      hasResults: false,
+      resultMeta: null,
+      modeQuality: null,
+      workspaceDir: null,
+      logsTail: [],
+      logsByStep: [],
+      onRequestPushToMap: () => {
+        mintpyPushCalls += 1;
+      },
+      onPushLocalBurstToMap: (layer) => {
+        localPushedTitle = layer.title;
+      },
+      onTriggerLocalQcDiagnose: () => {
+        qcTriggerCalls += 1;
+      },
+      onTriggerLocalL2Orchestrate: () => {
+        l2TriggerCalls += 1;
+      },
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(overlayHandler);
+    assert.ok(view.queryByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+  });
+
+  // Live inspector QC triggers on local L2 node.
+  fireEvent.click(view.getByTestId("insar-pipeline-node-l2_local_coreg_ifg"));
+  fireEvent.click(view.getByTestId("insar-inspector-tab-qc"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-assistant-trigger-local_qc_diagnose"));
+    assert.ok(view.queryByTestId("insar-assistant-trigger-local_l2_orchestrate"));
+  });
+  fireEvent.click(view.getByTestId("insar-assistant-trigger-local_qc_diagnose"));
+  fireEvent.click(view.getByTestId("insar-assistant-trigger-local_l2_orchestrate"));
+  assert.equal(qcTriggerCalls, 1);
+  assert.equal(l2TriggerCalls, 1);
+
+  // Flip fresh disk artifact ready AFTER mount, fire coherence event, ensure fresh fetch & exact layer_kind!
+  freshReady = true;
+  overlayHandler!({
+    project_id: "proj_p3b_dinsar_layer",
+    source_kind: "local_burst_dinsar",
+    layer_kind: "coherence",
+  });
+  await waitFor(() => {
+    assert.equal(localPushedTitle, "Dingri Local · Coherence");
+  });
+  assert.equal(mintpyPushCalls, 0);
+  view.unmount();
 });

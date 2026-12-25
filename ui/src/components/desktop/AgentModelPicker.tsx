@@ -1200,7 +1200,7 @@ export function AgentModelPicker({
       className={cn(
         "relative min-w-0 shrink",
         compact
-          ? "max-w-[104px] @min-[620px]:max-w-[132px] @min-[760px]:max-w-[168px]"
+          ? "max-w-[210px]"
           : "max-w-[130px] @min-[480px]:max-w-[180px] @min-[680px]:max-w-[220px]"
       )}
     >

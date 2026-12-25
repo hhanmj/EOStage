@@ -1,7 +1,7 @@
 //! Tauri command orchestration for local pure-Rust Sentinel-1 single-burst
 //! TOPS D-InSAR interferometry (`crates/insar-burst-l2`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -33,9 +33,44 @@ pub const L2_BURST_PROGRESS_EVENT: &str = "insar:l2-burst-progress";
 pub const L2_SBAS_PROGRESS_EVENT: &str = "insar:l2-sbas-progress";
 
 static SBAS_CANCEL_FLAGS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+static DINSAR_ACTIVE_RUNS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn sbas_cancel_registry() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     SBAS_CANCEL_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dinsar_active_registry() -> &'static Mutex<HashSet<String>> {
+    DINSAR_ACTIVE_RUNS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) struct DinsarRunGuard {
+    project_id: String,
+}
+
+impl Drop for DinsarRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = dinsar_active_registry().lock() {
+            reg.remove(&self.project_id);
+        }
+    }
+}
+
+pub(crate) fn try_claim_dinsar_run(project_id: &str) -> Result<DinsarRunGuard, ShellError> {
+    let mut reg = dinsar_active_registry().lock().map_err(|_| {
+        shell_err(
+            "INSAR_L2_LOCK_ERROR",
+            "Failed to acquire D-InSAR run registry lock.",
+        )
+    })?;
+    if !reg.insert(project_id.to_owned()) {
+        return Err(shell_err(
+            "INSAR_L2_BUSY",
+            "Another local burst D-InSAR run is already active for this project.",
+        ));
+    }
+    Ok(DinsarRunGuard {
+        project_id: project_id.to_owned(),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -130,7 +165,7 @@ fn is_macos_system_root_symlink(_path: &Path) -> bool {
     false
 }
 
-fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf, ShellError> {
+pub(crate) fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf, ShellError> {
     if raw.chars().any(char::is_control) {
         return Err(shell_err(
             "INSAR_L2_INVALID_INPUT",
@@ -189,7 +224,7 @@ fn validate_input_file_path(label: &str, raw: &str) -> Result<PathBuf, ShellErro
     Ok(path)
 }
 
-fn validate_optional_input_file(
+pub(crate) fn validate_optional_input_file(
     label: &str,
     raw: Option<&str>,
 ) -> Result<Option<PathBuf>, ShellError> {
@@ -226,7 +261,7 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn derive_output_slugs(
+pub(crate) fn derive_output_slugs(
     master_xml: &Path,
     master_tiff: &Path,
     secondary_xml: &Path,
@@ -278,7 +313,7 @@ fn derive_output_slugs(
     Ok((pair_slug, rslc_slug))
 }
 
-fn resolve_contained_output_dir(
+pub(crate) fn resolve_contained_output_dir(
     canon_root: &Path,
     bucket_name: &str,
     slug: &str,
@@ -490,7 +525,7 @@ pub fn preflight_local_burst_ifg(
     })
 }
 
-fn write_run_signature_atomic(
+pub(crate) fn write_run_signature_atomic(
     output_dir: &Path,
     canon_root: &Path,
     sig: &LocalBurstRunSignature,
@@ -621,6 +656,7 @@ pub fn run_local_burst_ifg(
         req.project_id.as_deref(),
         req.root_dir.as_deref(),
     )?;
+    let _run_guard = try_claim_dinsar_run(&project_id)?;
     let total_bursts = 1 + req.extra_burst_pairs.len();
     let (pair_slug, rslc_slug) = derive_output_slugs(
         &master_xml,
@@ -829,7 +865,7 @@ pub struct LocalSbasCancelResponse {
     pub cancelled: bool,
 }
 
-fn build_sbas_engine_request(
+pub(crate) fn build_sbas_engine_request(
     req: &LocalSbasStackIpcRequest,
     out_dir: PathBuf,
 ) -> Result<(EngineSbasRequest, LocalSbasStackSignature), ShellError> {
@@ -960,7 +996,7 @@ fn build_sbas_engine_request(
     ))
 }
 
-fn write_sbas_signature_atomic(
+pub(crate) fn write_sbas_signature_atomic(
     output_dir: &Path,
     canon_root: &Path,
     sig: &LocalSbasStackSignature,
@@ -1056,9 +1092,18 @@ pub fn cancel_local_sbas_stack(
     Ok(LocalSbasCancelResponse { cancelled })
 }
 
-struct CancelGuard {
+pub(crate) struct CancelGuard {
     project_id: String,
     cancel_flag: Arc<AtomicBool>,
+}
+
+impl CancelGuard {
+    pub(crate) fn new(project_id: String, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            project_id,
+            cancel_flag,
+        }
+    }
 }
 
 impl Drop for CancelGuard {
@@ -1074,7 +1119,7 @@ impl Drop for CancelGuard {
     }
 }
 
-fn try_claim_sbas_run(project_id: &str) -> Result<Arc<AtomicBool>, ShellError> {
+pub(crate) fn try_claim_sbas_run(project_id: &str) -> Result<Arc<AtomicBool>, ShellError> {
     use std::collections::hash_map::Entry;
     let mut reg = sbas_cancel_registry().lock().map_err(|_| {
         shell_err(
@@ -1107,6 +1152,7 @@ pub fn run_local_sbas_stack(
         req.project_id.as_deref(),
         req.root_dir.as_deref(),
     )?;
+    let _run_guard = try_claim_dinsar_run(&project_id)?;
     // Validate inputs & run full preflight (incl. canonical TIFF dedup, polarization, dimensions,
     // DEM overlap, and graph connectivity) BEFORE claiming or creating any output directories.
     let preview_out_dir =

@@ -1935,6 +1935,8 @@ export function InsarProcessingPage({
             triggerAssistantScenario("pipeline_error", summary)
           }
           onInterpretResults={() => triggerAssistantScenario("interpret_result")}
+          onTriggerLocalQcDiagnose={() => triggerAssistantScenario("local_qc_diagnose")}
+          onTriggerLocalL2Orchestrate={() => triggerAssistantScenario("local_l2_orchestrate")}
           projectRefreshNonce={projectRefreshNonce}
           onActiveProjectChange={(insp) => {
             activeProjectRef.current = insp;

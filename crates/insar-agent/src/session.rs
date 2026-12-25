@@ -4050,6 +4050,63 @@ fn card_snapshot(
             });
             Ok((snapshot, source, serde_json::Map::new()))
         }
+        Some(
+            tool @ ("insar_project_create_or_configure"
+            | "insar_run_local_dinsar"
+            | "insar_run_local_sbas_and_mintpy"
+            | "insar_push_result_to_map"),
+        ) => {
+            let product = match tool {
+                "insar_project_create_or_configure" => {
+                    let target = field("project_id");
+                    if target.is_empty() {
+                        format!("create project: {}", field("name"))
+                    } else {
+                        format!("configure project: {target}")
+                    }
+                }
+                "insar_run_local_dinsar" => "run local burst D-InSAR".to_owned(),
+                "insar_run_local_sbas_and_mintpy" => {
+                    let with_mintpy = input
+                        .get("run_mintpy")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if with_mintpy {
+                        "run local SBAS + MintPy L3".to_owned()
+                    } else {
+                        "run local SBAS stack".to_owned()
+                    }
+                }
+                _ => format!(
+                    "push map overlay: {} ({})",
+                    field("source_kind"),
+                    field("layer_kind")
+                ),
+            };
+            let epoch_count = input
+                .get("epochs")
+                .and_then(Value::as_array)
+                .map(|arr| json!(arr.len()))
+                .unwrap_or(Value::Null);
+            let snapshot = json!({
+                "kind": "extension_insar",
+                "tool_id": tool,
+                "source": "local_insar",
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": product,
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": input.get("root_dir").cloned().unwrap_or(Value::Null),
+                "result_count": epoch_count,
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, "local_insar".to_owned(), serde_json::Map::new()))
+        }
         Some(tool) if tool.starts_with("mcp__") => {
             let rest = tool.strip_prefix("mcp__").unwrap_or(tool);
             let (connector, op) = rest.split_once("__").unwrap_or(("mcp", rest));

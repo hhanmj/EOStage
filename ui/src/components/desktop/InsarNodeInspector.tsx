@@ -12,6 +12,7 @@ import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { isTauriDesktopHost } from "@/lib/bridge";
 import { SpSelect } from "@/components/ui/SpSelect";
+import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import {
   formatPipelineDuration,
   formatSanitizedDirDisplay,
@@ -49,6 +50,8 @@ export interface InsarNodeInspectorProps {
   onOpenEvidenceDir?: (path: string) => void;
   onDiagnoseError?: (summary?: string | null) => void;
   onInterpretResults?: () => void;
+  onLocalQcDiagnose?: () => void;
+  onLocalL2Orchestrate?: () => void;
   modeQuality?: InsarModeQualityVerdict | null;
   availableStacks?: readonly IfgStackSummary[];
   linkedManifestId?: string | null;
@@ -477,6 +480,8 @@ export function InsarNodeInspector({
   onOpenEvidenceDir,
   onDiagnoseError: _onDiagnoseError,
   onInterpretResults: _onInterpretResults,
+  onLocalQcDiagnose,
+  onLocalL2Orchestrate,
   modeQuality = null,
   availableStacks = [],
   linkedManifestId = null,
@@ -2015,6 +2020,31 @@ export function InsarNodeInspector({
 
         {activeTab === "qc" && (
           <div data-testid="insar-inspector-qc-panel" className="space-y-3 pb-4 text-xs">
+            {(node.node_id === "l2_local_coreg_ifg" ||
+              node.node_id === "l2_local_ifg_stack" ||
+              node.node_id === "post_process") &&
+              (onLocalQcDiagnose || onLocalL2Orchestrate) && (
+                <div
+                  data-testid="insar-inspector-local-assistant-triggers"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {onLocalQcDiagnose && (
+                    <InsarAssistantTrigger
+                      scenario="local_qc_diagnose"
+                      onTrigger={onLocalQcDiagnose}
+                      size="xs"
+                    />
+                  )}
+                  {onLocalL2Orchestrate && (
+                    <InsarAssistantTrigger
+                      scenario="local_l2_orchestrate"
+                      onTrigger={onLocalL2Orchestrate}
+                      size="xs"
+                    />
+                  )}
+                </div>
+              )}
+
             {/* Compact 1-line verdict badge; full InsarModeQualityCard lives in the right viewport to avoid duplication */}
             {node.node_id === "post_process" && modeQuality && (
               <div

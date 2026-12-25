@@ -1247,46 +1247,32 @@ export function InsarAssistantDrawer({
     } else if (statusPill.tone === "pending") {
       prompts.push(t("panels.hyp3.insarAssistantPromptReadinessDiag"));
     }
+    // Always surface Phase 3B local L2 QC & orchestration prompts in standardized
+    // workbench sessions instead of trapping them behind an unreachable default branch.
+    prompts.push(
+      t("panels.hyp3.insarAssistantScenarioPromptLocalQcDiagnose"),
+      t("panels.hyp3.insarAssistantScenarioPromptLocalL2Orchestrate"),
+    );
     switch (stepBadge) {
       case "01":
-        prompts.push(
-          t("panels.hyp3.insarAssistantPrompt01A"),
-          t("panels.hyp3.insarAssistantPrompt01B"),
-        );
+        prompts.push(t("panels.hyp3.insarAssistantPrompt01A"));
         break;
       case "02":
-        prompts.push(
-          t("panels.hyp3.insarAssistantPrompt02A"),
-          t("panels.hyp3.insarAssistantPrompt02B"),
-        );
+        prompts.push(t("panels.hyp3.insarAssistantPrompt02A"));
         break;
       case "03":
-        prompts.push(
-          t("panels.hyp3.insarAssistantPrompt03A"),
-          t("panels.hyp3.insarAssistantPrompt03B"),
-        );
+        prompts.push(t("panels.hyp3.insarAssistantPrompt03A"));
         break;
       case "04":
-        prompts.push(
-          t("panels.hyp3.insarAssistantPrompt04A"),
-          t("panels.hyp3.insarAssistantPrompt04B"),
-          t("panels.hyp3.insarAssistantPrompt04C"),
-        );
+        prompts.push(t("panels.hyp3.insarAssistantPrompt04A"));
         break;
       case "05":
-        prompts.push(
-          t("panels.hyp3.insarAssistantPrompt05A"),
-          t("panels.hyp3.insarAssistantPrompt05B"),
-        );
+        prompts.push(t("panels.hyp3.insarAssistantPrompt05A"));
         break;
       default:
-        prompts.push(
-          t("panels.hyp3.insarAssistantScenarioPromptLocalQcDiagnose"),
-          t("panels.hyp3.insarAssistantScenarioPromptLocalL2Orchestrate"),
-          t("panels.hyp3.insarAssistantPrompt01A"),
-        );
+        prompts.push(t("panels.hyp3.insarAssistantPrompt01A"));
     }
-    return prompts.slice(0, 3);
+    return prompts.slice(0, 4);
   }, [latestRecentError, statusPill.tone, stepBadge, t]);
 
   if (!open) return null;
@@ -1472,7 +1458,7 @@ export function InsarAssistantDrawer({
         {currentModelLabel && (
           <span
             data-testid="insar-assistant-model-pill"
-            className="shrink-0 truncate max-w-[130px] rounded-sp-xs border border-sp-line bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary"
+            className="shrink-0 truncate max-w-[210px] rounded-sp-xs border border-sp-line bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary"
             title={currentModelLabel}
           >
             {currentModelLabel}

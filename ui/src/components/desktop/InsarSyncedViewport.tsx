@@ -487,13 +487,13 @@ export function InsarSyncedViewport({
                 data-testid="insar-viewport-l1-map-btn"
                 onClick={() => setL1View("map")}
                 className={cn(
-                  "inline-flex items-center gap-1 h-6 rounded-sp-sm px-2.5 cursor-pointer",
+                  "inline-flex items-center gap-1 h-6 rounded-sp-sm px-2.5 whitespace-nowrap shrink-0 cursor-pointer",
                   l1View === "map"
                     ? "bg-sp-surface font-medium text-sp-text"
                     : "text-sp-text-secondary hover:text-sp-text",
                 )}
               >
-                <MapIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <MapIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                 <span>{t("panels.insarWorkbench.viewportFootprintMap")}</span>
               </button>
               <button
@@ -501,23 +501,23 @@ export function InsarSyncedViewport({
                 data-testid="insar-viewport-l1-baseline-btn"
                 onClick={() => setL1View("baseline")}
                 className={cn(
-                  "inline-flex items-center gap-1 h-6 rounded-sp-sm px-2.5 cursor-pointer",
+                  "inline-flex items-center gap-1 h-6 rounded-sp-sm px-2.5 whitespace-nowrap shrink-0 cursor-pointer",
                   l1View === "baseline"
                     ? "bg-sp-surface font-medium text-sp-text"
                     : "text-sp-text-secondary hover:text-sp-text",
                 )}
               >
-                <Share2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <Share2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                 <span>{t("panels.insarWorkbench.viewportBaselineChart")}</span>
               </button>
             </div>
             <button
               type="button"
               onClick={() => onOpenClassicStep("01")}
-              className="inline-flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text whitespace-nowrap shrink-0 cursor-pointer"
             >
               <span>{t("panels.insarWorkbench.openDetailStepBtn")}</span>
-              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <ArrowRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
             </button>
           </div>
           <div className="flex-1 min-h-0 overflow-hidden p-3">
@@ -560,10 +560,10 @@ export function InsarSyncedViewport({
             <button
               type="button"
               onClick={() => onOpenClassicStep("03")}
-              className="inline-flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text whitespace-nowrap shrink-0 cursor-pointer"
             >
               <span>{t("panels.insarWorkbench.openDetailStepBtn")}</span>
-              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <ArrowRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
             </button>
           </div>
 

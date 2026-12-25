@@ -17228,4 +17228,238 @@ data: [DONE]
         assert!(!proj_root.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn phase3b_insar_propose_plan_approve_and_tamper_end_to_end() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage_phase3b_e2e_plan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let proj_root = root.join("approved_proj");
+        let rt = crate::insar_assistant_tools::InsarAssistantRuntime::new(
+            crate::insar_project::InsarProjectRuntimeState::new(),
+            crate::ifg_manifest::IfgManifestRuntimeState::new(),
+            crate::insar_mintpy::InsarMintpyRuntimeState::new(),
+        );
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: Some(rt.clone()),
+        };
+        let svc_direct = DesktopGeeAgentService {
+            inner: app,
+            hyp3_runtime: None,
+            insar_runtime: Some(rt),
+        };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+        let session_id = host
+            .session_create(Some("phase3b-e2e".to_owned()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&session_id, Some(PermissionMode::ConfirmChanges))
+            .unwrap();
+
+        let step_input = json!({
+            "name": "ZhiweiApproved",
+            "root_dir": proj_root.to_string_lossy(),
+            "active_recipe_id": "sop_01_local_dinsar",
+            "param_overrides": { "unwrap_method": "quality_guided" }
+        });
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "propose-insar-1".to_owned(),
+                name: "propose_plan".to_owned(),
+                arguments: json!({
+                    "steps": [{
+                        "tool_id": "insar_project_create_or_configure",
+                        "label_zh": "创建标准化本地 D-InSAR 工程",
+                        "input": step_input
+                    }]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"project created","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+
+        let run_id = host
+            .send(
+                &session_id,
+                "create local dinsar project",
+                SendContext::default(),
+            )
+            .unwrap();
+
+        let mut parked = false;
+        for _ in 0..300 {
+            let awaiting = host
+                .sessions_list()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|s| s.session_id == session_id)
+                        .and_then(|s| s.last_run_status)
+                })
+                .as_deref()
+                == Some("awaiting_approval");
+            if awaiting {
+                parked = true;
+                break;
+            }
+            if let Ok(detail) = host.run_open(&run_id) {
+                if matches!(
+                    detail.run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    panic!(
+                        "propose_plan unexpectedly ended as {} events={:?}",
+                        detail.run.status, detail.events
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(parked, "propose_plan must park in awaiting_approval");
+
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+        let (plan_id, plan_json): (String, String) = conn
+            .query_row(
+                "SELECT plan_id, plan_json FROM agent_plans ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&plan_json).unwrap();
+        let card_snapshot = intent
+            .get("card_snapshot")
+            .cloned()
+            .expect("card_snapshot must be populated");
+        assert_eq!(card_snapshot["kind"], "extension_insar");
+        assert_eq!(
+            card_snapshot["tool_id"],
+            "insar_project_create_or_configure"
+        );
+
+        let frozen_digest = intent["steps"][0]["host_annotations"]
+            [crate::insar_assistant_tools::PLAN_DIGEST_FIELD]
+            .as_str()
+            .expect("plan step must carry frozen digest in host_annotations")
+            .to_owned();
+
+        // 1. Missing approval MUST fail closed even with a valid digest.
+        let mut unapproved_args = step_input.clone();
+        unapproved_args[crate::insar_assistant_tools::PLAN_DIGEST_FIELD] =
+            Value::String(frozen_digest.clone());
+        let unapproved_res = svc_direct
+            .application_call_extension_tool("insar_project_create_or_configure", &unapproved_args)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unapproved_res["ok"], false);
+        assert_eq!(unapproved_res["code"], "AGENT_APPROVAL_REQUIRED");
+        assert!(!proj_root.exists());
+
+        // 2. Approve via real host.plan_approve (persisting SQLite AgentApprovalRow) -> executes!
+        host.plan_approve(&plan_id, card_snapshot, None)
+            .expect("plan_approve must succeed");
+
+        let mut completed = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&run_id) {
+                if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                    assert_eq!(
+                        detail.run.status, "completed",
+                        "approved execution failed: {:?}",
+                        detail.events
+                    );
+                    completed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(completed, "approved plan must complete");
+        assert!(proj_root.join("project.eostage.json").is_file());
+
+        // 3. Post-approval tampering with ANY argument MUST fail with AGENT_APPROVAL_REQUIRED.
+        let mut tampered = step_input;
+        tampered["name"] = json!("TamperedName");
+        tampered["_eostage_approval_plan_id"] = json!(plan_id);
+        tampered[crate::insar_assistant_tools::PLAN_DIGEST_FIELD] = json!(frozen_digest);
+        let tampered_res = svc_direct
+            .application_call_extension_tool("insar_project_create_or_configure", &tampered)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tampered_res["ok"], false);
+        assert_eq!(tampered_res["code"], "AGENT_APPROVAL_REQUIRED");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -5,11 +5,12 @@
 //! Security & Contract Boundaries:
 //! - 3 read-only tools (`insar_project_inspect_qc`,
 //!   `insar_preflight_local_dinsar`, `insar_preflight_local_sbas`) perform zero
-//!   filesystem writes.
+//!   filesystem writes (including zero legacy HyP3 backfill writes).
 //! - 4 side-effect tools (`insar_project_create_or_configure`,
 //!   `insar_run_local_dinsar`, `insar_run_local_sbas_and_mintpy`,
 //!   `insar_push_result_to_map`) are `Tier::Confirm` and MUST pass persisted
-//!   `AgentApprovalRow` + argument digest verification before execution.
+//!   `AgentApprovalRow` + mandatory `_eostage_insar_plan_digest` verification
+//!   before execution.
 //! - Every tool output is recursively sanitized (no local absolute paths,
 //!   Windows drive letters, UNC paths, or signed URL tokens) and hard-capped
 //!   to `MAX_SANITIZED_OUTPUT_BYTES` (24 KiB).
@@ -31,13 +32,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::hyp3::validate_output_dir;
 use crate::ifg_manifest::IfgManifestRuntimeState;
-use crate::insar_mintpy::InsarMintpyRuntimeState;
+use crate::insar_burst_l2_cmd::{
+    build_sbas_engine_request, derive_output_slugs, resolve_contained_output_dir,
+    try_claim_dinsar_run, try_claim_sbas_run, write_run_signature_atomic,
+    write_sbas_signature_atomic, CancelGuard, LocalSbasStackIpcRequest,
+};
+use crate::insar_mintpy::{
+    run_pipeline, InsarMintpyRuntimeState, InsarPipelineConfigParams, InsarPipelineRunRequest,
+};
 use crate::insar_project::{
-    create_project, inspect_project, resolve_canonical_project_root, update_project_recipe,
-    InsarL2EngineKind, InsarProjectCreateRequest, InsarProjectInspectRequest,
-    InsarProjectRuntimeState, InsarProjectUpdateRecipeRequest, InsarSopRecipeId,
-    LocalBurstPairInputs, LocalSbasEpochInput, LocalSbasStackInputs,
+    create_project, inspect_project_readonly, is_disallowed_root_or_system_dir,
+    resolve_canonical_project_root, update_project_recipe, InsarL2EngineKind,
+    InsarProjectCreateRequest, InsarProjectInspectRequest, InsarProjectRuntimeState,
+    InsarProjectUpdateRecipeRequest, InsarSopRecipeId, LocalBurstPairInputs,
+    LocalBurstRunSignature, LocalSbasEpochInput, LocalSbasStackInputs,
 };
 
 pub const INSAR_PROJECT_UPDATED_EVENT: &str = "insar:project-updated";
@@ -62,7 +72,7 @@ pub const INSAR_ASSISTANT_SYSTEM_PROMPT: &str = "\
 知微本地 InSAR L2 编排与物理质检工具套件（SOP-01 / SOP-02）：\n\
 - 只读检视与预检：`insar_project_inspect_qc`（物理 QC 诊断与参数建议）、`insar_preflight_local_dinsar`（单对/多 Burst D-InSAR 离线预检）、`insar_preflight_local_sbas`（多历元 SBAS 组网与同极化 VV/HH 预检）。\n\
 - 需持久化审批（Confirm）：`insar_project_create_or_configure`、`insar_run_local_dinsar`、`insar_run_local_sbas_and_mintpy`、`insar_push_result_to_map`。上述 4 个副作用工具必须通过 `propose_plan` 冻结参数摘要并经用户确认，严禁绕过审批或自动重试失败任务。\n\
-- 物理与兼容性约束：HyP3 兼容 SBAS 栈仅支持同极化 VV/HH（拒绝交叉极化 VH/HV）；DEM 覆盖率低于 99% 须提示 `INSAR_DEM_LOW_COVERAGE`；ESD 未收敛或残差 > 0.01 px 须提示 `INSAR_ESD_CONVERGENCE_WARN`；对流层高程相关 |r| >= 0.45 且尚未开启对流层改正时推荐 `tropoMethod: \"height_correlation\"`。\n\
+- 物理与兼容性约束：HyP3 兼容 SBAS 栈仅支持同极化 VV/HH（拒绝交叉极化 VH/HV）；DEM 覆盖率低于 99% 须提示 `INSAR_DEM_LOW_COVERAGE`；ESD 未应用/低置信度跳过、相干性 < 0.35 或方位偏移 > 0.03 px 须提示 `INSAR_ESD_CONVERGENCE_WARN`；对流层高程相关 |r| >= 0.45 且尚未开启对流层改正时推荐 `tropoMethod: \"height_correlation\"`。\n\
 - 多子条带 `subswaths`（IW1/IW2/IW3）为 Phase 3A 预留字段，当前仅校验并在非空时如实返回暂未开放。";
 
 pub type InsarEventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -71,7 +81,6 @@ pub type InsarEventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub struct InsarAssistantRuntime {
     pub project_state: InsarProjectRuntimeState,
     pub ifg_state: IfgManifestRuntimeState,
-    #[allow(dead_code)]
     pub mintpy_runtime: InsarMintpyRuntimeState,
     emitter: Arc<std::sync::Mutex<Option<InsarEventEmitter>>>,
 }
@@ -164,8 +173,6 @@ struct InspectQcArgs {
     project_id: Option<String>,
     #[serde(default)]
     root_dir: Option<String>,
-    #[serde(default)]
-    metrics_override: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -198,6 +205,40 @@ struct SbasEpochArg {
     xml_path: String,
     #[serde(default)]
     eof_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalBurstInputsArg {
+    #[serde(default)]
+    master_tiff: Option<String>,
+    #[serde(default)]
+    master_xml: Option<String>,
+    #[serde(default)]
+    secondary_tiff: Option<String>,
+    #[serde(default)]
+    secondary_xml: Option<String>,
+    #[serde(default)]
+    dem_path: Option<String>,
+    #[serde(default)]
+    master_eof: Option<String>,
+    #[serde(default)]
+    secondary_eof: Option<String>,
+    #[serde(default)]
+    esd_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MintpyChainParams {
+    #[serde(default)]
+    coherence_threshold: Option<f64>,
+    #[serde(default)]
+    tropo_method: Option<String>,
+    #[serde(default)]
+    unwrap_error_method: Option<String>,
+    #[serde(default)]
+    reference_lalo: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -241,6 +282,8 @@ struct ProjectCreateOrConfigureArgs {
     param_overrides: Option<BTreeMap<String, Value>>,
     #[serde(default)]
     dem_path: Option<String>,
+    #[serde(default)]
+    local_burst_inputs: Option<LocalBurstInputsArg>,
     #[serde(default)]
     epochs: Option<Vec<SbasEpochArg>>,
     #[serde(default)]
@@ -303,6 +346,8 @@ struct RunLocalSbasAndMintpyArgs {
     #[serde(default)]
     run_mintpy: Option<bool>,
     #[serde(default)]
+    mintpy_params: Option<MintpyChainParams>,
+    #[serde(default)]
     subswaths: Option<Vec<String>>,
 }
 
@@ -362,8 +407,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                 "additionalProperties": false,
                 "properties": {
                     "project_id": { "type": "string", "maxLength": 128 },
-                    "root_dir": { "type": "string", "maxLength": 1024 },
-                    "metrics_override": { "type": "object" }
+                    "root_dir": { "type": "string", "maxLength": 1024 }
                 }
             }),
         ),
@@ -426,7 +470,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
         ),
         (
             "insar_project_create_or_configure",
-            "创建或配置标准化 InSAR 工程（SOP 配方、引擎、参数覆盖、历元池与 DEM）；必须经桌面持久化审批后执行",
+            "创建或配置标准化 InSAR 工程（SOP 配方、引擎、参数覆盖、SOP-01 本地 Burst 输入、SOP-02 历元池与 DEM）；必须经桌面持久化审批后执行",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -438,6 +482,20 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                     "active_l2_engine": { "type": "string", "enum": ["rust_local", "hyp3_cloud", "external_ingest"] },
                     "param_overrides": { "type": "object" },
                     "dem_path": { "type": "string" },
+                    "local_burst_inputs": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "master_tiff": { "type": "string" },
+                            "master_xml": { "type": "string" },
+                            "secondary_tiff": { "type": "string" },
+                            "secondary_xml": { "type": "string" },
+                            "dem_path": { "type": "string" },
+                            "master_eof": { "type": "string" },
+                            "secondary_eof": { "type": "string" },
+                            "esd_enabled": { "type": "boolean" }
+                        }
+                    },
                     "epochs": { "type": "array", "maxItems": 64, "items": { "type": "object", "additionalProperties": false, "properties": { "date": { "type": "string" }, "tiff_path": { "type": "string" }, "xml_path": { "type": "string" }, "eof_path": { "type": "string" } }, "required": ["tiff_path", "xml_path"] } },
                     "subswaths": { "type": "array", "maxItems": 3, "items": { "type": "string", "enum": ["IW1", "IW2", "IW3"] } }
                 }
@@ -487,6 +545,16 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                     "multilook_range": { "type": "integer", "minimum": 1, "maximum": 64 },
                     "multilook_azimuth": { "type": "integer", "minimum": 1, "maximum": 64 },
                     "run_mintpy": { "type": "boolean" },
+                    "mintpy_params": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "coherence_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "tropo_method": { "type": "string", "maxLength": 64 },
+                            "unwrap_error_method": { "type": "string", "maxLength": 64 },
+                            "reference_lalo": { "type": "string", "maxLength": 128 }
+                        }
+                    },
                     "subswaths": { "type": "array", "maxItems": 3, "items": { "type": "string", "enum": ["IW1", "IW2", "IW3"] } }
                 },
                 "required": ["epochs"]
@@ -612,6 +680,14 @@ fn is_macos_system_root_symlink(_path: &Path) -> bool {
     false
 }
 
+fn is_windows_drive_relative(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'\\') | Some(b'/'))
+}
+
 fn validate_safe_path(
     tool_id: &str,
     label: &str,
@@ -634,11 +710,18 @@ fn validate_safe_path(
             format!("{label} must not be empty"),
         ));
     }
-    if trimmed.starts_with("\\\\") {
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
         return Err(err_response(
             tool_id,
             "INSAR_PROJECT_OUTSIDE_ROOT",
-            format!("{label} must not be a UNC path"),
+            format!("{label} must not be a UNC or extended device path"),
+        ));
+    }
+    if is_windows_drive_relative(trimmed) {
+        return Err(err_response(
+            tool_id,
+            "INSAR_PROJECT_OUTSIDE_ROOT",
+            format!("{label} must not be a drive-relative path"),
         ));
     }
     let path = PathBuf::from(trimmed);
@@ -698,6 +781,45 @@ fn validate_safe_path(
     Ok(path)
 }
 
+fn validate_project_root_dir_pre_approval(tool_id: &str, raw: &str) -> Result<PathBuf, Value> {
+    let checked = validate_safe_path(tool_id, "root_dir", raw, false, true)?;
+    let lower_segments: Vec<String> = checked
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    if lower_segments.iter().any(|s| s == ".ssh" || s == ".gnupg") {
+        return Err(err_response(
+            tool_id,
+            "INSAR_PROJECT_OUTSIDE_ROOT",
+            "root_dir must not point into credential directories",
+        ));
+    }
+    if is_disallowed_root_or_system_dir(&checked) {
+        return Err(err_response(
+            tool_id,
+            "INSAR_PROJECT_OUTSIDE_ROOT",
+            "root_dir must not be a root or OS system directory",
+        ));
+    }
+    let validated = validate_output_dir(&checked.to_string_lossy(), cfg!(test)).map_err(|e| {
+        err_response(
+            tool_id,
+            "INSAR_PROJECT_OUTSIDE_ROOT",
+            e.context.unwrap_or(e.message_key),
+        )
+    })?;
+    if let Ok(canon) = fs::canonicalize(&validated) {
+        if is_disallowed_root_or_system_dir(&canon) {
+            return Err(err_response(
+                tool_id,
+                "INSAR_PROJECT_OUTSIDE_ROOT",
+                "root_dir must not resolve to a root or OS system directory",
+            ));
+        }
+    }
+    Ok(validated)
+}
+
 fn validate_subswaths(tool_id: &str, subswaths: Option<&[String]>) -> Result<(), Value> {
     let Some(list) = subswaths else {
         return Ok(());
@@ -724,6 +846,32 @@ fn validate_subswaths(tool_id: &str, subswaths: Option<&[String]>) -> Result<(),
             "TOOL_ARGS_INVALID",
             "multi-subswath (IW1/IW2/IW3) merging is reserved for Phase 3A and is not yet enabled; omit subswaths to run single-subswath processing",
         ));
+    }
+    Ok(())
+}
+
+fn validate_local_burst_inputs_arg(tool_id: &str, inp: &LocalBurstInputsArg) -> Result<(), Value> {
+    for (label, val) in [
+        ("local_burst_inputs.master_tiff", inp.master_tiff.as_deref()),
+        ("local_burst_inputs.master_xml", inp.master_xml.as_deref()),
+        (
+            "local_burst_inputs.secondary_tiff",
+            inp.secondary_tiff.as_deref(),
+        ),
+        (
+            "local_burst_inputs.secondary_xml",
+            inp.secondary_xml.as_deref(),
+        ),
+        ("local_burst_inputs.dem_path", inp.dem_path.as_deref()),
+        ("local_burst_inputs.master_eof", inp.master_eof.as_deref()),
+        (
+            "local_burst_inputs.secondary_eof",
+            inp.secondary_eof.as_deref(),
+        ),
+    ] {
+        if let Some(p) = val {
+            validate_safe_path(tool_id, label, p, false, false)?;
+        }
     }
     Ok(())
 }
@@ -802,10 +950,13 @@ pub fn validate_input(tool_id: &str, input: &Value) -> Option<Value> {
             parse_args::<ProjectCreateOrConfigureArgs>(tool_id, input).and_then(|a| {
                 validate_subswaths(tool_id, a.subswaths.as_deref())?;
                 if let Some(ref rd) = a.root_dir {
-                    validate_safe_path(tool_id, "root_dir", rd, false, true)?;
+                    validate_project_root_dir_pre_approval(tool_id, rd)?;
                 }
                 if let Some(ref p) = a.dem_path {
                     validate_safe_path(tool_id, "dem_path", p, false, false)?;
+                }
+                if let Some(ref lbi) = a.local_burst_inputs {
+                    validate_local_burst_inputs_arg(tool_id, lbi)?;
                 }
                 if let Some(ref epochs) = a.epochs {
                     for (i, ep) in epochs.iter().enumerate() {
@@ -948,15 +1099,25 @@ pub fn validate_execution_input(tool_id: &str, input: &Value) -> Option<Value> {
         return Some(err);
     }
     if is_side_effect(tool_id) {
-        if let Some(frozen) = input.get(PLAN_DIGEST_FIELD).and_then(Value::as_str) {
-            let actual = compute_plan_digest(tool_id, input);
-            if frozen != actual {
-                return Some(err_response(
-                    tool_id,
-                    "AGENT_APPROVAL_REQUIRED",
-                    "INSAR_LOCAL_L2_APPROVAL_REQUIRED: plan arguments differ from approved digest",
-                ));
-            }
+        let Some(frozen) = input
+            .get(PLAN_DIGEST_FIELD)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(err_response(
+                tool_id,
+                "AGENT_APPROVAL_REQUIRED",
+                "INSAR_LOCAL_L2_APPROVAL_REQUIRED: missing approved plan digest",
+            ));
+        };
+        let actual = compute_plan_digest(tool_id, input);
+        if frozen != actual {
+            return Some(err_response(
+                tool_id,
+                "AGENT_APPROVAL_REQUIRED",
+                "INSAR_LOCAL_L2_APPROVAL_REQUIRED: plan arguments differ from approved digest",
+            ));
         }
     }
     None
@@ -978,35 +1139,71 @@ pub fn annotate_plan_step(
     Ok(Some(ann))
 }
 
+fn has_warning_substring(metrics: &Value, needle: &str) -> bool {
+    metrics
+        .get("warnings")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains(needle)))
+        })
+}
+
 /// Deterministic physical QC diagnosis rules shared by `insar_project_inspect_qc`
-/// and regression tests.
+/// and regression tests. Aligns directly with the on-disk keys emitted by
+/// `insar_project.rs`, `insar_burst_l2`, and `mode_quality.json`.
 pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
     let mut findings = Vec::new();
     let mut param_suggestions = Vec::new();
 
-    if let Some(cov) = metrics.get("dem_coverage_ratio").and_then(Value::as_f64) {
-        if cov.is_finite() && cov < 0.99 {
-            let mut ev = Map::new();
+    // --- 1. DEM Coverage ---
+    let dem_cov = metrics.get("dem_coverage_ratio").and_then(Value::as_f64);
+    let partial_dem_warn = has_warning_substring(metrics, "PARTIAL_DEM_COVERAGE");
+    if dem_cov.is_some_and(|cov| cov.is_finite() && cov < 0.99) || partial_dem_warn {
+        let mut ev = Map::new();
+        if let Some(cov) = dem_cov {
             ev.insert("dem_coverage_ratio".to_owned(), json!(cov));
-            findings.push(QcFinding {
-                code: "INSAR_DEM_LOW_COVERAGE".to_owned(),
-                severity: "WARN".to_owned(),
-                summary: format!(
-                    "DEM coverage is {:.1}%, below the 99.0% threshold required for clean topographic phase removal.",
-                    cov * 100.0
-                ),
-                evidence: ev,
-            });
         }
+        if partial_dem_warn {
+            ev.insert("partial_dem_coverage_warning".to_owned(), json!(true));
+        }
+        let summary = if let Some(cov) = dem_cov {
+            format!(
+                "DEM coverage is {:.1}%, below the 99.0% threshold required for clean topographic phase removal.",
+                cov * 100.0
+            )
+        } else {
+            "PARTIAL_DEM_COVERAGE warning reported; DEM coverage is below full scene extent."
+                .to_owned()
+        };
+        findings.push(QcFinding {
+            code: "INSAR_DEM_LOW_COVERAGE".to_owned(),
+            severity: "WARN".to_owned(),
+            summary,
+            evidence: ev,
+        });
     }
 
+    // --- 2. ESD Convergence / Refinement (actual EsdQcReport + legacy keys) ---
     let esd_obj = metrics.get("esd_qc").unwrap_or(metrics);
     let esd_residual = esd_obj
         .get("residual_px")
         .or_else(|| esd_obj.get("esd_residual"))
         .and_then(Value::as_f64);
     let esd_converged = esd_obj.get("converged").and_then(Value::as_bool);
-    if esd_converged == Some(false) || esd_residual.is_some_and(|r| r.is_finite() && r > 0.01) {
+    let esd_applied = esd_obj.get("esd_applied").and_then(Value::as_bool);
+    let esd_coherence = esd_obj.get("esd_coherence").and_then(Value::as_f64);
+    let esd_azimuth_offset_px = esd_obj.get("esd_azimuth_offset_px").and_then(Value::as_f64);
+    let esd_low_conf_warn = has_warning_substring(metrics, "ESD_LOW_CONFIDENCE_SKIPPED")
+        || has_warning_substring(esd_obj, "ESD_LOW_CONFIDENCE_SKIPPED");
+
+    if esd_converged == Some(false)
+        || esd_residual.is_some_and(|r| r.is_finite() && r > 0.01)
+        || esd_applied == Some(false)
+        || esd_low_conf_warn
+        || esd_coherence.is_some_and(|c| c.is_finite() && c < 0.35)
+        || esd_azimuth_offset_px.is_some_and(|o| o.is_finite() && o.abs() > 0.03)
+    {
         let mut ev = Map::new();
         if let Some(r) = esd_residual {
             ev.insert("residual_px".to_owned(), json!(r));
@@ -1014,29 +1211,34 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         if let Some(c) = esd_converged {
             ev.insert("converged".to_owned(), json!(c));
         }
+        if let Some(a) = esd_applied {
+            ev.insert("esd_applied".to_owned(), json!(a));
+        }
+        if let Some(c) = esd_coherence {
+            ev.insert("esd_coherence".to_owned(), json!(c));
+        }
+        if let Some(o) = esd_azimuth_offset_px {
+            ev.insert("esd_azimuth_offset_px".to_owned(), json!(o));
+        }
+        if esd_low_conf_warn {
+            ev.insert("esd_low_confidence_skipped".to_owned(), json!(true));
+        }
         findings.push(QcFinding {
             code: "INSAR_ESD_CONVERGENCE_WARN".to_owned(),
             severity: "WARN".to_owned(),
-            summary: "ESD azimuth refinement did not fully converge or exceeded 0.01 px residual."
+            summary: "ESD azimuth refinement was skipped, had low overlap coherence (<0.35), or exceeded azimuth residual threshold."
                 .to_owned(),
             evidence: ev,
         });
     }
 
+    // --- 3. Phase Unwrapping Connectivity ---
     let unwrap_obj = metrics.get("unwrap_qc").unwrap_or(metrics);
     let num_components = unwrap_obj
         .get("num_components")
         .or_else(|| unwrap_obj.get("connected_components"))
         .and_then(Value::as_u64);
-    let warnings_fallback = metrics
-        .get("warnings")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter().any(|w| {
-                w.as_str()
-                    .is_some_and(|s| s.contains("MCF_FALLBACK_TO_QGFF"))
-            })
-        });
+    let warnings_fallback = has_warning_substring(metrics, "MCF_FALLBACK_TO_QGFF");
     if num_components.is_some_and(|n| n > 1) || warnings_fallback {
         let mut ev = Map::new();
         if let Some(n) = num_components {
@@ -1065,13 +1267,23 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
         });
     }
 
+    // --- 4. Tropospheric Stratification / DEM Correlation ---
+    let nested_dem_corr = metrics.get("dem_correlation");
     let tropo_corr = metrics
-        .get("tropo_elev_corr")
+        .get("dem_corr_no")
+        .or_else(|| nested_dem_corr.and_then(|d| d.get("no")))
+        .or_else(|| metrics.get("tropo_elev_corr"))
         .or_else(|| metrics.get("tropo_elev_corr_before"))
+        .and_then(Value::as_f64);
+    let tropo_corr_after = metrics
+        .get("dem_corr_corrected")
+        .or_else(|| nested_dem_corr.and_then(|d| d.get("corrected")))
+        .or_else(|| metrics.get("tropo_elev_corr_after"))
         .and_then(Value::as_f64);
     let tropo_method = metrics
         .get("tropo_method")
         .or_else(|| metrics.get("tropoMethod"))
+        .or_else(|| metrics.get("base_mode"))
         .and_then(Value::as_str)
         .unwrap_or("no")
         .trim()
@@ -1079,9 +1291,9 @@ pub fn diagnose_insar_qc_metrics(metrics: &Value) -> QcDiagnosis {
     if tropo_method == "no" && tropo_corr.is_some_and(|r| r.is_finite() && r.abs() >= 0.45) {
         let r = tropo_corr.unwrap_or(0.0);
         let mut ev = Map::new();
-        ev.insert("tropo_elev_corr".to_owned(), json!(r));
-        if let Some(after) = metrics.get("tropo_elev_corr_after").and_then(Value::as_f64) {
-            ev.insert("tropo_elev_corr_after".to_owned(), json!(after));
+        ev.insert("dem_corr_no".to_owned(), json!(r));
+        if let Some(after) = tropo_corr_after {
+            ev.insert("dem_corr_corrected".to_owned(), json!(after));
         }
         findings.push(QcFinding {
             code: "INSAR_TROPO_ELEVATION_CORR_HIGH".to_owned(),
@@ -1137,7 +1349,7 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
     let mut merged_metrics = Map::new();
     let mut project_summary = Value::Null;
     if args.project_id.is_some() || args.root_dir.is_some() {
-        match inspect_project(
+        match inspect_project_readonly(
             &runtime.project_state,
             &runtime.ifg_state,
             data_dir,
@@ -1149,7 +1361,9 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
             Ok(insp) => {
                 for qc in &insp.qc_reports {
                     for (k, v) in &qc.metrics {
-                        merged_metrics.insert(k.clone(), v.clone());
+                        if !v.is_null() && !k.ends_with("_data_url") {
+                            merged_metrics.insert(k.clone(), v.clone());
+                        }
                     }
                     if !qc.warnings.is_empty() {
                         let arr = merged_metrics
@@ -1157,12 +1371,19 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
                             .or_insert_with(|| Value::Array(Vec::new()));
                         if let Some(vec) = arr.as_array_mut() {
                             for w in &qc.warnings {
-                                vec.push(Value::String(w.clone()));
+                                let w_val = Value::String(w.clone());
+                                if !vec.contains(&w_val) {
+                                    vec.push(w_val);
+                                }
                             }
                         }
                     }
                 }
-                if let Some(tm) = insp.effective_params.get("tropo_method") {
+                if let Some(tm) = insp
+                    .effective_params
+                    .get("tropo_method")
+                    .or_else(|| insp.effective_params.get("tropoMethod"))
+                {
                     merged_metrics
                         .entry("tropo_method".to_owned())
                         .or_insert_with(|| tm.clone());
@@ -1178,11 +1399,6 @@ fn exec_inspect_qc(input: &Value, data_dir: &Path, runtime: &InsarAssistantRunti
             Err(err) => {
                 return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
             }
-        }
-    }
-    if let Some(Value::Object(override_map)) = args.metrics_override {
-        for (k, v) in override_map {
-            merged_metrics.insert(k, v);
         }
     }
     let diagnosis = diagnose_insar_qc_metrics(&Value::Object(merged_metrics));
@@ -1277,6 +1493,23 @@ fn exec_preflight_sbas(input: &Value) -> Value {
     }
 }
 
+fn to_local_burst_pair_inputs(
+    arg: LocalBurstInputsArg,
+    fallback_dem: Option<&str>,
+) -> LocalBurstPairInputs {
+    LocalBurstPairInputs {
+        master_tiff: arg.master_tiff,
+        master_xml: arg.master_xml,
+        secondary_tiff: arg.secondary_tiff,
+        secondary_xml: arg.secondary_xml,
+        dem_path: arg.dem_path.or_else(|| fallback_dem.map(ToOwned::to_owned)),
+        master_eof: arg.master_eof,
+        secondary_eof: arg.secondary_eof,
+        extra_burst_pairs: Vec::new(),
+        esd_enabled: arg.esd_enabled.unwrap_or(true),
+    }
+}
+
 fn exec_create_or_configure(
     input: &Value,
     data_dir: &Path,
@@ -1290,7 +1523,7 @@ fn exec_create_or_configure(
     if args.project_id.is_none() {
         let name = args.name.unwrap_or_default();
         let root_dir = args.root_dir.unwrap_or_default();
-        match create_project(
+        let created = match create_project(
             &runtime.project_state,
             data_dir,
             &InsarProjectCreateRequest {
@@ -1303,33 +1536,157 @@ fn exec_create_or_configure(
                 aoi_summary: None,
             },
         ) {
-            Ok(created) => {
-                runtime.emit_project_updated(&created.project_id, "created", None);
-                json!({
-                    "ok": true,
-                    "tool_id": tool_id,
-                    "action": "created",
-                    "project_id": created.project_id,
-                })
+            Ok(c) => c,
+            Err(err) => {
+                return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
             }
-            Err(err) => err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key)),
-        }
-    } else {
-        let local_sbas_inputs = args.epochs.map(|eps| {
-            Some(LocalSbasStackInputs {
-                epochs: eps
-                    .into_iter()
-                    .map(|e| LocalSbasEpochInput {
-                        date: e.date,
-                        tiff_path: e.tiff_path,
-                        xml_path: e.xml_path,
-                        eof_path: e.eof_path,
+        };
+        let has_config = args.param_overrides.is_some()
+            || args.local_burst_inputs.is_some()
+            || args.epochs.is_some()
+            || args.dem_path.is_some();
+        if has_config {
+            let local_burst_inputs = args
+                .local_burst_inputs
+                .map(|b| Some(to_local_burst_pair_inputs(b, args.dem_path.as_deref())))
+                .or_else(|| {
+                    if args.active_recipe_id == Some(InsarSopRecipeId::Sop01LocalDinsar)
+                        && args.dem_path.is_some()
+                    {
+                        Some(Some(LocalBurstPairInputs {
+                            dem_path: args.dem_path.clone(),
+                            esd_enabled: true,
+                            ..LocalBurstPairInputs::default()
+                        }))
+                    } else {
+                        None
+                    }
+                });
+            let local_sbas_inputs = args
+                .epochs
+                .map(|eps| {
+                    Some(LocalSbasStackInputs {
+                        epochs: eps
+                            .into_iter()
+                            .map(|e| LocalSbasEpochInput {
+                                date: e.date,
+                                tiff_path: e.tiff_path,
+                                xml_path: e.xml_path,
+                                eof_path: e.eof_path,
+                            })
+                            .collect(),
+                        dem_path: args.dem_path.clone(),
                     })
-                    .collect(),
-                dem_path: args.dem_path.clone(),
+                })
+                .or_else(|| {
+                    if args.active_recipe_id == Some(InsarSopRecipeId::Sop02LocalSbas)
+                        && args.dem_path.is_some()
+                    {
+                        Some(Some(LocalSbasStackInputs {
+                            epochs: Vec::new(),
+                            dem_path: args.dem_path.clone(),
+                        }))
+                    } else {
+                        None
+                    }
+                });
+            if let Err(err) = update_project_recipe(
+                &runtime.project_state,
+                &runtime.ifg_state,
+                data_dir,
+                &InsarProjectUpdateRecipeRequest {
+                    project_id: Some(created.project_id.clone()),
+                    root_dir: None,
+                    active_recipe_id: args.active_recipe_id,
+                    active_l2_engine: args.active_l2_engine,
+                    param_overrides: args.param_overrides,
+                    linked_manifest_id: None,
+                    linked_mintpy_workspace_dir: None,
+                    local_burst_inputs,
+                    local_sbas_inputs,
+                    aoi_summary: None,
+                },
+            ) {
+                return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
+            }
+        }
+        runtime.emit_project_updated(&created.project_id, "created", None);
+        json!({
+            "ok": true,
+            "tool_id": tool_id,
+            "action": "created",
+            "project_id": created.project_id,
+            "configured": has_config,
+        })
+    } else {
+        let existing_manifest = inspect_project_readonly(
+            &runtime.project_state,
+            &runtime.ifg_state,
+            data_dir,
+            &InsarProjectInspectRequest {
+                project_id: args.project_id.clone(),
+                root_dir: args.root_dir.clone(),
+            },
+        )
+        .ok()
+        .map(|i| i.manifest);
+
+        let local_burst_inputs = args
+            .local_burst_inputs
+            .map(|b| Some(to_local_burst_pair_inputs(b, args.dem_path.as_deref())))
+            .or_else(|| {
+                if let (Some(ref dem), Some(ref m)) = (&args.dem_path, &existing_manifest) {
+                    if let Some(mut cur) = m.local_burst_inputs.clone() {
+                        cur.dem_path = Some(dem.clone());
+                        return Some(Some(cur));
+                    }
+                    if args.active_recipe_id.unwrap_or(m.active_recipe_id)
+                        == InsarSopRecipeId::Sop01LocalDinsar
+                    {
+                        return Some(Some(LocalBurstPairInputs {
+                            dem_path: Some(dem.clone()),
+                            esd_enabled: true,
+                            ..LocalBurstPairInputs::default()
+                        }));
+                    }
+                }
+                None
+            });
+
+        let local_sbas_inputs = args
+            .epochs
+            .map(|eps| {
+                Some(LocalSbasStackInputs {
+                    epochs: eps
+                        .into_iter()
+                        .map(|e| LocalSbasEpochInput {
+                            date: e.date,
+                            tiff_path: e.tiff_path,
+                            xml_path: e.xml_path,
+                            eof_path: e.eof_path,
+                        })
+                        .collect(),
+                    dem_path: args.dem_path.clone(),
+                })
             })
-        });
-        let local_burst_inputs: Option<Option<LocalBurstPairInputs>> = None;
+            .or_else(|| {
+                if let (Some(ref dem), Some(ref m)) = (&args.dem_path, &existing_manifest) {
+                    if let Some(mut cur) = m.local_sbas_inputs.clone() {
+                        cur.dem_path = Some(dem.clone());
+                        return Some(Some(cur));
+                    }
+                    if args.active_recipe_id.unwrap_or(m.active_recipe_id)
+                        == InsarSopRecipeId::Sop02LocalSbas
+                    {
+                        return Some(Some(LocalSbasStackInputs {
+                            epochs: Vec::new(),
+                            dem_path: Some(dem.clone()),
+                        }));
+                    }
+                }
+                None
+            });
+
         match update_project_recipe(
             &runtime.project_state,
             &runtime.ifg_state,
@@ -1379,6 +1736,42 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
+    let master_tiff = PathBuf::from(args.master_tiff.trim());
+    let master_xml = PathBuf::from(args.master_xml.trim());
+    let secondary_tiff = PathBuf::from(args.secondary_tiff.trim());
+    let secondary_xml = PathBuf::from(args.secondary_xml.trim());
+    let (pair_slug, rslc_slug) = match derive_output_slugs(
+        &master_xml,
+        &master_tiff,
+        &secondary_xml,
+        &secondary_tiff,
+        1,
+    ) {
+        Ok(slugs) => slugs,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
+    let _run_guard = match try_claim_dinsar_run(&project_id) {
+        Ok(g) => g,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
+    let out_dir = match resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &pair_slug, true)
+    {
+        Ok(p) => p,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
+    let rslc_dir = match resolve_contained_output_dir(&canon_root, "02_RSLC_Pool", &rslc_slug, true)
+    {
+        Ok(p) => p,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
     let unwrap_method = match args.unwrap_method.as_deref() {
         Some(raw) => match UnwrapMethod::parse(raw) {
             Ok(m) => m,
@@ -1386,12 +1779,11 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
         },
         None => UnwrapMethod::Mcf,
     };
-    let out_dir = canon_root.join("03_Ifg_Stacks").join("agent_burst_pair");
     let mut req = BurstIfgRequest::new(
-        PathBuf::from(args.master_tiff.trim()),
-        PathBuf::from(args.master_xml.trim()),
-        PathBuf::from(args.secondary_tiff.trim()),
-        PathBuf::from(args.secondary_xml.trim()),
+        master_tiff,
+        master_xml,
+        secondary_tiff,
+        secondary_xml,
         out_dir,
     );
     req.master_eof = args.master_eof.as_deref().map(|s| PathBuf::from(s.trim()));
@@ -1402,6 +1794,9 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
     req.dem_path = args.dem_path.as_deref().map(|s| PathBuf::from(s.trim()));
     req.multilook_range = args.multilook_range.unwrap_or(10);
     req.multilook_azimuth = args.multilook_azimuth.unwrap_or(2);
+    req.write_rslc = true;
+    req.rslc_output_dir = Some(rslc_dir);
+    req.include_preview_legend = false;
     req.unwrap = UnwrapConfig {
         method: unwrap_method,
         coherence_threshold: args.coherence_threshold.unwrap_or(0.25),
@@ -1409,6 +1804,50 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
     };
     match run_single_burst_dinsar(&req, None) {
         Ok(res) => {
+            let sig = LocalBurstRunSignature {
+                master_tiff: args.master_tiff.trim().to_owned(),
+                master_xml: args.master_xml.trim().to_owned(),
+                secondary_tiff: args.secondary_tiff.trim().to_owned(),
+                secondary_xml: args.secondary_xml.trim().to_owned(),
+                dem_path: args
+                    .dem_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                master_eof: args
+                    .master_eof
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                secondary_eof: args
+                    .secondary_eof
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                multilook_range: req.multilook_range,
+                multilook_azimuth: req.multilook_azimuth,
+                write_rslc: true,
+                goldstein_enabled: req.goldstein.enabled,
+                goldstein_alpha_mode: if req.goldstein.alpha_override.is_some() {
+                    "fixed".to_owned()
+                } else {
+                    "adaptive".to_owned()
+                },
+                goldstein_alpha: req.goldstein.alpha_override.unwrap_or(0.5),
+                unwrap_method: Some(req.unwrap.method.as_str().to_owned()),
+                unwrap_coherence_threshold: req.unwrap.coherence_threshold,
+                unwrap_min_component_pixels: req.unwrap.min_component_pixels,
+                geocode_enabled: req.geocode.enabled,
+                geocode_resolution_deg: req.geocode.resolution_deg,
+                extra_burst_pairs: Vec::new(),
+                esd_enabled: true,
+            };
+            if let Err(err) = write_run_signature_atomic(&res.output_dir, &canon_root, &sig) {
+                return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
+            }
             runtime.emit_project_updated(&project_id, "local_dinsar_done", None);
             runtime.emit_map_overlay_ready(
                 &project_id,
@@ -1420,6 +1859,7 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
                 "ok": true,
                 "tool_id": tool_id,
                 "project_id": project_id,
+                "pair_slug": pair_slug,
                 "qc_report": res.qc_report,
             })
         }
@@ -1448,58 +1888,236 @@ fn exec_run_local_sbas_and_mintpy(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
-    let unwrap_method = match args.unwrap_method.as_deref() {
-        Some(raw) => match UnwrapMethod::parse(raw) {
-            Ok(m) => m,
-            Err(e) => return err_response(tool_id, "TOOL_ARGS_INVALID", e),
-        },
-        None => UnwrapMethod::Mcf,
-    };
-    let out_dir = canon_root.join("03_Ifg_Stacks").join("local_sbas_stack");
-    let req = LocalSbasStackRequest {
+    let preview_out_dir =
+        match resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", false)
+        {
+            Ok(p) => p,
+            Err(err) => {
+                return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+            }
+        };
+    let ipc_req = LocalSbasStackIpcRequest {
+        project_id: Some(project_id.clone()),
+        root_dir: args.root_dir.clone(),
         epochs: args
             .epochs
             .into_iter()
-            .map(|e| LocalEpochBurstInput {
+            .map(|e| LocalSbasEpochInput {
                 date: e.date,
-                tiff_path: PathBuf::from(e.tiff_path.trim()),
-                xml_path: PathBuf::from(e.xml_path.trim()),
-                eof_path: e.eof_path.as_deref().map(|s| PathBuf::from(s.trim())),
-                burst_selector: None,
+                tiff_path: e.tiff_path,
+                xml_path: e.xml_path,
+                eof_path: e.eof_path,
             })
             .collect(),
-        dem_path: args.dem_path.as_deref().map(|s| PathBuf::from(s.trim())),
-        output_dir: out_dir,
-        network: LocalStackNetworkConfig {
-            max_temporal_baseline_days: args.max_temporal_baseline_days.unwrap_or(60.0),
-            max_perp_baseline_m: args.max_perp_baseline_m.unwrap_or(200.0),
-            k_nearest: args.k_nearest.unwrap_or(3),
-            multilook_range: args.multilook_range.unwrap_or(10),
-            multilook_azimuth: args.multilook_azimuth.unwrap_or(2),
-            unwrap: UnwrapConfig {
-                method: unwrap_method,
-                coherence_threshold: args.coherence_threshold.unwrap_or(0.25),
-                ..UnwrapConfig::default()
-            },
-            ..LocalStackNetworkConfig::default()
+        dem_path: args.dem_path.clone(),
+        max_temporal_baseline_days: args.max_temporal_baseline_days,
+        max_perp_baseline_m: args.max_perp_baseline_m,
+        k_nearest: args.k_nearest,
+        ensure_connected_mst: Some(true),
+        multilook_range: args.multilook_range,
+        multilook_azimuth: args.multilook_azimuth,
+        unwrap_method: args.unwrap_method.clone(),
+        coherence_threshold: args.coherence_threshold,
+        geocode_resolution_deg: None,
+        resume_skip_valid: Some(true),
+        overwrite: Some(false),
+    };
+    let (mut engine_req, sig) = match build_sbas_engine_request(&ipc_req, preview_out_dir) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
+    if let Err(e) = engine_preflight_sbas(&engine_req) {
+        return err_response(tool_id, "INSAR_L2_PREFLIGHT_FAILED", e);
+    }
+    let cancel_flag = match try_claim_sbas_run(&project_id) {
+        Ok(f) => f,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
+    let _guard = CancelGuard::new(project_id.clone(), Arc::clone(&cancel_flag));
+    let out_dir = match resolve_contained_output_dir(
+        &canon_root,
+        "03_Ifg_Stacks",
+        "local_sbas_stack",
+        true,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
+    engine_req.output_dir = out_dir.clone();
+
+    let report = match engine_run_sbas(&engine_req, Some(&cancel_flag), None) {
+        Ok(r) => r,
+        Err(e) => return err_response(tool_id, "INSAR_L2_RUN_FAILED", e),
+    };
+
+    if let Err(err) = write_sbas_signature_atomic(&out_dir, &canon_root, &sig) {
+        return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
+    }
+
+    let out_dir_str = out_dir.to_string_lossy().into_owned();
+    if let Err(err) = update_project_recipe(
+        &runtime.project_state,
+        &runtime.ifg_state,
+        data_dir,
+        &InsarProjectUpdateRecipeRequest {
+            project_id: Some(project_id.clone()),
+            root_dir: None,
+            active_recipe_id: None,
+            active_l2_engine: None,
+            param_overrides: None,
+            linked_manifest_id: None,
+            linked_mintpy_workspace_dir: Some(Some(out_dir_str.clone())),
+            local_burst_inputs: None,
+            local_sbas_inputs: None,
+            aoi_summary: None,
+        },
+    ) {
+        return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
+    }
+
+    runtime.emit_project_updated(&project_id, "local_sbas_done", None);
+
+    let run_mintpy = args.run_mintpy.unwrap_or(false);
+    if !run_mintpy {
+        return json!({
+            "ok": true,
+            "tool_id": tool_id,
+            "project_id": project_id,
+            "run_mintpy_requested": false,
+            "mintpy_executed": false,
+            "pair_count": report.pair_count,
+            "completed_pairs": report.completed_pairs,
+            "resumed_pairs": report.resumed_pairs,
+            "warnings": report.warnings,
+        });
+    }
+
+    let mp = args.mintpy_params.as_ref();
+    let mintpy_req = InsarPipelineRunRequest {
+        input_dir: out_dir_str.clone(),
+        workspace_dir: out_dir_str,
+        params: InsarPipelineConfigParams {
+            network_coherence_based: mp.and_then(|p| p.coherence_threshold).map(|_| true),
+            network_min_coherence: mp.and_then(|p| p.coherence_threshold),
+            tropo_method: mp.and_then(|p| p.tropo_method.clone()),
+            unwrap_error_method: mp.and_then(|p| p.unwrap_error_method.clone()),
+            reference_lalo: mp.and_then(|p| p.reference_lalo.clone()),
+            allow_temp_for_test: cfg!(test),
+            ..InsarPipelineConfigParams::default()
         },
     };
-    match engine_run_sbas(&req, None, None) {
-        Ok(report) => {
-            runtime.emit_project_updated(&project_id, "local_sbas_done", None);
-            let run_mintpy = args.run_mintpy.unwrap_or(false);
+    match run_pipeline(&runtime.mintpy_runtime, data_dir, &mintpy_req) {
+        Ok(mintpy_status) => {
+            runtime.emit_project_updated(&project_id, "local_sbas_mintpy_done", None);
             json!({
                 "ok": true,
                 "tool_id": tool_id,
                 "project_id": project_id,
-                "run_mintpy_requested": run_mintpy,
+                "run_mintpy_requested": true,
+                "mintpy_executed": true,
+                "mintpy_status": mintpy_status,
                 "pair_count": report.pair_count,
                 "completed_pairs": report.completed_pairs,
                 "resumed_pairs": report.resumed_pairs,
                 "warnings": report.warnings,
             })
         }
-        Err(e) => err_response(tool_id, "INSAR_L2_RUN_FAILED", e),
+        Err(err) => sanitize(
+            &json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "project_id": project_id,
+                "code": err.code,
+                "error": err.context.unwrap_or(err.message_key),
+                "sbas_completed": true,
+                "run_mintpy_requested": true,
+                "mintpy_executed": true,
+                "mintpy_status": "failed",
+                "pair_count": report.pair_count,
+                "completed_pairs": report.completed_pairs,
+                "resumed_pairs": report.resumed_pairs,
+                "warnings": report.warnings,
+            }),
+            MAX_SANITIZED_OUTPUT_BYTES,
+        ),
+    }
+}
+
+fn verify_overlay_artifact_exists(
+    insp: &crate::insar_project::InsarProjectInspection,
+    source_kind: &str,
+    layer_kind: &str,
+) -> Result<(), String> {
+    match source_kind {
+        "local_burst_dinsar" => {
+            let metric_key = match layer_kind {
+                "los_displacement" => "map_overlay_los_3857_data_url",
+                "wrapped_phase" => "map_overlay_phase_3857_data_url",
+                "coherence" => "map_overlay_coh_3857_data_url",
+                other => {
+                    return Err(format!(
+                        "layer_kind `{other}` is not produced by local_burst_dinsar"
+                    ))
+                }
+            };
+            let has_overlay = insp
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "l2_local_coreg_ifg")
+                .and_then(|r| r.metrics.get(metric_key))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_overlay {
+                return Err(format!(
+                    "missing local_burst_dinsar overlay artifact `{layer_kind}` on disk"
+                ));
+            }
+            Ok(())
+        }
+        "local_sbas_mintpy" => {
+            let candidate_files: &[&str] = match layer_kind {
+                "velocity" => &["mintpy/velocity.h5", "mintpy/geo/geo_velocity.h5"],
+                "coherence" => &[
+                    "mintpy/temporalCoherence.h5",
+                    "mintpy/avgSpatialCoh.h5",
+                    "mintpy/geo/geo_temporalCoherence.h5",
+                    "mintpy/geo/geo_avgSpatialCoh.h5",
+                ],
+                "los_displacement" => &["mintpy/timeseries.h5", "mintpy/geo/geo_timeseries.h5"],
+                other => {
+                    return Err(format!(
+                        "layer_kind `{other}` is not produced by local_sbas_mintpy"
+                    ))
+                }
+            };
+            let ws_has_file = insp
+                .manifest
+                .linked_mintpy_workspace_dir
+                .as_deref()
+                .is_some_and(|ws| {
+                    let base = Path::new(ws);
+                    candidate_files.iter().any(|rel| base.join(rel).is_file())
+                });
+            let run_has_preview = layer_kind == "velocity"
+                && insp.manifest.runs.iter().any(|r| {
+                    r.preview_png_data_url
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+            if !ws_has_file && !run_has_preview {
+                return Err(format!(
+                    "missing local_sbas_mintpy artifact `{layer_kind}` on disk"
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported source_kind `{other}`")),
     }
 }
 
@@ -1513,17 +2131,25 @@ fn exec_push_result_to_map(
         Ok(a) => a,
         Err(e) => return e,
     };
-    let (project_id, _canon_root) = match resolve_canonical_project_root(
+    let insp = match inspect_project_readonly(
         &runtime.project_state,
+        &runtime.ifg_state,
         data_dir,
-        args.project_id.as_deref(),
-        args.root_dir.as_deref(),
+        &InsarProjectInspectRequest {
+            project_id: args.project_id.clone(),
+            root_dir: args.root_dir.clone(),
+        },
     ) {
-        Ok(pair) => pair,
+        Ok(i) => i,
         Err(err) => {
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
+    if let Err(reason) = verify_overlay_artifact_exists(&insp, &args.source_kind, &args.layer_kind)
+    {
+        return err_response(tool_id, "INSAR_MAP_OVERLAY_MISSING", reason);
+    }
+    let project_id = insp.manifest.project_id;
     runtime.emit_map_overlay_ready(
         &project_id,
         &args.source_kind,
@@ -1540,6 +2166,39 @@ fn exec_push_result_to_map(
     })
 }
 
+fn token_contains_local_path_or_secret(tok: &str) -> (&'static str, bool) {
+    let lower = tok.to_ascii_lowercase();
+    if lower.contains("signature=")
+        || lower.contains("x-amz-security-token=")
+        || lower.contains("access_token=")
+        || lower.contains("api_key=")
+        || lower.contains("token=")
+    {
+        return ("[redacted]", true);
+    }
+    let stripped = tok
+        .trim_start_matches(['\'', '"', '(', '[', '{', '<', '`'])
+        .trim_end_matches([
+            '\'', '"', ')', ']', '}', '>', '`', ',', ';', ':', '.', '!', '?',
+        ]);
+    let lower_s = stripped.to_ascii_lowercase();
+    let has_unix_abs = lower_s.contains("/users/")
+        || lower_s.contains("/volumes/")
+        || lower_s.contains("/home/")
+        || lower_s.contains("/private/")
+        || lower_s.contains("/var/")
+        || lower_s.contains("/tmp/");
+    let has_unc = stripped.contains("\\\\") || stripped.starts_with("//");
+    let has_win_drive = stripped
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && (w[2] == b'\\' || w[2] == b'/'));
+    if has_unix_abs || has_unc || has_win_drive {
+        return ("[local]", true);
+    }
+    ("", false)
+}
+
 fn scrub_prose(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     if lower.contains("signature=")
@@ -1550,29 +2209,12 @@ fn scrub_prose(text: &str) -> String {
         return "[redacted]".to_owned();
     }
     let mut out = String::with_capacity(text.len());
-    for (idx, chunk) in text.split_inclusive(char::is_whitespace).enumerate() {
-        let _ = idx;
+    for chunk in text.split_inclusive(char::is_whitespace) {
         let trimmed = chunk.trim_end_matches(char::is_whitespace);
         let ws = &chunk[trimmed.len()..];
-        let lower_tok = trimmed.to_ascii_lowercase();
-        let is_local_abs = trimmed.starts_with(concat!("/", "Users/"))
-            || trimmed.starts_with(concat!("/", "Volumes/"))
-            || trimmed.starts_with("/home/")
-            || trimmed.starts_with("/var/")
-            || trimmed.starts_with("/private/")
-            || trimmed.starts_with("/tmp/")
-            || trimmed.starts_with("\\\\")
-            || (trimmed.len() >= 3
-                && trimmed.as_bytes()[0].is_ascii_alphabetic()
-                && trimmed.as_bytes()[1] == b':'
-                && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/'));
-        let is_secret = lower_tok.contains("signature=")
-            || lower_tok.contains("x-amz-security-token=")
-            || lower_tok.contains("token=");
-        if is_secret {
-            out.push_str("[redacted]");
-        } else if is_local_abs {
-            out.push_str("[local]");
+        let (replacement, hit) = token_contains_local_path_or_secret(trimmed);
+        if hit {
+            out.push_str(replacement);
         } else {
             out.push_str(trimmed);
         }
@@ -1650,6 +2292,8 @@ pub fn sanitize(value: &Value, max_bytes: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hyp3::{write_atomic_json, HYP3_JOBS_FILENAME};
+    use crate::insar_project::{create_project, InsarProjectCreateRequest, InsarSopRecipeId};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1664,16 +2308,34 @@ mod tests {
         dir
     }
 
-    fn snapshot_dir(root: &Path) -> Vec<(String, u64)> {
-        let mut out = Vec::new();
-        if let Ok(entries) = fs::read_dir(root) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().into_owned();
-                let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                out.push((name, len));
+    fn snapshot_dir_recursive(root: &Path) -> Vec<(String, u64, u128)> {
+        fn walk(base: &Path, cur: &Path, out: &mut Vec<(String, u64, u128)>) {
+            if let Ok(entries) = fs::read_dir(cur) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    let rel = p
+                        .strip_prefix(base)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .into_owned();
+                    let md = fs::symlink_metadata(&p).unwrap();
+                    if md.is_dir() {
+                        out.push((format!("{rel}/"), 0, 0));
+                        walk(base, &p, out);
+                    } else {
+                        let mtime = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        out.push((rel, md.len(), mtime));
+                    }
+                }
             }
         }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
         out.sort();
         out
     }
@@ -1690,36 +2352,75 @@ mod tests {
             assert!(!is_read_only(t));
             assert!(is_side_effect(t));
         }
-        assert_eq!(extension_tools().len(), 7);
+        let tools = extension_tools();
+        assert_eq!(tools.len(), 7);
+        let inspect = tools
+            .iter()
+            .find(|t| t.name == "insar_project_inspect_qc")
+            .unwrap();
+        assert!(
+            inspect.parameters["properties"]
+                .get("metrics_override")
+                .is_none(),
+            "metrics_override must be removed from production schema"
+        );
     }
 
     #[test]
-    fn read_only_tools_perform_zero_writes() {
-        let base = temp_dir("ro_zero_write");
+    fn read_only_tools_perform_zero_writes_even_with_pending_hyp3_backfill() {
+        let base = temp_dir("ro_zero_write_backfill");
         let data_dir = base.join("data");
         let proj_dir = base.join("proj");
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&proj_dir).unwrap();
-        let rt = InsarAssistantRuntime::new(
-            InsarProjectRuntimeState::new(),
-            IfgManifestRuntimeState::new(),
-            InsarMintpyRuntimeState::new(),
-        );
-        let before_data = snapshot_dir(&data_dir);
-        let before_proj = snapshot_dir(&proj_dir);
 
-        let _ = execute(
-            "insar_project_inspect_qc",
+        // Seed a legacy HyP3 job that normal list_manifests would backfill to ifg_manifests.
+        let fake_zip = proj_dir.join("scene.zip");
+        fs::write(&fake_zip, b"fake").unwrap();
+        write_atomic_json(
+            &data_dir.join(HYP3_JOBS_FILENAME),
             &json!({
-                "metrics_override": {
-                    "dem_coverage_ratio": 0.995,
-                    "tropo_elev_corr": 0.1,
-                    "tropo_method": "no"
-                }
+                "schema_version": 1,
+                "jobs": [{
+                    "job_id": "job-backfill-test",
+                    "name": "backfill-batch",
+                    "job_type": "INSAR_GAMMA",
+                    "status_code": "SUCCEEDED",
+                    "request_time": "2026-10-01T00:00:00Z",
+                    "deployment": "prod",
+                    "files": [{ "filename": "scene.zip", "url": "https://example.com/scene.zip" }],
+                    "local_path": fake_zip.to_string_lossy()
+                }]
             }),
+        )
+        .unwrap();
+
+        let rt = InsarAssistantRuntime::default();
+        let created = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "Linked".to_owned(),
+                root_dir: proj_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop03Hyp3MintpySbas),
+                active_l2_engine: None,
+                linked_manifest_id: Some("hyp3:backfill-batch".to_owned()),
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let before_data = snapshot_dir_recursive(&data_dir);
+        let before_proj = snapshot_dir_recursive(&proj_dir);
+
+        let res = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": created.project_id }),
             &data_dir,
             &rt,
         );
+        assert_eq!(res["ok"], true);
         let _ = execute(
             "insar_preflight_local_dinsar",
             &json!({
@@ -1743,13 +2444,14 @@ mod tests {
             &rt,
         );
 
-        assert_eq!(snapshot_dir(&data_dir), before_data);
-        assert_eq!(snapshot_dir(&proj_dir), before_proj);
+        assert_eq!(snapshot_dir_recursive(&data_dir), before_data);
+        assert_eq!(snapshot_dir_recursive(&proj_dir), before_proj);
+        assert!(!data_dir.join("ifg_manifests.v1.json").exists());
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn validates_paths_subswaths_and_rejects_traversal_and_symlinks() {
+    fn validates_paths_subswaths_and_rejects_traversal_unc_drive_rel_and_symlinks() {
         let trav = validate_input(
             "insar_preflight_local_dinsar",
             &json!({
@@ -1762,15 +2464,26 @@ mod tests {
         .expect("traversal must fail");
         assert_eq!(trav["code"], "INSAR_PROJECT_OUTSIDE_ROOT");
 
-        let unc = validate_input(
+        for bad_path in [
+            "\\\\server\\share\\proj",
+            "//server/share/proj",
+            "\\\\?\\C:\\proj",
+            "C:relative_dir",
+        ] {
+            let err = validate_input(
+                "insar_project_create_or_configure",
+                &json!({ "name": "bad", "root_dir": bad_path }),
+            )
+            .unwrap_or_else(|| panic!("expected rejection for {bad_path}"));
+            assert_eq!(err["code"], "INSAR_PROJECT_OUTSIDE_ROOT", "for {bad_path}");
+        }
+
+        let sys_err = validate_input(
             "insar_project_create_or_configure",
-            &json!({
-                "name": "bad",
-                "root_dir": "\\\\server\\share\\proj"
-            }),
+            &json!({ "name": "sys", "root_dir": "/etc/evil_proj" }),
         )
-        .expect("UNC must fail");
-        assert_eq!(unc["code"], "INSAR_PROJECT_OUTSIDE_ROOT");
+        .expect("system dir must fail pre-approval");
+        assert_eq!(sys_err["code"], "INSAR_PROJECT_OUTSIDE_ROOT");
 
         let bad_sw = validate_input(
             "insar_preflight_local_dinsar",
@@ -1795,10 +2508,7 @@ mod tests {
             symlink(&real_dir, &sym_dir).unwrap();
             let err = validate_input(
                 "insar_project_create_or_configure",
-                &json!({
-                    "name": "sym",
-                    "root_dir": sym_dir.to_string_lossy()
-                }),
+                &json!({ "name": "sym", "root_dir": sym_dir.to_string_lossy() }),
             )
             .expect("symlink root must fail");
             assert_eq!(err["code"], "INSAR_PROJECT_OUTSIDE_ROOT");
@@ -1807,11 +2517,12 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_local_paths_tokens_and_caps_at_24kib() {
+    fn sanitize_strips_quoted_and_inline_local_paths_tokens_and_caps_at_24kib() {
         let noisy = json!({
             "ok": true,
             "tool_id": "insar_project_inspect_qc",
-            "note": concat!("Failed reading /", "Users/alice/secret.tif and C:\\Users\\bob\\a.tif"),
+            "note": concat!("Failed reading /", "Users/alice/secret.tif and 'D:/Private/scene.tif'"),
+            "quoted_unix": concat!("error on '/", "Volumes/SSD_512GB/secret/a.tif': unreadable"),
             "token_note": "https://example.com/a?X-Amz-Security-Token=SECRET123&Signature=ABC",
             "findings": (0..400).map(|i| json!({
                 "code": format!("WARN_{i}"),
@@ -1822,63 +2533,178 @@ mod tests {
         });
         let clean = sanitize(&noisy, MAX_SANITIZED_OUTPUT_BYTES);
         let serialized = serde_json::to_string(&clean).unwrap();
-        assert!(
-            serialized.len() <= MAX_SANITIZED_OUTPUT_BYTES,
-            "sanitized size {} exceeds 24 KiB",
-            serialized.len()
-        );
+        assert!(serialized.len() <= MAX_SANITIZED_OUTPUT_BYTES);
         assert!(!serialized.contains(concat!("/", "Users/alice")));
-        assert!(!serialized.contains("C:\\Users\\bob"));
+        assert!(!serialized.contains("D:/Private/scene.tif"));
+        assert!(!serialized.contains(concat!("/", "Volumes/SSD_512GB")));
         assert!(!serialized.contains("SECRET123"));
         assert_eq!(clean["truncated"], true);
     }
 
     #[test]
-    fn physics_qc_rules_diagnose_xiongba_and_dingri_deterministically() {
-        let xiongba = diagnose_insar_qc_metrics(&json!({
-            "dem_coverage_ratio": 1.0,
-            "tropo_elev_corr_before": 0.706,
-            "tropo_elev_corr_after": -0.087,
-            "tropo_method": "no"
-        }));
-        assert!(xiongba
-            .findings
-            .iter()
-            .any(|f| f.code == "INSAR_TROPO_ELEVATION_CORR_HIGH"));
-        assert!(xiongba
-            .param_suggestions
-            .iter()
-            .any(|s| s.key == "tropoMethod" && s.suggested_value == "height_correlation"));
+    fn inspect_qc_reads_real_on_disk_xiongba_and_dingri_fixtures() {
+        let base = temp_dir("real_disk_qc");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let rt = InsarAssistantRuntime::default();
 
-        let dingri = diagnose_insar_qc_metrics(&json!({
-            "dem_coverage_ratio": 0.82,
-            "esd_qc": { "residual_px": 0.03, "converged": false },
-            "unwrap_qc": { "num_components": 4 },
-            "warnings": ["MCF_FALLBACK_TO_QGFF"]
-        }));
-        assert!(dingri
-            .findings
-            .iter()
-            .any(|f| f.code == "INSAR_DEM_LOW_COVERAGE"));
-        assert!(dingri
-            .findings
-            .iter()
-            .any(|f| f.code == "INSAR_ESD_CONVERGENCE_WARN"));
-        assert!(dingri
-            .param_suggestions
-            .iter()
-            .any(|s| s.key == "coherenceThreshold"));
-        assert!(
-            dingri
-                .param_suggestions
-                .iter()
-                .any(|s| s.key == "unwrapErrorMethod"
-                    && s.suggested_value == "bridging_phase_closure")
+        // --- Fixture 1: Xiongba SOP-02 with mode_quality.json (`dem_correlation.no = 0.706`) ---
+        let xb_dir = base.join("xiongba");
+        fs::create_dir_all(xb_dir.join("04_Inversion_Runs/mintpy/.eostage")).unwrap();
+        let xb = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "Xiongba".to_owned(),
+                root_dir: xb_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(
+                    xb_dir
+                        .join("04_Inversion_Runs")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        write_atomic_json(
+            &xb_dir.join("04_Inversion_Runs/mintpy/.eostage/mode_quality.json"),
+            &json!({
+                "schema_version": 2,
+                "contract_version": 2,
+                "verdict_id": "v-xb-1",
+                "status": "RISK",
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "reasons": [],
+                "metrics": {
+                    "dem_correlation": { "no": 0.706, "corrected": -0.087 },
+                    "stable_rms": { "no_median_mm": 4.2, "corrected_median_mm": 2.1 }
+                }
+            }),
+        )
+        .unwrap();
+        let xb_qc = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": xb.project_id }),
+            &data_dir,
+            &rt,
         );
+        assert_eq!(xb_qc["ok"], true);
+        let xb_findings = xb_qc["findings"].as_array().unwrap();
+        assert!(xb_findings
+            .iter()
+            .any(|f| f["code"] == "INSAR_TROPO_ELEVATION_CORR_HIGH"));
+        let xb_sugs = xb_qc["param_suggestions"].as_array().unwrap();
+        assert!(xb_sugs
+            .iter()
+            .any(|s| s["key"] == "tropoMethod" && s["suggested_value"] == "height_correlation"));
+
+        // --- Fixture 2: Dingri SOP-01 with real burst_ifg_qc.json schema ---
+        let dg_dir = base.join("dingri");
+        let dg_pair = dg_dir.join("03_Ifg_Stacks/20250101_20250113_IW1_000100_VV_nb2");
+        fs::create_dir_all(&dg_pair).unwrap();
+        let dg = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "Dingri".to_owned(),
+                root_dir: dg_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop01LocalDinsar),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        write_atomic_json(
+            &dg_pair.join("burst_ifg_qc.json"),
+            &json!({
+                "schema_version": 1,
+                "master_burst_id": "m1",
+                "secondary_burst_id": "s1",
+                "platform": "S1A",
+                "subswath": "IW1",
+                "polarization": "VV",
+                "pass_direction": "DESCENDING",
+                "master_date": "2025-01-01",
+                "secondary_date": "2025-01-13",
+                "radar_wavelength_m": 0.05546576,
+                "multilook": [10, 2],
+                "coherence_window": [5, 5],
+                "output_shape": [100, 100],
+                "footprint_wgs84_bbox": [87.0, 28.0, 87.5, 28.5],
+                "temporal_baseline_days": 12.0,
+                "perp_baseline_m": 55.0,
+                "parallel_baseline_m": 10.0,
+                "master_orbit_source": "POEORB",
+                "secondary_orbit_source": "POEORB",
+                "dem_source": "COP30",
+                "dem_coverage_ratio": 0.82,
+                "mean_range_offset_px": 0.0,
+                "mean_azimuth_offset_px": 0.0,
+                "coreg_lut_max_residual_px": 0.02,
+                "warnings": ["PARTIAL_DEM_COVERAGE", "ESD_LOW_CONFIDENCE_SKIPPED"],
+                "valid_pixel_ratio": 0.9,
+                "mean_coherence": 0.45,
+                "median_coherence": 0.42,
+                "p90_coherence": 0.72,
+                "esd_qc": {
+                    "burst_count": 2,
+                    "esd_applied": false,
+                    "esd_azimuth_offset_px": 0.05,
+                    "esd_coherence": 0.22,
+                    "esd_overlap_pixels": 1200,
+                    "esd_iterations": 0,
+                    "warnings": ["ESD_LOW_CONFIDENCE_SKIPPED"]
+                },
+                "unwrap_qc": {
+                    "unwrapper": "mcf",
+                    "unwrapped_valid_ratio": 0.7,
+                    "residue_count": 120,
+                    "residue_density": 0.012,
+                    "connected_components": 4,
+                    "main_component_ratio": 0.65,
+                    "re_wrapped_rmse_rad": 0.1,
+                    "reference_pixel": [10, 10],
+                    "reference_latlon": [28.2, 87.2],
+                    "los_min_mm": -120.0,
+                    "los_max_mm": 80.0,
+                    "los_mean_mm": -3.0,
+                    "los_p98_abs_mm": 90.0
+                },
+                "elapsed_ms_by_stage": {},
+                "total_elapsed_ms": 1500,
+                "artifacts": []
+            }),
+        )
+        .unwrap();
+        let dg_qc = execute(
+            "insar_project_inspect_qc",
+            &json!({ "project_id": dg.project_id }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(dg_qc["ok"], true);
+        let dg_findings = dg_qc["findings"].as_array().unwrap();
+        assert!(dg_findings
+            .iter()
+            .any(|f| f["code"] == "INSAR_DEM_LOW_COVERAGE"));
+        assert!(dg_findings
+            .iter()
+            .any(|f| f["code"] == "INSAR_ESD_CONVERGENCE_WARN"));
+        assert!(dg_findings
+            .iter()
+            .any(|f| f["code"] == "INSAR_UNWRAP_DISCONNECTED"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn plan_digest_is_deterministic_and_detects_tampered_params() {
+    fn plan_digest_is_fail_closed_when_missing_or_tampered() {
         let a = json!({
             "project_id": "p1",
             "epochs": [
@@ -1886,28 +2712,135 @@ mod tests {
                 { "tiff_path": "/tmp/b.tif", "xml_path": "/tmp/b.xml" }
             ],
             "coherence_threshold": 0.25,
-            "dem_path": "/tmp/dem_v1.tif"
-        });
-        let b = json!({
             "dem_path": "/tmp/dem_v1.tif",
-            "coherence_threshold": 0.25,
-            "project_id": "p1",
-            "epochs": [
-                { "xml_path": "/tmp/a.xml", "tiff_path": "/tmp/a.tif" },
-                { "xml_path": "/tmp/b.xml", "tiff_path": "/tmp/b.tif" }
-            ],
-            "_eostage_approval_plan_id": "plan-123"
+            "mintpy_params": { "tropo_method": "no" }
         });
-        let da = compute_plan_digest("insar_run_local_sbas_and_mintpy", &a);
-        let db = compute_plan_digest("insar_run_local_sbas_and_mintpy", &b);
-        assert_eq!(da, db);
+        // Missing digest MUST fail closed.
+        let missing_err = validate_execution_input("insar_run_local_sbas_and_mintpy", &a)
+            .expect("missing digest must fail closed");
+        assert_eq!(missing_err["code"], "AGENT_APPROVAL_REQUIRED");
 
+        // Tampering mintpy_params MUST fail digest verification.
+        let da = compute_plan_digest("insar_run_local_sbas_and_mintpy", &a);
         let mut tampered = a.clone();
-        tampered[PLAN_DIGEST_FIELD] = Value::String(da);
-        tampered["dem_path"] = json!("/tmp/dem_v2.tif");
-        let err = validate_execution_input("insar_run_local_sbas_and_mintpy", &tampered)
-            .expect("tampered digest must fail");
-        assert_eq!(err["code"], "AGENT_APPROVAL_REQUIRED");
+        tampered[PLAN_DIGEST_FIELD] = Value::String(da.clone());
+        tampered["mintpy_params"]["tropo_method"] = json!("height_correlation");
+        let tamper_err = validate_execution_input("insar_run_local_sbas_and_mintpy", &tampered)
+            .expect("tampered mintpy_params must fail");
+        assert_eq!(tamper_err["code"], "AGENT_APPROVAL_REQUIRED");
+
+        let mut valid = a;
+        valid[PLAN_DIGEST_FIELD] = Value::String(da);
+        assert!(validate_execution_input("insar_run_local_sbas_and_mintpy", &valid).is_none());
+    }
+
+    #[test]
+    fn create_or_configure_applies_create_overrides_and_push_verifies_artifacts() {
+        let base = temp_dir("create_and_push");
+        let data_dir = base.join("data");
+        let proj_dir = base.join("proj");
+        fs::create_dir_all(&data_dir).unwrap();
+        let rt = InsarAssistantRuntime::default();
+
+        let created = execute(
+            "insar_project_create_or_configure",
+            &json!({
+                "name": "Configured",
+                "root_dir": proj_dir.to_string_lossy(),
+                "active_recipe_id": "sop_01_local_dinsar",
+                "param_overrides": { "unwrap_method": "quality_guided" },
+                "dem_path": base.join("dem.tif").to_string_lossy()
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["configured"], true);
+        let pid = created["project_id"].as_str().unwrap().to_owned();
+
+        let insp = inspect_project_readonly(
+            &rt.project_state,
+            &rt.ifg_state,
+            &data_dir,
+            &InsarProjectInspectRequest {
+                project_id: Some(pid.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            insp.manifest.param_overrides.get("unwrap_method"),
+            Some(&json!("quality_guided"))
+        );
+        assert_eq!(
+            insp.manifest
+                .local_burst_inputs
+                .as_ref()
+                .and_then(|b| b.dem_path.as_deref()),
+            Some(base.join("dem.tif").to_string_lossy().as_ref())
+        );
+
+        // Push result to map MUST fail honestly when overlay artifact does not exist.
+        let missing_overlay = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": pid,
+                "source_kind": "local_burst_dinsar",
+                "layer_kind": "los_displacement"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(missing_overlay["ok"], false);
+        assert_eq!(missing_overlay["code"], "INSAR_MAP_OVERLAY_MISSING");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_local_sbas_rejects_symlinked_output_bucket() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("sbas_sym_bucket");
+        let data_dir = base.join("data");
+        let proj_dir = base.join("proj");
+        let escape_dir = base.join("escape");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&escape_dir).unwrap();
+        let rt = InsarAssistantRuntime::default();
+        let proj = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "SymTest".to_owned(),
+                root_dir: proj_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let bucket = proj_dir.join("03_Ifg_Stacks");
+        fs::remove_dir_all(&bucket).unwrap();
+        symlink(&escape_dir, &bucket).unwrap();
+
+        let res = execute(
+            "insar_run_local_sbas_and_mintpy",
+            &json!({
+                "project_id": proj.project_id,
+                "epochs": [
+                    { "tiff_path": base.join("a.tif").to_string_lossy(), "xml_path": base.join("a.xml").to_string_lossy() },
+                    { "tiff_path": base.join("b.tif").to_string_lossy(), "xml_path": base.join("b.xml").to_string_lossy() }
+                ]
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["code"], "INSAR_L2_UNSAFE_PATH");
+        assert!(escape_dir.read_dir().unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

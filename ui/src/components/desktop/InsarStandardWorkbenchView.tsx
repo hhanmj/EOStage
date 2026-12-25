@@ -78,6 +78,8 @@ export interface InsarStandardWorkbenchViewProps {
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
   onDiagnoseError?: (summary?: string | null) => void;
   onInterpretResults?: () => void;
+  onTriggerLocalQcDiagnose?: () => void;
+  onTriggerLocalL2Orchestrate?: () => void;
   /** External refresh counter incremented when persistent parent records a run or binding. */
   projectRefreshNonce?: number;
   /** Notifies persistent parent of active project inspection so run recording survives view switches. */
@@ -131,6 +133,8 @@ export function InsarStandardWorkbenchView({
   logsByStep,
   onDiagnoseError,
   onInterpretResults,
+  onTriggerLocalQcDiagnose,
+  onTriggerLocalL2Orchestrate,
   projectRefreshNonce = 0,
   onActiveProjectChange,
   onRequestRunPipeline,
@@ -244,11 +248,20 @@ export function InsarStandardWorkbenchView({
     [onActiveProjectChange, onHydrateWorkspace, onSyncEffectiveParams],
   );
 
-  // Mutual exclusion with right assistant drawer on <1440px viewports.
+  // Mutual exclusion with right assistant drawer on <1440px viewports (including 1080x760),
+  // both when opening the assistant drawer and on live window resizes.
   useEffect(() => {
-    if (assistantOpen && typeof window !== "undefined" && window.innerWidth < 1440) {
+    if (!assistantOpen || typeof window === "undefined") return;
+    if (window.innerWidth < 1440) {
       setAssetExplorerOpen(false);
     }
+    const handleResize = () => {
+      if (window.innerWidth < 1440) {
+        setAssetExplorerOpen(false);
+      }
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
   }, [assistantOpen]);
 
   const refreshProjectListAndActive = useCallback(
@@ -1183,37 +1196,78 @@ export function InsarStandardWorkbenchView({
     return inspection.qc_reports.find((r) => r.node_id === "l2_local_coreg_ifg") ?? null;
   }, [inspection, isSop01Local]);
 
+  const buildLocalBurstOverlayFromInspection = useCallback(
+    (
+      targetInsp: InsarProjectInspection | null,
+      layerKind: "los_displacement" | "wrapped_phase" | "coherence" = "los_displacement",
+    ): InsarMapOverlayLayer | null => {
+      if (!targetInsp) return null;
+      const coregQc = targetInsp.qc_reports.find((r) => r.node_id === "l2_local_coreg_ifg") ?? null;
+      if (!coregQc) return null;
+      const m = coregQc.metrics;
+      const pngKey =
+        layerKind === "wrapped_phase"
+          ? "map_overlay_phase_3857_data_url"
+          : layerKind === "coherence"
+            ? "map_overlay_coh_3857_data_url"
+            : "map_overlay_los_3857_data_url";
+      const png = typeof m[pngKey] === "string" ? (m[pngKey] as string) : null;
+      const bbox = Array.isArray(m.geocoded_wgs84_bbox)
+        ? (m.geocoded_wgs84_bbox as number[])
+        : null;
+      if (!png || !bbox) return null;
+      const refLl = Array.isArray(m.reference_latlon) ? (m.reference_latlon as number[]) : null;
+      const suffix =
+        layerKind === "wrapped_phase"
+          ? "Wrapped Phase (rad)"
+          : layerKind === "coherence"
+            ? "Coherence"
+            : "LOS (mm)";
+      return buildInsarMapOverlayFromLocalBurst({
+        projectId: targetInsp.manifest.project_id,
+        title: `${targetInsp.manifest.name} · ${suffix}`,
+        workspaceDir: targetInsp.manifest.root_dir,
+        pngDataUrl: png,
+        wgs84Bbox: bbox,
+        p98AbsMm:
+          layerKind === "los_displacement" && typeof m.los_p98_abs_mm === "number"
+            ? m.los_p98_abs_mm
+            : null,
+        minMm:
+          layerKind === "los_displacement" && typeof m.los_min_mm === "number"
+            ? m.los_min_mm
+            : null,
+        maxMm:
+          layerKind === "los_displacement" && typeof m.los_max_mm === "number"
+            ? m.los_max_mm
+            : null,
+        meanMm:
+          layerKind === "los_displacement" && typeof m.los_mean_mm === "number"
+            ? m.los_mean_mm
+            : null,
+        referenceLat: refLl ? refLl[0] : null,
+        referenceLon: refLl ? refLl[1] : null,
+      });
+    },
+    [],
+  );
+
   const handlePushLocalBurstOverlay = useMemo(() => {
     if (!isSop01Local || !onPushLocalBurstToMap || !inspection || !localBurstCoregQc) {
       return undefined;
     }
-    const m = localBurstCoregQc.metrics;
-    const png =
-      typeof m.map_overlay_los_3857_data_url === "string"
-        ? m.map_overlay_los_3857_data_url
-        : null;
-    const bbox = Array.isArray(m.geocoded_wgs84_bbox)
-      ? (m.geocoded_wgs84_bbox as number[])
-      : null;
-    if (!png || !bbox) return undefined;
-    const refLl = Array.isArray(m.reference_latlon) ? (m.reference_latlon as number[]) : null;
+    const previewLayer = buildLocalBurstOverlayFromInspection(inspection, "los_displacement");
+    if (!previewLayer) return undefined;
     return () => {
-      const layer = buildInsarMapOverlayFromLocalBurst({
-        projectId: inspection.manifest.project_id,
-        title: `${inspection.manifest.name} · LOS (mm)`,
-        workspaceDir: inspection.manifest.root_dir,
-        pngDataUrl: png,
-        wgs84Bbox: bbox,
-        p98AbsMm: typeof m.los_p98_abs_mm === "number" ? m.los_p98_abs_mm : null,
-        minMm: typeof m.los_min_mm === "number" ? m.los_min_mm : null,
-        maxMm: typeof m.los_max_mm === "number" ? m.los_max_mm : null,
-        meanMm: typeof m.los_mean_mm === "number" ? m.los_mean_mm : null,
-        referenceLat: refLl ? refLl[0] : null,
-        referenceLon: refLl ? refLl[1] : null,
-      });
-      if (layer) onPushLocalBurstToMap(layer);
+      onPushLocalBurstToMap(previewLayer);
     };
-  }, [inspection, isSop01Local, localBurstCoregQc, onPushLocalBurstToMap]);
+  }, [
+    buildLocalBurstOverlayFromInspection,
+    inspection,
+    isSop01Local,
+    localBurstCoregQc,
+    onPushLocalBurstToMap,
+  ]);
 
   useEffect(() => {
     if (!canCallProjectApi) return;
@@ -1253,9 +1307,27 @@ export function InsarStandardWorkbenchView({
     void subscribeInsarMapOverlayReady((evt) => {
       if (disposed || !evt.project_id) return;
       if (activeProjectIdRef.current !== evt.project_id) return;
-      if (evt.source_kind === "local_burst_dinsar" && handlePushLocalBurstOverlay) {
-        handlePushLocalBurstOverlay();
-      } else {
+      if (evt.source_kind === "local_burst_dinsar") {
+        if (!onPushLocalBurstToMap) return;
+        const requestedLayer =
+          evt.layer_kind === "wrapped_phase" || evt.layer_kind === "coherence"
+            ? evt.layer_kind
+            : "los_displacement";
+        // Always fetch fresh inspection on overlay-ready to avoid stale closure race
+        // right after a local D-InSAR run finishes, and NEVER fall back to MintPy.
+        void inspectInsarProject({ project_id: evt.project_id })
+          .then((fresh) => {
+            if (disposed || activeProjectIdRef.current !== evt.project_id) return;
+            applyInspection(fresh);
+            const layer = buildLocalBurstOverlayFromInspection(fresh, requestedLayer);
+            if (layer) {
+              onPushLocalBurstToMap(layer);
+            }
+          })
+          .catch(() => undefined);
+        return;
+      }
+      if (evt.source_kind === "local_sbas_mintpy") {
         onRequestPushToMap?.();
       }
     }).then((fn) => {
@@ -1269,7 +1341,13 @@ export function InsarStandardWorkbenchView({
       disposed = true;
       unlisten?.();
     };
-  }, [canCallProjectApi, handlePushLocalBurstOverlay, onRequestPushToMap]);
+  }, [
+    applyInspection,
+    buildLocalBurstOverlayFromInspection,
+    canCallProjectApi,
+    onPushLocalBurstToMap,
+    onRequestPushToMap,
+  ]);
 
   const totalOverridesCount = Object.keys(inspection?.manifest.param_overrides ?? {}).length;
 
@@ -1446,6 +1524,8 @@ export function InsarStandardWorkbenchView({
             onOpenEvidenceDir={handleOpenDir}
             onDiagnoseError={onDiagnoseError}
             onInterpretResults={onInterpretResults}
+            onLocalQcDiagnose={onTriggerLocalQcDiagnose}
+            onLocalL2Orchestrate={onTriggerLocalL2Orchestrate}
             modeQuality={modeQuality}
             availableStacks={availableStacks}
             linkedManifestId={inspection?.manifest.linked_manifest_id ?? null}
