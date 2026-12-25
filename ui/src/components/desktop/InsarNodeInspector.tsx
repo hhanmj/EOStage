@@ -3054,6 +3054,7 @@ export function InsarNodeInspector({
                     const mqcRec = mqc as {
                       esd_eligible?: boolean;
                       esd_enabled?: boolean;
+                      esd_metadata_present?: boolean;
                       esd_qc?: {
                         esd_applied?: boolean;
                         esd_azimuth_offset_px?: number;
@@ -3077,10 +3078,12 @@ export function InsarNodeInspector({
                         ? (mqcRec.esd_qc?.esd_coherence ??
                             (qcReport?.metrics?.esd_coherence as number))
                         : null;
+                    // Codex R2-m1: check explicit esd_metadata_present === false BEFORE esdElig
+                    // so legacy typed D-InSAR reports without ESD metadata always show legacy-unknown.
                     const esdHasMeta =
-                      typeof mqcRec.esd_eligible === "boolean" ||
-                      mqcRec.esd_qc != null ||
-                      qcReport?.metrics?.esd_applied !== undefined;
+                      mqcRec.esd_metadata_present === true ||
+                      (mqcRec.esd_metadata_present !== false &&
+                        (mqcRec.esd_qc != null || qcReport?.metrics?.esd_applied !== undefined));
                     return (
                       <div
                         data-testid="insar-qc-subswath-esd-status"

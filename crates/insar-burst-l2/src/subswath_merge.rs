@@ -184,6 +184,8 @@ pub struct SubswathMergeQcReport {
     pub esd_eligible: bool,
     #[serde(default = "default_true")]
     pub esd_enabled: bool,
+    #[serde(default)]
+    pub esd_metadata_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub esd_qc: Option<EsdQcReport>,
     pub blend_mode: SeamBlendMode,
@@ -1130,7 +1132,8 @@ pub fn merge_geocoded_subswath_inputs(
         total_burst_count: 0, // Populated by run_multi_subswath_dinsar
         esd_eligible: false,  // Populated by run_multi_subswath_pair_on_grid
         esd_enabled: true,    // Populated by run_multi_subswath_pair_on_grid
-        esd_qc: None,         // Populated by run_multi_subswath_pair_on_grid
+        esd_metadata_present: false,
+        esd_qc: None, // Populated by run_multi_subswath_pair_on_grid
         blend_mode: cfg.blend_mode,
         allow_subcycle_bias: cfg.allow_subcycle_bias,
         seams,
@@ -1618,6 +1621,7 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
     merge_qc.total_burst_count = total_bursts;
     merge_qc.esd_eligible = esd_eligible;
     merge_qc.esd_enabled = req.esd.enabled;
+    merge_qc.esd_metadata_present = true;
     if let Some(ref mut eqc) = rep_esd_qc {
         eqc.burst_count = total_bursts;
     }

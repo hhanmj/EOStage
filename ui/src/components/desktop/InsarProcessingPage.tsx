@@ -294,6 +294,7 @@ export function InsarProcessingPage({
           mode_quality_status: evt.modeQualityStatus,
           mode_quality_verdict_id: evt.modeQualityVerdictId,
           preview_png_path: evt.previewPngPath,
+          preview_png_data_url: evt.previewPngDataUrl ?? null,
           map_overlay_png_path: evt.mapOverlayPngPath,
           map_overlay_bounds_latlon: evt.mapOverlayBoundsLatLon,
           timeseries_base_sha256: evt.timeseriesBaseSha256,

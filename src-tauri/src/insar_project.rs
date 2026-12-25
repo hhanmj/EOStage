@@ -2799,6 +2799,12 @@ fn aggregate_stage_qc_reports(
                             if let Ok(val) = serde_json::to_value(mqc) {
                                 metrics.insert(s("subswath_merge_qc"), val);
                             }
+                            metrics.insert(s("esd_eligible"), serde_json::json!(mqc.esd_eligible));
+                            metrics.insert(s("esd_enabled"), serde_json::json!(mqc.esd_enabled));
+                            metrics.insert(
+                                s("esd_metadata_present"),
+                                serde_json::json!(mqc.esd_metadata_present),
+                            );
                             for w in &mqc.warnings {
                                 if !warnings.contains(w) {
                                     warnings.push(w.clone());
@@ -2928,6 +2934,10 @@ fn aggregate_stage_qc_reports(
                                     .insert(s("esd_eligible"), serde_json::json!(mqc.esd_eligible));
                                 metrics
                                     .insert(s("esd_enabled"), serde_json::json!(mqc.esd_enabled));
+                                metrics.insert(
+                                    s("esd_metadata_present"),
+                                    serde_json::json!(mqc.esd_metadata_present),
+                                );
                                 if let Some(eqc) =
                                     mqc.esd_qc.as_ref().or(bqc.report.esd_qc.as_ref())
                                 {
@@ -4508,6 +4518,9 @@ pub fn record_project_run(
 
     let mut run = req.run.clone();
     run.run_id = safe_run_id.clone();
+    // Codex R2-4: capture exact paired PNG bytes before stripping preview_png_data_url
+    // so concurrent query_result writes to shared velocity_preview.png cannot poison snapshots.
+    let incoming_preview_data_url = run.preview_png_data_url.take();
     // Never persist large base64 strings directly inside project.eostage.json.
     run.preview_png_data_url = None;
 
@@ -4552,19 +4565,59 @@ pub fn record_project_run(
 
     // Snapshot velocity_preview.png into 04_Inversion_Runs/<run_id>/ so later runs
     // clearing derived/ never destroy historical comparison previews.
-    let preview_candidate = run
-        .preview_png_path
+    let mut snapshotted_from_data_url = false;
+    if let Some(raw_url) = incoming_preview_data_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            run.mintpy_dir
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|md| Path::new(md).join("derived").join("velocity_preview.png"))
-        });
+        .filter(|s| s.starts_with("data:image/png;base64,"))
+    {
+        use base64::Engine as _;
+        const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        let b64 = &raw_url["data:image/png;base64,".len()..];
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+            if bytes.len() >= PNG_MAGIC.len()
+                && bytes.len() as u64 <= MAX_SNAPSHOT_PNG_BYTES
+                && bytes[..PNG_MAGIC.len()] == PNG_MAGIC
+            {
+                let runs_dir = root.join("04_Inversion_Runs");
+                let snap_dir = runs_dir.join(&safe_run_id);
+                let runs_ok = fs::symlink_metadata(&runs_dir)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(true);
+                let snap_ok = fs::symlink_metadata(&snap_dir)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(true);
+                if runs_ok && snap_ok && fs::create_dir_all(&snap_dir).is_ok() {
+                    let dest_png = snap_dir.join("velocity_preview.png");
+                    let dest_ok = fs::symlink_metadata(&dest_png)
+                        .map(|m| !m.file_type().is_symlink() && m.is_file())
+                        .unwrap_or(true);
+                    if dest_ok && fs::write(&dest_png, &bytes).is_ok() {
+                        run.snapshot_dir = Some(snap_dir.to_string_lossy().into_owned());
+                        run.preview_png_path = Some(dest_png.to_string_lossy().into_owned());
+                        snapshotted_from_data_url = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let preview_candidate = if snapshotted_from_data_url {
+        None
+    } else {
+        run.preview_png_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                run.mintpy_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|md| Path::new(md).join("derived").join("velocity_preview.png"))
+            })
+    };
 
     if let Some(src_png) = preview_candidate {
         let mut allowed_src_roots: Vec<PathBuf> = Vec::new();
@@ -9722,5 +9775,87 @@ mod tests {
             .unwrap();
         assert_eq!(pp_missing_rms.status, StageQcStatus::Warn);
         assert!(pp_missing_rms.info_notes.is_empty());
+    }
+
+    #[test]
+    fn record_project_run_r2_4_uses_paired_data_url_not_overwritten_shared_preview() {
+        use base64::Engine as _;
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "R2-4 Snapshot".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let ws = _tmp.path().join("ws_r2_4");
+        let derived = ws.join("mintpy").join("derived");
+        fs::create_dir_all(&derived).unwrap();
+        // Distinct valid PNG magic payloads for run A (turbo_r) vs concurrent query B (rdbu_r).
+        let png_a: Vec<u8> = b"\x89PNG\r\n\x1a\nTURBO_R_RUN_A_BYTES".to_vec();
+        let png_b: Vec<u8> = b"\x89PNG\r\n\x1a\nRDBU_R_QUERY_B_BYTES".to_vec();
+        let shared_preview = derived.join("velocity_preview.png");
+        fs::write(&shared_preview, &png_b).unwrap();
+        let data_url_a = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_a)
+        );
+
+        let insp = record_project_run(
+            &state,
+            &app_data,
+            &InsarProjectRecordRunRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+                run: InsarProjectRunEntry {
+                    run_id: "run_a_turbo".to_owned(),
+                    recipe_id: InsarSopRecipeId::Sop02LocalSbas,
+                    l2_engine: InsarL2EngineKind::RustLocal,
+                    created_at: "2026-12-25T00:00:00Z".to_owned(),
+                    finished_at: Some("2026-12-25T00:01:00Z".to_owned()),
+                    final_state: "completed".to_owned(),
+                    workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                    mintpy_dir: Some(ws.join("mintpy").to_string_lossy().into_owned()),
+                    snapshot_dir: None,
+                    param_overrides_snapshot: BTreeMap::new(),
+                    metrics: InsarRunMetricsSnapshot {
+                        colormap: Some("turbo_r".to_owned()),
+                        ..Default::default()
+                    },
+                    mode_quality_status: None,
+                    mode_quality_verdict_id: None,
+                    preview_png_path: Some(shared_preview.to_string_lossy().into_owned()),
+                    preview_png_data_url: Some(data_url_a),
+                    map_overlay_png_path: None,
+                    map_overlay_bounds_latlon: None,
+                    timeseries_base_sha256: None,
+                },
+            },
+        )
+        .unwrap();
+
+        let saved_run = &insp.runs[0];
+        assert_eq!(saved_run.metrics.colormap.as_deref(), Some("turbo_r"));
+        let snap_png = PathBuf::from(saved_run.preview_png_path.as_deref().unwrap());
+        let snap_bytes = fs::read(&snap_png).unwrap();
+        assert_eq!(
+            snap_bytes, png_a,
+            "snapshot must keep run A's paired turbo_r bytes, not overwritten shared rdbu_r file"
+        );
+        let raw_manifest =
+            fs::read_to_string(proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME)).unwrap();
+        assert!(
+            !raw_manifest.contains("data:image/png;base64,"),
+            "project.eostage.json must never embed base64 preview data URLs"
+        );
     }
 }

@@ -3620,6 +3620,18 @@ pub fn query_result(
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_QUERY_PNG_ID: AtomicU64 = AtomicU64::new(1);
 
+    struct TempFileCleanup {
+        path: PathBuf,
+        active: bool,
+    }
+    impl Drop for TempFileCleanup {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
     let allow_temp = cfg!(test);
     let ws = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
     let mintpy_dir = ws.join("mintpy");
@@ -3635,6 +3647,14 @@ pub fn query_result(
         None => derived_dir.join(format!("velocity_preview_{req_uid}.png")),
     };
     let map_overlay_path = derived_dir.join(format!("velocity_map_3857_{req_uid}.png"));
+    let mut preview_guard = TempFileCleanup {
+        path: preview_path.clone(),
+        active: ephemeral_preview,
+    };
+    let mut map_guard = TempFileCleanup {
+        path: map_overlay_path.clone(),
+        active: true,
+    };
     let controller = ProcessTreeController::new();
     let cfg = serde_json::json!({
         "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
@@ -3646,7 +3666,7 @@ pub fn query_result(
         "max_velocity_std_mm_yr": req.max_velocity_std_mm_yr,
         "vabs_override_mm_yr": req.vabs_override_mm_yr,
     });
-    let worker_res = run_worker_sync(
+    let (mut val, _) = run_worker_sync(
         app_data_dir,
         req.conda_env_path.as_deref(),
         "query_result",
@@ -3654,17 +3674,7 @@ pub fn query_result(
         Duration::from_secs(120),
         &controller,
         None,
-    );
-    let (mut val, _) = match worker_res {
-        Ok(ok) => ok,
-        Err(err) => {
-            if ephemeral_preview {
-                let _ = fs::remove_file(&preview_path);
-            }
-            let _ = fs::remove_file(&map_overlay_path);
-            return Err(err);
-        }
-    };
+    )?;
     canonicalize_result_mode_quality(&mintpy_dir, &mut val, true)?;
     sync_runtime_mode_quality(runtime, &ws, &mintpy_dir)?;
     let derived_dir_canon = fs::canonicalize(&derived_dir).ok();
@@ -3691,27 +3701,23 @@ pub fn query_result(
     if ephemeral_preview {
         let canonical_preview = derived_dir.join("velocity_preview.png");
         if fs::rename(&preview_path, &canonical_preview).is_ok() {
+            preview_guard.active = false;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "preview_png_path".to_owned(),
                     serde_json::json!(canonical_preview.to_string_lossy().to_string()),
                 );
             }
-        } else {
-            let _ = fs::remove_file(&preview_path);
         }
     }
     let canonical_map = derived_dir.join("velocity_map_3857.png");
-    if map_overlay_path.is_file() {
-        if fs::rename(&map_overlay_path, &canonical_map).is_ok() {
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "map_overlay_png_path".to_owned(),
-                    serde_json::json!(canonical_map.to_string_lossy().to_string()),
-                );
-            }
-        } else {
-            let _ = fs::remove_file(&map_overlay_path);
+    if map_overlay_path.is_file() && fs::rename(&map_overlay_path, &canonical_map).is_ok() {
+        map_guard.active = false;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "map_overlay_png_path".to_owned(),
+                serde_json::json!(canonical_map.to_string_lossy().to_string()),
+            );
         }
     }
     Ok(val)

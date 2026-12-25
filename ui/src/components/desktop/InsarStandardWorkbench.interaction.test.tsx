@@ -5664,4 +5664,165 @@ test("Carbon R1 + Codex R1: local burst rdbu_r sign parity, compare legacy defau
   assert.ok(
     (esdView.getByTestId("insar-qc-sbas-esd-status").textContent ?? "").includes("Legacy cache"),
   );
+
+  // Codex R2-m1: legacy typed D-InSAR subswath_merge_qc with esd_metadata_present=false
+  // and esd_eligible=false MUST show "Legacy cache" (NOT "Not triggered").
+  const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  const geoNode = sop01.nodes.find((n) => n.node_id === "l3_dinsar_geocode_qc")!;
+  esdView.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "p_esd_legacy_dinsar",
+      recipe: sop01,
+      node: geoNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l3_dinsar_geocode_qc",
+        layer: "L3",
+        status: "pass",
+        stale_due_to_override: false,
+        metrics: {
+          subswath_merge_qc: {
+            anchor_subswath: "IW2",
+            subswaths: ["IW1", "IW2"],
+            esd_eligible: false,
+            esd_enabled: true,
+            esd_metadata_present: false,
+            blend_mode: { kind: "midline_hard_cut" },
+            seams: [],
+          },
+        },
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.ok(
+    (esdView.getByTestId("insar-qc-subswath-esd-status").textContent ?? "").includes(
+      "Legacy cache",
+    ),
+  );
+});
+
+test("Codex R2-1 + R2-m2: rapid Jet+Strict merges pending opts, hydrate before display switch does not overwrite", async () => {
+  setCurrentLocale("en");
+  const { setInsarMintpyTestAdapterForTests } = await import("@/shell/api/insarMintpy");
+  const { InsarInversionTab } = await import("./InsarInversionTab");
+  type Ctrl = import("./InsarInversionTab").InsarInversionWorkbenchController;
+  const ctrlRef: { current: Ctrl | null } = { current: null };
+
+  const queryCalls: Array<{
+    req: Record<string, unknown>;
+    resolve: (v: Record<string, unknown>) => void;
+  }> = [];
+  const statusCalls: Array<{
+    ws: string;
+    resolve: (v: import("@/shell/api/insarMintpy").InsarPipelineRunStatus) => void;
+  }> = [];
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: (ws) =>
+      new Promise((resolve) => {
+        statusCalls.push({ ws, resolve });
+      }),
+    queryResult: (req) =>
+      new Promise((resolve) => {
+        queryCalls.push({ req: req as unknown as Record<string, unknown>, resolve });
+      }),
+  });
+
+  try {
+    render(
+      React.createElement(InsarInversionTab, {
+        active: true,
+        jobs: [],
+        selectedBatchName: null,
+        onSelectBatchName: () => undefined,
+        onOpenAccountSettings: () => undefined,
+        workbenchControllerRef: ctrlRef,
+      }),
+    );
+
+    // (1) Start hydrate for ws_a, resolve status, then trigger rapid Jet + Strict BEFORE hydrate query finishes.
+    const hydratePromise = ctrlRef.current!.hydrateWorkspace("/tmp/ws_a");
+    statusCalls[0].resolve({
+      run_id: "r_a",
+      workspace_dir: "/tmp/ws_a",
+      mintpy_dir: "/tmp/ws_a/mintpy",
+      state: "completed",
+      current_step: null,
+      stages: [],
+      cfg_path: "/tmp/ws_a/mintpy/smallbaselineApp.cfg",
+      timeseries_base_path: null,
+      timeseries_base_sha256: null,
+      peak_memory_bytes: null,
+      updated_at: "2026-12-25T00:00:00Z",
+      error: null,
+      logs_tail: [],
+    });
+    await waitFor(() => assert.equal(queryCalls.length, 1));
+
+    const pJet = ctrlRef.current!.updateVelocityDisplay({ colormap: "jet_r" }, "/tmp/ws_a");
+    const pStrict = ctrlRef.current!.updateVelocityDisplay({ minSpatialCoh: 0.55 }, "/tmp/ws_a");
+    assert.equal(queryCalls.length, 3);
+    assert.equal(queryCalls[1].req.colormap, "jet_r");
+    // Codex R2-m2: rapid second click MUST carry jet_r + 0.55!
+    assert.equal(queryCalls[2].req.colormap, "jet_r");
+    assert.equal(queryCalls[2].req.min_spatial_coh, 0.55);
+
+    // Resolve newest Strict+Jet first, then stale hydrate query[0].
+    queryCalls[2].resolve({
+      ok: true,
+      colormap: "jet_r",
+      preview_png_data_url: "data:image/png;base64,AAAA",
+      stats: { applied_min_spatial_coh: 0.55, p95_abs_mm_yr: 12, display_vabs_mm_yr: 12 },
+    });
+    await pStrict;
+    queryCalls[1].resolve({ ok: true, colormap: "jet_r", stats: {} });
+    await pJet;
+    queryCalls[0].resolve({
+      ok: true,
+      colormap: "turbo_r",
+      preview_png_data_url: "data:image/png;base64,BBBB",
+      stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 99, display_vabs_mm_yr: 99 },
+    });
+    await hydratePromise;
+
+    // Switching workspace A -> B cancels any pending request targeting A.
+    const hydrateB = ctrlRef.current!.hydrateWorkspace("/tmp/ws_b");
+    statusCalls[1].resolve({
+      run_id: "r_b",
+      workspace_dir: "/tmp/ws_b",
+      mintpy_dir: "/tmp/ws_b/mintpy",
+      state: "completed",
+      current_step: null,
+      stages: [],
+      cfg_path: "/tmp/ws_b/mintpy/smallbaselineApp.cfg",
+      timeseries_base_path: null,
+      timeseries_base_sha256: null,
+      peak_memory_bytes: null,
+      updated_at: "2026-12-25T00:01:00Z",
+      error: null,
+      logs_tail: [],
+    });
+    await waitFor(() => assert.equal(queryCalls.length, 4));
+    assert.equal(queryCalls[3].req.workspace_dir, "/tmp/ws_b");
+    // B resets requested display options cleanly to default turbo_r / 0.4!
+    assert.equal(queryCalls[3].req.colormap, "turbo_r");
+    assert.equal(queryCalls[3].req.min_spatial_coh, 0.4);
+    queryCalls[3].resolve({
+      ok: true,
+      colormap: "turbo_r",
+      stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 15, display_vabs_mm_yr: 15 },
+    });
+    await hydrateB;
+  } finally {
+    setInsarMintpyTestAdapterForTests(null);
+  }
 });

@@ -2040,6 +2040,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
   const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
   const insarMapDisplayGenRef = useRef(0);
+  const requestedMapDisplayRef = useRef<{
+    colormap: InsarVelocityColormap;
+    minSpatialCoh: number;
+    maxVelocityStdMmYr: number;
+    vabsOverrideMmYr: number | null;
+  } | null>(null);
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
   useEffect(() => {
     let prevSource = getWorkbenchToolOptions().xyzTileSource;
@@ -4718,6 +4724,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         layer.provenance.sourceKind === "local_burst_dinsar" ||
         layer.unit === "mm";
       insarMapGenTrackerRef.current.resetOverlay();
+      insarMapDisplayGenRef.current += 1;
+      requestedMapDisplayRef.current = {
+        colormap: normalizeVelocityColormap(layer.colormap),
+        minSpatialCoh: layer.minSpatialCoh ?? 0.4,
+        maxVelocityStdMmYr: layer.maxVelocityStdMmYr ?? 15.0,
+        vabsOverrideMmYr: layer.vabsOverrideMmYr ?? null,
+      };
       setInsarMapOverlay(layer);
       setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
       setInsarMapPixelData(null);
@@ -4820,6 +4833,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const refToken = insarMapGenTrackerRef.current.beginRefApply();
+      const displayGenAtStart = ++insarMapDisplayGenRef.current;
       const snapshotLayer = insarMapOverlay;
       const refStr = `${lat.toFixed(6)},${lon.toFixed(6)}`;
       setInsarMapApplyingRef(true);
@@ -4835,18 +4849,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             snapshotLayer.provenance.topographicResidual !== "false",
         });
         if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
-        const displayGen = ++insarMapDisplayGenRef.current;
+        // Codex R2-m2: honor the latest requested display options (or skip overwrite if a newer display click raced in).
+        const latestOpts = requestedMapDisplayRef.current ?? {
+          colormap: normalizeVelocityColormap(snapshotLayer.colormap),
+          minSpatialCoh: snapshotLayer.minSpatialCoh ?? 0.4,
+          maxVelocityStdMmYr: snapshotLayer.maxVelocityStdMmYr ?? 15.0,
+          vabsOverrideMmYr: snapshotLayer.vabsOverrideMmYr ?? null,
+        };
+        if (insarMapDisplayGenRef.current !== displayGenAtStart) {
+          setInsarMapCompareRefLalo(null);
+          await queryInsarMapPixel(snapshotLayer, lat, lon, insarMapFitModel, null);
+          return;
+        }
         const ov = (await insarMintpyQueryResult({
           workspace_dir: snapshotLayer.workspaceDir,
           conda_env_path: snapshotLayer.condaEnvPath,
-          colormap: normalizeVelocityColormap(snapshotLayer.colormap),
-          min_spatial_coh: snapshotLayer.minSpatialCoh ?? 0.4,
-          max_velocity_std_mm_yr: snapshotLayer.maxVelocityStdMmYr ?? 15.0,
-          vabs_override_mm_yr: snapshotLayer.vabsOverrideMmYr ?? null,
+          colormap: latestOpts.colormap,
+          min_spatial_coh: latestOpts.minSpatialCoh,
+          max_velocity_std_mm_yr: latestOpts.maxVelocityStdMmYr,
+          vabs_override_mm_yr: latestOpts.vabsOverrideMmYr,
         })) as MintpyOverviewData;
         if (
           !insarMapGenTrackerRef.current.isRefApplyCurrent(refToken) ||
-          insarMapDisplayGenRef.current !== displayGen
+          insarMapDisplayGenRef.current !== displayGenAtStart
         ) {
           return;
         }
@@ -4902,14 +4927,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }) => {
       if (!insarMapOverlay) return;
       const snapshot = insarMapOverlay;
-      const nextColormap = patch.colormap ?? normalizeVelocityColormap(snapshot.colormap);
+      const baseReq = requestedMapDisplayRef.current ?? {
+        colormap: normalizeVelocityColormap(snapshot.colormap),
+        minSpatialCoh: snapshot.minSpatialCoh ?? 0.4,
+        maxVelocityStdMmYr: snapshot.maxVelocityStdMmYr ?? 15.0,
+        vabsOverrideMmYr: snapshot.vabsOverrideMmYr ?? null,
+      };
+      const nextColormap = patch.colormap ?? baseReq.colormap;
       const nextMinCoh =
-        patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : (snapshot.minSpatialCoh ?? 0.4);
-      const nextMaxStd = snapshot.maxVelocityStdMmYr ?? 15.0;
+        patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
+      const nextMaxStd = baseReq.maxVelocityStdMmYr;
       const nextVabsOverride =
         patch.vabsOverrideMmYr !== undefined
           ? patch.vabsOverrideMmYr
-          : (snapshot.vabsOverrideMmYr ?? null);
+          : baseReq.vabsOverrideMmYr;
+      requestedMapDisplayRef.current = {
+        colormap: nextColormap,
+        minSpatialCoh: nextMinCoh,
+        maxVelocityStdMmYr: nextMaxStd,
+        vabsOverrideMmYr: nextVabsOverride,
+      };
       const gen = ++insarMapDisplayGenRef.current;
       // Carbon Major-1 / Codex M3: NEVER mutate rendered legend/colormap before the
       // replacement PNG returns from the worker; keep legend locked to rendered PNG.

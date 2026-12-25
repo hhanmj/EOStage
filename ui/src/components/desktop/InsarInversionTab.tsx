@@ -164,6 +164,7 @@ export interface InsarPipelineSettledEvent {
   modeQualityStatus: string | null;
   modeQualityVerdictId: string | null;
   previewPngPath: string | null;
+  previewPngDataUrl?: string | null;
   mapOverlayPngPath: string | null;
   mapOverlayBoundsLatLon: [number, number, number, number] | null;
   timeseriesBaseSha256: string | null;
@@ -378,6 +379,12 @@ export function InsarInversionTab({
   const [velocityMinSpatialCoh, setVelocityMinSpatialCoh] = useState<number>(0.4);
   const [velocityVabsOverride, setVelocityVabsOverride] = useState<number | null>(null);
   const velocityDisplayGenRef = useRef<number>(0);
+  const requestedVelocityDisplayRef = useRef<{
+    colormap: InsarVelocityColormap;
+    minSpatialCoh: number;
+    vabsOverrideMmYr: number | null;
+  }>({ colormap: "turbo_r", minSpatialCoh: 0.4, vabsOverrideMmYr: null });
+  const activeWorkspaceRef = useRef<string>("");
   useEffect(() => {
     return () => {
       velocityDisplayGenRef.current += 1;
@@ -437,6 +444,9 @@ export function InsarInversionTab({
   // Full MintPy pipeline + result interactive state
   const [runningPipeline, setRunningPipeline] = useState<boolean>(false);
   const [activePipelineWs, setActivePipelineWs] = useState<string>("");
+  useEffect(() => {
+    activeWorkspaceRef.current = activePipelineWs.trim();
+  }, [activePipelineWs]);
   const [pipelineStatus, setPipelineStatus] = useState<InsarPipelineRunStatus | null>(null);
   const [selectedLogStageKey, setSelectedLogStageKey] = useState<string>("workspace_prepare");
   const [pipelineError, setPipelineError] = useState<string | null>(null);
@@ -1228,6 +1238,7 @@ export function InsarInversionTab({
         modeQualityStatus: settledQuality?.status ?? null,
         modeQualityVerdictId: settledQuality?.verdict_id ?? null,
         previewPngPath: settledOverview?.preview_png_path ?? null,
+        previewPngDataUrl: settledOverview?.preview_png_data_url ?? null,
         mapOverlayPngPath: settledOverview?.map_overlay_png_path ?? null,
         mapOverlayBoundsLatLon: validBounds,
         timeseriesBaseSha256: settledOverview?.provenance?.timeseries_base_sha256 ?? null,
@@ -1487,8 +1498,14 @@ export function InsarInversionTab({
       cancelPipeline: handleCancelMintpy,
       hydrateWorkspace: async (wsDir: string | null) => {
         const gen = ++hydrateGenRef.current;
-        velocityDisplayGenRef.current += 1;
+        const dGen = ++velocityDisplayGenRef.current;
         const trimmed = wsDir?.trim() ?? "";
+        activeWorkspaceRef.current = trimmed;
+        requestedVelocityDisplayRef.current = {
+          colormap: "turbo_r",
+          minSpatialCoh: 0.4,
+          vabsOverrideMmYr: null,
+        };
 
         // Always clear previous project results/logs immediately on switch.
         pixelQueryTrackerRef.current.resetOverlay();
@@ -1514,18 +1531,41 @@ export function InsarInversionTab({
         setWorkspaceDir(trimmed);
         try {
           const snap = await insarMintpyGetRunStatus(trimmed);
-          if (!mountedRef.current || gen !== hydrateGenRef.current) return;
+          if (
+            !mountedRef.current ||
+            gen !== hydrateGenRef.current ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
           setPipelineStatus(snap);
           if (snap.state === "completed") {
             try {
+              const reqOpts = requestedVelocityDisplayRef.current;
               const ov = (await insarMintpyQueryResult({
                 workspace_dir: trimmed,
                 conda_env_path: effectiveCondaPrefix,
-                colormap: velocityColormap,
-                min_spatial_coh: velocityMinSpatialCoh,
-                vabs_override_mm_yr: velocityVabsOverride,
+                colormap: reqOpts.colormap,
+                min_spatial_coh: reqOpts.minSpatialCoh,
+                vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
               })) as MintpyOverviewData;
-              if (mountedRef.current && gen === hydrateGenRef.current) {
+              if (
+                mountedRef.current &&
+                gen === hydrateGenRef.current &&
+                velocityDisplayGenRef.current === dGen &&
+                activeWorkspaceRef.current === trimmed
+              ) {
+                requestedVelocityDisplayRef.current = {
+                  colormap: normalizeVelocityColormap(ov.colormap ?? reqOpts.colormap),
+                  minSpatialCoh: ov.stats?.applied_min_spatial_coh ?? reqOpts.minSpatialCoh,
+                  vabsOverrideMmYr:
+                    ov.stats?.vabs_override_mm_yr !== undefined
+                      ? (ov.stats.vabs_override_mm_yr ?? null)
+                      : reqOpts.vabsOverrideMmYr,
+                };
+                setVelocityColormap(requestedVelocityDisplayRef.current.colormap);
+                setVelocityMinSpatialCoh(requestedVelocityDisplayRef.current.minSpatialCoh);
+                setVelocityVabsOverride(requestedVelocityDisplayRef.current.vabsOverrideMmYr);
                 setOverviewData(ov);
                 setPipelineStatus((prev) =>
                   prev
@@ -1538,7 +1578,13 @@ export function InsarInversionTab({
             }
           }
         } catch {
-          if (!mountedRef.current || gen !== hydrateGenRef.current) return;
+          if (
+            !mountedRef.current ||
+            gen !== hydrateGenRef.current ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
           // Linked workspace has no run_status.json yet; keep cleared null state.
           setPipelineStatus(null);
         }
@@ -1577,22 +1623,38 @@ export function InsarInversionTab({
         // [R4-1 / R5-1] Bump hydrateGenRef and guard every await + final push so
         // switching projects/workspaces or unmounting mid-flight cancels stale run A.
         const gen = ++hydrateGenRef.current;
+        const dGen = ++velocityDisplayGenRef.current;
+        activeWorkspaceRef.current = trimmed;
         let freshOverview: MintpyOverviewData | null = null;
         let freshStatus: InsarPipelineRunStatus | null = null;
         try {
           const snap = await insarMintpyGetRunStatus(trimmed);
-          if (!mountedRef.current || hydrateGenRef.current !== gen) return;
+          if (
+            !mountedRef.current ||
+            hydrateGenRef.current !== gen ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
           freshStatus = snap;
           setPipelineStatus(snap);
           if (snap.state === "completed") {
+            const reqOpts = requestedVelocityDisplayRef.current;
             freshOverview = (await insarMintpyQueryResult({
               workspace_dir: trimmed,
               conda_env_path: effectiveCondaPrefix,
-              colormap: velocityColormap,
-              min_spatial_coh: velocityMinSpatialCoh,
-              vabs_override_mm_yr: velocityVabsOverride,
+              colormap: reqOpts.colormap,
+              min_spatial_coh: reqOpts.minSpatialCoh,
+              vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
             })) as MintpyOverviewData;
-            if (!mountedRef.current || hydrateGenRef.current !== gen) return;
+            if (
+              !mountedRef.current ||
+              hydrateGenRef.current !== gen ||
+              velocityDisplayGenRef.current !== dGen ||
+              activeWorkspaceRef.current !== trimmed
+            ) {
+              return;
+            }
             setOverviewData(freshOverview);
             setPipelineStatus((prev) =>
               prev
@@ -1603,7 +1665,15 @@ export function InsarInversionTab({
         } catch {
           return;
         }
-        if (!freshOverview || !mountedRef.current || hydrateGenRef.current !== gen) return;
+        if (
+          !freshOverview ||
+          !mountedRef.current ||
+          hydrateGenRef.current !== gen ||
+          velocityDisplayGenRef.current !== dGen ||
+          activeWorkspaceRef.current !== trimmed
+        ) {
+          return;
+        }
         const rawStackName = activeStack?.name?.trim() || null;
         const cleanTitle =
           preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
@@ -1626,16 +1696,22 @@ export function InsarInversionTab({
         }
       },
       updateVelocityDisplay: async (patch, workspaceDirOverride) => {
+        const baseReq = requestedVelocityDisplayRef.current;
         const nextColormap =
           patch.colormap !== undefined
             ? normalizeVelocityColormap(patch.colormap)
-            : normalizeVelocityColormap(overviewData?.colormap ?? velocityColormap);
+            : baseReq.colormap;
         const nextMinCoh =
-          patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : velocityMinSpatialCoh;
+          patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
         const nextVabsOverride =
           patch.vabsOverrideMmYr !== undefined
             ? patch.vabsOverrideMmYr
-            : velocityVabsOverride;
+            : baseReq.vabsOverrideMmYr;
+        requestedVelocityDisplayRef.current = {
+          colormap: nextColormap,
+          minSpatialCoh: nextMinCoh,
+          vabsOverrideMmYr: nextVabsOverride,
+        };
         const trimmed = workspaceDirOverride?.trim() || activePipelineWs.trim();
         if (!trimmed) {
           setVelocityColormap(nextColormap);
@@ -1643,7 +1719,10 @@ export function InsarInversionTab({
           setVelocityVabsOverride(nextVabsOverride);
           return;
         }
-        // Carbon Major-1 / Codex M3: NEVER mutate rendered legend/state before worker PNG returns.
+        // Carbon Major-1 / Codex M3 + R2-1 + R2-m2: merge rapid clicks against
+        // requestedVelocityDisplayRef, NEVER mutate rendered legend before PNG returns,
+        // and interlock workspace + hydrateGen + displayGen after await.
+        const hGen = hydrateGenRef.current;
         const gen = ++velocityDisplayGenRef.current;
         try {
           const ov = (await insarMintpyQueryResult({
@@ -1653,7 +1732,14 @@ export function InsarInversionTab({
             min_spatial_coh: nextMinCoh,
             vabs_override_mm_yr: nextVabsOverride,
           })) as MintpyOverviewData;
-          if (!mountedRef.current || velocityDisplayGenRef.current !== gen) return;
+          if (
+            !mountedRef.current ||
+            velocityDisplayGenRef.current !== gen ||
+            hydrateGenRef.current !== hGen ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
           setVelocityColormap(normalizeVelocityColormap(ov.colormap ?? nextColormap));
           setVelocityMinSpatialCoh(ov.stats?.applied_min_spatial_coh ?? nextMinCoh);
           setVelocityVabsOverride(
@@ -1723,14 +1809,17 @@ export function InsarInversionTab({
   });
 
   const handleReapplyCorrections = async () => {
-    if (!activePipelineWs) return;
+    const capturedWorkspace = activePipelineWs.trim();
+    if (!capturedWorkspace) return;
+    const hGen = hydrateGenRef.current;
+    const dGen = ++velocityDisplayGenRef.current;
     setApplyingCorrections(true);
     setPipelineError(null);
     setPipelineErrorCode(null);
     try {
       const tempCohNum = Number.parseFloat(tempCohText.trim());
       const corrRes = (await insarMintpyApplyCorrections({
-        workspace_dir: activePipelineWs,
+        workspace_dir: capturedWorkspace,
         conda_env_path: effectiveCondaPrefix,
         reference_lalo: corrRefLalo.trim() || "auto",
         reference_date: corrRefDate.trim() || "auto",
@@ -1740,33 +1829,55 @@ export function InsarInversionTab({
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
       })) as MintpyCorrectionsSummary;
+      if (
+        !mountedRef.current ||
+        activeWorkspaceRef.current !== capturedWorkspace ||
+        hydrateGenRef.current !== hGen
+      ) {
+        return;
+      }
       setCorrectionsReport(corrRes);
       setPipelineStatus((prev) =>
         prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
       );
 
-      const displayGen = ++velocityDisplayGenRef.current;
+      const reqOpts = requestedVelocityDisplayRef.current;
       const ov = (await insarMintpyQueryResult({
-        workspace_dir: activePipelineWs,
+        workspace_dir: capturedWorkspace,
         conda_env_path: effectiveCondaPrefix,
-        colormap: normalizeVelocityColormap(overviewData?.colormap ?? velocityColormap),
-        min_spatial_coh: velocityMinSpatialCoh,
-        vabs_override_mm_yr: velocityVabsOverride,
+        colormap: reqOpts.colormap,
+        min_spatial_coh: reqOpts.minSpatialCoh,
+        vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
       })) as MintpyOverviewData;
-      if (!mountedRef.current || velocityDisplayGenRef.current !== displayGen) return;
+      if (
+        !mountedRef.current ||
+        activeWorkspaceRef.current !== capturedWorkspace ||
+        hydrateGenRef.current !== hGen ||
+        velocityDisplayGenRef.current !== dGen
+      ) {
+        return;
+      }
       setOverviewData(ov);
       setPipelineStatus((prev) =>
         prev ? { ...prev, mode_quality: ov.mode_quality ?? corrRes.mode_quality ?? null } : prev,
       );
 
       if (lastPickedCoords) {
-        await loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col);
+        await loadPixelSeries(capturedWorkspace, lastPickedCoords.row, lastPickedCoords.col);
       }
     } catch (err) {
-      setPipelineErrorCode(extractInsarErrorCode(err));
-      setPipelineError(extractHyp3ErrorMessage(err));
+      if (
+        mountedRef.current &&
+        activeWorkspaceRef.current === capturedWorkspace &&
+        hydrateGenRef.current === hGen
+      ) {
+        setPipelineErrorCode(extractInsarErrorCode(err));
+        setPipelineError(extractHyp3ErrorMessage(err));
+      }
     } finally {
-      setApplyingCorrections(false);
+      if (mountedRef.current && activeWorkspaceRef.current === capturedWorkspace) {
+        setApplyingCorrections(false);
+      }
     }
   };
 

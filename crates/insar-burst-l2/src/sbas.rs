@@ -2277,6 +2277,11 @@ pub fn run_local_sbas_stack(
             .any(|p| p.subswath_merge_qc.as_ref().is_some_and(|m| m.esd_eligible));
     let (esd_applied_pairs, esd_median_offset_px, esd_median_coherence) =
         aggregate_stack_esd_qc(&pair_results);
+    // Codex R2-m1: if eligible stack resumed entirely from legacy markers lacking esd_qc,
+    // mark esd_metadata_present=false so UI reports honest legacy-unknown instead of "skipped".
+    let esd_metadata_present = !(stack_esd_eligible
+        && !pair_results.is_empty()
+        && pair_results.iter().all(|p| p.esd_qc.is_none()));
     let mut report = SbasStackReport {
         schema_version: SBAS_STACK_SCHEMA_VERSION,
         epoch_count: plan.epochs.len(),
@@ -2291,7 +2296,7 @@ pub fn run_local_sbas_stack(
         max_post_merge_rewrap_rmse_rad,
         esd_eligible: stack_esd_eligible,
         esd_enabled: req.network.esd.enabled,
-        esd_metadata_present: true,
+        esd_metadata_present,
         esd_applied_pairs,
         esd_median_offset_px,
         esd_median_coherence,
@@ -2757,6 +2762,7 @@ Unwrapping type: rust_costantini_mcf\n";
             total_burst_count: 2,
             esd_eligible: false,
             esd_enabled: true,
+            esd_metadata_present: true,
             esd_qc: None,
             blend_mode: SeamBlendMode::CosineFeather { half_width_px: 6 },
             allow_subcycle_bias: false,
@@ -3039,5 +3045,18 @@ Unwrapping type: rust_costantini_mcf\n";
         assert_eq!(n_ok, 2);
         assert!((off_ok.unwrap() - 0.003).abs() < 1e-9);
         assert!((coh_ok.unwrap() - 0.70).abs() < 1e-9);
+
+        // Codex R2-m1: legacy SubswathMergeQcReport JSON lacking esd_metadata_present deserializes false.
+        let legacy_mqc: SubswathMergeQcReport = serde_json::from_value(serde_json::json!({
+            "anchor_subswath": "IW2",
+            "subswaths": ["IW1", "IW2"],
+            "blend_mode": { "kind": "midline_hard_cut" },
+            "allow_subcycle_bias": false,
+            "seams": [],
+            "merged_valid_pixel_ratio": 0.9,
+            "warnings": []
+        }))
+        .unwrap();
+        assert!(!legacy_mqc.esd_metadata_present);
     }
 }

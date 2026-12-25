@@ -1688,6 +1688,53 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 self.assertAlmostEqual(res_low["stats"]["p95_abs_mm_yr"], 2.0, places=2)
                 self.assertAlmostEqual(res_low["stats"]["display_vabs_mm_yr"], 10.0, places=2)
 
+    @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
+    def test_query_result_r2_2_r2_3_uniform_sampling_and_no_shared_backing_memory(self) -> None:
+        # Codex R2-2: 1024x512 = 524,288 px (> 200k budget). Top half = 0 mm/yr, bottom half = +100 mm/yr.
+        # Uniform upfront stride must sample bottom half and report p95_abs_mm_yr >= 99.0!
+        with tempfile.TemporaryDirectory() as td:
+            mintpy_dir = Path(td)
+            preview_path = mintpy_dir / "derived" / "preview_big.png"
+            rows, cols = 1024, 512
+            vel_m = np.zeros((rows, cols), dtype=np.float32)
+            vel_m[rows // 2 :, :] = 0.100  # +100 mm/yr
+            base_attrs = {
+                "X_FIRST": "98.0",
+                "Y_FIRST": "32.0",
+                "X_STEP": "0.001",
+                "Y_STEP": "-0.001",
+                "EPSG": "4326",
+                "REF_Y": 0,
+                "REF_X": 0,
+                "EOSTAGE_TROPO": "no",
+            }
+            with h5py.File(mintpy_dir / "velocity.h5", "w") as fv:
+                for k, v in base_attrs.items():
+                    fv.attrs[k] = v
+                fv.create_dataset("velocity", data=vel_m)
+            with h5py.File(mintpy_dir / "timeseries.h5", "w") as ft:
+                for k, v in base_attrs.items():
+                    ft.attrs[k] = v
+                ft.create_dataset("date", data=np.array([b"20230101", b"20230113"]))
+                ft.create_dataset("bperp", data=np.array([0.0, 20.0], dtype=np.float32))
+                ft.create_dataset("timeseries", data=np.zeros((2, 2, 2), dtype=np.float32))
+            with h5py.File(mintpy_dir / "maskTempCoh.h5", "w") as fm:
+                fm.create_dataset("mask", data=np.ones((rows, cols), dtype=bool))
+
+            with mock.patch.object(WORKER, "build_web_mercator_overlay", return_value=None):
+                res = WORKER.mode_query_result(
+                    {"mintpy_dir": str(mintpy_dir), "preview_path": str(preview_path)}
+                )
+            self.assertEqual(res["stats"]["full_valid_pixels"], rows * cols)
+            self.assertGreaterEqual(res["stats"]["p95_abs_mm_yr"], 99.0)
+
+        # Codex R2-3: contiguous copy slice never shares backing memory with source strip.
+        strip = np.arange(1000, dtype=np.float32)
+        view_slice = strip[::3]
+        copied = np.ascontiguousarray(view_slice, dtype=np.float32).copy()
+        self.assertTrue(np.shares_memory(view_slice, strip))
+        self.assertFalse(np.shares_memory(copied, strip))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3290,14 +3290,16 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         warp_w = (n_cols + warp_stride - 1) // warp_stride
         max_samples = 200_000
 
+        # Codex R2-2: fixed uniform deterministic stride upfront across the full raster
+        # so bottom-half deformation is never dropped after an early 200k cap.
+        sample_step = max(1, (n_rows * n_cols) // max_samples)
+
         def _strip_pass(min_c: float, max_s: float, build_outputs: bool) -> dict[str, Any]:
             full_count = 0
             min_v = math.inf
             max_v = -math.inf
             sum_v = 0.0
             sample_chunks: list[Any] = []
-            sample_count = 0
-            sample_step = 1
             if build_outputs:
                 prev_vel = np.full((out_h, out_w), np.nan, dtype=np.float32)
                 prev_valid = np.zeros((out_h, out_w), dtype=bool)
@@ -3336,16 +3338,11 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
                     if s_max > max_v:
                         max_v = s_max
                     sum_v += float(np.sum(vals_mm))
-                    abs_mm = np.abs(vals_mm).astype(np.float32)
-                    if sample_count + abs_mm.size > max_samples and sample_step == 1:
-                        est_total = max(full_count, int(n_strip * (n_rows / max(1, r1 - r0))))
-                        sample_step = max(2, int(math.ceil(est_total / float(max_samples))))
-                    if sample_step > 1:
-                        abs_mm = abs_mm[::sample_step]
-                    if abs_mm.size > 0 and sample_count < max_samples:
-                        take = abs_mm[: max_samples - sample_count]
-                        sample_chunks.append(take)
-                        sample_count += int(take.size)
+                    # Codex R2-3: copy contiguous slice so zero backing-array memory is retained.
+                    valid_abs = np.abs(vals_mm).astype(np.float32)
+                    sampled = valid_abs[::sample_step]
+                    if sampled.size > 0:
+                        sample_chunks.append(np.ascontiguousarray(sampled, dtype=np.float32).copy())
 
                 sv, sm = _downsample_velocity_nanmean(vel_strip, valid_strip, stride)
                 pr0 = r0 // stride
