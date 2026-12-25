@@ -501,7 +501,9 @@ fn protocol_1_6_store_restores_after_dispatcher_restart_and_older_capabilities_s
 }
 
 fn run_process_session(database: &Path, requests: Vec<SidecarRequest>) -> Vec<SidecarResponse> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_insar-service"))
+    let sidecar_bin = std::env::var("CARGO_BIN_EXE_insar-service")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_insar-service").to_owned());
+    let mut child = Command::new(sidecar_bin)
         .arg("--store-path")
         .arg(database)
         .stdin(Stdio::piped())

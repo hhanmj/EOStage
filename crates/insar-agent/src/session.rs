@@ -670,6 +670,9 @@ struct RunState<S> {
     force_sealed: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
     run_dir: PathBuf,
+    steer_queue: Arc<crate::steer::SteerQueue>,
+    /// Envelope epoch rendered onto `checkpoint.messages[0]` for this run.
+    envelope_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1039,6 +1042,7 @@ struct Live<S> {
     cancel_flag: Arc<AtomicBool>,
     abort_fence: Arc<crate::ledger::AbortWriteFence>,
     turn_guard: Arc<crate::turn_guard::TurnExecutionGuard>,
+    steer_queue: Arc<crate::steer::SteerQueue>,
     force_sealed: Arc<AtomicBool>,
     writer: SharedRunWriter,
     truncated: Arc<AtomicBool>,
@@ -1308,6 +1312,14 @@ pub struct AgentHost<S, M> {
     tool_exec_timeout_ms: AtomicU64,
     /// Incremental `(session_id, last_seq)` cache for history toolset/step parsing.
     history_parse_cache: Mutex<HashMap<String, SessionHistoryParseCache>>,
+    /// Active v47 Workspace id selected by the desktop shell for pinned envelope assembly.
+    active_workspace_id: Mutex<Option<String>>,
+    /// Monotonic revision bumped whenever workspace selection or pinned constraints change.
+    envelope_epoch: AtomicU64,
+    /// Per-session token-budget hysteresis compaction controllers.
+    compaction_guards: Mutex<HashMap<String, crate::compaction::ContextCompactionGuard>>,
+    /// Sessions whose history has already been loaded warm in this process.
+    warm_sessions: Mutex<std::collections::HashSet<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -6533,6 +6545,10 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
     active
 }
 
+type SteerAppliedHook = dyn Fn(Value) + Send + Sync;
+type RefreshEnvelopeHook = dyn Fn(&mut Message) + Send + Sync;
+type UsageHook = dyn Fn(&[Message], &insar_agent_model::Usage) + Send + Sync;
+
 struct RecordingModel<'m> {
     model: &'m (dyn Model + Send),
     writer: &'m Mutex<Option<RunWriter>>,
@@ -6544,6 +6560,11 @@ struct RecordingModel<'m> {
     max_steps: usize,
     force_wrap_up: &'m std::sync::atomic::AtomicBool,
     active_toolsets: &'m Arc<Mutex<BTreeSet<String>>>,
+    steer_queue: Option<&'m Arc<crate::steer::SteerQueue>>,
+    abort_fence: Option<&'m Arc<crate::ledger::AbortWriteFence>>,
+    on_steer_applied: Option<&'m SteerAppliedHook>,
+    on_refresh_envelope: Option<&'m RefreshEnvelopeHook>,
+    on_usage: Option<&'m UsageHook>,
 }
 impl RecordingModel<'_> {
     fn refuse(&self, code: &'static str) -> ModelError {
@@ -6599,6 +6620,75 @@ impl RecordingModel<'_> {
     }
 }
 impl Model for RecordingModel<'_> {
+    fn drain_step_guidance(&self) -> Vec<Message> {
+        if self
+            .abort_fence
+            .is_some_and(|fence| !fence.allow_streaming_flush())
+        {
+            return Vec::new();
+        }
+        let Some(steer_queue) = self.steer_queue else {
+            return Vec::new();
+        };
+        let (steers, asides) = steer_queue.drain_step_guidance();
+        let mut durable = Vec::with_capacity(steers.len() + asides.len());
+        for item in steers {
+            let clean = history::outbound_text(&item.text);
+            if clean.is_empty() {
+                continue;
+            }
+            let payload = json!({
+                "steer_id": item.steer_id,
+                "channel": "steer",
+                "optimistic_id": item.optimistic_id,
+                "text": clean,
+                "enqueued_at_ms": item.enqueued_at_ms,
+            });
+            let _ = self.trace("steer_applied", payload.clone());
+            if let Some(cb) = self.on_steer_applied {
+                cb(payload);
+            }
+            durable.push(Message {
+                role: "user".into(),
+                content: format!("[Mid-turn guidance] {clean}"),
+            });
+        }
+        for item in asides {
+            let clean = history::outbound_text(&item.text);
+            if clean.is_empty() {
+                continue;
+            }
+            let payload = json!({
+                "steer_id": item.steer_id,
+                "channel": "aside",
+                "optimistic_id": item.optimistic_id,
+                "text": clean,
+                "enqueued_at_ms": item.enqueued_at_ms,
+            });
+            let _ = self.trace("steer_applied", payload.clone());
+            if let Some(cb) = self.on_steer_applied {
+                cb(payload);
+            }
+            durable.push(Message {
+                role: "user".into(),
+                content: format!("[Side note (non-destructive)] {clean}"),
+            });
+        }
+        durable
+    }
+
+    fn refresh_pinned_envelope(&self, system_message: &mut Message) {
+        if let Some(cb) = self.on_refresh_envelope {
+            cb(system_message);
+        }
+    }
+
+    fn on_completion_usage(&self, messages: &[Message], usage: &insar_agent_model::Usage) {
+        if let Some(cb) = self.on_usage {
+            cb(messages, usage);
+        }
+    }
+
     fn complete<'a>(
         &'a self,
         messages: &'a [Message],
@@ -10294,10 +10384,12 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
         }
         if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
             if compact_scene_page_tool_message(&mut payload, tool_budget) {
+                crate::geo_compute::enforce_truncation_receipt_parity(&mut payload, true);
                 msg.content = payload.to_string();
             } else {
                 let snippet = clip_summary_text(&payload["result"].to_string(), 1_200);
                 payload["result"] = json!({"truncated_for_budget": true, "summary": snippet});
+                crate::geo_compute::enforce_truncation_receipt_parity(&mut payload, true);
                 msg.content = payload.to_string();
             }
         }
@@ -10420,6 +10512,21 @@ where
         // A run left `running` by a previous process cannot resume: seal it
         // and reconcile any open stream events in its session log.
         service.with_store(|store| run::mark_interrupted(&root, store, &now_run()))??;
+        let hydrated_active_ws = fs::read_to_string(root.join("active_workspace_id"))
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .filter(|id| {
+                service
+                    .with_store(|store| {
+                        store
+                            .get_workspace(id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|w| !w.archived)
+                    })
+                    .unwrap_or(false)
+            });
         let host = Arc::new(Self {
             root,
             service,
@@ -10436,6 +10543,10 @@ where
             workspace_publication: Mutex::new(()),
             tool_exec_timeout_ms: AtomicU64::new(DEFAULT_TOOL_EXEC_TIMEOUT_MS),
             history_parse_cache: Mutex::new(HashMap::new()),
+            active_workspace_id: Mutex::new(hydrated_active_ws),
+            envelope_epoch: AtomicU64::new(0),
+            compaction_guards: Mutex::new(HashMap::new()),
+            warm_sessions: Mutex::new(std::collections::HashSet::new()),
         });
         Ok(host)
     }
@@ -11053,7 +11164,8 @@ where
             for id in ids {
                 if let Some(run) = live.remove(&id) {
                     run.truncated.store(true, Ordering::Release);
-                    run.cancel_flag.store(true, Ordering::Release);
+                    run.turn_guard.trigger_hard_cancel();
+                    run.steer_queue.clear_on_abort();
                     run.cancel.cancel();
                     if let Some(p) = run.parked {
                         parked_list.push(p);
@@ -11307,7 +11419,8 @@ where
                         run.cancel_tasks_on_truncate.store(true, Ordering::Release);
                     }
                     run.truncated.store(true, Ordering::Release);
-                    run.cancel_flag.store(true, Ordering::Release);
+                    run.turn_guard.trigger_hard_cancel();
+                    run.steer_queue.clear_on_abort();
                     run.cancel.cancel();
                     if let Some(p) = run.parked {
                         parked_list.push(p);
@@ -12416,6 +12529,318 @@ where
         Ok(self.current_session_epoch(session_id))
     }
 
+    /// Updates the active v47 Workspace id used when assembling
+    /// `PinnedContextEnvelope` for subsequent model calls.
+    pub fn set_active_workspace_id(&self, workspace_id: Option<String>) {
+        let normalized = workspace_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        *lock(&self.active_workspace_id) = normalized;
+        self.envelope_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Signals active and parked runs that workspace mounts, spatial context,
+    /// or pinned constraints changed and the next step must refresh its envelope.
+    pub fn bump_envelope_epoch(&self) {
+        self.envelope_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn active_workspace_id(&self) -> Option<String> {
+        lock(&self.active_workspace_id).clone()
+    }
+
+    pub fn pinned_constraints_list(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<history::PinnedConstraint>, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        Ok(self.load_session(session_id)?.pinned_constraints)
+    }
+
+    pub fn pinned_constraints_upsert(
+        &self,
+        session_id: &str,
+        mut constraint: history::PinnedConstraint,
+    ) -> Result<Vec<history::PinnedConstraint>, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        let clean_text = constraint.text.trim();
+        if clean_text.is_empty()
+            || clean_text.chars().count() > history::MAX_PINNED_CONSTRAINT_TEXT_CHARS
+        {
+            return Err(HostError::Invalid);
+        }
+        constraint.text = clean_text.to_owned();
+        if constraint.id.trim().is_empty() {
+            constraint.id = self.new_id("pin");
+        } else {
+            let trimmed_id = constraint.id.trim();
+            if trimmed_id.chars().count() > history::MAX_PINNED_CONSTRAINT_ID_CHARS
+                || trimmed_id.chars().any(char::is_control)
+            {
+                return Err(HostError::Invalid);
+            }
+            constraint.id = trimmed_id.to_owned();
+        }
+        if constraint.scope.trim().is_empty() {
+            constraint.scope = "session".to_owned();
+        } else {
+            let trimmed_scope = constraint.scope.trim();
+            if trimmed_scope.chars().count() > history::MAX_PINNED_CONSTRAINT_SCOPE_CHARS
+                || trimmed_scope.chars().any(char::is_control)
+            {
+                return Err(HostError::Invalid);
+            }
+            constraint.scope = trimmed_scope.to_owned();
+        }
+        if constraint.created_at.trim().is_empty() {
+            constraint.created_at = now_run();
+        }
+        let _files = lock(&self.files);
+        let mut summary = self.load_session(session_id)?;
+        if let Some(existing) = summary
+            .pinned_constraints
+            .iter_mut()
+            .find(|c| c.id == constraint.id)
+        {
+            *existing = constraint;
+        } else {
+            if summary.pinned_constraints.len() >= history::MAX_PINNED_CONSTRAINTS {
+                return Err(HostError::Invalid);
+            }
+            summary.pinned_constraints.push(constraint);
+        }
+        self.save_session(&summary)?;
+        self.envelope_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(summary.pinned_constraints)
+    }
+
+    pub fn pinned_constraints_remove(
+        &self,
+        session_id: &str,
+        constraint_id: &str,
+    ) -> Result<Vec<history::PinnedConstraint>, HostError> {
+        if !valid_id(session_id) || constraint_id.trim().is_empty() {
+            return Err(HostError::Invalid);
+        }
+        let target = constraint_id.trim();
+        let _files = lock(&self.files);
+        let mut summary = self.load_session(session_id)?;
+        summary.pinned_constraints.retain(|c| c.id != target);
+        self.save_session(&summary)?;
+        self.envelope_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(summary.pinned_constraints)
+    }
+
+    /// Configures the token context window size used by the session's
+    /// `ContextCompactionGuard`.
+    pub fn set_session_context_window(&self, session_id: &str, context_window_tokens: usize) {
+        let mut guards = lock(&self.compaction_guards);
+        guards.insert(
+            session_id.to_owned(),
+            crate::compaction::ContextCompactionGuard::new(context_window_tokens),
+        );
+    }
+
+    pub fn run_steer_enqueue(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        channel: crate::steer::SteerChannel,
+        text: String,
+        optimistic_id: Option<String>,
+    ) -> Result<crate::steer::SteerItem, HostError> {
+        if !valid_id(session_id) || !valid_id(run_id) {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id).filter(|r| r.session_id == session_id) else {
+                return Err(HostError::NotFound);
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        queue
+            .enqueue(channel, text, optimistic_id)
+            .map_err(|err| match err {
+                crate::steer::SteerError::RunAborted => HostError::Expired,
+                crate::steer::SteerError::QueueFull { .. } => HostError::Busy,
+                crate::steer::SteerError::EmptyText
+                | crate::steer::SteerError::TextTooLong { .. } => HostError::Invalid,
+            })
+    }
+
+    pub fn run_steer_list(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        channel: Option<crate::steer::SteerChannel>,
+    ) -> Result<Vec<crate::steer::SteerItem>, HostError> {
+        if !valid_id(session_id) || !valid_id(run_id) {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id).filter(|r| r.session_id == session_id) else {
+                return Err(HostError::NotFound);
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        Ok(queue.list(channel))
+    }
+
+    pub fn run_steer_withdraw(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        steer_id: &str,
+    ) -> Result<bool, HostError> {
+        if !valid_id(session_id) || !valid_id(run_id) || steer_id.trim().is_empty() {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id).filter(|r| r.session_id == session_id) else {
+                return Err(HostError::NotFound);
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        Ok(queue.withdraw(steer_id.trim()))
+    }
+
+    pub fn run_steer_clear(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        channel: Option<crate::steer::SteerChannel>,
+    ) -> Result<usize, HostError> {
+        if !valid_id(session_id) || !valid_id(run_id) {
+            return Err(HostError::Invalid);
+        }
+        let queue = {
+            let live = lock(&self.live);
+            let Some(run) = live.get(run_id).filter(|r| r.session_id == session_id) else {
+                return Err(HostError::NotFound);
+            };
+            Arc::clone(&run.steer_queue)
+        };
+        Ok(queue.clear(channel))
+    }
+
+    fn build_pinned_envelope_for_session(
+        &self,
+        summary: &SessionSummary,
+        active_toolsets: &BTreeSet<String>,
+    ) -> Option<crate::compaction::PinnedContextEnvelope> {
+        let preferred_ws_id = self.active_workspace_id();
+        let store_data = self.service.with_store(|store| {
+            let ws = preferred_ws_id
+                .as_deref()
+                .and_then(|id| store.get_workspace(id).ok().flatten())
+                .filter(|w| !w.archived)
+                .or_else(|| store.get_default_workspace().ok())?;
+            let mounts = store
+                .list_workspace_mounts(&ws.workspace_id)
+                .unwrap_or_default();
+            let spatial = store
+                .get_workspace_spatial_context(&ws.workspace_id)
+                .ok()
+                .flatten();
+            Some((ws, mounts, spatial))
+        });
+        let Ok(Some((ws, mounts, spatial_ctx))) = store_data else {
+            return None;
+        };
+        let has_ro_mounts = mounts
+            .iter()
+            .any(|m| m.access_mode == insar_store::DataMountAccessMode::ReadOnlyMount);
+        let should_attach = !ws.is_default
+            || ws.root_dir.is_some()
+            || spatial_ctx.is_some()
+            || has_ro_mounts
+            || !summary.pinned_constraints.is_empty();
+        if !should_attach {
+            return None;
+        }
+        let pinned_mounts = mounts
+            .into_iter()
+            .map(|m| crate::compaction::PinnedMountSummary {
+                alias: m.alias,
+                zone: if m.access_mode == insar_store::DataMountAccessMode::ScratchRoot {
+                    "W".to_owned()
+                } else {
+                    "R".to_owned()
+                },
+                uri_redacted: m.uri,
+                media_hint: m.media_hint,
+            })
+            .collect();
+        let pinned_spatial = spatial_ctx.map(|ctx| {
+            let bbox_wgs84 = ctx
+                .aoi_bbox_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|val| {
+                    if let Some(arr) = val.as_array() {
+                        if arr.len() == 4 {
+                            return Some([
+                                arr[0].as_f64()?,
+                                arr[1].as_f64()?,
+                                arr[2].as_f64()?,
+                                arr[3].as_f64()?,
+                            ]);
+                        }
+                    }
+                    Some([
+                        val.get("west")?.as_f64()?,
+                        val.get("south")?.as_f64()?,
+                        val.get("east")?.as_f64()?,
+                        val.get("north")?.as_f64()?,
+                    ])
+                });
+            let preferred_crs = serde_json::from_str::<Value>(&ctx.extra_context_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("preferred_crs")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            let time_range = ctx
+                .time_range_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|val| {
+                    let start = val.get("start").and_then(Value::as_str)?.to_owned();
+                    let end = val.get("end").and_then(Value::as_str)?.to_owned();
+                    Some((start, end))
+                });
+            crate::compaction::PinnedSpatialSnapshot {
+                aoi_name: ctx.aoi_name,
+                bbox_wgs84,
+                preferred_crs,
+                time_range,
+            }
+        });
+        Some(crate::compaction::PinnedContextEnvelope::build(
+            &ws.workspace_id,
+            &ws.name,
+            &ws.default_target_id,
+            &ws.scratch_root,
+            vec![
+                "scripts/".to_owned(),
+                "scratch/".to_owned(),
+                "scratch/outputs/".to_owned(),
+            ],
+            pinned_mounts,
+            pinned_spatial,
+            summary.pinned_constraints.clone(),
+            active_toolsets.iter().cloned().collect(),
+        ))
+    }
+
     /// Appends a `workspace_sync(artifact_registered)` event only when its
     /// originating event/run is still present in the kept session stream.
     /// Holding `self.files` across the origin check and append keeps this
@@ -12532,6 +12957,7 @@ where
             let st = entry.turn_guard.evaluate_watchdog();
             let tok = if st == crate::turn_guard::WatchdogState::HardTimedOut {
                 entry.turn_guard.trigger_hard_cancel();
+                entry.steer_queue.clear_on_abort();
                 Some(entry.cancel.clone())
             } else {
                 None
@@ -13016,6 +13442,7 @@ where
             Arc::clone(&cancel_flag),
             Arc::clone(&abort_fence),
         ));
+        let steer_queue = Arc::new(crate::steer::SteerQueue::new(Arc::clone(&turn_guard)));
         let force_sealed = Arc::new(AtomicBool::new(false));
         let shared_writer: SharedRunWriter = Arc::new(Mutex::new(None));
         let truncated = Arc::new(AtomicBool::new(false));
@@ -13048,6 +13475,7 @@ where
                     cancel_flag: Arc::clone(&cancel_flag),
                     abort_fence: Arc::clone(&abort_fence),
                     turn_guard: Arc::clone(&turn_guard),
+                    steer_queue: Arc::clone(&steer_queue),
                     force_sealed: Arc::clone(&force_sealed),
                     writer: Arc::clone(&shared_writer),
                     truncated: Arc::clone(&truncated),
@@ -13073,6 +13501,7 @@ where
             shared_writer,
             &cancel,
             worker_done,
+            Arc::clone(&steer_queue),
             &superseded_slot,
         ) {
             Ok(state) => {
@@ -13493,10 +13922,12 @@ where
         }
     }
 
-    fn load_earlier_messages(
+    fn load_earlier_messages_with_envelope(
         &self,
         session_id: &str,
         run_ids: &[String],
+        base_system_prompt: &str,
+        envelope: Option<&crate::compaction::PinnedContextEnvelope>,
     ) -> (Vec<Message>, usize, BTreeSet<String>) {
         if run_ids.is_empty() {
             return (Vec::new(), 0, BTreeSet::new());
@@ -13560,7 +13991,46 @@ where
             0
         };
 
-        if total_chars <= history::APPEND_HISTORY_COMPACT_TRIGGER_CHARS {
+        let is_cold_session = lock(&self.warm_sessions).insert(session_id.to_owned());
+        let decision = {
+            let mut guards = lock(&self.compaction_guards);
+            let guard = guards
+                .entry(session_id.to_owned())
+                .or_insert_with(|| crate::compaction::ContextCompactionGuard::new(128_000));
+            guard.evaluate(
+                base_system_prompt,
+                envelope,
+                &summary_messages,
+                &uncompacted_turns,
+            )
+        };
+        let should_compact_by_chars = total_chars > history::APPEND_HISTORY_COMPACT_TRIGGER_CHARS;
+
+        if matches!(
+            decision,
+            crate::compaction::CompactionDecision::NoAction { .. }
+        ) && !should_compact_by_chars
+        {
+            // Apply the 25% cold-replay cap ONLY on genuine cold-start session
+            // hydration — never on warm live `send()` turns (which would drop
+            // history without a summary and break KV prompt-cache stability).
+            if is_cold_session && compacted_prefix_len == 0 && uncompacted_turns.len() > 1 {
+                let replayed = {
+                    let guards = lock(&self.compaction_guards);
+                    guards
+                        .get(session_id)
+                        .map(|g| g.apply_cold_replay_cap(&uncompacted_turns))
+                };
+                if let Some(capped_turns) = replayed {
+                    if capped_turns.len() < uncompacted_turns.len() {
+                        let mut out = summary_messages;
+                        for msgs in capped_turns {
+                            out.extend(msgs);
+                        }
+                        return (out, history_turns_count, compacted_toolsets);
+                    }
+                }
+            }
             let mut out = summary_messages;
             for msgs in uncompacted_turns {
                 out.extend(msgs);
@@ -13568,32 +14038,78 @@ where
             return (out, history_turns_count, compacted_toolsets);
         }
 
-        let mut kept_start = uncompacted_turns.len();
-        let mut kept_chars = 0usize;
-        for idx in (0..uncompacted_turns.len()).rev() {
-            let tc = turn_chars[idx];
-            if tc == 0 && kept_start == uncompacted_turns.len() {
-                kept_start = idx;
-                continue;
+        if matches!(
+            decision,
+            crate::compaction::CompactionDecision::CircuitOpen { .. }
+        ) && !should_compact_by_chars
+        {
+            let mut out = summary_messages;
+            for msgs in uncompacted_turns {
+                out.extend(msgs);
             }
-            let must_keep_latest = kept_start == uncompacted_turns.len()
-                || uncompacted_turns[kept_start..].iter().all(Vec::is_empty);
-            if must_keep_latest || kept_chars + tc <= history::APPEND_HISTORY_COMPACT_TARGET_CHARS {
-                kept_chars += tc;
-                kept_start = idx;
-            } else {
-                break;
+            return (out, history_turns_count, compacted_toolsets);
+        }
+
+        let clip_budget_tokens = match decision {
+            crate::compaction::CompactionDecision::ClipOversizedInPlace {
+                budget_tokens, ..
+            } => Some(budget_tokens),
+            _ => None,
+        };
+        let mut kept_start = match decision {
+            crate::compaction::CompactionDecision::Compact { keep_start, .. }
+                if !should_compact_by_chars =>
+            {
+                keep_start
             }
+            crate::compaction::CompactionDecision::ClipOversizedInPlace { .. }
+                if !should_compact_by_chars =>
+            {
+                0
+            }
+            _ => {
+                let mut ks = uncompacted_turns.len();
+                let mut kept_chars = 0usize;
+                for idx in (0..uncompacted_turns.len()).rev() {
+                    let tc = turn_chars[idx];
+                    if tc == 0 && ks == uncompacted_turns.len() {
+                        ks = idx;
+                        continue;
+                    }
+                    let must_keep_latest = ks == uncompacted_turns.len()
+                        || uncompacted_turns[ks..].iter().all(Vec::is_empty);
+                    if must_keep_latest
+                        || kept_chars + tc <= history::APPEND_HISTORY_COMPACT_TARGET_CHARS
+                    {
+                        kept_chars += tc;
+                        ks = idx;
+                    } else {
+                        break;
+                    }
+                }
+                ks
+            }
+        };
+        if kept_start > uncompacted_turns.len() {
+            kept_start = uncompacted_turns.len();
         }
 
         if kept_start == 0 {
             // Single uncompacted turn (or empty tail) alone exceeds trigger: trim it in place
-            // rather than emitting a bogus 0-turn compaction summary.
-            let budget = history::APPEND_HISTORY_COMPACT_TRIGGER_CHARS
+            // honoring `ClipOversizedInPlace::budget_tokens` rather than hardcoding 96k chars.
+            let char_fallback_budget = history::APPEND_HISTORY_COMPACT_TRIGGER_CHARS
                 .saturating_sub(summary_chars)
                 .max(16_000);
+            let budget = match clip_budget_tokens {
+                Some(tokens) => ((tokens as f64) * 3.2)
+                    .floor()
+                    .max(512.0)
+                    .min(char_fallback_budget as f64) as usize,
+                None => char_fallback_budget,
+            };
             for msgs in &mut uncompacted_turns {
                 if !msgs.is_empty() {
+                    let _ = crate::compaction::clip_oversized_turn_70_30(msgs, budget);
                     clip_oversized_single_turn(msgs, budget);
                 }
             }
@@ -13603,6 +14119,29 @@ where
             }
             return (out, history_turns_count, compacted_toolsets);
         }
+
+        let before_tokens = crate::compaction::estimate_text_tokens(base_system_prompt)
+            + envelope
+                .map(|e| crate::compaction::estimate_text_tokens(&e.render_block()))
+                .unwrap_or(0)
+            + crate::compaction::estimate_turn_tokens(&summary_messages)
+            + uncompacted_turns
+                .iter()
+                .map(|t| crate::compaction::estimate_turn_tokens(t))
+                .sum::<usize>();
+        let started_event = crate::compaction::ContextCompactionGuard::build_status_event(
+            crate::compaction::CompactionPhase::Started,
+            before_tokens,
+            before_tokens,
+            kept_start,
+            envelope,
+            None,
+        );
+        let _ = self.append_event(
+            session_id,
+            "compaction_status",
+            serde_json::to_value(&started_event).unwrap_or_else(|_| json!({})),
+        );
 
         for msgs in &uncompacted_turns[..kept_start] {
             compacted_toolsets.extend(collect_toolsets_from_messages(msgs));
@@ -13658,6 +14197,24 @@ where
         for msgs in tail_turns {
             out.extend(msgs);
         }
+        let after_tokens = crate::compaction::estimate_text_tokens(base_system_prompt)
+            + envelope
+                .map(|e| crate::compaction::estimate_text_tokens(&e.render_block()))
+                .unwrap_or(0)
+            + crate::compaction::estimate_turn_tokens(&out);
+        let done_event = crate::compaction::ContextCompactionGuard::build_status_event(
+            crate::compaction::CompactionPhase::Completed,
+            before_tokens,
+            after_tokens,
+            kept_start,
+            envelope,
+            None,
+        );
+        let _ = self.append_event(
+            session_id,
+            "compaction_status",
+            serde_json::to_value(&done_event).unwrap_or_else(|_| json!({})),
+        );
         (out, history_turns_count, compacted_toolsets)
     }
 
@@ -13792,6 +14349,7 @@ where
         shared_writer: SharedRunWriter,
         cancel: &CancellationToken,
         worker_done: Arc<(Mutex<usize>, Condvar)>,
+        steer_queue: Arc<crate::steer::SteerQueue>,
         superseded_slot: &Mutex<Vec<(String, Live<S>)>>,
     ) -> Result<RunState<S>, HostError> {
         let session_id = summary.session_id.clone();
@@ -13816,8 +14374,19 @@ where
             None => (None, outbound_text),
         };
         // Earlier turns of this session, read before this message is added.
-        let (earlier, history_turns_count, compacted_toolsets) =
-            self.load_earlier_messages(&session_id, &summary.run_ids);
+        let pre_sys_prompt = match self.service.application_extension_system_prompt() {
+            Some(ext) if !ext.trim().is_empty() => format!("{SYSTEM_PROMPT}\n{ext}"),
+            _ => SYSTEM_PROMPT.to_owned(),
+        };
+        let pre_toolsets = self.load_session_toolsets(&session_id).unwrap_or_default();
+        let pre_envelope = self.build_pinned_envelope_for_session(summary, &pre_toolsets);
+        let (earlier, history_turns_count, compacted_toolsets) = self
+            .load_earlier_messages_with_envelope(
+                &session_id,
+                &summary.run_ids,
+                &pre_sys_prompt,
+                pre_envelope.as_ref(),
+            );
         let resumed_from = if is_resume_prompt(text) {
             self.load_resume_checkpoint(&session_id)
                 .filter(|cp| !cp.answer_delivered)
@@ -13939,7 +14508,7 @@ where
             }
             *guard = Some(run_writer);
         }
-        let prepared = (|| -> Result<(Checkpoint, usize, Option<Message>), HostError> {
+        let prepared = (|| -> Result<(Checkpoint, usize, Option<Message>, u64), HostError> {
             // The trace keeps sizes, not user prose that may embed local paths;
             // a directory taken from the message is named by its salted hash.
             let mut request = json!({
@@ -14237,10 +14806,17 @@ where
                     _ => SYSTEM_PROMPT.to_owned(),
                 }
             };
-            let sys_prompt = history::append_pinned_constraints_to_system_prompt(
-                &base_sys_prompt,
-                &summary.pinned_constraints,
-            );
+            let rendered_envelope_epoch = self.envelope_epoch.load(Ordering::Acquire);
+            let sys_prompt = if let Some(envelope) =
+                self.build_pinned_envelope_for_session(summary, &active_toolsets)
+            {
+                envelope.append_to_system_prompt(&base_sys_prompt)
+            } else {
+                history::append_pinned_constraints_to_system_prompt(
+                    &base_sys_prompt,
+                    &summary.pinned_constraints,
+                )
+            };
             let mut messages = vec![Message {
                 role: "system".into(),
                 content: sys_prompt,
@@ -14287,31 +14863,33 @@ where
                 Checkpoint::new(messages),
                 turn_start_msg_index,
                 initial_user_msg,
+                rendered_envelope_epoch,
             ))
         })();
-        let (checkpoint, turn_start_msg_index, initial_user_msg) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                // The run row exists: seal it rather than leave it running
-                // (or remove the orphaned row cleanly if truncated mid-prepare).
-                if truncated.load(Ordering::Acquire) {
-                    let _ = self
-                        .service
-                        .with_store(|store| store.delete_agent_run(run_id));
-                } else {
-                    let mut guard = lock(&shared_writer);
-                    if !force_sealed.load(Ordering::Acquire) {
-                        if let Some(writer) = guard.take() {
-                            force_sealed.store(true, Ordering::Release);
-                            let _ = self.service.with_store(|store| {
-                                writer.finish(store, run_id, "failed", &now_run(), 0)
-                            });
+        let (checkpoint, turn_start_msg_index, initial_user_msg, rendered_envelope_epoch) =
+            match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    // The run row exists: seal it rather than leave it running
+                    // (or remove the orphaned row cleanly if truncated mid-prepare).
+                    if truncated.load(Ordering::Acquire) {
+                        let _ = self
+                            .service
+                            .with_store(|store| store.delete_agent_run(run_id));
+                    } else {
+                        let mut guard = lock(&shared_writer);
+                        if !force_sealed.load(Ordering::Acquire) {
+                            if let Some(writer) = guard.take() {
+                                force_sealed.store(true, Ordering::Release);
+                                let _ = self.service.with_store(|store| {
+                                    writer.finish(store, run_id, "failed", &now_run(), 0)
+                                });
+                            }
                         }
                     }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let admin_verification = self.load_session_verified_admin_codes(&session_id);
         let web_tainted = self.load_session_web_taint(&session_id);
         let workspace_generation = self.session_workspace_generation(&session_id);
@@ -14352,6 +14930,8 @@ where
             force_sealed,
             worker_done,
             run_dir,
+            steer_queue,
+            envelope_epoch: rendered_envelope_epoch,
         })
     }
 
@@ -14485,6 +15065,8 @@ where
             force_sealed,
             worker_done,
             run_dir,
+            steer_queue,
+            envelope_epoch,
         } = state;
         let _drive_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
         let current_step = Arc::new(AtomicU64::new(checkpoint.steps as u64));
@@ -14667,6 +15249,78 @@ where
         };
         let refused = Mutex::new(None);
         let blocked = Mutex::new(None);
+        let live_abort_fence = lock(&self.live)
+            .get(&run_id)
+            .map(|entry| Arc::clone(&entry.abort_fence));
+        let steer_host = Arc::clone(self);
+        let steer_session_id = session_id.clone();
+        let steer_truncated = Arc::clone(&truncated);
+        let steer_fence_cb = live_abort_fence.clone();
+        let on_steer_applied = move |payload: Value| {
+            if steer_fence_cb
+                .as_ref()
+                .is_some_and(|fence| !fence.allow_streaming_flush())
+            {
+                return;
+            }
+            let _ = steer_host.append_event_for_run(
+                &steer_session_id,
+                session_epoch,
+                &steer_truncated,
+                "steer_applied",
+                payload,
+            );
+        };
+        let env_host = Arc::clone(self);
+        let env_session_id = session_id.clone();
+        let env_toolsets = Arc::clone(&active_toolsets);
+        let last_envelope_epoch = Arc::new(AtomicU64::new(envelope_epoch));
+        let refresh_epoch = Arc::clone(&last_envelope_epoch);
+        let on_refresh_envelope = move |sys_msg: &mut Message| {
+            let current_epoch = env_host.envelope_epoch.load(Ordering::Acquire);
+            if current_epoch == refresh_epoch.swap(current_epoch, Ordering::AcqRel) {
+                return;
+            }
+            let Ok(summary) = env_host.load_session(&env_session_id) else {
+                return;
+            };
+            let toolsets = lock(&env_toolsets).clone();
+            let base = sys_msg
+                .content
+                .split("\n\n## Pinned Workspace Context (Never Compacted)")
+                .next()
+                .unwrap_or(&sys_msg.content)
+                .split("\n\n## Pinned Session Constraints (Never Compacted)")
+                .next()
+                .unwrap_or(&sys_msg.content)
+                .to_owned();
+            sys_msg.content = if let Some(envelope) =
+                env_host.build_pinned_envelope_for_session(&summary, &toolsets)
+            {
+                envelope.append_to_system_prompt(&base)
+            } else {
+                history::append_pinned_constraints_to_system_prompt(
+                    &base,
+                    &summary.pinned_constraints,
+                )
+            };
+        };
+        let usage_host = Arc::clone(self);
+        let usage_session_id = session_id.clone();
+        let on_usage = move |msgs: &[Message], usage: &insar_agent_model::Usage| {
+            let Some(input_tokens) = usage.input_tokens else {
+                return;
+            };
+            let heuristic: usize = msgs
+                .iter()
+                .map(crate::compaction::estimate_message_tokens)
+                .sum();
+            let mut guards = lock(&usage_host.compaction_guards);
+            let guard = guards
+                .entry(usage_session_id.clone())
+                .or_insert_with(|| crate::compaction::ContextCompactionGuard::new(128_000));
+            guard.calibrate_from_provider_usage(heuristic, input_tokens as usize);
+        };
         let outcome = block_on(AgentLoop { max_steps }.run(
             &RecordingModel {
                 model: &*model,
@@ -14678,6 +15332,11 @@ where
                 max_steps,
                 force_wrap_up: &dispatcher.inner.force_wrap_up,
                 active_toolsets: &active_toolsets,
+                steer_queue: Some(&steer_queue),
+                abort_fence: live_abort_fence.as_ref(),
+                on_steer_applied: Some(&on_steer_applied),
+                on_refresh_envelope: Some(&on_refresh_envelope),
+                on_usage: Some(&on_usage),
             },
             &dispatcher,
             &tools,
@@ -14936,6 +15595,8 @@ where
             force_sealed: Arc::clone(&force_sealed),
             worker_done: Arc::clone(&worker_done),
             run_dir: run_dir.clone(),
+            steer_queue: Arc::clone(&steer_queue),
+            envelope_epoch: last_envelope_epoch.load(Ordering::Acquire),
         };
         match outcome {
             Ok(result) => {
@@ -18026,7 +18687,7 @@ where
     /// Markdown conclusion, verified provenance claims are auto-derived from
     /// batches and tasks observed during this run.
     fn conclude(
-        &self,
+        self: &Arc<Self>,
         mut state: RunState<S>,
         mut answer: StructuredAnswer,
         structured: bool,
@@ -18218,6 +18879,18 @@ where
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
         let closing_text = answer.text.clone();
+        let pending_follow_ups = {
+            let aborted = state.cancel_flag.load(Ordering::Acquire)
+                || lock(&self.live)
+                    .get(&run_id)
+                    .is_some_and(|entry| entry.abort_fence.is_aborted());
+            if aborted {
+                state.steer_queue.clear_on_abort();
+                Vec::new()
+            } else {
+                state.steer_queue.drain_follow_ups()
+            }
+        };
         if !self.seal(state, "completed", Some(&closing_text), true)? {
             return Ok(());
         }
@@ -18267,6 +18940,40 @@ where
             conclusion_payload,
         )?;
         self.clear_resume_checkpoint_for_run(&session_id, session_epoch, &truncated);
+        if !pending_follow_ups.is_empty()
+            && !self.is_run_stale(&session_id, session_epoch, &truncated)
+        {
+            for item in &pending_follow_ups {
+                let clean = history::outbound_text(&item.text);
+                let _ = self.append_event_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    "steer_follow_up_ready",
+                    json!({
+                        "steer_id": item.steer_id,
+                        "optimistic_id": item.optimistic_id,
+                        "text": clean,
+                        "enqueued_at_ms": item.enqueued_at_ms,
+                    }),
+                );
+            }
+            let mut iter = pending_follow_ups.into_iter();
+            if let Some(first) = iter.next() {
+                if let Ok(next_run_id) = self.send(&session_id, &first.text, SendContext::default())
+                {
+                    for rest in iter {
+                        let _ = self.run_steer_enqueue(
+                            &session_id,
+                            &next_run_id,
+                            crate::steer::SteerChannel::FollowUp,
+                            rest.text,
+                            rest.optimistic_id,
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -18283,6 +18990,7 @@ where
                 return Ok(false);
             };
             run.turn_guard.trigger_hard_cancel();
+            run.steer_queue.clear_on_abort();
             run.cancel.cancel();
             let parked = run.parked.take();
             let wait_ctx = if parked.is_none() {

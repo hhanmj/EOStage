@@ -3986,7 +3986,7 @@ pub async fn check_existing_downloaded_scenes(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
-fn validate_application_window(window: &tauri::WebviewWindow) -> Result<(), ShellError> {
+pub(crate) fn validate_application_window(window: &tauri::WebviewWindow) -> Result<(), ShellError> {
     if !is_allowed_desktop_window_label(window.label()) {
         return Err(ShellError::window_not_allowed());
     }

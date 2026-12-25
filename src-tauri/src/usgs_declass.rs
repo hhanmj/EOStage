@@ -29,7 +29,6 @@ const MAX_M2M_AUTH_JSON_BYTES: usize = 64 * 1024;
 const MAX_M2M_SEARCH_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_M2M_DOWNLOAD_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEARCH_RESULTS_CAP: usize = 60;
-const MAX_DECLASS_REDIRECT_HOPS: usize = 8;
 const MAX_PREPARE_POLL_ATTEMPTS: usize = 15;
 const PREPARE_POLL_SLEEP_MS: u64 = 3_000;
 const M2M_CONTROL_TIMEOUT_SECS: u64 = 45;
@@ -1091,26 +1090,41 @@ fn canonical_declass_filename(
     format!("{clean_alias}__{clean_entity}__{clean_prod}__{hash8}{ext}")
 }
 
-fn build_verified_download_client_for_hop(
-    app_data_dir: &Path,
-    url: &Url,
-    is_loopback_test: bool,
-) -> Result<super::GuardedHopClient, String> {
-    if is_loopback_test {
-        #[cfg(test)]
-        {
-            return build_no_redirect_client(app_data_dir, url.as_str(), 1800, true);
-        }
+fn detect_declass_ext_from_file(open_file: &mut fs::File) -> Result<&'static str, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    open_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek failed ({e})"))?;
+    let mut head = [0u8; 512];
+    let n = open_file.read(&mut head).unwrap_or(0);
+    let slice = &head[..n];
+    open_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek failed ({e})"))?;
+
+    if slice.starts_with(b"II*\0")
+        || slice.starts_with(b"MM\0*")
+        || slice.starts_with(b"II+\0")
+        || slice.starts_with(b"MM\0+")
+    {
+        return Ok("tif");
     }
-    super::build_ssrf_guarded_hop_client(
-        app_data_dir,
-        url,
-        Some(is_usgs_declass_download_host),
-        false,
-        1800,
-        None,
-    )
-    .map_err(|e| format!("USGS_DECLASS_SSRF_GUARD: {e}"))
+    if slice.starts_with(b"PK\x03\x04") || slice.starts_with(b"PK\x05\x06") {
+        return Ok("zip");
+    }
+    if slice.len() >= 3 && slice[0] == 0x1F && slice[1] == 0x8B {
+        return Ok("tgz");
+    }
+    if slice.len() >= 263 && &slice[257..262] == b"ustar" {
+        return Ok("tar");
+    }
+    if slice.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok("jpg");
+    }
+    if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok("png");
+    }
+    Ok("tgz")
 }
 
 fn download_declass_url_verified(
@@ -1121,89 +1135,102 @@ fn download_declass_url_verified(
     entity_id: &str,
     product_code: &str,
 ) -> Result<(PathBuf, u64, bool), String> {
-    let mut current_url = validate_usgs_declass_download_url(initial_url)?;
-    let mut final_resp = None;
-    for _hop in 0..=MAX_DECLASS_REDIRECT_HOPS {
-        let is_loopback = cfg!(test)
-            && matches!(
-                current_url.host_str(),
-                Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-            );
-        let client =
-            build_verified_download_client_for_hop(app_data_dir, &current_url, is_loopback)?;
-        let resp = client.get(current_url.as_str()).send().map_err(|e| {
+    let current_url = validate_usgs_declass_download_url(initial_url)?;
+    if let Some((existing_path, existing_bytes)) =
+        find_existing_canonical_declass_file(out_dir, alias, entity_id, Some(product_code))
+    {
+        return Ok((PathBuf::from(existing_path), existing_bytes, true));
+    }
+    let is_loopback = cfg!(test)
+        && matches!(
+            current_url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        );
+    let empty_hdrs = reqwest::header::HeaderMap::new();
+    let initial_name =
+        canonical_declass_filename(&empty_hdrs, &current_url, alias, entity_id, product_code);
+    let stem_prefix = strip_declass_filename_ext(&initial_name)
+        .unwrap_or(&initial_name)
+        .to_owned();
+    let stage_dest = out_dir.join(format!("{stem_prefix}.declass_stage"));
+    let context_tag = format!("USGS_DECLASS_DOWNLOAD ({entity_id})");
+    super::preflight_safe_output_file(&stage_dest, &context_tag)?;
+
+    let url_allowlist: insar_download::HostAllowlistFn =
+        std::sync::Arc::new(|u: &Url| validate_usgs_declass_download_url(u.as_str()).is_ok());
+    let mut detected_ext_opt: Option<&'static str> = None;
+    let done = crate::direct_download_bridge::download_direct_validated_with_url_allowlist(
+        crate::direct_download_bridge::DirectBridgeParams {
+            app_data_dir,
+            url: current_url.as_str(),
+            dest: &stage_dest,
+            domain_profile: insar_download::DomainProfile::UsgsM2mEros,
+            max_bytes: super::MAX_SCIENCE_DOWNLOAD_BYTES,
+            expected_size: None,
+            checksum: None,
+            strict_part_context: false,
+            allow_loopback: is_loopback,
+            timeout_secs: 1800,
+            context_tag: &context_tag,
+            host_allowlist_fn: None,
+            cancel_flag: None,
+        },
+        &insar_download::TransferAuth::None,
+        url_allowlist,
+        |open_file, _| {
+            let detected_ext = detect_declass_ext_from_file(open_file)
+                .map_err(|err| format!("USGS_DECLASS_INVALID_ARTIFACT ({entity_id}): {err}"))?;
+            super::validate_science_artifact_open_file(open_file, detected_ext)
+                .map_err(|err| format!("USGS_DECLASS_INVALID_ARTIFACT ({entity_id}): {err}"))?;
+            detected_ext_opt = Some(detected_ext);
+            Ok(())
+        },
+    )
+    .map_err(|err| {
+        if err.cancelled || err.paused {
+            return crate::direct_download_bridge::format_direct_error(&context_tag, err);
+        }
+        if err.code == "VALIDATION_FAILED" {
+            err.reason_zh
+        } else if let Some(status) = err.http_status {
+            format!("USGS_DECLASS_DOWNLOAD_HTTP_ERROR: HTTP {status}")
+        } else {
             format!(
                 "USGS_DECLASS_DOWNLOAD_TRANSPORT: {}",
-                sanitize_error_text(&e.to_string())
+                sanitize_error_text(&err.reason_zh)
             )
-        })?;
-        if resp.status().is_redirection() {
-            let loc = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "USGS_DECLASS_REDIRECT_MISSING_LOCATION".to_owned())?;
-            let next = current_url
-                .join(loc)
-                .map_err(|e| format!("USGS_DECLASS_INVALID_REDIRECT ({e})"))?;
-            current_url = validate_usgs_declass_download_url(next.as_str())?;
-            continue;
         }
-        final_resp = Some(resp);
-        break;
-    }
-
-    let resp = final_resp.ok_or_else(|| {
-        format!("USGS_DECLASS_TOO_MANY_REDIRECTS (> {MAX_DECLASS_REDIRECT_HOPS})")
     })?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "USGS_DECLASS_DOWNLOAD_HTTP_ERROR: HTTP {}",
-            resp.status().as_u16()
-        ));
-    }
 
-    let file_name =
-        canonical_declass_filename(resp.headers(), &current_url, alias, entity_id, product_code);
+    let mut hdrs = reqwest::header::HeaderMap::new();
+    if let Some(ref cd) = done.content_disposition {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(cd) {
+            hdrs.insert(CONTENT_DISPOSITION, val);
+        }
+    }
+    let final_url = done
+        .final_url
+        .as_deref()
+        .and_then(|s| Url::parse(s).ok())
+        .unwrap_or(current_url);
+    let mut file_name =
+        canonical_declass_filename(&hdrs, &final_url, alias, entity_id, product_code);
+    if let Some(detected_ext) = detected_ext_opt {
+        if done.content_disposition.is_none()
+            && extract_safe_declass_extension(&hdrs, &final_url) == ".tgz"
+            && detected_ext != "tgz"
+        {
+            file_name = format!("{stem_prefix}.{detected_ext}");
+        }
+    }
     let final_path = out_dir.join(&file_name);
-    super::preflight_safe_output_file(
+    super::preflight_safe_output_file(&final_path, &context_tag)?;
+    crate::direct_download_bridge::atomic_replace_cross_platform(
+        &stage_dest,
         &final_path,
-        &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
+        &context_tag,
     )?;
-    if let Some(existing_bytes) = super::existing_valid_science_file_bytes(&final_path) {
-        return Ok((final_path, existing_bytes, true));
-    }
-
-    let staging_path = super::make_unique_tmp_path(out_dir, &file_name, "download.tmp");
-    let (mut open_file, written) = super::stream_http_to_verified_open_file(
-        resp,
-        &staging_path,
-        super::MAX_SCIENCE_DOWNLOAD_BYTES,
-        &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
-    )?;
-    let canonical_ext = super::canonical_science_artifact_ext(&final_path);
-    if let Err(err) = super::validate_science_artifact_open_file(&mut open_file, &canonical_ext) {
-        drop(open_file);
-        let _ = fs::remove_file(&staging_path);
-        return Err(format!(
-            "USGS_DECLASS_INVALID_ARTIFACT ({entity_id}): {err}"
-        ));
-    }
-    let expected_dev_ino = super::file_dev_ino(&open_file);
-    #[cfg(not(unix))]
-    drop(open_file);
-    super::atomic_replace_verified_file(
-        &staging_path,
-        &final_path,
-        expected_dev_ino,
-        &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
-    )
-    .inspect_err(|_e| {
-        let _ = fs::remove_file(&staging_path);
-    })?;
-    #[cfg(unix)]
-    drop(open_file);
-    Ok((final_path, written, false))
+    Ok((final_path, done.bytes_written, false))
 }
 
 fn strip_declass_filename_ext(name: &str) -> Option<&str> {
@@ -2814,6 +2841,92 @@ mod tests {
             "multi-byte Unicode hash suffix must safely return None without panicking"
         );
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn token_url_redirecting_to_tif_and_zip_via_content_disposition_lands_with_exact_ext() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("eostage_declass_cd_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Build minimal valid TIFF
+        let mut tif = vec![0u8; 80];
+        tif[0..4].copy_from_slice(&[b'I', b'I', 42, 0]);
+        tif[4..8].copy_from_slice(&8u32.to_le_bytes());
+        tif[8..10].copy_from_slice(&4u16.to_le_bytes());
+        let mut put_ifd = |idx: usize, tag: u16, ftype: u16, cnt: u32, val: u32| {
+            let off = 10 + idx * 12;
+            tif[off..off + 2].copy_from_slice(&tag.to_le_bytes());
+            tif[off + 2..off + 4].copy_from_slice(&ftype.to_le_bytes());
+            tif[off + 4..off + 8].copy_from_slice(&cnt.to_le_bytes());
+            tif[off + 8..off + 12].copy_from_slice(&val.to_le_bytes());
+        };
+        put_ifd(0, 256, 4, 1, 2); // ImageWidth
+        put_ifd(1, 257, 4, 1, 2); // ImageLength
+        put_ifd(2, 273, 4, 1, 64); // StripOffsets
+        put_ifd(3, 279, 4, 1, 16); // StripByteCounts
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tif_bg = tif.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /download/opaque_token ") {
+                    let loc = format!("http://{addr}/blob/data");
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"DS1025.tif\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        tif_bg.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&tif_bg);
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/download/opaque_token");
+        let (path, written, already) = download_declass_url_verified(
+            &tmp_dir,
+            &url,
+            &tmp_dir,
+            "corona2",
+            "DS1025-1000",
+            "STD",
+        )
+        .expect("token URL redirecting to TIFF via Content-Disposition must succeed");
+        assert!(!already);
+        assert_eq!(written, tif.len() as u64);
+        assert_eq!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("tif"),
+            "expected .tif extension, got {path:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), tif);
+        let (path_repeat, written_repeat, already_repeat) = download_declass_url_verified(
+            &tmp_dir,
+            "https://earthexplorer.usgs.gov/download/unreachable_repeat",
+            &tmp_dir,
+            "corona2",
+            "DS1025-1000",
+            "STD",
+        )
+        .expect("repeat call must skip network and reuse canonical file");
+        assert!(already_repeat);
+        assert_eq!(written_repeat, tif.len() as u64);
+        assert_eq!(path_repeat, path);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
