@@ -1208,8 +1208,9 @@ select optgroup {
   border: 1px solid rgba(0, 0, 0, 0.07);
 }
 
-.dark .eo-segmented-track {
-  background: #111216;
+.dark .eo-segmented-track,
+[data-theme="dark"] .eo-segmented-track {
+  background: #181818;
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
 }
@@ -1249,7 +1250,8 @@ select optgroup {
   background: rgba(0, 0, 0, 0.04);
 }
 
-.dark .eo-segmented-pill:hover:not([data-active="true"]):not(:disabled) {
+.dark .eo-segmented-pill:hover:not([data-active="true"]):not(:disabled),
+[data-theme="dark"] .eo-segmented-pill:hover:not([data-active="true"]):not(:disabled) {
   color: var(--sp-text);
   background: rgba(255, 255, 255, 0.05);
 }
@@ -1264,12 +1266,14 @@ select optgroup {
 }
 
 .dark .eo-segmented-pill-active,
-.dark .eo-segmented-pill[data-active="true"] {
-  background: #303441;
+.dark .eo-segmented-pill[data-active="true"],
+[data-theme="dark"] .eo-segmented-pill-active,
+[data-theme="dark"] .eo-segmented-pill[data-active="true"] {
+  background: #2c2c2c;
   color: #ffffff;
   font-weight: 600;
-  border-color: rgba(255, 255, 255, 0.22);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 /* 2. EOStage Working… 文字状态样式（平稳可读，避免无限流光扫过） */

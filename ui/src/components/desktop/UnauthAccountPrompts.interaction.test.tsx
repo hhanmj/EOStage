@@ -47,7 +47,7 @@ test("InplaceLoginCard overlays above DesktopDownloadDrawer and ManualWorkbench 
     </I18nProvider>,
   );
 
-  const drawerDialog = view.getByRole("dialog", { name: "下载与任务中心" });
+  const drawerDialog = view.getByRole("dialog", { name: "下载中心" });
   const authDialog = view.getByRole("dialog", { name: "数据中心账户授权" });
   assert.ok((drawerDialog.getAttribute("class") || "").includes("z-[2500]"));
   assert.ok((authDialog.getAttribute("class") || "").includes("z-[2600]"));

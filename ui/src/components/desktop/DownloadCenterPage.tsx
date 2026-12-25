@@ -25,6 +25,7 @@ export interface DownloadCenterPageProps {
     missing: RequiredRuntimeComponentId[],
     reason: RuntimeComponentPromptReason
   ) => void;
+  onNavigateToWorkbench?: () => void;
 }
 
 export function DownloadCenterPage({
@@ -38,6 +39,7 @@ export function DownloadCenterPage({
   onDismissPreparation,
   onConfigureAccount,
   onInstallRuntimeComponents,
+  onNavigateToWorkbench,
 }: DownloadCenterPageProps) {
   return (
     <div className="flex h-full w-full min-w-0 flex-1 overflow-hidden bg-sp-surface">
@@ -54,6 +56,7 @@ export function DownloadCenterPage({
         onDismissPreparation={onDismissPreparation}
         onConfigureAccount={onConfigureAccount}
         onInstallRuntimeComponents={onInstallRuntimeComponents}
+        onNavigateToWorkbench={onNavigateToWorkbench}
       />
     </div>
   );
