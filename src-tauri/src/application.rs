@@ -7431,6 +7431,113 @@ const MAX_ZIP_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ZIP_TOTAL_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 static RUNTIME_COMPONENT_INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
+pub const E_COMPONENT_INSTALL_CANCELLED: &str = "E_COMPONENT_INSTALL_CANCELLED";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RuntimeComponentCancelResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub cancelled_count: usize,
+    pub component_id: Option<String>,
+}
+
+#[derive(Default)]
+struct RuntimeComponentCancelRegistry {
+    next_token_id: u64,
+    active: std::collections::HashMap<u64, (String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+static RUNTIME_COMPONENT_CANCEL_REGISTRY: std::sync::OnceLock<
+    std::sync::Mutex<RuntimeComponentCancelRegistry>,
+> = std::sync::OnceLock::new();
+
+struct RuntimeComponentInstallCancelGuard {
+    token_id: u64,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RuntimeComponentInstallCancelGuard {
+    fn register(component_id: &str) -> Self {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = RUNTIME_COMPONENT_CANCEL_REGISTRY
+            .get_or_init(|| std::sync::Mutex::new(RuntimeComponentCancelRegistry::default()));
+        let mut guard = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_token_id = guard.next_token_id.wrapping_add(1);
+        if guard.next_token_id == 0 {
+            guard.next_token_id = 1;
+        }
+        let token_id = guard.next_token_id;
+        guard.active.insert(
+            token_id,
+            (
+                component_id.trim().to_string(),
+                std::sync::Arc::clone(&flag),
+            ),
+        );
+        Self { token_id, flag }
+    }
+
+    fn flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.flag)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        check_component_install_cancelled(&self.flag)
+    }
+}
+
+impl Drop for RuntimeComponentInstallCancelGuard {
+    fn drop(&mut self) {
+        if let Some(registry) = RUNTIME_COMPONENT_CANCEL_REGISTRY.get() {
+            let mut guard = registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active.remove(&self.token_id);
+        }
+    }
+}
+
+fn check_component_install_cancelled(
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(format!(
+            "{E_COMPONENT_INSTALL_CANCELLED}: 用户已取消组件安装"
+        ));
+    }
+    Ok(())
+}
+
+fn is_component_install_cancelled_err(err: &str) -> bool {
+    err.starts_with(E_COMPONENT_INSTALL_CANCELLED)
+}
+
+pub fn cancel_runtime_component_install(
+    component_id: Option<&str>,
+) -> RuntimeComponentCancelResult {
+    let target = component_id.map(str::trim).filter(|s| !s.is_empty());
+    let registry = RUNTIME_COMPONENT_CANCEL_REGISTRY
+        .get_or_init(|| std::sync::Mutex::new(RuntimeComponentCancelRegistry::default()));
+    let guard = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cancelled_count = 0usize;
+    for (active_id, flag) in guard.active.values() {
+        if target.is_none() || target == Some(active_id.as_str()) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancelled_count += 1;
+        }
+    }
+    RuntimeComponentCancelResult {
+        ok: true,
+        cancelled: cancelled_count > 0,
+        cancelled_count,
+        component_id: target.map(str::to_string),
+    }
+}
+
 const MAX_REGISTRY_BYTES: u64 = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -9822,71 +9929,206 @@ pub fn fetch_extension_registry(
     parse_and_filter_extension_registry(&final_source, &registry_raw, blocklist_raw.as_deref())
 }
 
+#[cfg(test)]
 fn read_https_component_candidate(
     client: &reqwest::blocking::Client,
     cand: &str,
     loopback_only: bool,
     expected_sha256: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let parsed = reqwest::Url::parse(cand.trim())
-        .map_err(|e| format!("RUNTIME_COMPONENT_INVALID_URL: {e}"))?;
-    validate_hub_http_url(&parsed, loopback_only, "RUNTIME_COMPONENT_UNSAFE_URL")?;
-    let resp = client
-        .get(parsed)
-        .header(reqwest::header::USER_AGENT, "EOStage-Desktop/2.2")
-        .send()
-        .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_FAILED: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "RUNTIME_COMPONENT_DOWNLOAD_HTTP_{}",
-            resp.status().as_u16()
-        ));
-    }
-    if is_html_content_type(resp.headers()) {
-        return Err(
-            "RUNTIME_COMPONENT_UNEXPECTED_HTML: 镜像地址返回 HTML 页面而非组件包".to_string(),
-        );
-    }
-    let expected_content_length = resp.content_length();
-    if let Some(cl) = expected_content_length {
-        if cl > MAX_COMPONENT_BYTES {
+    read_https_component_candidate_cancellable(
+        client,
+        cand,
+        loopback_only,
+        expected_sha256,
+        None,
+        None,
+    )
+}
+
+fn stream_reader_to_part_with_cancel<R: std::io::Read>(
+    reader: &mut R,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    part_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+
+    let mut part_file = part_path.and_then(|p| std::fs::File::create(p).ok());
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if let Some(flag) = cancel_flag {
+            check_component_install_cancelled(flag)?;
+        }
+        let read_n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if let Some(flag) = cancel_flag {
+                    check_component_install_cancelled(flag)?;
+                }
+                return Err(format!("RUNTIME_COMPONENT_DOWNLOAD_READ_FAILED: {e}"));
+            }
+        };
+        if let Some(flag) = cancel_flag {
+            check_component_install_cancelled(flag)?;
+        }
+        if (buf.len() as u64).saturating_add(read_n as u64) > MAX_COMPONENT_BYTES {
             return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
         }
-    }
-    let mut buf = Vec::new();
-    resp.take(MAX_COMPONENT_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_READ_FAILED: {e}"))?;
-    if buf.len() as u64 > MAX_COMPONENT_BYTES {
-        return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
-    }
-    if let Some(expected_len) = expected_content_length {
-        if buf.len() as u64 != expected_len {
-            return Err(format!(
-                "RUNTIME_COMPONENT_DOWNLOAD_TRUNCATED: 下载内容不完整（预期 {expected_len} 字节，实际 {} 字节）",
-                buf.len()
-            ));
-        }
-    }
-    if is_likely_html_payload(&buf) {
-        return Err(
-            "RUNTIME_COMPONENT_UNEXPECTED_HTML: 下载内容为 HTML 页面而非组件包".to_string(),
-        );
-    }
-    if url_expects_zip(cand) && !buf.starts_with(b"PK\x03\x04") {
-        return Err("RUNTIME_COMPONENT_INVALID_ZIP: 下载内容不是有效的 ZIP 归档包".to_string());
-    }
-    if let Some(exp) = expected_sha256 {
-        let actual_sha = format!("{:x}", Sha256::digest(&buf));
-        if !actual_sha.eq_ignore_ascii_case(exp) {
-            return Err(format!(
-                "RUNTIME_COMPONENT_SHA256_MISMATCH: 期望 {exp}，实际 {actual_sha}"
-            ));
+        buf.extend_from_slice(&chunk[..read_n]);
+        if let Some(file) = part_file.as_mut() {
+            let _ = file.write_all(&chunk[..read_n]);
         }
     }
     Ok(buf)
+}
+
+fn run_cancellable_part_worker<F>(
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    temp_part_dir: Option<&std::path::Path>,
+    worker: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnOnce(
+            Option<&std::sync::atomic::AtomicBool>,
+            Option<&std::path::Path>,
+        ) -> Result<Vec<u8>, String>
+        + Send
+        + 'static,
+{
+    if let Some(flag) = cancel_flag.as_deref() {
+        check_component_install_cancelled(flag)?;
+    }
+    let part_path = temp_part_dir.map(|dir| {
+        dir.join(format!(
+            ".download-{}-{}.part",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    });
+    let worker_cancel = cancel_flag.clone();
+    let worker_part_path = part_path.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+
+    let handle = std::thread::spawn(move || {
+        let result = worker(worker_cancel.as_deref(), worker_part_path.as_deref());
+        if let Some(path) = worker_part_path.as_ref() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = tx.send(result);
+    });
+
+    loop {
+        if let Some(flag) = cancel_flag.as_deref() {
+            if let Err(cancel_err) = check_component_install_cancelled(flag) {
+                if let Some(path) = part_path.as_ref() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(cancel_err);
+            }
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(res) => {
+                let _ = handle.join();
+                if let Some(path) = part_path.as_ref() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return res;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                if let Some(path) = part_path.as_ref() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err("RUNTIME_COMPONENT_DOWNLOAD_FAILED: 下载线程意外中断".to_string());
+            }
+        }
+    }
+}
+
+fn read_https_component_candidate_cancellable(
+    client: &reqwest::blocking::Client,
+    cand: &str,
+    loopback_only: bool,
+    expected_sha256: Option<&str>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    temp_part_dir: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+
+    if let Some(flag) = cancel_flag.as_deref() {
+        check_component_install_cancelled(flag)?;
+    }
+    let parsed = reqwest::Url::parse(cand.trim())
+        .map_err(|e| format!("RUNTIME_COMPONENT_INVALID_URL: {e}"))?;
+    validate_hub_http_url(&parsed, loopback_only, "RUNTIME_COMPONENT_UNSAFE_URL")?;
+
+    let worker_client = client.clone();
+    let worker_cand = cand.to_string();
+    let worker_expected_sha = expected_sha256.map(str::to_string);
+
+    run_cancellable_part_worker(cancel_flag, temp_part_dir, move |flag, part_path| {
+        if let Some(flag) = flag {
+            check_component_install_cancelled(flag)?;
+        }
+        let mut resp = worker_client
+            .get(parsed)
+            .header(reqwest::header::USER_AGENT, "EOStage-Desktop/2.2")
+            .send()
+            .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_FAILED: {e}"))?;
+        if let Some(flag) = flag {
+            check_component_install_cancelled(flag)?;
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "RUNTIME_COMPONENT_DOWNLOAD_HTTP_{}",
+                resp.status().as_u16()
+            ));
+        }
+        if is_html_content_type(resp.headers()) {
+            return Err(
+                "RUNTIME_COMPONENT_UNEXPECTED_HTML: 镜像地址返回 HTML 页面而非组件包".to_string(),
+            );
+        }
+        let expected_content_length = resp.content_length();
+        if let Some(cl) = expected_content_length {
+            if cl > MAX_COMPONENT_BYTES {
+                return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
+            }
+        }
+        let buf = stream_reader_to_part_with_cancel(&mut resp, flag, part_path)?;
+        if let Some(expected_len) = expected_content_length {
+            if buf.len() as u64 != expected_len {
+                return Err(format!(
+                    "RUNTIME_COMPONENT_DOWNLOAD_TRUNCATED: 下载内容不完整（预期 {expected_len} 字节，实际 {} 字节）",
+                    buf.len()
+                ));
+            }
+        }
+        if is_likely_html_payload(&buf) {
+            return Err(
+                "RUNTIME_COMPONENT_UNEXPECTED_HTML: 下载内容为 HTML 页面而非组件包".to_string(),
+            );
+        }
+        if url_expects_zip(&worker_cand) && !buf.starts_with(b"PK\x03\x04") {
+            return Err("RUNTIME_COMPONENT_INVALID_ZIP: 下载内容不是有效的 ZIP 归档包".to_string());
+        }
+        if let Some(exp) = worker_expected_sha.as_deref() {
+            let actual_sha = format!("{:x}", Sha256::digest(&buf));
+            if !actual_sha.eq_ignore_ascii_case(exp) {
+                return Err(format!(
+                    "RUNTIME_COMPONENT_SHA256_MISMATCH: 期望 {exp}，实际 {actual_sha}"
+                ));
+            }
+        }
+        Ok(buf)
+    })
 }
 
 fn validate_staged_component_platform(
@@ -10001,6 +10243,7 @@ fn validate_staged_component_platform(
     Ok(())
 }
 
+#[cfg(test)]
 fn download_component_with_plan(
     root: &std::path::Path,
     client: &reqwest::blocking::Client,
@@ -10009,18 +10252,56 @@ fn download_component_with_plan(
     loopback_only: bool,
     expected_sha: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    download_component_with_plan_cancellable(
+        root,
+        client,
+        source,
+        plan,
+        loopback_only,
+        expected_sha,
+        None,
+    )
+}
+
+fn download_component_with_plan_cancellable(
+    root: &std::path::Path,
+    client: &reqwest::blocking::Client,
+    source: &str,
+    plan: &ComponentDownloadPlan,
+    loopback_only: bool,
+    expected_sha: Option<&str>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
+
+    let temp_part_dir = root.join("runtime");
+    let part_dir_opt = if std::fs::create_dir_all(&temp_part_dir).is_ok() {
+        Some(temp_part_dir.as_path())
+    } else {
+        None
+    };
 
     let mut downloaded: Option<Vec<u8>> = None;
     let mut primary_err: Option<String> = None;
     let mut fallback_err: Option<String> = None;
 
     for cand in &plan.primary_urls {
-        match read_https_component_candidate(client, cand, loopback_only, expected_sha) {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
+        match read_https_component_candidate_cancellable(
+            client,
+            cand,
+            loopback_only,
+            expected_sha,
+            cancel_flag.clone(),
+            part_dir_opt,
+        ) {
             Ok(buf) => {
                 downloaded = Some(buf);
                 break;
             }
+            Err(err) if is_component_install_cancelled_err(&err) => return Err(err),
             Err(err) => {
                 if primary_err.is_none() {
                     primary_err = Some(err);
@@ -10030,9 +10311,15 @@ fn download_component_with_plan(
     }
 
     if downloaded.is_none() && plan.allow_gitcode_wire_v2 && !plan.file_name.is_empty() {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
         let rel_path = extract_git_repo_rel_path(source, &plan.file_name);
         match fetch_gitcode_wire_v2_component(source, &rel_path) {
             Ok(buf) => {
+                if let Some(flag) = cancel_flag.as_deref() {
+                    check_component_install_cancelled(flag)?;
+                }
                 if let Some(exp) = expected_sha {
                     let actual_sha = format!("{:x}", Sha256::digest(&buf));
                     if !actual_sha.eq_ignore_ascii_case(exp) {
@@ -10058,11 +10345,22 @@ fn download_component_with_plan(
 
     if downloaded.is_none() {
         for cand in &plan.fallback_urls {
-            match read_https_component_candidate(client, cand, loopback_only, expected_sha) {
+            if let Some(flag) = cancel_flag.as_deref() {
+                check_component_install_cancelled(flag)?;
+            }
+            match read_https_component_candidate_cancellable(
+                client,
+                cand,
+                loopback_only,
+                expected_sha,
+                cancel_flag.clone(),
+                part_dir_opt,
+            ) {
                 Ok(buf) => {
                     downloaded = Some(buf);
                     break;
                 }
+                Err(err) if is_component_install_cancelled_err(&err) => return Err(err),
                 Err(err) => {
                     fallback_err = Some(err);
                 }
@@ -10071,10 +10369,16 @@ fn download_component_with_plan(
     }
 
     if let Some(buf) = downloaded {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
         return Ok(buf);
     }
 
     if plan.allow_local_hub_fallback && !plan.file_name.is_empty() {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
         let local_fallback = root.join("_hub_dist/components").join(&plan.file_name);
         if local_fallback.is_file() {
             let meta = std::fs::metadata(&local_fallback)
@@ -10246,6 +10550,9 @@ where
         return Err("RUNTIME_COMPONENT_SOURCE_EMPTY: 安装包路径或 URL 不能为空".to_string());
     }
 
+    let cancel_guard = RuntimeComponentInstallCancelGuard::register(component_id);
+    cancel_guard.check()?;
+
     // 1. Read bytes from local file or HTTPS/loopback URL with MAX_COMPONENT_BYTES limit
     let is_loopback = is_loopback_http_url(source);
     let bytes: Vec<u8> = if source.starts_with("https://") || is_loopback {
@@ -10255,12 +10562,21 @@ where
         let client =
             build_hub_http_client(is_loopback, 15, 300, "RUNTIME_COMPONENT_HTTP_CLIENT_ERROR")?;
         let plan = expand_component_download_plan(source);
-        download_component_with_plan(root, &client, source, &plan, is_loopback, expected_sha)?
+        download_component_with_plan_cancellable(
+            root,
+            &client,
+            source,
+            &plan,
+            is_loopback,
+            expected_sha,
+            Some(cancel_guard.flag()),
+        )?
     } else if source.starts_with("http://") {
         return Err(
             "RUNTIME_COMPONENT_INSECURE_URL: 仅允许从 HTTPS 或本地回环地址下载运行组件".to_string(),
         );
     } else {
+        cancel_guard.check()?;
         let clean_path = source
             .strip_prefix("file:///")
             .or_else(|| source.strip_prefix("file://"))
@@ -10274,6 +10590,7 @@ where
             .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED ({clean_path}): {e}"))?
     };
 
+    cancel_guard.check()?;
     if bytes.is_empty() {
         return Err("RUNTIME_COMPONENT_EMPTY_PAYLOAD: 安装包内容为空".to_string());
     }
@@ -10291,12 +10608,16 @@ where
         }
     }
 
+    cancel_guard.check()?;
+
     // 3. Stage and apply under the install mutex so concurrent inspections or
     // installs can never delete or collide with an active `.staging-*` dir.
     let _install_guard = RUNTIME_COMPONENT_INSTALL_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    cancel_guard.check()?;
 
     let runtime_dir = root.join("runtime");
     std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("RUNTIME_DIR_CREATE_FAILED: {e}"))?;
@@ -10317,6 +10638,11 @@ where
     // even if extraction or platform validation fails below.
     recover_interrupted_runtime_swaps_locked(root, Some(&staging_dir));
 
+    if let Err(err) = cancel_guard.check() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
     let is_zip = bytes.starts_with(b"PK\x03\x04");
     if is_zip {
         if let Err(err) = extract_zip_safely(&bytes, &staging_dir) {
@@ -10336,6 +10662,11 @@ where
             "RUNTIME_COMPONENT_PLATFORM_MISMATCH: 该兼容进程包仅适用于 Windows x64 系统"
                 .to_string(),
         );
+    }
+
+    if let Err(err) = cancel_guard.check() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
 
     let apply_res = match component_id {
@@ -15708,6 +16039,137 @@ mod extension_hub_and_component_install_tests {
 
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    static CANCEL_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn cancel_runtime_component_install_aborts_stalled_download_and_cleans_part_files() {
+        let _test_lock = CANCEL_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        struct StalledReader {
+            sent_first_chunk: bool,
+            started_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::io::Read for StalledReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent_first_chunk {
+                    self.sent_first_chunk = true;
+                    let payload = b"PK\x03\x04partial-stream-bytes";
+                    let n = payload.len().min(buf.len());
+                    buf[..n].copy_from_slice(&payload[..n]);
+                    if let Some(tx) = self.started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    return Ok(n);
+                }
+                let _ = self
+                    .release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5));
+                Ok(0)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage-cancel-download-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let runtime_dir = root.join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let runtime_dir_clone = runtime_dir.clone();
+
+        let install_thread = std::thread::spawn(move || {
+            let guard = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm96");
+            let mut reader = StalledReader {
+                sent_first_chunk: false,
+                started_tx: Some(started_tx),
+                release_rx,
+            };
+            run_cancellable_part_worker(
+                Some(guard.flag()),
+                Some(&runtime_dir_clone),
+                move |flag, part_path| {
+                    stream_reader_to_part_with_cancel(&mut reader, flag, part_path)
+                },
+            )
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("stalled stream should yield first chunk");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let cancel_started = std::time::Instant::now();
+        let cancel_res = cancel_runtime_component_install(Some("vertical-grid-egm96"));
+        assert!(cancel_res.ok);
+        assert!(cancel_res.cancelled);
+        assert!(cancel_res.cancelled_count >= 1);
+
+        let install_err = install_thread
+            .join()
+            .expect("install thread should join")
+            .unwrap_err();
+        let elapsed = cancel_started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "cancellation must react within 1s, took {:?}",
+            elapsed
+        );
+        assert!(
+            install_err.starts_with(E_COMPONENT_INSTALL_CANCELLED),
+            "expected {E_COMPONENT_INSTALL_CANCELLED}, got: {install_err}"
+        );
+
+        let _ = release_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let leftovers: Vec<_> = std::fs::read_dir(&runtime_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".part") || name.starts_with(".staging-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected partial/staging files to be cleaned up, found: {:?}",
+            leftovers
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_runtime_component_install_token_scoping_and_idle_noop() {
+        let _test_lock = CANCEL_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idle = cancel_runtime_component_install(Some("non-existent-component"));
+        assert!(idle.ok);
+        assert!(!idle.cancelled);
+        assert_eq!(idle.cancelled_count, 0);
+
+        let guard_a = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm96");
+        let guard_b = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm2008");
+
+        let only_a = cancel_runtime_component_install(Some("vertical-grid-egm96"));
+        assert!(only_a.ok);
+        assert!(only_a.cancelled);
+        assert!(guard_a.check().is_err());
+        assert!(guard_b.check().is_ok());
+
+        let all = cancel_runtime_component_install(None);
+        assert!(all.ok);
+        assert!(all.cancelled);
+        assert!(guard_b.check().is_err());
     }
 
     #[test]

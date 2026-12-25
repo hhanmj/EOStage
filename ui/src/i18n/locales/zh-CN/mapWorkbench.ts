@@ -59,6 +59,8 @@ export const mapWorkbench = {
     autoWgs84: "转换为 WGS84 椭球高（GeoTIFF）",
     convertToWgs84Ellipsoid: "转换为 WGS84 椭球高（GeoTIFF）",
     convertToWgs84EllipsoidHint: "基于 {geoid} 大地水准面网格将正高转换为 WGS84 椭球高，输出 _ellipsoid.tif",
+    alreadyWgs84EllipsoidTitle: "原生 WGS84 椭球高（无需转换）",
+    alreadyWgs84EllipsoidHint: "原始数据已为 WGS84 椭球高，无需转换；若需 SARscape 格式可直接勾选下方导出项",
     exportSarscape: "同时导出 SARscape 格式",
     exportSarscapeHint: "生成 ENVI / SARscape 可直接读取的 _dem、.hdr 与 .sml 文件集",
     plannedOutputsLabel: "预计输出：",

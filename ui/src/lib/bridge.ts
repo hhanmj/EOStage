@@ -6431,8 +6431,13 @@ function mockDemPlan(
   options?: DemExportOptions,
 ): Json {
   const b = bbox;
-  const flags = resolveDemExportFlags(options, true);
+  const rawFlags = resolveDemExportFlags(options, true);
   const sourceDatum = mockSourceDatum(dataset);
+  const flags = {
+    convertToWgs84Ellipsoid:
+      sourceDatum === "WGS84_ELLIPSOID" ? false : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : sourceDatum;
   const stem = demSourceStem(dataset);
   const rawDemPath = `${root}\\${stem}.tif`;
@@ -9088,7 +9093,7 @@ async function planStandaloneDemConversion(
   if (!identity) {
     return { ok: false, error: "该 DEM 数据集未在 ResourceRegistry 中登记正式任务路由", code: "RESOURCE_REGISTRY_UNAVAILABLE" };
   }
-  const flags = resolveDemExportFlags(options, true);
+  const rawFlags = resolveDemExportFlags(options, true);
   const root = standaloneDemOutputRoot(outputDir);
   const source = standaloneDemSourceDatum(inputPath, dataset, sourceVerticalDatum);
   if (source === "UNKNOWN") {
@@ -9098,6 +9103,11 @@ async function planStandaloneDemConversion(
       code: "DEM_SOURCE_DATUM_REQUIRED",
     };
   }
+  const flags = {
+    convertToWgs84Ellipsoid:
+      source === "WGS84_ELLIPSOID" ? false : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : source;
   const response = await runApplicationStandaloneDem({
     request_id: stableUiNodeId("standalone-dem-plan", `${dataset}-${inputPath}-${flags.convertToWgs84Ellipsoid ? "wgs84" : "raw"}-${flags.exportSarscape ? "sar" : "nosar"}`),
@@ -11307,6 +11317,26 @@ export async function installRuntimeComponent(
     install_path: `runtime/${request.component_id}`,
     status: "ready",
     detail: `已从 ${request.source} 完成校验并原子安装`,
+  };
+}
+
+export async function cancelRuntimeComponentInstall(
+  componentId?: string,
+): Promise<{ ok: boolean; cancelled: boolean; cancelled_count: number; component_id: string | null }> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof bridge.application.cancelRuntimeComponentInstall === "function"
+    ) {
+      return await bridge.application.cancelRuntimeComponentInstall(componentId);
+    }
+  }
+  return {
+    ok: true,
+    cancelled: false,
+    cancelled_count: 0,
+    component_id: componentId ?? null,
   };
 }
 

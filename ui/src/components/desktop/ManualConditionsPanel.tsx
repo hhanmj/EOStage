@@ -17,6 +17,7 @@ import {
   ExternalLink,
   Square,
   CalendarDays,
+  Info,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -1361,6 +1362,13 @@ export function ManualConditionsPanel({
     return "EGM96";
   };
 
+  const isNativeWgs84EllipsoidDem = (source: string): boolean =>
+    expectedSourceDatumForDem(source) === "WGS84_ELLIPSOID";
+
+  const effectiveAutoConvertEllipsoid = isNativeWgs84EllipsoidDem(demSource)
+    ? false
+    : autoConvertEllipsoid;
+
   const handlePreviewDemPlan = async (overrides?: {
     convertToWgs84Ellipsoid?: boolean;
     exportSarscape?: boolean;
@@ -1368,7 +1376,10 @@ export function ManualConditionsPanel({
     if (!workingAoi) return;
     const reqGen = ++demPlanRequestGenRef.current;
     const reqDataset = demSource;
-    const nextWgs84 = overrides?.convertToWgs84Ellipsoid ?? autoConvertEllipsoid;
+    const alreadyEllipsoid = isNativeWgs84EllipsoidDem(reqDataset);
+    const nextWgs84 = alreadyEllipsoid
+      ? false
+      : (overrides?.convertToWgs84Ellipsoid ?? autoConvertEllipsoid);
     const nextSarscape = overrides?.exportSarscape ?? exportSarscape;
     setToolPreviewBusy(true);
     try {
@@ -1386,10 +1397,15 @@ export function ManualConditionsPanel({
           exportSarscape: nextSarscape,
         },
       );
+      const latestEffectiveWgs84 = isNativeWgs84EllipsoidDem(
+        latestDemPreviewParamsRef.current.demSource,
+      )
+        ? false
+        : latestDemPreviewParamsRef.current.autoConvertEllipsoid;
       if (
         reqGen !== demPlanRequestGenRef.current ||
         reqDataset !== latestDemPreviewParamsRef.current.demSource ||
-        nextWgs84 !== latestDemPreviewParamsRef.current.autoConvertEllipsoid ||
+        nextWgs84 !== latestEffectiveWgs84 ||
         nextSarscape !== latestDemPreviewParamsRef.current.exportSarscape
       ) {
         return;
@@ -1399,24 +1415,31 @@ export function ManualConditionsPanel({
         const resolvedSourceDatum = String(
           p.source_vertical_datum || expectedSourceDatumForDem(reqDataset),
         );
+        const resolvedAlreadyEllipsoid = resolvedSourceDatum === "WGS84_ELLIPSOID";
+        const effectiveResolvedWgs84 = resolvedAlreadyEllipsoid ? false : nextWgs84;
         const resolvedTargetDatum =
           typeof p.target_vertical_datum === "string" && p.target_vertical_datum.trim()
             ? p.target_vertical_datum
-            : nextWgs84
+            : effectiveResolvedWgs84
               ? "WGS84_ELLIPSOID"
               : resolvedSourceDatum;
         const resolvedRawPath = String(p.raw_dem_path || "");
-        const resolvedEllipsoidPath = nextWgs84 ? String(p.ellipsoid_dem_path || "") : "";
+        const resolvedEllipsoidPath = effectiveResolvedWgs84
+          ? String(p.ellipsoid_dem_path || "")
+          : "";
         const resolvedSarscapePath = nextSarscape ? String(p.sarscape_ready_dem_path || "") : "";
-        const resolvedOutputs = Array.isArray(p.planned_outputs)
+        const rawPlannedOutputs = Array.isArray(p.planned_outputs)
           ? (p.planned_outputs as Array<{ role: string; path: string }>)
           : buildProjectedDemOutputs(
               resolvedRawPath,
               targetOut,
               String(p.dataset || reqDataset),
-              nextWgs84,
+              effectiveResolvedWgs84,
               nextSarscape,
             );
+        const resolvedOutputs = resolvedAlreadyEllipsoid
+          ? rawPlannedOutputs.filter((item) => item.role !== "ellipsoid_dem")
+          : rawPlannedOutputs;
         updateWorkbenchToolOptions({
           lastDemPlanSummary: {
             ok: true,
@@ -1424,7 +1447,7 @@ export function ManualConditionsPanel({
             tileCount: typeof p.tile_count === "number" ? p.tile_count : estimatedDemTileCount,
             sourceDatum: resolvedSourceDatum,
             targetDatum: resolvedTargetDatum,
-            convertToWgs84Ellipsoid: nextWgs84,
+            convertToWgs84Ellipsoid: effectiveResolvedWgs84,
             exportSarscape: nextSarscape,
             plannedOutputs: resolvedOutputs,
             rawDemPath: resolvedRawPath,
@@ -1446,7 +1469,7 @@ export function ManualConditionsPanel({
     const summary = toolOptions.lastDemPlanSummary;
     if (!summary || !summary.ok) return;
     if (
-      summary.convertToWgs84Ellipsoid === autoConvertEllipsoid &&
+      summary.convertToWgs84Ellipsoid === effectiveAutoConvertEllipsoid &&
       summary.exportSarscape === exportSarscape &&
       summary.dataset === demSource
     ) {
@@ -1457,12 +1480,12 @@ export function ManualConditionsPanel({
       ? expectedSourceDatumForDem(demSource)
       : summary.sourceDatum;
     const nextRawPath = datasetChanged ? "" : summary.rawDemPath;
-    const nextTargetDatum = autoConvertEllipsoid ? "WGS84_ELLIPSOID" : nextSourceDatum;
+    const nextTargetDatum = effectiveAutoConvertEllipsoid ? "WGS84_ELLIPSOID" : nextSourceDatum;
     const nextOutputs = buildProjectedDemOutputs(
       nextRawPath,
       summary.outputDir,
       demSource,
-      autoConvertEllipsoid,
+      effectiveAutoConvertEllipsoid,
       exportSarscape,
     );
     const rawEntry = nextOutputs.find((o) => o.role === "raw_dem");
@@ -1474,7 +1497,7 @@ export function ManualConditionsPanel({
         dataset: demSource,
         sourceDatum: nextSourceDatum,
         targetDatum: nextTargetDatum,
-        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        convertToWgs84Ellipsoid: effectiveAutoConvertEllipsoid,
         exportSarscape,
         plannedOutputs: nextOutputs,
         rawDemPath: rawEntry?.path ?? nextRawPath,
@@ -1484,11 +1507,11 @@ export function ManualConditionsPanel({
     });
     if (workingAoi && scientificMode === "dem") {
       void handlePreviewDemPlan({
-        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        convertToWgs84Ellipsoid: effectiveAutoConvertEllipsoid,
         exportSarscape,
       });
     }
-  }, [autoConvertEllipsoid, exportSarscape, demSource]);
+  }, [effectiveAutoConvertEllipsoid, exportSarscape, demSource]);
 
   const handlePreviewLocalDemConversion = async () => {
     const trimmed = (localDemPath || "").trim();
@@ -6017,10 +6040,18 @@ export function ManualConditionsPanel({
                         <span className="text-sp-text-muted">{D.sourceDatumLabel}</span>
                         <span className="font-medium text-sp-text">{spec.datum}</span>
                       </div>
-                      <div>
-                        <span className="text-sp-text-muted">{D.geoidModelLabel}</span>
-                        <span className="font-medium text-sp-text">{spec.geoid}</span>
-                      </div>
+                      {isNativeWgs84EllipsoidDem(demSource) ? (
+                        <div data-testid="dem-geoid-not-needed-badge">
+                          <span className="inline-flex items-center rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text-secondary">
+                            {D.geoidNotNeeded}
+                          </span>
+                        </div>
+                      ) : (
+                        <div>
+                          <span className="text-sp-text-muted">{D.geoidModelLabel}</span>
+                          <span className="font-medium text-sp-text">{spec.geoid}</span>
+                        </div>
+                      )}
                       <div className="col-span-2 flex flex-wrap items-baseline gap-x-1 min-w-0">
                         <span className="text-sp-text-muted whitespace-nowrap">{D.channelLabel}</span>
                         <span className="font-medium text-sp-text whitespace-nowrap">{spec.channel}</span>
@@ -6121,20 +6152,38 @@ export function ManualConditionsPanel({
                   </div>
 
                   <div className="flex flex-col gap-1.5">
-                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
-                      <Checkbox
-                        data-testid="dem-toggle-wgs84-ellipsoid"
-                        checked={autoConvertEllipsoid}
-                        onChange={() => onToggleAutoConvertEllipsoid?.()}
-                        className="mt-0.5 shrink-0"
-                      />
-                      <div className="flex flex-col gap-0.5 min-w-0">
-                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.convertToWgs84Ellipsoid")}</span>
-                        <span className="text-xs text-sp-text-muted leading-snug">
-                          {t("mapWorkbench.conditions.convertToWgs84EllipsoidHint", { geoid: spec.geoid })}
-                        </span>
+                    {isNativeWgs84EllipsoidDem(demSource) ? (
+                      <div
+                        data-testid="dem-already-wgs84-ellipsoid-info"
+                        role="note"
+                        className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2"
+                      >
+                        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                        <div className="flex flex-col gap-0.5 min-w-0">
+                          <span className="text-xs font-medium text-sp-text">
+                            {t("mapWorkbench.conditions.alreadyWgs84EllipsoidTitle")}
+                          </span>
+                          <span className="text-xs text-sp-text-muted leading-snug">
+                            {t("mapWorkbench.conditions.alreadyWgs84EllipsoidHint")}
+                          </span>
+                        </div>
                       </div>
-                    </label>
+                    ) : (
+                      <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
+                        <Checkbox
+                          data-testid="dem-toggle-wgs84-ellipsoid"
+                          checked={autoConvertEllipsoid}
+                          onChange={() => onToggleAutoConvertEllipsoid?.()}
+                          className="mt-0.5 shrink-0"
+                        />
+                        <div className="flex flex-col gap-0.5 min-w-0">
+                          <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.convertToWgs84Ellipsoid")}</span>
+                          <span className="text-xs text-sp-text-muted leading-snug">
+                            {t("mapWorkbench.conditions.convertToWgs84EllipsoidHint", { geoid: spec.geoid })}
+                          </span>
+                        </div>
+                      </label>
+                    )}
                     <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
                       <Checkbox
                         data-testid="dem-toggle-export-sarscape"
@@ -6193,15 +6242,23 @@ export function ManualConditionsPanel({
                             return role;
                         }
                       };
-                      const outputs = demSummary.plannedOutputs && demSummary.plannedOutputs.length > 0
+                      const summaryAlreadyEllipsoid =
+                        demSummary.sourceDatum === "WGS84_ELLIPSOID" ||
+                        isNativeWgs84EllipsoidDem(demSummary.dataset || demSource);
+                      const rawOutputs = demSummary.plannedOutputs && demSummary.plannedOutputs.length > 0
                         ? demSummary.plannedOutputs
                         : buildProjectedDemOutputs(
                             demSummary.rawDemPath,
                             demSummary.outputDir,
                             demSummary.dataset,
-                            demSummary.convertToWgs84Ellipsoid ?? autoConvertEllipsoid,
+                            summaryAlreadyEllipsoid
+                              ? false
+                              : (demSummary.convertToWgs84Ellipsoid ?? effectiveAutoConvertEllipsoid),
                             demSummary.exportSarscape ?? exportSarscape,
                           );
+                      const outputs = summaryAlreadyEllipsoid
+                        ? rawOutputs.filter((item) => item.role !== "ellipsoid_dem")
+                        : rawOutputs;
                       return (
                         <div
                           data-testid="dem-preview-plan-summary"
@@ -6210,7 +6267,9 @@ export function ManualConditionsPanel({
                           <div>
                             {D.datumPlanPrefix}
                             <span className="font-medium text-sp-text">
-                              {formatDatum(demSummary.sourceDatum)} → {formatDatum(demSummary.targetDatum)}
+                              {summaryAlreadyEllipsoid
+                                ? D.datumWgs84EllipsoidNativeNoConvert
+                                : `${formatDatum(demSummary.sourceDatum)} → ${formatDatum(demSummary.targetDatum)}`}
                             </span>
                           </div>
                           <div className="text-sp-text-muted">{t("mapWorkbench.conditions.plannedOutputsLabel")}</div>

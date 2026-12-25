@@ -61,6 +61,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     autoWgs84: "Convert to WGS84 ellipsoidal height (GeoTIFF)",
     convertToWgs84Ellipsoid: "Convert to WGS84 ellipsoidal height (GeoTIFF)",
     convertToWgs84EllipsoidHint: "Converts {geoid} orthometric height to WGS84 ellipsoid height and writes _ellipsoid.tif",
+    alreadyWgs84EllipsoidTitle: "Native WGS84 ellipsoidal height (no conversion needed)",
+    alreadyWgs84EllipsoidHint: "Source data is already in WGS84 ellipsoidal height - no geoid conversion needed. You can still export SARscape format below.",
     exportSarscape: "Export SARscape format",
     exportSarscapeHint: "Generates _dem, .hdr, and .sml files ready for ENVI / SARscape",
     plannedOutputsLabel: "Planned outputs: ",

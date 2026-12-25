@@ -61,6 +61,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     autoWgs84: "WGS84 楕円体高へ変換（GeoTIFF）",
     convertToWgs84Ellipsoid: "WGS84 楕円体高へ変換（GeoTIFF）",
     convertToWgs84EllipsoidHint: "{geoid} ジオイドグリッドを用いて正標高を WGS84 楕円体高へ変換し、_ellipsoid.tif を出力します",
+    alreadyWgs84EllipsoidTitle: "ネイティブ WGS84 楕円体高（変換不要）",
+    alreadyWgs84EllipsoidHint: "元データは既に WGS84 楕円体高のため変換不要です。下の SARscape 出力のみ選択できます",
     exportSarscape: "SARscape 形式も出力",
     exportSarscapeHint: "ENVI / SARscape で直接読み込める _dem・.hdr・.sml ファイル一式を生成します",
     plannedOutputsLabel: "出力予定：",

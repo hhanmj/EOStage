@@ -2515,6 +2515,7 @@ fn run_desktop_with_application_service(
             commands::application_runtime_components_inspect,
             commands::application_extension_registry_fetch,
             commands::application_runtime_component_install,
+            commands::application_cancel_runtime_component_install,
             commands::application_runtime_component_uninstall,
             commands::application_plugins_status,
             commands::plugin_list,

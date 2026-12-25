@@ -36,6 +36,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       datumEgm96Bare: string;
       datumEgm96Surface: string;
       datumWgs84Ellipsoid: string;
+      datumWgs84EllipsoidNativeNoConvert: string;
       channelAws: string;
       channelOt: string;
       channelFabdem: string;
@@ -44,6 +45,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       channelEarthdata: string;
       sourceDatumLabel: string;
       geoidModelLabel: string;
+      geoidNotNeeded: string;
       channelLabel: string;
       autoConvertHint: string;
       estimatedTilesCount: string;
@@ -591,6 +593,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       datumEgm96Bare: "EGM96 裸地正高",
       datumEgm96Surface: "EGM96 地表正高",
       datumWgs84Ellipsoid: "WGS84 椭球高",
+      datumWgs84EllipsoidNativeNoConvert: "WGS84 椭球高（原生，无需转换）",
       channelAws: "AWS 公开桶 · 免账号直连",
       channelOt: "OpenTopography · 需 API Key",
       channelFabdem: "公开 COG（CC BY-NC-SA 4.0 非商用）",
@@ -599,6 +602,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       channelEarthdata: "NASA LP DAAC · 需 Earthdata 账号",
       sourceDatumLabel: "原始垂直基准：",
       geoidModelLabel: "水准面模型：",
+      geoidNotNeeded: "无需水准面转换",
       channelLabel: "分发通道：",
       autoConvertHint: "下载拼接后自动执行 {geoid} 正高 → WGS84 椭球高转换，并生成 SARscape 标准 (_dem + .hdr + .sml) 与椭球高 GeoTIFF。",
       estimatedTilesCount: "预计覆盖 {count} 块 1°×1° 瓦片",
@@ -1145,6 +1149,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       datumEgm96Bare: "EGM96 Bare-Earth",
       datumEgm96Surface: "EGM96 Surface",
       datumWgs84Ellipsoid: "WGS84 Ellipsoidal",
+      datumWgs84EllipsoidNativeNoConvert: "WGS84 Ellipsoidal (native, no conversion)",
       channelAws: "AWS Public Bucket · Direct Free",
       channelOt: "OpenTopography · API Key",
       channelFabdem: "Public COG (CC BY-NC-SA 4.0 Non-Commercial)",
@@ -1153,6 +1158,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       channelEarthdata: "NASA LP DAAC · Earthdata Account Required",
       sourceDatumLabel: "Native Datum: ",
       geoidModelLabel: "Geoid Model: ",
+      geoidNotNeeded: "No geoid conversion",
       channelLabel: "Channel: ",
       autoConvertHint: "Automatically converts {geoid} orthometric heights to WGS84 ellipsoid after download and writes SARscape (_dem/.hdr/.sml) + GeoTIFF.",
       estimatedTilesCount: "Est. ~{count} 1°×1° tiles",
@@ -1699,6 +1705,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       datumEgm96Bare: "EGM96 裸地正標高",
       datumEgm96Surface: "EGM96 表層正標高",
       datumWgs84Ellipsoid: "WGS84 楕円体高",
+      datumWgs84EllipsoidNativeNoConvert: "WGS84 楕円体高（ネイティブ・変換不要）",
       channelAws: "AWS 公開バケット · アカウント不要",
       channelOt: "OpenTopography · API Key 要",
       channelFabdem: "公開 COG（CC BY-NC-SA 4.0 非商用）",
@@ -1707,6 +1714,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       channelEarthdata: "NASA LP DAAC · Earthdata アカウント要",
       sourceDatumLabel: "元鉛直基準：",
       geoidModelLabel: "ジオイドモデル：",
+      geoidNotNeeded: "ジオイド変換不要",
       channelLabel: "配信元：",
       autoConvertHint: "取得後に自動で {geoid} 正標高 → WGS84 楕円体高へ変換し、SARscape 標準 (_dem/.hdr/.sml) と GeoTIFF を生成します。",
       estimatedTilesCount: "対象約 {count} 枚の 1°×1° タイル",
