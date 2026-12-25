@@ -1573,10 +1573,21 @@ pub(crate) fn run_multi_subswath_pair_on_grid(
             dem_fallback_count: crop.dem_fallback_count,
         })
         .collect();
-    let (merged_geo, mut merge_qc) =
+    let (mut merged_geo, mut merge_qc) =
         merge_geocoded_subswath_inputs(&inputs, wavelength_m, &req.merge)?;
     drop(inputs);
     drop(solved_crops);
+
+    if let Some(ref mut dh) = merged_geo.dem_hae_m {
+        let _ = crate::geocode::fill_dem_hae_holes_from_dem(
+            dh,
+            &merged_geo.unwrapped_phase,
+            &merged_geo.coherence,
+            union_grid,
+            shared_dem,
+            shared_subgrid,
+        );
+    }
 
     merge_qc.total_burst_count = total_bursts;
     if let Some(anchor_uqc) = unwrap_qc_by_sw.get(&merge_qc.anchor_subswath) {

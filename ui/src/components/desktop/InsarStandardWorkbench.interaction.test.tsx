@@ -5038,6 +5038,8 @@ test("Round-1 Live QA #1: clicking insar-viewport-push-to-map-btn on SOP-02 Mint
     effective_params: {},
   };
   let pushedTitle: string | null = null;
+  let pushedSourceKind: string | null = null;
+  let pushedUnit: string | null = null;
   setInsarProjectTestAdapterForTests({
     listProjects: async () => [
       {
@@ -5092,6 +5094,8 @@ test("Round-1 Live QA #1: clicking insar-viewport-push-to-map-btn on SOP-02 Mint
         initialViewMode: "workbench",
         onPushToMap: (layer) => {
           pushedTitle = layer.title;
+          pushedSourceKind = layer.provenance.sourceKind;
+          pushedUnit = layer.unit;
         },
       }),
     );
@@ -5102,6 +5106,8 @@ test("Round-1 Live QA #1: clicking insar-viewport-push-to-map-btn on SOP-02 Mint
     await waitFor(() => {
       assert.ok(pushedTitle !== null, "onPushToMap must be called after clicking Push to Map");
     });
+    assert.equal(pushedSourceKind, "local_rust_sbas");
+    assert.equal(pushedUnit, "mm/yr");
     assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${String(unhandled[0])}`);
   } finally {
     process.off("unhandledRejection", onUnhandled);

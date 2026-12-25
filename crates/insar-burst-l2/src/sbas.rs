@@ -1032,6 +1032,16 @@ fn build_network_plan(
                             m.date_compact, s.date_compact, mg.subswath
                         )));
                     }
+                    if let (Some(id_m), Some(id_s)) =
+                        (mb.meta.relative_burst_id, sb.meta.relative_burst_id)
+                    {
+                        if id_m != id_s {
+                            return Err(BurstL2Error::InvalidRequest(format!(
+                                "selected pair {}_{} subswath '{}' burst_{bidx} relative_burst_id mismatch ({id_m} vs {id_s})",
+                                m.date_compact, s.date_compact, mg.subswath
+                            )));
+                        }
+                    }
                 }
             }
         }

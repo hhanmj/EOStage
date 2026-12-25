@@ -1183,6 +1183,41 @@ class AppleDoubleSafetyTests(unittest.TestCase):
         self.assertTrue(summary_mixed["needs_clip_align"])
         self.assertFalse(summary_mixed["all_clipped"])
 
+    @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
+    def test_ensure_finite_height_reference_point_heals_nan_height_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mintpy_dir = Path(td)
+            inputs_dir = mintpy_dir / "inputs"
+            inputs_dir.mkdir()
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            cfg_path.write_text(
+                "mintpy.reference.yx = auto\nmintpy.reference.lalo = auto\n",
+                encoding="utf-8",
+            )
+            with h5py.File(inputs_dir / "ifgramStack.h5", "w") as fi:
+                fi.attrs["REF_Y"] = 0
+                fi.attrs["REF_X"] = 0
+            heights = np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32)
+            with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
+                fg.create_dataset("height", data=heights)
+            tcoh = np.array([[1.0, 0.92], [0.97, 0.85]], dtype=np.float32)
+            with h5py.File(mintpy_dir / "temporalCoherence.h5", "w") as ft:
+                ft.create_dataset("temporalCoherence", data=tcoh)
+            mask = np.array([[True, True], [True, False]], dtype=bool)
+            with h5py.File(mintpy_dir / "maskTempCoh.h5", "w") as fm:
+                fm.create_dataset("mask", data=mask)
+
+            captured: list[str] = []
+            def fake_run(tmp_cfg: Path) -> None:
+                captured.append(tmp_cfg.read_text(encoding="utf-8"))
+
+            res = WORKER.ensure_finite_height_reference_point(mintpy_dir, cfg_path, run_ref_step=fake_run)
+            self.assertIsNotNone(res)
+            self.assertEqual(res["old_ref_yx"], [0, 0])
+            self.assertEqual(res["new_ref_yx"], [1, 0])
+            self.assertEqual(len(captured), 1)
+            self.assertIn("1,0", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

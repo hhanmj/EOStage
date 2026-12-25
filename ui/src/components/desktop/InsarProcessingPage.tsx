@@ -1990,9 +1990,14 @@ export function InsarProcessingPage({
                   const ctrl = workbenchControllerRef.current;
                   if (!ctrl) return;
                   if (targetWs) {
+                    const sourceKindOverride =
+                      proj?.manifest.active_l2_engine === "rust_local"
+                        ? "local_rust_sbas"
+                        : null;
                     await ctrl.hydrateAndPushOverviewToMap(
                       targetWs,
                       proj?.manifest.name ?? null,
+                      sourceKindOverride,
                     );
                   } else {
                     ctrl.pushOverviewToMap(proj?.manifest.name ?? null);

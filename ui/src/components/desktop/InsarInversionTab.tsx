@@ -176,6 +176,7 @@ export interface InsarInversionWorkbenchController {
   hydrateAndPushOverviewToMap: (
     workspaceDir: string | null,
     preferredTitle?: string | null,
+    sourceKindOverride?: string | null,
   ) => Promise<void>;
   importLocalDir: () => Promise<void>;
   verifyStack: (stackId: string) => Promise<void>;
@@ -1524,6 +1525,7 @@ export function InsarInversionTab({
       hydrateAndPushOverviewToMap: async (
         targetWs: string | null,
         preferredTitle?: string | null,
+        sourceKindOverride?: string | null,
       ) => {
         if (!onPushToMap) return;
         const trimmed = targetWs?.trim() || "";
@@ -1566,7 +1568,7 @@ export function InsarInversionTab({
           condaEnvPath: effectiveCondaPrefix,
           stackId: activeStack?.stack_id ?? null,
           stackName: cleanTitle,
-          sourceKind: activeStack?.source_kind ?? "hyp3",
+          sourceKind: sourceKindOverride?.trim() || activeStack?.source_kind || "hyp3",
           pipelineStatus: freshStatus,
           deramp: corrDeramp,
           troposphere: tropoMethod,

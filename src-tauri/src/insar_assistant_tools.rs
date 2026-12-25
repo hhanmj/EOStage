@@ -2968,6 +2968,23 @@ fn exec_run_local_dinsar(input: &Value, data_dir: &Path, runtime: &InsarAssistan
     }
 }
 
+fn load_pre_run_sbas_manifest_context<F>(
+    project_id: &str,
+    inspect: F,
+) -> Result<crate::insar_project::InsarProjectInspection, Value>
+where
+    F: FnOnce(&str) -> Result<crate::insar_project::InsarProjectInspection, ShellError>,
+{
+    inspect(project_id).map_err(|err| {
+        let detail = err.context.unwrap_or(err.message_key);
+        err_response(
+            "insar_run_local_sbas_and_mintpy",
+            "INSAR_PROJECT_PERSIST_FAILED",
+            format!("failed to read project manifest before SBAS run: {detail}"),
+        )
+    })
+}
+
 fn exec_run_local_sbas_and_mintpy(
     input: &Value,
     data_dir: &Path,
@@ -3010,24 +3027,19 @@ fn exec_run_local_sbas_and_mintpy(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
         }
     }
-    let pre_insp = match inspect_project_readonly(
-        &runtime.project_state,
-        &runtime.ifg_state,
-        data_dir,
-        &InsarProjectInspectRequest {
-            project_id: Some(project_id.clone()),
-            root_dir: None,
-        },
-    ) {
+    let pre_insp = match load_pre_run_sbas_manifest_context(&project_id, |pid| {
+        inspect_project_readonly(
+            &runtime.project_state,
+            &runtime.ifg_state,
+            data_dir,
+            &InsarProjectInspectRequest {
+                project_id: Some(pid.to_owned()),
+                root_dir: None,
+            },
+        )
+    }) {
         Ok(i) => i,
-        Err(err) => {
-            let detail = err.context.unwrap_or(err.message_key);
-            return err_response(
-                tool_id,
-                "INSAR_PROJECT_PERSIST_FAILED",
-                format!("failed to read project manifest before SBAS run: {detail}"),
-            );
-        }
+        Err(err_val) => return err_val,
     };
     let prev_sbas = pre_insp.manifest.local_sbas_inputs.as_ref();
     let prev_overrides = Some(&pre_insp.manifest.param_overrides);
@@ -5259,7 +5271,16 @@ mod tests {
         assert_eq!(create_opt_fail["code"], "TOOL_ARGS_INVALID");
         assert!(!never_dir.exists());
 
-        // R2-5: corrupt manifest before exec_run_local_sbas_and_mintpy returns INSAR_PROJECT_PERSIST_FAILED before mkdir.
+        // R3-2: Direct test of load_pre_run_sbas_manifest_context strictly asserts
+        // INSAR_PROJECT_PERSIST_FAILED without being preempted by resolve_canonical_project_root.
+        let ctx_err = load_pre_run_sbas_manifest_context(&created.project_id, |_| {
+            Err(shell_err("IO_ERROR", "simulated unreadable manifest"))
+        })
+        .unwrap_err();
+        assert_eq!(ctx_err["ok"], false);
+        assert_eq!(ctx_err["code"], "INSAR_PROJECT_PERSIST_FAILED");
+
+        // R2-5: corrupt manifest before exec_run_local_sbas_and_mintpy fails before creating local_sbas_stack.
         let manifest_path = proj_root.join(crate::insar_project::INSAR_PROJECT_MANIFEST_FILENAME);
         fs::write(&manifest_path, b"{corrupt-r2-5").unwrap();
         let pre_read_fail = exec_run_local_sbas_and_mintpy(

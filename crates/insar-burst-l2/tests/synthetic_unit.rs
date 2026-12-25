@@ -4453,6 +4453,141 @@ fn sbas_preflight_rejects_disjoint_non_anchor_pair_between_non_reference_epochs(
 }
 
 #[test]
+fn sbas_preflight_rejects_non_anchor_relative_burst_id_mismatch_across_selected_edge() {
+    // R3-1: A has no relative_burst_id, B has 11, C has 12 on non-anchor IW3.
+    // All 3 overlap geographically, so only the selected B-C edge catches 11 != 12!
+    let base = make_temp_dir("sbas_r3_1_rel_id_bc");
+    let mk_id = |name: &str, sw: &str, iso: &str, bid: Option<u32>| {
+        let d = base.join(name);
+        fs::create_dir_all(&d).unwrap();
+        let (t, x) = write_synthetic_burst_files(&d, "S1A", sw, "VV", iso, 32, 64, 9);
+        let xml = fs::read_to_string(&x).unwrap();
+        let patched = match bid {
+            Some(id) => xml.replace(
+                "<burstId>305203</burstId>",
+                &format!("<burstId>{id}</burstId>"),
+            ),
+            None => xml.replace("<burstId>305203</burstId>", ""),
+        };
+        fs::write(&x, patched).unwrap();
+        (t, x)
+    };
+    let (a2t, a2x) = mk_id("a_iw2", "IW2", "2026-10-07T11:50:24.000000", Some(100));
+    let (a3t, a3x) = mk_id("a_iw3", "IW3", "2026-10-07T11:50:26.000000", None);
+    let (b2t, b2x) = mk_id("b_iw2", "IW2", "2026-10-19T11:50:24.000000", Some(100));
+    let (b3t, b3x) = mk_id("b_iw3", "IW3", "2026-10-19T11:50:26.000000", Some(11));
+    let (c2t, c2x) = mk_id("c_iw2", "IW2", "2026-10-31T11:50:24.000000", Some(100));
+    let (c3t, c3x) = mk_id("c_iw3", "IW3", "2026-10-31T11:50:26.000000", Some(12));
+    let mk_ep = |t2: PathBuf, x2: PathBuf, t3: PathBuf, x3: PathBuf| LocalEpochBurstInput {
+        date: None,
+        tiff_path: PathBuf::new(),
+        xml_path: PathBuf::new(),
+        eof_path: None,
+        burst_selector: None,
+        subswaths: vec![
+            LocalSubswathBursts {
+                subswath: "IW2".to_owned(),
+                bursts: vec![LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: t2,
+                    xml_path: x2,
+                    eof_path: None,
+                    burst_selector: None,
+                    subswaths: Vec::new(),
+                }],
+            },
+            LocalSubswathBursts {
+                subswath: "IW3".to_owned(),
+                bursts: vec![LocalEpochBurstInput {
+                    date: None,
+                    tiff_path: t3,
+                    xml_path: x3,
+                    eof_path: None,
+                    burst_selector: None,
+                    subswaths: Vec::new(),
+                }],
+            },
+        ],
+    };
+    let req = LocalSbasStackRequest {
+        epochs: vec![
+            mk_ep(a2t, a2x, a3t, a3x),
+            mk_ep(b2t, b2x, b3t, b3x),
+            mk_ep(c2t, c2x, c3t, c3x),
+        ],
+        dem_path: None,
+        output_dir: base.join("never_created"),
+        network: LocalStackNetworkConfig {
+            k_nearest: 2,
+            max_temporal_baseline_days: 60.0,
+            ..LocalStackNetworkConfig::default()
+        },
+    };
+    let err = preflight_local_sbas_stack(&req).unwrap_err();
+    assert!(
+        err.to_string().contains("relative_burst_id") && err.to_string().contains("IW3"),
+        "expected IW3 relative_burst_id mismatch error, got: {err}"
+    );
+    assert!(!base.join("never_created").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn fill_dem_hae_holes_from_dem_fills_only_valid_insar_pixels() {
+    let dir = make_temp_dir("fill_dem_holes");
+    let dem_path = dir.join("dem.tif");
+    let dem_bytes = build_synthetic_dem_tiff(
+        16,
+        16,
+        DemSpec {
+            tiled: false,
+            deflate: false,
+            sample_fmt: 3,
+            bps: 32,
+            predictor: 1,
+            epsg: 4326,
+            lon0: 98.0,
+            lat0: 32.0,
+            step: 0.01,
+            nodata: None,
+        },
+        &vec![3250.0f32; 16 * 16],
+        &[],
+    );
+    fs::write(&dem_path, dem_bytes).unwrap();
+    let dem = GeoTiffDem::open(&dem_path).expect("open synthetic dem");
+    let grid = TargetGrid {
+        west_deg: 98.0,
+        north_deg: 32.0,
+        width: 4,
+        height: 4,
+        resolution_deg: 0.01,
+    };
+    let mut dem_hae = vec![3000.0f32; 16];
+    let mut unw = vec![0.5f32; 16];
+    let mut coh = vec![0.8f32; 16];
+    // Pixel 5: valid InSAR pixel with NaN DEM hole -> MUST be filled to ~3250.0.
+    dem_hae[5] = f32::NAN;
+    // Pixel 6: invalid InSAR pixel (NaN unw & NaN coh) with NaN DEM -> MUST stay NaN.
+    dem_hae[6] = f32::NAN;
+    unw[6] = f32::NAN;
+    coh[6] = f32::NAN;
+    let filled = insar_burst_l2::geocode::fill_dem_hae_holes_from_dem(
+        &mut dem_hae,
+        &unw,
+        &coh,
+        grid,
+        Some(&dem),
+        None,
+    );
+    assert_eq!(filled, 1);
+    assert!(dem_hae[5].is_finite() && (dem_hae[5] - 3250.0).abs() < 1.0);
+    assert!(dem_hae[6].is_nan());
+    assert_eq!(dem_hae[0], 3000.0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn multi_subswath_preflight_rejects_date_mismatch_and_e2e_synthetic_disk_outputs() {
     let base = make_temp_dir("ms_e2e");
     let d1 = base.join("iw1_m");

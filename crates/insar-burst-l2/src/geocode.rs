@@ -773,6 +773,24 @@ pub fn geocode_to_wgs84_with_geometry(
         0.0
     };
 
+    if let Some(ref mut dh) = dem_hae_m {
+        let fill_grid = TargetGrid {
+            west_deg: west,
+            north_deg: north,
+            width: geo_w,
+            height: geo_h,
+            resolution_deg: dx,
+        };
+        let _ = fill_dem_hae_holes_from_dem(
+            dh,
+            &unwrapped_phase,
+            &coherence,
+            fill_grid,
+            dem,
+            active_subgrid,
+        );
+    }
+
     Ok(GeocodedProduct {
         width: geo_w,
         height: geo_h,
@@ -1131,6 +1149,54 @@ pub fn geocode_to_wgs84_cropped_congruent(
         inside_pixel_count,
         dem_fallback_count,
     })
+}
+
+/// Fills non-finite `dem_hae_m` edge holes on valid InSAR pixels (where
+/// `unwrapped_phase` or `coherence` is finite) directly from the WGS84 DEM,
+/// preventing `height = NaN` holes in MintPy `geometryGeo.h5`.
+pub fn fill_dem_hae_holes_from_dem(
+    dem_hae_m: &mut [f32],
+    unwrapped_phase: &[f32],
+    coherence: &[f32],
+    grid: TargetGrid,
+    dem: Option<&GeoTiffDem>,
+    subgrid: Option<&DemSubgrid>,
+) -> usize {
+    if dem.is_none() && subgrid.is_none() {
+        return 0;
+    }
+    let total = match grid.width.checked_mul(grid.height) {
+        Some(n) => n,
+        None => return 0,
+    };
+    if dem_hae_m.len() != total || unwrapped_phase.len() != total || coherence.len() != total {
+        return 0;
+    }
+    let mut filled = 0usize;
+    for row in 0..grid.height {
+        let lat = grid.north_deg - ((row as f64) + 0.5) * grid.resolution_deg;
+        let row_off = row * grid.width;
+        for col in 0..grid.width {
+            let idx = row_off + col;
+            if dem_hae_m[idx].is_finite() {
+                continue;
+            }
+            if !unwrapped_phase[idx].is_finite() && !coherence[idx].is_finite() {
+                continue;
+            }
+            let lon = grid.west_deg + ((col as f64) + 0.5) * grid.resolution_deg;
+            let sample = subgrid
+                .and_then(|sg| sg.sample_bilinear(lat, lon))
+                .or_else(|| dem.and_then(|d| d.sample_bilinear(lat, lon).ok().flatten()));
+            if let Some(h) = sample {
+                if h.is_finite() {
+                    dem_hae_m[idx] = h as f32;
+                    filled += 1;
+                }
+            }
+        }
+    }
+    filled
 }
 
 /// Metadata required to write a MintPy `prep_hyp3.py`-compatible `.txt` sidecar.

@@ -196,6 +196,7 @@ function sourceDisplayLabel(kind: string, t: (key: any) => string): string {
       return t("panels.hyp3.manifestSourceIsce");
     case "rust_local":
     case "local_burst_dinsar":
+    case "local_rust_sbas":
       return t("panels.hyp3.manifestSourceRustLocal");
     default:
       return kind;
