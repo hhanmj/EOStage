@@ -1197,6 +1197,11 @@ class AppleDoubleSafetyTests(unittest.TestCase):
             with h5py.File(inputs_dir / "ifgramStack.h5", "w") as fi:
                 fi.attrs["REF_Y"] = 0
                 fi.attrs["REF_X"] = 0
+                fi.create_dataset("dropIfgram", data=np.array([True], dtype=bool))
+                fi.create_dataset(
+                    "unwrapPhase",
+                    data=np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32),
+                )
             heights = np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32)
             with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
                 fg.create_dataset("height", data=heights)
@@ -1265,7 +1270,7 @@ class AppleDoubleSafetyTests(unittest.TestCase):
             self.assertEqual(res["new_ref_yx"], [1, 1])
             self.assertIn("1,1", captured[0])
 
-            # (b) Empty intersection (all valid InSAR pixels have NaN height) -> fail closed.
+            # (b) Empty intersection (all valid InSAR pixels have NaN height) -> fail closed with RuntimeError.
             with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
                 fg.create_dataset(
                     "height",
@@ -1280,14 +1285,14 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 fi.attrs["REF_Y"] = 1
                 fi.attrs["REF_X"] = 0
             called: list[Path] = []
-            res_empty = WORKER.ensure_finite_height_reference_point(
-                mintpy_dir, cfg_path, run_ref_step=lambda p: called.append(p)
-            )
-            self.assertIsNone(res_empty)
+            with self.assertRaisesRegex(RuntimeError, "MINTPY_REFERENCE_REPAIR_FAILED"):
+                WORKER.ensure_finite_height_reference_point(
+                    mintpy_dir, cfg_path, run_ref_step=lambda p: called.append(p)
+                )
             self.assertEqual(called, [])
 
     @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
-    def test_ensure_finite_height_ref_r4_2_syncs_warm_timeseries_and_invalidates_no_source(self) -> None:
+    def test_ensure_finite_height_ref_r5_1_all_dropped_ifgram_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mintpy_dir = Path(td)
             inputs_dir = mintpy_dir / "inputs"
@@ -1297,14 +1302,160 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 "mintpy.reference.yx = auto\nmintpy.reference.lalo = auto\n",
                 encoding="utf-8",
             )
-            # ifgramStack already has finite-height ref (1, 1), while warm-cache
-            # timeseries.h5 and .eostage/no_timeseries_source.h5 still point to NaN-height (0, 0).
-            heights = np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32)
             with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
-                fg.create_dataset("height", data=heights)
+                fg.create_dataset(
+                    "height",
+                    data=np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32),
+                )
+            with h5py.File(inputs_dir / "ifgramStack.h5", "w") as fi:
+                fi.attrs["REF_Y"] = 0
+                fi.attrs["REF_X"] = 0
+                fi.create_dataset("dropIfgram", data=np.array([False, False], dtype=bool))
+                fi.create_dataset(
+                    "unwrapPhase",
+                    data=np.ones((2, 2, 2), dtype=np.float32),
+                )
+            # maskConnComp.h5 and maskTempCoh.h5 exist, but must NOT substitute for all-dropped unwrapPhase.
+            with h5py.File(mintpy_dir / "maskConnComp.h5", "w") as fm:
+                fm.create_dataset("mask", data=np.ones((2, 2), dtype=bool))
+            with h5py.File(mintpy_dir / "maskTempCoh.h5", "w") as fm:
+                fm.create_dataset("mask", data=np.ones((2, 2), dtype=bool))
+
+            called: list[Path] = []
+            with self.assertRaisesRegex(RuntimeError, "MINTPY_REFERENCE_REPAIR_FAILED"):
+                WORKER.ensure_finite_height_reference_point(
+                    mintpy_dir, cfg_path, run_ref_step=lambda p: called.append(p)
+                )
+            self.assertEqual(called, [])
+
+    @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
+    def test_ensure_finite_height_ref_r5_2_r5_3_preserves_and_rerefs_no_source(self) -> None:
+        for include_ts in (False, True):
+            with self.subTest(include_timeseries=include_ts), tempfile.TemporaryDirectory() as td:
+                mintpy_dir = Path(td)
+                inputs_dir = mintpy_dir / "inputs"
+                inputs_dir.mkdir()
+                cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+                cfg_path.write_text(
+                    "mintpy.reference.yx = auto\nmintpy.reference.lalo = auto\n",
+                    encoding="utf-8",
+                )
+                # ifgramStack already has finite-height ref (1, 1), while warm-cache
+                # timeseries.h5 (when present) and .eostage/no_timeseries_source.h5
+                # still point to NaN-height (0, 0).
+                heights = np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32)
+                with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
+                    fg.create_dataset("height", data=heights)
+                with h5py.File(inputs_dir / "ifgramStack.h5", "w") as fi:
+                    fi.attrs["REF_Y"] = 1
+                    fi.attrs["REF_X"] = 1
+                ts_data = np.array(
+                    [
+                        [[0.0, 1.0], [2.0, 3.0]],
+                        [[0.0, 5.0], [6.0, 10.0]],
+                    ],
+                    dtype=np.float32,
+                )
+                ts_path = mintpy_dir / "timeseries.h5"
+                if include_ts:
+                    with h5py.File(ts_path, "w") as ft:
+                        ft.attrs["REF_Y"] = 0
+                        ft.attrs["REF_X"] = 0
+                        ft.attrs["Y_FIRST"] = "32.0"
+                        ft.attrs["Y_STEP"] = "-0.01"
+                        ft.attrs["X_FIRST"] = "98.0"
+                        ft.attrs["X_STEP"] = "0.01"
+                        ft.create_dataset("timeseries", data=ts_data)
+                no_source = mintpy_dir / WORKER.NO_BASELINE_SOURCE
+                no_source.parent.mkdir(parents=True, exist_ok=True)
+                with h5py.File(no_source, "w") as fn:
+                    fn.attrs["REF_Y"] = 0
+                    fn.attrs["REF_X"] = 0
+                    fn.attrs["Y_FIRST"] = "32.0"
+                    fn.attrs["Y_STEP"] = "-0.01"
+                    fn.attrs["X_FIRST"] = "98.0"
+                    fn.attrs["X_STEP"] = "0.01"
+                    fn.create_dataset("timeseries", data=ts_data)
+
+                res = WORKER.ensure_finite_height_reference_point(mintpy_dir, cfg_path)
+                self.assertIsNotNone(res)
+                self.assertEqual(res["new_ref_yx"], [1, 1])
+                self.assertTrue(res["no_source_synced"])
+                self.assertIn(no_source.name, res["synced_timeseries"])
+                self.assertTrue(no_source.exists())
+
+                with h5py.File(no_source, "r") as fn:
+                    self.assertEqual(int(fn.attrs["REF_Y"]), 1)
+                    self.assertEqual(int(fn.attrs["REF_X"]), 1)
+                    arr = np.asarray(fn["timeseries"][:])
+                    self.assertAlmostEqual(float(arr[0, 1, 1]), 0.0, places=5)
+                    self.assertAlmostEqual(float(arr[1, 1, 1]), 0.0, places=5)
+                    self.assertAlmostEqual(float(arr[1, 0, 1]), -5.0, places=5)
+
+                if include_ts:
+                    self.assertIn("timeseries.h5", res["synced_timeseries"])
+                    with h5py.File(ts_path, "r") as ft:
+                        self.assertEqual(int(ft.attrs["REF_Y"]), 1)
+                        self.assertEqual(int(ft.attrs["REF_X"]), 1)
+                        arr = np.asarray(ft["timeseries"][:])
+                        self.assertAlmostEqual(float(arr[0, 1, 1]), 0.0, places=5)
+                        self.assertAlmostEqual(float(arr[1, 1, 1]), 0.0, places=5)
+                        self.assertAlmostEqual(float(arr[1, 0, 1]), -5.0, places=5)
+
+    @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
+    def test_ensure_finite_height_ref_r5_2_nonfinite_target_ref_vec_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mintpy_dir = Path(td)
+            inputs_dir = mintpy_dir / "inputs"
+            inputs_dir.mkdir()
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            cfg_path.write_text(
+                "mintpy.reference.yx = auto\nmintpy.reference.lalo = auto\n",
+                encoding="utf-8",
+            )
+            with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
+                fg.create_dataset(
+                    "height",
+                    data=np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32),
+                )
             with h5py.File(inputs_dir / "ifgramStack.h5", "w") as fi:
                 fi.attrs["REF_Y"] = 1
                 fi.attrs["REF_X"] = 1
+            ts_data = np.array(
+                [
+                    [[0.0, 1.0], [2.0, 3.0]],
+                    [[0.0, 5.0], [6.0, np.nan]],
+                ],
+                dtype=np.float32,
+            )
+            with h5py.File(mintpy_dir / "timeseries.h5", "w") as ft:
+                ft.attrs["REF_Y"] = 0
+                ft.attrs["REF_X"] = 0
+                ft.create_dataset("timeseries", data=ts_data)
+
+            with self.assertRaisesRegex(RuntimeError, "MINTPY_REFERENCE_REPAIR_FAILED"):
+                WORKER.ensure_finite_height_reference_point(mintpy_dir, cfg_path)
+
+    @unittest.skipUnless(h5py is not None and np is not None, "h5py/numpy required")
+    def test_ensure_finite_height_ref_r5_5_utm_ref_lalo_wgs84_degrees(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mintpy_dir = Path(td)
+            inputs_dir = mintpy_dir / "inputs"
+            inputs_dir.mkdir()
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            cfg_path.write_text(
+                "mintpy.reference.yx = auto\nmintpy.reference.lalo = auto\n",
+                encoding="utf-8",
+            )
+            with h5py.File(inputs_dir / "geometryGeo.h5", "w") as fg:
+                fg.create_dataset(
+                    "height",
+                    data=np.array([[np.nan, 3100.0], [3200.0, 3300.0]], dtype=np.float32),
+                )
+            with h5py.File(inputs_dir / "ifgramStack.h5", "w") as fi:
+                fi.attrs["REF_Y"] = 1
+                fi.attrs["REF_X"] = 1
+            ts_path = mintpy_dir / "timeseries.h5"
             ts_data = np.array(
                 [
                     [[0.0, 1.0], [2.0, 3.0]],
@@ -1312,36 +1463,28 @@ class AppleDoubleSafetyTests(unittest.TestCase):
                 ],
                 dtype=np.float32,
             )
-            ts_path = mintpy_dir / "timeseries.h5"
             with h5py.File(ts_path, "w") as ft:
                 ft.attrs["REF_Y"] = 0
                 ft.attrs["REF_X"] = 0
-                ft.attrs["Y_FIRST"] = "32.0"
-                ft.attrs["Y_STEP"] = "-0.01"
-                ft.attrs["X_FIRST"] = "98.0"
-                ft.attrs["X_STEP"] = "0.01"
+                ft.attrs["EPSG"] = "32647"
+                ft.attrs["UTM_ZONE"] = "47N"
+                ft.attrs["X_FIRST"] = "500000.0"
+                ft.attrs["Y_FIRST"] = "3500000.0"
+                ft.attrs["X_STEP"] = "100.0"
+                ft.attrs["Y_STEP"] = "-100.0"
                 ft.create_dataset("timeseries", data=ts_data)
-            no_source = mintpy_dir / WORKER.NO_BASELINE_SOURCE
-            no_source.parent.mkdir(parents=True, exist_ok=True)
-            with h5py.File(no_source, "w") as fn:
-                fn.attrs["REF_Y"] = 0
-                fn.attrs["REF_X"] = 0
-                fn.create_dataset("timeseries", data=ts_data)
 
             res = WORKER.ensure_finite_height_reference_point(mintpy_dir, cfg_path)
             self.assertIsNotNone(res)
-            self.assertEqual(res["new_ref_yx"], [1, 1])
-            self.assertIn("timeseries.h5", res["synced_timeseries"])
-            self.assertTrue(res["invalidated_no_source"])
-            self.assertFalse(no_source.exists())
-
             with h5py.File(ts_path, "r") as ft:
-                self.assertEqual(int(ft.attrs["REF_Y"]), 1)
-                self.assertEqual(int(ft.attrs["REF_X"]), 1)
-                arr = np.asarray(ft["timeseries"][:])
-                self.assertAlmostEqual(float(arr[0, 1, 1]), 0.0, places=5)
-                self.assertAlmostEqual(float(arr[1, 1, 1]), 0.0, places=5)
-                self.assertAlmostEqual(float(arr[1, 0, 1]), -5.0, places=5)
+                attrs = WORKER.read_h5_attrs(ft)
+                exp_lat, exp_lon = WORKER.row_col_to_lalo(1, 1, attrs)
+                ref_lat = float(ft.attrs["REF_LAT"])
+                ref_lon = float(ft.attrs["REF_LON"])
+                self.assertTrue(-90.0 <= ref_lat <= 90.0)
+                self.assertTrue(-180.0 <= ref_lon <= 180.0)
+                self.assertAlmostEqual(ref_lat, exp_lat, places=6)
+                self.assertAlmostEqual(ref_lon, exp_lon, places=6)
 
 
 if __name__ == "__main__":

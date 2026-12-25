@@ -823,7 +823,11 @@ def maybe_prepare_reference_point_cfg(mintpy_dir: Path, cfg_path: Path) -> tuple
 
 
 def _reref_timeseries_h5_in_place(ts_path: Path, ref_y: int, ref_x: int) -> bool:
-    """Shift a MintPy timeseries HDF5 in place to reference pixel `(ref_y, ref_x)`."""
+    """Shift a MintPy timeseries HDF5 in place to reference pixel `(ref_y, ref_x)`.
+
+    Processes one `(H, W)` epoch plane at a time (`O(H*W)` peak memory) and
+    updates `REF_LAT`/`REF_LON` using CRS-aware `row_col_to_lalo`.
+    """
     import h5py
     import numpy as np
 
@@ -831,29 +835,33 @@ def _reref_timeseries_h5_in_place(ts_path: Path, ref_y: int, ref_x: int) -> bool
         if "timeseries" not in ft:
             return False
         ds = ft["timeseries"]
-        data = np.asarray(ds[:], dtype=np.float32)
-        if data.ndim != 3:
+        if ds.ndim != 3:
             return False
-        _, n_rows, n_cols = data.shape
+        n_epochs, n_rows, n_cols = ds.shape
         if not (0 <= ref_y < n_rows and 0 <= ref_x < n_cols):
             return False
-        ref_vec = data[:, ref_y, ref_x].astype(np.float32, copy=True)
-        if not np.all(np.isfinite(ref_vec)):
+        ref_vec = np.asarray(ds[:, ref_y, ref_x], dtype=np.float32)
+        if ref_vec.shape != (n_epochs,) or not np.all(np.isfinite(ref_vec)):
             return False
-        shifted = data - ref_vec[:, None, None]
-        ds[...] = shifted
+        for t in range(n_epochs):
+            plane = np.asarray(ds[t, :, :], dtype=np.float32)
+            plane -= ref_vec[t]
+            ds[t, :, :] = plane
         ft.attrs["REF_Y"] = int(ref_y)
         ft.attrs["REF_X"] = int(ref_x)
-        if all(k in ft.attrs for k in ("Y_FIRST", "Y_STEP", "X_FIRST", "X_STEP")):
+        attrs = read_h5_attrs(ft)
+        if all(k in attrs for k in ("Y_FIRST", "Y_STEP", "X_FIRST", "X_STEP")):
             try:
-                y_first = float(attr_to_str(ft.attrs["Y_FIRST"]))
-                y_step = float(attr_to_str(ft.attrs["Y_STEP"]))
-                x_first = float(attr_to_str(ft.attrs["X_FIRST"]))
-                x_step = float(attr_to_str(ft.attrs["X_STEP"]))
-                ft.attrs["REF_LAT"] = y_first + (ref_y + 0.5) * y_step
-                ft.attrs["REF_LON"] = x_first + (ref_x + 0.5) * x_step
-            except (TypeError, ValueError):
-                pass
+                ref_lat, ref_lon = row_col_to_lalo(ref_y, ref_x, attrs)
+            except (TypeError, ValueError, KeyError) as exc:
+                print(
+                    f"[EOStage] WARNING: Failed to compute WGS84 REF_LAT/REF_LON for {ts_path.name}: {exc}",
+                    flush=True,
+                )
+            else:
+                if math.isfinite(ref_lat) and math.isfinite(ref_lon):
+                    ft.attrs["REF_LAT"] = float(ref_lat)
+                    ft.attrs["REF_LON"] = float(ref_lon)
     return True
 
 
@@ -880,16 +888,18 @@ def ensure_finite_height_reference_point(
 ) -> dict[str, Any] | None:
     """Guard MintPy auto-selected reference pixel against NaN DEM height.
 
-    1. Requires finite `height` INTERSECTED with usable InSAR coverage
-       (nonzero finite `unwrapPhase` across kept interferograms, plus
-       `maskConnComp.h5` / `maskTempCoh.h5` when present). Never falls back
-       to bare `np.isfinite(height)` or drops the InSAR validity mask when
-       the intersection is empty.
-    2. Ranks valid candidates by `temporalCoherence.h5`, then
-       `avgSpatialCoh.h5`, then mean kept `coherence` from `ifgramStack.h5`.
+    1. Requires finite `height` INTERSECTED with verified nonzero finite
+       `unwrapPhase` coverage across kept (`dropIfgram == True`) interferograms.
+       Mask files (`maskConnComp.h5` / `maskTempCoh.h5`) only refine verified
+       phase coverage and never substitute for missing or all-dropped planes.
+    2. Scans `ifgramStack.h5` planes with bounded `O(H*W)` memory and ranks
+       candidates by `temporalCoherence.h5`, then `avgSpatialCoh.h5`, then mean
+       kept `ifgramStack.h5` `coherence`.
     3. Synchronizes warm-cached downstream timeseries HDF5 files
-       (`timeseries.h5`, `timeseries_*.h5`) to the finite-height reference
-       and invalidates stale `.eostage/no_timeseries_source.h5`.
+       (`timeseries.h5`, `.eostage/no_timeseries_source.h5`, `timeseries_*.h5`)
+       in place without deleting `no_timeseries_source.h5`.
+    4. Fails closed with `RuntimeError("MINTPY_REFERENCE_REPAIR_FAILED: ...")`
+       whenever a required repair or in-place sync cannot complete cleanly.
     """
     raw_yx = read_cfg_value(cfg_path, "mintpy.reference.yx")
     if raw_yx and raw_yx.strip().lower() not in ("auto", "no", "none"):
@@ -921,11 +931,12 @@ def ensure_finite_height_reference_point(
     def _has_finite_height(ry: int, rx: int) -> bool:
         return 0 <= ry < n_rows and 0 <= rx < n_cols and bool(np.isfinite(height[ry, rx]))
 
+    no_source_path = mintpy_dir / NO_BASELINE_SOURCE
     ts_candidates = [
         mintpy_dir / "timeseries.h5",
+        no_source_path,
         *(mintpy_dir / name for name in TROPO_TIMESERIES_FILES.values()),
     ]
-    no_source_path = mintpy_dir / NO_BASELINE_SOURCE
     ifg_needs_repair = not _has_finite_height(ref_y, ref_x)
 
     def _ts_out_of_sync(target_y: int, target_x: int) -> list[Path]:
@@ -938,39 +949,41 @@ def ensure_finite_height_reference_point(
                 stale.append(p)
         return stale
 
-    no_source_stale = False
-    if no_source_path.is_file():
-        ns_ref = _read_ref_yx(no_source_path)
-        if ns_ref is None or not _has_finite_height(ns_ref[0], ns_ref[1]):
-            no_source_stale = True
-        elif not ifg_needs_repair and ns_ref != (ref_y, ref_x):
-            no_source_stale = True
-
-    if not ifg_needs_repair and not _ts_out_of_sync(ref_y, ref_x) and not no_source_stale:
+    if not ifg_needs_repair and not _ts_out_of_sync(ref_y, ref_x):
         return None
 
     target_y, target_x = ref_y, ref_x
     repaired_ifg = False
     if ifg_needs_repair:
         valid = np.isfinite(height)
-        has_insar_mask = False
-        keep_mask: Any | None = None
+        has_verified_phase_coverage = False
+        kept_indices: Any | None = None
         with h5py.File(ifg_path, "r") as fi:
+            drop_raw: Any | None = None
             if "dropIfgram" in fi:
                 drop_raw = np.asarray(fi["dropIfgram"][:], dtype=bool)
-                if drop_raw.ndim == 1 and np.any(drop_raw):
-                    keep_mask = drop_raw
+                if drop_raw.ndim != 1:
+                    raise RuntimeError(
+                        "MINTPY_REFERENCE_REPAIR_FAILED: dropIfgram dataset must be 1D."
+                    )
+                kept_indices = np.flatnonzero(drop_raw)
             if "unwrapPhase" in fi:
                 unw_ds = fi["unwrapPhase"]
                 if unw_ds.ndim == 3 and unw_ds.shape[1:] == height.shape:
-                    unw = np.asarray(
-                        unw_ds[keep_mask] if keep_mask is not None else unw_ds[:],
-                        dtype=np.float64,
-                    )
-                    if unw.shape[0] > 0:
-                        unw_ok = np.all(np.isfinite(unw) & (unw != 0.0), axis=0)
-                        valid = valid & unw_ok
-                        has_insar_mask = True
+                    n_ifg = unw_ds.shape[0]
+                    if kept_indices is None:
+                        kept_indices = np.arange(n_ifg, dtype=np.int64)
+                    elif drop_raw is not None and drop_raw.shape[0] != n_ifg:
+                        raise RuntimeError(
+                            "MINTPY_REFERENCE_REPAIR_FAILED: dropIfgram length does not match unwrapPhase."
+                        )
+                    if kept_indices.size > 0:
+                        phase_ok = np.ones(height.shape, dtype=bool)
+                        for idx in kept_indices:
+                            plane = np.asarray(unw_ds[int(idx), :, :], dtype=np.float64)
+                            phase_ok &= np.isfinite(plane) & (plane != 0.0)
+                        valid &= phase_ok
+                        has_verified_phase_coverage = True
 
         for mask_file in (mintpy_dir / "maskConnComp.h5", mintpy_dir / "maskTempCoh.h5"):
             if mask_file.is_file():
@@ -978,16 +991,14 @@ def ensure_finite_height_reference_point(
                     if "mask" in fm:
                         m = np.asarray(fm["mask"][:], dtype=bool)
                         if m.shape == height.shape:
-                            valid = valid & m
-                            has_insar_mask = True
+                            valid &= m
 
-        if not has_insar_mask or not np.any(valid):
-            print(
-                "[EOStage] WARNING: No valid finite-height InSAR reference candidate found; "
-                "failing closed without selecting an invalid border pixel.",
-                flush=True,
+        if not has_verified_phase_coverage or not np.any(valid):
+            msg = (
+                "No valid finite-height InSAR reference candidate with verified kept unwrapPhase coverage."
             )
-            return None
+            print(f"[EOStage] ERROR: {msg}", flush=True)
+            raise RuntimeError(f"MINTPY_REFERENCE_REPAIR_FAILED: {msg}")
 
         score: Any | None = None
         tcoh_path = mintpy_dir / "temporalCoherence.h5"
@@ -1007,31 +1018,33 @@ def ensure_finite_height_reference_point(
                         if acoh.shape == height.shape:
                             score = np.where(valid & np.isfinite(acoh), acoh, -np.inf)
 
-        if score is None:
+        if score is None and kept_indices is not None and kept_indices.size > 0:
             with h5py.File(ifg_path, "r") as fi:
                 if "coherence" in fi:
                     coh_ds = fi["coherence"]
                     if coh_ds.ndim == 3 and coh_ds.shape[1:] == height.shape:
-                        coh = np.asarray(
-                            coh_ds[keep_mask] if keep_mask is not None else coh_ds[:],
-                            dtype=np.float64,
-                        )
-                        if coh.shape[0] > 0:
-                            with np.errstate(invalid="ignore"):
-                                mean_coh = np.nanmean(coh, axis=0)
-                            score = np.where(valid & np.isfinite(mean_coh), mean_coh, -np.inf)
+                        coh_sum = np.zeros(height.shape, dtype=np.float32)
+                        coh_cnt = np.zeros(height.shape, dtype=np.int32)
+                        for idx in kept_indices:
+                            k = int(idx)
+                            if k >= coh_ds.shape[0]:
+                                continue
+                            plane = np.asarray(coh_ds[k, :, :], dtype=np.float32)
+                            fin = np.isfinite(plane)
+                            coh_sum[fin] += plane[fin]
+                            coh_cnt[fin] += 1
+                        mean_coh = np.full(height.shape, np.nan, dtype=np.float32)
+                        np.divide(coh_sum, coh_cnt, out=mean_coh, where=coh_cnt > 0)
+                        score = np.where(valid & np.isfinite(mean_coh), mean_coh, -np.inf)
 
         if score is None:
             score = np.where(valid, 1.0, -np.inf)
 
         best_flat = int(np.argmax(score))
         if not np.isfinite(score.ravel()[best_flat]):
-            print(
-                "[EOStage] WARNING: All finite-height InSAR candidates have non-finite coherence; "
-                "failing closed without mutating reference point.",
-                flush=True,
-            )
-            return None
+            msg = "All finite-height InSAR candidates have non-finite coherence."
+            print(f"[EOStage] ERROR: {msg}", flush=True)
+            raise RuntimeError(f"MINTPY_REFERENCE_REPAIR_FAILED: {msg}")
         target_y, target_x = divmod(best_flat, n_cols)
 
         raw_lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1066,6 +1079,12 @@ def ensure_finite_height_reference_point(
                 from mintpy.cli import smallbaselineApp
 
                 smallbaselineApp.main([str(tmp_cfg), "--dostep", "reference_point"])
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                f"MINTPY_REFERENCE_REPAIR_FAILED: reference_point failed: {exc}"
+            ) from exc
         finally:
             if tmp_cfg.is_file():
                 try:
@@ -1083,34 +1102,29 @@ def ensure_finite_height_reference_point(
         )
 
     synced_ts: list[str] = []
+    no_source_synced = False
     for ts_path in _ts_out_of_sync(target_y, target_x):
-        if _reref_timeseries_h5_in_place(ts_path, target_y, target_x):
-            synced_ts.append(ts_path.name)
-            print(
-                f"[EOStage] Synchronized {ts_path.name} reference pixel -> ({target_y}, {target_x})",
-                flush=True,
+        if not _reref_timeseries_h5_in_place(ts_path, target_y, target_x):
+            raise RuntimeError(
+                f"MINTPY_REFERENCE_REPAIR_FAILED: failed to re-reference {ts_path.name} "
+                f"to ({target_y}, {target_x})."
             )
+        synced_ts.append(ts_path.name)
+        if ts_path == no_source_path:
+            no_source_synced = True
+        print(
+            f"[EOStage] Synchronized {ts_path.name} reference pixel -> ({target_y}, {target_x})",
+            flush=True,
+        )
 
-    invalidated_no_source = False
-    if no_source_path.is_file() and (no_source_stale or repaired_ifg or synced_ts):
-        try:
-            no_source_path.unlink()
-            invalidated_no_source = True
-            print(
-                "[EOStage] Invalidated stale no_timeseries_source.h5 cache after reference sync.",
-                flush=True,
-            )
-        except OSError:
-            pass
-
-    if not repaired_ifg and not synced_ts and not invalidated_no_source:
+    if not repaired_ifg and not synced_ts:
         return None
     return {
         "old_ref_yx": [ref_y, ref_x],
         "new_ref_yx": [int(target_y), int(target_x)],
         "height_m": float(height[target_y, target_x]),
         "synced_timeseries": synced_ts,
-        "invalidated_no_source": invalidated_no_source,
+        "no_source_synced": no_source_synced,
     }
 
 
