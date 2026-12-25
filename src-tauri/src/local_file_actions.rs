@@ -424,6 +424,147 @@ fn preview_read_error(error: std::io::Error) -> String {
     }
 }
 
+/// Encode a Unix absolute path (raw bytes) as an RFC 3986 `file://` URI.
+///
+/// Only unreserved URI characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) and
+/// path separators (`/`) are emitted literally; all other bytes (spaces, UTF-8
+/// multibyte sequences, quotes, commas, semicolons, `#`, `?`, `%`, etc.) are
+/// uppercase percent-encoded (`%XX`). Control characters (including NUL, CR, LF)
+/// and non-absolute paths are rejected so the output is safe for D-Bus GVariant
+/// strings, `dbus-send` comma-delimited arrays, and `text/uri-list` payloads.
+pub fn encode_unix_path_as_file_uri(path_bytes: &[u8]) -> Result<String, String> {
+    if path_bytes.is_empty() || path_bytes[0] != b'/' {
+        return Err("V3_LOCAL_FILE_INVALID_PATH".to_string());
+    }
+    let mut out = String::with_capacity("file://".len() + path_bytes.len() + 16);
+    out.push_str("file://");
+    for &byte in path_bytes {
+        if byte < 0x20 || byte == 0x7F {
+            return Err("V3_LOCAL_FILE_INVALID_PATH".to_string());
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    Ok(out)
+}
+
+/// Encode a filesystem `Path` as an RFC 3986 `file://` URI on Unix-like paths.
+pub fn encode_path_as_file_uri(path: &Path) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        encode_unix_path_as_file_uri(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let text = path.to_string_lossy();
+        let normalized = text.replace('\\', "/");
+        encode_unix_path_as_file_uri(normalized.as_bytes())
+    }
+}
+
+/// Sanitize a Unix path argument for `xdg-open` (absolute, non-empty, no
+/// control characters, never passed through a shell).
+pub fn sanitize_linux_path_arg(path: &Path) -> Result<String, String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || !raw.starts_with('/') || raw.chars().any(char::is_control) {
+        return Err("V3_LOCAL_FILE_INVALID_PATH".to_string());
+    }
+    Ok(raw.into_owned())
+}
+
+/// Build the ordered Linux reveal strategy for a file:
+/// 1. D-Bus `org.freedesktop.FileManager1.ShowItems` via `gdbus` (preferred)
+///    or `dbus-send`, highlighting the exact file in the user's file manager.
+/// 2. Fallback to `xdg-open <parent_dir>`.
+#[allow(dead_code)]
+pub fn build_linux_reveal_commands(
+    path: &Path,
+    has_tool: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let _ = sanitize_linux_path_arg(path)?;
+    let uri = encode_path_as_file_uri(path)?;
+    let parent = path.parent().unwrap_or(path);
+    let parent_arg = sanitize_linux_path_arg(parent)?;
+
+    let mut plan = Vec::with_capacity(2);
+    if has_tool("gdbus") {
+        plan.push((
+            "gdbus".to_string(),
+            vec![
+                "call".to_string(),
+                "--session".to_string(),
+                "--dest".to_string(),
+                "org.freedesktop.FileManager1".to_string(),
+                "--object-path".to_string(),
+                "/org/freedesktop/FileManager1".to_string(),
+                "--method".to_string(),
+                "org.freedesktop.FileManager1.ShowItems".to_string(),
+                format!("['{uri}']"),
+                String::new(),
+            ],
+        ));
+    } else if has_tool("dbus-send") {
+        plan.push((
+            "dbus-send".to_string(),
+            vec![
+                "--session".to_string(),
+                "--dest=org.freedesktop.FileManager1".to_string(),
+                "--type=method_call".to_string(),
+                "--print-reply".to_string(),
+                "--reply-timeout=5000".to_string(),
+                "/org/freedesktop/FileManager1".to_string(),
+                "org.freedesktop.FileManager1.ShowItems".to_string(),
+                format!("array:string:{uri}"),
+                "string:".to_string(),
+            ],
+        ));
+    }
+    plan.push(("xdg-open".to_string(), vec![parent_arg]));
+    Ok(plan)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn linux_tool_in_path(tool: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if tool.is_empty() || tool.contains('/') {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(tool);
+        std::fs::metadata(&candidate)
+            .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn spawn_linux_detached(
+    program: &str,
+    args: &[String],
+    current_dir: Option<&Path>,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = current_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|error| format!("failed to launch {program}: {error}"))
+}
+
 /// Hand an existing local file to the operating system's default app without
 /// a shell in between.
 pub fn open_local_file(path: &Path) -> Result<(), String> {
@@ -480,57 +621,87 @@ pub fn open_local_file(path: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let result = std::process::Command::new("xdg-open")
-            .arg(path)
-            .output()
-            .map_err(|error| error.to_string())?;
-        command_result(result, "open the file")
+        let arg = sanitize_linux_path_arg(path)?;
+        spawn_linux_detached("xdg-open", &[arg], None)
     }
 }
 
 /// Reveal one file in Finder (macOS) / Explorer (Windows) / the file manager.
 pub fn reveal_local_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open")
-        .arg("-R")
-        .arg("--")
-        .arg(path)
-        .output()
-        .map_err(|error| error.to_string())?;
+    {
+        let result = std::process::Command::new("open")
+            .arg("-R")
+            .arg("--")
+            .arg(path)
+            .output()
+            .map_err(|error| error.to_string())?;
+        command_result(result, "reveal the folder")
+    }
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", windows_display_path(path).display()))
-        .output()
-        .map_err(|error| error.to_string())?;
+    {
+        let result = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", windows_display_path(path).display()))
+            .output()
+            .map_err(|error| error.to_string())?;
+        command_result(result, "reveal the folder")
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(path.parent().unwrap_or(path))
-        .output()
-        .map_err(|error| error.to_string())?;
-    command_result(result, "reveal the folder")
+    {
+        let plan = build_linux_reveal_commands(path, linux_tool_in_path)?;
+        let mut last_err = None;
+        for (program, args) in plan {
+            if program == "xdg-open" {
+                return spawn_linux_detached(&program, &args, None);
+            }
+            match std::process::Command::new(&program)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                Ok(out) if out.status.success() => return Ok(()),
+                Ok(out) => {
+                    last_err = Some(format!(
+                        "{program} exited with status {:?}",
+                        out.status.code()
+                    ));
+                }
+                Err(error) => {
+                    last_err = Some(format!("failed to launch {program}: {error}"));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "V3_LINUX_REVEAL_FAILED".to_string()))
+    }
 }
 
 /// Reveal one directory in Finder (macOS) / Explorer (Windows) / the file manager.
 pub fn reveal_local_directory(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open")
-        .arg("--")
-        .arg(path)
-        .output()
-        .map_err(|error| error.to_string())?;
+    {
+        let result = std::process::Command::new("open")
+            .arg("--")
+            .arg(path)
+            .output()
+            .map_err(|error| error.to_string())?;
+        command_result(result, "open the folder")
+    }
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer.exe")
-        .arg(windows_display_path(path).to_string_lossy().as_ref())
-        .output()
-        .map_err(|error| error.to_string())?;
+    {
+        let result = std::process::Command::new("explorer.exe")
+            .arg(windows_display_path(path).to_string_lossy().as_ref())
+            .output()
+            .map_err(|error| error.to_string())?;
+        command_result(result, "open the folder")
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(path)
-        .output()
-        .map_err(|error| error.to_string())?;
-    command_result(result, "open the folder")
+    {
+        let arg = sanitize_linux_path_arg(path)?;
+        spawn_linux_detached("xdg-open", &[arg], None)
+    }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn command_result(result: std::process::Output, action: &str) -> Result<(), String> {
     if result.status.success() {
         Ok(())
@@ -810,5 +981,81 @@ mod tests {
         let _ = std::fs::remove_file(sibling);
         let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn linux_file_uri_encoder_percent_encodes_reserved_and_utf8_bytes() {
+        assert_eq!(
+            encode_unix_path_as_file_uri(b"/home/user/exports/scene_01-v2.0~final.tif").unwrap(),
+            "file:///home/user/exports/scene_01-v2.0~final.tif"
+        );
+        assert_eq!(
+            encode_unix_path_as_file_uri(b"/home/user/my data/a,b'c; $(id) #1?%2.png").unwrap(),
+            "file:///home/user/my%20data/a%2Cb%27c%3B%20%24%28id%29%20%231%3F%252.png"
+        );
+        assert_eq!(
+            encode_unix_path_as_file_uri("/home/user/数据/结果.csv".as_bytes()).unwrap(),
+            "file:///home/user/%E6%95%B0%E6%8D%AE/%E7%BB%93%E6%9E%9C.csv"
+        );
+        assert_eq!(
+            encode_unix_path_as_file_uri(b"relative/file.csv").unwrap_err(),
+            "V3_LOCAL_FILE_INVALID_PATH"
+        );
+        assert_eq!(
+            encode_unix_path_as_file_uri(b"").unwrap_err(),
+            "V3_LOCAL_FILE_INVALID_PATH"
+        );
+        assert_eq!(
+            encode_unix_path_as_file_uri(b"/tmp/bad\nline.csv").unwrap_err(),
+            "V3_LOCAL_FILE_INVALID_PATH"
+        );
+        assert_eq!(
+            encode_unix_path_as_file_uri(b"/tmp/bad\0nul.csv").unwrap_err(),
+            "V3_LOCAL_FILE_INVALID_PATH"
+        );
+    }
+
+    #[test]
+    fn linux_reveal_command_prefers_gdbus_then_dbus_send_with_xdg_open_fallback() {
+        let target = Path::new("/home/alice/exports/my file,1'2.tif");
+
+        let gdbus_plan =
+            build_linux_reveal_commands(target, |tool| matches!(tool, "gdbus" | "dbus-send"))
+                .unwrap();
+        assert_eq!(gdbus_plan.len(), 2);
+        assert_eq!(gdbus_plan[0].0, "gdbus");
+        assert!(gdbus_plan[0]
+            .1
+            .contains(&"org.freedesktop.FileManager1.ShowItems".to_string()));
+        assert!(gdbus_plan[0]
+            .1
+            .contains(&"['file:///home/alice/exports/my%20file%2C1%272.tif']".to_string()));
+        assert_eq!(gdbus_plan[1].0, "xdg-open");
+        assert_eq!(gdbus_plan[1].1, vec!["/home/alice/exports".to_string()]);
+
+        let dbus_send_plan =
+            build_linux_reveal_commands(target, |tool| tool == "dbus-send").unwrap();
+        assert_eq!(dbus_send_plan.len(), 2);
+        assert_eq!(dbus_send_plan[0].0, "dbus-send");
+        assert!(dbus_send_plan[0].1.contains(
+            &"array:string:file:///home/alice/exports/my%20file%2C1%272.tif".to_string()
+        ));
+        assert_eq!(dbus_send_plan[1].0, "xdg-open");
+
+        let fallback_only = build_linux_reveal_commands(target, |_| false).unwrap();
+        assert_eq!(fallback_only.len(), 1);
+        assert_eq!(fallback_only[0].0, "xdg-open");
+        assert_eq!(fallback_only[0].1, vec!["/home/alice/exports".to_string()]);
+    }
+
+    #[test]
+    fn linux_path_arg_sanitizer_rejects_relative_and_control_chars() {
+        assert_eq!(
+            sanitize_linux_path_arg(Path::new("/home/alice/file.tif")).unwrap(),
+            "/home/alice/file.tif"
+        );
+        assert!(sanitize_linux_path_arg(Path::new("-rf")).is_err());
+        assert!(sanitize_linux_path_arg(Path::new("relative/path.tif")).is_err());
+        assert!(sanitize_linux_path_arg(Path::new("/tmp/a\nb.tif")).is_err());
     }
 }

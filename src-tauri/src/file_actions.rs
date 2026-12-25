@@ -1899,8 +1899,14 @@ pub fn copy_local_file_path(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = (app, resolved, parent_hwnd);
-        Err("clipboard copy is only supported on macOS and Windows".to_string())
+        let _ = (app, parent_hwnd);
+        let text = crate::local_file_actions::sanitize_linux_path_arg(resolved)?;
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let spec = select_linux_text_clipboard_command(
+            wayland.as_deref(),
+            crate::local_file_actions::linux_tool_in_path,
+        )?;
+        write_linux_clipboard(&spec, text.as_bytes())
     }
 }
 
@@ -1958,8 +1964,18 @@ pub fn copy_local_files_to_clipboard(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = (app, resolved_paths, parent_hwnd);
-        Err("file clipboard copy is only supported on macOS and Windows".to_string())
+        let _ = (app, parent_hwnd);
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let (spec, uses_uri_list) = select_linux_file_clipboard_command(
+            wayland.as_deref(),
+            crate::local_file_actions::linux_tool_in_path,
+        )?;
+        let payload = if uses_uri_list {
+            encode_paths_as_uri_list(resolved_paths)?
+        } else {
+            format_linux_plain_text_path_list(resolved_paths)?
+        };
+        write_linux_clipboard(&spec, payload.as_bytes())
     }
 }
 
@@ -2082,8 +2098,8 @@ pub fn open_local_file_with(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = (app, resolved, parent_hwnd);
-        Err("Open With is only supported on macOS and Windows".to_string())
+        let _ = (app, parent_hwnd);
+        crate::local_file_actions::open_local_file(resolved)
     }
 }
 
@@ -2162,8 +2178,301 @@ pub fn open_local_dir_in_terminal(dir: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = dir;
-        Err("Open in Terminal is only supported on macOS and Windows".to_string())
+        let spec =
+            select_linux_terminal_command(dir, crate::local_file_actions::linux_tool_in_path)?;
+        crate::local_file_actions::spawn_linux_detached(
+            &spec.program,
+            &spec.args,
+            spec.current_dir.as_deref(),
+        )
+    }
+}
+
+/// Platform-agnostic command specification for Linux desktop file action helpers.
+/// Constructed and unit-tested across all host OS targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub current_dir: Option<PathBuf>,
+}
+
+/// Encode one or more paths into an RFC 2483 `text/uri-list` payload using
+/// RFC 3986 percent-encoded `file://` URIs separated by CRLF.
+pub fn encode_paths_as_uri_list(paths: &[PathBuf]) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("V3_LOCAL_FILE_EMPTY_BATCH".to_string());
+    }
+    let mut out = String::new();
+    for path in paths {
+        let uri = crate::local_file_actions::encode_path_as_file_uri(path)?;
+        out.push_str(&uri);
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
+
+/// Plain-text fallback payload when a Linux clipboard tool does not support
+/// custom MIME types (e.g. `xsel`).
+pub fn format_linux_plain_text_path_list(paths: &[PathBuf]) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("V3_LOCAL_FILE_EMPTY_BATCH".to_string());
+    }
+    let mut lines = Vec::with_capacity(paths.len());
+    for path in paths {
+        lines.push(crate::local_file_actions::sanitize_linux_path_arg(path)?);
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Select the Linux clipboard command for plain UTF-8 text (e.g. Copy Path).
+/// Prefers `wl-copy` when `WAYLAND_DISPLAY` is set, falling back to `xclip` / `xsel`.
+pub fn select_linux_text_clipboard_command(
+    wayland_display: Option<&str>,
+    has_tool: impl Fn(&str) -> bool,
+) -> Result<LinuxCommandSpec, String> {
+    let on_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    if on_wayland && has_tool("wl-copy") {
+        return Ok(LinuxCommandSpec {
+            program: "wl-copy".to_string(),
+            args: Vec::new(),
+            current_dir: None,
+        });
+    }
+    if has_tool("xclip") {
+        return Ok(LinuxCommandSpec {
+            program: "xclip".to_string(),
+            args: vec!["-selection".to_string(), "clipboard".to_string()],
+            current_dir: None,
+        });
+    }
+    if has_tool("xsel") {
+        return Ok(LinuxCommandSpec {
+            program: "xsel".to_string(),
+            args: vec!["--clipboard".to_string(), "--input".to_string()],
+            current_dir: None,
+        });
+    }
+    Err(
+        "V3_LINUX_CLIPBOARD_TOOL_MISSING: install wl-clipboard (wl-copy) on Wayland or xclip/xsel on X11"
+            .to_string(),
+    )
+}
+
+/// Select the Linux clipboard command for copying files.
+/// Returns `(command_spec, uses_uri_list_mime)`. When `uses_uri_list_mime` is
+/// `true`, pass an RFC 2483 `text/uri-list` payload; otherwise pass plain text.
+pub fn select_linux_file_clipboard_command(
+    wayland_display: Option<&str>,
+    has_tool: impl Fn(&str) -> bool,
+) -> Result<(LinuxCommandSpec, bool), String> {
+    let on_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    if on_wayland && has_tool("wl-copy") {
+        return Ok((
+            LinuxCommandSpec {
+                program: "wl-copy".to_string(),
+                args: vec!["--type".to_string(), "text/uri-list".to_string()],
+                current_dir: None,
+            },
+            true,
+        ));
+    }
+    if has_tool("xclip") {
+        return Ok((
+            LinuxCommandSpec {
+                program: "xclip".to_string(),
+                args: vec![
+                    "-selection".to_string(),
+                    "clipboard".to_string(),
+                    "-t".to_string(),
+                    "text/uri-list".to_string(),
+                ],
+                current_dir: None,
+            },
+            true,
+        ));
+    }
+    if has_tool("xsel") {
+        return Ok((
+            LinuxCommandSpec {
+                program: "xsel".to_string(),
+                args: vec!["--clipboard".to_string(), "--input".to_string()],
+                current_dir: None,
+            },
+            false,
+        ));
+    }
+    Err(
+        "V3_LINUX_CLIPBOARD_TOOL_MISSING: install wl-clipboard (wl-copy) on Wayland or xclip/xsel on X11"
+            .to_string(),
+    )
+}
+
+/// Select an available Linux terminal emulator and construct a shell-free
+/// launch command with the working directory set safely.
+pub fn select_linux_terminal_command(
+    dir: &Path,
+    has_tool: impl Fn(&str) -> bool,
+) -> Result<LinuxCommandSpec, String> {
+    let dir_arg = crate::local_file_actions::sanitize_linux_path_arg(dir)?;
+    let cwd = Some(dir.to_path_buf());
+    if has_tool("x-terminal-emulator") {
+        return Ok(LinuxCommandSpec {
+            program: "x-terminal-emulator".to_string(),
+            args: Vec::new(),
+            current_dir: cwd,
+        });
+    }
+    if has_tool("gnome-terminal") {
+        return Ok(LinuxCommandSpec {
+            program: "gnome-terminal".to_string(),
+            args: vec!["--working-directory".to_string(), dir_arg],
+            current_dir: cwd,
+        });
+    }
+    if has_tool("konsole") {
+        return Ok(LinuxCommandSpec {
+            program: "konsole".to_string(),
+            args: vec!["--workdir".to_string(), dir_arg],
+            current_dir: cwd,
+        });
+    }
+    if has_tool("xfce4-terminal") {
+        return Ok(LinuxCommandSpec {
+            program: "xfce4-terminal".to_string(),
+            args: vec!["--working-directory".to_string(), dir_arg],
+            current_dir: cwd,
+        });
+    }
+    if has_tool("alacritty") {
+        return Ok(LinuxCommandSpec {
+            program: "alacritty".to_string(),
+            args: vec!["--working-directory".to_string(), dir_arg],
+            current_dir: cwd,
+        });
+    }
+    if has_tool("kitty") {
+        return Ok(LinuxCommandSpec {
+            program: "kitty".to_string(),
+            args: vec!["--directory".to_string(), dir_arg],
+            current_dir: cwd,
+        });
+    }
+    if has_tool("wezterm") {
+        return Ok(LinuxCommandSpec {
+            program: "wezterm".to_string(),
+            args: vec!["start".to_string(), "--cwd".to_string(), dir_arg],
+            current_dir: cwd,
+        });
+    }
+    if has_tool("xterm") {
+        return Ok(LinuxCommandSpec {
+            program: "xterm".to_string(),
+            args: Vec::new(),
+            current_dir: cwd,
+        });
+    }
+    Err(
+        "V3_LINUX_TERMINAL_NOT_FOUND: no supported Linux terminal emulator found in PATH"
+            .to_string(),
+    )
+}
+
+/// Select a Linux desktop trash command (`gio trash`, `kioclient5`, `kioclient`,
+/// or `trash-put`) without invoking a shell.
+pub fn select_linux_trash_command(
+    path: &Path,
+    has_tool: impl Fn(&str) -> bool,
+) -> Result<LinuxCommandSpec, String> {
+    let path_arg = crate::local_file_actions::sanitize_linux_path_arg(path)?;
+    if has_tool("gio") {
+        return Ok(LinuxCommandSpec {
+            program: "gio".to_string(),
+            args: vec!["trash".to_string(), "--".to_string(), path_arg],
+            current_dir: None,
+        });
+    }
+    if has_tool("kioclient5") {
+        return Ok(LinuxCommandSpec {
+            program: "kioclient5".to_string(),
+            args: vec!["move".to_string(), path_arg, "trash:/".to_string()],
+            current_dir: None,
+        });
+    }
+    if has_tool("kioclient") {
+        return Ok(LinuxCommandSpec {
+            program: "kioclient".to_string(),
+            args: vec!["move".to_string(), path_arg, "trash:/".to_string()],
+            current_dir: None,
+        });
+    }
+    if has_tool("trash-put") {
+        return Ok(LinuxCommandSpec {
+            program: "trash-put".to_string(),
+            args: vec!["--".to_string(), path_arg],
+            current_dir: None,
+        });
+    }
+    Err(
+        "V3_LINUX_TRASH_TOOL_MISSING: install gio (glib2), kioclient5, or trash-cli to move files to trash"
+            .to_string(),
+    )
+}
+
+/// Move an already-validated local file or directory to the desktop Trash on Linux.
+pub fn move_local_path_to_trash(path: &Path) -> Result<(), String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let spec = select_linux_trash_command(path, crate::local_file_actions::linux_tool_in_path)?;
+        let output = std::process::Command::new(&spec.program)
+            .args(&spec.args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("failed to launch {}: {error}", spec.program))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} could not move the item to trash (exit {:?})",
+                spec.program,
+                output.status.code()
+            ))
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = path;
+        Err("V3_TRASH_UNSUPPORTED_PLATFORM".to_string())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn write_linux_clipboard(spec: &LinuxCommandSpec, payload: &[u8]) -> Result<(), String> {
+    // stdout/stderr MUST be Stdio::null() so xclip/wl-copy background clipboard
+    // daemons never hold pipes open and block child.wait().
+    let mut child = std::process::Command::new(&spec.program)
+        .args(&spec.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("failed to launch {}: {error}", spec.program))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(payload)
+            .map_err(|error| format!("failed to write to {} stdin: {error}", spec.program))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("failed to wait for {}: {error}", spec.program))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} failed to update clipboard (exit {:?})",
+            spec.program,
+            status.code()
+        ))
     }
 }
 
@@ -2627,5 +2936,147 @@ mod tests {
             .expect("must not panic on background thread");
         assert!(text_res.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_clipboard_selection_prefers_wayland_then_x11_and_errors_cleanly() {
+        // Wayland with wl-copy
+        let text_wl = select_linux_text_clipboard_command(Some("wayland-0"), |t| {
+            matches!(t, "wl-copy" | "xclip")
+        })
+        .unwrap();
+        assert_eq!(text_wl.program, "wl-copy");
+        assert!(text_wl.args.is_empty());
+
+        let (files_wl, uri_mime_wl) = select_linux_file_clipboard_command(Some("wayland-0"), |t| {
+            matches!(t, "wl-copy" | "xclip")
+        })
+        .unwrap();
+        assert_eq!(files_wl.program, "wl-copy");
+        assert_eq!(files_wl.args, vec!["--type", "text/uri-list"]);
+        assert!(uri_mime_wl);
+
+        // X11 (WAYLAND_DISPLAY unset) skips wl-copy even if installed
+        let text_x11 =
+            select_linux_text_clipboard_command(None, |t| matches!(t, "wl-copy" | "xclip"))
+                .unwrap();
+        assert_eq!(text_x11.program, "xclip");
+        assert_eq!(text_x11.args, vec!["-selection", "clipboard"]);
+
+        let (files_xclip, uri_mime_xclip) =
+            select_linux_file_clipboard_command(Some(""), |t| t == "xclip").unwrap();
+        assert_eq!(files_xclip.program, "xclip");
+        assert_eq!(
+            files_xclip.args,
+            vec!["-selection", "clipboard", "-t", "text/uri-list"]
+        );
+        assert!(uri_mime_xclip);
+
+        // xsel plain-text fallback for file list
+        let (files_xsel, uri_mime_xsel) =
+            select_linux_file_clipboard_command(None, |t| t == "xsel").unwrap();
+        assert_eq!(files_xsel.program, "xsel");
+        assert_eq!(files_xsel.args, vec!["--clipboard", "--input"]);
+        assert!(!uri_mime_xsel);
+
+        // Missing tool returns structured error code
+        let err = select_linux_text_clipboard_command(Some("wayland-0"), |_| false).unwrap_err();
+        assert!(err.starts_with("V3_LINUX_CLIPBOARD_TOOL_MISSING"));
+        let file_err = select_linux_file_clipboard_command(None, |_| false).unwrap_err();
+        assert!(file_err.starts_with("V3_LINUX_CLIPBOARD_TOOL_MISSING"));
+    }
+
+    #[test]
+    fn linux_uri_list_and_plain_text_formatters_handle_batches_and_special_chars() {
+        let paths = vec![
+            PathBuf::from("/home/alice/exports/scene 1.tif"),
+            PathBuf::from("/home/alice/exports/报告#2.csv"),
+        ];
+        let uri_list = encode_paths_as_uri_list(&paths).unwrap();
+        assert_eq!(
+            uri_list,
+            "file:///home/alice/exports/scene%201.tif\r\nfile:///home/alice/exports/%E6%8A%A5%E5%91%8A%232.csv\r\n"
+        );
+        let plain = format_linux_plain_text_path_list(&paths).unwrap();
+        assert_eq!(
+            plain,
+            "/home/alice/exports/scene 1.tif\n/home/alice/exports/报告#2.csv"
+        );
+        assert_eq!(
+            encode_paths_as_uri_list(&[]).unwrap_err(),
+            "V3_LOCAL_FILE_EMPTY_BATCH"
+        );
+        assert_eq!(
+            format_linux_plain_text_path_list(&[]).unwrap_err(),
+            "V3_LOCAL_FILE_EMPTY_BATCH"
+        );
+    }
+
+    #[test]
+    fn linux_terminal_command_selection_covers_all_supported_emulators() {
+        let dir = Path::new("/home/alice/work; $(id)");
+        let cases: &[(&str, &[&str])] = &[
+            ("x-terminal-emulator", &[]),
+            (
+                "gnome-terminal",
+                &["--working-directory", "/home/alice/work; $(id)"],
+            ),
+            ("konsole", &["--workdir", "/home/alice/work; $(id)"]),
+            (
+                "xfce4-terminal",
+                &["--working-directory", "/home/alice/work; $(id)"],
+            ),
+            (
+                "alacritty",
+                &["--working-directory", "/home/alice/work; $(id)"],
+            ),
+            ("kitty", &["--directory", "/home/alice/work; $(id)"]),
+            ("wezterm", &["start", "--cwd", "/home/alice/work; $(id)"]),
+            ("xterm", &[]),
+        ];
+        for &(tool, expected_args) in cases {
+            let spec = select_linux_terminal_command(dir, |cand| cand == tool).unwrap();
+            assert_eq!(spec.program, tool);
+            assert_eq!(
+                spec.args,
+                expected_args
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(spec.current_dir.as_deref(), Some(dir));
+        }
+        let err = select_linux_terminal_command(dir, |_| false).unwrap_err();
+        assert!(err.starts_with("V3_LINUX_TERMINAL_NOT_FOUND"));
+        assert!(select_linux_terminal_command(Path::new("relative/dir"), |_| true).is_err());
+    }
+
+    #[test]
+    fn linux_trash_command_selection_prefers_gio_then_kioclient_then_trash_put() {
+        let target = Path::new("/home/alice/exports/-weird-name.csv");
+        let gio =
+            select_linux_trash_command(target, |t| matches!(t, "gio" | "kioclient5")).unwrap();
+        assert_eq!(gio.program, "gio");
+        assert_eq!(
+            gio.args,
+            vec!["trash", "--", "/home/alice/exports/-weird-name.csv"]
+        );
+
+        let kio5 = select_linux_trash_command(target, |t| t == "kioclient5").unwrap();
+        assert_eq!(kio5.program, "kioclient5");
+        assert_eq!(
+            kio5.args,
+            vec!["move", "/home/alice/exports/-weird-name.csv", "trash:/"]
+        );
+
+        let kio = select_linux_trash_command(target, |t| t == "kioclient").unwrap();
+        assert_eq!(kio.program, "kioclient");
+
+        let tp = select_linux_trash_command(target, |t| t == "trash-put").unwrap();
+        assert_eq!(tp.program, "trash-put");
+        assert_eq!(tp.args, vec!["--", "/home/alice/exports/-weird-name.csv"]);
+
+        let err = select_linux_trash_command(target, |_| false).unwrap_err();
+        assert!(err.starts_with("V3_LINUX_TRASH_TOOL_MISSING"));
     }
 }
