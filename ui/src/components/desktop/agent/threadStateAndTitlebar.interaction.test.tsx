@@ -240,9 +240,11 @@ test("DesktopTitlebar enforces narrow-window grid, truncates long workspace name
   assert.ok(searchIcon.className.includes("min-[960px]:hidden"));
   assert.equal(searchBar.getAttribute("data-no-drag"), "true");
 
-  // Workspace switcher constrains width
+  // Workspace switcher constrains width and uses subtle focus-visible ring (no click outline)
   const wsBtn = view.getByTestId("titlebar-workspace-switcher");
   assert.ok(wsBtn.className.includes("max-w-[160px]"));
+  assert.ok(wsBtn.className.includes("focus:outline-none"));
+  assert.ok(wsBtn.className.includes("focus-visible:ring-1"));
 
   // Duplicate center route title is gone
   assert.equal(view.queryByText("智能检索"), null);
@@ -358,6 +360,31 @@ test("DesktopAgentWorkbench wires ThreadStateLedger, TaskCardLedger, partial str
   assert.match(workbenchSrc, /threadLedger\.evictSession/);
   assert.match(workbenchSrc, /programmaticScrollUntilRef\.current\s*=\s*Date\.now\(\)\s*\+\s*150/);
   assert.match(workbenchSrc, /pinDisengagedRef\.current\s*=\s*false/);
+});
+
+test("GlobalCommandPalette NISAR search has no duplicate band suffix or provider text and separates source vs skill badges", () => {
+  const view = render(<GlobalCommandPalette open />);
+  const input = view.getByTestId("command-palette-search-input");
+  fireEvent.change(input, { target: { value: "NISAR" } });
+
+  const results = view.getByTestId("command-palette-results");
+  const text = results.textContent ?? "";
+  assert.equal(/波段\s*波段/.test(text), false, "must not duplicate band suffix");
+  assert.equal(text.includes("精密轨道 波段"), false, "must not append 波段 to 精密轨道");
+  assert.equal(text.includes("椭球高) 波段"), false, "must not append 波段 to resolution label");
+  assert.equal(text.includes("格网) 波段"), false, "must not append 波段 to IONEX label");
+  assert.equal(text.includes("数据源与技能"), false, "results must show distinct 数据源 / 技能 badges");
+  assert.equal(text.includes("数据源"), true, "expected 数据源 badge on NISAR data sources");
+  assert.equal(text.includes("技能"), true, "expected 技能 badge on NISAR skills");
+
+  const options = Array.from(results.querySelectorAll('[role="option"]'));
+  assert.ok(options.length >= 5);
+  for (const opt of options) {
+    const subtitle = opt.querySelector("p")?.textContent ?? "";
+    assert.equal(/Earthdata.*Earthdata/i.test(subtitle), false, `duplicate Earthdata in: ${subtitle}`);
+    assert.equal(/Bhoonidhi.*Bhoonidhi/i.test(subtitle), false, `duplicate Bhoonidhi in: ${subtitle}`);
+    assert.equal(/NASA ASF \/ JPL.*NASA ASF \/ JPL/i.test(subtitle), false, `duplicate NASA ASF / JPL in: ${subtitle}`);
+  }
 });
 
 test("retainedPartials clears immediately on retry, revert-and-edit, and sending Turn 2 (behavioral source contract)", () => {

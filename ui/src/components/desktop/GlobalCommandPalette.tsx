@@ -161,6 +161,46 @@ const TASK_STATUS_KEY_MAP: Record<string, MessageKey> = {
   cancelled: "shell.commandPalette.taskStatus.cancelled",
 };
 
+function formatSourceSubtitle(subtitle: string, provider?: string): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of subtitle.split("·")) {
+    const seg = raw.trim();
+    if (!seg) continue;
+    const key = seg.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(seg);
+  }
+  const prov = provider?.trim() ?? "";
+  if (prov) {
+    const provLower = prov.toLowerCase();
+    const provTokens = prov
+      .split("/")
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length >= 3);
+    const exactOrContains = parts.some((p) => {
+      const pLower = p.toLowerCase();
+      return pLower === provLower || pLower.includes(provLower);
+    });
+    if (!exactOrContains) {
+      const tokenMatchIdx = parts.findIndex((p) => {
+        const pLower = p.toLowerCase();
+        return provTokens.some((tok) => pLower === tok || pLower.includes(tok));
+      });
+      if (tokenMatchIdx >= 0) {
+        // Prefer the fuller provider label in place instead of repeating a overlapping token
+        if (prov.length > parts[tokenMatchIdx].length && !parts[tokenMatchIdx].toLowerCase().includes("(")) {
+          parts[tokenMatchIdx] = prov;
+        }
+      } else {
+        parts.push(prov);
+      }
+    }
+  }
+  return parts.join(" · ");
+}
+
 function renderCommandIcon(kind: PaletteCommandItem["icon"]) {
   const cls = "h-4 w-4 shrink-0 text-sp-text-secondary";
   switch (kind) {
@@ -375,7 +415,8 @@ export function GlobalCommandPalette({
     const items: PaletteCommandItem[] = [];
     const wsGroupLabel = t("shell.commandPalette.groups.workspaces");
     const wbGroupLabel = t("shell.commandPalette.groups.workbench");
-    const catalogGroupLabel = t("shell.commandPalette.groups.catalog");
+    const sourceGroupLabel = t("shell.commandPalette.groups.source");
+    const skillGroupLabel = t("shell.commandPalette.groups.skill");
     const sessionGroupLabel = t("shell.commandPalette.groups.sessionsTasks");
     const artifactGroupLabel = t("shell.commandPalette.groups.artifacts");
 
@@ -551,16 +592,17 @@ export function GlobalCommandPalette({
     // 2. 数据源与技能
     for (const src of catalogSources) {
       const isRecent = recentSourceIds.has(src.resourceId);
+      const cleanBand = src.band?.trim() || "";
       items.push({
         id: `cmd-source-${src.resourceId}`,
         group: "catalog",
-        groupLabel: catalogGroupLabel,
+        groupLabel: sourceGroupLabel,
         title: src.name,
-        subtitle: `${src.subtitle}${src.provider ? ` · ${src.provider}` : ""}`,
+        subtitle: formatSourceSubtitle(src.subtitle, src.provider),
         badge: isRecent
           ? t("shell.commandPalette.badges.recent")
-          : src.band
-            ? t("shell.commandPalette.badges.band", { band: src.band })
+          : cleanBand
+            ? cleanBand
             : src.provider || t("shell.commandPalette.badges.defaultSource"),
         keywords: `${src.resourceId} ${src.name} ${src.subtitle} ${src.provider || ""} ${src.satellites || ""} ${src.description}`,
         icon: "source",
@@ -580,7 +622,7 @@ export function GlobalCommandPalette({
       items.push({
         id: `cmd-skill-${skill.id}`,
         group: "catalog",
-        groupLabel: catalogGroupLabel,
+        groupLabel: skillGroupLabel,
         title: skill.name,
         subtitle: skill.description,
         badge: isOff
