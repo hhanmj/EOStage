@@ -1028,61 +1028,70 @@ fn is_degenerate_whole_earth_bbox(w: f64, s: f64, e: f64, n: f64) -> bool {
     lon_span >= 180.0 && lat_span >= 170.0
 }
 
-fn parse_utm_zone_token(token: &str) -> Option<u32> {
+fn parse_utm_zone_token(token: &str) -> Option<(u8, Option<char>)> {
     let bytes = token.as_bytes();
     if bytes.len() == 3 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit() {
         let band = bytes[2].to_ascii_uppercase();
         if (b'C'..=b'X').contains(&band) && band != b'I' && band != b'O' {
-            let zone = (bytes[0] - b'0') as u32 * 10 + (bytes[1] - b'0') as u32;
+            let zone = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
             if (1..=60).contains(&zone) {
-                return Some(zone);
+                return Some((zone, Some(band as char)));
             }
         }
     }
     None
 }
 
-fn parse_swot_utm_zone_from_text(text: &str) -> Option<u32> {
+fn parse_swot_utm_zone_from_text(text: &str) -> Option<(u8, Option<char>)> {
     for part in text.split('_') {
         if let Some(rest) = part
             .strip_prefix("UTM")
             .or_else(|| part.strip_prefix("utm"))
         {
-            if let Some(zone) = parse_utm_zone_token(rest) {
-                return Some(zone);
+            if let Some(parsed) = parse_utm_zone_token(rest) {
+                return Some(parsed);
             }
         }
     }
     None
 }
 
-fn parse_swot_utm_zone_number(item: &Value) -> Option<u32> {
+fn parse_swot_utm_zone_number(item: &Value) -> Option<(u8, Option<char>)> {
     if let Some(raw_zone) = item.get("utm_zone").and_then(Value::as_str) {
         let trimmed = raw_zone.trim();
         let stripped = trimmed
             .strip_prefix("UTM")
             .or_else(|| trimmed.strip_prefix("utm"))
             .unwrap_or(trimmed);
-        if let Some(zone) = parse_utm_zone_token(stripped) {
-            return Some(zone);
+        if let Some(parsed) = parse_utm_zone_token(stripped) {
+            return Some(parsed);
         }
     }
     for key in ["granule_ur", "title", "id"] {
         if let Some(text) = item.get(key).and_then(Value::as_str) {
-            if let Some(zone) = parse_swot_utm_zone_from_text(text) {
-                return Some(zone);
+            if let Some(parsed) = parse_swot_utm_zone_from_text(text) {
+                return Some(parsed);
             }
         }
     }
     None
 }
 
-fn swot_utm_zone_overlaps_search_bbox(zone: u32, search_bbox: [f64; 4]) -> bool {
-    const UTM_OVERLAP_BUFFER_DEG: f64 = 2.5;
-    let zone_west = (zone - 1) as f64 * 6.0 - 180.0;
-    let zone_east = zone as f64 * 6.0 - 180.0;
-    let buf_w = zone_west - UTM_OVERLAP_BUFFER_DEG;
-    let buf_e = zone_east + UTM_OVERLAP_BUFFER_DEG;
+fn swot_utm_zone_overlaps_search_bbox(zone: u8, band: Option<char>, search_bbox: [f64; 4]) -> bool {
+    let (zone_west, zone_east) = match (band, zone) {
+        (Some('V'), 31) => (0.0, 3.0),
+        (Some('V'), 32) => (3.0, 12.0),
+        (Some('X'), 31) => (0.0, 9.0),
+        (Some('X'), 33) => (9.0, 21.0),
+        (Some('X'), 35) => (21.0, 33.0),
+        (Some('X'), 37) => (33.0, 42.0),
+        _ => ((zone - 1) as f64 * 6.0 - 180.0, zone as f64 * 6.0 - 180.0),
+    };
+    let max_abs_lat = search_bbox[1].abs().max(search_bbox[3].abs());
+    let cos_lat = max_abs_lat.min(82.0).to_radians().cos().max(0.1);
+    let buffer_deg = (180.0 / (111.0 * cos_lat)).clamp(2.5, 15.0);
+    let buf_w = zone_west - buffer_deg;
+    let buf_e = zone_east + buffer_deg;
     let zone_intervals: Vec<(f64, f64)> = if buf_w < -180.0 {
         vec![(buf_w + 360.0, 180.0), (-180.0, buf_e)]
     } else if buf_e > 180.0 {
@@ -1177,8 +1186,8 @@ fn swot_item_matches_search_bbox(item: &Value, search_bbox: [f64; 4]) -> bool {
                 if is_degenerate_whole_earth_bbox(w, s, e, n) {
                     return false;
                 }
-                if let Some(zone) = parse_swot_utm_zone_number(item) {
-                    if !swot_utm_zone_overlaps_search_bbox(zone, search_bbox) {
+                if let Some((zone, band)) = parse_swot_utm_zone_number(item) {
+                    if !swot_utm_zone_overlaps_search_bbox(zone, band, search_bbox) {
                         return false;
                     }
                 }
@@ -2964,5 +2973,39 @@ mod tests {
         assert_eq!(utm48q_items.len(), 1);
         assert_eq!(utm48q_items[0]["geometry_source"], json!("gpolygon"));
         assert!(swot_item_matches_search_bbox(&utm48q_items[0], honghe_bbox));
+
+        // MGRS Svalbard (UTM33X), Norway (UTM32V), and high-lat Bering Strait (UTM60W).
+        let svalbard_utm33x = json!({
+            "id": "SWOT_L2_HR_Raster_250m_UTM33X_N_x_x_x_060_001_001F_20261217T000000_20261217T000020_PID2_01",
+            "granule_ur": "SWOT_L2_HR_Raster_250m_UTM33X_N_x_x_x_060_001_001F_20261217T000000_20261217T000020_PID2_01",
+            "geometry_source": "gpolygon",
+            "bbox": [19.0, 77.0, 23.0, 78.5]
+        });
+        assert!(swot_item_matches_search_bbox(
+            &svalbard_utm33x,
+            [20.8, 77.4, 22.5, 78.1]
+        ));
+
+        let bering_utm60w = json!({
+            "id": "SWOT_L2_HR_Raster_250m_UTM60W_N_x_x_x_060_416_015F_20261218T014839_20261218T014900_PID2_01",
+            "granule_ur": "SWOT_L2_HR_Raster_250m_UTM60W_N_x_x_x_060_416_015F_20261218T014839_20261218T014900_PID2_01",
+            "geometry_source": "gpolygon",
+            "bbox": [174.0, 64.0, -176.5, 72.0]
+        });
+        assert!(swot_item_matches_search_bbox(
+            &bering_utm60w,
+            [-177.4, 65.0, -177.1, 67.0]
+        ));
+
+        let norway_utm32v = json!({
+            "id": "SWOT_L2_HR_Raster_250m_UTM32V_N_x_x_x_060_010_002F_20261217T000000_20261217T000020_PID2_01",
+            "granule_ur": "SWOT_L2_HR_Raster_250m_UTM32V_N_x_x_x_060_010_002F_20261217T000000_20261217T000020_PID2_01",
+            "geometry_source": "gpolygon",
+            "bbox": [3.0, 58.5, 6.0, 61.5]
+        });
+        assert!(swot_item_matches_search_bbox(
+            &norway_utm32v,
+            [3.1, 59.0, 4.0, 61.0]
+        ));
     }
 }
