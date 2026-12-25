@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -624,11 +627,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Computes SHA-256 hex digest of a file streamed in fixed-size chunks.
 pub fn sha256_file(path: &Path) -> Result<String, GeoComputeError> {
+    sha256_file_cancellable(path, None)
+}
+
+/// Computes SHA-256 hex digest of a file streamed in 64 KiB chunks while
+/// polling an optional cooperative cancellation flag between reads.
+pub fn sha256_file_cancellable(
+    path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, GeoComputeError> {
     use std::io::Read;
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(GeoComputeError::Io(
+                "cancelled during SHA-256 hashing".into(),
+            ));
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -636,6 +653,61 @@ pub fn sha256_file(path: &Path) -> Result<String, GeoComputeError> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+static LINEAGE_IN_PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct LineageAdvisoryLock {
+    lock_path: PathBuf,
+}
+
+impl LineageAdvisoryLock {
+    fn acquire(lineage_path: &Path) -> Result<Self, GeoComputeError> {
+        let lock_path = lineage_path.with_extension("lock");
+        let start = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let stale_after = Duration::from_secs(30);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut fh) => {
+                    let _ = fh.write_all(format!("{}\n", std::process::id()).as_bytes());
+                    return Ok(Self { lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if SystemTime::now()
+                                .duration_since(modified)
+                                .is_ok_and(|age| age > stale_after)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if start.elapsed() >= timeout {
+                        return Err(GeoComputeError::Io(format!(
+                            "timed out waiting for lineage lock {}",
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
+impl Drop for LineageAdvisoryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
 }
 
 fn read_last_lineage_line_sha256(lineage_path: &Path) -> Result<String, GeoComputeError> {
@@ -658,7 +730,8 @@ fn read_last_lineage_line_sha256(lineage_path: &Path) -> Result<String, GeoCompu
 }
 
 /// Appends one canonical hash-chained lineage record to `.eostage/lineage.jsonl`
-/// in host Rust using append-only semantics and `sync_all()`.
+/// in host Rust using an in-process mutex + advisory lock file, a single atomic
+/// line+newline `write_all`, and `sync_all()`.
 pub fn append_lineage_entry(
     lineage_path: &Path,
     mut entry: LineageEntry,
@@ -666,16 +739,22 @@ pub fn append_lineage_entry(
     if let Some(parent) = lineage_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let mutex = LINEAGE_IN_PROCESS_LOCK.get_or_init(|| Mutex::new(()));
+    let _in_proc_guard = mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_guard = LineageAdvisoryLock::acquire(lineage_path)?;
+
     let prev = read_last_lineage_line_sha256(lineage_path)?;
     entry.prev_entry_sha256 = prev;
-    let line = serde_json::to_string(&entry)
+    let mut buf = serde_json::to_vec(&entry)
         .map_err(|err| GeoComputeError::InvalidInput(format!("lineage serialize error: {err}")))?;
+    buf.push(b'\n');
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(lineage_path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
+    file.write_all(&buf)?;
     file.sync_all()?;
     Ok(entry)
 }
@@ -710,7 +789,11 @@ pub fn verify_lineage_chain(lineage_path: &Path) -> Result<usize, GeoComputeErro
 pub fn write_run_manifest(run_dir: &Path, manifest: &Value) -> Result<PathBuf, GeoComputeError> {
     fs::create_dir_all(run_dir)?;
     let target = run_dir.join("run_manifest.json");
-    let tmp = run_dir.join(format!(".run_manifest.json.tmp-{}", std::process::id()));
+    let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = run_dir.join(format!(
+        ".run_manifest.json.tmp-{}-{seq}",
+        std::process::id()
+    ));
     let bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|err| GeoComputeError::InvalidInput(format!("manifest serialize error: {err}")))?;
     let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
@@ -954,6 +1037,52 @@ mod tests {
         )
         .unwrap();
         assert!(manifest_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_lineage_appends_preserve_valid_hash_chain() {
+        let dir = temp_dir("lineage-concurrent");
+        let lineage_path = dir.join(".eostage").join("lineage.jsonl");
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let p = lineage_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for sub in 0..4usize {
+                    let entry = LineageEntry {
+                        schema_version: 1,
+                        lineage_entry_id: format!("lin-{idx}-{sub}"),
+                        run_id: format!("run-{idx}-{sub}"),
+                        workspace_id: "ws-conc".into(),
+                        session_id: None,
+                        timestamp_utc: "2026-12-24T00:00:00Z".into(),
+                        target_id: "local".into(),
+                        inputs: vec![],
+                        script: GeoComputeScriptInfo {
+                            rel_path: "scripts/c.py".into(),
+                            sha256: "b".repeat(64),
+                        },
+                        args: vec![],
+                        env_fingerprint: EnvFingerprint::default(),
+                        exit_code: 0,
+                        duration_ms: 1,
+                        outputs: vec![],
+                        prev_entry_sha256: String::new(),
+                    };
+                    append_lineage_entry(&p, entry).expect("concurrent append ok");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(verify_lineage_chain(&lineage_path).unwrap(), 32);
+
+        let sample_file = dir.join("sample.bin");
+        fs::write(&sample_file, vec![42u8; 1024]).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(sha256_file_cancellable(&sample_file, Some(&cancelled)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

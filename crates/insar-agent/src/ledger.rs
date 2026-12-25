@@ -20,7 +20,7 @@ pub struct SessionLedgerMeta {
     /// Truncation / rewind generation for the session.
     pub truncate_epoch: u64,
     /// Server timestamp (epoch ms) when the snapshot request was accepted.
-    pub server_snapshot_at_ms: i64,
+    pub server_snapshot_at_ms: u64,
     /// Event or message IDs explicitly deleted or rewound.
     #[serde(default)]
     pub tombstoned_ids: Vec<String>,

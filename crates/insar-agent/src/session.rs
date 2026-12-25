@@ -2080,17 +2080,19 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
     schema
 }
 
-/// Recursively ensures every JSON Schema object node (`"type": "object"`)
-/// explicitly carries a `"required"` array (emitting `[]` when empty), so strict
-/// schema validators accept tools whose parameters are all optional.
+/// Recursively ensures every JSON Schema object node that declares
+/// `"properties"` explicitly carries a `"required"` array (emitting `[]` when
+/// empty), including union types like `["object", "null"]`. Property-less
+/// free-form object dictionaries are left untouched.
 pub(crate) fn normalize_tool_schema_required(schema: &mut Value) {
     match schema {
         Value::Object(map) => {
-            let is_object_schema = map
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t == "object");
-            if is_object_schema && !map.contains_key("required") {
+            let is_object_schema = match map.get("type") {
+                Some(Value::String(t)) => t == "object",
+                Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
+                _ => false,
+            };
+            if is_object_schema && map.contains_key("properties") && !map.contains_key("required") {
                 map.insert("required".to_owned(), json!([]));
             }
             for key in ["properties", "$defs", "definitions"] {
@@ -3834,13 +3836,15 @@ fn card_snapshot(
             Ok((snapshot, "local_files".to_owned(), serde_json::Map::new()))
         }
         Some(
-            tool @ ("gis_local_process"
+            tool @ ("geo_compute"
+            | "gis_local_process"
             | "gis_external_execute"
             | "geo_vector_prepare"
             | "geo_vector_vectorize"
             | "reconstruct_local_s1_burst_safe"),
         ) => {
             let source = match tool {
+                "geo_compute" => "geo_compute".to_owned(),
                 "gis_external_execute" => format!(
                     "external_gis:{}",
                     input
@@ -3853,6 +3857,14 @@ fn card_snapshot(
                 _ => "local_gis".to_owned(),
             };
             let op_or_action = match tool {
+                "geo_compute" => {
+                    let script = field("script_rel_path");
+                    if script.is_empty() {
+                        "geo_compute".to_owned()
+                    } else {
+                        format!("compute: {script}")
+                    }
+                }
                 "gis_external_execute" => format!(
                     "{}{}",
                     field("action"),
@@ -3889,22 +3901,26 @@ fn card_snapshot(
                     }
                 ),
             };
-            let out_name = input
-                .get("output_filename")
-                .or_else(|| input.get("output_name"))
-                .or_else(|| input.get("gis_output_name"))
-                .or_else(|| input.get("gee_artifact_id"))
-                .or_else(|| input.get("job_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    std::path::Path::new(s)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("gis_output")
-                        .to_owned()
-                });
+            let out_name = if tool == "geo_compute" {
+                Some("scratch/outputs".to_owned())
+            } else {
+                input
+                    .get("output_filename")
+                    .or_else(|| input.get("output_name"))
+                    .or_else(|| input.get("gis_output_name"))
+                    .or_else(|| input.get("gee_artifact_id"))
+                    .or_else(|| input.get("job_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        std::path::Path::new(s)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("gis_output")
+                            .to_owned()
+                    })
+            };
             let snapshot = json!({
                 "kind": "extension_gis",
                 "tool_id": tool,
@@ -12463,6 +12479,19 @@ where
             || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
     }
 
+    fn record_run_progress(&self, run_id: &str) {
+        if let Some(entry) = lock(&self.live).get(run_id) {
+            entry.turn_guard.record_progress();
+        }
+    }
+
+    fn evaluate_run_watchdog(&self, run_id: &str) -> crate::turn_guard::WatchdogState {
+        lock(&self.live)
+            .get(run_id)
+            .map(|entry| entry.turn_guard.evaluate_watchdog())
+            .unwrap_or(crate::turn_guard::WatchdogState::Healthy)
+    }
+
     fn notify_for_run(
         &self,
         session_id: &str,
@@ -12732,11 +12761,14 @@ where
 
     pub fn stream_poll(&self, session_id: &str, cursor: u64) -> Result<StreamPage, HostError> {
         let dir = self.session_dir(session_id)?;
-        let snapshot_at_ms = current_now_ms() as i64;
+        let snapshot_at_ms = current_now_ms();
         let (active_run_id, abort_generation) = {
             let live = lock(&self.live);
             live.iter()
-                .find(|(_, run)| run.session_id == session_id)
+                .filter(|(_, run)| {
+                    run.session_id == session_id && !run.force_sealed.load(Ordering::Acquire)
+                })
+                .max_by_key(|(_, run)| run.session_epoch)
                 .map(|(rid, run)| (Some(rid.clone()), run.abort_fence.generation()))
                 .unwrap_or((None, 0))
         };
@@ -14613,6 +14645,7 @@ where
                         );
                     }
                     ModelEvent::ThinkingDelta(delta) => {
+                        self.record_run_progress(&run_id);
                         let (safe_delta, started_at_ms) = {
                             let mut buf = lock(&buffer);
                             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
@@ -14712,6 +14745,8 @@ where
                         );
                     }
                     ModelEvent::Text(delta) => {
+                        self.record_run_progress(&run_id);
+                        let _ = self.evaluate_run_watchdog(&run_id);
                         let safe_delta = {
                             let mut buf = lock(&buffer);
                             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
@@ -20258,6 +20293,25 @@ mod tests {
         // Existing non-empty required arrays are preserved.
         let working_aoi_schema = input_schema("working_aoi_get");
         assert_eq!(working_aoi_schema["required"], json!([]));
+
+        // Property-less free-form objects must NOT gain a required array.
+        let mut freeform = json!({
+            "type": "object",
+            "properties": {
+                "params": { "type": "object" },
+                "maybe_nested": {
+                    "type": ["object", "null"],
+                    "properties": { "k": { "type": "string" } }
+                }
+            }
+        });
+        normalize_tool_schema_required(&mut freeform);
+        assert_eq!(freeform["required"], json!([]));
+        assert!(freeform["properties"]["params"].get("required").is_none());
+        assert_eq!(
+            freeform["properties"]["maybe_nested"]["required"],
+            json!([])
+        );
     }
 
     #[test]

@@ -22,6 +22,19 @@ pub const DEFAULT_CANCEL_GRACE_MS: u64 = 10_000;
 /// Default bounded retry cap per guarded turn or compute step.
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
 
+/// Default soft-stall watchdog threshold (90 seconds without progress).
+pub const DEFAULT_SOFT_STALL_MS: u64 = 90_000;
+
+/// Default hard-stall watchdog threshold (180 seconds without progress).
+pub const DEFAULT_HARD_STALL_MS: u64 = 180_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogState {
+    Healthy,
+    SoftStalled,
+    HardTimedOut,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelMode {
     /// Cancels the active turn, trips the write fence, and terminates any
@@ -55,6 +68,9 @@ pub struct TurnExecutionGuard {
     cancel_grace_ms: u64,
     retry_count: AtomicU32,
     max_retries: u32,
+    soft_stall_ms: u64,
+    hard_stall_ms: u64,
+    last_progress_at: Mutex<Instant>,
     /// Independent transfer/download tasks are never cancelled by this guard.
     download_tasks_isolated: bool,
 }
@@ -74,7 +90,39 @@ impl TurnExecutionGuard {
             cancel_grace_ms,
             retry_count: AtomicU32::new(0),
             max_retries,
+            soft_stall_ms: DEFAULT_SOFT_STALL_MS,
+            hard_stall_ms: DEFAULT_HARD_STALL_MS,
+            last_progress_at: Mutex::new(Instant::now()),
             download_tasks_isolated: true,
+        }
+    }
+
+    pub fn with_stall_thresholds(mut self, soft_stall_ms: u64, hard_stall_ms: u64) -> Self {
+        self.soft_stall_ms = soft_stall_ms;
+        self.hard_stall_ms = hard_stall_ms.max(soft_stall_ms);
+        self
+    }
+
+    /// Updates the monotonic progress timestamp used by the stall watchdog.
+    pub fn record_progress(&self) {
+        if let Ok(mut slot) = self.last_progress_at.lock() {
+            *slot = Instant::now();
+        }
+    }
+
+    /// Evaluates elapsed idle time since the last recorded progress.
+    pub fn evaluate_watchdog(&self) -> WatchdogState {
+        let elapsed_ms = self
+            .last_progress_at
+            .lock()
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        if elapsed_ms >= self.hard_stall_ms {
+            WatchdogState::HardTimedOut
+        } else if elapsed_ms >= self.soft_stall_ms {
+            WatchdogState::SoftStalled
+        } else {
+            WatchdogState::Healthy
         }
     }
 
@@ -281,5 +329,24 @@ mod tests {
         );
         assert_eq!(forced, GraceWaitResult::EscalatedAfterGrace);
         assert_eq!(escalated, 1);
+    }
+
+    #[test]
+    fn watchdog_tracks_progress_and_stall_thresholds() {
+        let guard = TurnExecutionGuard::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AbortWriteFence::new(0)),
+            100,
+            2,
+        )
+        .with_stall_thresholds(20, 50);
+
+        assert_eq!(guard.evaluate_watchdog(), WatchdogState::Healthy);
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(guard.evaluate_watchdog(), WatchdogState::SoftStalled);
+        guard.record_progress();
+        assert_eq!(guard.evaluate_watchdog(), WatchdogState::Healthy);
+        std::thread::sleep(Duration::from_millis(55));
+        assert_eq!(guard.evaluate_watchdog(), WatchdogState::HardTimedOut);
     }
 }

@@ -4008,12 +4008,27 @@ impl DesktopGeeAgentService {
                 session_id,
                 cancel_flag,
             ) {
-                Ok(out) => serde_json::to_value(out).unwrap_or_else(|_| json!({"ok": false})),
-                Err(err) => json!({
+                Ok(out) => {
+                    let mut val =
+                        serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
+                    // Strip local file:/// URIs before returning to the Agent trace/model
+                    // so record_extension_execution -> run::safe_value never fails closed.
+                    if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut)
+                    {
+                        for art in artifacts {
+                            if let Some(obj) = art.as_object_mut() {
+                                obj.remove("uri");
+                                obj.insert("workspace_id".to_owned(), json!(out.workspace_id));
+                            }
+                        }
+                    }
+                    crate::gee_cloud_suite::sanitize_for_agent_trace(&val)
+                }
+                Err(err) => crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                     "ok": false,
                     "tool_id": tool_id,
                     "error": err,
-                }),
+                })),
             },
         )
     }

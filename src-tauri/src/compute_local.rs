@@ -33,10 +33,10 @@ use insar_agent::compute_target::{
 use insar_agent::data_uri::DataURI;
 use insar_agent::geo_compute::{
     append_lineage_entry, enforce_truncation_receipt_parity, filter_extra_env, inspect_zip_safety,
-    sha256_file, summarize_numeric_samples, validate_geo_compute_input, write_run_manifest,
-    GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs, GeoComputeOutput,
-    GeoComputeScriptInfo, GeoComputeStatus, LineageEntry, LineageInput, LineageOutput,
-    DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES,
+    sha256_file_cancellable, summarize_numeric_samples, validate_geo_compute_input,
+    write_run_manifest, GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs,
+    GeoComputeOutput, GeoComputeScriptInfo, GeoComputeStatus, LineageEntry, LineageInput,
+    LineageOutput, DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES,
 };
 use insar_agent::local_files::{
     classify_workspace_path, write_atomic_in_place, WorkspacePathPolicy, WorkspaceZone,
@@ -48,15 +48,21 @@ use serde_json::{json, Value};
 const MAX_LOG_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_INSPECTED_ARTIFACTS: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const RASTER_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Static isolated Python bootstrapper executed via `python -I -s -c`.
-/// Installs an audit hook to block outbound network access before running the
-/// target script via `runpy.run_path`.
+/// Installs an audit hook that denies outbound network access, subprocess
+/// spawning, and filesystem mutations outside canonical `EOSTAGE_WORKSPACE_SCRATCH`.
 const PYTHON_ISOLATED_BOOTSTRAP: &str = r#"import json, os, runpy, sys
 
 script_path = sys.argv[1]
 network_policy = sys.argv[2]
 script_args = json.loads(sys.argv[3])
+_scratch_root = os.path.realpath(os.environ.get("EOSTAGE_WORKSPACE_SCRATCH") or os.getcwd())
+_scratch_norm = os.path.normcase(_scratch_root)
 
 def _is_loopback(addr):
     try:
@@ -66,7 +72,58 @@ def _is_loopback(addr):
     except Exception:
         return False
 
+def _in_scratch(raw_path):
+    if raw_path is None:
+        return True
+    if isinstance(raw_path, int):
+        return True
+    try:
+        p = os.fsdecode(raw_path)
+    except Exception:
+        return False
+    if not p:
+        return False
+    if not os.path.isabs(p):
+        p = os.path.join(os.getcwd(), p)
+    resolved = os.path.normcase(os.path.realpath(p))
+    return resolved == _scratch_norm or resolved.startswith(_scratch_norm + os.sep)
+
+def _is_write_mode(mode, flags):
+    if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+        return True
+    if isinstance(flags, int):
+        write_mask = (
+            getattr(os, "O_WRONLY", 1)
+            | getattr(os, "O_RDWR", 2)
+            | getattr(os, "O_CREAT", 0)
+            | getattr(os, "O_TRUNC", 0)
+            | getattr(os, "O_APPEND", 0)
+        )
+        if flags & write_mask:
+            return True
+    return False
+
+_BLOCKED_SPAWN_EVENTS = (
+    "subprocess.Popen",
+    "os.system",
+    "os.posix_spawn",
+    "os.exec",
+    "os.spawn",
+    "os.fork",
+)
+_SINGLE_PATH_MUTATION_EVENTS = (
+    "os.remove",
+    "os.unlink",
+    "os.rmdir",
+    "os.mkdir",
+    "os.truncate",
+    "os.chmod",
+    "os.chown",
+)
+
 def _audit_hook(event, args):
+    if event in _BLOCKED_SPAWN_EVENTS:
+        raise PermissionError("EOSTAGE_SUBPROCESS_DENIED")
     if network_policy == "deny":
         if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.getaddrinfo", "urllib.Request", "http.client.connect"):
             raise PermissionError("EOSTAGE_NETWORK_DENIED")
@@ -77,6 +134,18 @@ def _audit_hook(event, args):
         elif event == "socket.bind":
             if len(args) >= 2 and not _is_loopback(args[1]):
                 raise PermissionError("EOSTAGE_NETWORK_DENIED")
+    if event == "open" and len(args) >= 1:
+        path = args[0]
+        mode = args[1] if len(args) >= 2 else "r"
+        flags = args[2] if len(args) >= 3 else 0
+        if _is_write_mode(mode, flags) and not _in_scratch(path):
+            raise PermissionError("EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED")
+    elif event in _SINGLE_PATH_MUTATION_EVENTS and len(args) >= 1:
+        if not _in_scratch(args[0]):
+            raise PermissionError("EOSTAGE_FS_MUTATION_DENIED")
+    elif event in ("os.rename", "os.replace", "os.link", "os.symlink") and len(args) >= 2:
+        if not _in_scratch(args[0]) or not _in_scratch(args[1]):
+            raise PermissionError("EOSTAGE_FS_MUTATION_DENIED")
 
 sys.addaudithook(_audit_hook)
 sys.argv = [script_path] + list(script_args)
@@ -85,23 +154,24 @@ runpy.run_path(script_path, run_name="__main__")
 
 /// Static read-only raster health inspection micro-script executed via
 /// `python -I -s -c` after a successful compute run when `auto_inspect = true`.
+/// Uses decimated reads (`<= 512x512`) so multi-GB rasters stay bounded in RAM.
 const PYTHON_RASTER_INSPECT: &str = r#"import json, sys
 
 path = sys.argv[1]
 try:
     import numpy as np
     import rasterio
+    from rasterio.enums import Resampling
 except Exception as exc:
     print(json.dumps({"ok": False, "reason": str(exc)}))
     sys.exit(0)
 
 with rasterio.open(path) as ds:
-    arr = ds.read(1).astype("float64")
+    out_h = max(1, min(int(ds.height), 512))
+    out_w = max(1, min(int(ds.width), 512))
+    arr = ds.read(1, out_shape=(out_h, out_w), resampling=Resampling.nearest).astype("float64")
     nodata = ds.nodata
     flat = arr.reshape(-1)
-    if flat.size > 262144:
-        step = max(1, flat.size // 262144)
-        flat = flat[::step]
     samples = [None if (v != v) else (float("inf") if v == float("inf") else (float("-inf") if v == float("-inf") else float(v))) for v in flat.tolist()]
     print(json.dumps({
         "ok": True,
@@ -133,39 +203,8 @@ pub fn discover_python_environments(
     let mut envs = Vec::new();
     let mut seen_bins = std::collections::HashSet::new();
 
-    // 1. Workspace-local .venv
-    if let Some(ws_root) = workspace_root {
-        #[cfg(windows)]
-        let candidates = [
-            ws_root.join(".venv").join("Scripts").join("python.exe"),
-            ws_root.join("venv").join("Scripts").join("python.exe"),
-        ];
-        #[cfg(not(windows))]
-        let candidates = [
-            ws_root.join(".venv").join("bin").join("python3"),
-            ws_root.join(".venv").join("bin").join("python"),
-            ws_root.join("venv").join("bin").join("python3"),
-        ];
-        for cand in candidates {
-            if let Ok(canon) = fs::canonicalize(&cand) {
-                if crate::log_dehydrator::is_safe_executable_file(&canon)
-                    && seen_bins.insert(canon.clone())
-                {
-                    let prefix = cand.parent().and_then(Path::parent).map(Path::to_path_buf);
-                    envs.push(DetectedPythonEnv {
-                        kind: "venv".to_owned(),
-                        name: ".venv".to_owned(),
-                        python_bin: cand,
-                        env_prefix: prefix,
-                        python_version: String::new(),
-                        key_packages: BTreeMap::new(),
-                    });
-                }
-            }
-        }
-    }
-
-    // 2. Reuse external_gis_bridge Conda / Mamba / Miniforge / Pixi discovery
+    // 1. Trusted host toolchains FIRST (Conda / Mamba / Miniforge / Pixi).
+    // Never default to an untrusted workspace-local .venv ahead of host envs.
     let report = crate::external_gis_bridge::inspect_external_gis_toolchains(
         app_data_dir,
         app_data_dir,
@@ -254,6 +293,41 @@ pub fn discover_python_environments(
         }
     }
 
+    // 4. Optional workspace-local .venv is admitted only as lowest priority
+    // and only when its canonical binary resolves outside the workspace root.
+    if let Some(ws_root) = workspace_root {
+        let ws_canon = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+        #[cfg(windows)]
+        let candidates = [
+            ws_root.join(".venv").join("Scripts").join("python.exe"),
+            ws_root.join("venv").join("Scripts").join("python.exe"),
+        ];
+        #[cfg(not(windows))]
+        let candidates = [
+            ws_root.join(".venv").join("bin").join("python3"),
+            ws_root.join(".venv").join("bin").join("python"),
+            ws_root.join("venv").join("bin").join("python3"),
+        ];
+        for cand in candidates {
+            if let Ok(canon) = fs::canonicalize(&cand) {
+                if !canon.starts_with(&ws_canon)
+                    && crate::log_dehydrator::is_safe_executable_file(&canon)
+                    && seen_bins.insert(canon)
+                {
+                    let prefix = cand.parent().and_then(Path::parent).map(Path::to_path_buf);
+                    envs.push(DetectedPythonEnv {
+                        kind: "venv".to_owned(),
+                        name: ".venv".to_owned(),
+                        python_bin: cand,
+                        env_prefix: prefix,
+                        python_version: String::new(),
+                        key_packages: BTreeMap::new(),
+                    });
+                }
+            }
+        }
+    }
+
     envs
 }
 
@@ -287,7 +361,7 @@ fn apply_compute_sanitized_env(
 ) {
     cmd.env_clear();
     #[cfg(unix)]
-    const SAFE_KEYS: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM"];
+    const SAFE_KEYS: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM"];
     #[cfg(windows)]
     const SAFE_KEYS: &[&str] = &[
         "PATH",
@@ -297,9 +371,6 @@ fn apply_compute_sanitized_env(
         "PROGRAMFILES",
         "PROGRAMFILES(X86)",
         "COMMONPROGRAMFILES",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "USERPROFILE",
         "OS",
         "PROCESSOR_ARCHITECTURE",
         "PATHEXT",
@@ -314,8 +385,19 @@ fn apply_compute_sanitized_env(
             cmd.env("CONDA_PREFIX", prefix);
         }
     }
-    // Always disable outbound network in PROJ and clear proxy resolution.
+    // Redirect home/cache directories into scratch so scripts never read real user profiles.
+    cmd.env("HOME", scratch_dir);
+    cmd.env("USERPROFILE", scratch_dir);
+    cmd.env("APPDATA", scratch_dir);
+    cmd.env("LOCALAPPDATA", scratch_dir);
+    cmd.env("XDG_CACHE_HOME", scratch_dir);
+    cmd.env("MPLCONFIGDIR", scratch_dir);
+
+    // Disable outbound networking in PROJ and GDAL native curl/VSI drivers.
     cmd.env("PROJ_NETWORK", "OFF");
+    cmd.env("CPL_VSIL_CURL_ALLOWED_EXTENSIONS", "NONE");
+    cmd.env("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR");
+    cmd.env("GDAL_HTTP_TIMEOUT", "1");
     cmd.env("NO_PROXY", "*");
     cmd.env("no_proxy", "*");
     cmd.env("TMPDIR", scratch_dir);
@@ -402,6 +484,18 @@ fn terminate_child_with_grace(child: &mut Child, grace: Duration) {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let pid_str = child.id().to_string();
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid_str])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = grace;
         let _ = child.kill();
         let _ = child.wait();
@@ -506,6 +600,7 @@ fn run_raster_health_check(
     env_info: &DetectedPythonEnv,
     raster_path: &Path,
     scratch_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
 ) -> Option<GeoComputeHealthCheck> {
     let mut cmd = Command::new(&env_info.python_bin);
     cmd.args(["-I", "-s", "-c", PYTHON_RASTER_INSPECT])
@@ -522,11 +617,37 @@ fn run_raster_health_check(
         "{}",
         &empty_env,
     );
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|out| spawn_pipe_reader(out, 4 * 1024 * 1024));
+    let started = Instant::now();
+    let status = loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            break st;
+        }
+        if cancel_flag.load(Ordering::Acquire) || started.elapsed() >= RASTER_INSPECT_TIMEOUT {
+            terminate_child_with_grace(&mut child, Duration::from_millis(200));
+            return None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    if !status.success() {
         return None;
     }
-    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let (stdout_text, _) = stdout_handle.and_then(|h| h.join().ok())?;
+    let parsed: Value = serde_json::from_str(&stdout_text).ok()?;
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
@@ -696,6 +817,11 @@ impl LocalHostTarget {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let started = Instant::now();
         let mut child = cmd
@@ -861,8 +987,8 @@ pub fn execute_geo_compute_request(
         write_atomic_in_place(&script_abs, content.as_bytes(), workspace_policy)
             .map_err(|e| format!("GEO_COMPUTE_WRITE_DENIED: {e}"))?;
     }
-    let script_sha256 =
-        sha256_file(&script_abs).map_err(|e| format!("GEO_COMPUTE_SCRIPT_MISSING: {e}"))?;
+    let script_sha256 = sha256_file_cancellable(&script_abs, Some(cancel_flag))
+        .map_err(|e| format!("GEO_COMPUTE_SCRIPT_MISSING: {e}"))?;
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -955,11 +1081,11 @@ pub fn execute_geo_compute_request(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let sha256 = sha256_file(path).unwrap_or_default();
+        let sha256 = sha256_file_cancellable(path, Some(cancel_flag)).unwrap_or_default();
         let health_check =
             if input.auto_inspect && status == GeoComputeStatus::Succeeded && kind == "geotiff" {
                 inspect_env.and_then(|env| {
-                    run_raster_health_check(env, path, &workspace_policy.scratch_dir)
+                    run_raster_health_check(env, path, &workspace_policy.scratch_dir, cancel_flag)
                 })
             } else {
                 None
@@ -1249,6 +1375,76 @@ with open(out, "w", encoding="utf-8") as fh:
         let _ = trigger.join();
         assert!(res.cancelled);
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_hook_blocks_write_outside_scratch_and_subprocess_spawn() {
+        let (root, app_data, policy) = temp_workspace("audit-hook");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mount_path = policy.read_only_mounts[0].clone();
+        let mount_target = mount_path.join("immutable.txt");
+        let mounts = vec![MountBinding {
+            alias: "raw".to_owned(),
+            uri: DataURI::File {
+                path: mount_path.clone(),
+            },
+            read_only: true,
+        }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = r#"import json, os, subprocess
+mounts = json.loads(os.environ["EOSTAGE_MOUNTS_JSON"])
+ro_file = os.path.join(mounts["raw"], "immutable.txt")
+write_blocked = False
+try:
+    with open(ro_file, "w", encoding="utf-8") as fh:
+        fh.write("tampered")
+except PermissionError as exc:
+    write_blocked = "EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED" in str(exc)
+
+spawn_blocked = False
+try:
+    subprocess.Popen(["true"])
+except PermissionError as exc:
+    spawn_blocked = "EOSTAGE_SUBPROCESS_DENIED" in str(exc)
+
+print(json.dumps({
+    "write_blocked": write_blocked,
+    "spawn_blocked": spawn_blocked,
+    "cpl_vsi_none": os.environ.get("CPL_VSIL_CURL_ALLOWED_EXTENSIONS") == "NONE",
+    "home_isolated": os.environ.get("HOME") == os.environ.get("EOSTAGE_WORKSPACE_SCRATCH"),
+}))
+"#;
+        let out = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &mounts,
+            &GeoComputeInput {
+                workspace_id: "ws-audit".into(),
+                script_rel_path: "scripts/probe_isolation.py".into(),
+                script_content: Some(script.into()),
+                env_name: None,
+                args: vec![],
+                input_mounts: vec!["raw".into()],
+                timeout_sec: 30,
+                auto_inspect: false,
+            },
+            Some("sess-audit"),
+            &cancel,
+        )
+        .expect("probe runs");
+        assert_eq!(out.status, GeoComputeStatus::Succeeded);
+        let parsed: Value = serde_json::from_str(out.logs.stdout.trim()).unwrap();
+        assert_eq!(parsed["write_blocked"], json!(true));
+        assert_eq!(parsed["spawn_blocked"], json!(true));
+        assert_eq!(parsed["cpl_vsi_none"], json!(true));
+        assert_eq!(parsed["home_isolated"], json!(true));
+        assert!(!mount_target.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

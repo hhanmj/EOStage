@@ -644,8 +644,59 @@ fn has_non_root_symlink(path: &Path) -> bool {
     false
 }
 
+fn strip_verbatim_drive_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+fn is_unc_or_device_path(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\") {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !is_drive {
+            return true;
+        }
+        return false;
+    }
+    raw.starts_with(r"\\")
+}
+
+fn normalized_path_segments(path: &Path) -> Vec<String> {
+    let raw = strip_verbatim_drive_prefix(&path.to_string_lossy());
+    raw.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn path_starts_with_normalized(candidate: &Path, prefix: &Path) -> bool {
+    let cand_segs = normalized_path_segments(candidate);
+    let pref_segs = normalized_path_segments(prefix);
+    if pref_segs.len() > cand_segs.len() {
+        return false;
+    }
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    cand_segs.iter().zip(pref_segs.iter()).all(|(c, p)| {
+        if case_insensitive {
+            c.eq_ignore_ascii_case(p)
+        } else {
+            c == p
+        }
+    })
+}
+
 /// Classifies `path` into `ReadOnlyMount`, `WritableScripts`, `WritableScratch`,
-/// or `Forbidden`, protecting against traversal and symlink escapes.
+/// or `Forbidden`, protecting against traversal, UNC/device paths, symlink
+/// escapes, and case-variation mismatches.
 pub fn classify_workspace_path(
     path: &Path,
     policy: &WorkspacePathPolicy,
@@ -656,6 +707,19 @@ pub fn classify_workspace_path(
             "path",
             "must not be empty or contain control characters",
             "provide a valid absolute path",
+        ));
+    }
+    if is_unc_or_device_path(&raw) {
+        return Err(LocalFileError::PathDenied(format!(
+            "UNC and device paths are not permitted: {raw}"
+        )));
+    }
+    #[cfg(not(windows))]
+    if raw.contains('\\') || raw.starts_with("//") {
+        return Err(denied(
+            "path",
+            "contains invalid separator or leading double slash",
+            "use standard forward-slash Unix paths",
         ));
     }
     if !path.is_absolute() {
@@ -677,14 +741,6 @@ pub fn classify_workspace_path(
             "normalize the path before accessing the workspace",
         ));
     }
-    #[cfg(not(windows))]
-    if raw.contains('\\') || raw.starts_with("//") {
-        return Err(denied(
-            "path",
-            "contains invalid separator or leading double slash",
-            "use standard forward-slash Unix paths",
-        ));
-    }
 
     let lineage_canon = canonicalize_existing_prefix(&policy.lineage_log)
         .unwrap_or_else(|_| policy.lineage_log.clone());
@@ -698,16 +754,22 @@ pub fn classify_workspace_path(
     }
 
     let resolved = canonicalize_existing_prefix(path)?;
+    if is_unc_or_device_path(&resolved.to_string_lossy()) {
+        return Err(LocalFileError::PathDenied(format!(
+            "path resolves to a UNC or device location: {}",
+            resolved.display()
+        )));
+    }
     if workspace_forbidden_reason(&resolved, &lineage_canon).is_some() {
         return Ok(WorkspaceZone::Forbidden);
     }
 
     // Check symlink escape: a path lexically inside Zone W that resolves
     // through a non-root symlink to anywhere outside the same zone is denied.
-    let lexical_in_scripts = path.starts_with(&policy.scripts_dir);
-    let lexical_in_scratch = path.starts_with(&policy.scratch_dir);
-    let resolved_in_scripts = resolved.starts_with(&scripts_canon);
-    let resolved_in_scratch = resolved.starts_with(&scratch_canon);
+    let lexical_in_scripts = path_starts_with_normalized(path, &policy.scripts_dir);
+    let lexical_in_scratch = path_starts_with_normalized(path, &policy.scratch_dir);
+    let resolved_in_scripts = path_starts_with_normalized(&resolved, &scripts_canon);
+    let resolved_in_scratch = path_starts_with_normalized(&resolved, &scratch_canon);
     if has_non_root_symlink(path)
         && ((lexical_in_scripts && !resolved_in_scripts)
             || (lexical_in_scratch && !resolved_in_scratch))
@@ -727,12 +789,12 @@ pub fn classify_workspace_path(
     }
     for mount in &policy.read_only_mounts {
         let mount_canon = canonicalize_existing_prefix(mount).unwrap_or_else(|_| mount.clone());
-        if resolved.starts_with(&mount_canon) {
+        if path_starts_with_normalized(&resolved, &mount_canon) {
             return Ok(WorkspaceZone::ReadOnlyMount);
         }
     }
-    // Unmounted external directories are treated as read-only (never writable).
-    Ok(WorkspaceZone::ReadOnlyMount)
+    // Fail closed: paths outside Zone W and registered read-only mounts are forbidden.
+    Ok(WorkspaceZone::Forbidden)
 }
 
 /// Atomically writes or overwrites `target` in place within Zone W (`scripts/`
@@ -5207,7 +5269,7 @@ mod tests {
         );
         write_atomic_in_place(&scratch_out, b"{}", &policy).unwrap();
 
-        // Zone R (mounted + unmounted external) permanently denies writes.
+        // Zone R (registered mount) permanently denies writes; unmounted external dirs fail closed as Forbidden.
         let mounted_file = mount.join("scene.tif");
         let ext_file = external.join("notes.txt");
         assert_eq!(
@@ -5216,12 +5278,34 @@ mod tests {
         );
         assert_eq!(
             classify_workspace_path(&ext_file, &policy).unwrap(),
-            WorkspaceZone::ReadOnlyMount
+            WorkspaceZone::Forbidden
         );
         assert!(write_atomic_in_place(&mounted_file, b"nope", &policy).is_err());
         assert!(!mounted_file.exists());
         assert!(write_atomic_in_place(&ext_file, b"nope", &policy).is_err());
         assert!(!ext_file.exists());
+
+        // UNC / Win32 device helpers and case-insensitive Zone W matching.
+        assert!(is_unc_or_device_path(r"\\server\share\file.tif"));
+        assert!(is_unc_or_device_path(r"\\.\PHYSICALDRIVE0"));
+        assert!(is_unc_or_device_path(r"\\?\UNC\server\share\file.tif"));
+        assert!(!is_unc_or_device_path(r"\\?\C:\workspace\scripts\a.py"));
+        assert_eq!(
+            strip_verbatim_drive_prefix(r"\\?\C:\workspace\scripts\a.py"),
+            r"C:\workspace\scripts\a.py"
+        );
+        assert!(path_starts_with_normalized(
+            Path::new(r"\\?\C:\WS\SCRIPTS\run.py"),
+            Path::new(r"C:\ws\scripts")
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            let upper_script = ws.join("SCRIPTS/case_check.py");
+            assert_eq!(
+                classify_workspace_path(&upper_script, &policy).unwrap(),
+                WorkspaceZone::WritableScripts
+            );
+        }
 
         // Zone F permanently denies system dirs, credential stores, .git, and lineage.jsonl.
         let lineage = ws.join(".eostage/lineage.jsonl");
