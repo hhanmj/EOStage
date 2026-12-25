@@ -984,47 +984,159 @@ pub fn seal_run_dir_from_trace(
     Ok(trace_sha)
 }
 
+/// Default startup recovery window (30 minutes).
+/// Historical runs older than this window are not scanned or re-sealed on boot.
+pub const STARTUP_RECOVERY_WINDOW_SECS: i64 = 30 * 60;
+
+fn parse_rfc3339_epoch_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil algorithm.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn is_within_recovery_window(started_at: &str, now_at: &str, window_secs: i64) -> bool {
+    let (Some(started), Some(now)) = (
+        parse_rfc3339_epoch_secs(started_at),
+        parse_rfc3339_epoch_secs(now_at),
+    ) else {
+        // Fail safe: unparseable timestamps are recovered rather than left stuck.
+        return true;
+    };
+    now.saturating_sub(started) <= window_secs
+}
+
+/// Ordered startup recovery limited to a bounded recency window (default 30 min):
+/// 1. Identify only recent `running`/`pending` runs within `window_secs`.
+/// 2. Seal dangling open tool/thinking/compute events on disk as `interrupted`
+///    and refresh `journal.md` / `run.json`.
+/// 3. Only after disk event cleanup, transition the active run status flags in
+///    SQLite to `interrupted`.
+pub fn mark_interrupted_ordered(
+    root: &Path,
+    store: &mut TaskStore,
+    at: &str,
+    window_secs: i64,
+) -> Result<Vec<String>, RunError> {
+    let now_ms_val = current_epoch_ms();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut candidates = Vec::new();
+    let mut consider_run = |store: &TaskStore, run_id: &str| {
+        if !seen_ids.insert(run_id.to_owned()) {
+            return;
+        }
+        if let Ok(Some(row)) = store.agent_run(run_id) {
+            if matches!(row.status.as_str(), "running" | "pending")
+                && is_within_recovery_window(&row.started_at, at, window_secs)
+            {
+                candidates.push(row);
+            }
+        }
+    };
+    if let Ok(entries) = fs::read_dir(root.join("agent/sessions")) {
+        for entry in entries.flatten() {
+            let sid = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(run_ids) = store.agent_session_run_ids(&sid) {
+                for run_id in run_ids {
+                    consider_run(store, &run_id);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(root.join("agent/runs")) {
+        for entry in entries.flatten() {
+            let rid = entry.file_name().to_string_lossy().into_owned();
+            consider_run(store, &rid);
+        }
+    }
+
+    // Step 1 & 2: seal open session events & run artifacts FIRST.
+    let mut trace_updates: Vec<(String, String, insar_store::AgentRunFlags)> = Vec::new();
+    for row in &candidates {
+        let dir = root.join("agent/runs").join(&row.run_id);
+        let session_dir = root.join("agent/sessions").join(&row.session_id);
+        let _ = seal_open_session_events_on_disk(
+            &session_dir,
+            &row.run_id,
+            "interrupted",
+            "应用重启导致运行中断",
+            now_ms_val,
+        );
+        if let Ok(events) = read_trace(&dir) {
+            let _ = fs::write(dir.join("journal.md"), journal(&events));
+            if let Some(last) = events.last() {
+                trace_updates.push((row.run_id.clone(), last.sha256.clone(), run_flags(&events)));
+            }
+            let mut snapshot = row.clone();
+            snapshot.status = "interrupted".to_owned();
+            snapshot.ended_at = Some(at.to_owned());
+            let record = enrich_run_record_value(serde_json::to_value(&snapshot)?, &events);
+            let _ = fs::write(
+                dir.join("run.json"),
+                serde_json::to_vec_pretty(&safe_value(&record)?)?,
+            );
+        }
+    }
+
+    // Step 3: ONLY AFTER sealing dangling events, reset active run flags in SQLite.
+    let empty_hash = "0".repeat(64);
+    let mut interrupted = Vec::with_capacity(candidates.len());
+    for row in &candidates {
+        let rev = row.store_revision_start;
+        let trace_hash = trace_updates
+            .iter()
+            .find(|(id, _, _)| id == &row.run_id)
+            .map(|(_, hash, _)| hash.as_str())
+            .unwrap_or(&empty_hash);
+        let flags = trace_updates
+            .iter()
+            .find(|(id, _, _)| id == &row.run_id)
+            .map(|(_, _, f)| *f)
+            .unwrap_or_default();
+        store.finish_agent_run(&row.run_id, "interrupted", at, rev, trace_hash, flags)?;
+        interrupted.push(row.run_id.clone());
+    }
+    Ok(interrupted)
+}
+
 pub fn mark_interrupted(
     root: &Path,
     store: &mut TaskStore,
     at: &str,
 ) -> Result<Vec<String>, RunError> {
-    let ids = store.interrupt_agent_runs(at)?;
-    let now_ms_val = current_epoch_ms();
-    for id in &ids {
-        let dir = root.join("agent/runs").join(id);
-        if let Ok(events) = read_trace(&dir) {
-            fs::write(dir.join("journal.md"), journal(&events))?;
-            if let Some(last) = events.last() {
-                store.set_interrupted_trace_hash(id, &last.sha256, run_flags(&events))?;
-            }
-            if let Some(row) = store.agent_run(id)? {
-                let record = enrich_run_record_value(serde_json::to_value(&row)?, &events);
-                fs::write(
-                    dir.join("run.json"),
-                    serde_json::to_vec_pretty(&safe_value(&record)?)?,
-                )?;
-                let session_dir = root.join("agent/sessions").join(&row.session_id);
-                let _ = seal_open_session_events_on_disk(
-                    &session_dir,
-                    id,
-                    "interrupted",
-                    "应用重启导致运行中断",
-                    now_ms_val,
-                );
-            }
-        } else if let Some(row) = store.agent_run(id)? {
-            let session_dir = root.join("agent/sessions").join(&row.session_id);
-            let _ = seal_open_session_events_on_disk(
-                &session_dir,
-                id,
-                "interrupted",
-                "应用重启导致运行中断",
-                now_ms_val,
-            );
-        }
-    }
-    Ok(ids)
+    mark_interrupted_ordered(root, store, at, STARTUP_RECOVERY_WINDOW_SECS)
 }
 
 #[cfg(test)]
@@ -1358,6 +1470,104 @@ mod tests {
             remaining.is_empty(),
             "startup recovery must leave zero dangling thinking/tool_round events"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ordered_startup_recovery_skips_runs_older_than_30_minutes() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-agent-recovery-window-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let session_dir = root.join("agent/sessions/sess-win");
+        fs::create_dir_all(&session_dir).expect("session dir");
+        fs::create_dir_all(root.join("agent/runs/run-old")).expect("old run dir");
+        fs::create_dir_all(root.join("agent/runs/run-recent")).expect("recent run dir");
+
+        let now = SystemTime::now();
+        let old_time = now - std::time::Duration::from_secs(45 * 60);
+        let recent_time = now - std::time::Duration::from_secs(5 * 60);
+
+        let mut store = TaskStore::open(root.join("store.sqlite")).expect("sqlite store");
+        for (id, started) in [
+            ("run-old", rfc3339_ms(old_time)),
+            ("run-recent", rfc3339_ms(recent_time)),
+        ] {
+            store
+                .start_agent_run(&AgentRunRow {
+                    run_id: id.into(),
+                    session_id: "sess-win".into(),
+                    origin: "in_app".into(),
+                    client_label: None,
+                    started_at: started,
+                    ended_at: None,
+                    status: "running".into(),
+                    model_route: Some("test-model".into()),
+                    catalog_version: 1,
+                    catalog_sha256: "a".repeat(64),
+                    app_version: "test".into(),
+                    source_commit: "fixture".into(),
+                    store_revision_start: 0,
+                    store_revision_end: None,
+                    record_dir: format!("agent/runs/{id}"),
+                    trace_sha256: None,
+                    reproduces_run_id: None,
+                    reasoning_off_refused: false,
+                    truncated: false,
+                    usage_prompt: None,
+                    usage_completion: None,
+                })
+                .expect("insert run");
+        }
+        let events_path = session_dir.join("events.jsonl");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n",
+                json!({
+                    "seq": 1,
+                    "kind": "tool_round",
+                    "payload": {
+                        "run_id": "run-recent",
+                        "call_id": "call-recent",
+                        "tool_id": "geo_compute",
+                        "status": "running"
+                    }
+                })
+            ),
+        )
+        .expect("write events");
+
+        let recovered = mark_interrupted_ordered(
+            &root,
+            &mut store,
+            &rfc3339_ms(now),
+            STARTUP_RECOVERY_WINDOW_SECS,
+        )
+        .expect("ordered recovery");
+        assert_eq!(recovered, vec!["run-recent".to_owned()]);
+        assert_eq!(
+            store.agent_run("run-recent").unwrap().unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            store.agent_run("run-old").unwrap().unwrap().status,
+            "running",
+            "runs older than 30 minutes must not be swept by startup recovery"
+        );
+        let (_, remaining) = collect_dangling_stream_closures(
+            &events_path,
+            "run-recent",
+            "interrupted",
+            "工具执行已中断",
+            5_000,
+        )
+        .expect("re-scan");
+        assert!(remaining.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

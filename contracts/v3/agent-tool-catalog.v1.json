@@ -2243,6 +2243,37 @@
      }
     ]
    }
+  },
+  {
+   "tool_id": "geo_compute",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [
+    "Runs Python scripts strictly inside workspace scripts/ or scratch/ with network access disabled by default and sanitized environment variables.",
+    "Always requires user approval under ConfirmChanges mode or when a turn is web-tainted."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "writing or deleting files inside read-only mounts or forbidden system/credential directories",
+      "redirect_to": "unsupported",
+      "reason": "geo_compute enforces dual-zone filesystem isolation"
+     },
+     {
+      "scenario": "passing remote URLs or GDAL /vsi* paths directly as script arguments",
+      "redirect_to": "create_task",
+      "reason": "geo_compute runs offline against mounted local data only"
+     }
+    ]
+   }
   }
  ],
  "remote_mcp_default_boundaries": {

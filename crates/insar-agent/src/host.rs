@@ -672,6 +672,9 @@ pub fn host_filled(tool_id: &str) -> &'static [&'static str] {
 /// may name: the fields of each tool's input type above, without
 /// `host_filled` ones. `None` for any other tool.
 pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
+    if tool_id == "geo_compute" {
+        return Some(crate::geo_compute::geo_compute_tool_schema());
+    }
     if matches!(
         tool_id,
         "export_local_table" | "write_local_document" | "export_spatial_vector"
