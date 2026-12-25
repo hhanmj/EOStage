@@ -214,3 +214,57 @@ test("AgentContextHud and AgentModelPicker render English with 0 CJK and Japanes
     cleanup();
   }
 });
+
+test("NISAR subset confirm card renders in English with 0 CJK and Japanese without Simplified Chinese leaks", () => {
+  const nisarConfirmItem: StreamConfirmCardItem = {
+    kind: "confirm_card",
+    seq: 2,
+    run_id: "run-nisar-locale",
+    plan_id: "plan-nisar-locale",
+    plan_hash: "hash-nisar-locale",
+    snapshot: {
+      source: "asf.nasa.earthdata",
+      source_display_name_zh: "NISAR L-band RSLC",
+      range: {
+        aoi_name: "Test AOI",
+        area_km2: 200,
+        time_range: { start: "2026-07-01", end: "2026-07-31" },
+        product: "RSLC",
+      },
+      estimated_bytes: 620_000_000,
+      estimated_subset_bytes: 620_000_000,
+      full_scene_bytes: 120_000_000_000,
+      nisar_subset: true,
+      nisar_subset_available: true,
+      subset_mode: "aoi_subset",
+      selected_frequencies: ["A", "B"],
+      selected_polarizations: ["HH", "HV"],
+      output_dir: "D:\\downloads",
+    },
+  };
+  for (const locale of ["en", "ja"] as const) {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    const view = render(
+      <I18nProvider>
+        <AgentConfirmCard item={nisarConfirmItem} />
+      </I18nProvider>,
+    );
+    const text = document.body.textContent || "";
+    if (locale === "en") {
+      assert.equal(/[\u4e00-\u9fff]/.test(text), false, `English NISAR confirm card leaked CJK: ${text}`);
+      assert.ok(text.includes("Band A+B"));
+      assert.ok(text.includes("Pol HH+HV"));
+      assert.ok(text.includes("Subset by AOI (HDF5 HTTP Range)"));
+    } else {
+      assert.ok(text.includes("バンド A+B"));
+      assert.ok(text.includes("偏波 HH+HV"));
+      assert.equal(
+        /整景约|NISAR 裁剪|按 AOI 范围裁剪|频段 |极化 |支持按 AOI 自动子集提取|已切换为完整原始/.test(text),
+        false,
+        `Japanese NISAR confirm card leaked Simplified Chinese: ${text}`,
+      );
+    }
+    view.unmount();
+    cleanup();
+  }
+});

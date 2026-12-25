@@ -13,7 +13,7 @@ import type { SceneRow, Bbox } from "../../lib/bridge";
 import {
   type AuxiliaryExtentMode,
   type CompanionState,
-  isSentinel1Resource,
+  areScenesEligibleForSentinel1Orbit,
   isSarCompanionResource,
   calculateOrbitMatch,
   resolveAuxiliaryExtent,
@@ -30,6 +30,7 @@ export interface CompanionDownloadPopoverProps {
   onClose: () => void;
   activeResourceId: string;
   selectedScenes: SceneRow[];
+  batchScenes?: SceneRow[];
   workingAoiBbox?: Bbox | number[] | null;
   companionState: CompanionState;
   onCompanionStateChange: (nextState: CompanionState) => void;
@@ -44,6 +45,7 @@ export function CompanionDownloadPopover({
   onClose,
   activeResourceId,
   selectedScenes,
+  batchScenes = [],
   workingAoiBbox,
   companionState,
   onCompanionStateChange,
@@ -81,7 +83,8 @@ export function CompanionDownloadPopover({
 
   if (!isOpen) return null;
 
-  const isSentinel1 = isSentinel1Resource(activeResourceId);
+  const orbitReferenceScenes = selectedScenes.length > 0 ? selectedScenes : batchScenes;
+  const isSentinel1 = areScenesEligibleForSentinel1Orbit(orbitReferenceScenes, activeResourceId);
   const isSar = isSarCompanionResource(activeResourceId);
   const orbitMatch = calculateOrbitMatch(selectedScenes, activeResourceId);
   const effectiveExtent = resolveAuxiliaryExtent(

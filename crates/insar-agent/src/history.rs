@@ -69,6 +69,22 @@ fn sanitize_constraint_field(raw: &str, max_chars: usize) -> String {
     resanitized.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn sanitize_constraint_ident(raw: &str, max_chars: usize) -> String {
+    let scrubbed = sanitize_constraint_field(raw, max_chars);
+    let mut out = String::with_capacity(scrubbed.len());
+    for (idx, segment) in scrubbed.split('-').enumerate() {
+        if idx > 0 {
+            out.push('-');
+        }
+        if segment.contains('/') || segment.contains('\\') {
+            out.push_str(crate::outbound::TEXT_MARKER);
+        } else {
+            out.push_str(segment);
+        }
+    }
+    clip(&out, max_chars)
+}
+
 /// Deterministically formats active pinned session constraints for appending
 /// to the system prompt tail. Returns `None` when no non-empty constraints are
 /// active. Values are flattened to single lines, bounded, and scrubbed through
@@ -82,13 +98,13 @@ pub fn format_pinned_constraints_block(constraints: &[PinnedConstraint]) -> Opti
             continue;
         }
         let scrubbed_scope =
-            sanitize_constraint_field(&constraint.scope, MAX_PINNED_CONSTRAINT_SCOPE_CHARS);
+            sanitize_constraint_ident(&constraint.scope, MAX_PINNED_CONSTRAINT_SCOPE_CHARS);
         let safe_scope = if scrubbed_scope.is_empty() {
             "session"
         } else {
             scrubbed_scope.as_str()
         };
-        let safe_id = sanitize_constraint_field(&constraint.id, MAX_PINNED_CONSTRAINT_ID_CHARS);
+        let safe_id = sanitize_constraint_ident(&constraint.id, MAX_PINNED_CONSTRAINT_ID_CHARS);
         if safe_id.is_empty() {
             lines.push(format!("- [{safe_scope}] {scrubbed_text}"));
         } else {

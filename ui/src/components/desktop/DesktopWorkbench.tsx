@@ -46,6 +46,7 @@ import {
 } from "@/lib/waybackClient";
 
 import { DesktopActivityRail, SHELL_FONT_SIZES, MIN_SHELL_FONT_SIZE, MAX_SHELL_FONT_SIZE, DEFAULT_SHELL_FONT_SIZE } from "./DesktopActivityRail";
+import { notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
 import {
   SEARCH_FILTER_SCHEMA_CATALOG,
   initialSearchFilterDraft,
@@ -179,10 +180,15 @@ import {
 } from "@/shell/api/agentSessionWorkspace";
 import {
   clearScopedWorkbenchHandoffForSession,
+  computeBboxFromPolygonGeometry,
+  computeBboxUnionForSync,
   computeManualWorkbenchHandoffAvailability,
   createWorkbenchHandoffOrchestrator,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
+  inferSearchParamsFromSyncedScenes,
+  normalizeReverseSyncPolygonGeometry,
+  normalizeReverseSyncResourceId,
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentReverseSyncFromWorkspace,
@@ -1736,16 +1742,44 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [activeResourceId]);
   useEffect(() => {
     if (availableSources.length === 0) return;
-    const exists =
-      availableSources.some((s) => s.resource_id === activeResourceId) ||
-      Boolean(CATALOG_METADATA_REGISTRY[activeResourceId]) ||
-      Boolean(DEM_RESOURCE_ID_TO_CODE[activeResourceId]);
-    if (!exists) {
-      setActiveResourceId("science.sentinel-1.standard.v1");
-      setSensor("science.sentinel-1.standard.v1");
-      setProductType("SLC");
-      setScientificMode("sar");
+    const registeredIds = new Set<string>([
+      ...availableSources.map((s) => s.resource_id),
+      ...Object.keys(CATALOG_METADATA_REGISTRY),
+      ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
+    ]);
+    if (registeredIds.has(activeResourceId)) return;
+    const normalized = normalizeReverseSyncResourceId(
+      activeResourceId,
+      scenesRef.current,
+      registeredIds
+    );
+    const inferredFromScenes =
+      scenesRef.current.length > 0
+        ? normalizeReverseSyncResourceId(null, scenesRef.current, registeredIds)
+        : null;
+    if (normalized && (registeredIds.has(normalized) || isNisarLogicalResourceId(normalized))) {
+      if (normalized === activeResourceId) return;
+      activeResourceIdRef.current = normalized;
+      setActiveResourceId(normalized);
+      setSensor(normalized);
+      if (normalized === "science.sentinel-1.standard.v1") {
+        setProductType("SLC");
+        setScientificMode("sar");
+      } else if (isNisarLogicalResourceId(normalized)) {
+        setScientificMode("sar");
+      }
+      return;
     }
+    // Never silently rewrite an active view displaying non-Sentinel-1 scenes back to Sentinel-1.
+    if (inferredFromScenes && inferredFromScenes !== "science.sentinel-1.standard.v1") {
+      return;
+    }
+    const fallbackId = "science.sentinel-1.standard.v1";
+    activeResourceIdRef.current = fallbackId;
+    setActiveResourceId(fallbackId);
+    setSensor(fallbackId);
+    setProductType("SLC");
+    setScientificMode("sar");
   }, [availableSources, activeResourceId]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
@@ -1769,11 +1803,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
   }, []);
   const clearedSourceBatchesRef = useRef<Map<string, string>>(new Map());
+  const suppressedAoiOnlyResourcesRef = useRef<Set<string>>(new Set());
   const filterVisibleSourceViews = useCallback((views: SourceView[]): SourceView[] => {
     const cleared = clearedSourceBatchesRef.current;
-    if (cleared.size === 0) return views;
+    const suppressed = suppressedAoiOnlyResourcesRef.current;
+    if (cleared.size === 0 && suppressed.size === 0) return views;
     return views.filter((view) => {
       if (!view.batch_id) return true;
+      if (suppressed.has(view.resource_id)) return false;
       const clearedKey = cleared.get(view.resource_id);
       if (!clearedKey) return true;
       return clearedKey !== `${view.batch_id}:${view.revision ?? 0}`;
@@ -2659,8 +2696,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [handoffOrchestrator, newChatNonce]);
   const [syncedAgentLayers, setSyncedAgentLayers] = useState<SyncedAgentMapLayer[]>([]);
+  const syncedAgentWorkbenchBatchRef = useRef<{ resourceId: string; view: SourceView } | null>(null);
   const [agentFocusBoundsRequest, setAgentFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const agentFocusNonceRef = useRef(0);
+  const [manualFocusBoundsRequest, setManualFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
+  const manualFocusNonceRef = useRef(0);
   const adminModalCallerRef = useRef<"workbench" | "agent">("workbench");
   const pendingResearchAfterFilterRemoveRef = useRef(false);
   const silentFallbackAttemptsRef = useRef(new Map<string, number>());
@@ -3100,6 +3140,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   // Populate scenes produced by direct open-geodata or GEE routes without a backend batch.
   const activateNonBatchSceneList = useCallback((nextScenes: SceneRow[]) => {
+    if (syncedAgentWorkbenchBatchRef.current?.resourceId === activeResourceIdRef.current) {
+      syncedAgentWorkbenchBatchRef.current = null;
+    }
     geodataResultVersionRef.current += 1;
     sourceViewReadRevisionRef.current += 1;
     setNonBatchScenesActive(true);
@@ -3137,6 +3180,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       resourceId: string,
       options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
     ): Promise<{ ok: boolean; retired: boolean; errorMessage?: string }> => {
+      if (syncedAgentWorkbenchBatchRef.current?.resourceId === resourceId) {
+        syncedAgentWorkbenchBatchRef.current = null;
+      }
       sourceViewReadRevisionRef.current += 1;
       const prevView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
       const clearedEntry = clearedSourceBatchesRef.current.get(resourceId);
@@ -3277,6 +3323,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             const savedView = outcome.view;
             if (savedView.batch_id && persistReadRevision === sourceViewReadRevisionRef.current) {
+              suppressedAoiOnlyResourcesRef.current.delete(resourceId);
+              if (syncedAgentWorkbenchBatchRef.current?.resourceId === resourceId) {
+                syncedAgentWorkbenchBatchRef.current = null;
+              }
               clearedSourceBatchesRef.current.delete(resourceId);
               const upsert = (views: SourceView[]): SourceView[] => {
                 const exists = views.some((v) => v.resource_id === resourceId);
@@ -3363,6 +3413,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   const resetStaleBatchForResource = useCallback((resourceId: string) => {
+    if (syncedAgentWorkbenchBatchRef.current?.resourceId === resourceId) {
+      syncedAgentWorkbenchBatchRef.current = null;
+    }
     sourceViewReadRevisionRef.current += 1;
     const currView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
     if (currView?.batch_id) {
@@ -3395,6 +3448,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   const handleClearResults = useCallback(() => {
+    if (syncedAgentWorkbenchBatchRef.current?.resourceId === activeResourceId) {
+      syncedAgentWorkbenchBatchRef.current = null;
+    }
     const currView = sourceViewsRef.current.find((view) => view.resource_id === activeResourceId);
     if (currView?.batch_id) {
       clearedSourceBatchesRef.current.set(
@@ -3428,6 +3484,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   const clearManualAoiSearchState = useCallback((preserveDownloadConfirmation = false) => {
+    syncedAgentWorkbenchBatchRef.current = null;
     const pendingReqId = activeSearchIdRef.current;
     if (pendingReqId) {
       activeSearchIdRef.current = null;
@@ -3761,6 +3818,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 applyFirstBatchPage(page);
               };
               const refreshAndSettleTerminal = async (settleBatch: boolean) => {
+                if (settleBatch) {
+                  suppressedAoiOnlyResourcesRef.current.delete(p.resource_id);
+                  if (syncedAgentWorkbenchBatchRef.current?.resourceId === p.resource_id) {
+                    syncedAgentWorkbenchBatchRef.current = null;
+                  }
+                }
                 const rawViews = await getSourceViews({ fresh: true });
                 if (!isCurrent() || sourceViewRevision !== sourceViewReadRevisionRef.current) return;
                 agentKnownSourceViewsRef.current = rawViews;
@@ -4699,8 +4762,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const syncWorkingAoiFromStore = useCallback(async () => {
+    const capturedVersion = aoiSelectionVersionRef.current;
+    const capturedEpoch = captureWorkingAoiMutationEpoch();
     try {
       const aoiRes = (await getWorkingAoi()) as any;
+      if (
+        capturedVersion !== aoiSelectionVersionRef.current ||
+        capturedEpoch !== captureWorkingAoiMutationEpoch()
+      ) {
+        return;
+      }
       if (!aoiRes || aoiRes.state === "no_aoi" || aoiRes.state === "empty" || !aoiRes.bbox) {
         setWorkingAoiState(null);
         setWorkingGeometry(null);
@@ -5316,6 +5387,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               lookDirection,
             });
             const s1Progress = await searchStart(s1Req);
+            suppressedAoiOnlyResourcesRef.current.delete("science.sentinel-1.standard.v1");
+            if (syncedAgentWorkbenchBatchRef.current?.resourceId === "science.sentinel-1.standard.v1") {
+              syncedAgentWorkbenchBatchRef.current = null;
+            }
             if (!isCurrentSearch()) {
               await cancelCatalogSearch(s1Progress.request_id).catch(() => {});
               finishSearchBusy();
@@ -7225,10 +7300,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
 
         clearedSourceBatchesRef.current.delete(activeResourceId);
+        suppressedAoiOnlyResourcesRef.current.delete(activeResourceId);
         const progress = await searchStart(
           searchReq,
           bypassCache ? { bypassCache: true } : undefined,
         );
+        if (syncedAgentWorkbenchBatchRef.current?.resourceId === activeResourceId) {
+          syncedAgentWorkbenchBatchRef.current = null;
+        }
         if (!isCurrentSearch()) {
           await cancelCatalogSearch(progress.request_id).catch(() => {});
           finishSearchBusy();
@@ -12814,7 +12893,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           sourceViewRevision !== sourceViewReadRevisionRef.current
         ) return;
         const previousBatch = batchFor(resourceId);
-        const views = filterVisibleSourceViews(rawViews);
+        const rawFilteredViews = filterVisibleSourceViews(rawViews);
+        const adopted = syncedAgentWorkbenchBatchRef.current;
+        const preserveAdoptedInViews =
+          adopted !== null &&
+          !(searchingRef.current && activeResourceIdRef.current === adopted.resourceId);
+        const views = preserveAdoptedInViews
+          ? [
+              ...rawFilteredViews.filter((view) => view.resource_id !== adopted.resourceId),
+              adopted.view,
+            ]
+          : rawFilteredViews;
         const nextView = views.find((view) => view.resource_id === resourceId);
         sourceViewsRef.current = views;
         setSourceViews(views);
@@ -12822,8 +12911,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         // A running search owns the live batch. Re-reading source_views here
         // still refreshes its metadata, but must never replace that live batch
         // with the previous frozen snapshot. Direct (non-batch) geodata rows
-        // have no source-view authority either.
-        if (searchingRef.current || activeSearchIdRef.current || nonBatchScenesActiveRef.current) return;
+        // and explicitly adopted Agent batches have no manual source-view override either.
+        if (
+          searchingRef.current ||
+          activeSearchIdRef.current ||
+          nonBatchScenesActiveRef.current ||
+          (preserveAdoptedInViews &&
+            adopted.resourceId === resourceId &&
+            displayedBatchRef.current === adopted.view.batch_id)
+        ) return;
         const nextBatch = nextView?.batch_id
           ? { batch_id: nextView.batch_id, revision: nextView.revision ?? 0 }
           : null;
@@ -12881,7 +12977,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     : new Map<string, RowTaskState>();
   const agentEffectiveBatchId = agentIsIsolated
     ? (agentWorkspaceForActiveSession?.batchId ?? null)
-    : null;
+    : (agentDraftWorkspace.sourceBatchId?.trim() || null);
   const agentEffectiveSourceId = agentIsIsolated
     ? (agentWorkspaceForActiveSession?.resourceId ?? null)
     : (agentDraftWorkspace.resourceId ?? null);
@@ -13335,51 +13431,368 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         targetAoi,
         targetGeo,
         targetLabel,
-        resolvedBatchEntry,
         resolvedResourceId,
         resolvedBatchId,
+        resolvedBatchRevision,
+        resolvedBatchTotalCount,
+        resolvedRowStates,
       } = resolved;
+
+      const syncRequestGeneration = ++sourceSwitchGenerationRef.current;
+      const pendingReqId = activeSearchIdRef.current;
+      if (pendingReqId) {
+        activeSearchIdRef.current = null;
+        void cancelCatalogSearch(pendingReqId).catch(() => {});
+      }
+      pollerRef.current?.stopSearch();
+      searchingRef.current = false;
+      setSearching(false);
+
+      let hydratedPage: BatchPageResult | null = null;
       let syncedScenes = resolved.syncedScenes;
       if (syncedScenes.length === 0 && resolvedBatchId && !isFixtureBackend()) {
         try {
-          const page = await getBatchPage(
+          hydratedPage = await getBatchPage(
             resolvedBatchId,
-            resolvedBatchEntry?.revision ?? 0,
+            resolvedBatchRevision,
             0,
             RESULT_PAGE_SIZE
           );
-          syncedScenes = page.scenes ?? [];
+          if (sourceSwitchGenerationRef.current !== syncRequestGeneration) return;
+          syncedScenes = hydratedPage.scenes ?? [];
         } catch {
-          // ignore batch hydration error on one-way sync
+          if (sourceSwitchGenerationRef.current !== syncRequestGeneration) return;
+          // Fall through cleanly: AOI and source still sync without stale previous results.
         }
       }
-      const sourceLabel = resolvedResourceId
-        ? localizedSourceDisplayName(resolvedResourceId, locale) ||
-          agentSourceNames[resolvedResourceId] ||
-          canonicalSourceDisplayName(resolvedResourceId)
-        : targetLabel || "研究区";
-      if (targetAoi || syncedScenes.length > 0) {
-        const layerId = `${sid || "draft"}::${resolvedBatchId || "aoi"}`;
-        const nextLayer: SyncedAgentMapLayer = {
-          id: layerId,
-          sessionId: sid || "draft",
-          sessionTitle: activeSessionTitle || "当前对话",
-          batchId: resolvedBatchId,
-          resourceId: resolvedResourceId,
-          sourceLabel,
-          aoiBbox: targetAoi,
-          aoiGeometry: (targetGeo as Json) ?? null,
-          aoiLabel: targetLabel,
-          scenes: syncedScenes,
-          visible: true,
-          syncedAtMs: Date.now(),
-        };
-        setSyncedAgentLayers((prev) => [...prev.filter((l) => l.id !== layerId), nextLayer]);
+
+      const unwrappedTargetPolygon = normalizeReverseSyncPolygonGeometry(targetGeo, null);
+      const effectiveGeo =
+        unwrappedTargetPolygon ?? normalizeReverseSyncPolygonGeometry(null, targetAoi);
+      const effectiveAoi = targetAoi ?? computeBboxFromPolygonGeometry(effectiveGeo);
+      const hasAoiOrScenes = Boolean(effectiveAoi || effectiveGeo || syncedScenes.length > 0);
+      const geeWorkspaceKey: `agent:${string}` = sid ? `agent:${sid}` : "agent:draft";
+
+      if (!hasAoiOrScenes) {
+        copyWorkspaceGeeLayersToManual(geeWorkspaceKey);
+        navigate("workbench");
+        return;
       }
-      copyWorkspaceGeeLayersToManual(sid ? `agent:${sid}` : "agent:draft");
+
+      // 1. Switch dataset & scientific mode BEFORE loading scenes so results bind to the right source.
+      //    Always reset spatially-coupled filters and unpinned overlays even on same-datasource sync.
+      const prevResourceId = activeResourceIdRef.current;
+      const registeredIds = new Set<string>([
+        ...availableSources.map((s) => s.resource_id),
+        ...Object.keys(CATALOG_METADATA_REGISTRY),
+        ...Object.keys(DEM_RESOURCE_ID_TO_CODE),
+      ]);
+      const normalizedResolvedResourceId = normalizeReverseSyncResourceId(
+        resolvedResourceId,
+        syncedScenes,
+        registeredIds
+      );
+      const nextResourceId = normalizedResolvedResourceId ?? prevResourceId;
+      clearUnpinnedGeeMapLayers();
+      setGeodataRasterOverlay(null);
+      lastCompletedGeodataSearchRef.current = null;
+      if (DEM_RESOURCE_ID_TO_CODE[nextResourceId]) {
+        const mappedDem = DEM_RESOURCE_ID_TO_CODE[nextResourceId];
+        if (!prevResourceId.startsWith("dem.")) {
+          lastImageResourceIdRef.current = prevResourceId;
+        }
+        setScientificMode("dem");
+        setDemSource(mappedDem);
+        setAutoConvertEllipsoid(
+          !nextResourceId.includes("ellipsoidal") && nextResourceId !== "dem.nisar-dem.v1",
+        );
+        activeResourceIdRef.current = nextResourceId;
+        setActiveResourceId(nextResourceId);
+        setSensor(nextResourceId);
+      } else {
+        const useGeeMode =
+          nextResourceId.startsWith("science.gee.") && syncedScenes.length === 0;
+        if (nextResourceId !== prevResourceId) {
+          applyResourceSwitchFilters(prevResourceId, nextResourceId);
+        }
+        setScientificMode(useGeeMode ? "gee" : "sar");
+        activeResourceIdRef.current = nextResourceId;
+        setActiveResourceId(nextResourceId);
+        setSensor(nextResourceId);
+        // Unconditionally clear stale AOI-coupled filter drafts so old track/path/frame/cloud filters
+        // never leak into the newly synced region (including same-datasource reverse sync).
+        setPlatforms([]);
+        setPolarizations([]);
+        setBeamModes([]);
+        setLookDirection(null);
+        setOrbitDirection("all");
+        setRelativeOrbit("");
+        setPath("");
+        setFrame("");
+        setProductType(nextResourceId === "science.sentinel-1.standard.v1" ? "SLC" : "");
+        const optSchema = SEARCH_FILTER_SCHEMA_CATALOG.schemas.find(
+          (s) => s.resource_id === nextResourceId
+        );
+        if (optSchema) {
+          setOpticalDrafts((prev) => ({
+            ...prev,
+            [nextResourceId]: initialSearchFilterDraft(optSchema),
+          }));
+        }
+      }
+
+      // 2. Sync inferred search parameters (product level/type and date span) from synced scenes.
+      const inferred = inferSearchParamsFromSyncedScenes(nextResourceId, syncedScenes);
+      if (inferred.nisarProductLevel) {
+        updateWorkbenchToolOptions({ nisarProductLevel: inferred.nisarProductLevel as "RSLC" });
+        setProductType(inferred.nisarProductLevel);
+      } else if (inferred.productType && !DEM_RESOURCE_ID_TO_CODE[nextResourceId]) {
+        setProductType(inferred.productType);
+      }
+      if (inferred.startDate) {
+        startDateRef.current = inferred.startDate;
+        setStartDate(inferred.startDate);
+      }
+      if (inferred.endDate) {
+        endDateRef.current = inferred.endDate;
+        setEndDate(inferred.endDate);
+      }
+
+      // 3. Sync AOI (real polygon + bbox + label + backend working_aoi persistence).
+      const aoiDisplayLabel =
+        (targetLabel && targetLabel.trim()) ||
+        (effectiveAoi
+          ? `${effectiveAoi.south.toFixed(2)}°~${effectiveAoi.north.toFixed(2)}°N, ${effectiveAoi.west.toFixed(2)}°~${effectiveAoi.east.toFixed(2)}°E`
+          : translate("mapWorkbench.desktop.globalView"));
+      const aoiSelectionVersion = ++aoiSelectionVersionRef.current;
+      const mutationEpoch = advanceWorkingAoiMutationEpoch();
+      const isAoiCurrent = () =>
+        aoiSelectionVersion === aoiSelectionVersionRef.current &&
+        mutationEpoch === captureWorkingAoiMutationEpoch();
+
+      if (effectiveAoi && effectiveGeo) {
+        setWorkingAoiState(effectiveAoi);
+        setWorkingGeometry(effectiveGeo);
+        setAoiLabel(aoiDisplayLabel);
+        setSearchError(null);
+        setFailoverBanner(null);
+        setAoiErrorResetRevision((revision) => revision + 1);
+        const persistKind = unwrappedTargetPolygon !== null ? "manual_polygon" : "manual_bbox";
+        void setWorkingAoi(effectiveGeo as Json, aoiDisplayLabel, persistKind, {
+          shouldCommit: isAoiCurrent,
+        })
+          .then((res) => {
+            if (!isAoiCurrent() || isCancelledWorkingAoiResult(res)) return;
+            if (!res || !res.ok) {
+              emitTopToast({
+                tone: "danger",
+                text: formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAoiBackendFailed")),
+              });
+              void syncWorkingAoiFromStoreRef.current().catch(() => {});
+            }
+          })
+          .catch((err) => {
+            if (!isAoiCurrent()) return;
+            emitTopToast({
+              tone: "danger",
+              text: formatAoiSaveError(err, translate("mapWorkbench.desktop.saveAoiBackendFailed")),
+            });
+            void syncWorkingAoiFromStoreRef.current().catch(() => {});
+          });
+      } else if (syncedScenes.length > 0) {
+        // Avoid leaving an unrelated stale AOI polygon from a previous region over synced scenes.
+        setWorkingAoiState(null);
+        setWorkingGeometry(null);
+        setAoiLabel(translate("mapWorkbench.desktop.globalView"));
+        setSearchError(null);
+        setFailoverBanner(null);
+        setAoiErrorResetRevision((revision) => revision + 1);
+        void clearWorkingAoi({ shouldCommit: isAoiCurrent })
+          .then((res) => {
+            if (!isAoiCurrent() || isCancelledWorkingAoiResult(res)) return;
+            if (!res || !res.ok) {
+              emitTopToast({
+                tone: "danger",
+                text: formatAoiSaveError(res, translate("mapWorkbench.desktop.clearAoiFailed")),
+              });
+              void syncWorkingAoiFromStoreRef.current().catch(() => {});
+            }
+          })
+          .catch((err) => {
+            if (!isAoiCurrent()) return;
+            emitTopToast({
+              tone: "danger",
+              text: formatAoiSaveError(err, translate("mapWorkbench.desktop.clearAoiFailed")),
+            });
+            void syncWorkingAoiFromStoreRef.current().catch(() => {});
+          });
+      }
+
+      // 4. Load the real synced batch/scenes into Manual Workbench's active results list.
+      //    When a standard catalog source arrives with scenes but no batchId, freeze a real
+      //    SourceView batch via recordSourceViewBatch so download/clip/select-all all work.
+      if (syncedScenes.length > 0) {
+        suppressedAoiOnlyResourcesRef.current.delete(nextResourceId);
+        // Capture generation AFTER applyResourceSwitchFilters() completes so a cross-resource
+        // sync never invalidates its own recordSourceViewBatch / getBatchPage continuation,
+        // while still aborting if the user switches resources concurrently during the await.
+        const freezeRequestGeneration = sourceSwitchGenerationRef.current;
+        let adoptedBatchId = resolvedBatchId;
+        let adoptedRevision = resolvedBatchRevision;
+        let adoptedViewFromFreeze: SourceView | null = null;
+        if (!adoptedBatchId && !OPEN_GEODATA_RESOURCE_TO_DATASET[nextResourceId]) {
+          try {
+            const freezeProvider =
+              syncedScenes[0]?.provider ||
+              getActiveDatasetProvider(nextResourceId) ||
+              "asf";
+            const outcome = await recordSourceViewBatch({
+              resource_id: nextResourceId,
+              aoi_name: aoiDisplayLabel || null,
+              aoi_geojson: effectiveGeo,
+              query: {
+                ...(inferred.startDate ? { start_date: inferred.startDate } : {}),
+                ...(inferred.endDate ? { end_date: inferred.endDate } : {}),
+                ...(inferred.productType ? { product_type: inferred.productType } : {}),
+              },
+              candidates: syncedScenes
+                .slice(0, 2000)
+                .map((sc) => sceneRowToSnapshotItem(sc, freezeProvider)),
+              remote_total: Math.max(resolvedBatchTotalCount, syncedScenes.length),
+            });
+            if (sourceSwitchGenerationRef.current !== freezeRequestGeneration) return;
+            if (outcome?.persisted === true && outcome.view.batch_id) {
+              adoptedViewFromFreeze = outcome.view;
+              adoptedBatchId = outcome.view.batch_id;
+              adoptedRevision = outcome.view.revision ?? 0;
+              try {
+                hydratedPage = await getBatchPage(
+                  adoptedBatchId,
+                  adoptedRevision,
+                  0,
+                  RESULT_PAGE_SIZE
+                );
+                if (sourceSwitchGenerationRef.current !== freezeRequestGeneration) return;
+              } catch {
+                // Fall back to synthesized page from syncedScenes + frozen batch metadata.
+              }
+            }
+          } catch (freezeErr) {
+            console.warn("[DesktopWorkbench] Failed to freeze reverse-synced scenes into SourceView batch:", {
+              resourceId: nextResourceId,
+              error: formatBridgeErrorValue(freezeErr) || String(freezeErr),
+            });
+          }
+        }
+        if (adoptedBatchId) {
+          const totalCount = Math.max(
+            hydratedPage?.total_count ?? adoptedViewFromFreeze?.item_count ?? resolvedBatchTotalCount,
+            syncedScenes.length
+          );
+          const mergedRows =
+            hydratedPage?.rows && hydratedPage.rows.length > 0
+              ? hydratedPage.rows
+              : Array.from(resolvedRowStates.values());
+          const page: BatchPageResult = hydratedPage ?? {
+            batch_id: adoptedBatchId,
+            revision: adoptedRevision,
+            page: 0,
+            page_size: Math.max(RESULT_PAGE_SIZE, syncedScenes.length),
+            total_count: totalCount,
+            scenes: syncedScenes,
+            rows: mergedRows,
+            state: "complete",
+            loaded_count: syncedScenes.length,
+          };
+          clearedSourceBatchesRef.current.delete(nextResourceId);
+          const nextView: SourceView = adoptedViewFromFreeze ?? {
+            resource_id: nextResourceId,
+            batch_id: page.batch_id,
+            revision: page.revision,
+            item_count: page.total_count,
+            searched_at: new Date().toISOString(),
+            pending_request_id: null,
+            last_error: null,
+          };
+          const nextViews = [
+            ...sourceViewsRef.current.filter((v) => v.resource_id !== nextResourceId),
+            nextView,
+          ];
+          syncedAgentWorkbenchBatchRef.current = { resourceId: nextResourceId, view: nextView };
+          sourceViewsRef.current = nextViews;
+          setSourceViews(nextViews);
+          applyFirstBatchPage(page);
+        } else {
+          syncedAgentWorkbenchBatchRef.current = null;
+          activateNonBatchSceneList(syncedScenes);
+          if (resolvedRowStates.size > 0) {
+            setRowStates(resolvedRowStates);
+          }
+        }
+      } else {
+        // AOI-only sync: suppress stale SourceView auto-rehydration for nextResourceId
+        // across both the source auto-load effect and route-entry source_views refreshes
+        // until the user explicitly searches again or adopts a non-empty batch.
+        const staleView = sourceViewsRef.current.find((v) => v.resource_id === nextResourceId);
+        if (staleView?.batch_id) {
+          clearedSourceBatchesRef.current.set(
+            nextResourceId,
+            `${staleView.batch_id}:${staleView.revision ?? 0}`,
+          );
+        }
+        suppressedAoiOnlyResourcesRef.current.add(nextResourceId);
+        const remainingViews = sourceViewsRef.current.filter(
+          (v) => v.resource_id !== nextResourceId
+        );
+        sourceViewsRef.current = remainingViews;
+        setSourceViews(remainingViews);
+        if (syncedAgentWorkbenchBatchRef.current?.resourceId === nextResourceId) {
+          syncedAgentWorkbenchBatchRef.current = null;
+        }
+        beginResultTransition();
+        setSourceViewLoading(false);
+      }
+
+      // 5. Remove any redundant duplicate overlay chip/layer for this adopted session.
+      const ownerSessionId = sid || "draft";
+      setSyncedAgentLayers((prev) => prev.filter((l) => l.sessionId !== ownerSessionId));
+
+      // 6. Copy GEE layers AFTER applyResourceSwitchFilters (which clears unpinned GEE layers).
+      copyWorkspaceGeeLayersToManual(geeWorkspaceKey);
+
+      // 7. Smoothly fit the Map Workbench viewport to the synced AOI & scenes.
+      const focusBbox = computeBboxUnionForSync(effectiveAoi, syncedScenes);
+      if (focusBbox) {
+        manualFocusNonceRef.current += 1;
+        setManualFocusBoundsRequest({
+          bbox: focusBbox,
+          nonce: manualFocusNonceRef.current,
+        });
+      }
+
       navigate("workbench");
+      notifyMapResizeSettledNextFrame();
+      emitTopToast({
+        tone: "success",
+        text:
+          syncedScenes.length > 0
+            ? translate("mapWorkbench.map.syncedToWorkbenchToast", {
+                aoi: aoiDisplayLabel,
+                count: syncedScenes.length,
+              })
+            : translate("mapWorkbench.map.syncedAoiToWorkbenchToast", {
+                aoi: aoiDisplayLabel,
+              }),
+      });
     },
-    [activeSessionTitle, agentSourceNames, locale, navigate]
+    [
+      activateNonBatchSceneList,
+      applyFirstBatchPage,
+      applyResourceSwitchFilters,
+      beginResultTransition,
+      navigate,
+      translate,
+    ]
   );
 
   const handleOpenTileDownloadWorkbench = useCallback(
@@ -14843,6 +15256,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}
+              focusBoundsRequest={manualFocusBoundsRequest}
               mapWorkspaceId="manual"
               onClearGeodataOverlay={() => setGeodataRasterOverlay(null)}
               onToggleSyncedAgentLayer={handleToggleSyncedAgentLayer}

@@ -103,6 +103,9 @@
   --sp-token-aoi-ink: #0f766e;
   --sp-sem-violet-dot: #7c3aed;
   --sp-sem-cobalt-dot: #2563eb;
+  --sp-compass-north: #dc2626;
+  --sp-compass-south: #64748b;
+  --sp-compass-pivot: #0f172a;
   --sp-sem-teal-dot: #0d9488;
   --sp-sem-amber-dot: #d97706;
   --sp-sem-emerald-dot: #059669;
@@ -229,6 +232,9 @@
   --sp-token-aoi-ink: #99f6e4;
   --sp-sem-violet-dot: #a78bfa;
   --sp-sem-cobalt-dot: #60a5fa;
+  --sp-compass-north: #ef4444;
+  --sp-compass-south: #94a3b8;
+  --sp-compass-pivot: #e2e8f0;
   --sp-sem-teal-dot: #2dd4bf;
   --sp-sem-amber-dot: #fbbf24;
   --sp-sem-emerald-dot: #34d399;
@@ -268,6 +274,9 @@
   --sp-token-aoi-ink: #99f6e4;
   --sp-sem-violet-dot: #a78bfa;
   --sp-sem-cobalt-dot: #60a5fa;
+  --sp-compass-north: #ef4444;
+  --sp-compass-south: #94a3b8;
+  --sp-compass-pivot: #e2e8f0;
   --sp-sem-teal-dot: #2dd4bf;
   --sp-sem-amber-dot: #fbbf24;
   --sp-sem-emerald-dot: #34d399;
@@ -360,6 +369,9 @@
   --sp-token-aoi-ink: #0f766e;
   --sp-sem-violet-dot: #7c3aed;
   --sp-sem-cobalt-dot: #2563eb;
+  --sp-compass-north: #dc2626;
+  --sp-compass-south: #64748b;
+  --sp-compass-pivot: #0f172a;
   --sp-sem-teal-dot: #0d9488;
   --sp-sem-amber-dot: #d97706;
   --sp-sem-emerald-dot: #059669;
@@ -457,6 +469,9 @@
   --sp-token-aoi-ink: #99f6e4;
   --sp-sem-violet-dot: #a78bfa;
   --sp-sem-cobalt-dot: #60a5fa;
+  --sp-compass-north: #ef4444;
+  --sp-compass-south: #94a3b8;
+  --sp-compass-pivot: #e2e8f0;
   --sp-sem-teal-dot: #2dd4bf;
   --sp-sem-amber-dot: #fbbf24;
   --sp-sem-emerald-dot: #34d399;

@@ -25,8 +25,11 @@ import { GLOBE_ZOOM_CONFIG } from "@/lib/spatial/globeCamera";
 import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
 import {
+  absNormalizedAngleDeg,
   computeSceneFocusCamera,
+  resetMapNorth,
   safeMapPointerLonLat,
+  snapMercatorNorthIfSkewed,
 } from "@/lib/spatial/maplibreGuardrails";
 import {
   AoiDrawStateMachine,
@@ -198,7 +201,7 @@ function syncCollection(
   sourceId: string,
   layerId: string,
   data: FeatureCollection,
-  style: { fill: string; fillOpacity: number; line: string; width: number },
+  style: { fill: string; fillOpacity: number; line: string; width: number; lineOpacity?: number },
   visible = true,
 ) {
   const existing = map.getSource(sourceId);
@@ -208,6 +211,7 @@ function syncCollection(
     map.addSource(sourceId, { type: "geojson", data: data as never });
   }
   const outlineId = `${layerId}-outline`;
+  const effectiveLineOpacity = visible ? (style.lineOpacity ?? 1) : 0;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
@@ -226,11 +230,15 @@ function syncCollection(
       type: "line",
       source: sourceId,
       layout: { visibility: visible ? "visible" : "none" },
-      paint: { "line-color": style.line, "line-width": style.width },
+      paint: {
+        "line-color": style.line,
+        "line-width": style.width,
+        "line-opacity": effectiveLineOpacity,
+      },
     });
   } else {
     map.setLayoutProperty(outlineId, "visibility", visible ? "visible" : "none");
-    map.setPaintProperty(outlineId, "line-opacity", visible ? 1 : 0);
+    map.setPaintProperty(outlineId, "line-opacity", effectiveLineOpacity);
   }
 }
 
@@ -554,6 +562,7 @@ function syncExtraVectorLayers(
     } else {
       map.addSource(sourceId, { type: "geojson", data: data as never });
     }
+    const effectiveFillOpacity = layer.fillOpacity > 0 ? layer.fillOpacity * opacity : 0;
     if (!map.getLayer(fillId)) {
       map.addLayer(
         {
@@ -562,13 +571,14 @@ function syncExtraVectorLayers(
           source: sourceId,
           paint: {
             "fill-color": layer.fillColor,
-            "fill-opacity": layer.fillOpacity * opacity,
+            "fill-opacity": effectiveFillOpacity,
           },
         },
         anchor,
       );
     } else {
-      map.setPaintProperty(fillId, "fill-opacity", layer.fillOpacity * opacity);
+      map.setPaintProperty(fillId, "fill-color", layer.fillColor);
+      map.setPaintProperty(fillId, "fill-opacity", effectiveFillOpacity);
     }
     if (!map.getLayer(lineId)) {
       map.addLayer(
@@ -586,6 +596,8 @@ function syncExtraVectorLayers(
         anchor,
       );
     } else {
+      map.setPaintProperty(lineId, "line-color", layer.strokeColor);
+      map.setPaintProperty(lineId, "line-width", layer.lineWidth ?? 2);
       map.setPaintProperty(lineId, "line-opacity", opacity);
     }
   }
@@ -721,9 +733,14 @@ function syncLocalPmTilesLayer(
 }
 
 function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
-  // External vectors sit above the raster group and below the AOI.
+  // Keep the transparent scene click/hit fill below raster quicklook previews,
+  // external vectors, and the hollow AOI outline so preview tiles render above
+  // `globe-scene-fill` while visible scene outlines remain above the AOI.
   const anchor = layers.externalVectors?.map(vector => `globe-external-vector:${vector.id}`)
     .find(id => map.getLayer(id)) ?? (map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined);
+  if (map.getLayer("globe-scene-fill") && anchor) {
+    map.moveLayer("globe-scene-fill", anchor);
+  }
   for (const image of layers.images) {
     const id = rasterSourceId(image);
     if (map.getLayer(id)) map.moveLayer(id, anchor);
@@ -731,9 +748,21 @@ function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
 }
 
 function ensureAoiOnTop(map: MapLibreMap): void {
+  // Authoritative bottom -> top Z-order across 2D, 3D, and Agent split maps:
+  //   1. Basemap tiles
+  //   2. Transparent scene click-target fill ("globe-scene-fill")
+  //   3. Raster overlays / quicklook previews & external vectors (anchored before "globe-aoi-fill")
+  //   4. Hollow AOI outline ("globe-aoi-fill" [opacity 0], "globe-aoi-fill-outline")
+  //   5. Visible retrieved data footprint outlines & hover/selected overlays
+  //   6. Active AOI draw/edit handles (AOI_* layers)
   const topOrder = [
     "globe-aoi-fill",
     "globe-aoi-fill-outline",
+    "globe-hovered-halo",
+    "globe-scene-fill-outline",
+    "globe-selected-fill",
+    "globe-selected-halo",
+    "globe-selected-fill-outline",
     AOI_FILL_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
@@ -900,7 +929,11 @@ export function WorkbenchGlobeMap({
     const cur = layersRef.current;
     const scenesVisible = cur.scenesVisible ?? true;
     const scenesOpacity = cur.scenesOpacity ?? 1;
+    const hadSelectedOutline = Boolean(map.getLayer("globe-selected-fill-outline"));
     syncSelectedSceneCollection(map, buildSelectedOverlayCollection(nextSelectedId), scenesOpacity, scenesVisible);
+    if (!hadSelectedOutline) {
+      ensureAoiOnTop(map);
+    }
   }, [buildSelectedOverlayCollection]);
 
   const applyHoveredInteractionState = useCallback((map: MapLibreMap, nextHoveredId: string | null) => {
@@ -954,6 +987,9 @@ export function WorkbenchGlobeMap({
   const activePmTilesSigRef = useRef("");
   const lastFitSigRef = useRef("");
   const lastFocusSeqRef = useRef(-1);
+  const prevVisibleRef = useRef(isVisible);
+  const pendingResizeFocusRef = useRef(false);
+  const [resizeFocusTick, setResizeFocusTick] = useState(0);
   const pendingZoomTargetRef = useRef<number | null>(null);
   const pendingDblClickFocusTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
   const cleanupListenersRef = useRef<(() => void) | null>(null);
@@ -1005,34 +1041,45 @@ export function WorkbenchGlobeMap({
     pendingZoomTargetRef.current = null;
     const container = map.getContainer?.();
     const width = container?.clientWidth || 640;
+    const isMercator = projectionRef.current === "mercator";
     const cmd = computeSceneFocusCamera({
       bbox: targetBbox,
       geojson,
-      currentBearing: map.getBearing(),
+      currentBearing: isMercator ? 0 : map.getBearing(),
       width,
       maxZoom: 13,
       padding: FOCUS_FIT_PADDING,
       reducedMotion: durationOverride === 0 || prefersReducedMotion(),
     });
     if (!cmd) return;
+    const targetBearing = isMercator ? 0 : cmd.bearing;
+    const mercatorPitch = isMercator ? { pitch: 0 } : {};
     if (cmd.kind === "flyTo" && typeof map.flyTo === "function") {
       map.flyTo({
         center: cmd.center,
         zoom: cmd.zoom,
-        bearing: cmd.bearing,
+        bearing: targetBearing,
+        ...mercatorPitch,
         duration: durationOverride ?? cmd.duration,
       });
     } else if (cmd.kind === "fitBounds") {
       map.fitBounds(cmd.bounds, {
         padding: cmd.padding,
         maxZoom: cmd.maxZoom,
-        bearing: cmd.bearing,
+        bearing: targetBearing,
+        ...mercatorPitch,
         duration: durationOverride ?? cmd.duration,
       });
     } else {
       map.fitBounds(
         [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
-        { padding: FOCUS_FIT_PADDING, maxZoom: 13, bearing: map.getBearing(), duration: durationOverride ?? 0 },
+        {
+          padding: FOCUS_FIT_PADDING,
+          maxZoom: 13,
+          bearing: isMercator ? 0 : map.getBearing(),
+          ...mercatorPitch,
+          duration: durationOverride ?? 0,
+        },
       );
     }
     const center = map.getCenter();
@@ -1242,9 +1289,10 @@ export function WorkbenchGlobeMap({
         cur.aoi,
         {
           fill: "#eab308",
-          fillOpacity: 0.14 * aoiOpacity,
+          fillOpacity: 0,
           line: "#facc15",
           width: 2.5,
+          lineOpacity: aoiOpacity,
         },
         aoiVisible,
       );
@@ -1375,6 +1423,13 @@ export function WorkbenchGlobeMap({
         },
       });
 
+      const mercatorFlatGuard = () => (
+        projectionRef.current === "mercator"
+        && (absNormalizedAngleDeg(map.getBearing()) > 0.001 || Math.abs(map.getPitch()) > 0.001)
+          ? { bearing: 0, pitch: 0 }
+          : {}
+      );
+
       const stepZoom = (direction: 1 | -1) => {
         const step = projectionRef.current === "globe" ? GLOBE_ZOOM_CONFIG.buttonStep : 1;
         const base = pendingZoomTargetRef.current ?? map.getZoom();
@@ -1385,7 +1440,7 @@ export function WorkbenchGlobeMap({
         // easeTo can synchronously end the previous animation. Record the
         // new target after that cancellation, only for animated steps.
         const duration = prefersReducedMotion() ? 0 : GLOBE_ZOOM_CONFIG.buttonDurationMs;
-        map.easeTo({ zoom: nextZoom, duration });
+        map.easeTo({ zoom: nextZoom, ...mercatorFlatGuard(), duration });
         pendingZoomTargetRef.current = duration ? nextZoom : null;
       };
 
@@ -1400,21 +1455,29 @@ export function WorkbenchGlobeMap({
           });
         },
         resetNorth: () => {
-          map.easeTo({
-            bearing: 0,
-            pitch: 0,
-            duration: prefersReducedMotion() ? 0 : 380,
-          });
+          resetMapNorth(map, prefersReducedMotion());
         },
         centerAt: (lng: number, lat: number) => {
           map.easeTo({
             center: [lng, lat],
+            ...mercatorFlatGuard(),
             duration: prefersReducedMotion() ? 0 : 380,
           });
         },
       });
 
-      const onMoveOrZoom = () => emitStatus(map);
+      // Skip duplicate emitStatus work when jumpTo/easeTo fires move+rotate+pitch
+      // synchronously with identical camera state.
+      let lastEmittedSig = "";
+      const onMoveOrZoom = () => {
+        const c = map.getCenter();
+        const p = pointerRef.current;
+        const pSig = p === undefined ? "u" : p === null ? "n" : `${p[0].toFixed(5)},${p[1].toFixed(5)}`;
+        const sig = `${c.lng.toFixed(5)},${c.lat.toFixed(5)}|${map.getZoom().toFixed(4)}|${map.getBearing().toFixed(3)}|${map.getPitch().toFixed(3)}|${pSig}`;
+        if (sig === lastEmittedSig) return;
+        lastEmittedSig = sig;
+        emitStatus(map);
+      };
       const onMouseMove = (event: { point: { x: number; y: number } }) => {
         const coord = safeMapPointerLonLat({
           map: map as never,
@@ -1618,6 +1681,14 @@ export function WorkbenchGlobeMap({
       };
       const onWindowPointerMove = (e: MouseEvent) => {
         if (!orbitStart) return;
+        if (projectionRef.current !== "globe") {
+          const restoreDrag = orbitStart.dragWasEnabled;
+          orbitStart = null;
+          if (restoreDrag && !drawActiveRef.current) {
+            map.dragPan?.enable?.(GLOBE_DRAG_PAN_OPTIONS);
+          }
+          return;
+        }
         const dx = e.clientX - orbitStart.x;
         const dy = e.clientY - orbitStart.y;
         map.jumpTo({
@@ -1634,10 +1705,16 @@ export function WorkbenchGlobeMap({
         }
       };
 
+      const onMapResize = () => {
+        if (!pendingResizeFocusRef.current) return;
+        pendingResizeFocusRef.current = false;
+        setResizeFocusTick((tick) => tick + 1);
+      };
       map.on("move", onMoveOrZoom as never);
       map.on("zoom", onMoveOrZoom as never);
       map.on("rotate", onMoveOrZoom as never);
       map.on("pitch", onMoveOrZoom as never);
+      map.on("resize", onMapResize as never);
       map.on("zoomend", resetButtonZoom);
       map.on("moveend", resetButtonZoom);
       map.on("zoomstart", resetButtonZoom);
@@ -1671,6 +1748,7 @@ export function WorkbenchGlobeMap({
         map.off?.("zoom", onMoveOrZoom as never);
         map.off?.("rotate", onMoveOrZoom as never);
         map.off?.("pitch", onMoveOrZoom as never);
+        map.off?.("resize", onMapResize as never);
         map.off?.("zoomend", resetButtonZoom);
         map.off?.("moveend", resetButtonZoom);
         map.off?.("zoomstart", resetButtonZoom);
@@ -1816,6 +1894,9 @@ export function WorkbenchGlobeMap({
     const nextMode = drawActive && drawMode === "edit" && !editSynced
       ? "idle"
       : drawModeToInteraction(drawMode, drawActive);
+    if (drawActive && projectionRef.current === "mercator" && mapRef.current) {
+      snapMercatorNorthIfSkewed(mapRef.current);
+    }
     controller.setMode(nextMode);
     controller.setLegacyPointMode(drawActive && drawMode === "point");
     if (mapRef.current && styleReadyRef.current) {
@@ -1878,24 +1959,90 @@ export function WorkbenchGlobeMap({
   // hidden mounted views like ManualWorkbench do not consume a focus token at width=0).
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReadyRef.current || !isVisible) return;
+    if (!isVisible) {
+      prevVisibleRef.current = false;
+      return;
+    }
+    if (!map || !styleReadyRef.current) return;
+    const becameVisible = !prevVisibleRef.current;
     const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
-    if (focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox)) {
+    const hasPendingFocus = Boolean(
+      focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox),
+    );
+    const fitSig = validBbox(fitBbox) ? bboxSignature(fitBbox) : "";
+    const hasPendingFit = Boolean(
+      fitSig && fitSig !== lastFitSigRef.current && !(drawActiveRef.current && drawModeRef.current === "edit"),
+    );
+    const container = map.getContainer?.();
+    const rect = container?.getBoundingClientRect?.();
+    const rectW = Math.round(container?.clientWidth || rect?.width || 0);
+    const rectH = Math.round(container?.clientHeight || rect?.height || 0);
+    const canvas = map.getCanvas?.() as
+      | (HTMLCanvasElement & { width?: number; height?: number; clientWidth?: number; clientHeight?: number })
+      | undefined;
+    const hasRealCanvas = typeof canvas?.width === "number";
+    const padW = FOCUS_FIT_PADDING.left + FOCUS_FIT_PADDING.right;
+    const padH = FOCUS_FIT_PADDING.top + FOCUS_FIT_PADDING.bottom;
+    if (!hasPendingFocus && !hasPendingFit) {
+      // Child-before-parent effect order: if we just flipped visible while parent focus
+      // hasn't arrived yet, resize now so the incoming fitBounds uses real viewport dims.
+      // Keep prevVisibleRef false if the real canvas is still 0x0 / smaller than padding.
+      if (becameVisible) {
+        if (hasRealCanvas && (rectW <= padW || rectH <= padH)) {
+          pendingResizeFocusRef.current = true;
+          return;
+        }
+        if (rectW > 0 && rectH > 0 && typeof map.resize === "function") {
+          const canvasCssW = parseFloat(canvas?.style?.width || "") || canvas?.clientWidth || 0;
+          const canvasCssH = parseFloat(canvas?.style?.height || "") || canvas?.clientHeight || 0;
+          if (
+            !hasRealCanvas ||
+            canvasCssW === 0 ||
+            canvasCssH === 0 ||
+            Math.abs(canvasCssW - rectW) > 2 ||
+            Math.abs(canvasCssH - rectH) > 2
+          ) {
+            pendingResizeFocusRef.current = false;
+            map.resize();
+          }
+        }
+      }
+      prevVisibleRef.current = true;
+      return;
+    }
+
+    // Ensure a map pre-mounted inside a hidden container (`display: none`) is resized to its
+    // real viewport BEFORE computing `fitBounds` — otherwise MapLibre uses stale 400x300 or
+    // 0x0 dimensions and either fits at the wrong zoom or silently drops the fit.
+    if (hasRealCanvas && (rectW <= padW || rectH <= padH)) {
+      pendingResizeFocusRef.current = true;
+      return;
+    }
+    if (rectW > 0 && rectH > 0 && typeof map.resize === "function") {
+      const canvasCssW = parseFloat(canvas?.style?.width || "") || canvas?.clientWidth || 0;
+      const canvasCssH = parseFloat(canvas?.style?.height || "") || canvas?.clientHeight || 0;
+      if (
+        becameVisible ||
+        (hasRealCanvas && (canvasCssW === 0 || canvasCssH === 0 || Math.abs(canvasCssW - rectW) > 2 || Math.abs(canvasCssH - rectH) > 2))
+      ) {
+        pendingResizeFocusRef.current = false;
+        map.resize();
+      }
+    }
+    prevVisibleRef.current = true;
+    pendingResizeFocusRef.current = false;
+
+    if (hasPendingFocus && focusBoundsRequest) {
       lastFocusSeqRef.current = focusToken;
       if (validBbox(fitBbox)) lastFitSigRef.current = bboxSignature(fitBbox);
       applyCameraFocus(map, focusBoundsRequest.bbox);
       return;
     }
-    if (validBbox(fitBbox)) {
-      const sig = bboxSignature(fitBbox);
-      if (sig !== lastFitSigRef.current) {
-        lastFitSigRef.current = sig;
-        if (!(drawActiveRef.current && drawModeRef.current === "edit")) {
-          applyCameraFocus(map, fitBbox);
-        }
-      }
+    if (hasPendingFit && validBbox(fitBbox)) {
+      lastFitSigRef.current = fitSig;
+      applyCameraFocus(map, fitBbox);
     }
-  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, applyCameraFocus]);
+  }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, resizeFocusTick, applyCameraFocus]);
 
   return (
     <SharedMapLibreView

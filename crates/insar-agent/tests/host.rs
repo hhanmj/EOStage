@@ -116,8 +116,29 @@ impl UnifiedApplication for FakeService {
     }
     fn application_admin_boundary_search(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.0.fetch_add(1, Ordering::SeqCst);
+        let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+        if query == "林芝市" {
+            return Ok(json!({
+                "ok": true,
+                "provider": "datav",
+                "count": 1,
+                "matched_count": 1,
+                "selection_required": false,
+                "candidates": [{
+                    "admin_code": "datav:540400",
+                    "name": "林芝市",
+                    "display_name": "西藏自治区 / 林芝市",
+                    "level": "city",
+                    "admin_level": "city",
+                    "provider": "datav",
+                    "provider_object_id": "540400",
+                    "source": "datav_local_gazetteer",
+                    "bbox": [92.161753, 27.561021, 98.753098, 30.672784],
+                }],
+            }));
+        }
         Ok(json!({
-            "query": input.get("query").and_then(Value::as_str).unwrap_or(""),
+            "query": query,
             "items": [{
                 "admin_code": "datav:510000",
                 "boundary_id": "datav:510000",
@@ -633,6 +654,25 @@ fn admin_boundary_search_and_working_aoi_set_respect_tier_and_geometry_redaction
         .as_str()
         .is_some_and(|w| w.contains("km²")));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn city_bbox_candidate_without_geometry_does_not_falsely_trip_oversized_warning() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut port = HostPort::new(FakeService(calls));
+    let res = port
+        .read(
+            "application_admin_boundary_search",
+            &json!({"query": "林芝市", "limit": 5}),
+        )
+        .unwrap();
+    let cand = &res.summary["candidates"][0];
+    assert_eq!(cand["area_source"], "bbox_upper_bound");
+    assert!(cand["area_km2"].as_f64().unwrap() > 200_000.0);
+    assert!(
+        cand.get("aoi_guard").is_none(),
+        "city candidate without polygon must not falsely emit oversized_warning: {cand}"
+    );
 }
 
 #[test]

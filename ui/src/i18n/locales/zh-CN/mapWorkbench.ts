@@ -115,6 +115,8 @@ export const mapWorkbench = {
     hideSyncedLayer: "隐藏该对话图层",
     showSyncedLayer: "显示该对话图层",
     removeSyncedLayer: "移出该对话图层",
+    syncedToWorkbenchToast: "已同步「{aoi}」· {count} 景到地图工作台",
+    syncedAoiToWorkbenchToast: "已同步研究区「{aoi}」到地图工作台",
   },
   results: {
     title: "结果",

@@ -352,7 +352,129 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
                 r.item_ids.iter().all(|id| scalar(id, 256)),
                 &format!("every item_id {SCALAR}"),
             )?;
-            require(r.options.is_object(), "options must be an object")
+            require(r.options.is_object(), "options must be an object")?;
+            const ALLOWED_OPTIONS: &[&str] = &[
+                "output_root",
+                "layout",
+                "concurrency",
+                "include_precise_orbit",
+                "nisar_subset",
+                "subset_mode",
+                "selected_frequency",
+                "selected_frequencies",
+                "selected_polarizations",
+                "aoi_bbox",
+            ];
+            let options_obj = r
+                .options
+                .as_object()
+                .ok_or_else(|| "options must be an object".to_owned())?;
+            for key in options_obj.keys() {
+                require(
+                    ALLOWED_OPTIONS.contains(&key.as_str()),
+                    &format!("options contains unknown key: {key}"),
+                )?;
+            }
+            let nisar_subset = match options_obj.get("nisar_subset") {
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err("options.nisar_subset must be a boolean".to_owned()),
+                None => None,
+            };
+            let subset_mode = match options_obj.get("subset_mode") {
+                Some(Value::String(s)) if matches!(s.as_str(), "aoi_subset" | "full_scene") => {
+                    Some(s.as_str())
+                }
+                Some(_) => {
+                    return Err(
+                        "options.subset_mode must be aoi_subset or full_scene".to_owned(),
+                    );
+                }
+                None => None,
+            };
+            require(
+                !matches!(
+                    (nisar_subset, subset_mode),
+                    (Some(false), Some("aoi_subset")) | (Some(true), Some("full_scene"))
+                ),
+                "options.nisar_subset conflicts with options.subset_mode",
+            )?;
+            if let Some(bbox_val) = options_obj.get("aoi_bbox") {
+                let bbox = serde_json::from_value::<[f64; 4]>(bbox_val.clone())
+                    .map_err(|_| "options.aoi_bbox must be 4 finite numbers".to_owned())?;
+                require(
+                    bbox.iter().all(|v| v.is_finite())
+                        && bbox[0] >= -180.0
+                        && bbox[2] <= 180.0
+                        && bbox[1] >= -90.0
+                        && bbox[3] <= 90.0
+                        && bbox[2] > bbox[0]
+                        && bbox[3] > bbox[1],
+                    "options.aoi_bbox must be within WGS84 bounds with east > west and north > south",
+                )?;
+            }
+            let normalize_freq = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+                "a" | "frequencya" => Some("A"),
+                "b" | "frequencyb" => Some("B"),
+                _ => None,
+            };
+            let valid_pol = |s: &str| {
+                matches!(s, "HH" | "HV" | "VV" | "VH" | "RH" | "RV" | "LH" | "LV")
+            };
+            if let Some(pols) = options_obj.get("selected_polarizations") {
+                let arr = pols
+                    .as_array()
+                    .ok_or_else(|| "options.selected_polarizations must be an array".to_owned())?;
+                require(
+                    !arr.is_empty()
+                        && arr.len() <= 8
+                        && arr.iter().all(|v| v.as_str().is_some_and(valid_pol)),
+                    "options.selected_polarizations must contain valid NISAR polarizations (HH, HV, VV, VH, RH, RV, LH, LV)",
+                )?;
+            }
+            let primary_freq = match options_obj.get("selected_frequency") {
+                Some(v) => Some(
+                    v.as_str()
+                        .and_then(normalize_freq)
+                        .ok_or_else(|| {
+                            "options.selected_frequency must be A, B, frequencyA, or frequencyB"
+                                .to_owned()
+                        })?,
+                ),
+                None => None,
+            };
+            let first_listed_freq = match options_obj.get("selected_frequencies") {
+                Some(v) => {
+                    let arr = v
+                        .as_array()
+                        .ok_or_else(|| "options.selected_frequencies must be an array".to_owned())?;
+                    require(
+                        !arr.is_empty() && arr.len() <= 4,
+                        "options.selected_frequencies must contain 1 to 4 entries",
+                    )?;
+                    let mut first = None;
+                    for entry in arr {
+                        let norm = entry
+                            .as_str()
+                            .and_then(normalize_freq)
+                            .ok_or_else(|| {
+                                "options.selected_frequencies must contain only A, B, frequencyA, or frequencyB"
+                                    .to_owned()
+                            })?;
+                        if first.is_none() {
+                            first = Some(norm);
+                        }
+                    }
+                    first
+                }
+                None => None,
+            };
+            if let (Some(primary), Some(first)) = (primary_freq, first_listed_freq) {
+                require(
+                    primary == first,
+                    "options.selected_frequency must match the first entry of options.selected_frequencies",
+                )?;
+            }
+            Ok(())
         }),
         "task_action" => parse::<AgentTaskActionInput>(input).and_then(|r| {
             require(scalar(&r.task_id, 128), &format!("task_id {SCALAR}"))?;
@@ -616,6 +738,21 @@ pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
                         "concurrency": {"type": "integer", "minimum": 1},
                         "include_precise_orbit": {"type": "boolean",
                             "description": "是否同时创建配套精密轨道（POEORB）下载任务。省略时按数据源策略：SLC 与 Burst 默认创建，GRD 默认不创建"},
+                        "nisar_subset": {"type": "boolean",
+                            "description": "NISAR 产品是否按 AOI 范围执行 HTTP Byte-Range V2 局部裁剪（产出 *_SUBSET.h5）。为 true 时必须避免整景下载"},
+                        "subset_mode": {"type": "string", "enum": ["aoi_subset", "full_scene"],
+                            "description": "NISAR 下载模式：aoi_subset（按研究区裁剪，推荐）或 full_scene（整景原始 HDF5 下载）"},
+                        "selected_frequency": {"type": "string", "minLength": 1, "maxLength": 16,
+                            "description": "NISAR 裁剪频段（如 A 或 B）"},
+                        "selected_frequencies": {"type": "array", "minItems": 1, "maxItems": 4,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 16},
+                            "description": "可选：同时裁剪的 NISAR 频段列表（如 [\"A\", \"B\"]）"},
+                        "selected_polarizations": {"type": "array", "minItems": 1, "maxItems": 8,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 16},
+                            "description": "NISAR 裁剪极化通道列表（如 [\"HH\", \"HV\"]）"},
+                        "aoi_bbox": {"type": "array", "minItems": 4, "maxItems": 4,
+                            "items": {"type": "number"},
+                            "description": "可选：[west, south, east, north] 裁剪外包框；省略时默认沿用批次冻结的 working_aoi"},
                     }},
             }),
         ),
@@ -1191,15 +1328,36 @@ fn normalize_boundary_item(item: &mut Value) {
             arr.get(3)?.as_f64()?,
         ])
     }) {
-        let area = obj
+        let has_real_geometry = obj.get("geometry").and_then(Value::as_object).is_some();
+        let geom_area = obj
             .get("area_km2")
             .and_then(Value::as_f64)
-            .or_else(|| crate::aoi::bbox_area_km2(bbox_arr));
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let is_sub_province_admin = obj
+            .get("admin_level")
+            .or_else(|| obj.get("level"))
+            .and_then(Value::as_str)
+            .is_some_and(|lvl| {
+                matches!(
+                    lvl.trim().to_ascii_lowercase().as_str(),
+                    "city" | "district" | "county" | "prefecture"
+                )
+            });
+        let area = geom_area.or_else(|| crate::aoi::bbox_area_km2(bbox_arr));
         if let Some(area_km2) = area {
             if obj.get("area_km2").is_none_or(Value::is_null) {
                 obj.insert("area_km2".into(), json!(area_km2));
+                if !has_real_geometry && !obj.contains_key("area_source") {
+                    obj.insert("area_source".into(), json!("bbox_upper_bound"));
+                }
             }
-            if area_km2 > crate::aoi::DEFAULT_MAX_AOI_AREA_KM2 && !obj.contains_key("aoi_guard") {
+            // Concave/mountainous prefectures (e.g. Nyingchi ~114k km² real polygon vs
+            // ~221k km² outer bbox) overestimate by ~2x when measured from outer bbox alone.
+            // Do not falsely trip `oversized_warning` on a city/district candidate before
+            // its real administrative polygon is resolved.
+            let should_warn_oversized = area_km2 > crate::aoi::DEFAULT_MAX_AOI_AREA_KM2
+                && (has_real_geometry || geom_area.is_some() || !is_sub_province_admin);
+            if should_warn_oversized && !obj.contains_key("aoi_guard") {
                 obj.insert(
                     "aoi_guard".into(),
                     json!({

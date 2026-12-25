@@ -29,7 +29,7 @@ pub const TIANDITU_ATTRIBUTION: &str = "国家地理信息公共服务平台（�
 pub const TIANDITU_ADMIN_URL: &str = "https://api.tianditu.gov.cn/v2/administrative";
 /// OSMF and the other boundary sources ask that automated clients identify the
 /// application and a contact. Keep the version equal to `src-tauri/tauri.conf.json`.
-pub const EOSTAGE_USER_AGENT: &str = "EOStage/0.1.3 (+https://github.com/hhanmj/EOStage)";
+pub const EOSTAGE_USER_AGENT: &str = "EOStage/0.1.4 (+https://github.com/hhanmj/EOStage)";
 pub const NOMINATIM_USER_AGENT: &str = EOSTAGE_USER_AGENT;
 
 const MAX_RESULT_LIMIT: usize = 20;
@@ -594,32 +594,66 @@ impl DataVBoundaryProvider {
                 "datav_path",
             )
         })?;
-        let response = self.client.get(endpoint).send().map_err(|_| {
+        let is_loopback = matches!(
+            endpoint.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        );
+        let max_attempts = if is_loopback { 1 } else { 3 };
+        let mut last_err: Option<ContractError> = None;
+        for attempt in 0..max_attempts {
+            match self.client.get(endpoint.clone()).send() {
+                Ok(response) => {
+                    if response.status().is_success() {
+                        return read_bounded_json(response, MAX_RESPONSE_BYTES, "DataV 行政区服务");
+                    }
+                    let status = response.status().as_u16();
+                    let rate_limited = status == 429
+                        || response
+                            .headers()
+                            .get("x-tengine-error")
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|value| {
+                                value.eq_ignore_ascii_case("denied by rate limit")
+                            });
+                    let err = if preserve_http_status {
+                        datav_http_error(status, rate_limited)
+                    } else {
+                        boundary_error(
+                            "BOUNDARY_PROVIDER_HTTP_ERROR",
+                            "DataV 行政区服务返回错误，请稍后重试",
+                            "http_status",
+                        )
+                    };
+                    let retryable = rate_limited || (500..=599).contains(&status);
+                    if retryable && attempt + 1 < max_attempts {
+                        last_err = Some(err);
+                        std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err = boundary_error(
+                        "BOUNDARY_PROVIDER_UNAVAILABLE",
+                        "DataV 行政区服务暂时不可用，请稍后重试",
+                        "request_failed",
+                    );
+                    if attempt + 1 < max_attempts {
+                        last_err = Some(err);
+                        std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
             boundary_error(
                 "BOUNDARY_PROVIDER_UNAVAILABLE",
                 "DataV 行政区服务暂时不可用，请稍后重试",
                 "request_failed",
             )
-        })?;
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let rate_limited = status == 429
-                || response
-                    .headers()
-                    .get("x-tengine-error")
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| value.eq_ignore_ascii_case("denied by rate limit"));
-            return Err(if preserve_http_status {
-                datav_http_error(status, rate_limited)
-            } else {
-                boundary_error(
-                    "BOUNDARY_PROVIDER_HTTP_ERROR",
-                    "DataV 行政区服务返回错误，请稍后重试",
-                    "http_status",
-                )
-            });
-        }
-        read_bounded_json(response, MAX_RESPONSE_BYTES, "DataV 行政区服务")
+        }))
     }
 
     /// Resolve one DataV geometry by an already-authoritative six-digit adcode.

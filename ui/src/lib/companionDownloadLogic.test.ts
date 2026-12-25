@@ -17,7 +17,9 @@ if (typeof globalThis.localStorage === "undefined") {
 }
 
 import {
+  areScenesEligibleForSentinel1Orbit,
   isSarCompanionResource,
+  isSentinel1OrbitScene,
   isSentinel1Resource,
   getDefaultPreciseOrbit,
   getSavedCompanionOrbitPreference,
@@ -40,6 +42,51 @@ test("companionDownloadLogic test suite", async (suite) => {
     assert.strictEqual(isSentinel1Resource("science.opera.rtc-s1.v1"), false);
     assert.strictEqual(isSentinel1Resource("science.mpc.sentinel-1-rtc.v1"), false);
     assert.strictEqual(isSentinel1Resource("science.comet.licsar.v1"), false);
+
+    // Substring collision & non-POEORB exclusions (P1-2)
+    assert.strictEqual(isSentinel1Resource("science.isro.irs1a.liss.v1"), false);
+    assert.strictEqual(isSentinel1Resource("science.gee.s1-grd.v1"), false);
+    assert.strictEqual(isSentinel1Resource("orbit.sentinel-1.poeorb.v1"), false);
+    assert.strictEqual(isSentinel1Resource("science.swot.l2-hr.hydrology.v1"), false);
+    assert.strictEqual(isSentinel1Resource("science.alos-2.palsar-2.scansar-l1.1.v1"), false);
+    assert.strictEqual(isSentinel1Resource("science.nisar.l.rslc.provisional.v1"), false);
+    assert.strictEqual(isSentinel1Resource("science.nisar.s.ssar.rslc.v1"), false);
+    assert.strictEqual(isSarCompanionResource("science.isro.irs1a.liss.v1"), false);
+    assert.strictEqual(isSarCompanionResource("science.swot.l2-hr.hydrology.v1"), false);
+
+    // Positive scene-level orbit check
+    const s1Scene = {
+      scene_id: "S1A_IW_SLC__1SDV_20260101T000000_20260101T000027_000001",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+    } as SceneRow;
+    const swotScene = {
+      scene_id: "SWOT_L2_HR_RiverSP_001",
+      platform: "SWOT",
+    } as SceneRow;
+    const alosScene = {
+      scene_id: "ALOS2123456789-260101",
+      platform: "ALOS-2",
+    } as SceneRow;
+    const irs1aScene = {
+      scene_id: "IRS1A_LISS1_19900101",
+      platform: "IRS-1A",
+    } as SceneRow;
+    const operaScene = {
+      scene_id: "OPERA_L2_RTC-S1_T123",
+      platform: "Sentinel-1A",
+      native_metadata: { logical_dataset: "science.opera.rtc-s1.v1" },
+    } as SceneRow;
+    assert.strictEqual(isSentinel1OrbitScene(s1Scene), true);
+    assert.strictEqual(isSentinel1OrbitScene(swotScene), false);
+    assert.strictEqual(isSentinel1OrbitScene(alosScene), false);
+    assert.strictEqual(isSentinel1OrbitScene(irs1aScene), false);
+    assert.strictEqual(isSentinel1OrbitScene(operaScene), false);
+    assert.strictEqual(areScenesEligibleForSentinel1Orbit([s1Scene], "science.sentinel-1.standard.v1"), true);
+    assert.strictEqual(areScenesEligibleForSentinel1Orbit([swotScene], "science.sentinel-1.standard.v1"), false);
+    assert.strictEqual(areScenesEligibleForSentinel1Orbit([alosScene], "science.sentinel-1.standard.v1"), false);
+    assert.strictEqual(areScenesEligibleForSentinel1Orbit([irs1aScene], "science.isro.irs1a.liss.v1"), false);
+    assert.strictEqual(areScenesEligibleForSentinel1Orbit([operaScene], "science.sentinel-1.standard.v1"), false);
 
     // SLC / Burst default true, GRD default false
     assert.strictEqual(getDefaultPreciseOrbit("science.sentinel-1.standard.v1", "SLC"), true);

@@ -14,6 +14,7 @@ import {
 import {
   computeSceneFocusCamera,
   safeMapPointerLonLat,
+  snapMercatorNorthIfSkewed,
 } from "./maplibreGuardrails.ts";
 import { MAP_DRAG_PAN_OPTIONS } from "./maplibreRuntime.ts";
 
@@ -605,7 +606,7 @@ export function syncAoiLayers(map: MapLibreMap, data: FeatureCollection): void {
       type: "fill",
       source: AOI_SOURCE_ID,
       filter: ["==", ["get", "kind"], "aoi-fill"],
-      paint: { "fill-color": "#0d9488", "fill-opacity": 0.14 },
+      paint: { "fill-color": "#0d9488", "fill-opacity": 0 },
     });
   }
   if (!map.getLayer(AOI_LINE_LAYER_ID)) {
@@ -873,6 +874,9 @@ export function attachAoiDrawController(
   return {
     syncVisuals,
     setMode(mode: AoiInteractionMode) {
+      if (mode !== "idle" && projection === "mercator") {
+        snapMercatorNorthIfSkewed(map);
+      }
       machine.setMode(mode);
       applyInteractionForMode();
       syncVisuals();
@@ -885,10 +889,11 @@ export function attachAoiDrawController(
       projection = next;
     },
     focusBbox(bbox: Bbox, geojson?: unknown) {
+      const isMercator = projection === "mercator";
       const cmd = computeSceneFocusCamera({
         bbox,
         geojson,
-        currentBearing: map.getBearing(),
+        currentBearing: isMercator ? 0 : map.getBearing(),
         width: map.getContainer()?.clientWidth ?? 640,
         maxZoom: 12,
         padding: 28,
@@ -898,13 +903,22 @@ export function attachAoiDrawController(
         ),
       });
       if (!cmd) return;
+      const targetBearing = isMercator ? 0 : cmd.bearing;
+      const mercatorPitch = isMercator ? { pitch: 0 } : {};
       if (cmd.kind === "flyTo") {
-        map.flyTo({ center: cmd.center, zoom: cmd.zoom, bearing: cmd.bearing, duration: cmd.duration });
+        map.flyTo({
+          center: cmd.center,
+          zoom: cmd.zoom,
+          bearing: targetBearing,
+          ...mercatorPitch,
+          duration: cmd.duration,
+        });
       } else {
         map.fitBounds(cmd.bounds, {
           padding: cmd.padding,
           maxZoom: cmd.maxZoom,
-          bearing: cmd.bearing,
+          bearing: targetBearing,
+          ...mercatorPitch,
           duration: cmd.duration,
         });
       }

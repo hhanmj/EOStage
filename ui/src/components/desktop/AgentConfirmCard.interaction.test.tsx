@@ -12,9 +12,14 @@ import type {
 import { findTerminalProgressForPlan } from "../../shell/api/agentConversationLogic";
 import type { ApplicationTask } from "../../shell/api/types";
 import { getPreciseOrbitPreference } from "../../lib/preciseOrbitPreferences";
+import {
+  rememberApprovedNisarSubset,
+  clearApprovedNisarSubsets,
+} from "../../shell/api/approvedOutputDirMemory";
 
 test.afterEach(() => {
   cleanup();
+  clearApprovedNisarSubsets();
 });
 
 const baseSnapshot = {
@@ -1054,6 +1059,293 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
       assert.strictEqual(queryByRole("button", { name: "拒绝" }), null);
 
       unmount();
+    }
+  );
+
+  // 19. expired confirm card recovery: 显示「重新生成计划」按钮并触发回调
+  await suite.test(
+    "19. expired confirm card recovery: 已失效卡片展示一键重新生成按钮并触发 onRegeneratePlan",
+    () => {
+      const planId = "plan-exp-1";
+      const confirmItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 21,
+        run_id: "run-exp-1",
+        plan_id: planId,
+        plan_hash: "hash-exp-1",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+        },
+        approval: {
+          decision: "manual",
+          mode: "confirm_changes",
+          card_reasons: ["size_unknown"],
+        },
+        auto_executed: false,
+      };
+      const expiredProgress: StreamProgressCardItem = {
+        kind: "progress_card",
+        seq: 22,
+        run_id: "run-exp-1",
+        plan_id: planId,
+        step_index: null,
+        tool_id: null,
+        status: "expired",
+        code: "plan_expired",
+        created_task_ids: [],
+      };
+      let regeneratedPlanId: string | null = null;
+      const { getByTestId, unmount } = render(
+        <AgentConfirmCard
+          item={confirmItem}
+          subsequentProgress={expiredProgress}
+          onRegeneratePlan={(it) => {
+            regeneratedPlanId = it.plan_id;
+          }}
+        />
+      );
+      const regenBtn = getByTestId("agent-confirm-regenerate-btn");
+      assert.ok(regenBtn !== null);
+      fireEvent.click(regenBtn);
+      assert.strictEqual(regeneratedPlanId, planId);
+      unmount();
+    }
+  );
+
+  // 20. NISAR explicit subset card: 展示频段、极化、子集估算体积，并在切换勾选后实时切换体积与回传参数
+  await suite.test(
+    "20. NISAR explicit subset card: 展示频段/极化/子集体积，并随勾选状态切换",
+    () => {
+      const confirmItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 23,
+        run_id: "run-nisar-sub-1",
+        plan_id: "plan-nisar-sub-1",
+        plan_hash: "hash-nisar-sub-1",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+          estimated_bytes: 620_000_000,
+          nisar_subset: true,
+          subset_mode: "aoi_subset",
+          selected_frequency: "A",
+          selected_polarizations: ["HH", "HV"],
+          estimated_subset_bytes: 620_000_000,
+          full_scene_bytes: 123_000_000_000,
+        },
+        approval: {
+          decision: "manual",
+          mode: "confirm_changes",
+          card_reasons: [],
+        },
+        auto_executed: false,
+      };
+      const approvals: Array<{ nisarSubset?: boolean }> = [];
+      const { getByTestId, getByText, getByRole, unmount } = render(
+        <AgentConfirmCard
+          item={confirmItem}
+          onApprove={(_planId, _snap, _dir, _orb, opts) => {
+            approvals.push(opts ?? {});
+          }}
+        />
+      );
+      const params = getByTestId("agent-confirm-nisar-subset-params");
+      assert.ok(params.textContent?.includes("频段 A"));
+      assert.ok(params.textContent?.includes("极化 HH+HV"));
+      const subsetToggle = getByTestId("agent-confirm-nisar-subset") as HTMLInputElement;
+      assert.strictEqual(subsetToggle.checked, true);
+      assert.ok(getByText(/整景约/) !== null);
+
+      fireEvent.click(getByRole("button", { name: "加入下载队列" }));
+      assert.deepStrictEqual(approvals[0], { nisarSubset: true });
+
+      fireEvent.click(subsetToggle);
+      assert.strictEqual(subsetToggle.checked, false);
+      fireEvent.click(getByRole("button", { name: "加入下载队列" }));
+      assert.deepStrictEqual(approvals[1], { nisarSubset: false });
+
+      unmount();
+    }
+  );
+
+  // 21. regenerateDisabled blocks clicking expired-card regenerate button while another run/card is active
+  await suite.test(
+    "21. expired confirm card: regenerateDisabled=true 时禁用按钮并阻止触发 onRegeneratePlan",
+    () => {
+      const confirmItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 24,
+        run_id: "run-exp-disabled",
+        plan_id: "plan-exp-disabled",
+        plan_hash: "hash-exp-disabled",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+        },
+        auto_executed: false,
+      };
+      const expiredProgress: StreamProgressCardItem = {
+        kind: "progress_card",
+        seq: 25,
+        run_id: "run-exp-disabled",
+        plan_id: "plan-exp-disabled",
+        step_index: null,
+        tool_id: null,
+        status: "expired",
+        code: "plan_expired",
+        created_task_ids: [],
+      };
+      let called = false;
+      const { getByTestId, unmount } = render(
+        <AgentConfirmCard
+          item={confirmItem}
+          subsequentProgress={expiredProgress}
+          regenerateDisabled
+          onRegeneratePlan={() => {
+            called = true;
+          }}
+        />
+      );
+      const regenBtn = getByTestId("agent-confirm-regenerate-btn") as HTMLButtonElement;
+      assert.strictEqual(regenBtn.disabled, true);
+      fireEvent.click(regenBtn);
+      assert.strictEqual(called, false);
+      unmount();
+    }
+  );
+
+  // 22. unsupported NISAR product hides subset toggle; dual-freq displays A+B
+  await suite.test(
+    "22. NISAR confirm card: nisar_subset_available=false 隐藏裁剪勾选；双频显示 A+B",
+    () => {
+      const gcovItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 26,
+        run_id: "run-nisar-gcov",
+        plan_id: "plan-nisar-gcov",
+        plan_hash: "hash-nisar-gcov",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR GCOV",
+          nisar_subset_available: false,
+        },
+        auto_executed: false,
+      };
+      const view1 = render(<AgentConfirmCard item={gcovItem} />);
+      assert.ok(view1.queryByTestId("agent-confirm-nisar-subset") === null);
+      view1.unmount();
+
+      const dualItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 27,
+        run_id: "run-nisar-dual",
+        plan_id: "plan-nisar-dual",
+        plan_hash: "hash-nisar-dual",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+          nisar_subset: true,
+          nisar_subset_available: true,
+          subset_mode: "aoi_subset",
+          selected_frequencies: ["A", "B"],
+          selected_polarizations: ["HH"],
+          estimated_subset_bytes: 1_200_000_000,
+          full_scene_bytes: 120_000_000_000,
+        },
+        auto_executed: false,
+      };
+      const view2 = render(<AgentConfirmCard item={dualItem} />);
+      const params = view2.getByTestId("agent-confirm-nisar-subset-params");
+      assert.ok(params.textContent?.includes("频段 A+B"));
+      assert.ok(params.textContent?.includes("极化 HH"));
+      view2.unmount();
+    }
+  );
+
+  // 23. auto_executed & manual uncheck remount preserve unchecked state and full-scene size
+  await suite.test(
+    "23. NISAR confirm card: auto_executed 与手动取消勾选重挂载均保持未勾选与全景体积",
+    () => {
+      const autoItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 28,
+        run_id: "run-nisar-auto-full",
+        plan_id: "plan-nisar-auto-full",
+        plan_hash: "hash-nisar-auto-full",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+          nisar_subset_available: true,
+          estimated_bytes: 120_000_000_000,
+          estimated_subset_bytes: 600_000_000,
+          full_scene_bytes: 120_000_000_000,
+        },
+        auto_executed: true,
+      };
+      const autoView = render(<AgentConfirmCard item={autoItem} />);
+      const autoToggle = autoView.getByTestId("agent-confirm-nisar-subset") as HTMLInputElement;
+      assert.equal(autoToggle.checked, false);
+      assert.ok(/120(\.0)?\s*GB|111\.8\s*GB/.test(autoView.container.textContent ?? ""));
+      autoView.unmount();
+
+      // Pending card -> user manually unchecks -> approves -> remount as approved
+      const pendingItem: StreamConfirmCardItem = {
+        kind: "confirm_card",
+        seq: 29,
+        run_id: "run-nisar-manual-full",
+        plan_id: "plan-nisar-manual-full",
+        plan_hash: "hash-nisar-manual-full",
+        snapshot: {
+          ...baseSnapshot,
+          source: "asf.nasa.earthdata",
+          source_display_name_zh: "NISAR L-band RSLC",
+          nisar_subset_available: true,
+          estimated_bytes: 120_000_000_000,
+          estimated_subset_bytes: 600_000_000,
+          full_scene_bytes: 120_000_000_000,
+        },
+        auto_executed: false,
+      };
+      const approvals: Array<{ nisarSubset?: boolean }> = [];
+      const firstView = render(
+        <AgentConfirmCard
+          item={pendingItem}
+          onApprove={(planId, _snap, _dir, _orb, opts) => {
+            approvals.push(opts ?? {});
+            rememberApprovedNisarSubset(planId, opts?.nisarSubset);
+          }}
+        />
+      );
+      const toggle1 = firstView.getByTestId("agent-confirm-nisar-subset") as HTMLInputElement;
+      assert.equal(toggle1.checked, true);
+      fireEvent.click(toggle1);
+      assert.equal(toggle1.checked, false);
+      fireEvent.click(firstView.getByRole("button", { name: "加入下载队列" }));
+      assert.deepStrictEqual(approvals[0], { nisarSubset: false });
+      firstView.unmount();
+
+      const approvedProgress: StreamProgressCardItem = {
+        kind: "progress_card",
+        seq: 30,
+        run_id: "run-nisar-manual-full",
+        plan_id: "plan-nisar-manual-full",
+        status: "approved",
+        created_task_ids: ["nisar_sub_1"],
+      };
+      const remountedView = render(
+        <AgentConfirmCard item={pendingItem} subsequentProgress={approvedProgress} />
+      );
+      const toggle2 = remountedView.getByTestId("agent-confirm-nisar-subset") as HTMLInputElement;
+      assert.equal(toggle2.checked, false);
+      assert.ok(/120(\.0)?\s*GB|111\.8\s*GB/.test(remountedView.container.textContent ?? ""));
+      remountedView.unmount();
     }
   );
 });

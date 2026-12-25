@@ -27,6 +27,8 @@ export interface AgentPlanCardProps {
   sourceNames?: Readonly<Record<string, string>>;
   progressStatus?: string | null;
   progressCode?: string | null;
+  /** 按步骤索引投影的独立状态数组（由 projectPlanStepStatuses 计算）；优先于全局 progressStatus */
+  stepStatuses?: ReadonlyArray<string>;
 }
 
 export function AgentPlanCard({
@@ -34,6 +36,7 @@ export function AgentPlanCard({
   sourceNames,
   progressStatus = null,
   progressCode = null,
+  stepStatuses,
 }: AgentPlanCardProps) {
   const { t } = useI18n();
   const approvalProj = projectApproval(
@@ -41,14 +44,12 @@ export function AgentPlanCard({
     item.auto_executed
   );
   const isAuto = approvalProj.kind === "auto";
-  const isRunning =
-    progressStatus === "running" ||
-    item.steps.some(
-      (st) => projectPlanStepStatus(st.status, progressStatus, progressCode) === "running"
-    );
-  const effectiveStepStatuses = item.steps.map((st) =>
-    projectPlanStepStatus(st.status, progressStatus, progressCode)
+  const effectiveStepStatuses = item.steps.map((st, sIdx) =>
+    stepStatuses && typeof stepStatuses[sIdx] === "string"
+      ? stepStatuses[sIdx]
+      : projectPlanStepStatus(st.status, progressStatus, progressCode)
   );
+  const isRunning = effectiveStepStatuses.some((status) => status === "running");
   const headerStatus = resolvePlanHeaderStatus(effectiveStepStatuses);
   const headerStatusLabel = t(resolveAgentStatusPresentation(headerStatus).labelKey);
 
@@ -93,11 +94,7 @@ export function AgentPlanCard({
       <div className={cn("eo-concentric-inner p-3 space-y-1", isRunning && "eo-artifact-card-pulse")}>
         {item.steps.map((st, sIdx) => {
           const disclosureText = disclosureLine(st.disclosure, sourceNames);
-          const effectiveStatus = projectPlanStepStatus(
-            st.status,
-            progressStatus,
-            progressCode
-          );
+          const effectiveStatus = effectiveStepStatuses[sIdx] ?? "pending";
           const statusLabel = planStepStatusLabelZh(effectiveStatus);
           return (
             <div

@@ -7720,6 +7720,85 @@
           },
           "default": [],
           "description": "Compact bounded preview of the selected products in this confirm card."
+        },
+        "nisar_subset": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null,
+          "description": "Whether this create_task card creates a NISAR AOI subset task instead of a full-scene download."
+        },
+        "nisar_subset_available": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null,
+          "description": "Whether all create_task steps covered by this card support client V2 remote-range NISAR RSLC AOI subsetting."
+        },
+        "subset_mode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "aoi_subset",
+            "full_scene",
+            null
+          ],
+          "default": null,
+          "description": "Explicit NISAR download mode frozen on this card (aoi_subset or full_scene)."
+        },
+        "selected_frequency": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Selected primary NISAR frequency group (for example A or B)."
+        },
+        "selected_frequencies": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": null,
+          "description": "All selected NISAR frequency groups when explicitly chosen."
+        },
+        "selected_polarizations": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": null,
+          "description": "Selected NISAR polarization channels (for example HH, HV)."
+        },
+        "full_scene_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "default": null,
+          "description": "Estimated full-scene total bytes before AOI subsetting."
+        },
+        "estimated_subset_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "default": null,
+          "description": "Pre-HDF5 metadata estimate of subset download bytes for the selected AOI, frequency and polarizations."
         }
       }
     },

@@ -52,6 +52,51 @@ pub struct DesktopGeeAgentService {
     pub inner: AgentApplication,
 }
 
+fn nisar_subset_error_class(code: &str) -> ErrorClass {
+    let upper = code.to_ascii_uppercase();
+    if upper.contains("AUTH")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("UNAUTHORIZED")
+        || upper.contains("FORBIDDEN")
+        || upper.contains("SESSION")
+    {
+        ErrorClass::Authentication
+    } else if upper.contains("UNSUPPORTED") {
+        ErrorClass::Unsupported
+    } else if upper.contains("MISSING")
+        || upper.contains("INVALID")
+        || upper.contains("EMPTY")
+        || upper.contains("NO_ELIGIBLE")
+        || upper.contains("NO_COMMON_POLARIZATION")
+        || upper.contains("REQUEST_INVALID")
+    {
+        ErrorClass::InvalidParameters
+    } else {
+        ErrorClass::Business
+    }
+}
+
+fn normalize_nisar_frequency_strict(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("A") || trimmed.eq_ignore_ascii_case("frequencyA") {
+        Some("A")
+    } else if trimmed.eq_ignore_ascii_case("B") || trimmed.eq_ignore_ascii_case("frequencyB") {
+        Some("B")
+    } else {
+        None
+    }
+}
+
+fn is_valid_wgs84_bbox(b: [f64; 4]) -> bool {
+    b.iter().all(|x| x.is_finite())
+        && b[0] >= -180.0
+        && b[2] <= 180.0
+        && b[1] >= -90.0
+        && b[3] <= 90.0
+        && b[2] > b[0]
+        && b[3] > b[1]
+}
+
 impl DesktopGeeAgentService {
     /// Strict session isolation: extension tools must NEVER fall back to
     /// reading the global Manual Workbench AOI (`application_working_aoi`).
@@ -494,20 +539,39 @@ impl UnifiedApplication for DesktopGeeAgentService {
         options: &Value,
     ) -> Result<Value, ErrorClass> {
         // Agent subset fidelity: when the user checked "按 AOI 范围裁剪" on the
-        // Agent confirm card (baked into the approved plan as
-        // options.nisar_subset), a NISAR RSLC batch must create a real AOI
-        // subset task (prepare → confirm → start, preserving frequency,
-        // polarizations, AOI bbox and the *_SUBSET.h5 output) — never degrade
-        // into a full-scene download of tens of GB.
-        if options.get("nisar_subset").and_then(Value::as_bool) == Some(true) {
+        // Agent confirm card (or the Agent proposed create_task with explicit
+        // options.nisar_subset / options.subset_mode = "aoi_subset"), a NISAR
+        // RSLC batch must create a real AOI subset task (prepare -> confirm ->
+        // start, preserving frequency, polarizations, AOI bbox and the
+        // *_SUBSET.h5 output) — never degrade into a full-scene download.
+        let explicit_subset = options.get("nisar_subset").and_then(Value::as_bool);
+        let explicit_mode = options.get("subset_mode").and_then(Value::as_str);
+        let want_subset = explicit_subset == Some(true)
+            || (explicit_subset.is_none() && explicit_mode == Some("aoi_subset"));
+        if want_subset {
             if let Some(result) =
                 self.try_create_nisar_subset_task(batch_id, revision, item_ids, options)?
             {
                 return Ok(result);
             }
         }
+        // Strip Agent-only NISAR subset keys before forwarding to
+        // UnifiedCreateTaskOptions (which uses deny_unknown_fields).
+        let mut forwarded = options.clone();
+        if let Some(obj) = forwarded.as_object_mut() {
+            for key in [
+                "nisar_subset",
+                "subset_mode",
+                "selected_frequency",
+                "selected_frequencies",
+                "selected_polarizations",
+                "aoi_bbox",
+            ] {
+                obj.remove(key);
+            }
+        }
         self.inner
-            .application_create_task(batch_id, revision, item_ids, options)
+            .application_create_task(batch_id, revision, item_ids, &forwarded)
     }
     fn application_task_action(
         &self,
@@ -1143,6 +1207,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
+                        "admin_code": {
+                            "type": "string",
+                            "description": "可选：admin_boundary_search 返回的精确 admin_code（如 datav:540400 或 nominatim:relation:123）；传入时将解析真实多边形面积做校验，避免大型凹多边形地市被外包框误报超限"
+                        },
                         "bbox": {
                             "type": "array",
                             "items": { "type": "number" },
@@ -1989,8 +2057,8 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     prompt.push_str(
         "## NISAR Range V2 规则\n\
          - `nisar_gcov`、`nisar_gunw`、`nisar_rslc`、`nisar_gslc` 支持 `remote_range` 按研究区局部裁剪下载；严禁声称无法裁剪。\n\
-         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并调用 `nisar_create_subset_task`。\n\
-         - 对 NISAR RSLC 景的按研究区裁剪下载：优先调用 `nisar_create_subset_task`（保留频段/极化/AOI 并产出 `*_SUBSET.h5`）；若走通用 `create_task`，确认卡上的「按 AOI 范围裁剪」勾选会随方案生效——不得在预检已给出子集体积估算后，仍以通用 `create_task` 创建数十 GB 的整景下载任务。\n\n",
+         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并按权限模式提交裁剪下载。\n\
+         - 在 `confirm_changes` 模式下创建 NISAR RSLC 按研究区裁剪下载任务时，请直接通过 `propose_plan` 提交 `create_task`，在 `input.options` 中显式填写 `nisar_subset: true`、`subset_mode: \"aoi_subset\"`、`selected_frequency`、`selected_polarizations`（及可选 `aoi_bbox`），使确认卡直接展示裁剪频段/极化与准确子集体积估算；自动批准模式下可直接调用 `nisar_create_subset_task`。\n\n",
     );
     let gee_flood_hint = if gee_active {
         " 或 `gee_cloud_analyze`"
@@ -1999,7 +2067,7 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(&format!(
         "## Disaster Response Playbooks\n\
-         - 灾害定位：未知坐标时先用 `global_disaster_search`，过大/重名行政区先 `aoi_validate_boundary` 再 `working_aoi_set`。\n\
+         - 灾害定位：未知坐标时先用 `global_disaster_search`；仅在边界存在重名歧义或缺少官方 `admin_code` 的超大未知区域时才先 `aoi_validate_boundary`（有 `datav:`/`nominatim:` 精确编码时直接传 `admin_code` 给 `working_aoi_set` 以保留真实多边形）。\n\
          - 地震/洪涝/山火/滑坡：按场景组合 Sentinel-1/NISAR（走 Range V2）、Sentinel-2/Landsat{gee_flood_hint} 与 DEM。\n\n"
     ));
     let web_search_enabled = app_data_dir
@@ -2829,11 +2897,89 @@ impl DesktopGeeAgentService {
         }
     }
 
+    fn parse_validate_boundary_admin_code(raw: &str) -> Result<(String, String), &'static str> {
+        if raw.is_empty() || raw.chars().count() > 160 || raw.chars().any(char::is_control) {
+            return Err("admin_code 格式无效（包含控制字符或超长）");
+        }
+        if let Some(id) = raw.strip_prefix("datav:") {
+            let trimmed = id.trim();
+            if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(("datav".to_owned(), trimmed.to_owned()));
+            }
+            return Err("datav admin_code 必须是 6 位数字编码");
+        }
+        if raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(("datav".to_owned(), raw.to_owned()));
+        }
+        let nom_id = raw.strip_prefix("nominatim:").map(str::trim).unwrap_or(raw);
+        if let Some((kind, num)) = nom_id.split_once(':') {
+            if matches!(kind, "node" | "way" | "relation")
+                && num.parse::<u64>().ok().is_some_and(|v| v > 0)
+            {
+                return Ok(("nominatim".to_owned(), format!("{kind}:{num}")));
+            }
+        }
+        Err("不支持的 admin_code 前缀或格式；仅支持 datav:XXXXXX 或 nominatim:<node|way|relation>:<id>")
+    }
+
     fn execute_aoi_validate_boundary(&self, input: &Value) -> Value {
-        let candidate_bbox = input
+        let mut candidate_bbox = input
             .get("bbox")
             .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
             .or_else(|| self.resolve_working_bbox());
+        let resolved_geometry = match input.get("admin_code").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let (provider, provider_object_id) =
+                    match Self::parse_validate_boundary_admin_code(raw.trim()) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => {
+                            return json!({
+                                "ok": false,
+                                "tool_id": "aoi_validate_boundary",
+                                "error": "INVALID_ADMIN_CODE",
+                                "message_zh": msg,
+                            });
+                        }
+                    };
+                match self.inner.0.admin_boundary_resolve(
+                    &insar_application_service::AdminBoundaryResolveRequest {
+                        provider,
+                        provider_object_id,
+                    },
+                ) {
+                    Ok(res) => {
+                        if candidate_bbox.is_none() {
+                            let rb = [res.bbox.west, res.bbox.south, res.bbox.east, res.bbox.north];
+                            if insar_agent::aoi::is_valid_bbox(rb) {
+                                candidate_bbox = Some(rb);
+                            }
+                        }
+                        if res.geometry.is_none() {
+                            return json!({
+                                "ok": false,
+                                "tool_id": "aoi_validate_boundary",
+                                "error": "ADMIN_BOUNDARY_GEOMETRY_MISSING",
+                                "message_zh": "该行政区编码未返回有效多边形几何，无法完成校验",
+                            });
+                        }
+                        res.geometry
+                    }
+                    Err(err) => {
+                        return json!({
+                            "ok": false,
+                            "tool_id": "aoi_validate_boundary",
+                            "error": "ADMIN_BOUNDARY_RESOLVE_FAILED",
+                            "code": err.code(),
+                            "message_zh": "行政区编码解析失败，请核对编码或重试",
+                        });
+                    }
+                }
+            }
+            _ => None,
+        };
+        let geom_map = resolved_geometry
+            .as_ref()
+            .and_then(insar_agent::aoi::geometry);
         let reference = match (
             input.get("reference_lat").and_then(Value::as_f64),
             input.get("reference_lon").and_then(Value::as_f64),
@@ -2856,7 +3002,8 @@ impl DesktopGeeAgentService {
         {
             config.max_centroid_drift_km = max_drift;
         }
-        let report = insar_agent::aoi::validate_place_aoi(None, candidate_bbox, reference, &config);
+        let report =
+            insar_agent::aoi::validate_place_aoi(geom_map, candidate_bbox, reference, &config);
         json!({
             "ok": true,
             "tool_id": "aoi_validate_boundary",
@@ -2941,12 +3088,56 @@ impl DesktopGeeAgentService {
             }
         };
 
-        let chosen_freq = input
-            .get("selected_frequency")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        let explicit_freqs: Option<Vec<String>> = if let Some(arr) =
+            input.get("selected_frequencies").and_then(Value::as_array)
+        {
+            if arr.is_empty() {
+                return json!({
+                    "ok": false,
+                    "source_batch_id": source_batch_id,
+                    "error": "INVALID_NISAR_FREQUENCY",
+                });
+            }
+            let mut normalized = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(code) = item.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if !normalized.iter().any(|existing| existing == code) {
+                    normalized.push(code.to_owned());
+                }
+            }
+            Some(normalized)
+        } else {
+            None
+        };
+        let explicit_primary_freq: Option<String> = match input.get("selected_frequency") {
+            Some(v) if !v.is_null() => {
+                let Some(code) = v.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if let Some(ref listed) = explicit_freqs {
+                    if listed.first().map(String::as_str) != Some(code) {
+                        return json!({
+                            "ok": false,
+                            "source_batch_id": source_batch_id,
+                            "error": "INVALID_NISAR_FREQUENCY",
+                        });
+                    }
+                }
+                Some(code.to_owned())
+            }
+            _ => explicit_freqs.as_ref().and_then(|v| v.first().cloned()),
+        };
+        let chosen_freq = explicit_primary_freq
             .or_else(|| {
                 preflight
                     .common_selections
@@ -3054,15 +3245,8 @@ impl DesktopGeeAgentService {
                     expected_workbench_revision,
                     subset_draft_geometry,
                     selected_frequency: freq.clone(),
-                    selected_frequencies: input
-                        .get("selected_frequencies")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
+                    selected_frequencies: explicit_freqs
+                        .clone()
                         .unwrap_or_else(|| vec![freq.clone()]),
                     selected_polarizations: pols.clone(),
                     concat_adjacent_rslc_frames: false,
@@ -3104,10 +3288,12 @@ impl DesktopGeeAgentService {
         })
     }
 
-    /// Agent subset fidelity gate: returns Some(result) when this create_task
-    /// call must become a NISAR AOI subset task (user checked "按 AOI 范围裁剪"
-    /// on the confirm card for a NISAR RSLC batch), otherwise None so the
-    /// caller falls through to the generic full-scene path.
+    /// Agent subset fidelity gate: ALWAYS fails closed when `want_subset` is
+    /// true. Accepts both ASF Earthdata (`asf.nasa.earthdata`) and Bhoonidhi
+    /// S-band (`isro.nrsc.bhoonidhi`) NISAR RSLC batches; rejects any
+    /// unsupported batch or subset failure with `Err(ErrorClass)` so the
+    /// executor never records a fake `"done"` or silently degrades into a
+    /// full-scene download.
     fn try_create_nisar_subset_task(
         &self,
         batch_id: &str,
@@ -3116,31 +3302,43 @@ impl DesktopGeeAgentService {
         options: &Value,
     ) -> Result<Option<Value>, ErrorClass> {
         if item_ids.is_empty() {
-            return Ok(None);
+            return Err(ErrorClass::InvalidParameters);
         }
-        let is_nisar_rslc = self
+        let subset_check = self
             .with_store(|store| {
                 let Some(batch) = store.load_search_batch(batch_id).ok().flatten() else {
-                    return false;
+                    return (false, false);
                 };
-                if batch.provider_id != "asf.nasa.earthdata" {
-                    return false;
+                let provider_ok = matches!(
+                    batch.provider_id.as_str(),
+                    insar_provider::catalog::NISAR_PROVIDER_ID
+                        | insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+                );
+                if !provider_ok {
+                    return (false, false);
                 }
+                let batch_logical = batch
+                    .query
+                    .get("logical_dataset")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut found = 0usize;
                 let mut all_rslc = true;
                 for item in &batch.candidates {
                     if !item_ids.iter().any(|id| id == &item.item_id) {
                         continue;
                     }
-                    if !Self::is_nisar_rslc_logical_dataset(item) {
+                    found += 1;
+                    if !Self::is_nisar_rslc_logical_dataset(item, batch_logical) {
                         all_rslc = false;
                         break;
                     }
                 }
-                all_rslc
+                (true, found > 0 && all_rslc)
             })
             .map_err(|_| ErrorClass::Internal)?;
-        if !is_nisar_rslc {
-            return Ok(None);
+        if !matches!(subset_check, (true, true)) {
+            return Err(ErrorClass::Unsupported);
         }
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(ErrorClass::Internal);
@@ -3174,34 +3372,93 @@ impl DesktopGeeAgentService {
                 .unwrap_or(4)
                 .clamp(1, 8),
         });
-        let Some(aoi) = &batch_aoi else {
-            // A NISAR RSLC batch without a frozen AOI cannot subset at all:
-            // fail loudly instead of silently degrading to a full-scene download.
-            return Ok(Some(json!({
-                "ok": false,
-                "error": "NISAR_SUBSET_AOI_MISSING",
-                "message": "该 NISAR RSLC 批次缺少冻结 AOI 研究区几何，无法创建 AOI 裁剪任务；已阻止整景下载回退。请先绑定研究区后再提交。",
-            })));
-        };
         if let Some(obj) = input.as_object_mut() {
-            obj.insert("aoi_geojson".to_owned(), Value::Object(aoi.clone()));
+            let norm_freqs: Option<Vec<String>> = match options.get("selected_frequencies") {
+                Some(raw) => {
+                    let arr = raw.as_array().ok_or(ErrorClass::InvalidParameters)?;
+                    if arr.is_empty() {
+                        return Err(ErrorClass::InvalidParameters);
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let code = entry
+                            .as_str()
+                            .and_then(normalize_nisar_frequency_strict)
+                            .ok_or(ErrorClass::InvalidParameters)?;
+                        if !out.iter().any(|existing| existing == code) {
+                            out.push(code.to_owned());
+                        }
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let norm_primary: Option<String> = match options.get("selected_frequency") {
+                Some(raw) => {
+                    let code = raw
+                        .as_str()
+                        .and_then(normalize_nisar_frequency_strict)
+                        .ok_or(ErrorClass::InvalidParameters)?;
+                    if let Some(ref listed) = norm_freqs {
+                        if listed.first().map(String::as_str) != Some(code) {
+                            return Err(ErrorClass::InvalidParameters);
+                        }
+                    }
+                    Some(code.to_owned())
+                }
+                None => norm_freqs.as_ref().and_then(|v| v.first().cloned()),
+            };
+            if let Some(primary) = norm_primary {
+                obj.insert("selected_frequency".to_owned(), json!(primary));
+            }
+            if let Some(freqs) = norm_freqs {
+                obj.insert("selected_frequencies".to_owned(), json!(freqs));
+            }
+            if let Some(val) = options.get("selected_polarizations") {
+                obj.insert("selected_polarizations".to_owned(), val.clone());
+            }
         }
-        // Once the subset gate matches, ALWAYS return its result. A refused
-        // preflight/prepare/confirm is surfaced to the Agent and can never fall
-        // through to the generic full-scene task path.
-        Ok(Some(
-            self.execute_nisar_create_subset_task(&app_data_dir, &input),
-        ))
+        if let Some(bbox_val) = options.get("aoi_bbox") {
+            let bbox = serde_json::from_value::<[f64; 4]>(bbox_val.clone())
+                .ok()
+                .filter(|b| is_valid_wgs84_bbox(*b))
+                .ok_or(ErrorClass::InvalidParameters)?;
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("bbox".to_owned(), json!(bbox));
+            }
+        } else if let Some(aoi) = &batch_aoi {
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("aoi_geojson".to_owned(), Value::Object(aoi.clone()));
+            }
+        } else {
+            return Err(ErrorClass::InvalidParameters);
+        }
+        // Fail closed: any refusal or error from subset creation propagates as
+        // Err(ErrorClass) so Executor records failure and aborts later steps.
+        let res = self.execute_nisar_create_subset_task(&app_data_dir, &input);
+        if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = res
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("NISAR_SUBSET_FAILED");
+            return Err(nisar_subset_error_class(code));
+        }
+        Ok(Some(res))
     }
 
     /// Matches every NISAR RSLC logical resource id (L-band and S-band
-    /// variants, provisional or later), not just one brittle string.
-    fn is_nisar_rslc_logical_dataset(item: &insar_core::SnapshotItem) -> bool {
+    /// variants, provisional or later), falling back to the batch query's
+    /// `logical_dataset` when an individual item omits it.
+    fn is_nisar_rslc_logical_dataset(
+        item: &insar_core::SnapshotItem,
+        batch_logical_dataset: &str,
+    ) -> bool {
         let logical = item
             .metadata
             .get("logical_dataset")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(batch_logical_dataset);
         let lower = logical.to_ascii_lowercase();
         lower.contains("nisar") && lower.contains("rslc")
     }
@@ -3236,6 +3493,7 @@ impl DesktopGeeAgentService {
         let selected_frequency = preflight_val
             .get("selected_frequency")
             .and_then(Value::as_str)
+            .and_then(normalize_nisar_frequency_strict)
             .unwrap_or("A")
             .to_owned();
         let selected_polarizations: Vec<String> = preflight_val
@@ -3267,39 +3525,74 @@ impl DesktopGeeAgentService {
             });
         }
         let expected_workbench_revision = self.resolve_batch_workbench_revision(source_batch_id);
-        // Agent subset fidelity: the Agent confirm card has no frequency UI, so
-        // the subset intent freezes EVERY frequency group the batch advertises
-        // (frequencyA and/or frequencyB) — dual-frequency L-band split-spectrum
-        // subsetting writes both groups into the single *_SUBSET.h5, exactly
-        // like the modal's Owner-Option-A default.
-        let mut advertised_frequencies: Vec<String> = Vec::new();
-        if let Some(items) = preflight_val
-            .get("eligible_items")
-            .and_then(Value::as_array)
+        // When the caller explicitly chose `selected_frequencies` or a single
+        // `selected_frequency`, honor that choice strictly (never coerce an
+        // unrecognized frequency to "B"). Otherwise fall back to freezing EVERY
+        // frequency group the batch advertises (frequencyA and/or frequencyB).
+        let explicit_frequencies: Option<Vec<String>> = if let Some(arr) =
+            input.get("selected_frequencies").and_then(Value::as_array)
         {
-            for item in items {
-                if let Some(selections) = item.get("available_selections").and_then(Value::as_array)
-                {
-                    for selection in selections {
-                        if let Some(code) = selection.get("frequency").and_then(Value::as_str) {
-                            let normalized = if code.eq_ignore_ascii_case("A")
-                                || code.eq_ignore_ascii_case("frequencyA")
+            if arr.is_empty() {
+                return json!({
+                    "ok": false,
+                    "source_batch_id": source_batch_id,
+                    "error": "INVALID_NISAR_FREQUENCY",
+                });
+            }
+            let mut normalized = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(code) = item.as_str().and_then(normalize_nisar_frequency_strict) else {
+                    return json!({
+                        "ok": false,
+                        "source_batch_id": source_batch_id,
+                        "error": "INVALID_NISAR_FREQUENCY",
+                    });
+                };
+                if !normalized.iter().any(|existing| existing == code) {
+                    normalized.push(code.to_owned());
+                }
+            }
+            Some(normalized)
+        } else if let Some(raw_freq) = input.get("selected_frequency") {
+            let Some(code) = raw_freq.as_str().and_then(normalize_nisar_frequency_strict) else {
+                return json!({
+                    "ok": false,
+                    "source_batch_id": source_batch_id,
+                    "error": "INVALID_NISAR_FREQUENCY",
+                });
+            };
+            Some(vec![code.to_owned()])
+        } else {
+            None
+        };
+        let advertised_frequencies: Vec<String> = if let Some(explicit) = explicit_frequencies {
+            explicit
+        } else {
+            let mut found = Vec::new();
+            if let Some(items) = preflight_val
+                .get("eligible_items")
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    if let Some(selections) =
+                        item.get("available_selections").and_then(Value::as_array)
+                    {
+                        for selection in selections {
+                            if let Some(code) = selection
+                                .get("frequency")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_nisar_frequency_strict)
                             {
-                                "A"
-                            } else {
-                                "B"
-                            };
-                            if !advertised_frequencies
-                                .iter()
-                                .any(|value| value == normalized)
-                            {
-                                advertised_frequencies.push(normalized.to_owned());
+                                if !found.iter().any(|value| value == code) {
+                                    found.push(code.to_owned());
+                                }
                             }
                         }
                     }
                 }
             }
-        }
+            found
+        };
         // The Agent has no polarization UI: when freezing multiple
         // frequencies, retain only polarizations advertised for EVERY selected
         // group (for example A=HH+HV and B=HH must plan HH, not reject HV).
@@ -3462,9 +3755,24 @@ impl DesktopGeeAgentService {
             (false, "paused", Value::Null)
         };
 
+        let revision = self
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(&task_id)
+                    .ok()
+                    .flatten()
+                    .map(|task| task.runtime.revision)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+
         json!({
             "ok": true,
             "task_id": task_id,
+            "revision": revision,
+            "created": true,
             "status": status,
             "started": started,
             "start_warning": start_warning,
@@ -9454,6 +9762,135 @@ data: [DONE]
         assert_eq!(aoi_check["validation"]["status"], "oversized_warning");
         assert_eq!(aoi_check["validation"]["fallback_applied"], true);
 
+        // P1-3: invalid admin_code must fail closed even when a valid bbox is supplied alongside it
+        for bad_code in ["datav:bad", "invalid;drop", "tianditu:710100"] {
+            let invalid_admin = svc
+                .application_call_extension_tool(
+                    "aoi_validate_boundary",
+                    &json!({
+                        "admin_code": bad_code,
+                        "bbox": [117.1, 31.7, 117.5, 32.0]
+                    }),
+                )
+                .expect("aoi_validate_boundary handled")
+                .expect("aoi_validate_boundary returns structured envelope");
+            assert_eq!(invalid_admin["ok"], false, "bad_code={bad_code}");
+            assert_eq!(invalid_admin["error"], "INVALID_ADMIN_CODE");
+        }
+        let unresolvable_admin = svc
+            .application_call_extension_tool(
+                "aoi_validate_boundary",
+                &json!({
+                    "admin_code": "datav:999999",
+                    "bbox": [117.1, 31.7, 117.5, 32.0]
+                }),
+            )
+            .expect("aoi_validate_boundary handled")
+            .expect("aoi_validate_boundary returns structured envelope");
+        assert_eq!(unresolvable_admin["ok"], false);
+        assert_eq!(unresolvable_admin["error"], "ADMIN_BOUNDARY_RESOLVE_FAILED");
+
+        // P1-3: admin_code-only resolution reuses the resolved boundary bbox
+        let poly_geom = json!({
+            "type": "Polygon",
+            "coordinates": [[[117.1, 31.7], [117.5, 31.7], [117.5, 32.0], [117.1, 32.0], [117.1, 31.7]]]
+        });
+        struct StubGlobalBoundary;
+        impl insar_provider::boundary::GlobalBoundaryProvider for StubGlobalBoundary {
+            fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryFeature>>
+            {
+                Ok(Vec::new())
+            }
+            fn discover(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryCandidate>>
+            {
+                Ok(Vec::new())
+            }
+            fn resolve(
+                &self,
+                _id: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ProviderBoundaryFeature>
+            {
+                unreachable!("not used")
+            }
+            fn discover_china(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryCandidate>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        struct StubChinaBoundary(Value);
+        impl insar_provider::boundary::ChinaBoundaryProvider for StubChinaBoundary {
+            fn options(
+                &self,
+                _province: &str,
+                _city: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ChinaAdminOptions>
+            {
+                Ok(insar_provider::boundary::ChinaAdminOptions::default())
+            }
+            fn resolve_exact_adcode(
+                &self,
+                adcode: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ProviderBoundaryFeature>
+            {
+                Ok(insar_provider::boundary::ProviderBoundaryFeature {
+                    provider_object_id: adcode.to_owned(),
+                    name: "合肥市".to_owned(),
+                    display_name: "安徽省 / 合肥市".to_owned(),
+                    country_code: Some("CN".to_owned()),
+                    admin_level: Some("city".to_owned()),
+                    geometry: self.0.clone(),
+                    geometry_kind: "Polygon".to_owned(),
+                    bbox: [117.1, 31.7, 117.5, 32.0],
+                    source: "DataV areas_v3".to_owned(),
+                    attribution: None,
+                })
+            }
+            fn search(
+                &self,
+                _province: &str,
+                _city: &str,
+                _district: &str,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryFeature>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        let stubbed_app = insar_application_service::ApplicationService::with_boundary_providers(
+            insar_application_service::ApplicationServiceConfig::liveness_only(),
+            Arc::new(StubGlobalBoundary),
+            Arc::new(StubChinaBoundary(poly_geom)),
+        );
+        let stubbed_svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(stubbed_app)),
+        };
+        let admin_only = stubbed_svc
+            .application_call_extension_tool(
+                "aoi_validate_boundary",
+                &json!({ "admin_code": "datav:340100" }),
+            )
+            .expect("aoi_validate_boundary handled")
+            .expect("aoi_validate_boundary ok");
+        assert_eq!(admin_only["ok"], true, "{admin_only}");
+        assert_eq!(admin_only["validation"]["status"], "valid");
+        assert_eq!(
+            admin_only["validation"]["effective_bbox"],
+            json!([117.1, 31.7, 117.5, 32.0])
+        );
+
         let quota_tool = tools
             .iter()
             .find(|t| t.name == "gee_quota_status")
@@ -10524,7 +10961,7 @@ data: [DONE]
         }
 
         let original_script =
-            "# 光学/雷达融合\nb8 = 0.62\nb4 = 0.14\ndenom = b8 + b4\nndvi = (b8 - b4)/denom\nRESULT = {'ndvi': round(ndvi, 4), 'aoi': AOI}\n";
+            "# 光学/雷达融合\n# export: /tmp/gee_out\nb8 = 0.62\nb4 = 0.14\ndenom = b8 + b4\nndvi = (b8 - b4)/denom\nRESULT = {'ndvi': round(ndvi, 4), 'aoi': AOI}\n";
         let inspect_out = svc
             .application_call_extension_tool(
                 "gee_script_inspect",
@@ -10541,8 +10978,14 @@ data: [DONE]
         // Simulate AGENT-REG-002 session.rs:5829-5835 outbound_text scrubbing on ext_args["script"]
         let scrubbed_preview = insar_agent::history::outbound_text(original_script);
         assert!(
-            scrubbed_preview.contains("[local-reference]"),
-            "outbound_text should scrub slash-containing comment/formula: {scrubbed_preview}"
+            scrubbed_preview.contains("[local-reference]")
+                && !scrubbed_preview.contains("/tmp/gee_out"),
+            "outbound_text should scrub local path while keeping prose/formula slashes: {scrubbed_preview}"
+        );
+        assert!(
+            scrubbed_preview.contains("# 光学/雷达融合")
+                && scrubbed_preview.contains("(b8 - b4)/denom"),
+            "outbound_text must preserve prose comment and arithmetic slash: {scrubbed_preview}"
         );
 
         // Local desktop IPC `gee_script_preview` returns the exact uncorrupted script for human review
@@ -14916,6 +15359,14 @@ data: [DONE]
             )
             .expect("create_task must route to the subset path");
         assert_eq!(result["ok"], true, "subset task creation failed: {result}");
+        assert_eq!(
+            result["created"], true,
+            "subset task must report created=true for executor/stop_all tracking: {result}"
+        );
+        assert!(
+            result.get("revision").and_then(Value::as_u64).is_some(),
+            "subset task must report real store revision: {result}"
+        );
         let task_id = result["task_id"].as_str().expect("task id").to_owned();
         assert!(
             task_id.starts_with("nisar_sub_"),
@@ -15100,25 +15551,21 @@ data: [DONE]
 
         let output_root = root.join("subset-output");
         let _ = std::fs::create_dir_all(&output_root);
-        let result = svc
-            .application_create_task(
-                batch_id,
-                0,
-                &[item_id.to_owned()],
-                &json!({
-                    "nisar_subset": true,
-                    "output_root": output_root.to_string_lossy().to_string(),
-                }),
-            )
-            .expect("create_task must surface the structured failure");
-        assert_eq!(
-            result["ok"], false,
-            "subset failure must be surfaced, not silently degraded"
+        let result = svc.application_create_task(
+            batch_id,
+            0,
+            &[item_id.to_owned()],
+            &json!({
+                "nisar_subset": true,
+                "output_root": output_root.to_string_lossy().to_string(),
+            }),
         );
-        assert_eq!(
-            result["error"],
-            json!("NISAR_SUBSET_AOI_MISSING"),
-            "missing batch AOI must fail loudly"
+        assert!(
+            matches!(
+                result,
+                Err(insar_agent::executor::ErrorClass::InvalidParameters)
+            ),
+            "missing batch AOI must fail closed with Err(InvalidParameters), got {result:?}"
         );
         // No full-scene download task may ever be created.
         let task_rows = svc
@@ -15159,20 +15606,15 @@ data: [DONE]
             })
             .unwrap()
             .expect("save no-overlap batch");
-        let refused = svc
-            .application_create_task(
-                "nisar-no-overlap-batch",
-                0,
-                &[item_id.to_owned()],
-                &json!({"nisar_subset": true}),
-            )
-            .unwrap();
-        assert_eq!(refused["ok"], false);
+        let refused = svc.application_create_task(
+            "nisar-no-overlap-batch",
+            0,
+            &[item_id.to_owned()],
+            &json!({"nisar_subset": true}),
+        );
         assert!(
-            refused["error"]
-                .as_str()
-                .is_some_and(|error| !error.is_empty()),
-            "no-overlap preflight must return its structured refusal"
+            refused.is_err(),
+            "no-overlap NISAR subset must fail closed with Err(ErrorClass), got {refused:?}"
         );
         assert!(svc
             .inner
@@ -15180,6 +15622,234 @@ data: [DONE]
             .unwrap()
             .unwrap()
             .is_empty());
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_nisar_subset_normalizes_frequency_and_handles_frequencies_only() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-freqnorm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let batch_id = "nisar-freqnorm-batch";
+        let item_id =
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000099-ASF";
+        let footprint = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_G9900000099_P05023_N_F_J_001".to_owned(),
+            acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+            footprint_geojson: Some(footprint.clone()),
+            metadata: serde_json::Map::from_iter([
+                (
+                    "logical_dataset".to_owned(),
+                    json!("sar.nisar.l.rslc.provisional.v1"),
+                ),
+                ("band".to_owned(), json!("L")),
+                ("processing_level".to_owned(), json!("RSLC")),
+                ("science_level".to_owned(), json!("L1")),
+                ("production_configuration".to_owned(), json!("PR")),
+                ("crid".to_owned(), json!("P05023")),
+                ("product_specification_version".to_owned(), json!("1.5.0")),
+                (
+                    "collection_profile_id".to_owned(),
+                    json!("asf.nisar.l.rslc.provisional.v1"),
+                ),
+                ("quality_status".to_owned(), json!("Provisional")),
+                ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                ("frequency_b_polarization".to_owned(), json!("HH")),
+            ]),
+            payload: serde_json::Map::new(),
+            asset_access: Some(insar_core::FrozenAssetAccess {
+                reference: insar_core::StableAssetReference {
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    collection_id: "C2853145197-ASF".to_owned(),
+                    provider_product_id: "G9900000099-ASF".to_owned(),
+                    provider_product_key: item_id.to_owned(),
+                    canonical_product_key: None,
+                    asset_key: "science-rslc-hdf5".to_owned(),
+                    stable_asset_key: format!("{item_id}::ASSET::science-rslc-hdf5"),
+                },
+                descriptor: insar_core::AssetAccessDescriptor {
+                    resolver_id: "earthdata_https".to_owned(),
+                    scheme: insar_core::AssetAccessScheme::EarthdataHttps,
+                    stable_href: None,
+                    requires_credentials: false,
+                    credential_profile: None,
+                    resolver_parameters: insar_core::AssetResolverParameters {},
+                },
+                role: insar_core::AssetRole::Primary,
+                file_name: Some("G9900000099-ASF.h5".to_owned()),
+                expected_size_bytes: Some(12_000_000_000),
+                checksum_algorithm: Some("sha256".to_owned()),
+                checksum_value: Some("f".repeat(64)),
+            }),
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.nisar.earthdata-complete-hdf5.v2".to_owned(),
+                collection_profile_id: Some("asf.nisar.l.rslc.provisional.v1".to_owned()),
+            }),
+        };
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: batch_id.to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(footprint),
+                            query: serde_json::Map::new(),
+                            search_stats: None,
+                            candidates: vec![item],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: batch_id.to_owned(),
+                            checked_item_ids: vec![item_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .expect("save NISAR batch");
+            })
+            .expect("with_store");
+
+        let output_root = root.join("subset-output");
+        let _ = std::fs::create_dir_all(&output_root);
+
+        // (c) Conflicting primary frequency vs first entry of selected_frequencies fails closed.
+        let conflict = svc.application_create_task(
+            batch_id,
+            0,
+            &[item_id.to_owned()],
+            &json!({
+                "nisar_subset": true,
+                "selected_frequency": "B",
+                "selected_frequencies": ["A", "B"],
+                "selected_polarizations": ["HH"],
+                "output_root": output_root.to_string_lossy().to_string(),
+            }),
+        );
+        assert!(
+            matches!(
+                conflict,
+                Err(insar_agent::executor::ErrorClass::InvalidParameters)
+            ),
+            "conflicting frequency combo must fail closed, got {conflict:?}"
+        );
+
+        // (a) selected_frequencies: ["B"] without selected_frequency succeeds and uses primary "B".
+        let res_b = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "nisar_subset": true,
+                    "selected_frequencies": ["B"],
+                    "selected_polarizations": ["HH"],
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("selected_frequencies: [\"B\"] without selected_frequency must succeed");
+        let task_id_b = res_b["task_id"].as_str().expect("task_id_b");
+        assert_eq!(res_b["created"], json!(true));
+        let items_b = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id_b)
+                    .expect("load task_b")
+                    .expect("task_b exists")
+                    .snapshot
+                    .candidates
+            })
+            .expect("with_store");
+        let env_b = items_b[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("env_b");
+        assert_eq!(
+            env_b.get("selected_frequency").and_then(Value::as_str),
+            Some("B"),
+            "primary frequency must be B when only selected_frequencies: [\"B\"] is given"
+        );
+
+        // (b) selected_frequency: "frequencyB" normalizes to canonical "B".
+        let res_norm = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "nisar_subset": true,
+                    "selected_frequency": "frequencyB",
+                    "selected_polarizations": ["HH"],
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("selected_frequency: \"frequencyB\" must normalize and succeed");
+        let task_id_norm = res_norm["task_id"].as_str().expect("task_id_norm");
+        let items_norm = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id_norm)
+                    .expect("load task_norm")
+                    .expect("task_norm exists")
+                    .snapshot
+                    .candidates
+            })
+            .expect("with_store");
+        let env_norm = items_norm[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("env_norm");
+        assert_eq!(
+            env_norm.get("selected_frequency").and_then(Value::as_str),
+            Some("B"),
+            "frequencyB must normalize to canonical B"
+        );
+
+        // Also accept lowercase "b" via preflight.
+        let preflight_b = svc.execute_nisar_subset_preflight(&json!({
+            "source_batch_id": batch_id,
+            "source_item_ids": [item_id],
+            "bbox": [105.2, 38.2, 106.2, 39.2],
+            "selected_frequency": "b",
+            "selected_polarizations": ["HH"],
+        }));
+        assert_eq!(preflight_b["ok"], json!(true));
+        assert_eq!(preflight_b["selected_frequency"], json!("B"));
+
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -15630,6 +16300,361 @@ data: [DONE]
         );
         // The original Burst sources are untouched.
         assert!(tiff_path.exists() && xml_path.exists());
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_create_task_honors_explicit_subset_mode_frequency_polarizations_and_bbox() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-explicit-subset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let batch_id = "nisar-explicit-subset-batch";
+        let item_id =
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000022-ASF";
+        let footprint = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_004_092_A_016_2005_DHDH_A_20260726T155803_20260726T155838_P05023_N_F_J_001.h5".to_owned(),
+            acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+            footprint_geojson: Some(footprint.clone()),
+            metadata: serde_json::Map::from_iter([
+                ("logical_dataset".to_owned(), json!("sar.nisar.l.rslc.provisional.v1")),
+                ("band".to_owned(), json!("L")),
+                ("processing_level".to_owned(), json!("RSLC")),
+                ("science_level".to_owned(), json!("L1")),
+                ("production_configuration".to_owned(), json!("PR")),
+                ("crid".to_owned(), json!("P05023")),
+                ("product_specification_version".to_owned(), json!("1.5.0")),
+                ("collection_profile_id".to_owned(), json!("asf.nisar.l.rslc.provisional.v1")),
+                ("quality_status".to_owned(), json!("Provisional")),
+                ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                ("frequency_b_polarization".to_owned(), json!("HH")),
+            ]),
+            payload: serde_json::Map::new(),
+            asset_access: Some(insar_core::FrozenAssetAccess {
+                reference: insar_core::StableAssetReference {
+                    provider_id: "asf.nasa.earthdata".to_owned(),
+                    collection_id: "C2853145197-ASF".to_owned(),
+                    provider_product_id: "G9900000022-ASF".to_owned(),
+                    provider_product_key: item_id.to_owned(),
+                    canonical_product_key: None,
+                    asset_key: "science-rslc-hdf5".to_owned(),
+                    stable_asset_key: format!("{item_id}::ASSET::science-rslc-hdf5"),
+                },
+                descriptor: insar_core::AssetAccessDescriptor {
+                    resolver_id: "earthdata_https".to_owned(),
+                    scheme: insar_core::AssetAccessScheme::EarthdataHttps,
+                    stable_href: None,
+                    requires_credentials: false,
+                    credential_profile: None,
+                    resolver_parameters: insar_core::AssetResolverParameters {},
+                },
+                role: insar_core::AssetRole::Primary,
+                file_name: Some("G9900000022-ASF.h5".to_owned()),
+                expected_size_bytes: Some(120_000_000_000),
+                checksum_algorithm: Some("sha256".to_owned()),
+                checksum_value: Some("a".repeat(64)),
+            }),
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.nisar.earthdata-complete-hdf5.v2".to_owned(),
+                collection_profile_id: Some("asf.nisar.l.rslc.provisional.v1".to_owned()),
+            }),
+        };
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: batch_id.to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(footprint),
+                            query: serde_json::Map::new(),
+                            search_stats: None,
+                            candidates: vec![item],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: batch_id.to_owned(),
+                            checked_item_ids: vec![item_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .expect("save batch");
+            })
+            .expect("with_store");
+
+        let output_root = root.join("out");
+        let _ = std::fs::create_dir_all(&output_root);
+        let result = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "subset_mode": "aoi_subset",
+                    "selected_frequency": "A",
+                    "selected_polarizations": ["HH", "HV"],
+                    "aoi_bbox": [105.5, 38.4, 106.2, 38.9],
+                    "layout": "direct",
+                    "concurrency": 4,
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("explicit subset_mode create_task must succeed");
+        assert_eq!(result["ok"], true, "{result}");
+        let task_id = result["task_id"].as_str().expect("task_id");
+        let task_items = svc
+            .inner
+            .with_store(|store| {
+                store
+                    .load_task_record(task_id)
+                    .unwrap()
+                    .unwrap()
+                    .snapshot
+                    .candidates
+            })
+            .unwrap();
+        let envelope = task_items[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("envelope present");
+        assert_eq!(envelope["selected_frequency"], "A");
+        // Single-frequency V2 intents canonically leave `selected_frequencies`
+        // empty (defaulting to `selected_frequency`); verify frequency B was
+        // NOT silently added when the caller explicitly requested "A".
+        let freqs = envelope["selected_frequencies"]
+            .as_array()
+            .expect("selected_frequencies array");
+        assert!(
+            freqs.is_empty() || freqs == &vec![json!("A")],
+            "expected single frequency A (empty canonical or [\"A\"]), got {freqs:?}"
+        );
+        assert_eq!(envelope["selected_polarizations"], json!(["HH", "HV"]));
+        assert_eq!(result["created"], true);
+        assert!(result.get("revision").and_then(Value::as_u64).is_some());
+
+        // Invalid frequency must be rejected, NEVER coerced to "B".
+        let bad_freq = svc.application_create_task(
+            batch_id,
+            0,
+            &[item_id.to_owned()],
+            &json!({
+                "subset_mode": "aoi_subset",
+                "selected_frequency": "L",
+                "selected_polarizations": ["HH"],
+                "layout": "direct",
+                "concurrency": 4,
+            }),
+        );
+        assert!(
+            matches!(
+                bad_freq,
+                Err(insar_agent::executor::ErrorClass::InvalidParameters)
+            ),
+            "invalid frequency L must fail closed, got {bad_freq:?}"
+        );
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_create_task_accepts_bhoonidhi_sband_rslc_and_rejects_unsupported_non_rslc_subset() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-bhoonidhi-failclosed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let fp = json!({
+            "type": "Polygon",
+            "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        // 1. Unsupported non-RSLC NISAR (GCOV) with nisar_subset=true MUST fail closed (Err(Unsupported)).
+        let gcov_id = "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G-GCOV-1";
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: "nisar-gcov-batch".to_owned(),
+                            provider_id: "asf.nasa.earthdata".to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(fp.clone()),
+                            query: json!({"logical_dataset": "sar.nisar.l.gcov.v1"})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                            search_stats: None,
+                            candidates: vec![insar_core::SnapshotItem {
+                                item_id: gcov_id.to_owned(),
+                                provider_id: "asf.nasa.earthdata".to_owned(),
+                                display_name: "NISAR_L2_PR_GCOV_001_016_A_001".to_owned(),
+                                acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                                footprint_geojson: Some(fp.clone()),
+                                metadata: serde_json::Map::from_iter([(
+                                    "logical_dataset".to_owned(),
+                                    json!("sar.nisar.l.gcov.v1"),
+                                )]),
+                                payload: serde_json::Map::new(),
+                                asset_access: None,
+                                execution_policy: None,
+                            }],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: "nisar-gcov-batch".to_owned(),
+                            checked_item_ids: vec![gcov_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let gcov_res = svc.application_create_task(
+            "nisar-gcov-batch",
+            0,
+            &[gcov_id.to_owned()],
+            &json!({"nisar_subset": true, "layout": "direct", "concurrency": 4}),
+        );
+        assert!(
+            matches!(
+                gcov_res,
+                Err(insar_agent::executor::ErrorClass::Unsupported)
+            ),
+            "non-RSLC NISAR subset must fail closed with Unsupported, got {gcov_res:?}"
+        );
+
+        // 2. Bhoonidhi S-band RSLC must be admitted into the V2 subset path (not rejected as Unsupported).
+        let sband_id = format!(
+            "PROVIDER::{}::COLLECTION::{}::ITEM::NISAR_S1_PR_RSLC_001_016_A_001",
+            insar_provider::catalog::BHOONIDHI_PROVIDER_ID,
+            insar_provider::catalog::BHOONIDHI_NATIVE_COLLECTION_ID
+        );
+        svc.inner
+            .with_store(|store| {
+                store
+                    .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                        batch: insar_core::FrozenSearchBatch {
+                            schema_version: 1,
+                            batch_id: "bhoonidhi-rslc-batch".to_owned(),
+                            provider_id: insar_provider::catalog::BHOONIDHI_PROVIDER_ID.to_owned(),
+                            created_at: "2026-11-19T00:00:00Z".to_owned(),
+                            aoi_name: "银川市".to_owned(),
+                            aoi_geojson: Some(fp.clone()),
+                            query: json!({"logical_dataset": "sar.nisar.s.ssar.rslc.v1"})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                            search_stats: None,
+                            candidates: vec![insar_core::SnapshotItem {
+                                item_id: sband_id.to_owned(),
+                                provider_id: insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+                                    .to_owned(),
+                                display_name: "NISAR_S1_PR_RSLC_001_016_A_001".to_owned(),
+                                acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                                footprint_geojson: Some(fp),
+                                metadata: serde_json::Map::from_iter([
+                                    (
+                                        "logical_dataset".to_owned(),
+                                        json!("sar.nisar.s.ssar.rslc.v1"),
+                                    ),
+                                    ("band".to_owned(), json!("S")),
+                                    ("processing_level".to_owned(), json!("RSLC")),
+                                    ("science_level".to_owned(), json!("S1")),
+                                    ("production_configuration".to_owned(), json!("PR")),
+                                    ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                                ]),
+                                payload: serde_json::Map::new(),
+                                asset_access: None,
+                                execution_policy: None,
+                            }],
+                        },
+                        workbench: insar_core::SearchWorkbenchState {
+                            batch_id: "bhoonidhi-rslc-batch".to_owned(),
+                            checked_item_ids: vec![sband_id.to_owned()],
+                            page_index: 0,
+                            page_size: 24,
+                            revision: 0,
+                        },
+                        activate_workbench: true,
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let sband_res = svc.application_create_task(
+            "bhoonidhi-rslc-batch",
+            0,
+            std::slice::from_ref(&sband_id),
+            &json!({"nisar_subset": true, "layout": "direct", "concurrency": 4}),
+        );
+        assert!(
+            !matches!(
+                sband_res,
+                Err(insar_agent::executor::ErrorClass::Unsupported)
+            ),
+            "Bhoonidhi S-band RSLC must not be rejected as Unsupported provider: {sband_res:?}"
+        );
+        let task_rows = svc
+            .inner
+            .with_store(|store| store.load_scheduler_tasks())
+            .unwrap()
+            .unwrap();
+        assert!(
+            task_rows.is_empty(),
+            "subset path without valid asset must never fall back to full-scene download"
+        );
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);

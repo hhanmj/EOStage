@@ -44,21 +44,244 @@ const DERIVED_SAR_INTERFEROGRAM_RESOURCE_IDS = new Set([
   "science.comet.licsar.v1",
 ]);
 
+const ELIGIBLE_SENTINEL1_ORBIT_RESOURCE_IDS = new Set([
+  "science.sentinel-1.standard.v1",
+  "science.sentinel-1.slc-burst.v1",
+  "asf.sentinel1",
+  "sentinel1_slc",
+  "sentinel1_burst",
+  "sentinel1_grd",
+  "sentinel-1",
+  "sentinel-1 slc",
+  "sentinel-1 burst",
+  "sentinel-1 grd",
+]);
+
+const NON_SENTINEL1_ORBIT_PRODUCT_TYPES = new Set([
+  "RSLC",
+  "GSLC",
+  "GCOV",
+  "GUNW",
+  "GOFF",
+  "RIFG",
+  "RUNW",
+  "ROFF",
+  "SME2",
+  "RTC",
+  "RTC-S1",
+  "DISP-S1",
+  "S2MSI1C",
+  "S2MSI2A",
+  "L2A",
+  "L1C",
+  "L2SP",
+  "LISS",
+  "LISS4",
+]);
+
+const NON_SENTINEL1_DATASET_PREFIXES = [
+  "sar.nisar.",
+  "science.nisar.",
+  "asf.nisar.",
+  "science.swot.",
+  "science.alos",
+  "sar.alos",
+  "science.opera.",
+  "sar.opera.",
+  "science.aria.",
+  "science.comet.",
+  "sar.comet.",
+  "science.mpc.",
+  "science.aws.",
+  "science.sentinel-2.",
+  "optical.sentinel-2.",
+  "optical.sentinel2.",
+  "science.sentinel-3.",
+  "optical.sentinel-3.",
+  "science.landsat.",
+  "optical.landsat.",
+  "science.hls.",
+  "optical.hls.",
+  "science.isro.",
+  "science.dlr.",
+  "science.nasa.",
+  "science.gee.",
+  "science.usgs.",
+  "science.esa.",
+  "science.jrc.",
+  "science.modis.",
+  "dem.",
+  "orbit.",
+  "atmospheric.",
+  "auxiliary.",
+  "event.",
+  "geodesy.",
+];
+
+const NON_SAR_COMPANION_RESOURCE_PREFIXES = [
+  "dem.",
+  "atmospheric.",
+  "auxiliary.",
+  "orbit.",
+  "open.",
+  "geodesy.",
+  "event.",
+  "ionospheric.",
+  "science.gee.",
+  "science.isro.irs1a.",
+  "science.isro.resourcesat.",
+  "science.sentinel-2.",
+  "science.sentinel-3.",
+  "science.landsat.",
+  "science.hls.",
+  "science.dlr.enmap.",
+  "science.nasa.",
+  "science.swot.",
+  "science.modis.",
+  "science.esa.",
+  "science.jrc.",
+  "science.whu.",
+  "science.overture.",
+  "science.noaa.",
+  "science.tum.",
+  "science.gebco.",
+  "science.usgs.declass.",
+];
+
+function sceneOrbitMetaString(scene: SceneRow, key: string): string {
+  const meta = scene.native_metadata as Record<string, unknown> | null | undefined;
+  if (meta && typeof meta === "object" && typeof meta[key] === "string") {
+    return (meta[key] as string).trim();
+  }
+  const props =
+    meta && typeof meta === "object" && meta.properties && typeof meta.properties === "object"
+      ? (meta.properties as Record<string, unknown>)
+      : null;
+  if (props && typeof props[key] === "string") {
+    return (props[key] as string).trim();
+  }
+  return "";
+}
+
 /**
- * 判断是否为 Sentinel-1 原始雷达数据源（排除已预配准/干涉成品 ARIA、OPERA、COMET-LiCSAR）
+ * 判断是否为适用欧空局精密轨道（POEORB）的 Sentinel-1 原始雷达数据源。
+ * 采用严格正向白名单，杜绝 `irs1a` 等子串误命中以及 `orbit.*` / `science.gee.*` 污染。
  */
 export function isSentinel1Resource(resourceId?: string | null): boolean {
   if (!resourceId) return false;
   const s = resourceId.toLowerCase().trim();
+  if (!s) return false;
   if (
-    s === "science.aws.sentinel-1-grd.v1" ||
-    s === "science.opera.rtc-s1.v1" ||
-    s === "science.mpc.sentinel-1-rtc.v1"
+    s.startsWith("orbit.") ||
+    s.startsWith("science.gee.") ||
+    s.startsWith("dem.") ||
+    s.startsWith("atmospheric.") ||
+    s.startsWith("auxiliary.") ||
+    s.startsWith("event.") ||
+    s.startsWith("geodesy.")
   ) {
     return false;
   }
-  if (DERIVED_SAR_INTERFEROGRAM_RESOURCE_IDS.has(s)) return false;
-  return s.includes("sentinel-1") || s.includes("sentinel1") || s.includes("s1");
+  if (
+    s === "science.aws.sentinel-1-grd.v1" ||
+    s === "science.opera.rtc-s1.v1" ||
+    s === "science.mpc.sentinel-1-rtc.v1" ||
+    DERIVED_SAR_INTERFEROGRAM_RESOURCE_IDS.has(s)
+  ) {
+    return false;
+  }
+  if (ELIGIBLE_SENTINEL1_ORBIT_RESOURCE_IDS.has(s)) {
+    return true;
+  }
+  if (
+    (s.startsWith("sar.sentinel-1.") || s.startsWith("sar.sentinel1.")) &&
+    !s.includes("rtc") &&
+    !s.includes("disp") &&
+    !s.includes("gunw") &&
+    !s.includes("licsar")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 正向判断单景 SceneRow 是否属于真正适用欧空局 POEORB 的 Sentinel-1 原始雷达影像。
+ */
+export function isSentinel1OrbitScene(scene?: SceneRow | null): boolean {
+  if (!scene) return false;
+  const idStr = [scene.scene_id || "", scene.file_name || "", scene.product_key || ""]
+    .join(" ")
+    .trim();
+  const idUpper = idStr.toUpperCase();
+  if (idStr.startsWith("gee-") || idStr.startsWith("wayback::")) return false;
+  if (
+    /\b(NISAR_|SWOT_|ALOS2|ALPSRP|S2[ABC]_|S3[AB]_|L[CETM]0[45789]_|HLS\.|OPERA_L|S1-GUNW|IRS1A|IRS-1A|EOS04|EOS-04|RESOURCESAT|ENMAP|EMIT_|ECOSTRESS|ECO_L2T|LICSAR|MPC_S1_RTC|SENTINEL-1-RTC|VNP46A)/.test(
+      idUpper,
+    )
+  ) {
+    return false;
+  }
+
+  const datasets = [
+    typeof scene.sar_product?.dataset === "string" ? scene.sar_product.dataset : "",
+    typeof (scene as unknown as Record<string, unknown>).dataset === "string"
+      ? String((scene as unknown as Record<string, unknown>).dataset)
+      : "",
+    sceneOrbitMetaString(scene, "logical_dataset"),
+    sceneOrbitMetaString(scene, "dataset"),
+  ]
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  for (const ds of datasets) {
+    if (NON_SENTINEL1_DATASET_PREFIXES.some((prefix) => ds.startsWith(prefix))) {
+      return false;
+    }
+    if (ds.includes("rtc") || ds.includes("disp") || ds.includes("gunw") || ds.includes("licsar")) {
+      return false;
+    }
+  }
+
+  const productTypeUpper = (scene.product_type || "").trim().toUpperCase();
+  if (productTypeUpper && NON_SENTINEL1_ORBIT_PRODUCT_TYPES.has(productTypeUpper)) {
+    return false;
+  }
+  if (productTypeUpper.includes("RTC") || productTypeUpper.includes("DISP")) {
+    return false;
+  }
+
+  const platform = (scene.platform || "").trim();
+  const platformUpper = platform.toUpperCase();
+  if (platformUpper) {
+    const isS1Platform =
+      /\bSENTINEL[-_\s]?1[ABCD]?\b/.test(platformUpper) || /^S1[ABCD]?$/.test(platformUpper);
+    if (!isS1Platform) return false;
+  }
+
+  if (datasets.some((ds) => isSentinel1Resource(ds))) return true;
+  if (platformUpper && (/\bSENTINEL[-_\s]?1[ABCD]?\b/.test(platformUpper) || /^S1[ABCD]?$/.test(platformUpper))) {
+    return true;
+  }
+  if (
+    /\bS1[ABCD]_(IW|EW|SM|WV)_(SLC|GRD)/.test(idUpper) ||
+    /\bS1_[0-9]+_(IW|EW)\d?_.*_BURST\b/.test(idUpper)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 统一的 Sentinel-1 POEORB 适用性门控（SSOT）：
+ * 既要求数据源位于正向白名单，又要求（存在已加载/已勾选场景时）每一景都经正向确认为 Sentinel-1。
+ */
+export function areScenesEligibleForSentinel1Orbit(
+  scenes: readonly SceneRow[],
+  resourceId?: string | null,
+): boolean {
+  if (!isSentinel1Resource(resourceId)) return false;
+  if (scenes.length === 0) return true;
+  return scenes.every((scene) => isSentinel1OrbitScene(scene));
 }
 
 /**
@@ -71,15 +294,8 @@ export function isSarCompanionResource(
   const s = (resourceId || "").toLowerCase().trim();
   if (!s) return family === "sar";
   if (
-    s.startsWith("dem.") ||
-    s.startsWith("atmospheric.") ||
-    s.startsWith("auxiliary.") ||
-    s.startsWith("orbit.") ||
-    s.startsWith("open.") ||
-    s.startsWith("geodesy.") ||
-    s.startsWith("event.") ||
     s === "gem_active_faults" ||
-    s.startsWith("science.gee.")
+    NON_SAR_COMPANION_RESOURCE_PREFIXES.some((prefix) => s.startsWith(prefix))
   ) {
     return false;
   }

@@ -2428,10 +2428,11 @@ fn production_budget_upgrade_first_continuation_hashes_completed_material_once_p
     assert_completed_with_single_proof(&fixture, status);
     assert_eq!(hashed_bytes(&workspace, "migration_entry"), initial);
     assert_eq!(hashed_bytes(&workspace, "executor"), 2 * initial + total);
-    assert_eq!(
-        hashed_bytes(&workspace, "writer_science_revalidation"),
-        total
-    );
+    // Item 187: `production_worker` skips the redundant entry digest when
+    // `science_executor`'s mutation marker matches identically under the
+    // writer lock; `FinalDigest` still verifies before publication.
+    assert_eq!(hashed_bytes(&workspace, "writer_science_revalidation"), 0);
+    assert_eq!(hashed_bytes(&workspace, "writer_final_digest"), total);
 }
 
 /// Review P2 (performance): a continuation of an already-upgraded item hashes
@@ -2504,10 +2505,11 @@ fn production_budget_upgrade_existing_proof_continuation_hashes_completed_materi
         hashed_bytes(&workspace, "executor") - executor_before,
         2 * completed + total
     );
-    assert_eq!(
-        hashed_bytes(&workspace, "writer_science_revalidation"),
-        total
-    );
+    // Item 187: `production_worker` skips the redundant entry digest when
+    // `science_executor`'s mutation marker matches identically under the
+    // writer lock; `FinalDigest` still verifies before publication.
+    assert_eq!(hashed_bytes(&workspace, "writer_science_revalidation"), 0);
+    assert_eq!(hashed_bytes(&workspace, "writer_final_digest"), total);
 }
 
 /// Design 2026-10-17 §5 (workspace rebinding): a retained V1 task whose output

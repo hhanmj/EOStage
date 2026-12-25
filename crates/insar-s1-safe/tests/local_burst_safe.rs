@@ -600,3 +600,110 @@ fn different_crc_sibling_safe_never_blocks_assembly_and_is_never_replaced() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn multi_group_parallel_reconstruction_is_deterministic() {
+    let root = make_temp_dir("local-burst-parallel-16");
+    let bursts = root.join("bursts");
+    let out_a = root.join("out_a");
+    let out_b = root.join("out_b");
+
+    // Create 16 distinct (S1A, mission_data_take_id) groups in reverse order so
+    // deterministic sorting by group_key is actively exercised.
+    for g in (0..16_u32).rev() {
+        let mdtid = 0x050000 + g;
+        let orbit = 53_000 + g;
+        let day = 1 + g;
+        let group_dir = bursts.join(format!("group_{g:02}"));
+        for b in 0..2_u32 {
+            let rel_id = 100 + b;
+            let iso = format!("2025-03-{day:02}T06:00:0{}.000000Z", b * 2);
+            let xml = build_synthetic_asf_xml(
+                true,
+                Platform::S1A,
+                "003.71",
+                &[(Subswath::IW1, Polarization::VV)],
+                orbit,
+                mdtid,
+                LINES_PER_BURST,
+                SAMPLES_PER_BURST,
+                0.005,
+                RANGE_SAMPLING_RATE,
+                -12.5,
+                &[(rel_id, &iso, 100.0 + (b as f64) * 2.0)],
+                NoiseSchemaKind::Ipf290PlusRangeAzimuth,
+                false,
+                false,
+                "PARALLEL_FIXTURE",
+            );
+            let stem = format!("g{g:02}_b{b}");
+            fs::create_dir_all(&group_dir).expect("create group dir");
+            fs::write(group_dir.join(format!("{stem}.xml")), xml).expect("write xml");
+            write_synthetic_cint16_tiff(
+                &group_dir.join(format!("{stem}.tiff")),
+                SAMPLES_PER_BURST,
+                LINES_PER_BURST,
+                (g * 10 + b) as i16,
+            );
+        }
+    }
+
+    let rep_a = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
+        input_dir: bursts.to_string_lossy().into_owned(),
+        output_dir: Some(out_a.to_string_lossy().into_owned()),
+        overwrite_existing: false,
+    })
+    .expect("parallel reconstruct run A");
+    let rep_b = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
+        input_dir: bursts.to_string_lossy().into_owned(),
+        output_dir: Some(out_b.to_string_lossy().into_owned()),
+        overwrite_existing: false,
+    })
+    .expect("parallel reconstruct run B");
+
+    assert_eq!(rep_a.created_safe_dirs.len(), 16);
+    assert_eq!(rep_b.created_safe_dirs.len(), 16);
+    assert!(rep_a.failed_groups.is_empty());
+    assert!(rep_b.failed_groups.is_empty());
+    assert!(rep_a.skipped_existing.is_empty());
+    assert!(rep_b.skipped_existing.is_empty());
+
+    let keys_a: Vec<&str> = rep_a
+        .created_safe_dirs
+        .iter()
+        .map(|d| d.group_key.as_str())
+        .collect();
+    let mut keys_sorted = keys_a.clone();
+    keys_sorted.sort();
+    assert_eq!(keys_a, keys_sorted, "report must be sorted by group_key");
+
+    let sig_a: Vec<(&str, &str, &str)> = rep_a
+        .created_safe_dirs
+        .iter()
+        .map(|d| {
+            (
+                d.group_key.as_str(),
+                d.safe_name.as_str(),
+                d.manifest_md5_hex.as_str(),
+            )
+        })
+        .collect();
+    let sig_b: Vec<(&str, &str, &str)> = rep_b
+        .created_safe_dirs
+        .iter()
+        .map(|d| {
+            (
+                d.group_key.as_str(),
+                d.safe_name.as_str(),
+                d.manifest_md5_hex.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(sig_a, sig_b, "parallel runs must be 100% deterministic");
+    eprintln!(
+        "W1-D S1 SAFE parallel benchmark (16 groups): run_a={}ms, run_b={}ms",
+        rep_a.elapsed_ms, rep_b.elapsed_ms
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
