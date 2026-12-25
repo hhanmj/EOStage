@@ -611,14 +611,16 @@ export function resolveEffectiveDemSourceDatum(
   if (requested !== "auto") {
     return { datum: requested, inferredByFallback: false };
   }
-  const lower = (inputPath || "").toLowerCase();
-  if (/ellipsoid|wgs84|nisar[-_ ]?dem/.test(lower)) {
+  // Inspect ONLY the filename basename (never parent folder names like D:\WGS84\srtm.tif).
+  const baseName = ((inputPath || "").split(/[\\/]/).pop() || inputPath || "").toLowerCase();
+  // Match explicit ellipsoidal markers only; never treat bare horizontal CRS 'wgs84' as vertical WGS84_ELLIPSOID.
+  if (/(^|[^a-z0-9])(ellipsoid|ellipsoidal|wgs84[-_ ]?ellipsoid|ellipsoid[-_ ]?height|nisar[-_ ]?dem)([^a-z0-9]|$)/.test(baseName)) {
     return { datum: "WGS84_ELLIPSOID", inferredByFallback: false };
   }
-  if (/egm96|nasadem|srtm|aw3d30|aster|astgtm|gem[-_ ]?15/.test(lower)) {
+  if (/egm96|nasadem|srtm|aw3d30|aster|astgtm|gem[-_ ]?15/.test(baseName)) {
     return { datum: "EGM96", inferredByFallback: false };
   }
-  if (/egm2008|cop30|cop90|copernicus|glo[-_ ]?30|glo[-_ ]?90|fabdem/.test(lower)) {
+  if (/egm2008|cop30|cop90|copernicus|glo[-_ ]?30|glo[-_ ]?90|fabdem/.test(baseName)) {
     return { datum: "EGM2008", inferredByFallback: false };
   }
   return { datum: "EGM2008", inferredByFallback: true };

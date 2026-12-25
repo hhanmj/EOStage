@@ -320,10 +320,12 @@ export function GeeLayerStackHud({
     (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
   );
   const isLocalLayer = (
-    l: Pick<GeeMapLayerItem, "sourceKind" | "localPath">
+    l: Pick<GeeMapLayerItem, "id" | "operation" | "sourceKind" | "localPath">
   ): boolean =>
     l.sourceKind === "local_raster" ||
     l.sourceKind === "local_vector" ||
+    l.operation === "geo_vector" ||
+    l.id.startsWith("geo-vector:") ||
     Boolean(l.localPath);
   const hasLocalLayers = layers.some(isLocalLayer);
   const swipeBadgesTopClass =

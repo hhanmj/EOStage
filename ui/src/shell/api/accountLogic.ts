@@ -93,6 +93,15 @@ export function isDemTaskConvertingPhase(
     total_bytes?: number | null;
     source_total_bytes?: number | null;
     bytes_per_second?: number;
+    network_bytes_received?: number | null;
+    approved_worker_operation?: string | null;
+    dem_convert_enabled?: boolean | null;
+    active_progress?: {
+      without_progress: number;
+      transferring: number;
+      idle: number;
+      waiting: number;
+    } | null;
     items_count?: number;
     completed_items_count?: number;
     scene_items?: Array<{
@@ -111,6 +120,13 @@ export function isDemTaskConvertingPhase(
   if (task.status !== "running" || task.category !== "dem_convert") {
     return false;
   }
+  // Pure local DEM conversion tasks never download tiles; always show "转换中".
+  if (
+    task.approved_worker_operation === "dem_convert" ||
+    task.task_type === "local_dem_convert"
+  ) {
+    return true;
+  }
   const frozen = task.frozen_search_params as
     | {
         dem_convert_to_wgs84_ellipsoid?: boolean;
@@ -118,15 +134,14 @@ export function isDemTaskConvertingPhase(
       }
     | null
     | undefined;
+  // Raw-only online DEM downloads without conversion never enter "转换中".
   if (
-    frozen &&
-    frozen.dem_convert_to_wgs84_ellipsoid === false &&
-    frozen.dem_export_sarscape === false
+    task.dem_convert_enabled === false ||
+    (frozen &&
+      frozen.dem_convert_to_wgs84_ellipsoid === false &&
+      frozen.dem_export_sarscape === false)
   ) {
     return false;
-  }
-  if (task.task_type === "local_dem_convert") {
-    return true;
   }
   const hasActiveSpeed =
     typeof task.bytes_per_second === "number" &&
@@ -134,6 +149,21 @@ export function isDemTaskConvertingPhase(
     task.bytes_per_second > 0;
   if (hasActiveSpeed) {
     return false;
+  }
+  // Authoritative backend phase signal: online DEM worker emits a zero-rate
+  // active progress row (`active_progress.idle > 0`, `transferring === 0`)
+  // right when tile download finishes and local mosaicking/datum/SARscape
+  // post-processing starts.
+  if (task.active_progress) {
+    if (task.active_progress.transferring > 0) {
+      return false;
+    }
+    if (
+      task.active_progress.idle > 0 &&
+      (task.network_bytes_received ?? 0) > 0
+    ) {
+      return true;
+    }
   }
   const items =
     loadedSceneItems && loadedSceneItems.length > 0

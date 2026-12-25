@@ -7,12 +7,16 @@ import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { I18nProvider, LOCALE_STORAGE_KEY } from "../../i18n";
 import {
   clearRuntimeRegistryReportCacheForTests,
+  loadCachedRuntimeRegistryReport,
   RUNTIME_REGISTRY_REPORT_CACHE_KEY,
   RuntimeToolsSettingsSection,
 } from "./PluginsAndSkillsPage";
 import { RuntimeComponentPromptModal } from "./RuntimeComponentPromptModal";
 import { DesktopDownloadDrawer, StatusBadge } from "./DesktopDownloadDrawer";
 import { isDemTaskConvertingPhase } from "../../shell/api/accountLogic";
+import { mapStoreTaskSummaryToApplicationTask } from "../../shell/api/production";
+import { standaloneDemSourceDatum } from "../../lib/bridge";
+import { pushGeoVectorLayerToMap } from "../../lib/geoVectorClient";
 import {
   ManualConditionsPanel,
   resolveEffectiveDemSourceDatum,
@@ -999,4 +1003,279 @@ test("Fix 7b: resolveEffectiveDemSourceDatum accurately infers NISAR, ASTER, GEM
     datum: "EGM2008",
     inferredByFallback: false,
   });
+});
+
+// ============================================================================
+// Carbon R1 Audit Regression Tests (P1-1..P1-4, P2-1..P2-2)
+// ============================================================================
+
+test("R1 P1-1: DEM outer task badge transitions downloading -> converting on real backend active_progress and preserves local dem_convert", () => {
+  const baseSummary = {
+    task_id: "dem-online-1",
+    batch_id: "",
+    provider_id: "COPERNICUS_AWS_COG",
+    dataset_id: "dem.cop30.v1",
+    concurrency: 1,
+    task_type: null,
+    created_at: "2026-12-25T00:00:00Z",
+    status: "running" as const,
+    revision: 1,
+    updated_at: "2026-12-25T00:00:05Z",
+    selected_count: 1,
+    delivery_requested_count: 1,
+    delivery_rejected_count: 0,
+    checked_count: 1,
+    active_count: 1,
+    paused_count: 0,
+    queued_count: 0,
+    completed_count: 0,
+    failed_count: 0,
+    skipped_count: 0,
+    cancelled_count: 0,
+    terminal_bytes: 0,
+    active_bytes: 0,
+    other_bytes: 0,
+    transferred_bytes: 0,
+    total_bytes: null,
+    source_total_bytes: null,
+    network_bytes_received: 12_500_000,
+    bytes_per_second: 2_500_000,
+    active_progress: { without_progress: 0, transferring: 1, idle: 0, waiting: 0 },
+    operation: {
+      operation_id: "op-1",
+      kind: "dem",
+      phase: "download",
+      region_id: "r1",
+      approved_worker_operation: "dem_download",
+      source_provider: "COPERNICUS_AWS_COG",
+      convert: true,
+    },
+  };
+
+  // 1. Online DEM downloading tiles -> must show 下载中 (converting=false)
+  const downloadingTask = mapStoreTaskSummaryToApplicationTask(baseSummary);
+  assert.equal(downloadingTask.approved_worker_operation, "dem_download");
+  assert.equal(downloadingTask.dem_convert_enabled, true);
+  assert.equal(isDemTaskConvertingPhase(downloadingTask), false);
+
+  // 2. Online DEM transitions to post-processing (tiles done, active_progress.idle=1, bps=0) -> 转换中
+  const convertingTask = mapStoreTaskSummaryToApplicationTask({
+    ...baseSummary,
+    bytes_per_second: 0,
+    active_progress: { without_progress: 0, transferring: 0, idle: 1, waiting: 0 },
+  });
+  assert.equal(isDemTaskConvertingPhase(convertingTask), true);
+
+  // 3. Raw-only online DEM (convert: false) -> always stays 下载中
+  const rawOnlyTask = mapStoreTaskSummaryToApplicationTask({
+    ...baseSummary,
+    bytes_per_second: 0,
+    active_progress: { without_progress: 0, transferring: 0, idle: 1, waiting: 0 },
+    operation: { ...baseSummary.operation, convert: false },
+  });
+  assert.equal(isDemTaskConvertingPhase(rawOnlyTask), false);
+
+  // 4. Pure local DEM conversion (approved_worker_operation === 'dem_convert') -> ALWAYS 转换中
+  const localConvertTask = mapStoreTaskSummaryToApplicationTask({
+    ...baseSummary,
+    task_id: "dem-local-1",
+    network_bytes_received: null,
+    bytes_per_second: 0,
+    active_progress: { without_progress: 1, transferring: 0, idle: 0, waiting: 0 },
+    operation: {
+      ...baseSummary.operation,
+      phase: "execute",
+      approved_worker_operation: "dem_convert",
+      convert: true,
+    },
+  });
+  assert.equal(localConvertTask.approved_worker_operation, "dem_convert");
+  assert.equal(isDemTaskConvertingPhase(localConvertTask), true);
+
+  // Verify rendered StatusBadge text for both phases
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  const dlBadge = render(
+    <I18nProvider>
+      <StatusBadge status={downloadingTask.status} category={downloadingTask.category} converting={isDemTaskConvertingPhase(downloadingTask)} />
+    </I18nProvider>,
+  );
+  assert.ok((dlBadge.container.textContent || "").includes("下载中"));
+  dlBadge.unmount();
+
+  const convBadge = render(
+    <I18nProvider>
+      <StatusBadge status={convertingTask.status} category={convertingTask.category} converting={isDemTaskConvertingPhase(convertingTask)} />
+    </I18nProvider>,
+  );
+  assert.ok((convBadge.container.textContent || "").includes("转换中"));
+  convBadge.unmount();
+
+  const localBadge = render(
+    <I18nProvider>
+      <StatusBadge status={localConvertTask.status} category={localConvertTask.category} converting={isDemTaskConvertingPhase(localConvertTask)} />
+    </I18nProvider>,
+  );
+  assert.ok((localBadge.container.textContent || "").includes("转换中"));
+  localBadge.unmount();
+});
+
+test("R1 P1-2: deferred runtime-component prompt clears optimistic prep card without red failure card or danger toast", async () => {
+  let preparations: DesktopPendingDownloadPreparation[] = [];
+  let errorToastCount = 0;
+  let successCount = 0;
+  let busy = false;
+
+  const ok = await runDedicatedDownloadPreparation({
+    prepId: "prep-dem-deferred-1",
+    title: "Copernicus GLO-30",
+    count: 1,
+    outputRoot: "/tmp/dem",
+    resourceId: "dem.cop30.v1",
+    snapshotBaselineTaskIds: () => [],
+    setPendingPreparations: (updater) => {
+      preparations = updater(preparations);
+    },
+    setDownloadBusy: (next) => {
+      busy = next;
+    },
+    clearLastTriggerError: () => {},
+    getLastTriggerError: () => null,
+    fallbackErrorText: "操作失败",
+    formatError: (e) => String(e),
+    resolveAccountAction: () => ({}),
+    execute: async () => "deferred",
+    isMounted: () => true,
+    isStaleContext: () => false,
+    onSuccess: () => {
+      successCount += 1;
+    },
+    onErrorNotice: () => {
+      errorToastCount += 1;
+    },
+  });
+
+  assert.equal(ok, false);
+  assert.equal(busy, false);
+  assert.equal(preparations.length, 0, "optimistic prep card must be cleanly dismissed when prompt modal takes over");
+  assert.equal(errorToastCount, 0, "danger toast must NOT fire when prompt modal takes over");
+  assert.equal(successCount, 0);
+});
+
+test("R1 P1-3: RuntimeComponentPromptModal cancel during registry fetch does not send unscoped null cancel", async () => {
+  let resolveRegistry: ((value: ExtensionRegistryReport) => void) | null = null;
+  const pendingRegistry = new Promise<ExtensionRegistryReport>((resolve) => {
+    resolveRegistry = resolve;
+  });
+  const cancelCalls: Array<string | undefined> = [];
+
+  const view = render(
+    <I18nProvider>
+      <RuntimeComponentPromptModal
+        open={true}
+        missingComponents={["native-gis-runtime"]}
+        reason="dem_download_convert"
+        onClose={() => {}}
+        fetchRegistryOverride={() => pendingRegistry}
+        getRuntimeComponentsOverride={async () => mockRuntimeComponentsReport}
+        installComponentOverride={async () => ({
+          ok: true,
+          component_id: "native-gis-runtime",
+          version: "1.2.0",
+          install_path: "runtime/gis",
+          sha256: "a".repeat(64),
+          detail: "ok",
+        })}
+        cancelInstallOverride={async (compId) => {
+          cancelCalls.push(compId);
+          return { ok: true, cancelled: false, cancelled_count: 0 };
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  const installBtn = view.getByTestId("runtime-prompt-install-btn");
+  fireEvent.click(installBtn);
+
+  const cancelBtn = await waitFor(() => view.getByTestId("runtime-prompt-cancel-install-btn"));
+  fireEvent.click(cancelBtn);
+
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("runtime-prompt-cancel-install-btn"), null);
+  });
+  assert.equal(cancelCalls.length, 0, "cancelling during registry fetch must NOT send unscoped null cancel");
+  resolveRegistry?.(mockRegistryReport);
+});
+
+test("R1 P1-4: basename-only datum inference never treats horizontal WGS84 or parent folders as vertical WGS84_ELLIPSOID", () => {
+  // Horizontal CRS 'WGS84' in filename must NOT override EGM2008
+  assert.deepEqual(resolveEffectiveDemSourceDatum("COP30_EGM2008_WGS84.tif", "auto"), {
+    datum: "EGM2008",
+    inferredByFallback: false,
+  });
+  assert.equal(standaloneDemSourceDatum("COP30_EGM2008_WGS84.tif", "LOCAL_DEM", "auto"), "EGM2008");
+
+  // Parent folder 'D:\WGS84\' must NOT poison basename 'srtm.tif'
+  assert.deepEqual(resolveEffectiveDemSourceDatum("D:\\WGS84\\srtm.tif", "auto"), {
+    datum: "EGM96",
+    inferredByFallback: false,
+  });
+  assert.equal(standaloneDemSourceDatum("D:\\WGS84\\srtm.tif", "LOCAL_DEM", "auto"), "EGM96");
+
+  // Explicit ellipsoid / NISAR_DEM / GEM15 / ASTGTMV003 markers stay synced
+  assert.equal(standaloneDemSourceDatum("/data/NISAR_DEM_tile.tif", "LOCAL_DEM", "auto"), "WGS84_ELLIPSOID");
+  assert.equal(standaloneDemSourceDatum("/data/gem_15_tile.tif", "LOCAL_DEM", "auto"), "EGM96");
+  assert.equal(standaloneDemSourceDatum("/data/GEM15_DTM.tif", "LOCAL_DEM", "auto"), "EGM96");
+  assert.equal(standaloneDemSourceDatum("/data/ASTGTMV003_N30E104_dem.tif", "LOCAL_DEM", "auto"), "EGM96");
+  assert.deepEqual(resolveEffectiveDemSourceDatum("/data/custom_wgs84_ellipsoid.tif", "auto"), {
+    datum: "WGS84_ELLIPSOID",
+    inferredByFallback: false,
+  });
+});
+
+test("R1 P2-1: mirror registry cache is keyed by mirror URL and ignores mismatched mirror", () => {
+  window.localStorage.setItem(
+    RUNTIME_REGISTRY_REPORT_CACHE_KEY,
+    JSON.stringify({
+      mirrorUrl: "https://mirror-a.example/registry.json",
+      cachedAtMs: Date.now(),
+      report: mockRegistryReport,
+    }),
+  );
+  assert.equal(loadCachedRuntimeRegistryReport("https://mirror-b.example/registry.json"), null);
+  const matched = loadCachedRuntimeRegistryReport("https://mirror-a.example/registry.json");
+  assert.ok(matched !== null);
+  assert.equal(matched?.entries.length, mockRegistryReport.entries.length);
+});
+
+test("R1 P2-2: geo-vector local layers carry sourceKind local_vector and never display as GEE 云端", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  const pushed = pushGeoVectorLayerToMap(
+    {
+      job_id: "local-vec-1",
+      target_profile: "geo_vector",
+      wgs84_bbox: [103.5, 30.2, 104.5, 31.2],
+      features_geojson_4326: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            geometry: { type: "Point", coordinates: [104.0, 30.7] },
+            properties: {},
+          },
+        ],
+      },
+    } as any,
+    "本地边界矢量",
+    "manual",
+  );
+  assert.equal(pushed, true);
+
+  const view = render(
+    <I18nProvider>
+      <GeeLayerStackHud workspaceId="manual" />
+    </I18nProvider>,
+  );
+  const text = view.container.textContent || "";
+  assert.equal(text.includes("GEE 云端"), false, "geo-vector local layer must NEVER display as GEE 云端");
+  assert.ok(text.includes("本地矢量") || text.includes("本地"), `expected local label, got: ${text}`);
 });

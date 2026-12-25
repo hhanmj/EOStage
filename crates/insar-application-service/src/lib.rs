@@ -1483,6 +1483,7 @@ pub enum DemTransferEvent {
     BodyStarted,
     BytesReceived(u64),
     BodyStopped,
+    PostProcessingStarted,
 }
 
 #[doc(hidden)]
@@ -3688,32 +3689,53 @@ impl DownloadWorker for NativeDemDownloadWorker {
             &|| control.is_cancelled() || control.is_paused(),
             &mut |event| {
                 let observed_at = std::time::Instant::now();
-                let sample =
-                    match event {
-                        DemTransferEvent::BodyStarted => {
-                            self.transfer_activity
-                                .body_started(&task_id, &item_id, 1, observed_at)
-                        }
-                        DemTransferEvent::BytesReceived(bytes) => self
-                            .transfer_activity
-                            .observe_bytes(&task_id, &item_id, 1, bytes, observed_at),
-                        DemTransferEvent::BodyStopped => {
-                            self.transfer_activity
-                                .body_stopped(&task_id, &item_id, 1, observed_at)
-                        }
-                    };
-                if sample.is_ok() {
+                let (sample, emit_progress, force_zero_rate) = match event {
+                    DemTransferEvent::BodyStarted => (
+                        self.transfer_activity
+                            .body_started(&task_id, &item_id, 1, observed_at),
+                        true,
+                        false,
+                    ),
+                    DemTransferEvent::BytesReceived(bytes) => (
+                        self.transfer_activity.observe_bytes(
+                            &task_id,
+                            &item_id,
+                            1,
+                            bytes,
+                            observed_at,
+                        ),
+                        true,
+                        false,
+                    ),
+                    DemTransferEvent::BodyStopped => (
+                        self.transfer_activity
+                            .body_stopped(&task_id, &item_id, 1, observed_at),
+                        false,
+                        false,
+                    ),
+                    DemTransferEvent::PostProcessingStarted => (
+                        self.transfer_activity
+                            .body_stopped(&task_id, &item_id, 1, observed_at),
+                        true,
+                        true,
+                    ),
+                };
+                if emit_progress && (sample.is_ok() || force_zero_rate) {
                     // Source tile bytes are not the size of the final cropped raster.
+                    let bps = if force_zero_rate {
+                        0.0
+                    } else {
+                        self.transfer_activity
+                            .member_bytes_per_second(&task_id, &item_id, 1)
+                            .unwrap_or(0.0)
+                    };
                     progress(DownloadItemProgress {
                         task_id: task_id.clone(),
                         item_id: item_id.clone(),
                         status: DownloadItemStatus::Active,
                         bytes_completed: 0,
                         total_bytes: None,
-                        bytes_per_second: self
-                            .transfer_activity
-                            .member_bytes_per_second(&task_id, &item_id, 1)
-                            .unwrap_or(0.0),
+                        bytes_per_second: bps,
                         attempt: 1,
                         updated_at: now(),
                     });
@@ -6049,12 +6071,15 @@ impl ApplicationService {
         let task_stem = dem_task_source_stem(&request.dataset, source_vertical_datum);
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
-        let export_options = resolve_dem_export_options_from_flags(
+        let mut export_options = resolve_dem_export_options_from_flags(
             request.convert_to_wgs84_ellipsoid,
             request.export_sarscape,
             request.convert,
             request.convert,
         );
+        if source_vertical_datum == "WGS84_ELLIPSOID" {
+            export_options.convert_to_wgs84_ellipsoid = false;
+        }
         let mut payload = Map::new();
         payload.insert(
             "input_path".to_owned(),
@@ -6264,12 +6289,15 @@ impl ApplicationService {
         let request_tag = dem_request_file_tag(&request.created_at, &request.task_id)?;
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
-        let export_options = resolve_dem_export_options_from_flags(
+        let mut export_options = resolve_dem_export_options_from_flags(
             request.convert_to_wgs84_ellipsoid,
             request.export_sarscape,
             request.convert,
             request.convert,
         );
+        if source_vertical_datum == "WGS84_ELLIPSOID" {
+            export_options.convert_to_wgs84_ellipsoid = false;
+        }
         let staging_root = request
             .output_root
             .join(".eostage")

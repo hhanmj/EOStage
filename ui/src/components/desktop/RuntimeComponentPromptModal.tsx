@@ -146,10 +146,15 @@ export function RuntimeComponentPromptModal({
     if (!installing) return;
     cancelledRef.current = true;
     installGenRef.current += 1;
-    const activeId = activeComponentIdRef.current ?? undefined;
+    const activeId = activeComponentIdRef.current?.trim() || "";
     setCancelling(true);
     try {
-      await runCancel(activeId);
+      // Only signal backend cancellation when this modal actually has an
+      // in-flight component install; never pass undefined/null while fetching
+      // registry.json, which would cancel unrelated Settings installs.
+      if (activeId) {
+        await runCancel(activeId);
+      }
     } catch {
       // Best-effort cancel signal; still release UI immediately so the user is never trapped.
     } finally {
@@ -166,12 +171,14 @@ export function RuntimeComponentPromptModal({
     if (installing) {
       cancelledRef.current = true;
       installGenRef.current += 1;
-      const activeId = activeComponentIdRef.current ?? undefined;
+      const activeId = activeComponentIdRef.current?.trim() || "";
       activeComponentIdRef.current = null;
       setInstalling(false);
       setCancelling(false);
       setProgressText(null);
-      void Promise.resolve(runCancel(activeId)).catch(() => {});
+      if (activeId) {
+        void Promise.resolve(runCancel(activeId)).catch(() => {});
+      }
     }
     onClose();
   }, [installing, onClose, runCancel]);

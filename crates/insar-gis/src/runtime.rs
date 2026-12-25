@@ -1569,6 +1569,20 @@ impl SubprocessScratchBudget {
         command: &mut std::process::Command,
         scratch_dir: &Path,
     ) -> Result<SubprocessScratchOutcome, NativeGisError> {
+        self.execute_command_cancellable(command, scratch_dir, None)
+    }
+
+    pub fn execute_command_cancellable(
+        &self,
+        command: &mut std::process::Command,
+        scratch_dir: &Path,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SubprocessScratchOutcome, NativeGisError> {
+        if cancel_flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err(unavailable(
+                "E_COMPONENT_INSTALL_CANCELLED: 用户已取消组件安装",
+            ));
+        }
         let _ = measure_directory_usage(scratch_dir)?;
         apply_no_window(command);
         command
@@ -1605,6 +1619,13 @@ impl SubprocessScratchBudget {
         let mut peak_files = 0usize;
 
         let status = loop {
+            if cancel_flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(unavailable(
+                    "E_COMPONENT_INSTALL_CANCELLED: 用户已取消组件安装",
+                ));
+            }
             let (used_bytes, used_files) = match measure_directory_usage(scratch_dir) {
                 Ok(usage) => usage,
                 Err(err) => {

@@ -411,7 +411,20 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     source_total_bytes: summary.source_total_bytes ?? null,
     network_bytes_received: summary.network_bytes_received ?? null,
     ...(summary.operation
-      ? { data_channel: summary.operation.source_provider ?? "" }
+      ? {
+          data_channel: summary.operation.source_provider ?? "",
+          approved_worker_operation:
+            typeof summary.operation.approved_worker_operation === "string"
+              ? summary.operation.approved_worker_operation
+              : null,
+          dem_convert_enabled:
+            typeof summary.operation.convert === "boolean"
+              ? summary.operation.convert
+              : null,
+        }
+      : {}),
+    ...(summary.active_progress
+      ? { active_progress: summary.active_progress }
       : {}),
     ...(summary.operation?.bbox?.length === 4
       ? { bbox: summary.operation.bbox as [number, number, number, number] }

@@ -2384,7 +2384,8 @@ pub(crate) fn execute_optical_derived_item(
                     observed_bytes = bytes;
                     transfer_activity.observe_bytes(&task_id, &item_id, 1, bytes, observed_at)
                 }
-                crate::DemTransferEvent::BodyStopped => {
+                crate::DemTransferEvent::BodyStopped
+                | crate::DemTransferEvent::PostProcessingStarted => {
                     transfer_activity.body_stopped(&task_id, &item_id, 1, observed_at)
                 }
             };

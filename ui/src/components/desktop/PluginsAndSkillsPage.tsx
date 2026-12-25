@@ -221,7 +221,17 @@ export interface PluginsAndSkillsPageProps {
 
 export const RUNTIME_REGISTRY_REPORT_CACHE_KEY = "eostage.runtime_registry_report.v1";
 
-let memoryRegistryReportCache: ExtensionRegistryReport | null = null;
+interface CachedRuntimeRegistryEnvelope {
+  mirrorUrl: string;
+  cachedAtMs: number;
+  report: ExtensionRegistryReport;
+}
+
+let memoryRegistryReportCache: CachedRuntimeRegistryEnvelope | null = null;
+
+function normalizeMirrorCacheKey(mirrorUrl?: string | null): string {
+  return (mirrorUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+}
 
 function isValidRegistryReport(value: unknown): value is ExtensionRegistryReport {
   if (!value || typeof value !== "object") return false;
@@ -229,31 +239,66 @@ function isValidRegistryReport(value: unknown): value is ExtensionRegistryReport
   return Array.isArray(rec.entries);
 }
 
-export function loadCachedRuntimeRegistryReport(): ExtensionRegistryReport | null {
+export function loadCachedRuntimeRegistryReport(
+  expectedMirrorUrl?: string | null,
+): ExtensionRegistryReport | null {
+  const wantKey = normalizeMirrorCacheKey(expectedMirrorUrl);
   if (memoryRegistryReportCache) {
-    return memoryRegistryReportCache;
+    return memoryRegistryReportCache.mirrorUrl === wantKey
+      ? memoryRegistryReportCache.report
+      : null;
   }
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage.getItem(RUNTIME_REGISTRY_REPORT_CACHE_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (!isValidRegistryReport(parsed)) {
+    if (parsed && typeof parsed === "object" && "report" in (parsed as Record<string, unknown>)) {
+      const env = parsed as Record<string, unknown>;
+      if (!isValidRegistryReport(env.report)) return null;
+      const cachedKey = normalizeMirrorCacheKey(
+        typeof env.mirrorUrl === "string" ? env.mirrorUrl : "",
+      );
+      memoryRegistryReportCache = {
+        mirrorUrl: cachedKey,
+        cachedAtMs: typeof env.cachedAtMs === "number" ? env.cachedAtMs : 0,
+        report: env.report,
+      };
+      return cachedKey === wantKey ? env.report : null;
+    }
+    // Backward-compatible read for legacy unwrapped cache entries.
+    if (isValidRegistryReport(parsed)) {
+      const sourceKey = normalizeMirrorCacheKey(parsed.source_url);
+      if (!wantKey || sourceKey === wantKey) {
+        memoryRegistryReportCache = {
+          mirrorUrl: wantKey,
+          cachedAtMs: 0,
+          report: parsed,
+        };
+        return parsed;
+      }
       return null;
     }
-    memoryRegistryReportCache = parsed;
-    return parsed;
+    return null;
   } catch {
     return null;
   }
 }
 
-function saveCachedRuntimeRegistryReport(report: ExtensionRegistryReport | null): void {
+function saveCachedRuntimeRegistryReport(
+  report: ExtensionRegistryReport | null,
+  mirrorUrl?: string | null,
+): void {
   if (!isValidRegistryReport(report)) return;
-  memoryRegistryReportCache = report;
+  const envelope: CachedRuntimeRegistryEnvelope = {
+    mirrorUrl: normalizeMirrorCacheKey(mirrorUrl),
+    cachedAtMs: Date.now(),
+    report,
+  };
+  memoryRegistryReportCache = envelope;
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(RUNTIME_REGISTRY_REPORT_CACHE_KEY, JSON.stringify(report));
+    window.localStorage.setItem(RUNTIME_REGISTRY_REPORT_CACHE_KEY, JSON.stringify(envelope));
   } catch {
     // Ignore storage quota or privacy-mode errors.
   }
@@ -272,8 +317,48 @@ function isSameRegistryReport(
   }
 }
 
+interface SharedRuntimeInstallQueueSnapshot {
+  installingId: string | null;
+  cancellingId: string | null;
+  queuedIds: string[];
+}
+
+const sharedRuntimeInstallState = {
+  queue: [] as QueuedRuntimeInstallJob[],
+  running: false,
+  activeId: null as string | null,
+  cancellingId: null as string | null,
+  cancelledActiveIds: new Set<string>(),
+  listeners: new Set<(snap: SharedRuntimeInstallQueueSnapshot) => void>(),
+};
+
+function snapshotSharedRuntimeInstallState(): SharedRuntimeInstallQueueSnapshot {
+  return {
+    installingId: sharedRuntimeInstallState.activeId,
+    cancellingId: sharedRuntimeInstallState.cancellingId,
+    queuedIds: sharedRuntimeInstallState.queue.map((item) => item.componentId),
+  };
+}
+
+function notifySharedRuntimeInstallListeners(): void {
+  const snap = snapshotSharedRuntimeInstallState();
+  for (const listener of sharedRuntimeInstallState.listeners) {
+    try {
+      listener(snap);
+    } catch {
+      // Ignore listener errors from unmounting views.
+    }
+  }
+}
+
 export function clearRuntimeRegistryReportCacheForTests(): void {
   memoryRegistryReportCache = null;
+  sharedRuntimeInstallState.queue = [];
+  sharedRuntimeInstallState.running = false;
+  sharedRuntimeInstallState.activeId = null;
+  sharedRuntimeInstallState.cancellingId = null;
+  sharedRuntimeInstallState.cancelledActiveIds.clear();
+  sharedRuntimeInstallState.listeners.clear();
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(RUNTIME_REGISTRY_REPORT_CACHE_KEY);
@@ -656,7 +741,7 @@ export function PluginsAndSkillsPage({
   const registryUrlInputRef = useRef<string>(registryUrlInput);
   registryUrlInputRef.current = registryUrlInput;
   const [registryReport, setRegistryReport] =
-    useState<ExtensionRegistryReport | null>(() => loadCachedRuntimeRegistryReport());
+    useState<ExtensionRegistryReport | null>(() => loadCachedRuntimeRegistryReport(registryUrlInput));
   const [registryLoading, setRegistryLoading] = useState(false);
   const [registryError, setRegistryError] = useState<string>("");
 
@@ -691,7 +776,7 @@ export function PluginsAndSkillsPage({
           if (lwId) dismissLongWork(lwId);
           return;
         }
-        saveCachedRuntimeRegistryReport(report);
+        saveCachedRuntimeRegistryReport(report, targetUrl);
         setRegistryReport((prev) => (isSameRegistryReport(prev, report) ? prev : report));
         if (manual) {
           const onlineSkillCount = (report?.entries || []).filter(
@@ -715,6 +800,9 @@ export function PluginsAndSkillsPage({
         if (reqGen !== registryLoadGenRef.current) {
           if (lwId) dismissLongWork(lwId);
           return;
+        }
+        if (overrideUrl !== undefined) {
+          setRegistryReport(null);
         }
         const msg =
           err?.context || err?.message || String(err || t("shell.pluginsPage.syncMarketFailed"));
@@ -5386,7 +5474,7 @@ export function RuntimeToolsSettingsSection({
   const persistedMirrorInit = useMemo(() => loadPersistedExtensionMirror(), []);
   const registryUrlRef = useRef<string>(persistedMirrorInit.url);
   const [registryReport, setRegistryReport] =
-    useState<ExtensionRegistryReport | null>(() => loadCachedRuntimeRegistryReport());
+    useState<ExtensionRegistryReport | null>(() => loadCachedRuntimeRegistryReport(persistedMirrorInit.url));
   const [registryLoading, setRegistryLoading] = useState(false);
   const [registryError, setRegistryError] = useState<string>("");
 
@@ -5395,15 +5483,25 @@ export function RuntimeToolsSettingsSection({
   const [runtimeLoading, setRuntimeLoading] = useState(false);
   const [installingComponentId, setInstallingComponentId] = useState<
     string | null
-  >(null);
+  >(() => sharedRuntimeInstallState.activeId);
   const [cancellingComponentId, setCancellingComponentId] = useState<
     string | null
-  >(null);
-  const [queuedComponentIds, setQueuedComponentIds] = useState<string[]>([]);
-  const installQueueRef = useRef<QueuedRuntimeInstallJob[]>([]);
-  const queueRunningRef = useRef(false);
-  const activeInstallIdRef = useRef<string | null>(null);
-  const cancelledActiveIdsRef = useRef<Set<string>>(new Set());
+  >(() => sharedRuntimeInstallState.cancellingId);
+  const [queuedComponentIds, setQueuedComponentIds] = useState<string[]>(() =>
+    sharedRuntimeInstallState.queue.map((item) => item.componentId),
+  );
+  useEffect(() => {
+    const syncFromShared = (snap: SharedRuntimeInstallQueueSnapshot) => {
+      setInstallingComponentId(snap.installingId);
+      setCancellingComponentId(snap.cancellingId);
+      setQueuedComponentIds(snap.queuedIds);
+    };
+    sharedRuntimeInstallState.listeners.add(syncFromShared);
+    syncFromShared(snapshotSharedRuntimeInstallState());
+    return () => {
+      sharedRuntimeInstallState.listeners.delete(syncFromShared);
+    };
+  }, []);
   const [uninstallingComponentId, setUninstallingComponentId] = useState<
     string | null
   >(null);
@@ -5415,6 +5513,8 @@ export function RuntimeToolsSettingsSection({
   const [localInstallOpenId, setLocalInstallOpenId] = useState<string | null>(
     null,
   );
+  const localInstallOpenIdRef = useRef<string | null>(null);
+  localInstallOpenIdRef.current = localInstallOpenId;
   const [localSourceInput, setLocalSourceInput] = useState<string>("");
   const [localSha256Input, setLocalSha256Input] = useState<string>("");
   const [runtimeBanner, setRuntimeBanner] = useState<{
@@ -5578,7 +5678,7 @@ export function RuntimeToolsSettingsSection({
           if (lwId) dismissLongWork(lwId);
           return;
         }
-        saveCachedRuntimeRegistryReport(report);
+        saveCachedRuntimeRegistryReport(report, targetUrl);
         setRegistryReport((prev) => (isSameRegistryReport(prev, report) ? prev : report));
         if (manual) {
           emitTopToast({ text: t("shell.pluginsPage.registryUpdatedToast"), tone: "success" });
@@ -5595,6 +5695,9 @@ export function RuntimeToolsSettingsSection({
         if (reqGen !== runtimeRegistryLoadGenRef.current) {
           if (lwId) dismissLongWork(lwId);
           return;
+        }
+        if (overrideUrl !== undefined) {
+          setRegistryReport(null);
         }
         const msg =
           err?.context || err?.message || String(err || t("shell.pluginsPage.registryLoadFailed"));
@@ -5670,17 +5773,16 @@ export function RuntimeToolsSettingsSection({
   }, [registryReport]);
 
   const runInstallQueue = useCallback(async () => {
-    if (queueRunningRef.current) return;
-    queueRunningRef.current = true;
+    if (sharedRuntimeInstallState.running) return;
+    sharedRuntimeInstallState.running = true;
     const installer = installRuntimeComponentOverride ?? installRuntimeComponent;
     try {
-      while (installQueueRef.current.length > 0) {
-        const job = installQueueRef.current.shift()!;
-        setQueuedComponentIds(installQueueRef.current.map((item) => item.componentId));
-        activeInstallIdRef.current = job.componentId;
-        cancelledActiveIdsRef.current.delete(job.componentId);
-        setInstallingComponentId(job.componentId);
-        setCancellingComponentId(null);
+      while (sharedRuntimeInstallState.queue.length > 0) {
+        const job = sharedRuntimeInstallState.queue.shift()!;
+        sharedRuntimeInstallState.activeId = job.componentId;
+        sharedRuntimeInstallState.cancellingId = null;
+        sharedRuntimeInstallState.cancelledActiveIds.delete(job.componentId);
+        notifySharedRuntimeInstallListeners();
         const lwId = startLongWork({
           title: job.isLocal
             ? t("shell.pluginsPage.localInstallTitle", { id: job.componentId })
@@ -5699,7 +5801,7 @@ export function RuntimeToolsSettingsSection({
             source: job.source,
             expected_sha256: job.expectedSha256,
           });
-          if (job.isLocal) {
+          if (job.isLocal && localInstallOpenIdRef.current === job.componentId) {
             setLocalInstallOpenId(null);
             setLocalSourceInput("");
             setLocalSha256Input("");
@@ -5730,7 +5832,7 @@ export function RuntimeToolsSettingsSection({
           });
         } catch (err: any) {
           const wasCancelled =
-            cancelledActiveIdsRef.current.has(job.componentId) ||
+            sharedRuntimeInstallState.cancelledActiveIds.has(job.componentId) ||
             isRuntimeInstallCancelledError(err);
           if (wasCancelled) {
             dismissLongWork(lwId);
@@ -5755,35 +5857,34 @@ export function RuntimeToolsSettingsSection({
             failLongWork(lwId, msg);
           }
         } finally {
-          cancelledActiveIdsRef.current.delete(job.componentId);
-          activeInstallIdRef.current = null;
-          setInstallingComponentId(null);
-          setCancellingComponentId(null);
+          sharedRuntimeInstallState.cancelledActiveIds.delete(job.componentId);
+          sharedRuntimeInstallState.activeId = null;
+          sharedRuntimeInstallState.cancellingId = null;
+          notifySharedRuntimeInstallListeners();
         }
       }
     } finally {
-      queueRunningRef.current = false;
-      setQueuedComponentIds(installQueueRef.current.map((item) => item.componentId));
+      sharedRuntimeInstallState.running = false;
+      notifySharedRuntimeInstallListeners();
     }
   }, [fetchRuntimeComponents, installRuntimeComponentOverride, t]);
 
   const enqueueRuntimeInstall = useCallback(
     (job: QueuedRuntimeInstallJob) => {
       if (
-        activeInstallIdRef.current === job.componentId ||
-        installQueueRef.current.some((item) => item.componentId === job.componentId)
+        sharedRuntimeInstallState.activeId === job.componentId ||
+        sharedRuntimeInstallState.queue.some((item) => item.componentId === job.componentId)
       ) {
         return;
       }
-      installQueueRef.current.push(job);
-      if (queueRunningRef.current) {
-        const nextIds = installQueueRef.current.map((item) => item.componentId);
-        setQueuedComponentIds(nextIds);
+      sharedRuntimeInstallState.queue.push(job);
+      if (sharedRuntimeInstallState.running) {
+        notifySharedRuntimeInstallListeners();
         setRuntimeBanner({
           type: "success",
           text: t("shell.pluginsPage.installQueuedNotice", {
             id: job.componentId,
-            pos: String(nextIds.length),
+            pos: String(sharedRuntimeInstallState.queue.length),
           }),
         });
         return;
@@ -5796,9 +5897,10 @@ export function RuntimeToolsSettingsSection({
 
   const handleCancelActiveInstall = useCallback(
     async (compId: string) => {
-      if (activeInstallIdRef.current !== compId) return;
-      cancelledActiveIdsRef.current.add(compId);
-      setCancellingComponentId(compId);
+      if (sharedRuntimeInstallState.activeId !== compId) return;
+      sharedRuntimeInstallState.cancelledActiveIds.add(compId);
+      sharedRuntimeInstallState.cancellingId = compId;
+      notifySharedRuntimeInstallListeners();
       const canceller = cancelRuntimeComponentInstallOverride ?? cancelRuntimeComponentInstall;
       try {
         await canceller(compId);
@@ -5810,9 +5912,10 @@ export function RuntimeToolsSettingsSection({
   );
 
   const handleRemoveFromQueue = useCallback((compId: string) => {
-    const nextQueue = installQueueRef.current.filter((item) => item.componentId !== compId);
-    installQueueRef.current = nextQueue;
-    setQueuedComponentIds(nextQueue.map((item) => item.componentId));
+    sharedRuntimeInstallState.queue = sharedRuntimeInstallState.queue.filter(
+      (item) => item.componentId !== compId,
+    );
+    notifySharedRuntimeInstallListeners();
   }, []);
 
   const handleInstallFromMirror = (

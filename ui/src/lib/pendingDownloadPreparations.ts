@@ -303,7 +303,7 @@ export interface DedicatedDownloadPreparationRunnerOptions {
     errOrMsg: unknown,
     resourceId: string,
   ) => { actionAccountId?: AccountId | null; actionLabel?: string | null };
-  execute: () => Promise<boolean>;
+  execute: () => Promise<boolean | "deferred">;
   isMounted: () => boolean;
   isStaleContext: () => boolean;
   onSuccess: () => void;
@@ -348,14 +348,15 @@ export function runDedicatedDownloadPreparation(
 
   return (async () => {
     try {
-      const ok = Boolean(await options.execute());
+      const outcome = await options.execute();
       if (!options.isMounted()) return false;
-      if (options.isStaleContext()) {
+      if (options.isStaleContext() || outcome === "deferred") {
         options.setPendingPreparations((prev) =>
           prev.filter((item) => item.id !== options.prepId),
         );
         return false;
       }
+      const ok = Boolean(outcome);
       if (!ok) {
         const errMsg = options.getLastTriggerError() || options.fallbackErrorText;
         const accountAction = options.resolveAccountAction(errMsg, options.resourceId);

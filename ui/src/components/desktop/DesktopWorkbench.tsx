@@ -2126,6 +2126,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
   }, []);
   const lastTriggerErrorRef = useRef<string | null>(null);
+  const lastTriggerDeferredToPromptRef = useRef<boolean>(false);
   const lastXyzProducedOutputRef = useRef(false);
   type FrozenGeodataSnapshot = {
     resourceId: string;
@@ -5122,6 +5123,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
     if (!hasFrozenDownload) {
       lastTriggerErrorRef.current = null;
+      lastTriggerDeferredToPromptRef.current = false;
       setSearchError(null);
       setInlineToolResult(null);
       if (!isExplicitDownload) {
@@ -7515,6 +7517,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
         if (!explicitOverrideOutputDir && !targetDemDir) {
           pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+          lastTriggerDeferredToPromptRef.current = true;
           setStorageRequiredPrompt(true);
           finishSearchBusy();
           return false;
@@ -7564,6 +7567,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             },
           );
           if (!ready) {
+            lastTriggerDeferredToPromptRef.current = true;
             finishSearchBusy();
             return false;
           }
@@ -7615,12 +7619,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return true;
           }
           const failMsg = demStartResultLine(startRes as Record<string, unknown>, planMsg);
-          lastTriggerErrorRef.current = failMsg;
-          if (activeDemCtx) {
-            setInlineToolResult({ ok: false, message: failMsg });
-          }
           const missing = detectMissingComponentsFromError(startRes, { sourceDatumOrDataset: effectiveDemSource });
           if (missing.length > 0 && activeDemCtx) {
+            lastTriggerDeferredToPromptRef.current = true;
             setRuntimeComponentPrompt({
               open: true,
               missingComponents: missing,
@@ -7643,6 +7644,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 await handleTriggerSearch(execOpts);
               },
             });
+          } else {
+            lastTriggerErrorRef.current = failMsg;
+            if (activeDemCtx) {
+              setInlineToolResult({ ok: false, message: failMsg });
+            }
           }
           finishSearchBusy();
           return false;
@@ -15919,20 +15925,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setDownloadBusy,
                   clearLastTriggerError: () => {
                     lastTriggerErrorRef.current = null;
+                    lastTriggerDeferredToPromptRef.current = false;
                   },
                   getLastTriggerError: () => lastTriggerErrorRef.current,
                   fallbackErrorText: translate("mapWorkbench.desktop.actionFailed"),
                   formatError: formatBridgeErrorValue,
                   resolveAccountAction: resolveAccountActionFromError,
-                  execute: async () =>
-                    Boolean(await handleTriggerSearch({
+                  execute: async () => {
+                    const ok = Boolean(await handleTriggerSearch({
                       forceDownload: true,
                       overrideOutputDir: cleanOut,
                       overrideAutoConvertEllipsoid: dedicatedAutoConvert,
                       overrideExportSarscape: dedicatedExportSarscape,
                       frozenDemSnapshot: frozenDemSnap,
                       frozenOrbitSnapshot: frozenOrbitSnap,
-                    })),
+                    }));
+                    if (!ok && lastTriggerDeferredToPromptRef.current) {
+                      return "deferred";
+                    }
+                    return ok;
+                  },
                   isMounted: () => isMountedRef.current,
                   isStaleContext: () =>
                     sourceSwitchGenerationRef.current !== reqSourceGen ||
