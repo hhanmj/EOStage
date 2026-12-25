@@ -27,7 +27,15 @@ import {
   buildSceneFullCopyText,
   formatSceneRowDisplayTitle,
 } from "@/lib/catalogProductInfo";
-import { canSceneShowMapPreview } from "@/hooks/useWorkbenchMapPreview";
+import {
+  canSceneShowMapPreview,
+  swotChartImageUrlFor,
+} from "@/hooks/useWorkbenchMapPreview";
+import {
+  isNonGeoreferencedChartPreview,
+  swotScaleKind,
+} from "@/lib/asfFullSceneTask";
+import { SwotChartLightboxModal } from "./SwotChartLightboxModal";
 import { cn } from "@/lib/utils";
 import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { useI18n } from "@/i18n";
@@ -132,6 +140,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
   const { t, locale } = useI18n();
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoCopied, setInfoCopied] = useState(false);
+  const [swotChartOpen, setSwotChartOpen] = useState(false);
   const [infoRect, setInfoRect] = useState<{ left: number; top: number } | null>(null);
   const infoBtnRef = useRef<HTMLButtonElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -210,6 +219,9 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
     scene.scene_id.startsWith("wayback::") ||
     typeof rawMetaObj?.wayback_release_num === "string";
   const isWaybackChanged = isWaybackRow && rawMetaObj?.has_local_change === true;
+  const isSwotChartRow = isNonGeoreferencedChartPreview(scene);
+  const hasSwotChartUrl = isSwotChartRow && Boolean(swotChartImageUrlFor(scene));
+  const rowSwotScaleKind = swotScaleKind(scene);
   const declassOrderUrl =
     typeof rawMetaObj?.order_url === "string" &&
     /^https:\/\/earthexplorer\.usgs\.gov\//i.test(rawMetaObj.order_url.trim())
@@ -327,7 +339,12 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
 
         {/* 缩略图插槽 */}
         <div className="self-center shrink-0">
-          <ThumbnailSlot sceneId={scene.scene_id} scene={scene} batchId={batchId} />
+          <ThumbnailSlot
+            sceneId={scene.scene_id}
+            scene={scene}
+            batchId={batchId}
+            onClickChartPreview={hasSwotChartUrl ? () => setSwotChartOpen(true) : undefined}
+          />
         </div>
 
         {/* 主栏：完整名称、已有科学字段与操作 */}
@@ -456,7 +473,24 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                 </span>
               )}
 
+              {hasSwotChartUrl && (
+                <button
+                  type="button"
+                  data-testid="row-swot-chart-preview"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSwotChartOpen(true);
+                  }}
+                  title={t("mapWorkbench.results.swotChartPreviewTitle")}
+                  className="sp-row-action-btn h-7 px-1.5 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
+                >
+                  <Eye className="w-3 h-3" />
+                  <span>{t("mapWorkbench.results.swotChartPreviewAction")}</span>
+                </button>
+              )}
+
               {onTogglePinPreview &&
+                !isSwotChartRow &&
                 (isPreviewPinned || canSceneShowMapPreview(scene, batchId)) && (
                   <button
                     type="button"
@@ -742,6 +776,30 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
               if (metaDisplay.cloudText) line2Items.push(<span key="cloud">{metaDisplay.cloudText}</span>);
               if (metaDisplay.sizeLabel) line2Items.push(<span key="size" className="font-mono tabular-nums">{metaDisplay.sizeLabel}</span>);
             }
+            if (rowSwotScaleKind) {
+              const isPassVector = rowSwotScaleKind === "continental_pass_vector";
+              line2Items.push(
+                <span
+                  key="swot-scale"
+                  data-testid="row-swot-scale-badge"
+                  title={
+                    isPassVector
+                      ? t("mapWorkbench.results.swotContinentalPassSelectedHint")
+                      : t("mapWorkbench.results.swotScaleTile128km")
+                  }
+                  className={cn(
+                    "inline-flex items-center px-1.5 py-0 rounded text-xs font-medium whitespace-nowrap",
+                    isPassVector
+                      ? "bg-sp-warning-bg text-sp-warning-text"
+                      : "bg-sp-surface-muted text-sp-text-secondary ring-1 ring-sp-line",
+                  )}
+                >
+                  {isPassVector
+                    ? t("mapWorkbench.results.swotScaleContinentalPassVector")
+                    : t("mapWorkbench.results.swotScaleTile128km")}
+                </span>
+              );
+            }
             return (
               <div className="flex flex-wrap items-center gap-x-1.5 text-xs leading-5 text-sp-text-muted">
                 {line2Items.map((item, idx) => (
@@ -831,6 +889,13 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
           )}
         </div>
       </div>
+      {hasSwotChartUrl && swotChartOpen && (
+        <SwotChartLightboxModal
+          scene={scene}
+          open={swotChartOpen}
+          onClose={() => setSwotChartOpen(false)}
+        />
+      )}
     </div>
   );
 });
