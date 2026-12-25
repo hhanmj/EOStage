@@ -2556,6 +2556,60 @@ test("vertex drag in edit mode updates AOI geometry without yanking camera, whil
   );
 });
 
+test("cancelling vertex edit via Escape or Cancel without dragging preserves AOI metadata and skips onPolygonDraw", async () => {
+  const globe = fakeRuntime();
+  let polygonDrawCalls = 0;
+  const adminPoly = {
+    type: "Polygon",
+    coordinates: [[[101.82, 23.09], [102.62, 23.09], [102.62, 23.43], [101.82, 23.43], [101.82, 23.09]]],
+  };
+  const adminBbox = { west: 101.82, south: 23.09, east: 102.62, north: 23.43, crs: "EPSG:4326" };
+
+  const view = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={adminBbox}
+        aoiBbox={adminBbox}
+        aoiGeometry={adminPoly}
+        scenes={[]}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="polygon"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {
+          polygonDrawCalls += 1;
+        }}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
+
+  // Enter edit mode and press Escape untouched
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+  await waitFor(() => assert.ok(view.getByTestId("aoi-vertex-edit-bar")));
+  fireEvent.keyDown(window, { key: "Escape" });
+  await waitFor(() => assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null));
+  assert.equal(polygonDrawCalls, 0, "untouched Escape must not invoke onPolygonDraw");
+
+  // Re-enter edit mode and click Cancel untouched
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
+  await waitFor(() => assert.ok(view.getByTestId("aoi-vertex-edit-bar")));
+  fireEvent.click(view.getByTestId("aoi-vertex-edit-cancel-btn"));
+  await waitFor(() => assert.equal(view.queryByTestId("aoi-vertex-edit-bar"), null));
+  assert.equal(polygonDrawCalls, 0, "untouched Cancel must not invoke onPolygonDraw");
+});
+
 test("double-clicking a stacked scene footprint focuses camera and closes activeStackScenes popover", async () => {
   const globe = fakeRuntime();
   const stackedBbox = { west: 112.0, south: 31.0, east: 114.5, north: 33.2, crs: "EPSG:4326" };

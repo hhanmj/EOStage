@@ -2673,6 +2673,7 @@ function WorkbenchMapComponent({
   const globeBasemapFallback = false;
   const [editingVertices, setEditingVertices] = useState(false);
   const aoiRingBeforeEditRef = useRef<[number, number][] | null>(null);
+  const vertexEditDirtyRef = useRef(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [localGeodataRasterOverlay, setLocalGeodataRasterOverlay] =
     useState<GeodataRasterOverlaySpec | null>(null);
@@ -2721,25 +2722,39 @@ function WorkbenchMapComponent({
       const next = !prev;
       if (next) {
         aoiRingBeforeEditRef.current = captureCurrentEditableRing();
+        vertexEditDirtyRef.current = false;
         setLayersOpen(false);
       } else {
         aoiRingBeforeEditRef.current = null;
+        vertexEditDirtyRef.current = false;
       }
       return next;
     });
   }, [drawActive, onDrawActiveChange, captureCurrentEditableRing]);
   const handleFinishEditVertices = useCallback(() => {
     aoiRingBeforeEditRef.current = null;
+    vertexEditDirtyRef.current = false;
     setEditingVertices(false);
   }, []);
   const handleCancelEditVertices = useCallback(() => {
     const saved = aoiRingBeforeEditRef.current;
+    const wasDirty = vertexEditDirtyRef.current;
     aoiRingBeforeEditRef.current = null;
+    vertexEditDirtyRef.current = false;
     setEditingVertices(false);
-    if (saved) {
+    if (wasDirty && saved) {
       onPolygonDraw(saved);
     }
   }, [onPolygonDraw]);
+  const handleCanvasPolygonDraw = useCallback(
+    (ring: [number, number][]) => {
+      if (editingVertices) {
+        vertexEditDirtyRef.current = true;
+      }
+      onPolygonDraw(ring);
+    },
+    [editingVertices, onPolygonDraw],
+  );
   useEffect(() => {
     if (!editingVertices || drawDisabled) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -4885,7 +4900,7 @@ function WorkbenchMapComponent({
         isVisible={isVisible}
         clearEpoch={mapClearEpoch}
         onRectDraw={onRectDraw}
-        onPolygonDraw={onPolygonDraw}
+        onPolygonDraw={handleCanvasPolygonDraw}
         onPointDraw={onPointDraw}
         onDrawActiveChange={(next) => {
           if (!next && editingVertices) {
@@ -5141,6 +5156,7 @@ function WorkbenchMapComponent({
           onToggleGlobe={() => {
             if (drawActive) onDrawActiveChange(false);
             aoiRingBeforeEditRef.current = null;
+            vertexEditDirtyRef.current = false;
             setEditingVertices(false);
             setMapContextMenu(null);
             setGlobeMode((current) => !current);
