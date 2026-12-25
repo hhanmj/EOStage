@@ -1123,12 +1123,12 @@ impl CheckpointStore {
             Err(err) => return Err(CheckpointError::Io(err)),
         }
 
-        let raw = fs::read_to_string(&path)?;
-        let non_empty_lines: Vec<(usize, &str)> = raw
-            .lines()
+        let raw = fs::read(&path)?;
+        let non_empty_lines: Vec<(usize, &[u8])> = raw
+            .split(|&b| b == b'\n')
             .enumerate()
             .filter_map(|(idx, line)| {
-                let trimmed = line.trim();
+                let trimmed = trim_ascii_line_whitespace(line);
                 if trimmed.is_empty() {
                     None
                 } else {
@@ -1138,9 +1138,22 @@ impl CheckpointStore {
             .collect();
 
         let mut nodes = Vec::with_capacity(non_empty_lines.len());
-        for (pos, (line_no, trimmed)) in non_empty_lines.iter().enumerate() {
+        for (pos, (line_no, line_bytes)) in non_empty_lines.iter().enumerate() {
             let is_last = pos + 1 == non_empty_lines.len();
-            match serde_json::from_str::<CheckpointNode>(trimmed) {
+            let line_str = match std::str::from_utf8(line_bytes) {
+                Ok(s) => s,
+                Err(err) => {
+                    if is_last {
+                        // Crash-resilient parsing: tolerate a mid-UTF-8 truncated final tail line.
+                        continue;
+                    }
+                    return Err(CheckpointError::CorruptDag {
+                        session_id: session_id.to_owned(),
+                        reason: format!("invalid UTF-8 JSONL at line {line_no}: {err}"),
+                    });
+                }
+            };
+            match serde_json::from_str::<CheckpointNode>(line_str) {
                 Ok(mut node) => {
                     self.validate_loaded_node(session_id, &mut node)?;
                     nodes.push(node);
@@ -1378,6 +1391,15 @@ impl CheckpointStore {
             let live_exceeds_limit = live_meta.as_ref().is_some_and(|m| {
                 m.file_type().is_file() && m.len() > self.policy.max_snapshot_file_bytes
             });
+            let live_is_backed_small_file = recorded_unbacked
+                && live_meta.as_ref().is_some_and(|m| {
+                    m.file_type().is_file() && m.len() <= self.policy.max_snapshot_file_bytes
+                })
+                && fs::read(&abs_path).ok().is_some_and(|bytes| {
+                    let live_sha = sha256_hex(&bytes);
+                    self.read_object_verified(&live_sha).is_ok()
+                });
+            let effective_recorded_unbacked = recorded_unbacked && !live_is_backed_small_file;
 
             match target_node.zone_w_manifest.get(&normalized) {
                 Some(entry) if entry.stored_in_object_store => {
@@ -1387,7 +1409,7 @@ impl CheckpointStore {
                             && m.len() == bytes.len() as u64
                             && fs::read(&abs_path).ok().as_deref() == Some(bytes.as_slice())
                     });
-                    let unbacked_large = (recorded_unbacked && live_exists)
+                    let unbacked_large = (effective_recorded_unbacked && live_exists)
                         || (live_exceeds_limit && !already_matches_target);
                     if unbacked_large {
                         skipped_large_paths.push(normalized);
@@ -1404,7 +1426,8 @@ impl CheckpointStore {
                     skipped_large_paths.push(normalized);
                 }
                 None => {
-                    let unbacked_large = (recorded_unbacked && live_exists) || live_exceeds_limit;
+                    let unbacked_large =
+                        (effective_recorded_unbacked && live_exists) || live_exceeds_limit;
                     if unbacked_large {
                         if live_exists {
                             skipped_large_paths.push(normalized);
@@ -1590,10 +1613,35 @@ fn remove_verified_empty_dir_tree(dir_abs: &Path) -> Result<(), CheckpointError>
         }
         if file_type.is_dir() {
             remove_verified_empty_dir_tree(&entry.path())?;
+        } else if file_type.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(ATOMIC_TMP_PREFIX))
+        {
+            fs::remove_file(entry.path())?;
         }
     }
     fs::remove_dir(dir_abs)?;
     Ok(())
+}
+
+fn trim_ascii_line_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if matches!(first, b' ' | b'\t' | b'\r') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if matches!(last, b' ' | b'\t' | b'\r') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 /// Inspects an existing JSONL ledger buffer before appending.
@@ -1659,7 +1707,7 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     let bytes = stem.as_bytes();
     if bytes.len() == 4 {
         let prefix_ok =
-            stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT");
+            bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT");
         if prefix_ok && (b'1'..=b'9').contains(&bytes[3]) {
             return true;
         }
@@ -3293,5 +3341,250 @@ mod tests {
                 Err(CheckpointError::InvalidPath { .. })
             ));
         }
+    }
+
+    #[test]
+    fn non_ascii_four_byte_utf8_stems_capture_and_rewind_without_panic() {
+        let zone = TempZoneW::new("r2_p1_utf8_stems");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        let names = ["Δφ.tif", "1期.tif", "A区.geojson", "🌍.geojson"];
+        for (idx, name) in names.iter().enumerate() {
+            assert!(!is_windows_reserved_device_name(name));
+            zone.write(name, format!("v1-{idx}").as_bytes());
+        }
+        zone.write("1期/Δφ.tif", b"nested-phase-v1");
+
+        let cp1 = store.capture_checkpoint(base_req("sess_utf8", 1)).unwrap();
+        for name in &names {
+            assert!(cp1.zone_w_manifest.contains_key(*name));
+        }
+        assert!(cp1.zone_w_manifest.contains_key("1期/Δφ.tif"));
+
+        for (idx, name) in names.iter().enumerate() {
+            zone.write(name, format!("v2-{idx}").as_bytes());
+        }
+        fs::remove_file(zone.root.join("1期/Δφ.tif")).unwrap();
+        let _cp2 = store.capture_checkpoint(base_req("sess_utf8", 2)).unwrap();
+
+        let receipt = store
+            .rewind(RewindRequest {
+                session_id: "sess_utf8".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(receipt.restored_paths.len(), names.len() + 1);
+        for (idx, name) in names.iter().enumerate() {
+            assert_eq!(zone.read_string(name), format!("v1-{idx}"));
+        }
+        assert_eq!(zone.read_string("1期/Δφ.tif"), "nested-phase-v1");
+    }
+
+    #[test]
+    fn switching_small_backed_versions_across_intermediate_large_file_restores_and_removes() {
+        let zone = TempZoneW::new("r2_p2_small_across_large");
+        let policy = SnapshotPolicy {
+            max_snapshot_file_bytes: 128,
+            ..SnapshotPolicy::default()
+        };
+        let store = CheckpointStore::new(zone.root.clone(), policy);
+
+        // cp1 (LCA): oversized unbacked file.
+        let large_bytes = vec![b'L'; 512];
+        zone.write("rasters/out.tif", &large_bytes);
+        let cp1 = store
+            .capture_checkpoint(base_req("sess_across_lg", 1))
+            .unwrap();
+        assert!(!cp1.zone_w_manifest["rasters/out.tif"].stored_in_object_store);
+
+        // cp2_main: clipped to a small backed COG on main.
+        zone.write("rasters/out.tif", b"small-main-cog");
+        let cp2_main = store
+            .capture_checkpoint(base_req("sess_across_lg", 2))
+            .unwrap();
+        assert!(cp2_main.zone_w_manifest["rasters/out.tif"].stored_in_object_store);
+
+        // Fork exp/alt from cp1 (without materializing) and capture another small backed COG.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_across_lg".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ForkBranch,
+                active_branch: Some("main".to_owned()),
+                new_branch_name: Some("exp/alt".to_owned()),
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        zone.write("rasters/out.tif", b"small-alt-cog");
+        let mut alt_req = base_req("sess_across_lg", 3);
+        alt_req.branch_name = Some("exp/alt".to_owned());
+        let cp2_alt = store.capture_checkpoint(alt_req).unwrap();
+        assert!(cp2_alt.zone_w_manifest["rasters/out.tif"].stored_in_object_store);
+
+        // Switch disk from exp/alt@cp2_alt -> main@cp2_main across cp1 (unbacked large LCA).
+        // Live file on disk is small & backed in objects/, so restore must succeed cleanly.
+        let to_main = store
+            .rewind(RewindRequest {
+                session_id: "sess_across_lg".to_owned(),
+                target_checkpoint_id: cp2_main.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: Some("main".to_owned()),
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("rasters/out.tif"), "small-main-cog");
+        assert!(to_main
+            .restored_paths
+            .contains(&"rasters/out.tif".to_owned()));
+        assert!(to_main.skipped_large_paths.is_empty());
+
+        // Fork exp/del from cp1 where rasters/out.tif is deleted.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_across_lg".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ForkBranch,
+                active_branch: Some("main".to_owned()),
+                new_branch_name: Some("exp/del".to_owned()),
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        fs::remove_file(zone.root.join("rasters/out.tif")).unwrap();
+        let mut del_req = base_req("sess_across_lg", 4);
+        del_req.branch_name = Some("exp/del".to_owned());
+        let cp2_del = store.capture_checkpoint(del_req).unwrap();
+        assert!(!cp2_del.zone_w_manifest.contains_key("rasters/out.tif"));
+
+        // Re-materialize main@cp2_main (small backed file on disk), then switch to exp/del@cp2_del.
+        store
+            .rewind(RewindRequest {
+                session_id: "sess_across_lg".to_owned(),
+                target_checkpoint_id: cp2_main.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: Some("main".to_owned()),
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert_eq!(zone.read_string("rasters/out.tif"), "small-main-cog");
+
+        let to_del = store
+            .rewind(RewindRequest {
+                session_id: "sess_across_lg".to_owned(),
+                target_checkpoint_id: cp2_del.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: Some("exp/del".to_owned()),
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert!(!zone.exists("rasters/out.tif"));
+        assert!(to_del.removed_paths.contains(&"rasters/out.tif".to_owned()));
+        assert!(to_del.skipped_large_paths.is_empty());
+    }
+
+    #[test]
+    fn directory_to_file_restore_unlinks_leftover_atomic_tmp_files() {
+        let zone = TempZoneW::new("r2_p2_dir_tmp_cleanup");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        zone.write("foo", b"regular-file-v1");
+        let cp1 = store.capture_checkpoint(base_req("sess_dtmp", 1)).unwrap();
+
+        fs::remove_file(zone.root.join("foo")).unwrap();
+        zone.write("foo/bar.txt", b"nested-v2");
+        zone.write("foo/sub/baz.txt", b"deep-v2");
+        let _cp2 = store.capture_checkpoint(base_req("sess_dtmp", 2)).unwrap();
+
+        // Simulate leftover atomic temp files inside the directory tree that is
+        // about to transition back to a regular file.
+        zone.write("foo/.eostage_tmp_orphan1.1234.1", b"tmp1");
+        zone.write("foo/sub/.eostage_tmp_orphan2.1234.2", b"tmp2");
+
+        let receipt = store
+            .rewind(RewindRequest {
+                session_id: "sess_dtmp".to_owned(),
+                target_checkpoint_id: cp1.checkpoint_id.clone(),
+                mode: RewindMode::ConversationAndFiles,
+                active_branch: None,
+                new_branch_name: None,
+                branch_summary_text: None,
+                materialize_files: false,
+            })
+            .unwrap();
+        assert!(zone.root.join("foo").is_file());
+        assert_eq!(zone.read_string("foo"), "regular-file-v1");
+        assert!(receipt.restored_paths.contains(&"foo".to_owned()));
+        assert!(receipt.removed_paths.contains(&"foo/bar.txt".to_owned()));
+        assert!(receipt
+            .removed_paths
+            .contains(&"foo/sub/baz.txt".to_owned()));
+    }
+
+    #[test]
+    fn mid_utf8_crash_tail_heals_on_load_and_capture_while_mid_file_invalid_utf8_fails_closed() {
+        let zone = TempZoneW::new("r2_p2_utf8_tail");
+        let store = CheckpointStore::new(zone.root.clone(), SnapshotPolicy::default());
+
+        zone.write("scene.py", b"v1\n");
+        let cp1 = store
+            .capture_checkpoint(base_req("sess_utf8_tail", 1))
+            .unwrap();
+
+        // Append a truncated 2-byte prefix ([0xE4, 0xB8]) of 3-byte CJK character '中'
+        // ([0xE4, 0xB8, 0xAD]) at EOF without '\n'.
+        let ledger_path = store.session_ledger_path("sess_utf8_tail");
+        {
+            let mut fh = OpenOptions::new().append(true).open(&ledger_path).unwrap();
+            let mut truncated =
+                b"{\"checkpoint_id\":\"cp_trunc\",\"branch_summary\":{\"summary_text\":\"".to_vec();
+            truncated.extend_from_slice(&[0xE4, 0xB8]);
+            fh.write_all(&truncated).unwrap();
+        }
+
+        // load_session_nodes (via list_checkpoints) must tolerate the truncated mid-UTF-8 tail.
+        let loaded = store.list_checkpoints("sess_utf8_tail").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].checkpoint_id, cp1.checkpoint_id);
+
+        // Next capture_checkpoint heals the truncated tail via truncate + append.
+        zone.write("scene.py", b"v2\n");
+        let cp2 = store
+            .capture_checkpoint(base_req("sess_utf8_tail", 2))
+            .unwrap();
+        assert_eq!(
+            cp2.parent_checkpoint_id.as_deref(),
+            Some(cp1.checkpoint_id.as_str())
+        );
+        let healed_nodes = store.list_checkpoints("sess_utf8_tail").unwrap();
+        assert_eq!(healed_nodes.len(), 2);
+        assert!(fs::read_to_string(&ledger_path).is_ok());
+
+        // Mid-file invalid UTF-8 on a non-final line must fail closed with CorruptDag.
+        let raw_valid = fs::read(&ledger_path).unwrap();
+        let first_nl = raw_valid.iter().position(|&b| b == b'\n').unwrap();
+        let mut corrupted = Vec::new();
+        corrupted.extend_from_slice(&raw_valid[..=first_nl]);
+        corrupted.extend_from_slice(b"{\"bad_utf8\":\"");
+        corrupted.extend_from_slice(&[0xE4, 0xB8]);
+        corrupted.extend_from_slice(b"\"}\n");
+        corrupted.extend_from_slice(&raw_valid[first_nl + 1..]);
+        fs::write(&ledger_path, &corrupted).unwrap();
+
+        assert!(matches!(
+            store.list_checkpoints("sess_utf8_tail"),
+            Err(CheckpointError::CorruptDag { .. })
+        ));
     }
 }
