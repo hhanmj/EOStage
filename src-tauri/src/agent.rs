@@ -10081,7 +10081,8 @@ data: [DONE]
         // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
         // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
         // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
-        assert_eq!(tools.len(), 30);
+        // + 7 InSAR assistant tools (Phase 3B)
+        assert_eq!(tools.len(), 37);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
@@ -11597,9 +11598,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 20 base non-plugin tools (including 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 27 base non-plugin tools (including 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 20, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 27, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -11671,7 +11672,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 28);
+        assert_eq!(svc.application_extension_tools().len(), 35);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -11680,7 +11681,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 29);
+        assert_eq!(svc.application_extension_tools().len(), 36);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -11693,7 +11694,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 30);
+        assert_eq!(svc.application_extension_tools().len(), 37);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -11733,7 +11734,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 22);
+        assert_eq!(svc.application_extension_tools().len(), 29);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -11753,7 +11754,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 20);
+        assert_eq!(svc.application_extension_tools().len(), 27);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -11765,7 +11766,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 18);
+        assert_eq!(tools_web_disabled.len(), 25);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -11783,7 +11784,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 20);
+        assert_eq!(tools_web_reenabled.len(), 27);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -12452,7 +12453,7 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 30);
+        assert_eq!(gee_tools.len(), 37);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
         assert!(gee_tools

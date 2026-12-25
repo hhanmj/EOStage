@@ -3478,13 +3478,19 @@ mod tests {
             );
         }
 
+        let tmp_abs = std::env::temp_dir();
+        let a_tiff = tmp_abs.join("a.tiff").to_string_lossy().into_owned();
+        let a_xml = tmp_abs.join("a.xml").to_string_lossy().into_owned();
+        let b_tiff = tmp_abs.join("b.tiff").to_string_lossy().into_owned();
+        let b_xml = tmp_abs.join("b.xml").to_string_lossy().into_owned();
+
         let ok_sw = validate_input(
             "insar_preflight_local_dinsar",
             &json!({
-                "master_tiff": "/tmp/a.tiff",
-                "master_xml": "/tmp/a.xml",
-                "secondary_tiff": "/tmp/b.tiff",
-                "secondary_xml": "/tmp/b.xml",
+                "master_tiff": a_tiff,
+                "master_xml": a_xml,
+                "secondary_tiff": b_tiff,
+                "secondary_xml": b_xml,
                 "subswaths": ["IW1", "IW2"]
             }),
         );
@@ -3496,10 +3502,10 @@ mod tests {
         let dup_sw = validate_input(
             "insar_preflight_local_dinsar",
             &json!({
-                "master_tiff": "/tmp/a.tiff",
-                "master_xml": "/tmp/a.xml",
-                "secondary_tiff": "/tmp/b.tiff",
-                "secondary_xml": "/tmp/b.xml",
+                "master_tiff": a_tiff,
+                "master_xml": a_xml,
+                "secondary_tiff": b_tiff,
+                "secondary_xml": b_xml,
                 "subswaths": ["IW1", "IW1"]
             }),
         )
@@ -3510,8 +3516,8 @@ mod tests {
             "insar_preflight_local_sbas",
             &json!({
                 "epochs": [
-                    { "tiff_path": "/tmp/a.tiff", "xml_path": "/tmp/a.xml" },
-                    { "tiff_path": "/tmp/b.tiff", "xml_path": "/tmp/b.xml" }
+                    { "tiff_path": a_tiff, "xml_path": a_xml },
+                    { "tiff_path": b_tiff, "xml_path": b_xml }
                 ],
                 "subswaths": ["IW1", "IW2"]
             }),
@@ -3828,14 +3834,21 @@ mod tests {
 
     #[test]
     fn plan_digest_is_fail_closed_when_missing_or_tampered() {
+        let tmp_abs = std::env::temp_dir();
         let a = json!({
             "project_id": "p1",
             "epochs": [
-                { "tiff_path": "/tmp/a.tif", "xml_path": "/tmp/a.xml" },
-                { "tiff_path": "/tmp/b.tif", "xml_path": "/tmp/b.xml" }
+                {
+                    "tiff_path": tmp_abs.join("a.tif").to_string_lossy(),
+                    "xml_path": tmp_abs.join("a.xml").to_string_lossy()
+                },
+                {
+                    "tiff_path": tmp_abs.join("b.tif").to_string_lossy(),
+                    "xml_path": tmp_abs.join("b.xml").to_string_lossy()
+                }
             ],
             "coherence_threshold": 0.25,
-            "dem_path": "/tmp/dem_v1.tif",
+            "dem_path": tmp_abs.join("dem_v1.tif").to_string_lossy(),
             "mintpy_params": { "tropo_method": "no" }
         });
         // Missing digest MUST fail closed.

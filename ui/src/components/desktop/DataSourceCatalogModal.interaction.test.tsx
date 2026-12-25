@@ -450,9 +450,11 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     fireEvent.click(card);
     await waitFor(() => assert.ok(getByTestId("data-source-catalog-modal")));
 
-    // 按 Escape 关闭
-    fireEvent.keyDown(window, { key: "Escape" });
-    assert.strictEqual(queryByTestId("data-source-catalog-modal"), null);
+    // 按 Escape 关闭（等待 React.lazy 弹窗挂载后的 useEffect 注册键盘监听）
+    await waitFor(() => {
+      fireEvent.keyDown(window, { key: "Escape" });
+      assert.strictEqual(queryByTestId("data-source-catalog-modal"), null);
+    });
 
     // 按 Ctrl+K 全局快捷键打开
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });

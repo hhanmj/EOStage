@@ -78,17 +78,24 @@ fn invalid(message: impl std::fmt::Display) -> Value {
     }))
 }
 
-fn parse_args<T: serde::de::DeserializeOwned>(tool_id: &str, input: &Value) -> Result<T, Value> {
-    if !input.is_object() {
-        return Err(invalid("arguments must be an object"));
-    };
+fn strip_internal_host_fields(input: &Value) -> Value {
     let mut clean = input.clone();
     if let Some(object) = clean.as_object_mut() {
         object.remove("_eostage_approval_plan_id");
+        object.remove("_eostage_session_id");
+        object.remove("_eostage_run_id");
         // Host-minted idempotency key remains in the frozen plan and its
         // approval digest, but is not an argument of the provider tool.
         object.remove("event_id");
     }
+    clean
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(tool_id: &str, input: &Value) -> Result<T, Value> {
+    if !input.is_object() {
+        return Err(invalid("arguments must be an object"));
+    };
+    let clean = strip_internal_host_fields(input);
     serde_json::from_value(clean).map_err(|err| invalid(format!("{tool_id}: {err}")))
 }
 
@@ -460,11 +467,7 @@ pub fn plan_snapshot(
                 .to_owned(),
         ));
     }
-    let mut input = input.clone();
-    if let Some(object) = input.as_object_mut() {
-        object.remove("event_id");
-        object.remove("_eostage_approval_plan_id");
-    }
+    let input = strip_internal_host_fields(input);
     let deployment = resolve_plan_deployment(tool_id, &input, data_dir, runtime)?;
     let mut details = json!({
         "version": 1,
@@ -581,7 +584,8 @@ pub fn execute(
             }
         }),
         "hyp3_plan_jobs" => {
-            let args: PlanJobsArgs = serde_json::from_value(input.clone()).expect("validated");
+            let args: PlanJobsArgs =
+                serde_json::from_value(strip_internal_host_fields(&input)).expect("validated");
             if !args.validate_remote {
                 offload(tool_id, Some(Duration::from_secs(90)), move || {
                     match validate_and_estimate_jobs(&args.jobs, &Hyp3CostTable::default_fallback())
@@ -622,7 +626,8 @@ pub fn execute(
             }
         }
         "hyp3_submit_jobs" => {
-            let args: SubmitJobsArgs = serde_json::from_value(input.clone()).expect("validated");
+            let args: SubmitJobsArgs =
+                serde_json::from_value(strip_internal_host_fields(&input)).expect("validated");
             offload(tool_id, None, {
                 let dir = data_dir.to_path_buf();
                 let rt = runtime.clone();
@@ -634,7 +639,8 @@ pub fn execute(
             })
         }
         "hyp3_list_jobs" => {
-            let args: ListJobsArgs = serde_json::from_value(input.clone()).expect("validated");
+            let args: ListJobsArgs =
+                serde_json::from_value(strip_internal_host_fields(&input)).expect("validated");
             offload(tool_id, Some(Duration::from_secs(90)), {
                 let dir = data_dir.to_path_buf();
                 let rt = runtime.clone();
@@ -657,7 +663,8 @@ pub fn execute(
             })
         }
         "hyp3_download_job" => {
-            let args: DownloadJobArgs = serde_json::from_value(input.clone()).expect("validated");
+            let args: DownloadJobArgs =
+                serde_json::from_value(strip_internal_host_fields(&input)).expect("validated");
             offload(tool_id, None, {
                 let dir = data_dir.to_path_buf();
                 let rt = runtime.clone();

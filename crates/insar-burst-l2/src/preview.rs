@@ -247,8 +247,8 @@ pub(crate) fn encode_rgba_png(
 ) -> Result<(), BurstL2Error> {
     let file = File::create(path)
         .map_err(|e| BurstL2Error::io(format!("create PNG '{}'", path.display()), e))?;
-    let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, width as u32, height as u32);
+    let mut w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(&mut w, width as u32, height as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder
@@ -260,10 +260,10 @@ pub(crate) fn encode_rgba_png(
     writer
         .finish()
         .map_err(|e| BurstL2Error::PngEncode(e.to_string()))?;
-    let sync_file = File::open(path)
-        .map_err(|e| BurstL2Error::io(format!("reopen PNG '{}' for sync", path.display()), e))?;
-    sync_file
-        .sync_all()
+    let file = w
+        .into_inner()
+        .map_err(|e| BurstL2Error::io("flush PNG", e.into_error()))?;
+    file.sync_all()
         .map_err(|e| BurstL2Error::io("sync PNG", e))?;
     Ok(())
 }

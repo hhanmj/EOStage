@@ -7719,10 +7719,10 @@ mod tests {
         .unwrap();
 
         let one = BurstPairInputPaths {
-            master_tiff: "/tmp/m.tiff".to_owned(),
-            master_xml: "/tmp/m.xml".to_owned(),
-            secondary_tiff: "/tmp/s.tiff".to_owned(),
-            secondary_xml: "/tmp/s.xml".to_owned(),
+            master_tiff: base.join("m.tiff").to_string_lossy().into_owned(),
+            master_xml: base.join("m.xml").to_string_lossy().into_owned(),
+            secondary_tiff: base.join("s.tiff").to_string_lossy().into_owned(),
+            secondary_xml: base.join("s.xml").to_string_lossy().into_owned(),
         };
         // Duplicate subswath rejected.
         assert!(update_project_recipe(
@@ -7957,22 +7957,22 @@ mod tests {
         .unwrap();
 
         let p1 = BurstPairInputPaths {
-            master_tiff: "/tmp/iw1_m1.tiff".to_owned(),
-            master_xml: "/tmp/iw1_m1.xml".to_owned(),
-            secondary_tiff: "/tmp/iw1_s1.tiff".to_owned(),
-            secondary_xml: "/tmp/iw1_s1.xml".to_owned(),
+            master_tiff: base.join("iw1_m1.tiff").to_string_lossy().into_owned(),
+            master_xml: base.join("iw1_m1.xml").to_string_lossy().into_owned(),
+            secondary_tiff: base.join("iw1_s1.tiff").to_string_lossy().into_owned(),
+            secondary_xml: base.join("iw1_s1.xml").to_string_lossy().into_owned(),
         };
         let p2 = BurstPairInputPaths {
-            master_tiff: "/tmp/iw1_m2.tiff".to_owned(),
-            master_xml: "/tmp/iw1_m2.xml".to_owned(),
-            secondary_tiff: "/tmp/iw1_s2.tiff".to_owned(),
-            secondary_xml: "/tmp/iw1_s2.xml".to_owned(),
+            master_tiff: base.join("iw1_m2.tiff").to_string_lossy().into_owned(),
+            master_xml: base.join("iw1_m2.xml").to_string_lossy().into_owned(),
+            secondary_tiff: base.join("iw1_s2.tiff").to_string_lossy().into_owned(),
+            secondary_xml: base.join("iw1_s2.xml").to_string_lossy().into_owned(),
         };
         let p_iw2 = BurstPairInputPaths {
-            master_tiff: "/tmp/iw2_m1.tiff".to_owned(),
-            master_xml: "/tmp/iw2_m1.xml".to_owned(),
-            secondary_tiff: "/tmp/iw2_s1.tiff".to_owned(),
-            secondary_xml: "/tmp/iw2_s1.xml".to_owned(),
+            master_tiff: base.join("iw2_m1.tiff").to_string_lossy().into_owned(),
+            master_xml: base.join("iw2_m1.xml").to_string_lossy().into_owned(),
+            secondary_tiff: base.join("iw2_s1.tiff").to_string_lossy().into_owned(),
+            secondary_xml: base.join("iw2_s1.xml").to_string_lossy().into_owned(),
         };
 
         // len == 1 must be rejected.
