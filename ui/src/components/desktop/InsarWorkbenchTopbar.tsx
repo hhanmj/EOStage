@@ -103,10 +103,10 @@ export function InsarWorkbenchTopbar({
   return (
     <header
       data-testid="insar-workbench-topbar"
-      className="h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-2 overflow-hidden"
+      className="min-h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 py-1.5 flex flex-wrap items-center justify-between gap-2"
     >
       {/* Left Cluster: Explorer Toggle + Project Select + SOP Select + L2 Engine Pill */}
-      <div className="flex items-center gap-2 min-w-0 flex-1">
+      <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
         <button
           type="button"
           data-testid="insar-asset-explorer-toggle"
@@ -126,7 +126,7 @@ export function InsarWorkbenchTopbar({
           )}
         </button>
 
-        <div className="w-[clamp(112px,15vw,180px)] min-w-0 shrink">
+        <div className="w-[clamp(120px,15vw,180px)] min-w-[120px] shrink-0">
           <SpSelect
             data-testid="insar-project-select"
             value={activeProjectId ?? ""}
@@ -142,9 +142,9 @@ export function InsarWorkbenchTopbar({
           />
         </div>
 
-        <span className="h-4 w-px bg-sp-divider shrink-0" aria-hidden="true" />
+        <span className="h-4 w-px bg-sp-divider shrink-0 hidden sm:inline-block" aria-hidden="true" />
 
-        <div className="w-[clamp(116px,17vw,212px)] min-w-0 shrink">
+        <div className="w-[clamp(128px,17vw,212px)] min-w-[128px] shrink-0">
           <SpSelect
             data-testid="insar-sop-select"
             value={activeRecipeId ?? ""}

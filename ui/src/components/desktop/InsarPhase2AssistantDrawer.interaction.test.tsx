@@ -1120,7 +1120,9 @@ test("Phase 3B: local_qc_diagnose and local_l2_orchestrate triggers localize too
   );
   await waitFor(() => {
     const text = starterView.container.textContent ?? "";
-    assert.ok(text.includes("insar_project_inspect_qc"));
-    assert.ok(text.includes("insar_preflight_local_dinsar"));
+    assert.ok(text.includes("诊断当前本地 InSAR 工程的 DEM、ESD、解缠与对流层质检"));
+    assert.ok(text.includes("预检本地 Burst 输入并生成需审批的 SOP-01/02 执行计划"));
+    assert.ok(!text.includes("insar_project_inspect_qc"));
+    assert.ok(!text.includes("propose_plan"));
   });
 });

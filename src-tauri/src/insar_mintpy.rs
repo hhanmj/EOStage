@@ -2739,6 +2739,32 @@ pub fn run_pipeline(
     run_pipeline_with_events(runtime, app_data_dir, req, None)
 }
 
+pub(crate) fn reject_symlinked_mintpy_subtrees(workspace_dir: &Path) -> Result<(), ShellError> {
+    let canon_ws = fs::canonicalize(workspace_dir)
+        .map_err(|e| insar_err("INSAR_UNSAFE_PATH", &format!("无法解析工作区目录: {e}")))?;
+    for rel in ["mintpy", "aligned", "mintpy/derived"] {
+        let target = workspace_dir.join(rel);
+        if let Ok(md) = fs::symlink_metadata(&target) {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return Err(insar_err(
+                    "INSAR_UNSAFE_PATH",
+                    &format!("工作区子目录 `{rel}` 不能是符号链接或非目录文件。"),
+                ));
+            }
+            let canon_sub = fs::canonicalize(&target).map_err(|e| {
+                insar_err("INSAR_UNSAFE_PATH", &format!("无法解析 `{rel}` 目录: {e}"))
+            })?;
+            if !canon_sub.starts_with(&canon_ws) {
+                return Err(insar_err(
+                    "INSAR_UNSAFE_PATH",
+                    &format!("工作区子目录 `{rel}` 逃逸出工作区根目录。"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run_pipeline_with_events(
     runtime: &InsarMintpyRuntimeState,
     app_data_dir: &Path,
@@ -2748,6 +2774,7 @@ pub fn run_pipeline_with_events(
     let allow_temp = cfg!(test);
     let input_dir = validate_insar_dir(&req.input_dir, allow_temp, "输入目录")?;
     let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
+    reject_symlinked_mintpy_subtrees(&workspace_dir)?;
     check_free_disk_space(&workspace_dir)?;
 
     let mintpy_dir = workspace_dir.join("mintpy");

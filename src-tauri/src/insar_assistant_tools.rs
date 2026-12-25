@@ -40,14 +40,15 @@ use crate::insar_burst_l2_cmd::{
     write_sbas_signature_atomic, CancelGuard, LocalSbasStackIpcRequest,
 };
 use crate::insar_mintpy::{
-    run_pipeline, InsarMintpyRuntimeState, InsarPipelineConfigParams, InsarPipelineRunRequest,
+    reject_symlinked_mintpy_subtrees, run_pipeline, InsarMintpyRuntimeState,
+    InsarPipelineConfigParams, InsarPipelineRunRequest,
 };
 use crate::insar_project::{
-    create_project, inspect_project_readonly, is_disallowed_root_or_system_dir,
-    resolve_canonical_project_root, update_project_recipe, InsarL2EngineKind,
-    InsarProjectCreateRequest, InsarProjectInspectRequest, InsarProjectRuntimeState,
-    InsarProjectUpdateRecipeRequest, InsarSopRecipeId, LocalBurstPairInputs,
-    LocalBurstRunSignature, LocalSbasEpochInput, LocalSbasStackInputs,
+    create_project, find_recipe, inspect_project_readonly, is_disallowed_root_or_system_dir,
+    normalize_param_overrides, resolve_canonical_project_root, update_project_recipe,
+    InsarL2EngineKind, InsarProjectCreateRequest, InsarProjectInspectRequest,
+    InsarProjectRuntimeState, InsarProjectUpdateRecipeRequest, InsarSopRecipeId,
+    LocalBurstPairInputs, LocalBurstRunSignature, LocalSbasEpochInput, LocalSbasStackInputs,
 };
 
 pub const INSAR_PROJECT_UPDATED_EVENT: &str = "insar:project-updated";
@@ -782,6 +783,14 @@ fn validate_safe_path(
 }
 
 fn validate_project_root_dir_pre_approval(tool_id: &str, raw: &str) -> Result<PathBuf, Value> {
+    let trimmed = raw.trim();
+    if is_disallowed_root_or_system_dir(Path::new(trimmed)) {
+        return Err(err_response(
+            tool_id,
+            "INSAR_PROJECT_OUTSIDE_ROOT",
+            "root_dir must not be a root or OS system directory",
+        ));
+    }
     let checked = validate_safe_path(tool_id, "root_dir", raw, false, true)?;
     let lower_segments: Vec<String> = checked
         .components()
@@ -1523,6 +1532,33 @@ fn exec_create_or_configure(
     if args.project_id.is_none() {
         let name = args.name.unwrap_or_default();
         let root_dir = args.root_dir.unwrap_or_default();
+        // [R2-6] Pre-validate recipe, engine compatibility, and param_overrides BEFORE
+        // creating any directory or index entry so failures remain atomic and retryable.
+        let recipe_id = args
+            .active_recipe_id
+            .unwrap_or(InsarSopRecipeId::Sop03Hyp3MintpySbas);
+        let recipe = find_recipe(recipe_id);
+        if let Some(eng) = args.active_l2_engine {
+            if !recipe.allowed_l2_engines.iter().any(|o| o.engine == eng) {
+                return err_response(
+                    tool_id,
+                    "INSAR_PROJECT_ENGINE_NOT_ALLOWED",
+                    format!(
+                        "engine `{eng:?}` is not allowed for recipe `{}`",
+                        recipe_id.as_str()
+                    ),
+                );
+            }
+        }
+        let validated_overrides = match args.param_overrides.as_ref() {
+            Some(ov) => match normalize_param_overrides(&recipe, ov) {
+                Ok(norm) => Some(norm),
+                Err(err) => {
+                    return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+                }
+            },
+            None => None,
+        };
         let created = match create_project(
             &runtime.project_state,
             data_dir,
@@ -1541,7 +1577,7 @@ fn exec_create_or_configure(
                 return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
             }
         };
-        let has_config = args.param_overrides.is_some()
+        let has_config = validated_overrides.is_some()
             || args.local_burst_inputs.is_some()
             || args.epochs.is_some()
             || args.dem_path.is_some();
@@ -1599,7 +1635,7 @@ fn exec_create_or_configure(
                     root_dir: None,
                     active_recipe_id: args.active_recipe_id,
                     active_l2_engine: args.active_l2_engine,
-                    param_overrides: args.param_overrides,
+                    param_overrides: validated_overrides,
                     linked_manifest_id: None,
                     linked_mintpy_workspace_dir: None,
                     local_burst_inputs,
@@ -1888,6 +1924,14 @@ fn exec_run_local_sbas_and_mintpy(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
+    // [R2-4] Acquire symmetric project busy guard matching GUI run_local_sbas_stack
+    // so GUI D-InSAR and Agent SBAS/MintPy can never overlap on the same project.
+    let _dinsar_busy_guard = match try_claim_dinsar_run(&project_id) {
+        Ok(g) => g,
+        Err(err) => {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
+        }
+    };
     let preview_out_dir =
         match resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", "local_sbas_stack", false)
         {
@@ -1896,6 +1940,11 @@ fn exec_run_local_sbas_and_mintpy(
                 return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
             }
         };
+    if args.run_mintpy.unwrap_or(false) {
+        if let Err(err) = reject_symlinked_mintpy_subtrees(&preview_out_dir) {
+            return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
+        }
+    }
     let ipc_req = LocalSbasStackIpcRequest {
         project_id: Some(project_id.clone()),
         root_dir: args.root_dir.clone(),
@@ -1937,7 +1986,7 @@ fn exec_run_local_sbas_and_mintpy(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
-    let _guard = CancelGuard::new(project_id.clone(), Arc::clone(&cancel_flag));
+    let sbas_cancel_guard = CancelGuard::new(project_id.clone(), Arc::clone(&cancel_flag));
     let out_dir = match resolve_contained_output_dir(
         &canon_root,
         "03_Ifg_Stacks",
@@ -1998,6 +2047,24 @@ fn exec_run_local_sbas_and_mintpy(
         });
     }
 
+    // [R2-4] Check SBAS cancel flag before chaining L3 MintPy, then release the SBAS
+    // cancel handle so cancel_local_sbas_stack cannot falsely report true during MintPy
+    // (the symmetric _dinsar_busy_guard stays held for the duration of MintPy).
+    let cancelled_before_mintpy = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
+    drop(sbas_cancel_guard);
+    if cancelled_before_mintpy {
+        return err_response(
+            tool_id,
+            "INSAR_L2_CANCELLED",
+            "local SBAS run was cancelled before starting MintPy L3",
+        );
+    }
+
+    // [R2-1] Re-verify MintPy subtrees are non-symlinks right before cleanup/write.
+    if let Err(err) = reject_symlinked_mintpy_subtrees(&out_dir) {
+        return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key));
+    }
+
     let mp = args.mintpy_params.as_ref();
     let mintpy_req = InsarPipelineRunRequest {
         input_dir: out_dir_str.clone(),
@@ -2053,6 +2120,7 @@ fn verify_overlay_artifact_exists(
     insp: &crate::insar_project::InsarProjectInspection,
     source_kind: &str,
     layer_kind: &str,
+    run_id: Option<&str>,
 ) -> Result<(), String> {
     match source_kind {
         "local_burst_dinsar" => {
@@ -2081,39 +2149,54 @@ fn verify_overlay_artifact_exists(
             Ok(())
         }
         "local_sbas_mintpy" => {
-            let candidate_files: &[&str] = match layer_kind {
-                "velocity" => &["mintpy/velocity.h5", "mintpy/geo/geo_velocity.h5"],
-                "coherence" => &[
-                    "mintpy/temporalCoherence.h5",
-                    "mintpy/avgSpatialCoh.h5",
-                    "mintpy/geo/geo_temporalCoherence.h5",
-                    "mintpy/geo/geo_avgSpatialCoh.h5",
-                ],
-                "los_displacement" => &["mintpy/timeseries.h5", "mintpy/geo/geo_timeseries.h5"],
-                other => {
+            // [R2-2] MintPy L3 map overlay strictly renders velocity.
+            if layer_kind != "velocity" {
+                return Err(format!(
+                    "layer_kind `{layer_kind}` is not supported by local_sbas_mintpy map overlay; only `velocity` is supported"
+                ));
+            }
+            let velocity_files = ["mintpy/velocity.h5", "mintpy/geo/geo_velocity.h5"];
+            if let Some(target_run_id) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(run) = insp
+                    .manifest
+                    .runs
+                    .iter()
+                    .find(|r| r.run_id == target_run_id)
+                else {
                     return Err(format!(
-                        "layer_kind `{other}` is not produced by local_sbas_mintpy"
-                    ))
+                        "local_sbas_mintpy run_id `{target_run_id}` not found in project manifest"
+                    ));
+                };
+                let run_has_preview = run
+                    .preview_png_data_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let run_has_vel_file = run.mintpy_dir.as_deref().is_some_and(|md| {
+                    let base = Path::new(md);
+                    base.join("velocity.h5").is_file() || base.join("geo/geo_velocity.h5").is_file()
+                });
+                if !run_has_preview && !run_has_vel_file {
+                    return Err(format!(
+                        "missing velocity artifact for local_sbas_mintpy run_id `{target_run_id}`"
+                    ));
                 }
-            };
+                return Ok(());
+            }
             let ws_has_file = insp
                 .manifest
                 .linked_mintpy_workspace_dir
                 .as_deref()
                 .is_some_and(|ws| {
                     let base = Path::new(ws);
-                    candidate_files.iter().any(|rel| base.join(rel).is_file())
+                    velocity_files.iter().any(|rel| base.join(rel).is_file())
                 });
-            let run_has_preview = layer_kind == "velocity"
-                && insp.manifest.runs.iter().any(|r| {
-                    r.preview_png_data_url
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                });
+            let run_has_preview = insp.manifest.runs.iter().any(|r| {
+                r.preview_png_data_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
             if !ws_has_file && !run_has_preview {
-                return Err(format!(
-                    "missing local_sbas_mintpy artifact `{layer_kind}` on disk"
-                ));
+                return Err("missing local_sbas_mintpy velocity artifact on disk".to_owned());
             }
             Ok(())
         }
@@ -2145,8 +2228,12 @@ fn exec_push_result_to_map(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
-    if let Err(reason) = verify_overlay_artifact_exists(&insp, &args.source_kind, &args.layer_kind)
-    {
+    if let Err(reason) = verify_overlay_artifact_exists(
+        &insp,
+        &args.source_kind,
+        &args.layer_kind,
+        args.run_id.as_deref(),
+    ) {
         return err_response(tool_id, "INSAR_MAP_OVERLAY_MISSING", reason);
     }
     let project_id = insp.manifest.project_id;
@@ -2187,7 +2274,13 @@ fn token_contains_local_path_or_secret(tok: &str) -> (&'static str, bool) {
         || lower_s.contains("/home/")
         || lower_s.contains("/private/")
         || lower_s.contains("/var/")
-        || lower_s.contains("/tmp/");
+        || lower_s.contains("/tmp/")
+        || lower_s.contains("·users·")
+        || lower_s.contains("·volumes·")
+        || lower_s.contains("·home·")
+        || lower_s.contains("·private·")
+        || lower_s.contains("·var·")
+        || lower_s.contains("·tmp·");
     let has_unc = stripped.contains("\\\\") || stripped.starts_with("//");
     let has_win_drive = stripped
         .as_bytes()
@@ -2224,17 +2317,19 @@ fn scrub_prose(text: &str) -> String {
 }
 
 fn sanitize_recursive(value: &Value) -> Value {
-    let first = crate::gee_cloud_suite::sanitize_for_agent_trace(value);
-    match first {
+    // [R2-5] Scrub prose paths/tokens FIRST before gee_cloud_suite::sanitize_for_agent_trace
+    // replaces `/` with `·`, which would otherwise defeat slash-based redaction!
+    let pre_scrubbed = match value {
         Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, sanitize_recursive(&v)))
+            map.iter()
+                .map(|(k, v)| (k.clone(), sanitize_recursive(v)))
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.iter().map(sanitize_recursive).collect()),
-        Value::String(s) => Value::String(scrub_prose(&s)),
-        other => other,
-    }
+        Value::String(s) => Value::String(scrub_prose(s)),
+        other => other.clone(),
+    };
+    crate::gee_cloud_suite::sanitize_for_agent_trace(&pre_scrubbed)
 }
 
 /// Recursively sanitizes tool output (stripping local absolute paths, Windows
@@ -2374,22 +2469,42 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&proj_dir).unwrap();
 
-        // Seed a legacy HyP3 job that normal list_manifests would backfill to ifg_manifests.
-        let fake_zip = proj_dir.join("scene.zip");
+        // [R2-7] Seed a REAL deserializable Hyp3TrackedJob so backfill is non-vacuous.
+        let fake_zip = proj_dir.join("S1_303048_IW2_20260913_20260925_VV_INT80_A36F.zip");
         fs::write(&fake_zip, b"fake").unwrap();
+        let mut local_downloads = BTreeMap::new();
+        local_downloads.insert(
+            "S1_303048_IW2_20260913_20260925_VV_INT80_A36F.zip".to_owned(),
+            json!({
+                "saved_path": fake_zip.to_string_lossy(),
+                "bytes_written": 4,
+                "downloaded_at": "2026-11-23T00:10:00Z",
+                "task_id": null,
+                "exists_on_disk": true,
+                "product_manifest": null
+            }),
+        );
         write_atomic_json(
             &data_dir.join(HYP3_JOBS_FILENAME),
             &json!({
                 "schema_version": 1,
                 "jobs": [{
-                    "job_id": "job-backfill-test",
-                    "name": "backfill-batch",
-                    "job_type": "INSAR_GAMMA",
-                    "status_code": "SUCCEEDED",
-                    "request_time": "2026-10-01T00:00:00Z",
-                    "deployment": "prod",
-                    "files": [{ "filename": "scene.zip", "url": "https://example.com/scene.zip" }],
-                    "local_path": fake_zip.to_string_lossy()
+                    "deployment": "basic",
+                    "last_synced_at": "2026-11-23T00:05:00Z",
+                    "local_project_name": "backfill-batch",
+                    "local_downloads": local_downloads,
+                    "job": {
+                        "job_id": "job-backfill-test",
+                        "job_type": "INSAR_ISCE_BURST",
+                        "name": "backfill-batch",
+                        "status_code": "SUCCEEDED",
+                        "request_time": "2026-11-23T00:00:00Z",
+                        "job_parameters": {},
+                        "files": [],
+                        "browse_images": [],
+                        "thumbnail_images": [],
+                        "logs": []
+                    }
                 }]
             }),
         )
@@ -2446,7 +2561,14 @@ mod tests {
 
         assert_eq!(snapshot_dir_recursive(&data_dir), before_data);
         assert_eq!(snapshot_dir_recursive(&proj_dir), before_proj);
-        assert!(!data_dir.join("ifg_manifests.v1.json").exists());
+        assert!(
+            !data_dir.join("ifg_product_manifest.v1.json").exists(),
+            "readonly inspect must never write ifg_product_manifest.v1.json"
+        );
+        // Non-vacuous proof: normal list_manifests WITH backfill decodes & persists it!
+        let backfilled = rt.ifg_state.list_manifests(&data_dir).unwrap();
+        assert_eq!(backfilled.reconciled_hyp3_count, 1);
+        assert!(data_dir.join("ifg_product_manifest.v1.json").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2484,6 +2606,25 @@ mod tests {
         )
         .expect("system dir must fail pre-approval");
         assert_eq!(sys_err["code"], "INSAR_PROJECT_OUTSIDE_ROOT");
+
+        // [R2-8] Cross-platform Windows drive roots and system directories must fail pre-approval.
+        for win_bad in [
+            "C:/",
+            "C:\\Windows",
+            "C:/Windows/System32",
+            "C:\\Program Files\\EOStage",
+            "C:/ProgramData/foo",
+        ] {
+            let win_err = validate_input(
+                "insar_project_create_or_configure",
+                &json!({ "name": "winbad", "root_dir": win_bad }),
+            )
+            .unwrap_or_else(|| panic!("expected rejection for {win_bad}"));
+            assert_eq!(
+                win_err["code"], "INSAR_PROJECT_OUTSIDE_ROOT",
+                "for {win_bad}"
+            );
+        }
 
         let bad_sw = validate_input(
             "insar_preflight_local_dinsar",
@@ -2537,8 +2678,21 @@ mod tests {
         assert!(!serialized.contains(concat!("/", "Users/alice")));
         assert!(!serialized.contains("D:/Private/scene.tif"));
         assert!(!serialized.contains(concat!("/", "Volumes/SSD_512GB")));
+        assert!(!serialized.contains("SSD_512GB"));
+        assert!(!serialized.contains("secret"));
+        assert!(!serialized.contains("Private"));
+        assert!(!serialized.contains("scene.tif"));
         assert!(!serialized.contains("SECRET123"));
         assert_eq!(clean["truncated"], true);
+
+        // Also ensure middle-dot-obfuscated path tokens are redacted.
+        let dotted = sanitize(
+            &json!({ "msg": "error on ·Volumes·SSD_512GB·secret·a.tif" }),
+            MAX_SANITIZED_OUTPUT_BYTES,
+        );
+        let dotted_s = serde_json::to_string(&dotted).unwrap();
+        assert!(!dotted_s.contains("SSD_512GB"));
+        assert!(!dotted_s.contains("secret"));
     }
 
     #[test]
@@ -2793,6 +2947,53 @@ mod tests {
         );
         assert_eq!(missing_overlay["ok"], false);
         assert_eq!(missing_overlay["code"], "INSAR_MAP_OVERLAY_MISSING");
+
+        // [R2-2] local_sbas_mintpy strictly allows velocity only and validates run_id.
+        for bad_layer in ["wrapped_phase", "coherence", "los_displacement"] {
+            let err = execute(
+                "insar_push_result_to_map",
+                &json!({
+                    "project_id": pid,
+                    "source_kind": "local_sbas_mintpy",
+                    "layer_kind": bad_layer
+                }),
+                &data_dir,
+                &rt,
+            );
+            assert_eq!(err["ok"], false);
+            assert_eq!(err["code"], "INSAR_MAP_OVERLAY_MISSING");
+        }
+        let bad_run = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": pid,
+                "source_kind": "local_sbas_mintpy",
+                "layer_kind": "velocity",
+                "run_id": "nonexistent-run"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(bad_run["ok"], false);
+        assert_eq!(bad_run["code"], "INSAR_MAP_OVERLAY_MISSING");
+
+        // [R2-6] Invalid param_overrides on mode=create MUST fail atomically with zero dir/index.
+        let bad_proj_dir = base.join("never_created_atomic");
+        let bad_create = execute(
+            "insar_project_create_or_configure",
+            &json!({
+                "name": "AtomicBad",
+                "root_dir": bad_proj_dir.to_string_lossy(),
+                "active_recipe_id": "sop_01_local_dinsar",
+                "param_overrides": { "unwrap_method": "totally_invalid_mode" }
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(bad_create["ok"], false);
+        assert!(!bad_proj_dir.exists());
+        let listed = crate::insar_project::list_projects(&rt.project_state, &data_dir).unwrap();
+        assert!(listed.iter().all(|e| e.name != "AtomicBad"));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2839,6 +3040,54 @@ mod tests {
         );
         assert_eq!(res["ok"], false);
         assert_eq!(res["code"], "INSAR_L2_UNSAFE_PATH");
+        assert!(escape_dir.read_dir().unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_local_sbas_rejects_symlinked_mintpy_subtree() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("sbas_sym_mintpy");
+        let data_dir = base.join("data");
+        let proj_dir = base.join("proj");
+        let escape_dir = base.join("escape");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&escape_dir).unwrap();
+        let rt = InsarAssistantRuntime::default();
+        let proj = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "SymMintpy".to_owned(),
+                root_dir: proj_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        let sbas_dir = proj_dir.join("03_Ifg_Stacks/local_sbas_stack");
+        fs::create_dir_all(&sbas_dir).unwrap();
+        symlink(&escape_dir, sbas_dir.join("mintpy")).unwrap();
+
+        let res = execute(
+            "insar_run_local_sbas_and_mintpy",
+            &json!({
+                "project_id": proj.project_id,
+                "run_mintpy": true,
+                "epochs": [
+                    { "tiff_path": base.join("a.tif").to_string_lossy(), "xml_path": base.join("a.xml").to_string_lossy() },
+                    { "tiff_path": base.join("b.tif").to_string_lossy(), "xml_path": base.join("b.xml").to_string_lossy() }
+                ]
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["code"], "INSAR_UNSAFE_PATH");
         assert!(escape_dir.read_dir().unwrap().next().is_none());
         let _ = fs::remove_dir_all(&base);
     }

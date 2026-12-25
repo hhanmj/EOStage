@@ -613,3 +613,82 @@ test("MintPy velocity map HUD heading preserves exact InSAR casing without upper
   );
   assert.ok(!src.includes("shrink-0 uppercase"), "mapLayerHeading must not force INSAR uppercase");
 });
+
+test("R2-3: wrapped_phase and coherence local overlays render honest non-LOS colorbars and captions", () => {
+  const phaseLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    id: "insar-burst:p1:wrapped_phase",
+    title: "Dingri · Wrapped Phase (rad)",
+    unit: "rad",
+    layerKind: "wrapped_phase",
+    p98AbsMmYr: Math.PI,
+    provenance: {
+      ...SAMPLE_LAYER.provenance,
+      sourceKind: "rust_local",
+      engine: "EOStage Rust L2",
+      algorithm: "TOPS D-InSAR + QGFF",
+    },
+  };
+  const phaseView = render(
+    <InsarMapHudAndInspector
+      layer={phaseLayer}
+      providerCrs="WGS84"
+      inspectMode="off"
+      pixelLoading={false}
+      pixelError={null}
+      pixelData={null}
+    />,
+  );
+  try {
+    assert.equal(
+      phaseView.getByTestId("insar-map-colorbar").getAttribute("data-layer-kind"),
+      "wrapped_phase",
+    );
+    assert.ok(phaseView.container.textContent?.includes("-π"));
+    assert.ok(phaseView.container.textContent?.includes("0 rad"));
+    assert.ok(phaseView.container.textContent?.includes("+π"));
+    assert.ok(phaseView.getByTestId("insar-map-single-pair-caption").textContent?.includes("2.77 cm"));
+    assert.ok(!phaseView.container.textContent?.includes("±20"));
+  } finally {
+    phaseView.unmount();
+    cleanup();
+  }
+
+  const cohLayer: InsarMapOverlayLayer = {
+    ...SAMPLE_LAYER,
+    id: "insar-burst:p1:coherence",
+    title: "Dingri · Coherence",
+    unit: "",
+    layerKind: "coherence",
+    p98AbsMmYr: 1.0,
+    provenance: {
+      ...SAMPLE_LAYER.provenance,
+      sourceKind: "rust_local",
+      engine: "EOStage Rust L2",
+      algorithm: "TOPS D-InSAR + QGFF",
+    },
+  };
+  const cohView = render(
+    <InsarMapHudAndInspector
+      layer={cohLayer}
+      providerCrs="WGS84"
+      inspectMode="off"
+      pixelLoading={false}
+      pixelError={null}
+      pixelData={null}
+    />,
+  );
+  try {
+    assert.equal(
+      cohView.getByTestId("insar-map-colorbar").getAttribute("data-layer-kind"),
+      "coherence",
+    );
+    assert.ok(cohView.container.textContent?.includes("0.0"));
+    assert.ok(cohView.container.textContent?.includes("0.5"));
+    assert.ok(cohView.container.textContent?.includes("1.0"));
+    assert.ok(!cohView.container.textContent?.includes("mm"));
+  } finally {
+    cohView.unmount();
+    cleanup();
+  }
+});

@@ -1229,6 +1229,7 @@ export function InsarStandardWorkbenchView({
         workspaceDir: targetInsp.manifest.root_dir,
         pngDataUrl: png,
         wgs84Bbox: bbox,
+        layerKind,
         p98AbsMm:
           layerKind === "los_displacement" && typeof m.los_p98_abs_mm === "number"
             ? m.los_p98_abs_mm
@@ -1328,7 +1329,18 @@ export function InsarStandardWorkbenchView({
         return;
       }
       if (evt.source_kind === "local_sbas_mintpy") {
-        onRequestPushToMap?.();
+        // [R2-2] Refresh project inspection before pushing MintPy velocity overlay.
+        void inspectInsarProject({ project_id: evt.project_id })
+          .then((fresh) => {
+            if (disposed || activeProjectIdRef.current !== evt.project_id) return;
+            applyInspection(fresh);
+            onRequestPushToMap?.();
+          })
+          .catch(() => {
+            if (!disposed && activeProjectIdRef.current === evt.project_id) {
+              onRequestPushToMap?.();
+            }
+          });
       }
     }).then((fn) => {
       if (disposed) {

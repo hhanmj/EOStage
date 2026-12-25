@@ -855,7 +855,7 @@ pub fn builtin_sop_recipes() -> Vec<InsarSopRecipe> {
     ]
 }
 
-fn find_recipe(recipe_id: InsarSopRecipeId) -> InsarSopRecipe {
+pub(crate) fn find_recipe(recipe_id: InsarSopRecipeId) -> InsarSopRecipe {
     builtin_sop_recipes()
         .into_iter()
         .find(|r| r.recipe_id == recipe_id)
@@ -897,7 +897,7 @@ fn json_values_equivalent(a: &serde_json::Value, b: &serde_json::Value) -> bool 
 
 /// Validates that no locked param is overridden and strips entries that equal
 /// the recipe's own defaults so `param_overrides` holds strictly true diffs.
-fn normalize_param_overrides(
+pub(crate) fn normalize_param_overrides(
     recipe: &InsarSopRecipe,
     incoming: &BTreeMap<String, serde_json::Value>,
 ) -> Result<BTreeMap<String, serde_json::Value>, ShellError> {
@@ -3116,6 +3116,35 @@ pub(crate) fn is_disallowed_root_or_system_dir(canon: &Path) -> bool {
     let trimmed = norm.trim_end_matches('/');
     if trimmed.is_empty() {
         return true;
+    }
+    // Cross-platform Windows drive root & OS system directory rejection.
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        return true;
+    }
+    if trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'/'
+    {
+        let rest = &trimmed[3..];
+        const WIN_FORBIDDEN_PREFIXES: &[&str] = &[
+            "windows",
+            "program files",
+            "program files (x86)",
+            "programdata",
+            "system volume information",
+            "$recycle.bin",
+        ];
+        if WIN_FORBIDDEN_PREFIXES
+            .iter()
+            .any(|p| rest == *p || rest.starts_with(&format!("{p}/")))
+            || rest.split('/').any(|seg| seg == "system32")
+        {
+            return true;
+        }
     }
     const FORBIDDEN_EXACT: &[&str] = &[
         "/bin",

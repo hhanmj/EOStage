@@ -1240,37 +1240,57 @@ export function InsarAssistantDrawer({
     return { tone: "ready" as const, label: t("panels.hyp3.insarAssistantStatusReady") };
   }, [insarContext, latestRecentError, stepBadge, t]);
 
-  const starterPrompts = useMemo<string[]>(() => {
-    const prompts: string[] = [];
+  const starterPrompts = useMemo<Array<{ label: string; prompt: string }>>(() => {
+    const prompts: Array<{ label: string; prompt: string }> = [];
     if (latestRecentError) {
-      prompts.push(t("panels.hyp3.insarAssistantPromptErrorDiag"));
+      const p = t("panels.hyp3.insarAssistantPromptErrorDiag");
+      prompts.push({ label: p, prompt: p });
     } else if (statusPill.tone === "pending") {
-      prompts.push(t("panels.hyp3.insarAssistantPromptReadinessDiag"));
+      const p = t("panels.hyp3.insarAssistantPromptReadinessDiag");
+      prompts.push({ label: p, prompt: p });
     }
-    // Always surface Phase 3B local L2 QC & orchestration prompts in standardized
-    // workbench sessions instead of trapping them behind an unreachable default branch.
+    // Always surface Phase 3B local L2 QC & orchestration prompts with concise
+    // human-readable button labels (never dumping raw snake_case tool IDs on buttons).
     prompts.push(
-      t("panels.hyp3.insarAssistantScenarioPromptLocalQcDiagnose"),
-      t("panels.hyp3.insarAssistantScenarioPromptLocalL2Orchestrate"),
+      {
+        label: t("panels.hyp3.insarAssistantStarterLabelLocalQcDiagnose"),
+        prompt: t("panels.hyp3.insarAssistantScenarioPromptLocalQcDiagnose"),
+      },
+      {
+        label: t("panels.hyp3.insarAssistantStarterLabelLocalL2Orchestrate"),
+        prompt: t("panels.hyp3.insarAssistantScenarioPromptLocalL2Orchestrate"),
+      },
     );
     switch (stepBadge) {
-      case "01":
-        prompts.push(t("panels.hyp3.insarAssistantPrompt01A"));
+      case "01": {
+        const p = t("panels.hyp3.insarAssistantPrompt01A");
+        prompts.push({ label: p, prompt: p });
         break;
-      case "02":
-        prompts.push(t("panels.hyp3.insarAssistantPrompt02A"));
+      }
+      case "02": {
+        const p = t("panels.hyp3.insarAssistantPrompt02A");
+        prompts.push({ label: p, prompt: p });
         break;
-      case "03":
-        prompts.push(t("panels.hyp3.insarAssistantPrompt03A"));
+      }
+      case "03": {
+        const p = t("panels.hyp3.insarAssistantPrompt03A");
+        prompts.push({ label: p, prompt: p });
         break;
-      case "04":
-        prompts.push(t("panels.hyp3.insarAssistantPrompt04A"));
+      }
+      case "04": {
+        const p = t("panels.hyp3.insarAssistantPrompt04A");
+        prompts.push({ label: p, prompt: p });
         break;
-      case "05":
-        prompts.push(t("panels.hyp3.insarAssistantPrompt05A"));
+      }
+      case "05": {
+        const p = t("panels.hyp3.insarAssistantPrompt05A");
+        prompts.push({ label: p, prompt: p });
         break;
-      default:
-        prompts.push(t("panels.hyp3.insarAssistantPrompt01A"));
+      }
+      default: {
+        const p = t("panels.hyp3.insarAssistantPrompt01A");
+        prompts.push({ label: p, prompt: p });
+      }
     }
     return prompts.slice(0, 4);
   }, [latestRecentError, statusPill.tone, stepBadge, t]);
@@ -1554,16 +1574,16 @@ export function InsarAssistantDrawer({
                 </p>
               </div>
               <div className="flex flex-col gap-1.5">
-                {starterPrompts.map((prompt, idx) => (
+                {starterPrompts.map((item, idx) => (
                   <button
                     key={`${stepKey}-starter-${idx}`}
                     type="button"
                     data-testid={`insar-assistant-starter-${idx}`}
                     disabled={channelReadiness.disabled || isRunning}
-                    onClick={() => void sendMessage(prompt)}
+                    onClick={() => void sendMessage(item.prompt)}
                     className="rounded-sp-md border border-sp-line bg-sp-surface-muted/70 px-2.5 py-2 text-left text-xs text-sp-text hover:bg-sp-hover transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    {prompt}
+                    {item.label}
                   </button>
                 ))}
               </div>

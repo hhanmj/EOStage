@@ -28,6 +28,8 @@ export interface InsarMapOverlayProvenance {
   createdAt: string;
 }
 
+export type InsarLocalBurstLayerKind = "los_displacement" | "wrapped_phase" | "coherence";
+
 export interface InsarMapOverlayLayer {
   id: string;
   stackId: string | null;
@@ -43,6 +45,7 @@ export interface InsarMapOverlayLayer {
   visible: boolean;
   opacity: number;
   unit: string;
+  layerKind?: InsarLocalBurstLayerKind | "velocity";
   p98AbsMmYr: number;
   minMmYr: number | null;
   maxMmYr: number | null;
@@ -263,6 +266,7 @@ export interface BuildLocalBurstOverlayParams {
   referenceLat?: number | null;
   referenceLon?: number | null;
   dates?: string[];
+  layerKind?: InsarLocalBurstLayerKind;
 }
 
 /**
@@ -284,15 +288,35 @@ export function buildInsarMapOverlayFromLocalBurst(
   if (south < -90 || north > 90 || west < -180 || east > 180) return null;
   if (!(west < east && south < north)) return null;
 
-  const p98 =
-    typeof params.p98AbsMm === "number" && Number.isFinite(params.p98AbsMm)
-      ? Math.max(1.0, Math.abs(params.p98AbsMm))
-      : 20.0;
+  const layerKind: InsarLocalBurstLayerKind = params.layerKind ?? "los_displacement";
+  const isPhase = layerKind === "wrapped_phase";
+  const isCoherence = layerKind === "coherence";
+
+  const p98 = isPhase
+    ? Math.PI
+    : isCoherence
+      ? 1.0
+      : typeof params.p98AbsMm === "number" && Number.isFinite(params.p98AbsMm)
+        ? Math.max(1.0, Math.abs(params.p98AbsMm))
+        : 20.0;
+
+  const defaultTitle = isPhase
+    ? "Local Burst Wrapped Phase (rad)"
+    : isCoherence
+      ? "Local Burst Coherence"
+      : "Local Burst LOS (mm)";
+
+  const unit = isPhase ? "rad" : isCoherence ? "" : "mm";
+  const activeFile = isPhase
+    ? "wrapped_phase_wgs84.tif"
+    : isCoherence
+      ? "coherence_wgs84.tif"
+      : "los_displacement_wgs84.tif";
 
   return {
-    id: `insar-burst:${params.projectId}`,
+    id: `insar-burst:${params.projectId}:${layerKind}`,
     stackId: null,
-    title: params.title.trim() || "Local Burst LOS (mm)",
+    title: params.title.trim() || defaultTitle,
     workspaceDir: params.workspaceDir,
     condaEnvPath: null,
     pngDataUrl: params.pngDataUrl.trim(),
@@ -303,18 +327,19 @@ export function buildInsarMapOverlayFromLocalBurst(
     alignmentError: null,
     visible: true,
     opacity: 0.85,
-    unit: "mm",
+    unit,
+    layerKind,
     p98AbsMmYr: p98,
     minMmYr:
-      typeof params.minMm === "number" && Number.isFinite(params.minMm)
+      !isPhase && !isCoherence && typeof params.minMm === "number" && Number.isFinite(params.minMm)
         ? normalizeSignedZero(params.minMm)
         : null,
     maxMmYr:
-      typeof params.maxMm === "number" && Number.isFinite(params.maxMm)
+      !isPhase && !isCoherence && typeof params.maxMm === "number" && Number.isFinite(params.maxMm)
         ? normalizeSignedZero(params.maxMm)
         : null,
     meanMmYr:
-      typeof params.meanMm === "number" && Number.isFinite(params.meanMm)
+      !isPhase && !isCoherence && typeof params.meanMm === "number" && Number.isFinite(params.meanMm)
         ? normalizeSignedZero(params.meanMm)
         : null,
     validPixelCount: null,
@@ -338,7 +363,7 @@ export function buildInsarMapOverlayFromLocalBurst(
       deramp: null,
       troposphere: null,
       topographicResidual: null,
-      activeVelocityFile: "los_displacement_wgs84.tif",
+      activeVelocityFile: activeFile,
       timeseriesBaseSha8: null,
       createdAt: new Date().toISOString(),
     },

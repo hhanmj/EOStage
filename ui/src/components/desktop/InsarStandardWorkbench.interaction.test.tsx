@@ -3448,11 +3448,12 @@ test("Phase 3B: insar:project-updated scopes refresh by project_id, insar:map-ov
   assert.equal(inspectIds.length, countBefore);
   assert.equal(pushCalls, 0);
 
-  // Matching project event refreshes inspection and forwards map overlay push.
+  // Matching project event refreshes inspection (once for project-updated and once
+  // for fresh local_sbas_mintpy overlay-ready per R2-2) and forwards map overlay push.
   updatedHandler!({ project_id: "proj_p3b_live", reason: "configured", timestamp_ms: 2 });
   overlayHandler!({ project_id: "proj_p3b_live", source_kind: "local_sbas_mintpy", layer_kind: "velocity" });
   await waitFor(() => {
-    assert.equal(inspectIds.length, countBefore + 1);
+    assert.equal(inspectIds.length, countBefore + 2);
     assert.equal(pushCalls, 1);
   });
 

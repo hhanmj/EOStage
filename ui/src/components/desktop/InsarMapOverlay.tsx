@@ -28,6 +28,8 @@ import {
   buildMintpyTimeSeriesGeometry,
   MINTPY_PLOT_COLORS,
   RDBU_R_LEGEND_GRADIENT,
+  TWILIGHT_SHIFTED_LEGEND_GRADIENT,
+  VIRIDIS_LEGEND_GRADIENT,
 } from "@/lib/insarMintpyPlot";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 import type {
@@ -436,27 +438,60 @@ export function InsarMapHudAndInspector({
               </span>
             </div>
 
-            {/* Colorbar Legend */}
+            {/* Colorbar Legend (honest per physical layerKind) */}
             <div className="space-y-1">
               <div
+                data-testid="insar-map-colorbar"
+                data-layer-kind={layer.layerKind ?? "los_displacement"}
                 className="h-2 w-full rounded-sp-sm border border-sp-line"
-                style={{ background: RDBU_R_LEGEND_GRADIENT }}
+                style={{
+                  background:
+                    layer.layerKind === "wrapped_phase"
+                      ? TWILIGHT_SHIFTED_LEGEND_GRADIENT
+                      : layer.layerKind === "coherence"
+                        ? VIRIDIS_LEGEND_GRADIENT
+                        : RDBU_R_LEGEND_GRADIENT,
+                }}
               />
-              <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
-                <span>-{p98.toFixed(1)}</span>
-                <span>0 {layer.unit}</span>
-                <span>+{p98.toFixed(1)}</span>
-              </div>
+              {layer.layerKind === "wrapped_phase" ? (
+                <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
+                  <span>-π</span>
+                  <span>0 rad</span>
+                  <span>+π</span>
+                </div>
+              ) : layer.layerKind === "coherence" ? (
+                <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
+                  <span>0.0</span>
+                  <span>0.5</span>
+                  <span>1.0</span>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
+                  <span>-{p98.toFixed(1)}</span>
+                  <span>0 {layer.unit}</span>
+                  <span>+{p98.toFixed(1)}</span>
+                </div>
+              )}
             </div>
 
             {/* Single-pair local D-InSAR has no multi-epoch timeseries.h5; show honest caption */}
             {isSinglePairLocal ? (
               <div
                 data-testid="insar-map-single-pair-caption"
-                title={t("panels.hyp3.mapSinglePairCaption")}
+                title={
+                  layer.layerKind === "wrapped_phase"
+                    ? t("panels.hyp3.mapWrappedPhaseCaption")
+                    : layer.layerKind === "coherence"
+                      ? t("panels.hyp3.mapCoherenceCaption")
+                      : t("panels.hyp3.mapSinglePairCaption")
+                }
                 className="text-xs text-sp-text-muted leading-snug whitespace-nowrap truncate"
               >
-                {t("panels.hyp3.mapSinglePairCaption")}
+                {layer.layerKind === "wrapped_phase"
+                  ? t("panels.hyp3.mapWrappedPhaseCaption")
+                  : layer.layerKind === "coherence"
+                    ? t("panels.hyp3.mapCoherenceCaption")
+                    : t("panels.hyp3.mapSinglePairCaption")}
               </div>
             ) : (
               <>

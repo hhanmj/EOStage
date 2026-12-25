@@ -31,6 +31,12 @@ export const PINNED_SERIES_COLORS = [
 export const RDBU_R_LEGEND_GRADIENT =
   "linear-gradient(90deg, #053061 0%, #2166ac 17%, #4393c3 33%, #92c5de 42%, #f7f7f7 50%, #f4a582 58%, #d6604d 67%, #b2182b 83%, #67001f 100%)";
 
+export const TWILIGHT_SHIFTED_LEGEND_GRADIENT =
+  "linear-gradient(90deg, #301437 0%, #5c2a62 17%, #3c5488 33%, #8ea4c8 50%, #d2a99c 67%, #9e3d36 83%, #301437 100%)";
+
+export const VIRIDIS_LEGEND_GRADIENT =
+  "linear-gradient(90deg, #440154 0%, #3b528b 25%, #21918c 50%, #5ec962 75%, #fde725 100%)";
+
 export interface MintpyPixelTimeSeriesInput {
   dates: readonly string[];
   raw_mm: readonly number[];
