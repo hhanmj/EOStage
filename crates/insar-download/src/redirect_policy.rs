@@ -1,8 +1,13 @@
 //! Unified HTTP redirect host-allowlist and SSRF validation for `insar-download`.
 
-use insar_core::dns_name_matches;
+use insar_core::{dns_name_matches, ProxyPolicy};
 use reqwest::Url;
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// Explicitly allowed public science, provider, and cloud object-storage domain
 /// suffixes when following redirects for unpolicied or generic transfer paths.
@@ -242,53 +247,670 @@ fn allows_tun_fake_ip_dns(url: &Url) -> bool {
             && url.host_str().is_some_and(is_earthdata_auth_host_str))
 }
 
-/// Resolves `url` (bounded by `timeout`) and rejects any loopback, private,
-/// link-local, or reserved IP address to defend against DNS rebinding on direct
-/// (non-proxied) connections. For allowlisted standard-HTTPS provider hostnames,
-/// RFC 2544 TUN fake-IP responses (`198.18.0.0/15`) are permitted while literal
-/// IPs and all non-public/loopback/private/link-local addresses stay rejected.
-pub(crate) fn resolve_and_validate_public_host(
+fn is_allowlisted_tun_fake_ip_host(host: &str) -> bool {
+    PUBLIC_REDIRECT_ALLOWLIST_DOMAINS
+        .iter()
+        .any(|allowed| dns_domain_matches(host, allowed))
+        || is_earthdata_auth_host_str(host)
+}
+
+pub(crate) type HostResolverFn =
+    Arc<dyn Fn(&str, u16, Duration) -> Result<Vec<SocketAddr>, String> + Send + Sync>;
+
+fn system_resolve_host_bounded(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, String> {
+    let host = host.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::net::ToSocketAddrs;
+        let res = (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(timeout)
+        .map_err(|_| "dns lookup timed out".to_owned())?
+        .map_err(|e| format!("dns lookup failed: {e}"))
+}
+
+pub(crate) fn resolve_and_validate_public_host_with<F>(
     url: &Url,
-    timeout: std::time::Duration,
-) -> Result<(), String> {
+    timeout: Duration,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce(&str, u16, Duration) -> Result<Vec<SocketAddr>, String>,
+{
     if is_loopback_url(url) {
         return Err("loopback host blocked".to_owned());
     }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "missing port".to_owned())?;
     if let Some(ip) = parse_url_ip(url) {
         return if is_ip_public(ip) {
-            Ok(())
+            Ok(vec![SocketAddr::new(ip, port)])
         } else {
             Err("non-public literal IP blocked".to_owned())
         };
     }
     let allow_tun_fake_ip = allows_tun_fake_ip_dns(url);
-    let host = url
-        .host_str()
-        .ok_or_else(|| "missing host".to_owned())?
-        .to_owned();
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| "missing port".to_owned())?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::net::ToSocketAddrs;
-        let _ = tx.send((host.as_str(), port).to_socket_addrs());
-    });
-    let addrs = rx
-        .recv_timeout(timeout)
-        .map_err(|_| "dns lookup timed out".to_owned())?
-        .map_err(|e| format!("dns lookup failed: {e}"))?;
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
+    let host = url.host_str().ok_or_else(|| "missing host".to_owned())?;
+    let addrs = resolver(host, port, timeout)?;
+    if addrs.is_empty() {
+        return Err("dns returned no addresses".to_owned());
+    }
+    for addr in &addrs {
         if !is_resolved_addr_allowed(addr.ip(), allow_tun_fake_ip) {
             return Err("hostname resolved to non-public IP".to_owned());
         }
     }
-    if !saw_any {
-        return Err("dns returned no addresses".to_owned());
+    Ok(addrs)
+}
+
+/// Resolves `url` (bounded by `timeout`), rejects any loopback, private,
+/// link-local, or reserved IP address to defend against DNS rebinding, and
+/// returns the validated `Vec<SocketAddr>` so callers can pin connections to
+/// those exact addresses without an unvalidated second DNS lookup. For
+/// allowlisted standard-HTTPS provider hostnames, RFC 2544 TUN fake-IP
+/// responses (`198.18.0.0/15`) are permitted while literal IPs and all
+/// non-public/loopback/private/link-local addresses stay rejected.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn resolve_and_validate_public_host(
+    url: &Url,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, String> {
+    resolve_and_validate_public_host_with(url, timeout, system_resolve_host_bounded)
+}
+
+const PINNED_DNS_MAX_ENTRIES: usize = 128;
+const PINNED_DNS_TTL: Duration = Duration::from_secs(60);
+
+struct PinnedHostEntry {
+    addrs: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+/// Custom `reqwest::dns::Resolve` implementation that pins pre-validated
+/// `SocketAddr` sets per host (eliminating DNS rebinding TOCTOU between URL
+/// validation and TCP connect) and fails closed on any unpinned non-public IP.
+pub(crate) struct SsrfPinnedDnsResolver {
+    pins: RwLock<HashMap<String, PinnedHostEntry>>,
+    resolver: HostResolverFn,
+}
+
+impl SsrfPinnedDnsResolver {
+    pub(crate) fn new() -> Self {
+        Self {
+            pins: RwLock::new(HashMap::new()),
+            resolver: Arc::new(system_resolve_host_bounded),
+        }
     }
-    Ok(())
+
+    #[cfg(test)]
+    pub(crate) fn with_resolver(resolver: HostResolverFn) -> Self {
+        Self {
+            pins: RwLock::new(HashMap::new()),
+            resolver,
+        }
+    }
+
+    pub(crate) fn pin_host(&self, host: &str, addrs: Vec<SocketAddr>) {
+        if addrs.is_empty() {
+            return;
+        }
+        let key = normalized_domain(host.trim_matches(['[', ']']));
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.pins.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= PINNED_DNS_MAX_ENTRIES && !guard.contains_key(&key) {
+            guard.retain(|_, entry| entry.expires_at > now);
+            if guard.len() >= PINNED_DNS_MAX_ENTRIES {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        guard.insert(
+            key,
+            PinnedHostEntry {
+                addrs,
+                expires_at: now + PINNED_DNS_TTL,
+            },
+        );
+    }
+
+    fn unpin_host(&self, host: &str) {
+        let key = normalized_domain(host.trim_matches(['[', ']']));
+        if !key.is_empty() {
+            let mut guard = self.pins.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&key);
+        }
+    }
+
+    fn lookup_pinned(&self, host: &str) -> Option<Vec<SocketAddr>> {
+        let key = normalized_domain(host.trim_matches(['[', ']']));
+        let now = Instant::now();
+        let guard = self.pins.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| entry.addrs.clone())
+    }
+
+    /// Resolves and validates `url` using this resolver's backend, pins the
+    /// validated `SocketAddr`s so subsequent `reqwest` connects reuse them
+    /// without a second DNS lookup, and unpins on failure.
+    pub(crate) fn resolve_and_validate_url(
+        &self,
+        url: &Url,
+        timeout: Duration,
+    ) -> Result<Vec<SocketAddr>, String> {
+        let result =
+            resolve_and_validate_public_host_with(url, timeout, |h, p, t| (self.resolver)(h, p, t));
+        match &result {
+            Ok(addrs) => {
+                if parse_url_ip(url).is_none() {
+                    if let Some(host) = url.host_str() {
+                        self.pin_host(host, addrs.clone());
+                    }
+                }
+            }
+            Err(_) => {
+                if let Some(host) = url.host_str() {
+                    self.unpin_host(host);
+                }
+            }
+        }
+        result
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfPinnedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = normalized_domain(name.as_str().trim_matches(['[', ']']));
+        if let Some(pinned) = self.lookup_pinned(&host) {
+            return Box::pin(async move {
+                let iter: reqwest::dns::Addrs = Box::new(pinned.into_iter());
+                Ok(iter)
+            });
+        }
+        let resolver = Arc::clone(&self.resolver);
+        Box::pin(async move {
+            let addrs = resolver(&host, 0, Duration::from_secs(5)).map_err(|msg| {
+                Box::new(std::io::Error::other(msg)) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::other("dns returned no addresses"))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if host == "localhost" {
+                let loopback: Vec<SocketAddr> = addrs
+                    .into_iter()
+                    .filter(|sa| match sa.ip() {
+                        IpAddr::V4(v4) => v4.is_loopback(),
+                        IpAddr::V6(v6) => {
+                            v6.is_loopback()
+                                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                        }
+                    })
+                    .collect();
+                if loopback.is_empty() {
+                    return Err(Box::new(std::io::Error::other(
+                        "localhost resolved to non-loopback address",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let iter: reqwest::dns::Addrs = Box::new(loopback.into_iter());
+                return Ok(iter);
+            }
+            let allow_tun = is_allowlisted_tun_fake_ip_host(&host);
+            for sa in &addrs {
+                if !is_resolved_addr_allowed(sa.ip(), allow_tun) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "hostname resolved to non-public IP",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn no_proxy_matches(no_proxy_raw: &str, host: &str, port: u16) -> bool {
+    let clean_host = normalized_domain(host.trim_matches(['[', ']']));
+    for entry in no_proxy_raw.split(',') {
+        let token = entry.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "*" {
+            return true;
+        }
+        let (pattern_host, pattern_port) = if let Some(rest) = token.strip_prefix('[') {
+            if let Some((h, after)) = rest.split_once(']') {
+                let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+                (h, p)
+            } else {
+                (token.as_str(), None)
+            }
+        } else if let Some((h, p_str)) = token.rsplit_once(':') {
+            if let Ok(p) = p_str.parse::<u16>() {
+                (h, Some(p))
+            } else {
+                (token.as_str(), None)
+            }
+        } else {
+            (token.as_str(), None)
+        };
+        if let Some(p) = pattern_port {
+            if p != port {
+                continue;
+            }
+        }
+        let suffix = pattern_host.trim_start_matches('.');
+        if !suffix.is_empty() && dns_domain_matches(&clean_host, suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_env_proxy_with_lookup<F>(url: &Url, lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let host = url.host_str().unwrap_or("");
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Some(np) = lookup("NO_PROXY").or_else(|| lookup("no_proxy")) {
+        if no_proxy_matches(&np, host, port) {
+            return None;
+        }
+    }
+    let keys: &[&str] = match url.scheme() {
+        "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+        "http" => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+        _ => return None,
+    };
+    for key in keys {
+        if let Some(val) = lookup(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the effective upstream HTTP proxy URL for `url` under `policy`,
+/// returning `None` when the request connects directly (no proxy).
+pub(crate) fn resolve_effective_http_proxy_for_url(
+    policy: ProxyPolicy,
+    url: &Url,
+) -> Option<String> {
+    match policy {
+        ProxyPolicy::Direct => None,
+        ProxyPolicy::Manual(manual) => Some(manual.url()),
+        ProxyPolicy::System => resolve_env_proxy_with_lookup(url, |k| std::env::var(k).ok()),
+    }
+}
+
+/// Local loopback HTTP CONNECT bridge that rewrites `CONNECT <hostname>:<port>`
+/// into `CONNECT <pinned_ip>:<port>` toward a validated upstream HTTP proxy,
+/// preventing proxy-side DNS rebinding while keeping TLS SNI and certificate
+/// verification bound to `<hostname>`.
+#[derive(Debug)]
+pub(crate) struct IpPinnedConnectProxyGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for IpPinnedConnectProxyGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl IpPinnedConnectProxyGuard {
+    pub(crate) fn spawn(
+        upstream_proxy_url: &str,
+        expected_host: &str,
+        expected_port: u16,
+        pinned_addrs: &[SocketAddr],
+        timeout_secs: u64,
+    ) -> Result<(Self, String), String> {
+        if pinned_addrs.is_empty() {
+            return Err("SSRF_REJECTED_EMPTY_PINNED_ADDRS".to_owned());
+        }
+        let parsed_proxy = Url::parse(upstream_proxy_url.trim())
+            .map_err(|e| format!("INVALID_PROXY_URL ({upstream_proxy_url}): {e}"))?;
+        let scheme = parsed_proxy.scheme().to_ascii_lowercase();
+        if scheme != "http" {
+            return Err(format!(
+                "SSRF_REJECTED_UNPINNABLE_PROXY_SCHEME: HTTP CONNECT IP-pinning requires an http:// proxy, got {scheme}"
+            ));
+        }
+        let up_host = parsed_proxy
+            .host_str()
+            .unwrap_or("")
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        if up_host.is_empty() {
+            return Err("INVALID_PROXY_HOST".to_owned());
+        }
+        let up_port = parsed_proxy.port_or_known_default().unwrap_or(8080);
+        let up_addrs: Vec<SocketAddr> = if let Ok(ip) = up_host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, up_port)]
+        } else if up_host == "localhost" {
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port)]
+        } else {
+            system_resolve_host_bounded(&up_host, up_port, Duration::from_secs(3))
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("SSRF_REJECTED_UNRESOLVED_PROXY_HOST: {up_host}"))?
+        };
+        if up_addrs
+            .iter()
+            .any(|sa| !sa.ip().is_loopback() && !is_ip_public(sa.ip()))
+        {
+            return Err(format!(
+                "SSRF_REJECTED_FORBIDDEN_PROXY_IP: proxy host '{up_host}' resolves to internal address"
+            ));
+        }
+        let upstream_auth_header =
+            if !parsed_proxy.username().is_empty() || parsed_proxy.password().is_some() {
+                let creds = format!(
+                    "{}:{}",
+                    parsed_proxy.username(),
+                    parsed_proxy.password().unwrap_or("")
+                );
+                Some(format!(
+                    "Proxy-Authorization: Basic {}\r\n",
+                    encode_base64_standard(creds.as_bytes())
+                ))
+            } else {
+                None
+            };
+
+        let secret_hex = {
+            use sha2::{Digest as _, Sha256};
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher as _, Hasher as _};
+            use std::sync::atomic::AtomicU64;
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let mut hasher = Sha256::new();
+            for _ in 0..4 {
+                let mut rs = RandomState::new().build_hasher();
+                rs.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+                hasher.update(rs.finish().to_le_bytes());
+            }
+            hasher.update(std::process::id().to_le_bytes());
+            if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(dur.as_nanos().to_le_bytes());
+            }
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(48);
+            for b in &digest[..24] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        };
+        let expected_local_auth = format!(
+            "basic {}",
+            encode_base64_standard(format!("eostage-pin:{secret_hex}").as_bytes())
+        );
+
+        let clean_expected_host = expected_host.trim_matches(['[', ']']).to_ascii_lowercase();
+        let expected_auth_plain = format!("{clean_expected_host}:{expected_port}");
+        let expected_auth_bracket = format!("[{clean_expected_host}]:{expected_port}");
+        let pinned_list: Vec<SocketAddr> = pinned_addrs.to_vec();
+        let io_timeout = Duration::from_secs(timeout_secs.clamp(5, 1800));
+        let connect_timeout = Duration::from_secs(30.min(timeout_secs).max(5));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("SSRF_PROXY_PIN_BRIDGE_BIND_FAILED: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("SSRF_PROXY_PIN_BRIDGE_INIT_FAILED: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("SSRF_PROXY_PIN_BRIDGE_ADDR_FAILED: {e}"))?;
+        let local_proxy_url = format!("http://eostage-pin:{secret_hex}@{local_addr}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let up_addrs = up_addrs.clone();
+                        let pinned_list = pinned_list.clone();
+                        let expected_local_auth = expected_local_auth.clone();
+                        let expected_auth_plain = expected_auth_plain.clone();
+                        let expected_auth_bracket = expected_auth_bracket.clone();
+                        let upstream_auth_header = upstream_auth_header.clone();
+                        std::thread::spawn(move || {
+                            let _ = client.set_nonblocking(false);
+                            let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+                            let _ = client.set_write_timeout(Some(io_timeout));
+                            let mut req_buf = Vec::with_capacity(2048);
+                            let mut chunk = [0u8; 1024];
+                            let mut hdr_end = None;
+                            while req_buf.len() < 16_384 {
+                                match client.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        req_buf.extend_from_slice(&chunk[..n]);
+                                        if let Some(pos) =
+                                            req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            hdr_end = Some(pos + 4);
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let Some(end_idx) = hdr_end else {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            };
+                            let req_str = String::from_utf8_lossy(&req_buf[..end_idx]);
+                            let mut lines = req_str.lines();
+                            let first_line = lines.next().unwrap_or("");
+                            let parts: Vec<&str> = first_line.split_whitespace().collect();
+                            if parts.len() < 3 || !parts[0].eq_ignore_ascii_case("CONNECT") {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+                            let target_auth = parts[1].trim().to_ascii_lowercase();
+                            if target_auth != expected_auth_plain
+                                && target_auth != expected_auth_bracket
+                            {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+                            let has_valid_auth = lines.any(|line| {
+                                line.split_once(':').is_some_and(|(k, v)| {
+                                    k.trim().eq_ignore_ascii_case("proxy-authorization")
+                                        && v.trim().eq_ignore_ascii_case(&expected_local_auth)
+                                })
+                            });
+                            if !has_valid_auth {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+
+                            let mut established: Option<(TcpStream, Vec<u8>)> = None;
+                            'outer: for dest_sa in &pinned_list {
+                                let dest_literal = match dest_sa.ip() {
+                                    IpAddr::V4(v4) => format!("{v4}:{}", dest_sa.port()),
+                                    IpAddr::V6(v6) => format!("[{v6}]:{}", dest_sa.port()),
+                                };
+                                for up_sa in &up_addrs {
+                                    let Ok(mut upstream) =
+                                        TcpStream::connect_timeout(up_sa, connect_timeout)
+                                    else {
+                                        continue;
+                                    };
+                                    let _ = upstream.set_read_timeout(Some(connect_timeout));
+                                    let _ = upstream.set_write_timeout(Some(io_timeout));
+                                    let connect_req = format!(
+                                        "CONNECT {dest_literal} HTTP/1.1\r\nHost: {dest_literal}\r\n{}Proxy-Connection: Keep-Alive\r\n\r\n",
+                                        upstream_auth_header.as_deref().unwrap_or("")
+                                    );
+                                    if upstream.write_all(connect_req.as_bytes()).is_err() {
+                                        continue;
+                                    }
+                                    let mut up_buf = Vec::with_capacity(1024);
+                                    let mut u_chunk = [0u8; 1024];
+                                    let mut u_hdr_end = None;
+                                    while up_buf.len() < 16_384 {
+                                        match upstream.read(&mut u_chunk) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                up_buf.extend_from_slice(&u_chunk[..n]);
+                                                if let Some(pos) =
+                                                    up_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                                {
+                                                    u_hdr_end = Some(pos + 4);
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    let Some(u_end) = u_hdr_end else {
+                                        continue;
+                                    };
+                                    let status_line = String::from_utf8_lossy(&up_buf[..u_end])
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let status_ok = status_line
+                                        .split_whitespace()
+                                        .nth(1)
+                                        .and_then(|c| c.parse::<u16>().ok())
+                                        .is_some_and(|c| c == 200);
+                                    if status_ok {
+                                        let leftover = up_buf[u_end..].to_vec();
+                                        established = Some((upstream, leftover));
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            let Some((mut upstream, up_leftover)) = established else {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            };
+                            if client
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if !up_leftover.is_empty() && client.write_all(&up_leftover).is_err() {
+                                return;
+                            }
+                            let client_leftover = &req_buf[end_idx..];
+                            if !client_leftover.is_empty()
+                                && upstream.write_all(client_leftover).is_err()
+                            {
+                                return;
+                            }
+                            let _ = client.set_read_timeout(Some(io_timeout));
+                            let _ = upstream.set_read_timeout(Some(io_timeout));
+                            let Ok(mut client_w) = client.try_clone() else {
+                                return;
+                            };
+                            let Ok(mut upstream_r) = upstream.try_clone() else {
+                                return;
+                            };
+                            let t_up = std::thread::spawn(move || {
+                                let _ = std::io::copy(&mut client, &mut upstream);
+                                let _ = upstream.shutdown(std::net::Shutdown::Write);
+                            });
+                            let _ = std::io::copy(&mut upstream_r, &mut client_w);
+                            let _ = client_w.shutdown(std::net::Shutdown::Write);
+                            let _ = t_up.join();
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                stop,
+                handle: Some(handle),
+            },
+            local_proxy_url,
+        ))
+    }
 }
 
 pub(crate) fn is_public_initial_host_allowed(url: &Url) -> bool {
@@ -547,5 +1169,269 @@ mod tests {
             resolve_and_validate_public_host(&literal_fake, std::time::Duration::from_secs(1))
                 .is_err()
         );
+    }
+
+    fn poll_ready_once<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn noop(_: *const ()) {}
+        fn clone(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Box::pin(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("expected immediately-ready DNS future"),
+        }
+    }
+
+    #[test]
+    fn resolve_and_validate_returns_pinned_addrs_and_blocks_private_and_rebinding() {
+        use reqwest::dns::Resolve as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let public_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let private_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let fake_tun_addr: SocketAddr = "198.18.1.46:443".parse().unwrap();
+
+        let cumulus_host = "cumulus.asf.earthdatacloud.nasa.gov";
+        let url = Url::parse(&format!("https://{cumulus_host}/granule.tif")).unwrap();
+
+        // TUN fake-IP is returned and preserved for allowlisted standard-HTTPS hosts.
+        let tun_addrs =
+            resolve_and_validate_public_host_with(&url, Duration::from_secs(1), |_, _, _| {
+                Ok(vec![fake_tun_addr])
+            })
+            .expect("allowlisted https host should allow TUN fake-IP");
+        assert_eq!(tun_addrs, vec![fake_tun_addr]);
+
+        // Unallowlisted host resolving to TUN fake-IP fails closed.
+        let untrusted_host = "untrusted.example.invalid";
+        let untrusted = Url::parse(&format!("https://{untrusted_host}/payload.tif")).unwrap();
+        assert!(resolve_and_validate_public_host_with(
+            &untrusted,
+            Duration::from_secs(1),
+            |_, _, _| Ok(vec![fake_tun_addr])
+        )
+        .is_err());
+
+        // DNS rebinding simulation: call #1 returns public IP, call #2 returns 127.0.0.1.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let resolver = SsrfPinnedDnsResolver::with_resolver(Arc::new(move |_host, _port, _t| {
+            let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(vec![public_addr])
+            } else {
+                Ok(vec![private_addr])
+            }
+        }));
+
+        let validated = resolver
+            .resolve_and_validate_url(&url, Duration::from_secs(1))
+            .expect("first lookup should succeed and pin public IP");
+        assert_eq!(validated, vec![public_addr]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // reqwest connect-time Resolve MUST use the pinned IP without a second DNS lookup.
+        let name: reqwest::dns::Name = cumulus_host.parse().unwrap();
+        let resolved: Vec<SocketAddr> = poll_ready_once(resolver.resolve(name))
+            .expect("pinned host must resolve from pin cache")
+            .collect();
+        assert_eq!(resolved, vec![public_addr]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "pinned connect must not perform a second unvalidated DNS lookup"
+        );
+
+        // If a subsequent validation observes DNS rebinding to 127.0.0.1, it fails closed and unpins.
+        assert!(
+            resolver
+                .resolve_and_validate_url(&url, Duration::from_secs(1))
+                .is_err(),
+            "rebinding to loopback must fail closed"
+        );
+        let name_after: reqwest::dns::Name = cumulus_host.parse().unwrap();
+        assert!(
+            poll_ready_once(resolver.resolve(name_after)).is_err(),
+            "unpinned host resolving to loopback must fail closed at connect time"
+        );
+    }
+
+    #[test]
+    fn http_transfer_manual_proxy_pins_connect_target_to_validated_ip_and_blocks_private() {
+        use crate::{HttpTransfer, TransferOptions, TransferRequest};
+        use insar_core::ManualProxy;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Spawn a mock upstream HTTP proxy that records the CONNECT request line and replies 502.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let proxy_port = listener.local_addr().unwrap().port();
+        let seen_connect = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_connect_bg = Arc::clone(&seen_connect);
+        let stop_proxy = Arc::new(AtomicBool::new(false));
+        let stop_proxy_bg = Arc::clone(&stop_proxy);
+        listener.set_nonblocking(true).unwrap();
+        let proxy_thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_proxy_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            if let Some(first_line) = req.lines().next() {
+                                seen_connect_bg.lock().unwrap().push(first_line.to_owned());
+                            }
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cumulus_host = "cumulus.asf.earthdatacloud.nasa.gov";
+        let pinned_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let dns_calls_cl = Arc::clone(&dns_calls);
+        let resolver = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_host, _port, _t| {
+                let n = dns_calls_cl.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(vec![pinned_ip])
+                } else {
+                    Ok(vec!["127.0.0.1:443".parse().unwrap()])
+                }
+            },
+        )));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("pinned.tif");
+        let transfer = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 1,
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Manual(ManualProxy::new("127.0.0.1", proxy_port).unwrap()),
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(resolver);
+
+        let url_str = format!("https://{cumulus_host}/granule.tif");
+        let request = TransferRequest::new("t-pin", "i-pin", &url_str, dest, None).unwrap();
+        let _ = transfer.download(&request, &|| false, &|| false, &mut |_| {});
+
+        let recorded = seen_connect.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "mock upstream proxy should receive exactly one CONNECT tunnel attempt"
+        );
+        assert_eq!(
+            recorded[0], "CONNECT 93.184.216.34:443 HTTP/1.1",
+            "upstream proxy must receive pinned literal IP, never unpinned hostname"
+        );
+        assert_eq!(
+            dns_calls.load(Ordering::SeqCst),
+            1,
+            "single attempt must not re-resolve DNS a second time"
+        );
+
+        // 2. Private IP DNS resolution under ManualProxy must fail closed before contacting proxy.
+        let private_resolver = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_host, _port, _t| Ok(vec!["10.0.0.5:443".parse().unwrap()]),
+        )));
+        let transfer_priv = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 1,
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Manual(ManualProxy::new("127.0.0.1", proxy_port).unwrap()),
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(private_resolver);
+        let dest_priv = tmp.path().join("priv.tif");
+        let priv_url_str = format!("https://{cumulus_host}/priv.tif");
+        let request_priv =
+            TransferRequest::new("t-priv", "i-priv", &priv_url_str, dest_priv, None).unwrap();
+        let res_priv = transfer_priv.download(&request_priv, &|| false, &|| false, &mut |_| {});
+        assert_eq!(res_priv.outcome, insar_core::DownloadOutcome::Failed);
+        assert_eq!(
+            seen_connect.lock().unwrap().len(),
+            1,
+            "private IP must be rejected before connecting to upstream proxy"
+        );
+
+        stop_proxy.store(true, Ordering::Release);
+        let _ = proxy_thread.join();
+    }
+
+    #[test]
+    fn manual_proxy_rejects_private_ip_before_connect_and_guard_validates_proxy_settings() {
+        use crate::{HttpTransfer, TransferOptions, TransferRequest};
+        use insar_core::ManualProxy;
+
+        let cumulus_host = "cumulus.asf.earthdatacloud.nasa.gov";
+        let pinned_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        // Private IP DNS resolution under ManualProxy fails closed before spawning bridge or connecting.
+        let private_resolver = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_host, _port, _t| Ok(vec!["10.0.0.5:443".parse().unwrap()]),
+        )));
+        let tmp = tempfile::tempdir().unwrap();
+        let transfer_priv = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 1,
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Manual(ManualProxy::new("127.0.0.1", 9).unwrap()),
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(private_resolver);
+        let dest_priv = tmp.path().join("priv.tif");
+        let priv_url_str = format!("https://{cumulus_host}/priv.tif");
+        let request_priv =
+            TransferRequest::new("t-priv", "i-priv", &priv_url_str, dest_priv, None).unwrap();
+        let res_priv = transfer_priv.download(&request_priv, &|| false, &|| false, &mut |_| {});
+        assert_eq!(res_priv.outcome, insar_core::DownloadOutcome::Failed);
+
+        // Guard rejects unpinnable proxy schemes, empty pinned addrs, and private non-loopback proxies.
+        let socks_proxy = format!("{}://127.0.0.1:1080", "socks5");
+        let http_local_proxy = format!("{}://127.0.0.1:8080", "http");
+        let http_priv_proxy = format!("{}://10.0.0.1:8080", "http");
+        assert!(IpPinnedConnectProxyGuard::spawn(
+            &socks_proxy,
+            cumulus_host,
+            443,
+            &[pinned_ip],
+            10,
+        )
+        .is_err());
+        assert!(
+            IpPinnedConnectProxyGuard::spawn(&http_local_proxy, cumulus_host, 443, &[], 10,)
+                .is_err()
+        );
+        assert!(IpPinnedConnectProxyGuard::spawn(
+            &http_priv_proxy,
+            cumulus_host,
+            443,
+            &[pinned_ip],
+            10,
+        )
+        .is_err());
     }
 }

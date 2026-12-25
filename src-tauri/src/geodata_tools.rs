@@ -12447,56 +12447,6 @@ fn remove_external_part_and_meta(part_path: &Path, meta_path: Option<&Path>) {
     remove_external_part_meta(meta_path);
 }
 
-#[cfg(test)]
-fn open_external_part_file_nofollow(
-    #[cfg_attr(not(unix), allow(unused_variables))] parent: &Path,
-    part_path: &Path,
-    resume: bool,
-    context_tag: &str,
-) -> Result<fs::File, String> {
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::io::{AsRawFd, FromRawFd};
-        let Some(part_name) = part_path.file_name() else {
-            return Err(format!("{context_tag}: 无效暂存文件名"));
-        };
-        let name_c = CString::new(part_name.as_bytes())
-            .map_err(|_| format!("{context_tag}: 暂存文件名含非法空字符"))?;
-        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, context_tag)?;
-        let flags = if resume {
-            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC
-        } else {
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC
-        };
-        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name_c.as_ptr(), flags, 0o644) };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("{context_tag}: 打开断点暂存文件失败 ({err})"));
-        }
-        let file = unsafe { fs::File::from_raw_fd(fd) };
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{context_tag}: 读取断点暂存文件属性失败 ({e})"))?;
-        if !meta.is_file() {
-            return Err(format!("{context_tag}: 断点暂存路径不是普通文件"));
-        }
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        preflight_safe_output_file(part_path, context_tag)?;
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).write(true);
-        if !resume {
-            opts.create(true).truncate(true);
-        }
-        opts.open(part_path)
-            .map_err(|e| format!("{context_tag}: 打开断点暂存文件失败 ({e})"))
-    }
-}
-
 /// Resumable SSRF-guarded HTTPS download to a validated destination file.
 /// Preserves a deterministic `.eostage.part` sibling file (plus validator
 /// sidecar) on Pause and resumes via HTTP `Range` + `If-Range` on Resume/Retry;
@@ -52588,40 +52538,6 @@ mod raster_probe_source_tests {
             ActiveExternalWorkerGuard::try_acquire_in(&registry, task_id).is_some(),
             "after release, a subsequent submit/resume must acquire immediately"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_external_part_file_nofollow_rejects_symlink_and_preserves_target() {
-        let root = std::env::temp_dir().join(format!(
-            "eostage-ext-part-nofollow-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp dir");
-        let target = root.join("innocent.txt");
-        fs::write(&target, b"keep-me").expect("write target");
-        let part_link = root.join(".scene.tiff.eostage.part");
-        std::os::unix::fs::symlink(&target, &part_link).expect("create symlink");
-
-        let err_fresh = open_external_part_file_nofollow(&root, &part_link, false, "TEST_NOFOLLOW")
-            .expect_err("fresh open must reject symlink");
-        assert!(!err_fresh.is_empty());
-        assert_eq!(
-            fs::read(&target).expect("target intact"),
-            b"keep-me",
-            "symlink target must never be truncated"
-        );
-
-        let err_resume = open_external_part_file_nofollow(&root, &part_link, true, "TEST_NOFOLLOW")
-            .expect_err("resume open must reject symlink");
-        assert!(!err_resume.is_empty());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

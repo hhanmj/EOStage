@@ -1246,6 +1246,7 @@ impl Default for TransferEngineRuntimeConfig {
 
 pub struct HttpTransfer {
     clients: std::sync::RwLock<HttpClientBundle>,
+    dns_resolver: Arc<crate::redirect_policy::SsrfPinnedDnsResolver>,
     proxy_policy: std::sync::RwLock<ProxyPolicy>,
     proxy_fingerprint: std::sync::RwLock<insar_provider::network_proxy::ProxyFingerprint>,
     cookie_jar: Arc<Jar>,
@@ -1466,12 +1467,14 @@ fn build_primary_client(
     options: TransferOptions,
     proxy_policy: ProxyPolicy,
     cookie_jar: Arc<Jar>,
+    dns_resolver: Arc<crate::redirect_policy::SsrfPinnedDnsResolver>,
     no_byte_stall_timeout: Duration,
 ) -> Result<Client, reqwest::Error> {
     let read_timeout = effective_client_read_timeout(options.timeout, no_byte_stall_timeout);
     insar_provider::network_proxy::blocking_builder_with_proxy(
         pooled_client_builder()
             .cookie_provider(cookie_jar)
+            .dns_resolver(dns_resolver)
             .timeout(read_timeout)
             .connect_timeout(options.timeout.min(Duration::from_secs(30))),
         proxy_policy,
@@ -2048,11 +2051,13 @@ impl HttpTransfer {
             return Err(TransferRequestError::InvalidOptions);
         }
         let cookie_jar = Arc::new(Jar::default());
+        let dns_resolver = Arc::new(crate::redirect_policy::SsrfPinnedDnsResolver::new());
         let engine_config = TransferEngineRuntimeConfig::default();
         let client = build_primary_client(
             options,
             proxy_policy,
             cookie_jar.clone(),
+            Arc::clone(&dns_resolver),
             engine_config.no_byte_stall_timeout,
         )
         .map_err(|_| TransferRequestError::ClientBuild)?;
@@ -2062,6 +2067,7 @@ impl HttpTransfer {
                 range_client: OnceLock::new(),
                 uncredentialed_client: OnceLock::new(),
             }),
+            dns_resolver,
             proxy_policy: std::sync::RwLock::new(proxy_policy),
             proxy_fingerprint: std::sync::RwLock::new(
                 insar_provider::network_proxy::ProxyFingerprint::for_policy(proxy_policy),
@@ -2109,6 +2115,7 @@ impl HttpTransfer {
                     // chain that issues an `asf-urs` session cookie; the Range client
                     // must share the same cookie jar so the redirect chain converges.
                     .cookie_provider(self.cookie_jar.clone())
+                    .dns_resolver(Arc::clone(&self.dns_resolver))
                     // reqwest blocking timeouts apply independently to connect, send,
                     // and each body read. Continuous progress therefore resets this
                     // idle-I/O bound; it is not a total deadline for the Range body.
@@ -2139,6 +2146,7 @@ impl HttpTransfer {
             self.engine_config.no_byte_stall_timeout,
         );
         let builder = pooled_client_builder()
+            .dns_resolver(Arc::clone(&self.dns_resolver))
             .timeout(read_timeout)
             .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
         // Never fail open to the credentialed `clients.client` (which carries
@@ -2167,6 +2175,40 @@ impl HttpTransfer {
         })
     }
 
+    fn build_pinned_proxy_hop_client(
+        &self,
+        local_bridge_url: &str,
+        with_cookies: bool,
+    ) -> Result<Client, AttemptError> {
+        let read_timeout = effective_client_read_timeout(
+            self.options.timeout,
+            self.engine_config.no_byte_stall_timeout,
+        );
+        let proxy = reqwest::Proxy::all(local_bridge_url).map_err(|_| AttemptError::fatal())?;
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .proxy(proxy)
+            .pool_max_idle_per_host(0)
+            .tcp_nodelay(true)
+            .timeout(read_timeout)
+            .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
+        if with_cookies {
+            builder = builder.cookie_provider(Arc::clone(&self.cookie_jar));
+        }
+        builder.build().map_err(AttemptError::transport)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dns_resolver_for_test(
+        mut self,
+        resolver: Arc<crate::redirect_policy::SsrfPinnedDnsResolver>,
+    ) -> Self {
+        self.dns_resolver = resolver;
+        self.rebuild_after_transport_error();
+        self
+    }
+
     /// Rebuild all connection pools when the effective route changes. Existing
     /// responses retain their old sockets; the next request uses the new route.
     pub fn set_proxy_policy(&self, proxy_policy: ProxyPolicy) -> bool {
@@ -2184,6 +2226,7 @@ impl HttpTransfer {
             self.options,
             proxy_policy,
             Arc::clone(&self.cookie_jar),
+            Arc::clone(&self.dns_resolver),
             self.engine_config.no_byte_stall_timeout,
         ) else {
             return false;
@@ -2215,6 +2258,7 @@ impl HttpTransfer {
             self.options,
             self.proxy_policy(),
             Arc::clone(&self.cookie_jar),
+            Arc::clone(&self.dns_resolver),
             self.engine_config.no_byte_stall_timeout,
         ) {
             let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
@@ -3918,20 +3962,53 @@ impl HttpTransfer {
                     builder = builder.header(IF_RANGE, if_range);
                 }
             }
-            if matches!(self.proxy_policy(), ProxyPolicy::Direct)
-                && !crate::redirect_policy::is_loopback_url(initial_url)
-                && crate::redirect_policy::resolve_and_validate_public_host(
-                    &current_url,
-                    Duration::from_secs(5),
-                )
-                .is_err()
-            {
-                return Err(AttemptError::redirect_rejected(
-                    initial_url,
-                    Some(&current_url),
-                ));
+            let mut pinned_proxy_dispatch: Option<(
+                crate::redirect_policy::IpPinnedConnectProxyGuard,
+                Client,
+            )> = None;
+            if !crate::redirect_policy::is_loopback_url(initial_url) {
+                let pinned_addrs = self
+                    .dns_resolver
+                    .resolve_and_validate_url(&current_url, Duration::from_secs(5))
+                    .map_err(|_| {
+                        AttemptError::redirect_rejected(initial_url, Some(&current_url))
+                    })?;
+                if current_url.scheme() == "https" {
+                    if let Some(upstream_proxy_url) =
+                        crate::redirect_policy::resolve_effective_http_proxy_for_url(
+                            self.proxy_policy(),
+                            &current_url,
+                        )
+                    {
+                        let expected_host = current_url.host_str().unwrap_or("");
+                        let expected_port = current_url.port_or_known_default().unwrap_or(443);
+                        let (guard, local_bridge_url) =
+                            crate::redirect_policy::IpPinnedConnectProxyGuard::spawn(
+                                &upstream_proxy_url,
+                                expected_host,
+                                expected_port,
+                                &pinned_addrs,
+                                self.options.timeout.as_secs().clamp(5, 1800),
+                            )
+                            .map_err(|_| {
+                                AttemptError::redirect_rejected(initial_url, Some(&current_url))
+                            })?;
+                        let with_cookies = !strip_on_hop
+                            && (current_url == *initial_url
+                                || can_carry_credentials(initial_url, &current_url));
+                        let pinned_client =
+                            self.build_pinned_proxy_hop_client(&local_bridge_url, with_cookies)?;
+                        pinned_proxy_dispatch = Some((guard, pinned_client));
+                    }
+                }
             }
-            let response = builder.send().map_err(|error| {
+            let send_result = if let Some((_guard, pinned_client)) = pinned_proxy_dispatch {
+                let request = builder.build().map_err(AttemptError::transport)?;
+                pinned_client.execute(request)
+            } else {
+                builder.send()
+            };
+            let response = send_result.map_err(|error| {
                 self.record_host_transport_error(
                     &current_url,
                     error.is_connect() || error.is_timeout(),
