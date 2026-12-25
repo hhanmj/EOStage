@@ -1,6 +1,7 @@
 //! Deterministic Agent boundary; the model cannot call application commands directly.
 
 pub mod aoi;
+pub mod artifact_spill;
 pub mod catalog;
 pub mod citation;
 pub mod compaction;
