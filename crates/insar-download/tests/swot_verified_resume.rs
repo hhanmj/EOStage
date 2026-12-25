@@ -1004,7 +1004,7 @@ fn a_strict_transfer_without_checksum_or_content_length_fails_closed() {
 }
 
 #[test]
-fn strict_transfers_never_enter_segmented_mode() {
+fn strict_transfer_falls_back_to_single_stream_when_remote_returns_200_only() {
     let full = pattern_bytes(400, 71);
     let checksum = checksum_of(&full);
     let temp = TempDirectory::new();
@@ -1042,8 +1042,7 @@ fn strict_transfers_never_enter_segmented_mode() {
     assert_eq!(
         requests.len(),
         1,
-        "a strict transfer must be a single verified stream, not segmented: {requests:?}"
+        "a 200-only server must consume the probe response directly with zero wasted requests: {requests:?}"
     );
-    assert!(!header_present(&requests[0], "range"));
     assert_eq!(fs::read(&destination).unwrap(), full);
 }
