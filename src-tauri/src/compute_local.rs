@@ -2,16 +2,25 @@
 //! controlled `geo_compute` execution pipeline.
 //!
 //! Security layers enforced here:
+//! - OS-level confinement before Python exec: macOS Seatbelt
+//!   (`/usr/bin/sandbox-exec`) denying network, fork, arbitrary exec, writes
+//!   outside canonical scratch, and reads outside explicit allowlisted roots;
+//!   Linux `bwrap --unshare-net` when available; Windows process-tree kill +
+//!   `CREATE_NO_WINDOW`.
 //! - Dual-zone workspace path policy (Zone R read-only, Zone W scripts/scratch
 //!   in-place atomic overwrite, Zone F permanently forbidden).
 //! - Clean subprocess environment (`env_clear()` + strict allowlist +
 //!   `PROJ_NETWORK=OFF` + `NO_PROXY=*` + blocked credential prefixes).
-//! - Isolated Python bootstrap (`python -I -s -c`) with `sys.addaudithook`
-//!   network denial under `NetworkPolicy::Deny`.
+//! - Isolated Python bootstrap (`python -I -s -c`) with hardened
+//!   `sys.addaudithook` defense-in-depth denying network access, subprocess
+//!   spawning, `ctypes`/`cffi` loading and native calls, write `mmap` on real
+//!   file descriptors, link creation, `dir_fd` escapes, writes outside scratch,
+//!   and reads outside authorized workspace mounts and interpreter runtimes.
 //! - Bounded scratch budget (`SubprocessScratchBudget`), timeout polling,
 //!   cooperative cancellation, and OS process-group termination with 10s grace.
 //! - Log dehydration, secret redaction, truncation receipt parity, archive
-//!   zip-bomb checks, numeric health checks (`0.0 != NoData`), and host-owned
+//!   zip-bomb checks, JSON-safe numeric health checks (`0.0 != NoData`,
+//!   `NaN`/`Infinity` preserved), full artifact retention, and host-owned
 //!   append-only `.eostage/lineage.jsonl` hash chaining.
 
 use std::collections::{BTreeMap, HashMap};
@@ -54,9 +63,11 @@ const RASTER_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Static isolated Python bootstrapper executed via `python -I -s -c`.
-/// Installs an audit hook that denies outbound network access, subprocess
-/// spawning, link creation, `dir_fd` escapes, and filesystem mutations outside
-/// canonical `EOSTAGE_WORKSPACE_SCRATCH`.
+/// Installs a defense-in-depth audit hook alongside OS-level confinement that
+/// denies outbound network access, subprocess spawning, `ctypes`/`cffi`
+/// native escapes, write `mmap` on file descriptors, link creation, `dir_fd`
+/// escapes, filesystem mutations outside canonical `EOSTAGE_WORKSPACE_SCRATCH`,
+/// and filesystem reads outside explicit authorized roots and runtime dirs.
 const PYTHON_ISOLATED_BOOTSTRAP: &str = r#"import json, os, runpy, sys
 
 script_path = sys.argv[1]
@@ -65,6 +76,152 @@ script_args = json.loads(sys.argv[3])
 _scratch_root = os.path.realpath(os.environ.get("EOSTAGE_WORKSPACE_SCRATCH") or os.getcwd())
 _scratch_norm = os.path.normcase(_scratch_root)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+def _norm_abs(raw_path):
+    p = os.fsdecode(raw_path)
+    if not p:
+        return ""
+    if not os.path.isabs(p):
+        p = os.path.join(os.getcwd(), p)
+    return os.path.normcase(os.path.realpath(p))
+
+def _under_root(resolved, root_norm):
+    return resolved == root_norm or resolved.startswith(root_norm + os.sep)
+
+def _collect_read_allowlist():
+    roots = set()
+    literals = set()
+    # Exact root directory literal lets libc/Python inspect "/" without opening arbitrary paths.
+    if os.name != "nt":
+        literals.add(os.path.normcase(os.path.realpath("/")))
+        for dev_lit in ("/dev/null", "/dev/urandom", "/dev/random", "/etc/localtime", "/private/etc/localtime"):
+            if os.path.exists(dev_lit):
+                literals.add(os.path.normcase(os.path.realpath(dev_lit)))
+        for sys_root in (
+            "/System/Library",
+            "/System/Cryptexes",
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/share",
+            "/lib",
+            "/lib64",
+            "/Library/Frameworks",
+            "/opt/homebrew",
+            "/usr/local/lib",
+            "/usr/local/share",
+            "/usr/local/opt",
+            "/usr/local/Cellar",
+            "/private/var/db/dyld",
+            "/private/var/db/timezone",
+            "/var/db/dyld",
+            "/var/db/timezone",
+        ):
+            if os.path.exists(sys_root):
+                roots.add(os.path.normcase(os.path.realpath(sys_root)))
+    else:
+        for env_key in ("SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+            val = os.environ.get(env_key)
+            if val and os.path.exists(val):
+                roots.add(os.path.normcase(os.path.realpath(val)))
+
+    # Always allow scratch and the target script literal itself.
+    roots.add(_scratch_norm)
+    literals.add(_norm_abs(script_path))
+
+    # Python interpreter runtime prefixes and stdlib/site-packages paths.
+    for prefix in (
+        getattr(sys, "prefix", None),
+        getattr(sys, "base_prefix", None),
+        getattr(sys, "exec_prefix", None),
+        getattr(sys, "base_exec_prefix", None),
+    ):
+        if prefix and os.path.exists(prefix):
+            roots.add(os.path.normcase(os.path.realpath(prefix)))
+    for sp in getattr(sys, "path", ()):
+        if sp and os.path.exists(sp):
+            resolved = os.path.normcase(os.path.realpath(sp))
+            if resolved != os.path.normcase(os.path.realpath("/")):
+                roots.add(resolved)
+    if getattr(sys, "executable", None):
+        exe_real = os.path.normcase(os.path.realpath(sys.executable))
+        literals.add(exe_real)
+        exe_dir = os.path.dirname(exe_real)
+        if exe_dir:
+            roots.add(exe_dir)
+
+    # Host-supplied authorized read-only mounts and workspace inputs.
+    extra_raw = os.environ.get("EOSTAGE_ALLOWED_READ_ROOTS_JSON") or "[]"
+    try:
+        extra_list = json.loads(extra_raw)
+    except Exception:
+        extra_list = []
+    for item in extra_list:
+        if isinstance(item, str) and item:
+            resolved = os.path.normcase(os.path.realpath(item))
+            if os.path.isdir(resolved):
+                roots.add(resolved)
+            else:
+                literals.add(resolved)
+
+    # Also allow explicitly mounted aliases from EOSTAGE_MOUNTS_JSON.
+    mounts_raw = os.environ.get("EOSTAGE_MOUNTS_JSON") or "{}"
+    try:
+        mounts_obj = json.loads(mounts_raw)
+    except Exception:
+        mounts_obj = {}
+    if isinstance(mounts_obj, dict):
+        for mpath in mounts_obj.values():
+            if isinstance(mpath, str) and mpath:
+                resolved = os.path.normcase(os.path.realpath(mpath))
+                if os.path.isdir(resolved):
+                    roots.add(resolved)
+                else:
+                    literals.add(resolved)
+
+    return tuple(sorted(roots)), frozenset(literals)
+
+def _collect_forbidden_paths():
+    raw = os.environ.get("EOSTAGE_FORBIDDEN_PATHS_JSON") or "[]"
+    try:
+        items = json.loads(raw)
+    except Exception:
+        items = []
+    out = []
+    for item in items:
+        if isinstance(item, str) and item:
+            out.append(os.path.normcase(os.path.realpath(item)))
+    return tuple(out)
+
+_ALLOWED_READ_ROOTS, _ALLOWED_READ_LITERALS = _collect_read_allowlist()
+_FORBIDDEN_PATHS = _collect_forbidden_paths()
+
+def _is_forbidden(raw_path):
+    if raw_path is None or isinstance(raw_path, int):
+        return False
+    try:
+        resolved = _norm_abs(raw_path)
+    except Exception:
+        return True
+    if not resolved:
+        return False
+    return any(_under_root(resolved, fp) for fp in _FORBIDDEN_PATHS)
+
+def _is_read_allowed(raw_path):
+    if raw_path is None:
+        return True
+    if isinstance(raw_path, int):
+        return True
+    try:
+        resolved = _norm_abs(raw_path)
+    except Exception:
+        return False
+    if not resolved:
+        return False
+    if any(_under_root(resolved, fp) for fp in _FORBIDDEN_PATHS):
+        return False
+    if resolved in _ALLOWED_READ_LITERALS:
+        return True
+    return any(_under_root(resolved, root) for root in _ALLOWED_READ_ROOTS)
 
 def _is_loopback(addr):
     try:
@@ -80,15 +237,14 @@ def _in_scratch(raw_path):
     if isinstance(raw_path, int):
         return False
     try:
-        p = os.fsdecode(raw_path)
+        resolved = _norm_abs(raw_path)
     except Exception:
         return False
-    if not p:
+    if not resolved:
         return False
-    if not os.path.isabs(p):
-        p = os.path.join(os.getcwd(), p)
-    resolved = os.path.normcase(os.path.realpath(p))
-    return resolved == _scratch_norm or resolved.startswith(_scratch_norm + os.sep)
+    if any(_under_root(resolved, fp) for fp in _FORBIDDEN_PATHS):
+        return False
+    return _under_root(resolved, _scratch_norm)
 
 def _is_write_mode(mode, flags):
     if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
@@ -105,6 +261,8 @@ def _is_write_mode(mode, flags):
             return True
     return False
 
+_BLOCKED_IMPORTS = frozenset(("ctypes", "_ctypes", "cffi", "_cffi_backend"))
+_BLOCKED_WIN_IMPORTS = frozenset(("msvcrt", "winreg"))
 _BLOCKED_SPAWN_EVENTS = (
     "subprocess.Popen",
     "os.system",
@@ -130,7 +288,7 @@ _SINGLE_PATH_DIR_FD_INDEX = {
     "os.chmod": 2,
     "os.lchmod": 2,
     "os.chflags": 2,
-    "os.utime": 2,
+    "os.utime": 3,
     "os.chown": 3,
     "os.lchown": 3,
 }
@@ -141,6 +299,22 @@ def _has_dir_fd(val):
 def _audit_hook(event, args):
     if event in _BLOCKED_SPAWN_EVENTS or event.startswith(("_posixsubprocess.", "_winapi.CreateProcess")):
         raise PermissionError("EOSTAGE_SUBPROCESS_DENIED")
+    if event == "ctypes" or event.startswith(("ctypes.", "cffi.", "winreg.", "msvcrt.")):
+        raise PermissionError("EOSTAGE_NATIVE_FFI_DENIED")
+    if event == "import" and len(args) >= 1:
+        mod_root = str(args[0]).split(".", 1)[0]
+        if mod_root in _BLOCKED_IMPORTS:
+            raise PermissionError("EOSTAGE_NATIVE_FFI_DENIED")
+        if mod_root in _BLOCKED_WIN_IMPORTS:
+            if os.name == "nt":
+                raise PermissionError("EOSTAGE_NATIVE_FFI_DENIED")
+            raise ModuleNotFoundError(mod_root)
+    if event == "mmap.__new__" and len(args) >= 4:
+        fileno = args[1]
+        access = args[3]
+        # Allow anonymous mmap (fileno == -1) and read/copy-on-write mappings.
+        if isinstance(fileno, int) and fileno >= 0 and access not in (1, 3):
+            raise PermissionError("EOSTAGE_MMAP_WRITE_DENIED")
     if event in ("os.symlink", "os.link"):
         raise PermissionError("EOSTAGE_LINK_CREATION_DENIED")
     if network_policy == "deny":
@@ -161,6 +335,8 @@ def _audit_hook(event, args):
             if _is_write_mode(mode, flags):
                 raise PermissionError("EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED")
             return
+        if _is_forbidden(path):
+            raise PermissionError("EOSTAGE_FORBIDDEN_PATH_DENIED")
         if _O_DIRECTORY and isinstance(flags, int) and (flags & _O_DIRECTORY) and not _in_scratch(path):
             raise PermissionError("EOSTAGE_DIR_FD_OUTSIDE_SCRATCH_DENIED")
         if mode is None and not _in_scratch(path):
@@ -172,8 +348,15 @@ def _audit_hook(event, args):
                 raise
             except Exception:
                 pass
-        if _is_write_mode(mode, flags) and not _in_scratch(path):
-            raise PermissionError("EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED")
+        if _is_write_mode(mode, flags):
+            if not _in_scratch(path):
+                raise PermissionError("EOSTAGE_WRITE_OUTSIDE_SCRATCH_DENIED")
+        elif not _is_read_allowed(path):
+            raise PermissionError("EOSTAGE_READ_OUTSIDE_ALLOWLIST_DENIED")
+    elif event in ("os.listdir", "os.scandir") and len(args) >= 1:
+        target = args[0]
+        if target is not None and not isinstance(target, int) and not _is_read_allowed(target):
+            raise PermissionError("EOSTAGE_READ_OUTSIDE_ALLOWLIST_DENIED")
     elif event in _SINGLE_PATH_DIR_FD_INDEX and len(args) >= 1:
         dir_fd_idx = _SINGLE_PATH_DIR_FD_INDEX[event]
         if len(args) > dir_fd_idx and _has_dir_fd(args[dir_fd_idx]):
@@ -210,8 +393,9 @@ runpy.run_path(script_path, run_name="__main__")
 
 /// Static read-only raster health inspection micro-script executed via
 /// `python -I -s -c` after a successful compute run when `auto_inspect = true`.
-/// Uses decimated reads (`<= 512x512`) so multi-GB rasters stay bounded in RAM.
-const PYTHON_RASTER_INSPECT: &str = r#"import json, sys
+/// Uses decimated reads (`<= 512x512`) and strictly valid JSON (`allow_nan=False`)
+/// so multi-GB rasters and `NaN`/`Infinity` metadata never break decoding.
+const PYTHON_RASTER_INSPECT: &str = r#"import json, math, sys
 
 path = sys.argv[1]
 try:
@@ -219,24 +403,45 @@ try:
     import rasterio
     from rasterio.enums import Resampling
 except Exception as exc:
-    print(json.dumps({"ok": False, "reason": str(exc)}))
+    print(json.dumps({"ok": False, "reason": str(exc)}, allow_nan=False))
     sys.exit(0)
+
+def _encode_scalar(v):
+    if v is None:
+        return None
+    f = float(v)
+    if math.isnan(f):
+        return "nan"
+    if math.isinf(f):
+        return "inf" if f > 0 else "-inf"
+    return f
 
 with rasterio.open(path) as ds:
     out_h = max(1, min(int(ds.height), 512))
     out_w = max(1, min(int(ds.width), 512))
     arr = ds.read(1, out_shape=(out_h, out_w), resampling=Resampling.nearest).astype("float64")
     nodata = ds.nodata
-    flat = arr.reshape(-1)
-    samples = [None if (v != v) else (float("inf") if v == float("inf") else (float("-inf") if v == float("-inf") else float(v))) for v in flat.tolist()]
-    print(json.dumps({
+    nodata_is_nan = bool(nodata is not None and math.isnan(float(nodata)))
+    flat = arr.reshape(-1).tolist()
+    inf_count = 0
+    samples = []
+    for v in flat:
+        enc = _encode_scalar(v)
+        if enc in ("inf", "-inf"):
+            inf_count += 1
+        samples.append(enc)
+    payload = {
         "ok": True,
         "crs": ds.crs.to_string() if ds.crs else None,
         "shape": [int(ds.count), int(ds.height), int(ds.width)],
         "dtype": str(ds.dtypes[0]) if ds.dtypes else None,
-        "nodata": None if nodata is None else float(nodata),
+        "nodata": None if nodata is None else _encode_scalar(nodata),
+        "nodata_is_nan": nodata_is_nan,
+        "has_infinite": inf_count > 0,
+        "infinite_count": inf_count,
         "samples": samples,
-    }))
+    }
+    print(json.dumps(payload, allow_nan=False))
 "#;
 
 #[derive(Debug, Clone)]
@@ -377,12 +582,15 @@ fn select_python_env<'a>(
     Ok(&envs[0])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_compute_sanitized_env(
     cmd: &mut Command,
     env_info: &DetectedPythonEnv,
     scratch_dir: &Path,
     outputs_dir: &Path,
     mounts_json: &str,
+    allowed_read_roots_json: &str,
+    forbidden_paths_json: &str,
     extra_env: &BTreeMap<String, String>,
 ) {
     cmd.env_clear();
@@ -430,14 +638,269 @@ fn apply_compute_sanitized_env(
     cmd.env("TEMP", scratch_dir);
     cmd.env("TMP", scratch_dir);
 
-    // Inject only the three read-only workspace protocol variables.
+    // Inject only the workspace protocol and read-policy allowlist/denylist variables.
     cmd.env("EOSTAGE_WORKSPACE_SCRATCH", scratch_dir);
     cmd.env("EOSTAGE_OUTPUTS_DIR", outputs_dir);
     cmd.env("EOSTAGE_MOUNTS_JSON", mounts_json);
+    cmd.env("EOSTAGE_ALLOWED_READ_ROOTS_JSON", allowed_read_roots_json);
+    cmd.env("EOSTAGE_FORBIDDEN_PATHS_JSON", forbidden_paths_json);
 
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+}
+
+fn canonicalize_path_lossy(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "macos")]
+fn escape_sbpl_path(path: &Path) -> Result<String, ComputeTargetError> {
+    let s = path.to_string_lossy();
+    if s.contains('\0') || s.contains('\n') || s.contains('\r') {
+        return Err(ComputeTargetError::InvalidRequest(
+            "path contains control characters rejected by sandbox profile".to_owned(),
+        ));
+    }
+    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_seatbelt_profile(
+    python_bin: &Path,
+    env_prefix: Option<&Path>,
+    script_path: &Path,
+    scratch_dir: &Path,
+    read_only_mounts: &[PathBuf],
+    forbidden_paths: &[PathBuf],
+    network_policy: NetworkPolicy,
+) -> Result<String, ComputeTargetError> {
+    let py_canon = canonicalize_path_lossy(python_bin);
+    let script_canon = canonicalize_path_lossy(script_path);
+    let scratch_canon = canonicalize_path_lossy(scratch_dir);
+
+    let mut rules = Vec::new();
+    rules.push("(version 1)".to_owned());
+    rules.push("(allow default)".to_owned());
+
+    match network_policy {
+        NetworkPolicy::Deny => rules.push("(deny network*)".to_owned()),
+        NetworkPolicy::AllowLocalhost => {
+            rules.push("(deny network*)".to_owned());
+            rules.push("(allow network* (local ip \"localhost:*\"))".to_owned());
+            rules.push("(allow network* (remote ip \"localhost:*\"))".to_owned());
+        }
+    }
+
+    // Block process spawning outside the selected Python executable itself.
+    rules.push("(deny process-fork)".to_owned());
+    rules.push("(deny process-exec)".to_owned());
+    let mut exec_literals = vec![escape_sbpl_path(python_bin)?, escape_sbpl_path(&py_canon)?];
+    // Framework Python on macOS may re-exec its bundled Python.app binary.
+    if let Some(version_dir) = py_canon.parent().and_then(Path::parent) {
+        let app_bin = version_dir.join("Resources/Python.app/Contents/MacOS/Python");
+        if app_bin.exists() {
+            exec_literals.push(escape_sbpl_path(&canonicalize_path_lossy(&app_bin))?);
+        }
+    }
+    exec_literals.sort();
+    exec_literals.dedup();
+    for lit in exec_literals {
+        rules.push(format!("(allow process-exec (literal \"{lit}\"))"));
+    }
+
+    // Restrict writes strictly to canonical scratch and /dev/null.
+    rules.push("(deny file-write*)".to_owned());
+    rules.push("(allow file-write* (literal \"/dev/null\"))".to_owned());
+    rules.push(format!(
+        "(allow file-write* (subpath \"{}\"))",
+        escape_sbpl_path(&scratch_canon)?
+    ));
+
+    // Restrict file content reads globally to runtime libs, script, scratch, and authorized mounts.
+    rules.push("(deny file-read-data)".to_owned());
+    rules.push(
+        "(allow file-read-data (literal \"/\") (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/private/etc/localtime\"))"
+            .to_owned(),
+    );
+    for sys_dir in [
+        "/System/Library",
+        "/System/Cryptexes",
+        "/usr/lib",
+        "/usr/share",
+        "/Library/Frameworks",
+        "/opt/homebrew",
+        "/usr/local/lib",
+        "/usr/local/share",
+        "/usr/local/opt",
+        "/usr/local/Cellar",
+        "/private/var/db/dyld",
+        "/private/var/db/timezone",
+    ] {
+        if Path::new(sys_dir).exists() {
+            rules.push(format!("(allow file-read-data (subpath \"{sys_dir}\"))"));
+        }
+    }
+    if let Some(prefix) = env_prefix {
+        let p = escape_sbpl_path(&canonicalize_path_lossy(prefix))?;
+        rules.push(format!("(allow file-read-data (subpath \"{p}\"))"));
+    }
+    rules.push(format!(
+        "(allow file-read-data (literal \"{}\"))",
+        escape_sbpl_path(&script_canon)?
+    ));
+    rules.push(format!(
+        "(allow file-read-data (subpath \"{}\"))",
+        escape_sbpl_path(&scratch_canon)?
+    ));
+    for mount in read_only_mounts {
+        let m = escape_sbpl_path(&canonicalize_path_lossy(mount))?;
+        if mount.is_file() {
+            rules.push(format!("(allow file-read-data (literal \"{m}\"))"));
+        } else {
+            rules.push(format!("(allow file-read-data (subpath \"{m}\"))"));
+        }
+    }
+
+    // Re-deny host-owned metadata and forbidden paths last so they win under SBPL semantics.
+    for fp in forbidden_paths {
+        let escaped = escape_sbpl_path(&canonicalize_path_lossy(fp))?;
+        rules.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
+        rules.push(format!("(deny file-write* (literal \"{escaped}\"))"));
+        rules.push(format!("(deny file-read-data (subpath \"{escaped}\"))"));
+        rules.push(format!("(deny file-read-data (literal \"{escaped}\"))"));
+    }
+
+    Ok(rules.join("\n"))
+}
+
+#[cfg(target_os = "linux")]
+fn find_bwrap_bin() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("bwrap");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sandboxed_python_command(
+    env_info: &DetectedPythonEnv,
+    bootstrap_script: &str,
+    script_path: &Path,
+    scratch_dir: &Path,
+    read_only_mounts: &[PathBuf],
+    forbidden_paths: &[PathBuf],
+    network_policy: NetworkPolicy,
+    python_args: &[String],
+) -> Result<(Command, &'static str), ComputeTargetError> {
+    #[cfg(target_os = "macos")]
+    {
+        let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+        if sandbox_exec.is_file() {
+            let profile = build_macos_seatbelt_profile(
+                &env_info.python_bin,
+                env_info.env_prefix.as_deref(),
+                script_path,
+                scratch_dir,
+                read_only_mounts,
+                forbidden_paths,
+                network_policy,
+            )?;
+            let mut cmd = Command::new(sandbox_exec);
+            cmd.arg("-p").arg(profile).arg(&env_info.python_bin).args([
+                "-I",
+                "-s",
+                "-c",
+                bootstrap_script,
+            ]);
+            for a in python_args {
+                cmd.arg(a);
+            }
+            return Ok((cmd, "macos_seatbelt_plus_audit_hook"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = forbidden_paths;
+        if let Some(bwrap) = find_bwrap_bin() {
+            let mut cmd = Command::new(bwrap);
+            if network_policy == NetworkPolicy::Deny {
+                cmd.arg("--unshare-net");
+            }
+            cmd.args([
+                "--die-with-parent",
+                "--new-session",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--ro-bind-try",
+                "/etc/localtime",
+                "/etc/localtime",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+            ]);
+            if let Some(prefix) = &env_info.env_prefix {
+                let p = canonicalize_path_lossy(prefix);
+                cmd.arg("--ro-bind-try").arg(&p).arg(&p);
+            }
+            let scratch_canon = canonicalize_path_lossy(scratch_dir);
+            cmd.arg("--bind").arg(&scratch_canon).arg(&scratch_canon);
+            let script_canon = canonicalize_path_lossy(script_path);
+            cmd.arg("--ro-bind").arg(&script_canon).arg(&script_canon);
+            for mount in read_only_mounts {
+                let m = canonicalize_path_lossy(mount);
+                cmd.arg("--ro-bind").arg(&m).arg(&m);
+            }
+            cmd.arg("--")
+                .arg(&env_info.python_bin)
+                .args(["-I", "-s", "-c", bootstrap_script]);
+            for a in python_args {
+                cmd.arg(a);
+            }
+            return Ok((cmd, "linux_bwrap_plus_audit_hook"));
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (
+        script_path,
+        scratch_dir,
+        read_only_mounts,
+        forbidden_paths,
+        network_policy,
+    );
+
+    let mut cmd = Command::new(&env_info.python_bin);
+    cmd.args(["-I", "-s", "-c", bootstrap_script]);
+    for a in python_args {
+        cmd.arg(a);
+    }
+    #[cfg(windows)]
+    let level = "windows_process_tree_plus_audit_hook";
+    #[cfg(not(windows))]
+    let level = "python_audit_hook_hardened";
+    Ok((cmd, level))
 }
 
 fn check_scratch_budget(
@@ -622,6 +1085,85 @@ fn artifact_kind_of(path: &Path) -> &'static str {
     }
 }
 
+fn decode_json_f64(value: &Value) -> Option<f64> {
+    if let Some(n) = value.as_f64() {
+        return Some(n);
+    }
+    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "nan" => Some(f64::NAN),
+        "inf" | "+inf" | "infinity" | "+infinity" => Some(f64::INFINITY),
+        "-inf" | "-infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
+/// Parses strict JSON emitted by `PYTHON_RASTER_INSPECT`, decoding encoded
+/// `nan`/`inf`/`-inf` tokens without discarding the health check.
+fn parse_raster_inspect_json(stdout_text: &str) -> Option<GeoComputeHealthCheck> {
+    let parsed: Value = serde_json::from_str(stdout_text).ok()?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let crs = parsed.get("crs").and_then(Value::as_str).map(str::to_owned);
+    let shape: Vec<usize> = parsed
+        .get("shape")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    let dtype = parsed
+        .get("dtype")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let raw_nodata = parsed.get("nodata").and_then(decode_json_f64);
+    let nodata_is_nan = parsed
+        .get("nodata_is_nan")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || raw_nodata.is_some_and(f64::is_nan);
+    let mut saw_infinite = parsed
+        .get("has_infinite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let samples: Vec<f64> = parsed
+        .get("samples")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| match decode_json_f64(v) {
+                    Some(x) => {
+                        if x.is_infinite() {
+                            saw_infinite = true;
+                        }
+                        x
+                    }
+                    None => f64::NAN,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut health = summarize_numeric_samples(&samples, raw_nodata, crs, shape, dtype);
+    if nodata_is_nan {
+        // Keep nodata JSON-serializable while explicitly preserving NaN NoData semantics.
+        health.nodata = None;
+        if !health.warnings.iter().any(|w| w == "NODATA_IS_NAN") {
+            health.warnings.push("NODATA_IS_NAN".to_owned());
+        }
+    } else if health.nodata.is_some_and(|v| !v.is_finite()) {
+        health.nodata = None;
+        if !health.warnings.iter().any(|w| w == "NON_FINITE_NODATA") {
+            health.warnings.push("NON_FINITE_NODATA".to_owned());
+        }
+    }
+    if saw_infinite && !health.warnings.iter().any(|w| w == "INFINITE_VALUES") {
+        health.warnings.push("INFINITE_VALUES".to_owned());
+    }
+    Some(health)
+}
+
 fn run_raster_health_check(
     env_info: &DetectedPythonEnv,
     raster_path: &Path,
@@ -641,6 +1183,8 @@ fn run_raster_health_check(
         scratch_dir,
         scratch_dir,
         "{}",
+        "[]",
+        "[]",
         &empty_env,
     );
     #[cfg(unix)]
@@ -673,33 +1217,7 @@ fn run_raster_health_check(
         return None;
     }
     let (stdout_text, _) = stdout_handle.and_then(|h| h.join().ok())?;
-    let parsed: Value = serde_json::from_str(&stdout_text).ok()?;
-    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let crs = parsed.get("crs").and_then(Value::as_str).map(str::to_owned);
-    let shape: Vec<usize> = parsed
-        .get("shape")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_u64().map(|n| n as usize))
-                .collect()
-        })
-        .unwrap_or_default();
-    let dtype = parsed
-        .get("dtype")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let nodata = parsed.get("nodata").and_then(Value::as_f64);
-    let samples: Vec<f64> = parsed
-        .get("samples")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect())
-        .unwrap_or_default();
-    Some(summarize_numeric_samples(
-        &samples, nodata, crs, shape, dtype,
-    ))
+    parse_raster_inspect_json(&stdout_text)
 }
 
 /// Redacts absolute host filesystem path tokens inline while preserving
@@ -796,7 +1314,7 @@ impl LocalHostTarget {
         &self,
         req: &ComputeExecutionRequest,
         cancel_flag: &Arc<AtomicBool>,
-    ) -> Result<(ComputeExecutionResult, bool), ComputeTargetError> {
+    ) -> Result<(ComputeExecutionResult, bool, &'static str), ComputeTargetError> {
         let extra_env = filter_extra_env(&req.extra_env)
             .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
 
@@ -846,6 +1364,7 @@ impl LocalHostTarget {
 
         // Build read-only mount alias map; refuse Zone F mounts unconditionally.
         let mut mounts_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut authorized_mount_paths: Vec<PathBuf> = Vec::new();
         for binding in &req.read_only_mounts {
             let local_mount = self.resolve_uri(&binding.uri)?;
             let zone = classify_workspace_path(&local_mount, &self.workspace_policy)
@@ -856,11 +1375,36 @@ impl LocalHostTarget {
                     binding.alias
                 )));
             }
+            let canon_mount = canonicalize_path_lossy(&local_mount);
+            authorized_mount_paths.push(canon_mount.clone());
             mounts_map.insert(
                 binding.alias.clone(),
-                local_mount.to_string_lossy().into_owned(),
+                canon_mount.to_string_lossy().into_owned(),
             );
         }
+        let mut allowed_read_roots: Vec<String> = authorized_mount_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        allowed_read_roots.push(
+            canonicalize_path_lossy(&script_path)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let forbidden_paths = vec![
+            canonicalize_path_lossy(&self.workspace_policy.lineage_log),
+            canonicalize_path_lossy(&self.workspace_policy.workspace_root.join(".eostage")),
+            canonicalize_path_lossy(&working_dir.join(".runs")),
+        ];
+        let forbidden_json = serde_json::to_string(
+            &forbidden_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
+        let allowed_read_roots_json = serde_json::to_string(&allowed_read_roots)
+            .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
         let mounts_json = serde_json::to_string(&mounts_map)
             .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
         let args_json = serde_json::to_string(&req.extra_args)
@@ -883,13 +1427,22 @@ impl LocalHostTarget {
             NetworkPolicy::Deny => "deny",
             NetworkPolicy::AllowLocalhost => "allow_localhost",
         };
-
-        let mut cmd = Command::new(&chosen.python_bin);
-        cmd.args(["-I", "-s", "-c", PYTHON_ISOLATED_BOOTSTRAP])
-            .arg(&script_path)
-            .arg(net_mode)
-            .arg(&args_json)
-            .current_dir(&working_dir)
+        let py_args = vec![
+            script_path.to_string_lossy().into_owned(),
+            net_mode.to_owned(),
+            args_json,
+        ];
+        let (mut cmd, sandbox_enforcement) = build_sandboxed_python_command(
+            chosen,
+            PYTHON_ISOLATED_BOOTSTRAP,
+            &script_path,
+            &working_dir,
+            &authorized_mount_paths,
+            &forbidden_paths,
+            req.network_policy,
+            &py_args,
+        )?;
+        cmd.current_dir(&working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -899,6 +1452,8 @@ impl LocalHostTarget {
             &working_dir,
             &outputs_dir,
             &mounts_json,
+            &allowed_read_roots_json,
+            &forbidden_json,
             &extra_env,
         );
         #[cfg(unix)]
@@ -1019,6 +1574,7 @@ impl LocalHostTarget {
                 produced_artifacts,
             },
             truncated,
+            sandbox_enforcement,
         ))
     }
 }
@@ -1052,7 +1608,8 @@ impl ComputeTarget for LocalHostTarget {
         req: &ComputeExecutionRequest,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ComputeExecutionResult, ComputeTargetError> {
-        self.execute_with_details(req, cancel_flag).map(|(r, _)| r)
+        self.execute_with_details(req, cancel_flag)
+            .map(|(r, _, _)| r)
     }
 }
 
@@ -1121,7 +1678,7 @@ pub fn execute_geo_compute_request(
     };
 
     let target = LocalHostTarget::new(app_data_dir.to_path_buf(), workspace_policy.clone());
-    let (res, truncated) = target
+    let (res, truncated, sandbox_enforcement) = target
         .execute_with_details(&req, cancel_flag)
         .map_err(|e| format!("GEO_COMPUTE_EXEC_FAILED: {e}"))?;
 
@@ -1146,11 +1703,15 @@ pub fn execute_geo_compute_request(
         GeoComputeStatus::Failed
     };
 
-    // Inspect produced artifacts (zip-bomb guard + optional numeric health check).
+    // Retain EVERY produced artifact and lineage entry; cap only the expensive
+    // automatic deep health-check pass at MAX_INSPECTED_ARTIFACTS.
     let envs = discover_python_environments(app_data_dir, Some(&workspace_policy.workspace_root));
     let inspect_env = select_python_env(&envs, input.env_name.as_deref()).ok();
-    let mut artifacts = Vec::new();
-    for uri in res.produced_artifacts.iter().take(MAX_INSPECTED_ARTIFACTS) {
+    let total_artifacts_count = res.produced_artifacts.len();
+    let mut inspected_artifacts_count: usize = 0;
+    let mut inspection_capped = total_artifacts_count > MAX_INSPECTED_ARTIFACTS;
+    let mut artifacts = Vec::with_capacity(total_artifacts_count);
+    for uri in &res.produced_artifacts {
         if cancel_flag.load(Ordering::Acquire) {
             status = GeoComputeStatus::Cancelled;
             break;
@@ -1182,14 +1743,22 @@ pub fn execute_geo_compute_request(
             }
             Err(err) => return Err(format!("GEO_COMPUTE_HASH_FAILED: {err}")),
         };
-        let health_check =
-            if input.auto_inspect && status == GeoComputeStatus::Succeeded && kind == "geotiff" {
+        let health_check = if input.auto_inspect
+            && status == GeoComputeStatus::Succeeded
+            && kind == "geotiff"
+        {
+            if inspected_artifacts_count < MAX_INSPECTED_ARTIFACTS {
+                inspected_artifacts_count += 1;
                 inspect_env.and_then(|env| {
                     run_raster_health_check(env, path, &workspace_policy.scratch_dir, cancel_flag)
                 })
             } else {
+                inspection_capped = true;
                 None
-            };
+            }
+        } else {
+            None
+        };
         artifacts.push(GeoComputeArtifact {
             rel_path,
             uri: uri.to_canonical_string(),
@@ -1255,11 +1824,15 @@ pub fn execute_geo_compute_request(
         "workspace_id": input.workspace_id,
         "script_rel_path": normalized_script_rel,
         "script_sha256": script_sha256,
+        "sandbox_enforcement": sandbox_enforcement,
         "exit_code": res.exit_code,
         "truncated": truncated,
         "complete": !truncated,
         "duration_ms": res.duration_ms,
         "artifact_count": artifacts.len(),
+        "total_artifacts_count": total_artifacts_count,
+        "inspected_artifacts_count": inspected_artifacts_count,
+        "inspection_capped": inspection_capped,
     });
     enforce_truncation_receipt_parity(&mut manifest, truncated);
     let _ = write_run_manifest(&run_dir, &manifest);
@@ -1673,6 +2246,241 @@ print(json.dumps({
             .as_str()
             .unwrap()
             .contains("ZeroDivisionError: division by zero"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforces_read_allowlist_blocks_ctypes_and_records_sandbox_level() {
+        let (root, app_data, policy) = temp_workspace("read-and-ctypes");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mount_path = policy.read_only_mounts[0].clone();
+        let authorized_file = mount_path.join("authorized.txt");
+        fs::write(&authorized_file, b"AUTHORIZED_OK").unwrap();
+
+        let outside_dir = root.join("unauthorized");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let secret_file = outside_dir.join("secret.txt");
+        fs::write(&secret_file, b"TOP_SECRET_DATA").unwrap();
+        let pwn_target = outside_dir.join("pwn.txt");
+
+        let mounts = vec![MountBinding {
+            alias: "raw".to_owned(),
+            uri: DataURI::File { path: mount_path },
+            read_only: true,
+        }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = format!(
+            r#"import json, os
+mounts = json.loads(os.environ["EOSTAGE_MOUNTS_JSON"])
+ro_data = open(os.path.join(mounts["raw"], "authorized.txt"), "r", encoding="utf-8").read()
+out_path = os.path.join(os.environ["EOSTAGE_OUTPUTS_DIR"], "result.txt")
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write(ro_data)
+
+read_blocked = False
+try:
+    open({secret_file:?}, "r", encoding="utf-8").read()
+except PermissionError as exc:
+    read_blocked = "EOSTAGE_READ_OUTSIDE_ALLOWLIST_DENIED" in str(exc) or exc.errno in (1, 13)
+
+ctypes_blocked = False
+try:
+    import ctypes
+    libc = ctypes.CDLL(None)
+    fd = libc.open({pwn_target:?}.encode("utf-8"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    if fd >= 0:
+        libc.close(fd)
+except PermissionError:
+    ctypes_blocked = True
+
+print(json.dumps({{
+    "ro_data": ro_data,
+    "read_blocked": read_blocked,
+    "ctypes_blocked": ctypes_blocked,
+}}))
+"#,
+            secret_file = secret_file.to_string_lossy(),
+            pwn_target = pwn_target.to_string_lossy(),
+        );
+        let out = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &mounts,
+            &GeoComputeInput {
+                workspace_id: "ws-read-ctypes".into(),
+                script_rel_path: "scripts/probe_read_ctypes.py".into(),
+                script_content: Some(script),
+                env_name: None,
+                args: vec![],
+                input_mounts: vec!["raw".into()],
+                timeout_sec: 30,
+                auto_inspect: false,
+            },
+            Some("sess-read-ctypes"),
+            &cancel,
+        )
+        .expect("probe runs");
+        assert_eq!(
+            out.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out.logs.stderr
+        );
+        let parsed: Value = serde_json::from_str(out.logs.stdout.trim()).unwrap();
+        assert_eq!(parsed["ro_data"], json!("AUTHORIZED_OK"));
+        assert_eq!(parsed["read_blocked"], json!(true));
+        assert_eq!(parsed["ctypes_blocked"], json!(true));
+        assert!(!pwn_target.exists());
+
+        let manifest_path = policy
+            .scratch_dir
+            .join(".runs")
+            .join(&out.run_id)
+            .join("run_manifest.json");
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let enforcement = manifest["sandbox_enforcement"].as_str().unwrap_or("");
+        #[cfg(target_os = "macos")]
+        assert_eq!(enforcement, "macos_seatbelt_plus_audit_hook");
+        #[cfg(not(target_os = "macos"))]
+        assert!(!enforcement.is_empty());
+
+        // On macOS, prove OS Seatbelt alone blocks ctypes.CDLL(None) native
+        // open/write and native open/read even with zero Python audit hook.
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let native_script = policy.scripts_dir.join("native_bypass.py");
+            let native_code = format!(
+                r#"import ctypes, json, os
+libc = ctypes.CDLL(None)
+w_fd = libc.open({pwn:?}.encode("utf-8"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+r_fd = libc.open({secret:?}.encode("utf-8"), os.O_RDONLY)
+if w_fd >= 0:
+    libc.close(w_fd)
+if r_fd >= 0:
+    libc.close(r_fd)
+print(json.dumps({{"w_fd": w_fd, "r_fd": r_fd}}))
+"#,
+                pwn = pwn_target.to_string_lossy(),
+                secret = secret_file.to_string_lossy(),
+            );
+            fs::write(&native_script, native_code).unwrap();
+            let chosen = &envs[0];
+            let (mut cmd, level) = build_sandboxed_python_command(
+                chosen,
+                "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')",
+                &native_script,
+                &policy.scratch_dir,
+                &policy.read_only_mounts,
+                std::slice::from_ref(&policy.lineage_log),
+                NetworkPolicy::Deny,
+                &[native_script.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+            assert_eq!(level, "macos_seatbelt_plus_audit_hook");
+            let res = cmd.output().expect("seatbelt executes");
+            assert!(
+                res.status.success(),
+                "stderr={}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let native_json: Value = serde_json::from_slice(res.stdout.trim_ascii()).unwrap();
+            assert_eq!(native_json["w_fd"], json!(-1));
+            assert_eq!(native_json["r_fd"], json!(-1));
+            assert!(!pwn_target.exists());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_raster_inspect_json_handles_nan_nodata_and_infinite_samples() {
+        let raw = r#"{
+            "ok": true,
+            "crs": "EPSG:4326",
+            "shape": [1, 2, 3],
+            "dtype": "float32",
+            "nodata": "nan",
+            "nodata_is_nan": true,
+            "has_infinite": true,
+            "infinite_count": 1,
+            "samples": [0.0, 2.5, "nan", "inf", 5.0, "-inf"]
+        }"#;
+        let health = parse_raster_inspect_json(raw).expect("strict JSON decodes cleanly");
+        assert_eq!(health.crs.as_deref(), Some("EPSG:4326"));
+        assert_eq!(health.nodata, None);
+        assert!(health.warnings.contains(&"NODATA_IS_NAN".to_owned()));
+        assert!(health.warnings.contains(&"INFINITE_VALUES".to_owned()));
+        assert!((health.valid_fraction - 0.5).abs() < 1e-9);
+        assert!((health.nan_fraction - (1.0 / 6.0)).abs() < 1e-9);
+        assert_eq!(health.stats.as_ref().unwrap().min, Some(0.0));
+        // Round-trip through serde_json must stay strictly valid JSON.
+        let encoded = serde_json::to_string(&health).unwrap();
+        assert!(!encoded.contains("NaN"));
+        assert!(!encoded.contains("Infinity"));
+    }
+
+    #[test]
+    fn retains_all_20_artifacts_and_marks_inspection_capped() {
+        let (root, app_data, policy) = temp_workspace("twenty-artifacts");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let script = r#"import os
+out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
+for idx in range(20):
+    with open(os.path.join(out_dir, f"band_{idx:02d}.tif"), "wb") as fh:
+        fh.write(f"stub-{idx:02d}".encode("utf-8"))
+print("wrote-20")
+"#;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-20".into(),
+                script_rel_path: "scripts/make_20.py".into(),
+                script_content: Some(script.into()),
+                env_name: None,
+                args: vec![],
+                input_mounts: vec![],
+                timeout_sec: 30,
+                auto_inspect: true,
+            },
+            Some("sess-20"),
+            &cancel,
+        )
+        .expect("20 artifacts run succeeds");
+        assert_eq!(out.status, GeoComputeStatus::Succeeded);
+        assert_eq!(out.artifacts.len(), 20);
+
+        let lineage_text = fs::read_to_string(&policy.lineage_log).unwrap();
+        let last_line = lineage_text.lines().last().unwrap();
+        let lineage_json: Value = serde_json::from_str(last_line).unwrap();
+        assert_eq!(lineage_json["outputs"].as_array().unwrap().len(), 20);
+
+        let manifest_path = policy
+            .scratch_dir
+            .join(".runs")
+            .join(&out.run_id)
+            .join("run_manifest.json");
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["artifact_count"], json!(20));
+        assert_eq!(manifest["total_artifacts_count"], json!(20));
+        assert_eq!(
+            manifest["inspected_artifacts_count"],
+            json!(MAX_INSPECTED_ARTIFACTS)
+        );
+        assert_eq!(manifest["inspection_capped"], json!(true));
 
         let _ = fs::remove_dir_all(&root);
     }
