@@ -44,6 +44,11 @@ function emitSessionsChanged(sourceId: number): void {
   for (const listener of [...listeners]) listener(sourceId);
 }
 
+/** 外部操作（如全局命令面板或顶栏切换器创建工作区/会话）完成后广播刷新左侧栏与历史页。 */
+export function notifySessionsChanged(): void {
+  emitSessionsChanged(0);
+}
+
 function subscribeInternal(listener: Listener): () => void {
   listeners.add(listener);
   return () => {

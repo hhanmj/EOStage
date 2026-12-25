@@ -456,8 +456,8 @@ test("W5-2 Retro Fixes Specification (R10-R11: Task Card Product Line, Fixture M
     );
     assert.match(
       desktopTitlebarContent,
-      /grid-cols-\[minmax\(max-content,1fr\)_minmax\(0,auto\)_minmax\(max-content,1fr\)\]/,
-      "DesktopTitlebar.tsx header grid must use grid-cols-[minmax(max-content,1fr)_minmax(0,auto)_minmax(max-content,1fr)]"
+      /grid-cols-\[minmax\(0,1fr\)_auto_minmax\(0,1fr\)\]/,
+      "DesktopTitlebar.tsx header grid must use grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]"
     );
     assert.doesNotMatch(
       desktopWorkbenchContent,

@@ -108,7 +108,7 @@ test("W5-8 R7 设置/地图/历史细节", async (t) => {
     assert.ok(view.getByText("大小"));
   });
 
-  await t.test("空对话时标题栏中间标题为「对话」，右侧按钮保留「新对话」", () => {
+  await t.test("空对话时标题栏居中渲染全局命令检索栏，右侧按钮保留「新对话」", () => {
     const view = render(
       <DesktopTitlebar
         title={routeMeta("agent").label}
@@ -116,10 +116,11 @@ test("W5-8 R7 设置/地图/历史细节", async (t) => {
       />,
     );
     assert.equal(view.getAllByText("新对话").length, 1, "「新对话」只应出现在右侧按钮上");
-    assert.ok(view.getByText("对话"));
+    assert.ok(view.getByTestId("titlebar-command-search-bar"));
 
     cleanup();
     const defaultView = render(<DesktopTitlebar newChat={{ enabled: false, onClick: () => {} }} />);
     assert.equal(defaultView.getAllByText("新对话").length, 1);
+    assert.ok(defaultView.getByTestId("titlebar-command-search-bar"));
   });
 });

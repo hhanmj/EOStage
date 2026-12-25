@@ -23,6 +23,9 @@ import {
   SquarePen,
   Loader2,
   AlertCircle,
+  Search,
+  Folder,
+  FolderPlus,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n, type MessageKey } from "@/i18n";
@@ -44,6 +47,7 @@ import {
 } from "./SpringDropdownPrimitives";
 import type { ShellRoute } from "@/shell/api/shellRoutes";
 import type { ApplicationTask } from "@/shell/api/types";
+import type { AgentWorkspace } from "@/lib/generated/v3-contracts";
 import { effectiveGroupStatus, groupOrbitCompanionTasks } from "@/shell/api/orbitChildRows";
 import { isGacosSubmissionConfirmed } from "@/shell/api/taskLogic";
 import { formatBytes } from "@/shell/api/rowProjection";
@@ -94,6 +98,13 @@ export interface DesktopTitlebarProps {
   onNavigate?: (route: ShellRoute) => void;
   onStartNewChat?: () => void;
   onOpenDataCatalog?: () => void;
+  // Centered Global Search / Command Bar & Workspace Switcher
+  onOpenCommandPalette?: () => void;
+  workspaces?: AgentWorkspace[];
+  activeWorkspaceId?: string | null;
+  activeWorkspaceName?: string | null;
+  onSelectWorkspace?: (workspaceId: string) => void;
+  onCreateWorkspace?: () => void;
   // Spatial AOI & Download Telemetry in Titlebar
   aoiSummary?: string | null;
   onOpenAoiModal?: () => void;
@@ -188,8 +199,8 @@ function taskStatusMeta(
 }
 
 export function DesktopTitlebar({
-  title,
-  titleIcon,
+  title: _legacyTitle,
+  titleIcon: _legacyTitleIcon,
   unreadCount = 0,
   notifications = [],
   unreadIds = [],
@@ -210,6 +221,12 @@ export function DesktopTitlebar({
   onNavigate,
   onStartNewChat,
   onOpenDataCatalog,
+  onOpenCommandPalette,
+  workspaces,
+  activeWorkspaceId = null,
+  activeWorkspaceName = null,
+  onSelectWorkspace,
+  onCreateWorkspace,
   aoiSummary,
   onOpenAoiModal,
   onClearAoi,
@@ -470,6 +487,25 @@ export function DesktopTitlebar({
   );
 
   const isMac = isMacPlatform();
+  const cmdKShortcut = modShortcut("K");
+  const triggerCommandPalette = () => {
+    if (onOpenCommandPalette) {
+      onOpenCommandPalette();
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new window.KeyboardEvent("keydown", {
+          key: "k",
+          metaKey: isMac,
+          ctrlKey: !isMac,
+          bubbles: true,
+        })
+      );
+    }
+  };
+  const trimmedWorkspaceName = activeWorkspaceName?.trim() || "";
+  const hasWorkspaceList = Boolean((workspaces && workspaces.length > 0) || onCreateWorkspace);
 
   return (
     <header
@@ -484,7 +520,7 @@ export function DesktopTitlebar({
         toggleTitlebarMaximizeDeduplicated();
       }}
       className={cn(
-        "sp-quiet-titlebar relative grid grid-cols-[minmax(max-content,1fr)_minmax(0,auto)_minmax(max-content,1fr)] h-[36px] w-full shrink-0 items-center justify-between bg-transparent pl-2.5 text-[#18181b] select-none cursor-default dark:bg-transparent dark:text-[#f4f4f5]",
+        "sp-quiet-titlebar relative grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] h-[36px] w-full shrink-0 items-center justify-between bg-transparent pl-2.5 text-[#18181b] select-none cursor-default dark:bg-transparent dark:text-[#f4f4f5]",
         isMac ? "pr-2" : "pr-1",
         workspaceMenuOpen ||
         downloadPopoverOpen ||
@@ -720,18 +756,47 @@ export function DesktopTitlebar({
         </div>
       </div>
 
-      {/* Center: Clean Draggable Region */}
-      <div data-tauri-drag-region className="flex flex-1 items-center justify-center gap-1.5 h-full min-w-0 px-2">
-        {titleIcon && <span data-tauri-drag-region className="shrink-0 flex items-center">{titleIcon}</span>}
-        <span data-tauri-drag-region className="truncate text-xs font-medium text-[#52525b] dark:text-[#a1a1aa]">
-          {title ?? t("shell.titlebar.defaultTitle")}
-        </span>
+      {/* Center: Restrained ⌘K Global Search & Command Bar (collapses to icon <960px, drag regions preserved on both sides) */}
+      <div
+        data-tauri-drag-region
+        className="flex items-center justify-center gap-2 h-full min-w-0 px-2"
+      >
+        <div data-tauri-drag-region className="hidden min-[960px]:block flex-1 min-w-2 h-full" />
+        <button
+          type="button"
+          data-no-drag="true"
+          data-testid="titlebar-command-search-bar"
+          onClick={triggerCommandPalette}
+          aria-label={t("shell.titlebar.commandSearchAria")}
+          title={t("shell.titlebar.commandSearchTooltip", { shortcut: cmdKShortcut })}
+          className="hidden min-[960px]:flex h-[24px] w-[clamp(220px,26vw,420px)] shrink-0 items-center gap-2 rounded-[7px] border border-black/[0.08] bg-white/80 px-2.5 text-left text-[12px] text-[#71717a] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:border-black/[0.15] hover:bg-white hover:text-[#3f3f46] cursor-pointer dark:border-white/[0.1] dark:bg-[#1e1f24]/85 dark:text-[#a1a1aa] dark:hover:border-white/[0.18] dark:hover:bg-[#27272a] dark:hover:text-[#f4f4f5]"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+          <span className="min-w-0 flex-1 truncate">
+            {t("shell.titlebar.commandSearchPlaceholder")}
+          </span>
+          <kbd className="shrink-0 rounded border border-black/[0.08] bg-black/[0.04] px-1.5 py-0 font-mono text-xs leading-[16px] text-[#52525b] dark:border-white/[0.12] dark:bg-white/[0.06] dark:text-[#d4d4d8]">
+            {cmdKShortcut}
+          </kbd>
+        </button>
+        <button
+          type="button"
+          data-no-drag="true"
+          data-testid="titlebar-command-search-icon"
+          onClick={triggerCommandPalette}
+          aria-label={t("shell.titlebar.commandSearchAria")}
+          title={t("shell.titlebar.commandSearchTooltip", { shortcut: cmdKShortcut })}
+          className="flex min-[960px]:hidden h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[7px] border border-black/[0.08] bg-white/80 text-[#52525b] transition-colors hover:bg-white hover:text-[#18181b] cursor-pointer dark:border-white/[0.1] dark:bg-[#1e1f24]/85 dark:text-[#a1a1aa] dark:hover:bg-[#27272a] dark:hover:text-white"
+        >
+          <Search className="h-3.5 w-3.5" strokeWidth={1.75} />
+        </button>
+        <div data-tauri-drag-region className="hidden min-[960px]:block flex-1 min-w-2 h-full" />
       </div>
 
       {/* Right: Spatial AOI Pill + Download Concise Popover + Spatial Panel Toggle + Workspace Switcher (replacing Stop All) + Notifications + Window Controls */}
       <div
         data-tauri-drag-region
-        className="flex items-center justify-end gap-1 lg:gap-1.5 h-full"
+        className="flex min-w-0 items-center justify-end gap-1 lg:gap-1.5 h-full"
       >
         {/* 0. New Chat Button (when passed, e.g. when sidebar is collapsed) */}
         {newChat && (
@@ -1031,15 +1096,15 @@ export function DesktopTitlebar({
               setPopoverOpen(false);
               setWorkspaceMenuOpen((prev) => !prev);
             }}
-            title={t("shell.titlebar.switchWorkspaceTooltip")}
-            className="flex h-[24px] shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a]"
+            title={trimmedWorkspaceName || t("shell.titlebar.switchWorkspaceTooltip")}
+            className="flex h-[24px] max-w-[160px] min-w-0 shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-black/20 dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a] dark:focus-visible:ring-white/25"
           >
             <SpringSlotTriggerValue
-              routeKey={currentRouteKey}
-              icon={CurrentRouteIcon}
-              label={t(currentMeta.labelKey)}
+              routeKey={trimmedWorkspaceName ? `ws:${activeWorkspaceId ?? trimmedWorkspaceName}` : currentRouteKey}
+              icon={trimmedWorkspaceName ? Folder : CurrentRouteIcon}
+              label={trimmedWorkspaceName || t(currentMeta.labelKey)}
             />
-            <SpringChevron open={workspaceMenuOpen} className="h-3 w-3 text-[#71717a]" />
+            <SpringChevron open={workspaceMenuOpen} className="h-3 w-3 shrink-0 text-[#71717a]" />
           </button>
 
           <SpringDropdownSurface
@@ -1063,6 +1128,70 @@ export function DesktopTitlebar({
                 aria-hidden="true"
                 className="sp-spring-dropdown-hl pointer-events-none absolute top-0 left-0 z-0 rounded-[7px] bg-sp-hover opacity-0"
               />
+
+              {hasWorkspaceList && (
+                <>
+                  <div className="relative z-10 px-2.5 pt-1 pb-0.5 text-xs font-medium text-sp-text-muted">
+                    {t("shell.titlebar.workspaceSectionLabel")}
+                  </div>
+                  <div
+                    data-testid="titlebar-workspace-list"
+                    className="max-h-[260px] overflow-y-auto flex flex-col gap-0.5"
+                  >
+                  {(workspaces ?? []).map((ws) => {
+                    const isActiveWs = ws.workspace_id === activeWorkspaceId;
+                    return (
+                      <button
+                        key={ws.workspace_id}
+                        type="button"
+                        role="menuitem"
+                        data-testid={`titlebar-ws-item-${ws.workspace_id}`}
+                        data-spring-item=""
+                        onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
+                        onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}
+                        onClick={() => {
+                          onSelectWorkspace?.(ws.workspace_id);
+                          setWorkspaceMenuOpen(false);
+                        }}
+                        className="relative z-10 flex w-full items-center justify-between whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[#18181b] cursor-pointer outline-none dark:text-[#f4f4f5]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Folder className="h-3.5 w-3.5 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" />
+                          <span className="truncate">{ws.name}</span>
+                        </span>
+                        {isActiveWs && (
+                          <span className="ml-2 shrink-0 text-xs text-sp-text-muted">
+                            {t("shell.titlebar.currentWorkspaceBadge")}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                  </div>
+                  {onCreateWorkspace && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="titlebar-create-workspace-btn"
+                      data-spring-item=""
+                      onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
+                      onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}
+                      onClick={() => {
+                        onCreateWorkspace();
+                        setWorkspaceMenuOpen(false);
+                      }}
+                      className="relative z-10 flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[#18181b] cursor-pointer outline-none dark:text-[#f4f4f5]"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5 text-[#52525b] dark:text-[#a1a1aa]" />
+                      <span>{t("shell.titlebar.createWorkspace")}</span>
+                    </button>
+                  )}
+                  <div className="relative z-10 my-1 h-px bg-sp-divider" />
+                  <div className="relative z-10 px-2.5 pt-0.5 pb-0.5 text-xs font-medium text-sp-text-muted">
+                    {t("shell.titlebar.viewsSectionLabel")}
+                  </div>
+                </>
+              )}
 
               <button
                 type="button"
@@ -1138,7 +1267,6 @@ export function DesktopTitlebar({
                   <Layers className="h-3.5 w-3.5 text-[#52525b] dark:text-[#a1a1aa]" />
                   <span>{t("shell.titlebar.dataCatalog")}</span>
                 </span>
-                <span className="font-mono text-xs text-[#a1a1aa]">{modShortcut("K")}</span>
               </button>
 
               {(["history"] as const).map((routeKey) => {
