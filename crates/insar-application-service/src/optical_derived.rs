@@ -2197,29 +2197,10 @@ pub(crate) fn execute_optical_derived_item(
                 finished_at: now(),
             };
         };
-        let client = match crate::sentinel2_band_delivery::build_optical_http_client(
-            *network_policy.read().unwrap_or_else(|e| e.into_inner()),
-            "EOStage/OpticalDerivedCdseStage",
-            Duration::from_secs(300),
-        ) {
-            Ok(client) => client,
-            Err(_) => {
-                return DownloadItemResult {
-                    task_id,
-                    item_id,
-                    outcome: DownloadOutcome::Failed,
-                    destination,
-                    bytes_written: 0,
-                    attempt_count: 1,
-                    failure: Some(DownloadFailure {
-                        code: "OPTICAL_CDSE_HTTP_UNAVAILABLE".to_owned(),
-                        reason_zh: "无法初始化 CDSE 临时缓存 HTTP 客户端".to_owned(),
-                        retryable: false,
-                    }),
-                    finished_at: now(),
-                };
-            }
-        };
+        let proxy_policy = network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .route();
         let dir = work.task.output_root.join(format!(
             ".eostage-optical-stage-{}",
             uuid::Uuid::new_v4().simple()
@@ -2269,12 +2250,15 @@ pub(crate) fn execute_optical_derived_item(
                 let mut body_received = 0_u64;
                 let dl =
                     crate::sentinel2_band_delivery::download_http_asset_to_path_with_cdse_retry(
-                        &client,
+                        proxy_policy,
                         &asset.stable_href,
                         &local_file,
+                        None,
                         Some(session),
                         true,
-                        &|| control.is_cancelled() || control.is_paused(),
+                        false,
+                        &|| control.is_cancelled(),
+                        &|| control.is_paused(),
                         &mut |delta| {
                             total_staged = total_staged.saturating_add(delta);
                             body_received = body_received.saturating_add(delta);

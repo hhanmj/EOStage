@@ -12,6 +12,7 @@ pub mod compute_local;
 pub mod control_plane;
 mod desktop_ui_prefs;
 mod diagnostics;
+mod direct_download_bridge;
 mod eostage_account;
 mod error;
 mod event_target_guard;
