@@ -289,9 +289,16 @@ export function AgentThinkingCard({
     return cap;
   };
 
-  const computeNowRawThinkingMs = (nowMs: number): number => {
+  const computeNowRawThinkingMs = (nowMs: number, allowWallClockFallback: boolean): number => {
     if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
       return durationMs;
+    }
+    const hasFrozenBoundary = Boolean(
+      (outerWorkClock?.frozenAtMs && outerWorkClock.frozenAtMs > 0) ||
+        (outerWorkClock?.pauseStartedAtMs && outerWorkClock.pauseStartedAtMs > 0)
+    );
+    if (!allowWallClockFallback && !hasFrozenBoundary) {
+      return 0;
     }
     const effectiveNow =
       outerWorkClock?.frozenAtMs && outerWorkClock.frozenAtMs > 0
@@ -310,7 +317,7 @@ export function AgentThinkingCard({
 
   const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() => {
     const now = Date.now();
-    return clampThinkingDurationMs(computeNowRawThinkingMs(now), computeCapAt(now));
+    return clampThinkingDurationMs(computeNowRawThinkingMs(now, isThinking), computeCapAt(now));
   });
 
   const [frozenElapsedMs, setFrozenElapsedMs] = useState<number | null>(() => {
@@ -339,7 +346,7 @@ export function AgentThinkingCard({
       const raw =
         typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
           ? durationMs
-          : computeNowRawThinkingMs(now);
+          : computeNowRawThinkingMs(now, true);
       const clamped = clampThinkingDurationMs(raw, computeCapAt(now));
       setFrozenElapsedMs(clamped);
       setLiveElapsedMs(clamped);
@@ -358,11 +365,11 @@ export function AgentThinkingCard({
   useEffect(() => {
     if (!isThinking) return;
     const now0 = Date.now();
-    const currentElapsed = clampThinkingDurationMs(computeNowRawThinkingMs(now0), computeCapAt(now0));
+    const currentElapsed = clampThinkingDurationMs(computeNowRawThinkingMs(now0, true), computeCapAt(now0));
     const tickIntervalMs = reducedMotion || currentElapsed >= 60_000 ? 500 : 100;
     const updateTick = () => {
       const now = Date.now();
-      setLiveElapsedMs(clampThinkingDurationMs(computeNowRawThinkingMs(now), computeCapAt(now)));
+      setLiveElapsedMs(clampThinkingDurationMs(computeNowRawThinkingMs(now, true), computeCapAt(now)));
     };
     updateTick();
     const id = setInterval(updateTick, tickIntervalMs);
@@ -664,11 +671,19 @@ export function UnifiedTurnProcessHeader({
       frozenAtMs,
     });
 
+  const validDurationMs =
+    typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+      ? durationMs
+      : 0;
+
   const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() => {
-    if (!effectiveActive && typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
-      return durationMs;
+    if (effectiveActive) {
+      return computeElapsedNow();
     }
-    return computeElapsedNow();
+    if ((isPaused && pauseStartedAtMs != null) || (isCancelling && frozenAtMs != null)) {
+      return computeElapsedNow();
+    }
+    return validDurationMs;
   });
   const [livePeak, setLivePeak] = useState<{ startMs: number; peakMs: number }>(() => ({
     startMs: effectiveStartMs,
@@ -707,20 +722,8 @@ export function UnifiedTurnProcessHeader({
   const resolvedMs = effectiveActive
     ? Math.max(liveElapsedMs, peakForRunMs)
     : isPaused || isCancelling
-      ? Math.max(
-          liveElapsedMs,
-          peakForRunMs,
-          typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
-            ? durationMs
-            : 0
-        )
-      : typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
-        ? Math.max(durationMs, peakForRunMs)
-        : peakForRunMs > 0
-          ? peakForRunMs
-          : liveElapsedMs > 0
-            ? liveElapsedMs
-            : 0;
+      ? Math.max(liveElapsedMs, peakForRunMs, validDurationMs)
+      : Math.max(validDurationMs, peakForRunMs);
 
   const formattedDuration = formatWorkElapsed(resolvedMs, t, effectiveActive);
   const elapsedHeaderText = t(
@@ -839,15 +842,15 @@ export function TurnLiveStatusFooter({
   if (!effectiveActive) return null;
 
   const trimmedLiveText = (liveReasoningText ?? "").trim();
+  const hasExpandableLiveText = trimmedLiveText.length > 0;
+  const isInteractive = hasExpandableLiveText || Boolean(onInspectLive);
   const label = t("agent.thinking.timelineThinkingLive");
 
   const handleClick = () => {
-    if (trimmedLiveText.length > 0) {
+    if (hasExpandableLiveText) {
       setExpanded((prev) => !prev);
     } else if (onInspectLive) {
       onInspectLive();
-    } else {
-      setExpanded((prev) => !prev);
     }
   };
 
@@ -856,38 +859,55 @@ export function TurnLiveStatusFooter({
       data-testid="agent-turn-live-status-footer"
       className={cn("flex flex-col w-full pt-0.5 select-none", className)}
     >
-      <button
-        type="button"
-        data-testid="agent-turn-live-status-toggle"
-        aria-expanded={expanded}
-        title={label}
-        onClick={handleClick}
-        className={cn(
-          "group inline-flex items-center gap-2 min-h-[26px] py-0.5 px-1.5 -ml-1.5 rounded-md text-left w-fit max-w-full cursor-pointer",
-          "text-[12.5px] leading-5 text-zinc-500 dark:text-zinc-400",
-          "hover:text-zinc-800 dark:hover:text-zinc-200",
-          "hover:bg-black/[0.03] dark:hover:bg-white/[0.04]",
-          "transition-colors duration-150"
-        )}
-      >
-        <Brain
+      {isInteractive ? (
+        <button
+          type="button"
+          data-testid="agent-turn-live-status-toggle"
+          aria-expanded={hasExpandableLiveText ? expanded : undefined}
+          title={label}
+          onClick={handleClick}
           className={cn(
-            "h-3.5 w-3.5 shrink-0 stroke-[1.7] text-zinc-500 dark:text-zinc-400",
-            !reducedMotion && "animate-pulse"
+            "group inline-flex items-center gap-2 min-h-[26px] py-0.5 px-1.5 -ml-1.5 rounded-md text-left w-fit max-w-full cursor-pointer",
+            "text-[12.5px] leading-5 text-zinc-500 dark:text-zinc-400",
+            "hover:text-zinc-800 dark:hover:text-zinc-200",
+            "hover:bg-black/[0.03] dark:hover:bg-white/[0.04]",
+            "transition-colors duration-150"
           )}
-          aria-hidden="true"
-        />
-        <span className={cn(!reducedMotion && "animate-pulse")}>{label}</span>
-        <ChevronRight
-          className={cn(
-            "h-3 w-3 shrink-0 text-zinc-400 dark:text-zinc-500 group-hover:text-zinc-600 dark:group-hover:text-zinc-300",
-            !reducedMotion && "transition-transform duration-150",
-            expanded && "rotate-90"
-          )}
-          aria-hidden="true"
-        />
-      </button>
-      {expanded && trimmedLiveText.length > 0 && (
+        >
+          <Brain
+            className={cn(
+              "h-3.5 w-3.5 shrink-0 stroke-[1.7] text-zinc-500 dark:text-zinc-400",
+              !reducedMotion && "animate-pulse"
+            )}
+            aria-hidden="true"
+          />
+          <span className={cn(!reducedMotion && "animate-pulse")}>{label}</span>
+          <ChevronRight
+            className={cn(
+              "h-3 w-3 shrink-0 text-zinc-400 dark:text-zinc-500 group-hover:text-zinc-600 dark:group-hover:text-zinc-300",
+              !reducedMotion && "transition-transform duration-150",
+              hasExpandableLiveText && expanded && "rotate-90"
+            )}
+            aria-hidden="true"
+          />
+        </button>
+      ) : (
+        <div
+          data-testid="agent-turn-live-status-indicator"
+          title={label}
+          className="inline-flex items-center gap-2 min-h-[26px] py-0.5 text-[12.5px] leading-5 text-zinc-500 dark:text-zinc-400 select-none"
+        >
+          <Brain
+            className={cn(
+              "h-3.5 w-3.5 shrink-0 stroke-[1.7] text-zinc-500 dark:text-zinc-400",
+              !reducedMotion && "animate-pulse"
+            )}
+            aria-hidden="true"
+          />
+          <span className={cn(!reducedMotion && "animate-pulse")}>{label}</span>
+        </div>
+      )}
+      {expanded && hasExpandableLiveText && (
         <div
           data-testid="agent-turn-live-reasoning-stream"
           className="ml-[22px] pt-1 pb-1.5 max-h-48 overflow-y-auto text-[12px] leading-[1.68] text-zinc-600 dark:text-zinc-400 whitespace-pre-wrap break-words select-text"

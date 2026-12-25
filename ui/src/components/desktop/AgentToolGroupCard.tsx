@@ -28,7 +28,7 @@ import {
 } from "@/lib/performanceAndUsagePrefs";
 import {
   renderToolSemanticGlyph,
-  resolveToolSemanticMeta,
+  resolveToolDefaultBrief,
   isLocalControlledExecutionTool,
   isFileReadOrInspectTool,
   isSubagentTool,
@@ -115,6 +115,68 @@ const PILL_HIGHLIGHT_TOOL_IDS = new Set([
   "gis_local_process",
 ]);
 
+function parseOptionalTimestampMs(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Computes aggregate wall-clock span for a group of parallel subagent rounds:
+ * - Uses max(endedAt) - min(startedAt) when timestamps are present;
+ * - Otherwise falls back to max(duration_ms) instead of linearly summing parallel runs.
+ */
+export function computeSubagentGroupWallClockMs(
+  rounds: Array<AgentToolRoundPayload | undefined>
+): number {
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  let timestampedCount = 0;
+  let maxDurationMs = 0;
+
+  for (const round of rounds) {
+    if (!round) continue;
+    const d =
+      typeof round.duration_ms === "number" && Number.isFinite(round.duration_ms) && round.duration_ms > 0
+        ? round.duration_ms
+        : 0;
+    if (d > maxDurationMs) maxDurationMs = d;
+
+    const rec = round as Record<string, unknown>;
+    const startMs =
+      parseOptionalTimestampMs(rec.started_at_ms) ??
+      parseOptionalTimestampMs(rec.started_at) ??
+      parseOptionalTimestampMs(rec.created_at_ms) ??
+      parseOptionalTimestampMs(rec.created_at);
+    const explicitEndMs =
+      parseOptionalTimestampMs(rec.ended_at_ms) ??
+      parseOptionalTimestampMs(rec.ended_at) ??
+      parseOptionalTimestampMs(rec.completed_at_ms) ??
+      parseOptionalTimestampMs(rec.completed_at) ??
+      parseOptionalTimestampMs(rec.finished_at_ms) ??
+      parseOptionalTimestampMs(rec.finished_at);
+    const endMs = explicitEndMs ?? (startMs !== null && d > 0 ? startMs + d : null);
+
+    if (startMs !== null && endMs !== null && endMs >= startMs) {
+      minStart = Math.min(minStart, startMs);
+      maxEnd = Math.max(maxEnd, endMs);
+      timestampedCount += 1;
+    }
+  }
+
+  if (timestampedCount >= 2 && Number.isFinite(minStart) && Number.isFinite(maxEnd) && maxEnd > minStart) {
+    return Math.max(maxDurationMs, maxEnd - minStart);
+  }
+  return maxDurationMs;
+}
+
 export interface AgentToolGroupCardProps {
   item: StreamToolGroupItem;
   options?: ProjectToolGroupOptions;
@@ -146,7 +208,7 @@ export function AgentToolGroupCard({
   onLocateOnMap,
   onViewOnMap: _onViewOnMap,
 }: AgentToolGroupCardProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [workStepsPrefs, setWorkStepsPrefsState] = useState(() => getWorkStepsPrefs());
   const [userToggled, setUserToggled] = useState(false);
   const [toggledRowIndices, setToggledRowIndices] = useState<Set<number>>(new Set());
@@ -192,7 +254,15 @@ export function AgentToolGroupCard({
     });
   }, [defaultExpanded, hasSubsequentUserInput, item.status, propCollapseTiming, propStepMode]);
 
-  const [subagentGroupExpanded, setSubagentGroupExpanded] = useState(false);
+  const [expandedSubagentGroups, setExpandedSubagentGroups] = useState<Set<string>>(() => new Set());
+  const toggleSubagentGroup = (groupKey: string) => {
+    setExpandedSubagentGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  };
   const isExpanded = headless
     ? true
     : controlledExpanded !== undefined
@@ -319,7 +389,9 @@ export function AgentToolGroupCard({
               {t("agent.toolSteps.groupTitle", { count: proj.count })}
             </span>
             {activeStepHint ? (
-              <span className="truncate text-sp-text-muted">· 正在执行：{activeStepHint}</span>
+              <span className="truncate text-sp-text-muted">
+                · {t("agent.toolSteps.runningStep", { step: activeStepHint })}
+              </span>
             ) : totalDurationLabel ? (
               <span className="shrink-0 tabular-nums text-sp-text-muted">
                 · {renderWidthLockedTimerText(totalDurationLabel)}
@@ -351,7 +423,7 @@ export function AgentToolGroupCard({
         >
           {pillEntries.map(({ row, rawRound, rIdx }) => {
             const toolId = rawRound.tool_id;
-            const meta = resolveToolSemanticMeta(toolId);
+            const pillBrief = row.summaryZh || resolveToolDefaultBrief(toolId, locale);
             const canLocate = Boolean(
               onLocateOnMap && canLocateToolRoundOnMap(rawRound, row.status)
             );
@@ -368,9 +440,11 @@ export function AgentToolGroupCard({
                   resultCount: rawRound.result_count,
                 })}
                 <span className="font-medium text-sp-text">{row.name_zh}</span>
-                <span className="max-w-[240px] truncate text-sp-text-muted">
-                  {row.summaryZh || meta.defaultBriefZh}
-                </span>
+                {pillBrief && (
+                  <span className="max-w-[240px] truncate text-sp-text-muted">
+                    {pillBrief}
+                  </span>
+                )}
                 {row.resultCountZh && (
                   <span className="text-xs text-sp-text-muted tabular-nums">
                     · {row.resultCountZh}
@@ -421,46 +495,41 @@ export function AgentToolGroupCard({
 
           <div className="min-w-0 flex-1 space-y-0.5">
             {(() => {
-              const subagentRowIndices = proj.rows
-                .map((_, idx) => (isSubagentTool(rawRounds[idx]?.tool_id) ? idx : -1))
-                .filter((idx) => idx >= 0);
-              const allRowsAreMultiSubagents =
-                subagentRowIndices.length >= 2 && subagentRowIndices.length === proj.rows.length;
-              const subagentRunningCount = subagentRowIndices.filter(
-                (idx) => proj.rows[idx]?.status === "running"
-              ).length;
-              const subagentFailedCount = subagentRowIndices.filter(
-                (idx) => proj.rows[idx]?.status === "failed"
-              ).length;
-              const subagentDoneCount = Math.max(
-                0,
-                subagentRowIndices.length - subagentRunningCount - subagentFailedCount
-              );
-              const subagentDurationMs = subagentRowIndices.reduce((sum, idx) => {
-                const d = rawRounds[idx]?.duration_ms;
-                return typeof d === "number" && d > 0 ? sum + d : sum;
-              }, 0);
-              const subagentSummaryParts = [
-                t("agent.toolSteps.subagentGroupSummary", { count: subagentRowIndices.length }),
-                ...(subagentRunningCount > 0
-                  ? [t("agent.toolSteps.subagentRunningCount", { count: subagentRunningCount })]
-                  : []),
-                ...(subagentDoneCount > 0 && subagentRunningCount === 0
-                  ? [t("agent.toolSteps.subagentDoneCount", { count: subagentDoneCount })]
-                  : []),
-                ...(subagentFailedCount > 0
-                  ? [t("agent.toolSteps.subagentFailedCount", { count: subagentFailedCount })]
-                  : []),
-                ...(subagentDurationMs > 0
-                  ? [formatWorkElapsed(subagentDurationMs, t, subagentRunningCount > 0)]
-                  : []),
-              ];
-              const subagentGroupSummaryText = subagentSummaryParts.join(" · ");
+              type RowSegment =
+                | { kind: "single"; rowIndex: number }
+                | { kind: "subagent_group"; groupKey: string; rowIndices: number[] };
+
+              const segments: RowSegment[] = [];
+              let segCursor = 0;
+              while (segCursor < proj.rows.length) {
+                if (isSubagentTool(rawRounds[segCursor]?.tool_id)) {
+                  const runIndices: number[] = [];
+                  let j = segCursor;
+                  while (j < proj.rows.length && isSubagentTool(rawRounds[j]?.tool_id)) {
+                    runIndices.push(j);
+                    j += 1;
+                  }
+                  if (runIndices.length >= 2) {
+                    segments.push({
+                      kind: "subagent_group",
+                      groupKey: rawRounds[segCursor]?.call_id || `subagent-group-${segCursor}`,
+                      rowIndices: runIndices,
+                    });
+                  } else {
+                    segments.push({ kind: "single", rowIndex: segCursor });
+                  }
+                  segCursor = j;
+                } else {
+                  segments.push({ kind: "single", rowIndex: segCursor });
+                  segCursor += 1;
+                }
+              }
+
+              const ariaSep = locale === "zh-CN" ? "，" : locale === "ja" ? "、" : ", ";
 
               const renderToolRow = (row: (typeof proj.rows)[number], rIdx: number) => {
                 const rawRound = rawRounds[rIdx];
                 const toolId = rawRound?.tool_id;
-                const meta = resolveToolSemanticMeta(toolId);
                 const isLocalExecution = isLocalControlledExecutionTool(toolId);
                 const isFileRead = isFileReadOrInspectTool(toolId);
                 const localScopeLabel = isLocalExecution
@@ -468,7 +537,7 @@ export function AgentToolGroupCard({
                   : null;
                 const rowStatusLabel = t(resolveAgentStatusPresentation(row.status).labelKey);
                 const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
-                const displayBrief = row.summaryZh || meta.defaultBriefZh;
+                const displayBrief = row.summaryZh || resolveToolDefaultBrief(toolId, locale);
                 const rawRec = rawRound as Record<string, unknown> | undefined;
                 const exportCard =
                   rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
@@ -678,7 +747,7 @@ export function AgentToolGroupCard({
                               type="button"
                               onClick={() => toggleRowDetail(rIdx)}
                               aria-expanded={isRowDetailOpen}
-                              aria-label={`${row.name_zh}，${rowStatusLabel}${localScopeLabel ? `，${localScopeLabel}` : ""}`}
+                              aria-label={[row.name_zh, rowStatusLabel, localScopeLabel].filter(Boolean).join(ariaSep)}
                               data-testid="agent-tool-row-trigger"
                               className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent rounded"
                             >
@@ -730,7 +799,7 @@ export function AgentToolGroupCard({
                           {inputSummary && (
                             <div>
                               <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
-                                传入参数：
+                                {t("agent.toolSteps.inputParamsLabel")}
                               </span>
                               <code className="font-mono break-all text-zinc-800 dark:text-zinc-200">
                                 {inputSummary}
@@ -740,7 +809,7 @@ export function AgentToolGroupCard({
                           {(outputSummary || displayBrief) && (
                             <div>
                               <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
-                                返回结果：
+                                {t("agent.toolSteps.outputResultLabel")}
                               </span>
                               <span className="text-zinc-800 dark:text-zinc-200">
                                 {outputSummary || displayBrief}
@@ -789,15 +858,53 @@ export function AgentToolGroupCard({
                 );
               };
 
-              if (allRowsAreMultiSubagents) {
+              return segments.map((seg) => {
+                if (seg.kind === "single") {
+                  return renderToolRow(proj.rows[seg.rowIndex], seg.rowIndex);
+                }
+                const subagentRunningCount = seg.rowIndices.filter(
+                  (idx) => proj.rows[idx]?.status === "running"
+                ).length;
+                const subagentFailedCount = seg.rowIndices.filter(
+                  (idx) => proj.rows[idx]?.status === "failed"
+                ).length;
+                const subagentDoneCount = Math.max(
+                  0,
+                  seg.rowIndices.length - subagentRunningCount - subagentFailedCount
+                );
+                const subagentDurationMs = computeSubagentGroupWallClockMs(
+                  seg.rowIndices.map((idx) => rawRounds[idx])
+                );
+                const subagentSummaryParts = [
+                  t("agent.toolSteps.subagentGroupSummary", { count: seg.rowIndices.length }),
+                  ...(subagentRunningCount > 0
+                    ? [t("agent.toolSteps.subagentRunningCount", { count: subagentRunningCount })]
+                    : []),
+                  ...(subagentDoneCount > 0 && subagentRunningCount === 0
+                    ? [t("agent.toolSteps.subagentDoneCount", { count: subagentDoneCount })]
+                    : []),
+                  ...(subagentFailedCount > 0
+                    ? [t("agent.toolSteps.subagentFailedCount", { count: subagentFailedCount })]
+                    : []),
+                  ...(subagentDurationMs > 0
+                    ? [formatWorkElapsed(subagentDurationMs, t, subagentRunningCount > 0)]
+                    : []),
+                ];
+                const subagentGroupSummaryText = subagentSummaryParts.join(" · ");
+                const isGroupExpanded = expandedSubagentGroups.has(seg.groupKey);
+
                 return (
-                  <div data-testid="agent-subagent-group" className="flex flex-col w-full">
+                  <div
+                    key={seg.groupKey}
+                    data-testid="agent-subagent-group"
+                    className="flex flex-col w-full"
+                  >
                     <button
                       type="button"
                       data-testid="agent-subagent-group-toggle"
-                      aria-expanded={subagentGroupExpanded}
+                      aria-expanded={isGroupExpanded}
                       title={subagentGroupSummaryText}
-                      onClick={() => setSubagentGroupExpanded((prev) => !prev)}
+                      onClick={() => toggleSubagentGroup(seg.groupKey)}
                       className={cn(
                         "group inline-flex items-center gap-2 min-h-[26px] py-0.5 px-1.5 -ml-1.5 rounded-md text-left w-fit max-w-full cursor-pointer select-none",
                         "text-[12.5px] leading-5 text-zinc-700 dark:text-zinc-300",
@@ -814,21 +921,19 @@ export function AgentToolGroupCard({
                       <ChevronRight
                         className={cn(
                           "h-3 w-3 shrink-0 text-zinc-400 dark:text-zinc-500 transition-transform duration-150",
-                          subagentGroupExpanded && "rotate-90"
+                          isGroupExpanded && "rotate-90"
                         )}
                         aria-hidden="true"
                       />
                     </button>
-                    {subagentGroupExpanded && (
+                    {isGroupExpanded && (
                       <div className="ml-[6px] border-l border-black/10 dark:border-white/10 pl-3.5 pt-0.5 flex flex-col gap-0.5">
-                        {proj.rows.map((row, rIdx) => renderToolRow(row, rIdx))}
+                        {seg.rowIndices.map((idx) => renderToolRow(proj.rows[idx], idx))}
                       </div>
                     )}
                   </div>
                 );
-              }
-
-              return proj.rows.map((row, rIdx) => renderToolRow(row, rIdx));
+              });
             })()}
           </div>
         </div>

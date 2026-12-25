@@ -25,13 +25,47 @@ function setLocale(locale: Locale) {
     window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
   }
 }
+import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
 import type { StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
+import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
   AgentThinkingCard,
   TurnLiveStatusFooter,
   UnifiedTurnProcessHeader,
 } from "./AgentThinkingCard";
-import { AgentToolGroupCard } from "../AgentToolGroupCard";
+import {
+  AgentToolGroupCard,
+  computeSubagentGroupWallClockMs,
+} from "../AgentToolGroupCard";
+
+const scopedSource = (url: string) =>
+  `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+
+const desktopWorkbenchHooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith("/DesktopAgentWorkbench.tsx") || url.endsWith("/WorkbenchMap.tsx")) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: transformSync(scopedSource(url), {
+          loader: url.endsWith(".ts") ? "ts" : "tsx",
+          format: "esm",
+          jsx: "automatic",
+        }).code,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { TurnWorkProcessTree } = await import("../DesktopAgentWorkbench");
+desktopWorkbenchHooks.deregister();
 
 if (typeof window !== "undefined") {
   Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
@@ -267,7 +301,11 @@ test("2. Interleaved chronological timeline renders reasoning + file read + comm
     `Subagent summary should render count, got: ${subagentToggle.textContent}`
   );
   assert.ok((subagentToggle.textContent || "").includes("2 处理中"));
-  assert.ok((subagentToggle.textContent || "").includes("46 秒"));
+  assert.ok(
+    (subagentToggle.textContent || "").includes("23 秒"),
+    `Parallel subagents must use wall-clock span (23 秒), got: ${subagentToggle.textContent}`
+  );
+  assert.ok(!(subagentToggle.textContent || "").includes("46 秒"));
   assert.strictEqual(subagentToggle.getAttribute("aria-expanded"), "false");
 
   fireEvent.click(subagentToggle);
@@ -387,4 +425,268 @@ test("4. Calm live-status footer row shows Thinking while active and hides clean
   assert.strictEqual(enView.getByTestId("agent-turn-live-status-toggle").textContent, "Thinking");
   fireEvent.click(enView.getByTestId("complete-turn-btn"));
   assert.strictEqual(enView.queryByTestId("agent-turn-live-status-footer"), null);
+});
+
+test("5. [P1-1] Historical reloaded turn with old startedAtMs and durationMs=0 never explodes to hours/days and never ticks", async () => {
+  setLocale("zh-CN");
+  const dayAgoMs = Date.now() - 86_400_000;
+
+  const zhView = render(
+    <I18nProvider>
+      <div>
+        <UnifiedTurnProcessHeader
+          turnKey="t-historical-zh"
+          isActive={false}
+          isExpanded={false}
+          onToggle={() => {}}
+          startedAtMs={dayAgoMs}
+          durationMs={0}
+          toolStepCount={2}
+          latestActionSummary="查询开放地理数据"
+        />
+        <AgentThinkingCard
+          status="done"
+          thinkingText="Historical reasoning trace without persisted duration."
+          startedAtMs={dayAgoMs}
+          outerActive={false}
+          embeddedInTurn
+        />
+      </div>
+    </I18nProvider>
+  );
+
+  const elapsedNode = zhView.getByTestId("agent-turn-elapsed-header");
+  const initialText = elapsedNode.textContent || "";
+  assert.strictEqual(initialText, "已工作 1 秒");
+  assert.strictEqual(elapsedNode.getAttribute("data-work-ms"), "0");
+  assert.ok(!initialText.includes("小时"), `Historical reload must not show hours, got: ${initialText}`);
+  assert.ok(!initialText.includes("分"), `Historical reload must not show minutes, got: ${initialText}`);
+
+  const thinkCard = zhView.getByTestId("agent-thinking-card");
+  assert.strictEqual(thinkCard.getAttribute("data-thinking-ms"), "0");
+
+  // Wait > 350ms to confirm no interval tick mutates elapsed time
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.strictEqual(elapsedNode.textContent, "已工作 1 秒");
+  assert.strictEqual(elapsedNode.getAttribute("data-work-ms"), "0");
+  cleanup();
+
+  setLocale("en");
+  const enView = render(
+    <I18nProvider>
+      <UnifiedTurnProcessHeader
+        turnKey="t-historical-en"
+        isActive={false}
+        isExpanded={false}
+        onToggle={() => {}}
+        startedAtMs={dayAgoMs}
+        durationMs={0}
+        toolStepCount={1}
+        latestActionSummary="Query open geodata"
+      />
+    </I18nProvider>
+  );
+  const enText = enView.getByTestId("agent-turn-elapsed-header").textContent || "";
+  assert.strictEqual(enText, "Worked 1s");
+  assert.ok(!/\d+h|\d+m/.test(enText), `Historical EN reload must not show hours/minutes, got: ${enText}`);
+});
+
+test("6. [P1-2] EN/JA locales never leak hardcoded Simplified Chinese or raw snake_case tool IDs", () => {
+  const toolIds = [
+    "goal_manifest",
+    "toolset_activate",
+    "open_geodata_query",
+    "geo_compute",
+    "invoke_subagent",
+    "read_file",
+    "skill_read_resource",
+  ];
+
+  for (const loc of ["zh-CN", "en", "ja"] as const) {
+    setLocale(loc);
+    for (const id of toolIds) {
+      const name = resolveAgentToolDisplayName(id);
+      assert.notStrictEqual(name, id, `${id} must not leak raw snake_case in ${loc}`);
+      assert.ok(!name.includes("_"), `${id} display name must not contain underscores in ${loc}: ${name}`);
+    }
+  }
+
+  const sampleGroup: StreamToolGroupItem = {
+    kind: "tool_group",
+    seq: 1,
+    run_id: "run-i18n",
+    status: "running",
+    rounds: [
+      {
+        run_id: "run-i18n",
+        call_id: "call-geo-1",
+        tool_id: "open_geodata_query",
+        status: "running",
+        input_summary: "dataset=copernicus_dem",
+        output_summary: "Found 4 DEM tiles",
+      } as any,
+    ],
+  };
+
+  // EN check
+  setLocale("en");
+  const enView = render(
+    <I18nProvider>
+      <AgentToolGroupCard item={sampleGroup} defaultExpanded />
+    </I18nProvider>
+  );
+  const enCardText = enView.getByTestId("agent-tool-group-card").textContent || "";
+  assert.ok(enCardText.includes("Running: Query open geodata"), `Expected EN running hint, got: ${enCardText}`);
+  assert.ok(!enCardText.includes("正在执行"));
+  assert.ok(!enCardText.includes("查询开放地理"));
+  fireEvent.click(enView.getByTestId("agent-tool-row-trigger"));
+  const enDrawer = enView.getByTestId("agent-tool-row-detail-drawer").textContent || "";
+  assert.ok(enDrawer.includes("Input:"), `Expected EN Input label, got: ${enDrawer}`);
+  assert.ok(enDrawer.includes("Output:"), `Expected EN Output label, got: ${enDrawer}`);
+  assert.ok(!enDrawer.includes("传入参数") && !enDrawer.includes("返回结果"));
+  cleanup();
+
+  // JA check
+  setLocale("ja");
+  const jaView = render(
+    <I18nProvider>
+      <AgentToolGroupCard item={sampleGroup} defaultExpanded />
+    </I18nProvider>
+  );
+  const jaCardText = jaView.getByTestId("agent-tool-group-card").textContent || "";
+  assert.ok(jaCardText.includes("実行中：オープン地理データを検索"), `Expected JA running hint, got: ${jaCardText}`);
+  assert.ok(!jaCardText.includes("正在执行"));
+  fireEvent.click(jaView.getByTestId("agent-tool-row-trigger"));
+  const jaDrawer = jaView.getByTestId("agent-tool-row-detail-drawer").textContent || "";
+  assert.ok(jaDrawer.includes("入力パラメータ："), `Expected JA input label, got: ${jaDrawer}`);
+  assert.ok(jaDrawer.includes("実行結果："), `Expected JA output label, got: ${jaDrawer}`);
+  assert.ok(!jaDrawer.includes("传入参数") && !jaDrawer.includes("返回结果"));
+});
+
+test("7. [P2-1] TurnLiveStatusFooter omits dead chevron when liveReasoningText is empty and suppresses duplicate row when expanded", () => {
+  setLocale("zh-CN");
+
+  // Empty liveReasoningText -> calm non-expandable indicator, zero button/chevron
+  const emptyView = render(
+    <I18nProvider>
+      <TurnLiveStatusFooter isActive liveReasoningText="" />
+    </I18nProvider>
+  );
+  const indicator = emptyView.getByTestId("agent-turn-live-status-indicator");
+  assert.strictEqual(indicator.textContent, "思考中");
+  assert.strictEqual(emptyView.queryByTestId("agent-turn-live-status-toggle"), null);
+  assert.strictEqual(indicator.querySelectorAll("svg").length, 1, "Only Brain icon should render without a dead chevron");
+  cleanup();
+
+  // Expanded TurnWorkProcessTree with embedded live reasoning suppresses duplicate outer footer
+  const dedupeView = render(
+    <I18nProvider>
+      <TurnWorkProcessTree
+        turnKey="t-dedupe"
+        isActive
+        isExpanded
+        onToggle={() => {}}
+        startedAtMs={Date.now() - 2000}
+        durationMs={0}
+        toolStepCount={1}
+        runningToolHint={null}
+        liveReasoningText="Inspecting track geometry..."
+        hasEmbeddedLiveLeaf
+      >
+        <AgentThinkingCard
+          status="thinking"
+          thinkingText="Inspecting track geometry..."
+          embeddedInTurn
+        />
+      </TurnWorkProcessTree>
+    </I18nProvider>
+  );
+  assert.strictEqual(dedupeView.queryByTestId("agent-turn-live-status-footer"), null);
+  assert.strictEqual(dedupeView.queryAllByTestId("agent-thinking-card").length, 1);
+});
+
+test("8. [P2-2] Mixed tool+subagent group collapses contiguous subagents and uses wall-clock span", () => {
+  setLocale("zh-CN");
+
+  // Unit check for computeSubagentGroupWallClockMs with overlapping timestamps vs durations-only
+  assert.strictEqual(
+    computeSubagentGroupWallClockMs([
+      { tool_id: "invoke_subagent", duration_ms: 23_000 } as any,
+      { tool_id: "invoke_subagent", duration_ms: 23_000 } as any,
+    ]),
+    23_000
+  );
+  assert.strictEqual(
+    computeSubagentGroupWallClockMs([
+      { tool_id: "invoke_subagent", started_at_ms: 10_000, ended_at_ms: 30_000, duration_ms: 20_000 } as any,
+      { tool_id: "invoke_subagent", started_at_ms: 15_000, ended_at_ms: 42_000, duration_ms: 27_000 } as any,
+    ]),
+    32_000
+  );
+
+  const mixedGroup: StreamToolGroupItem = {
+    kind: "tool_group",
+    seq: 10,
+    run_id: "run-mixed",
+    status: "done",
+    rounds: [
+      {
+        run_id: "run-mixed",
+        call_id: "call-read-pre",
+        tool_id: "read_file",
+        status: "done",
+        duration_ms: 100,
+        target_label: "/tmp/config.json",
+      } as any,
+      {
+        run_id: "run-mixed",
+        call_id: "call-sub-a",
+        tool_id: "invoke_subagent",
+        status: "done",
+        duration_ms: 18_000,
+        target_label: "Subagent A",
+      } as any,
+      {
+        run_id: "run-mixed",
+        call_id: "call-sub-b",
+        tool_id: "invoke_subagent",
+        status: "done",
+        duration_ms: 22_000,
+        target_label: "Subagent B",
+      } as any,
+      {
+        run_id: "run-mixed",
+        call_id: "call-geo-post",
+        tool_id: "geo_compute",
+        status: "done",
+        duration_ms: 500,
+        output_summary: "Computed stats",
+      } as any,
+    ],
+  };
+
+  const view = render(
+    <I18nProvider>
+      <AgentToolGroupCard item={mixedGroup} headless />
+    </I18nProvider>
+  );
+
+  const subagentGroupToggle = view.getByTestId("agent-subagent-group-toggle");
+  const summary = subagentGroupToggle.textContent || "";
+  assert.ok(summary.includes("已启动 2 个子智能体"), `Expected grouped subagent header, got: ${summary}`);
+  assert.ok(summary.includes("2 已完成"));
+  assert.ok(summary.includes("22 秒"), `Expected wall-clock max 22 秒 (not 40 秒), got: ${summary}`);
+  assert.ok(!summary.includes("40 秒"));
+
+  // Regular tools before and after the subagent group remain visible inline
+  const drawerText = view.getByTestId("agent-tool-drawer").textContent || "";
+  assert.ok(drawerText.includes("读取了 config.json"));
+  assert.ok(drawerText.includes("空间计算与分析"));
+  assert.ok(!drawerText.includes("Subagent A"));
+
+  // Expanding reveals both subagent rows
+  fireEvent.click(subagentGroupToggle);
+  const expandedText = view.getByTestId("agent-tool-drawer").textContent || "";
+  assert.ok(expandedText.includes("Subagent A"));
+  assert.ok(expandedText.includes("Subagent B"));
 });

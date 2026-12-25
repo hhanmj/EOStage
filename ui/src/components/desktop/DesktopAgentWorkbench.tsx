@@ -703,6 +703,7 @@ interface TurnWorkProcessTreeProps {
   liveSummaryPreview?: string | null;
   liveReasoningText?: string | null;
   liveDeltaStore?: LiveDeltaStore;
+  hasEmbeddedLiveLeaf?: boolean;
   isContinuation?: boolean;
   children: React.ReactNode;
 }
@@ -766,6 +767,8 @@ const ActiveTurnLiveHeader = React.memo(function ActiveTurnLiveHeader({
   );
 });
 
+const FALSE_LIVE_DELTA_SNAPSHOT = () => false;
+
 const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
   liveDeltaStore,
   turnRunId,
@@ -773,6 +776,8 @@ const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
   isActive,
   isPaused,
   isCancelling,
+  isExpanded = false,
+  hasEmbeddedLiveLeaf = false,
 }: {
   liveDeltaStore: LiveDeltaStore;
   turnRunId?: string | null;
@@ -780,6 +785,8 @@ const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
   isActive: boolean;
   isPaused?: boolean;
   isCancelling?: boolean;
+  isExpanded?: boolean;
+  hasEmbeddedLiveLeaf?: boolean;
 }) {
   const effectiveActive = isActive && !isPaused && !isCancelling;
   const getLiveThinking = useCallback(() => {
@@ -790,11 +797,31 @@ const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
     if (activeSessionId && snap.sessionId && snap.sessionId !== activeSessionId) return null;
     return snap.thinkingText.trim().length > 0 ? snap.thinkingText : null;
   }, [effectiveActive, liveDeltaStore, turnRunId, activeSessionId]);
+  const getEmbeddedLiveVisible = useCallback(() => {
+    if (!effectiveActive || !isExpanded || !hasEmbeddedLiveLeaf) return false;
+    const snap = liveDeltaStore.getSnapshot();
+    if (!snap) return false;
+    if (turnRunId && snap.runId !== turnRunId) return false;
+    if (activeSessionId && snap.sessionId && snap.sessionId !== activeSessionId) return false;
+    return snap.thinkingStatus === "thinking" || snap.thinkingText.trim().length > 0;
+  }, [effectiveActive, isExpanded, hasEmbeddedLiveLeaf, liveDeltaStore, turnRunId, activeSessionId]);
   const liveReasoningText = React.useSyncExternalStore(
     effectiveActive ? liveDeltaStore.subscribe : NOOP_LIVE_DELTA_SUBSCRIBE,
     effectiveActive ? getLiveThinking : NULL_LIVE_DELTA_SNAPSHOT,
     NULL_LIVE_DELTA_SNAPSHOT
   );
+  const isEmbeddedLiveVisible = React.useSyncExternalStore(
+    effectiveActive && isExpanded && hasEmbeddedLiveLeaf
+      ? liveDeltaStore.subscribe
+      : NOOP_LIVE_DELTA_SUBSCRIBE,
+    effectiveActive && isExpanded && hasEmbeddedLiveLeaf
+      ? getEmbeddedLiveVisible
+      : FALSE_LIVE_DELTA_SNAPSHOT,
+    FALSE_LIVE_DELTA_SNAPSHOT
+  );
+  if (isEmbeddedLiveVisible) {
+    return null;
+  }
   return (
     <TurnLiveStatusFooter
       isActive={isActive}
@@ -826,6 +853,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   liveSummaryPreview = null,
   liveReasoningText = null,
   liveDeltaStore,
+  hasEmbeddedLiveLeaf = false,
   isContinuation = false,
   children,
 }: TurnWorkProcessTreeProps) {
@@ -904,15 +932,17 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           isActive={isActive}
           isPaused={isPaused}
           isCancelling={isCancelling}
+          isExpanded={isExpanded}
+          hasEmbeddedLiveLeaf={hasEmbeddedLiveLeaf}
         />
-      ) : (
+      ) : !(isExpanded && hasEmbeddedLiveLeaf && Boolean(liveReasoningText?.trim())) ? (
         <TurnLiveStatusFooter
           isActive={isActive}
           isPaused={isPaused}
           isCancelling={isCancelling}
           liveReasoningText={liveReasoningText}
         />
-      )}
+      ) : null}
     </div>
   );
 });
@@ -1438,7 +1468,7 @@ export function DesktopAgentWorkbench({
   onOpenTileDownloadWorkbench,
   forcedSubscene = null,
 }: DesktopAgentWorkbenchProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   // 1. 响应式布局宽度监听与面板状态
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280
@@ -5602,7 +5632,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
               } else if (sit.kind === "plan_card") {
                 const activePlanStep = sit.steps.find((st) => st.status === "running") ?? sit.steps[sit.steps.length - 1];
                 if (activePlanStep) {
-                  latest = activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id);
+                  latest =
+                    (locale === "zh-CN" ? activePlanStep.label_zh : "") ||
+                    resolveAgentToolDisplayName(activePlanStep.tool_id);
                 }
               }
             }
@@ -5679,10 +5711,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     expandedTurns,
     foldedReplies,
     forcedSubscene,
+    locale,
     parkedClockByRun,
     runs,
     standaloneThinkingTextsByRunId,
     stepDetailMode,
+    t,
     turnDurationMsByRun,
     wallClockTurnMsByRun,
   ]);
@@ -8980,6 +9014,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               runningToolHint={processGroup.runningToolHint}
                               latestActionSummary={processGroup.latestActionSummary}
                               liveDeltaStore={liveDeltaStore}
+                              hasEmbeddedLiveLeaf={processGroup.ownsActiveLiveDelta}
                               isContinuation={processGroup.isContinuation}
                             >
                               {processGroup.leadingInlineThinking && (

@@ -8,6 +8,7 @@
  */
 
 import React from "react";
+import { getCurrentLocale, type Locale } from "@/i18n";
 import {
   AlertTriangle,
   Blocks,
@@ -309,6 +310,21 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     icon: Layers,
     defaultBriefZh: "按需解锁专域扩展工具集（GEE / NISAR / 本地 GIS / MCP）",
   },
+  goal_manifest: {
+    category: "system",
+    icon: ListTodo,
+    defaultBriefZh: "维护当前任务目标与阶段状态",
+  },
+  open_geodata_query: {
+    category: "sensing",
+    icon: Database,
+    defaultBriefZh: "查询开放地理与遥感元数据",
+  },
+  geo_compute: {
+    category: "spatial",
+    icon: Cpu,
+    defaultBriefZh: "执行空间分析与地理指标计算",
+  },
   propose_plan: {
     category: "system",
     icon: ListTodo,
@@ -448,6 +464,22 @@ export function resolveToolSemanticMeta(toolId: string | undefined | null): Tool
     ...TONE_BY_CATEGORY.system,
     defaultBriefZh: "执行辅助诊断与上下文读取",
   };
+}
+
+/**
+ * Returns a locale-safe default brief description for a tool.
+ * For non-zh-CN locales (en/ja), returns an empty string so Simplified Chinese
+ * fallback briefs never leak into localized UI.
+ */
+export function resolveToolDefaultBrief(
+  toolId: string | undefined | null,
+  locale?: Locale
+): string {
+  const activeLocale = locale ?? getCurrentLocale();
+  if (activeLocale !== "zh-CN") {
+    return "";
+  }
+  return resolveToolSemanticMeta(toolId).defaultBriefZh;
 }
 
 export function isLocalControlledExecutionTool(toolId: string | undefined | null): boolean {

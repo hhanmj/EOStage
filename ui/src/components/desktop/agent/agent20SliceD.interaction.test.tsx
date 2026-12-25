@@ -728,7 +728,8 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       assert.strictEqual(liveHeader.getAttribute("aria-expanded"), "true");
       assert.ok((liveElapsed.textContent || "").includes("已工作"));
       assert.ok(!(view.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
-      assert.strictEqual(view.getByTestId("agent-turn-live-status-toggle").textContent, "思考中");
+      assert.strictEqual(view.getByTestId("agent-turn-live-status-indicator").textContent, "思考中");
+      assert.strictEqual(view.queryByTestId("agent-turn-live-status-toggle"), null);
       assert.ok(view.getByTestId("agent-thinking-card"));
       assert.strictEqual(view.getAllByTestId("eo-chat-event-item").length, 2);
       assert.strictEqual(
