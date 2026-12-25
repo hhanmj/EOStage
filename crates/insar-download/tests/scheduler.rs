@@ -95,6 +95,7 @@ impl DownloadWorker for FakeWorker {
                 active_millis: 1_234,
                 active_count: 0,
                 bytes_per_second: 0.0,
+                post_processing: false,
             })
     }
 
@@ -403,6 +404,7 @@ impl DownloadWorker for StableTelemetryWorker {
             network_bytes_received,
             active_count: 0,
             bytes_per_second: 0.0,
+            post_processing: false,
         })
     }
 
@@ -675,6 +677,7 @@ impl DownloadWorker for CheckpointFaultWorker {
             active_millis: 4_321,
             active_count: 0,
             bytes_per_second: 0.0,
+            post_processing: false,
         })
     }
 
@@ -2433,6 +2436,7 @@ fn smart_concurrency_honors_eight_when_healthy_and_throttles_on_recent_stalls() 
                     active_millis: 1_000,
                     active_count: 1,
                     bytes_per_second: 16_777_216.0,
+                    post_processing: false,
                 })
         }
 

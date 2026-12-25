@@ -1137,7 +1137,7 @@ impl ApplicationService {
         self.apply_pending_network_policy();
         let read_store = self.read_store_handle()?;
         let ReadTaskOverviewSnapshot {
-            queue,
+            mut queue,
             history_page,
             mut failures,
             mut pause_reasons,
@@ -1181,6 +1181,7 @@ impl ApplicationService {
                 }
             }
         };
+        self.overlay_live_dem_post_processing_tasks(&mut queue);
         let mut projected = serde_json::to_value(StoreTaskOverview {
             queue: &queue,
             history_page: &history_page,

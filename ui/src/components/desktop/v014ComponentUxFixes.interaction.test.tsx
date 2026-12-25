@@ -15,6 +15,8 @@ import { RuntimeComponentPromptModal } from "./RuntimeComponentPromptModal";
 import { DesktopDownloadDrawer, StatusBadge } from "./DesktopDownloadDrawer";
 import { isDemTaskConvertingPhase } from "../../shell/api/accountLogic";
 import { mapStoreTaskSummaryToApplicationTask } from "../../shell/api/production";
+import { parseStoreTaskSummary } from "../../shell/api/taskOverviewParser";
+import { parseCoreTaskSummary } from "../../lib/coreRestoreProjection";
 import { standaloneDemSourceDatum } from "../../lib/bridge";
 import { pushGeoVectorLayerToMap } from "../../lib/geoVectorClient";
 import {
@@ -1058,22 +1060,72 @@ test("R1 P1-1: DEM outer task badge transitions downloading -> converting on rea
   assert.equal(downloadingTask.dem_convert_enabled, true);
   assert.equal(isDemTaskConvertingPhase(downloadingTask), false);
 
-  // 2. Online DEM transitions to post-processing (tiles done, active_progress.idle=1, bps=0) -> 转换中
+  // 1b. R2-P1-1: Fast <1s tile download warmup OR Tile 2 BodyStarted boundary
+  // (network_bytes_received > 0, bps == 0, active_progress.idle == 1, post_processing == false)
+  // MUST stay 下载中 and NEVER flicker to 转换中!
+  const fastTileWarmupTask = mapStoreTaskSummaryToApplicationTask({
+    ...baseSummary,
+    bytes_per_second: 0,
+    active_progress: { without_progress: 0, transferring: 0, idle: 1, waiting: 0 },
+  });
+  assert.equal(isDemTaskConvertingPhase(fastTileWarmupTask), false);
+
+  const multiTileBoundaryTask = mapStoreTaskSummaryToApplicationTask({
+    ...baseSummary,
+    bytes_per_second: 0,
+    active_progress: {
+      without_progress: 0,
+      transferring: 0,
+      idle: 1,
+      waiting: 0,
+      post_processing: false,
+    },
+  });
+  assert.equal(isDemTaskConvertingPhase(multiTileBoundaryTask), false);
+
+  // 2. Online DEM transitions to post-processing ONLY when backend explicitly
+  // signals active_progress.post_processing === true -> 转换中
   const convertingTask = mapStoreTaskSummaryToApplicationTask({
     ...baseSummary,
     bytes_per_second: 0,
-    active_progress: { without_progress: 0, transferring: 0, idle: 1, waiting: 0 },
+    active_progress: {
+      without_progress: 0,
+      transferring: 0,
+      idle: 1,
+      waiting: 0,
+      post_processing: true,
+    },
   });
   assert.equal(isDemTaskConvertingPhase(convertingTask), true);
 
-  // 3. Raw-only online DEM (convert: false) -> always stays 下载中
+  // 3. Raw-only online DEM (convert: false) -> always stays 下载中 even at 0 speed
   const rawOnlyTask = mapStoreTaskSummaryToApplicationTask({
     ...baseSummary,
     bytes_per_second: 0,
-    active_progress: { without_progress: 0, transferring: 0, idle: 1, waiting: 0 },
+    active_progress: {
+      without_progress: 0,
+      transferring: 0,
+      idle: 1,
+      waiting: 0,
+      post_processing: false,
+    },
     operation: { ...baseSummary.operation, convert: false },
   });
   assert.equal(isDemTaskConvertingPhase(rawOnlyTask), false);
+
+  const rawOnlyAntimeridianTask = mapStoreTaskSummaryToApplicationTask({
+    ...baseSummary,
+    bytes_per_second: 0,
+    active_progress: {
+      without_progress: 0,
+      transferring: 0,
+      idle: 1,
+      waiting: 0,
+      post_processing: true,
+    },
+    operation: { ...baseSummary.operation, convert: false },
+  });
+  assert.equal(isDemTaskConvertingPhase(rawOnlyAntimeridianTask), false);
 
   // 4. Pure local DEM conversion (approved_worker_operation === 'dem_convert') -> ALWAYS 转换中
   const localConvertTask = mapStoreTaskSummaryToApplicationTask({
@@ -1117,6 +1169,75 @@ test("R1 P1-1: DEM outer task badge transitions downloading -> converting on rea
   );
   assert.ok((localBadge.container.textContent || "").includes("转换中"));
   localBadge.unmount();
+});
+
+test("R2 P1-1: taskOverviewParser and coreRestoreProjection preserve active_progress.post_processing end-to-end", () => {
+  const rawSummary = {
+    task_id: "dem-wire-1",
+    batch_id: "batch-wire-1",
+    provider_id: "COPERNICUS_AWS_COG",
+    dataset_id: "dem.cop30.v1",
+    concurrency: 1,
+    task_type: null,
+    created_at: "2026-12-25T00:00:00Z",
+    status: "running",
+    revision: 2,
+    updated_at: "2026-12-25T00:00:10Z",
+    selected_count: 1,
+    delivery_requested_count: 1,
+    delivery_rejected_count: 0,
+    checked_count: 1,
+    active_count: 1,
+    paused_count: 0,
+    queued_count: 0,
+    completed_count: 0,
+    failed_count: 0,
+    skipped_count: 0,
+    cancelled_count: 0,
+    terminal_bytes: 0,
+    active_bytes: 0,
+    other_bytes: 0,
+    transferred_bytes: 0,
+    total_bytes: null,
+    source_total_bytes: null,
+    network_bytes_received: 8_000_000,
+    bytes_per_second: 0,
+    transfer_active_millis: 1200,
+    active_item: null,
+    active_progress: {
+      without_progress: 0,
+      transferring: 0,
+      idle: 1,
+      waiting: 0,
+      post_processing: true,
+    },
+    output_root: "/tmp/dem",
+    layout: "direct",
+    operation: {
+      operation_id: "op-wire-1",
+      kind: "dem",
+      phase: "download",
+      region_id: "r1",
+      approved_worker_operation: "dem_download",
+      source_provider: "COPERNICUS_AWS_COG",
+      input_path: null,
+      source_vertical_datum: "EGM2008",
+      convert: true,
+      bbox: [120.0, 30.0, 121.0, 31.0],
+    },
+    source_task_id: null,
+    auxiliary_kind: null,
+    actionable: true,
+  };
+
+  const parsedOverview = parseStoreTaskSummary(rawSummary);
+  assert.equal(parsedOverview.active_progress?.post_processing, true);
+  const mapped = mapStoreTaskSummaryToApplicationTask(parsedOverview);
+  assert.equal(isDemTaskConvertingPhase(mapped), true);
+
+  const parsedCore = parseCoreTaskSummary(rawSummary);
+  assert.ok(parsedCore !== null, "coreRestoreProjection must accept active_progress.post_processing");
+  assert.equal(parsedCore?.active_progress?.post_processing, true);
 });
 
 test("R1 P1-2: deferred runtime-component prompt clears optimistic prep card without red failure card or danger toast", async () => {

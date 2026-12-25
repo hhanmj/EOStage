@@ -13,8 +13,8 @@ use insar_application_service::{
 };
 use insar_core::{
     AsfRemoteSearchRequest, AsfRemoteSearchResponse, BuildCapabilityState, ContractError,
-    DownloadItemProgress, DownloadItemResult, DownloadOutcome, ProviderResult,
-    RuntimeReadinessState, StoreArchiveTaskRequest, StoreTaskPageRequest,
+    CredentialReadinessState, DownloadItemProgress, DownloadItemResult, DownloadOutcome,
+    ProviderResult, RuntimeReadinessState, StoreArchiveTaskRequest, StoreTaskPageRequest,
 };
 use insar_download::{DownloadWork, DownloadWorker, WorkerControl};
 use insar_service::LiveAsfSearch;
@@ -1209,6 +1209,238 @@ fn handoff_threads_decoupled_flags_and_legacy_output_mode() {
     let payload = task_payload(&service, "handoff-explicit-conversion");
     assert_eq!(payload["convert_to_wgs84_ellipsoid"], json!(false));
     assert_eq!(payload["export_sarscape"], json!(true));
+
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn plan_dem_task_and_standalone_dem_clamp_wgs84_ellipsoid_conversion() {
+    let temp = TempStore::new("dem-wgs84-clamp");
+    let port = Arc::new(LoopbackCompatibilityPort::default());
+    let service = ApplicationService::with_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&temp.database)
+            .with_capability_runtime_observations(
+                CapabilityRuntimeObservations::default()
+                    .with_build(
+                        "dem-provider.copernicus-aws.v1",
+                        BuildCapabilityState::Available,
+                    )
+                    .with_runtime(
+                        "dem-provider.copernicus-aws.v1",
+                        RuntimeReadinessState::Ready,
+                    )
+                    .with_build(
+                        "dem-provider.user-local.v1",
+                        BuildCapabilityState::Available,
+                    )
+                    .with_runtime("dem-provider.user-local.v1", RuntimeReadinessState::Ready)
+                    .with_build(
+                        "dem-provider.nisar-dem-asf.v1",
+                        BuildCapabilityState::Available,
+                    )
+                    .with_runtime(
+                        "dem-provider.nisar-dem-asf.v1",
+                        RuntimeReadinessState::Ready,
+                    )
+                    .with_credential("route.asf.nisar-dem.v1", CredentialReadinessState::Ready)
+                    .with_build(
+                        "dem-provider.opentopography.v1",
+                        BuildCapabilityState::Available,
+                    )
+                    .with_runtime(
+                        "dem-provider.opentopography.v1",
+                        RuntimeReadinessState::Ready,
+                    )
+                    .with_credential(
+                        "route.opentopography.srtm-gl1-ellipsoidal.v1",
+                        CredentialReadinessState::Ready,
+                    )
+                    .with_credential(
+                        "route.opentopography.aw3d30-ellipsoidal.v1",
+                        CredentialReadinessState::Ready,
+                    ),
+            ),
+        Arc::new(EmptySearch),
+        Arc::new(LoopbackDownloadWorker),
+    )
+    .attach_dem_operation_port(Arc::clone(&port) as Arc<dyn DemOperationPort>);
+    service
+        .workspace_open(&WorkspaceOpenRequest {
+            request_id: "rh1-clamp-ws-open".to_owned(),
+            workspace_id: "rh1-clamp-ws".to_owned(),
+            workspace_root: temp.root.clone(),
+            workspace_name: "RH1 Clamp".to_owned(),
+            expected_revision: None,
+        })
+        .unwrap();
+    let project = service
+        .project_create(&WorkspaceNamedNodeRequest {
+            request_id: "rh1-clamp-project".to_owned(),
+            parent_id: "rh1-clamp-ws".to_owned(),
+            expected_revision: 1,
+            name: "RH1 Clamp".to_owned(),
+        })
+        .unwrap();
+    let region = service
+        .region_create(&WorkspaceNamedNodeRequest {
+            request_id: "rh1-clamp-region".to_owned(),
+            parent_id: project.project_id.clone().unwrap(),
+            expected_revision: project.revision,
+            name: "RH1 Clamp region".to_owned(),
+        })
+        .unwrap();
+    let region_id = region.region_id.clone().unwrap();
+    service
+        .bind_region_aoi(&ApplicationBindRegionAoiRequest {
+            request_id: "rh1-clamp-aoi".to_owned(),
+            region_id: region_id.clone(),
+            expected_revision: None,
+            source_kind: "manual_bbox".to_owned(),
+            geometry: geometry(),
+            bbox: vec![100.0, 30.0, 101.0, 31.0],
+            crs: "EPSG:4326".to_owned(),
+            display_name: "RH1 Clamp region".to_owned(),
+            bound_at: "2026-12-25T00:00:00Z".to_owned(),
+        })
+        .unwrap();
+
+    for (idx, (dataset, provider, resource_id, capability_id, source_datum, expected_convert)) in [
+        (
+            "NISAR_DEM",
+            "NISAR_DEM_ASF",
+            "dem.nisar-dem.v1",
+            "capability.dem.nisar-dem.download.v1",
+            None,
+            false,
+        ),
+        (
+            "NISAR_DEM",
+            "NISAR_DEM_ASF",
+            "dem.nisar-dem.v1",
+            "capability.dem.nisar-dem.download.v1",
+            Some("auto".to_owned()),
+            false,
+        ),
+        (
+            "SRTM_GL1_ELLIPSOIDAL",
+            "OPENTOPOGRAPHY",
+            "dem.srtm-gl1-ellipsoidal.v1",
+            "capability.dem.srtm-gl1-ellipsoidal.download.v1",
+            None,
+            false,
+        ),
+        (
+            "AW3D30_ELLIPSOIDAL",
+            "OPENTOPOGRAPHY",
+            "dem.aw3d30-ellipsoidal.v1",
+            "capability.dem.aw3d30-ellipsoidal.download.v1",
+            Some("auto".to_owned()),
+            false,
+        ),
+        (
+            "COP30",
+            "COPERNICUS_AWS",
+            "dem.cop30.v1",
+            "capability.dem.cop30.aws-download.v1",
+            Some("WGS84_ELLIPSOID".to_owned()),
+            false,
+        ),
+        (
+            "USER_LOCAL",
+            "LOCAL_FILE",
+            "dem.user-local.v1",
+            "capability.dem.user-local.convert.v1",
+            Some("WGS84_ELLIPSOID".to_owned()),
+            false,
+        ),
+        (
+            "COP30",
+            "COPERNICUS_AWS",
+            "dem.cop30.v1",
+            "capability.dem.cop30.aws-download.v1",
+            None,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = service
+            .plan_dem_task(&DemTaskPlanRequest {
+                request_id: format!("req-clamp-{idx}-{dataset}"),
+                task_id: format!("task-clamp-{idx}-{dataset}"),
+                region_id: region_id.clone(),
+                resource_id: resource_id.to_owned(),
+                capability_id: capability_id.to_owned(),
+                dataset: dataset.to_owned(),
+                provider: provider.to_owned(),
+                operation: DemTaskOperation::Convert,
+                input_path: temp.root.join("in.tif"),
+                output_root: temp.root.clone(),
+                source_vertical_datum: source_datum,
+                target_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
+                output_mode: None,
+                convert_to_wgs84_ellipsoid: Some(true),
+                export_sarscape: Some(true),
+                created_at: "2026-12-25T00:00:00Z".to_owned(),
+            })
+            .expect("plan_dem_task");
+        assert_eq!(
+            plan.convert_to_wgs84_ellipsoid, expected_convert,
+            "plan_dem_task clamp mismatch for dataset={dataset}"
+        );
+        assert!(plan.export_sarscape);
+    }
+
+    let _ = service
+        .standalone_dem(&insar_application_service::StandaloneDemRequest {
+            request_id: "sd-clamp-nisar".to_owned(),
+            dataset: "NISAR_DEM".to_owned(),
+            provider: "NISAR_DEM_ASF".to_owned(),
+            operation: DemTaskOperation::Convert,
+            input_path: temp.root.join("in.tif"),
+            output_root: temp.root.clone(),
+            bbox: None,
+            source_vertical_datum: Some("auto".to_owned()),
+            target_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
+            output_mode: None,
+            convert_to_wgs84_ellipsoid: Some(true),
+            export_sarscape: Some(true),
+        })
+        .expect("standalone_dem NISAR_DEM");
+
+    let _ = service
+        .standalone_dem(&insar_application_service::StandaloneDemRequest {
+            request_id: "sd-clamp-explicit".to_owned(),
+            dataset: "USER_LOCAL".to_owned(),
+            provider: "LOCAL_FILE".to_owned(),
+            operation: DemTaskOperation::Convert,
+            input_path: temp.root.join("in.tif"),
+            output_root: temp.root.clone(),
+            bbox: None,
+            source_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
+            target_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
+            output_mode: None,
+            convert_to_wgs84_ellipsoid: Some(true),
+            export_sarscape: Some(false),
+        })
+        .expect("standalone_dem explicit WGS84_ELLIPSOID");
+
+    let payloads = port.payloads.lock().unwrap();
+    assert_eq!(payloads.len(), 2);
+    for payload in payloads.iter() {
+        assert_eq!(
+            payload
+                .get("convert_to_wgs84_ellipsoid")
+                .and_then(Value::as_bool),
+            Some(false),
+            "standalone_dem must clamp convert_to_wgs84_ellipsoid to false for WGS84_ELLIPSOID",
+        );
+        assert_eq!(
+            payload.get("target_vertical_datum").and_then(Value::as_str),
+            Some("WGS84_ELLIPSOID"),
+        );
+    }
 
     service.shutdown().unwrap();
 }

@@ -1032,6 +1032,8 @@ fn native_dem_download_with_progress(
 
     if export_options.requires_native_gis() && window_count <= 1 {
         progress(insar_application_service::DemTransferEvent::PostProcessingStarted);
+    } else {
+        progress(insar_application_service::DemTransferEvent::TransferPhaseFinished);
     }
     let preparation =
         prepare_native_dem_download_output(engine, &provider, &source_paths, &input, bbox)?;

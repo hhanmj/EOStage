@@ -1283,7 +1283,8 @@ fn core_restore_groups_active_items_by_progress_and_a_phase_row_sets_no_total() 
             without_progress: 2,
             transferring: 0,
             idle: 0,
-            waiting: 0
+            waiting: 0,
+            post_processing: false,
         }
     );
     let progress = |item_id: &str, bytes_completed, bytes_per_second| DownloadItemProgress {
@@ -1308,7 +1309,8 @@ fn core_restore_groups_active_items_by_progress_and_a_phase_row_sets_no_total() 
             without_progress: 0,
             transferring: 1,
             idle: 1,
-            waiting: 0
+            waiting: 0,
+            post_processing: false,
         }
     );
     let phase_row_total: Option<i64> = Connection::open(database.path())
@@ -1395,7 +1397,8 @@ fn core_restore_counts_a_queued_row_of_an_active_item_as_waiting() {
             without_progress: 0,
             transferring: 0,
             idle: 1,
-            waiting: 1
+            waiting: 1,
+            post_processing: false,
         }
     );
     // Admitted after waiting: the item produces its output again.
@@ -1408,7 +1411,8 @@ fn core_restore_counts_a_queued_row_of_an_active_item_as_waiting() {
             without_progress: 0,
             transferring: 0,
             idle: 2,
-            waiting: 0
+            waiting: 0,
+            post_processing: false,
         }
     );
 }

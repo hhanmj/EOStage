@@ -209,6 +209,8 @@ export interface StoreTaskSummary {
     transferring: number;
     idle: number;
     waiting: number;
+    /** True only while the worker explicitly signalled local post-processing. */
+    post_processing?: boolean;
   } | null;
   /** Frozen operation metadata; absent on older task-overview payloads. */
   operation?: GeneratedTaskOverviewOperation | null;
@@ -465,6 +467,8 @@ export interface ApplicationTask {
     transferring: number;
     idle: number;
     waiting: number;
+    /** True only while the worker explicitly signalled local post-processing. */
+    post_processing?: boolean;
   } | null;
 }
 

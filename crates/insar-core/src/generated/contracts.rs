@@ -1810,6 +1810,8 @@ pub struct TaskOverviewActiveProgress {
     pub transferring: u64,
     pub idle: u64,
     pub waiting: u64,
+    #[serde(default)]
+    pub post_processing: bool,
 }
 
 impl TaskOverviewActiveProgress {

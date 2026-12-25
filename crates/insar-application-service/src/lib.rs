@@ -1483,6 +1483,11 @@ pub enum DemTransferEvent {
     BodyStarted,
     BytesReceived(u64),
     BodyStopped,
+    /// All HTTP tile transfers for this DEM item finished without entering
+    /// GDAL/geoid/SARscape post-processing (e.g. raw-only mosaic or a single
+    /// window of an antimeridian task before finalization). Drops speed to 0
+    /// without setting `post_processing = true`.
+    TransferPhaseFinished,
     PostProcessingStarted,
 }
 
@@ -3237,6 +3242,9 @@ struct ServiceRuntime {
     /// The production worker's shared Earthdata session, for task admission.
     earthdata_sessions: Option<Arc<dyn insar_download::EarthdataSessionOwner>>,
     channel_policies: insar_core::ChannelProxyPolicies,
+    /// Live transfer/post-processing activity shared with `NativeDemDownloadWorker`
+    /// so snapshots surface explicit `post_processing` without altering SQLite.
+    dem_transfer_activity: Option<Arc<insar_download::TaskTransferActivityRegistry>>,
 }
 
 impl ServiceRuntime {
@@ -3273,7 +3281,7 @@ impl ServiceRuntime {
 }
 
 struct NativeDemDownloadWorker {
-    transfer_activity: insar_download::TaskTransferActivityRegistry,
+    transfer_activity: Arc<insar_download::TaskTransferActivityRegistry>,
     base: Arc<dyn DownloadWorker>,
     port: Arc<dyn DemOperationPort>,
     store: Option<SharedTaskStore>,
@@ -3403,6 +3411,8 @@ impl NativeDemDownloadWorker {
         &self,
         work: &DownloadWork,
         operation: &TaskOperationDescriptor,
+        interrupted: &(dyn Fn() -> bool + Sync),
+        progress: &mut dyn FnMut(DemTransferEvent),
     ) -> Result<(), String> {
         let window_count = work
             .item
@@ -3484,9 +3494,12 @@ impl NativeDemDownloadWorker {
             "window_count".to_owned(),
             Value::Number(window_count.into()),
         );
-        let result = self
-            .port
-            .call("dem_finalize_windows", Value::Object(payload));
+        let result = self.port.call_with_transfer_progress(
+            "dem_finalize_windows",
+            Value::Object(payload),
+            interrupted,
+            progress,
+        );
         let accepted = matches!(
             &result,
             Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true)
@@ -3683,64 +3696,103 @@ impl DownloadWorker for NativeDemDownloadWorker {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let interrupted = || control.is_cancelled() || control.is_paused();
+        let entered_post_processing = std::cell::Cell::new(false);
+        struct PostProcessingResetGuard<'a> {
+            activity: &'a insar_download::TaskTransferActivityRegistry,
+            task_id: String,
+            entered: &'a std::cell::Cell<bool>,
+        }
+        impl Drop for PostProcessingResetGuard<'_> {
+            fn drop(&mut self) {
+                if self.entered.get() {
+                    let _ = self.activity.set_post_processing(&self.task_id, false);
+                }
+            }
+        }
+        let _post_processing_guard = PostProcessingResetGuard {
+            activity: self.transfer_activity.as_ref(),
+            task_id: task_id.clone(),
+            entered: &entered_post_processing,
+        };
+        let mut last_positive_bps = 0.0_f64;
+        let mut handle_dem_transfer_event = |event: DemTransferEvent| {
+            let observed_at = std::time::Instant::now();
+            let (sample, emit_progress, force_zero_rate) = match event {
+                DemTransferEvent::BodyStarted => (
+                    self.transfer_activity
+                        .body_started(&task_id, &item_id, 1, observed_at),
+                    true,
+                    false,
+                ),
+                DemTransferEvent::BytesReceived(bytes) => (
+                    self.transfer_activity
+                        .observe_bytes(&task_id, &item_id, 1, bytes, observed_at),
+                    true,
+                    false,
+                ),
+                DemTransferEvent::BodyStopped => (
+                    self.transfer_activity
+                        .body_stopped(&task_id, &item_id, 1, observed_at),
+                    false,
+                    false,
+                ),
+                DemTransferEvent::TransferPhaseFinished => {
+                    last_positive_bps = 0.0;
+                    (
+                        self.transfer_activity
+                            .body_stopped(&task_id, &item_id, 1, observed_at),
+                        true,
+                        true,
+                    )
+                }
+                DemTransferEvent::PostProcessingStarted => {
+                    last_positive_bps = 0.0;
+                    entered_post_processing.set(true);
+                    let _ = self.transfer_activity.set_post_processing(&task_id, true);
+                    (
+                        self.transfer_activity
+                            .body_stopped(&task_id, &item_id, 1, observed_at),
+                        true,
+                        true,
+                    )
+                }
+            };
+            if emit_progress && (sample.is_ok() || force_zero_rate) {
+                // Source tile bytes are not the size of the final cropped raster.
+                // Preserve the last positive tile rate across subsequent tile
+                // <1s warmups so speed never flickers back to 0.0 mid-download.
+                let bps = if force_zero_rate {
+                    0.0
+                } else {
+                    let measured = self
+                        .transfer_activity
+                        .member_bytes_per_second(&task_id, &item_id, 1)
+                        .unwrap_or(0.0);
+                    if measured > 0.0 {
+                        last_positive_bps = measured;
+                        measured
+                    } else {
+                        last_positive_bps
+                    }
+                };
+                progress(DownloadItemProgress {
+                    task_id: task_id.clone(),
+                    item_id: item_id.clone(),
+                    status: DownloadItemStatus::Active,
+                    bytes_completed: 0,
+                    total_bytes: None,
+                    bytes_per_second: bps,
+                    attempt: 1,
+                    updated_at: now(),
+                });
+            }
+        };
         let operation_result = self.port.call_with_transfer_progress(
             operation.approved_worker_operation.as_str(),
             Value::Object(payload),
-            &|| control.is_cancelled() || control.is_paused(),
-            &mut |event| {
-                let observed_at = std::time::Instant::now();
-                let (sample, emit_progress, force_zero_rate) = match event {
-                    DemTransferEvent::BodyStarted => (
-                        self.transfer_activity
-                            .body_started(&task_id, &item_id, 1, observed_at),
-                        true,
-                        false,
-                    ),
-                    DemTransferEvent::BytesReceived(bytes) => (
-                        self.transfer_activity.observe_bytes(
-                            &task_id,
-                            &item_id,
-                            1,
-                            bytes,
-                            observed_at,
-                        ),
-                        true,
-                        false,
-                    ),
-                    DemTransferEvent::BodyStopped => (
-                        self.transfer_activity
-                            .body_stopped(&task_id, &item_id, 1, observed_at),
-                        false,
-                        false,
-                    ),
-                    DemTransferEvent::PostProcessingStarted => (
-                        self.transfer_activity
-                            .body_stopped(&task_id, &item_id, 1, observed_at),
-                        true,
-                        true,
-                    ),
-                };
-                if emit_progress && (sample.is_ok() || force_zero_rate) {
-                    // Source tile bytes are not the size of the final cropped raster.
-                    let bps = if force_zero_rate {
-                        0.0
-                    } else {
-                        self.transfer_activity
-                            .member_bytes_per_second(&task_id, &item_id, 1)
-                            .unwrap_or(0.0)
-                    };
-                    progress(DownloadItemProgress {
-                        task_id: task_id.clone(),
-                        item_id: item_id.clone(),
-                        status: DownloadItemStatus::Active,
-                        bytes_completed: 0,
-                        total_bytes: None,
-                        bytes_per_second: bps,
-                        attempt: 1,
-                        updated_at: now(),
-                    });
-                }
-            },
+            &interrupted,
+            &mut handle_dem_transfer_event,
         );
         if control.is_cancelled() {
             return DownloadItemResult {
@@ -3756,8 +3808,8 @@ impl DownloadWorker for NativeDemDownloadWorker {
         }
         if control.is_paused() {
             return DownloadItemResult {
-                task_id,
-                item_id,
+                task_id: task_id.clone(),
+                item_id: item_id.clone(),
                 outcome: DownloadOutcome::Interrupted,
                 destination,
                 bytes_written: 0,
@@ -3769,7 +3821,12 @@ impl DownloadWorker for NativeDemDownloadWorker {
         match operation_result {
             Ok(result) if result.get("ok").and_then(Value::as_bool) == Some(true) => {
                 if operation.approved_worker_operation == "dem_download" {
-                    if let Err(err) = self.finalize_dem_windows_if_ready(&work, operation) {
+                    if let Err(err) = self.finalize_dem_windows_if_ready(
+                        &work,
+                        operation,
+                        &interrupted,
+                        &mut handle_dem_transfer_event,
+                    ) {
                         let failure = if err.starts_with("GIS_ENGINE_UNAVAILABLE")
                             || err.starts_with("VERTICAL_GRID_MISSING")
                             || err.starts_with("VERTICAL_GRID_IDENTITY_MISMATCH")
@@ -5401,9 +5458,11 @@ impl ApplicationService {
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let readiness = ServiceReadiness::store_ready(&guard.health()?);
-        let core = guard
+        let mut core = guard
             .core_restore(include_terminal)
             .map_err(ApplicationServiceError::from)?;
+        drop(guard);
+        self.overlay_live_dem_post_processing(&mut core);
         Ok(CoreServiceSnapshot::from_parts(readiness, core))
     }
 
@@ -6579,9 +6638,18 @@ impl ApplicationService {
                 }),
             );
         }
-        if let Some(source) = request.source_vertical_datum.as_ref() {
-            let source = resolve_standalone_dem_source_datum(&request.dataset, source);
-            payload.insert("source_vertical_datum".to_owned(), Value::String(source));
+        let source_vertical_datum = request
+            .source_vertical_datum
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|source| resolve_standalone_dem_source_datum(&request.dataset, source))
+            .unwrap_or_else(|| standalone_dem_source_datum(&request.dataset).to_owned());
+        if request.source_vertical_datum.is_some() {
+            payload.insert(
+                "source_vertical_datum".to_owned(),
+                Value::String(source_vertical_datum.clone()),
+            );
         }
         if let Some(target) = request.target_vertical_datum.as_ref() {
             payload.insert(
@@ -6604,12 +6672,15 @@ impl ApplicationService {
             .output_mode
             .as_deref()
             .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("sarscape"));
-        let export_options = resolve_dem_export_options_from_flags(
+        let mut export_options = resolve_dem_export_options_from_flags(
             request.convert_to_wgs84_ellipsoid,
             request.export_sarscape,
             legacy_ellipsoid,
             legacy_sarscape,
         );
+        if source_vertical_datum.eq_ignore_ascii_case("WGS84_ELLIPSOID") {
+            export_options.convert_to_wgs84_ellipsoid = false;
+        }
         payload.insert(
             "convert_to_wgs84_ellipsoid".to_owned(),
             Value::Bool(export_options.convert_to_wgs84_ellipsoid),
@@ -6620,18 +6691,7 @@ impl ApplicationService {
         );
         payload.insert(
             "target_vertical_datum".to_owned(),
-            Value::String(
-                export_options.target_vertical_datum(
-                    request
-                        .source_vertical_datum
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(ToOwned::to_owned)
-                        .as_deref()
-                        .unwrap_or("EGM2008"),
-                ),
-            ),
+            Value::String(export_options.target_vertical_datum(&source_vertical_datum)),
         );
         let operation = dem_worker_operation(&request.operation);
         let result = self
@@ -6866,7 +6926,7 @@ impl ApplicationService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
+            .map(|source| resolve_standalone_dem_source_datum(&request.dataset, source))
             .unwrap_or_else(|| standalone_dem_source_datum(&request.dataset).to_owned());
         let legacy_ellipsoid = request
             .target_vertical_datum
@@ -6880,12 +6940,15 @@ impl ApplicationService {
             .output_mode
             .as_deref()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
-        let options = resolve_dem_export_options_from_flags(
+        let mut options = resolve_dem_export_options_from_flags(
             request.convert_to_wgs84_ellipsoid,
             request.export_sarscape,
             legacy_ellipsoid,
             legacy_sarscape,
         );
+        if source_vertical_datum.eq_ignore_ascii_case("WGS84_ELLIPSOID") {
+            options.convert_to_wgs84_ellipsoid = false;
+        }
         Ok(DemTaskPlan {
             request_id: request.request_id.clone(),
             task_id: request.task_id.clone(),
@@ -14126,6 +14189,7 @@ impl ApplicationService {
                 capability_observations: CapabilityRuntimeObservations::default(),
                 earthdata_sessions: None,
                 channel_policies: insar_core::ChannelProxyPolicies::default(),
+                dem_transfer_activity: None,
             });
         };
         let channel_policies = self.channel_proxy_policies();
@@ -14242,15 +14306,21 @@ impl ApplicationService {
         let cdse_session_pair = cdse_runtime
             .as_ref()
             .map(|rt| (Arc::clone(&rt.session), RwLock::new(rt.network_policy)));
+        let mut dem_transfer_activity: Option<Arc<insar_download::TaskTransferActivityRegistry>> =
+            None;
         let worker: Arc<dyn DownloadWorker> = match self.dem_operation_port.as_ref() {
-            Some(port) => Arc::new(NativeDemDownloadWorker {
-                base: worker,
-                port: Arc::clone(port),
-                store: Some(Arc::clone(&store)),
-                completed_dem_windows: Mutex::new(BTreeMap::new()),
-                transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
-                cdse_session: cdse_session_pair,
-            }),
+            Some(port) => {
+                let activity = Arc::new(insar_download::TaskTransferActivityRegistry::default());
+                dem_transfer_activity = Some(Arc::clone(&activity));
+                Arc::new(NativeDemDownloadWorker {
+                    base: worker,
+                    port: Arc::clone(port),
+                    store: Some(Arc::clone(&store)),
+                    completed_dem_windows: Mutex::new(BTreeMap::new()),
+                    transfer_activity: activity,
+                    cdse_session: cdse_session_pair,
+                })
+            }
             None => worker,
         };
         let worker: Arc<dyn DownloadWorker> = Arc::new(Sentinel2L1cBandWorker {
@@ -14307,6 +14377,7 @@ impl ApplicationService {
             capability_observations,
             earthdata_sessions,
             channel_policies,
+            dem_transfer_activity,
         })
     }
 
@@ -14623,6 +14694,22 @@ impl ApplicationService {
         })
     }
 
+    fn overlay_live_dem_post_processing(&self, core: &mut insar_store::StoreCoreRestore) {
+        self.overlay_live_dem_post_processing_tasks(&mut core.tasks);
+    }
+
+    pub(crate) fn overlay_live_dem_post_processing_tasks(
+        &self,
+        tasks: &mut [insar_store::StoreTaskSummary],
+    ) {
+        let Ok(runtime) = self.runtime.read() else {
+            return;
+        };
+        if let Some(rt) = runtime.as_ref() {
+            overlay_dem_post_processing_on_tasks(tasks, rt.dem_transfer_activity.as_deref());
+        }
+    }
+
     fn snapshot_from_runtime(
         runtime: &ServiceRuntime,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
@@ -14631,7 +14718,12 @@ impl ApplicationService {
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let readiness = ServiceReadiness::store_ready(&store.health()?);
-        let core = store.core_restore(true)?;
+        let mut core = store.core_restore(true)?;
+        drop(store);
+        overlay_dem_post_processing_on_tasks(
+            &mut core.tasks,
+            runtime.dem_transfer_activity.as_deref(),
+        );
         Ok(CoreServiceSnapshot::from_parts(readiness, core))
     }
 
@@ -14640,6 +14732,21 @@ impl ApplicationService {
             Err(ApplicationServiceError::ShuttingDown)
         } else {
             Ok(())
+        }
+    }
+}
+
+fn overlay_dem_post_processing_on_tasks(
+    tasks: &mut [insar_store::StoreTaskSummary],
+    dem_transfer_activity: Option<&insar_download::TaskTransferActivityRegistry>,
+) {
+    let Some(activity) = dem_transfer_activity else {
+        return;
+    };
+    for task in tasks {
+        if task.status == TaskLifecycleStatus::Running && activity.is_post_processing(&task.task_id)
+        {
+            task.active_progress.post_processing = true;
         }
     }
 }
@@ -22320,6 +22427,7 @@ mod tests {
                 active_millis: 12_345,
                 active_count: 1,
                 bytes_per_second: 4_096.0,
+                post_processing: false,
             })
         }
 
@@ -22348,7 +22456,7 @@ mod tests {
             port: Arc::new(UnusedDemPort),
             store: None,
             completed_dem_windows: Mutex::new(BTreeMap::new()),
-            transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
+            transfer_activity: Arc::new(insar_download::TaskTransferActivityRegistry::default()),
             cdse_session: None,
         };
         assert_eq!(
@@ -22358,6 +22466,7 @@ mod tests {
                 active_millis: 12_345,
                 active_count: 1,
                 bytes_per_second: 4_096.0,
+                post_processing: false,
             })
         );
         let start = std::time::Instant::now() - std::time::Duration::from_secs(2);
@@ -22398,6 +22507,277 @@ mod tests {
         assert_eq!(stopped.bytes_per_second, 0.0);
         assert_eq!(stopped.active_count, 0);
         assert!(stopped.active_millis >= active.active_millis);
+    }
+
+    fn make_dem_download_work(
+        task_id: &str,
+        item_id: &str,
+        candidate_ids: &[&str],
+        window_count: u64,
+        output_root: &std::path::Path,
+        convert: bool,
+    ) -> insar_download::DownloadWork {
+        let mut op_payload = serde_json::Map::new();
+        op_payload.insert(
+            "input_path".to_owned(),
+            Value::String(output_root.join("dem.tif").to_string_lossy().into_owned()),
+        );
+        op_payload.insert(
+            "output_root".to_owned(),
+            Value::String(output_root.to_string_lossy().into_owned()),
+        );
+        op_payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(convert),
+        );
+        op_payload.insert("export_sarscape".to_owned(), Value::Bool(false));
+        op_payload.insert(
+            "window_count".to_owned(),
+            Value::Number(window_count.into()),
+        );
+
+        let candidates = candidate_ids
+            .iter()
+            .map(|cid| {
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "window_count".to_owned(),
+                    Value::Number(window_count.into()),
+                );
+                insar_core::SnapshotItem {
+                    item_id: (*cid).to_owned(),
+                    provider_id: "COPERNICUS_AWS_COG".to_owned(),
+                    display_name: format!("{cid}.tif"),
+                    acquisition_datetime: None,
+                    footprint_geojson: None,
+                    metadata: serde_json::Map::new(),
+                    payload,
+                    asset_access: None,
+                    execution_policy: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let item = candidates
+            .iter()
+            .find(|c| c.item_id == item_id)
+            .cloned()
+            .expect("target item_id must be in candidate_ids");
+        let task = insar_core::FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: format!("batch-{task_id}"),
+            provider_id: "COPERNICUS_AWS_COG".to_owned(),
+            created_at: "2026-12-25T00:00:00Z".to_owned(),
+            aoi_name: "test-aoi".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates,
+            initial_selected_item_ids: candidate_ids.iter().map(|s| (*s).to_owned()).collect(),
+            output_root: output_root.to_path_buf(),
+            layout: insar_core::DownloadLayout::Direct,
+            operation: Some(insar_core::TaskOperationDescriptor {
+                operation_id: format!("op-{task_id}"),
+                kind: "dem".to_owned(),
+                phase: "download".to_owned(),
+                region_id: "standalone".to_owned(),
+                approved_worker_operation: "dem_download".to_owned(),
+                payload: op_payload,
+            }),
+            orbit_association: None,
+        };
+        insar_download::DownloadWork { task, item }
+    }
+
+    #[test]
+    fn native_dem_worker_fast_tile_and_raw_only_never_enter_post_processing() {
+        use crate::DemTransferEvent;
+        struct RawMultiTilePort {
+            activity: Arc<insar_download::TaskTransferActivityRegistry>,
+            saw_post_processing_during_tiles: std::sync::atomic::AtomicBool,
+        }
+        impl DemOperationPort for RawMultiTilePort {
+            fn call(&self, _operation: &str, _payload: Value) -> Result<Value, String> {
+                panic!("dem_download must use call_with_transfer_progress")
+            }
+            fn call_with_transfer_progress(
+                &self,
+                operation: &str,
+                _payload: Value,
+                _interrupted: &(dyn Fn() -> bool + Sync),
+                progress: &mut dyn FnMut(DemTransferEvent),
+            ) -> Result<Value, String> {
+                assert_eq!(operation, "dem_download");
+                progress(DemTransferEvent::BodyStarted);
+                progress(DemTransferEvent::BytesReceived(128 * 1024));
+                if self.activity.is_post_processing("dem-raw-fast") {
+                    self.saw_post_processing_during_tiles
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                progress(DemTransferEvent::BodyStopped);
+                progress(DemTransferEvent::BodyStarted);
+                progress(DemTransferEvent::BytesReceived(256 * 1024));
+                if self.activity.is_post_processing("dem-raw-fast") {
+                    self.saw_post_processing_during_tiles
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                progress(DemTransferEvent::BodyStopped);
+                progress(DemTransferEvent::TransferPhaseFinished);
+                if self.activity.is_post_processing("dem-raw-fast") {
+                    self.saw_post_processing_during_tiles
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
+        }
+
+        let activity = Arc::new(insar_download::TaskTransferActivityRegistry::default());
+        let port = Arc::new(RawMultiTilePort {
+            activity: Arc::clone(&activity),
+            saw_post_processing_during_tiles: std::sync::atomic::AtomicBool::new(false),
+        });
+        let worker = NativeDemDownloadWorker {
+            base: Arc::new(TelemetryOnlyWorker),
+            port: port.clone(),
+            store: None,
+            completed_dem_windows: Mutex::new(BTreeMap::new()),
+            transfer_activity: Arc::clone(&activity),
+            cdse_session: None,
+        };
+        let out_dir = std::env::temp_dir().join(format!("dem-raw-fast-{}", Uuid::new_v4()));
+        let work = make_dem_download_work("dem-raw-fast", "win-1", &["win-1"], 1, &out_dir, false);
+        let mut events = Vec::new();
+        let result = insar_download::DownloadWorker::execute(
+            &worker,
+            work,
+            insar_download::WorkerControl::default(),
+            &mut |p| events.push(p),
+        );
+        assert_eq!(result.outcome, insar_core::DownloadOutcome::Completed);
+        assert!(
+            !port
+                .saw_post_processing_during_tiles
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "fast <1s tiles, multi-tile boundary, and raw-only TransferPhaseFinished must never set post_processing",
+        );
+        assert!(!activity.is_post_processing("dem-raw-fast"));
+        assert_eq!(
+            events.last().map(|p| p.bytes_per_second),
+            Some(0.0),
+            "raw-only TransferPhaseFinished must drop bytes_per_second cleanly to 0.0",
+        );
+    }
+
+    #[test]
+    fn native_dem_worker_antimeridian_finalize_emits_post_processing_via_progress_callback() {
+        use crate::DemTransferEvent;
+        struct AntimeridianPort {
+            activity: Arc<insar_download::TaskTransferActivityRegistry>,
+            finalize_used_progress_callback: std::sync::atomic::AtomicBool,
+            post_processing_active_in_finalize: std::sync::atomic::AtomicBool,
+        }
+        impl DemOperationPort for AntimeridianPort {
+            fn call(&self, operation: &str, _payload: Value) -> Result<Value, String> {
+                panic!("unexpected call({operation}) -- must use call_with_transfer_progress");
+            }
+            fn call_with_transfer_progress(
+                &self,
+                operation: &str,
+                _payload: Value,
+                _interrupted: &(dyn Fn() -> bool + Sync),
+                progress: &mut dyn FnMut(DemTransferEvent),
+            ) -> Result<Value, String> {
+                match operation {
+                    "dem_download" => {
+                        progress(DemTransferEvent::BodyStarted);
+                        progress(DemTransferEvent::BytesReceived(64 * 1024));
+                        progress(DemTransferEvent::BodyStopped);
+                        progress(DemTransferEvent::TransferPhaseFinished);
+                        Ok(serde_json::json!({ "ok": true }))
+                    }
+                    "dem_finalize_windows" => {
+                        self.finalize_used_progress_callback
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        progress(DemTransferEvent::PostProcessingStarted);
+                        if self.activity.is_post_processing("dem-antimeridian") {
+                            self.post_processing_active_in_finalize
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(serde_json::json!({ "ok": true }))
+                    }
+                    other => panic!("unexpected operation {other}"),
+                }
+            }
+        }
+
+        let activity = Arc::new(insar_download::TaskTransferActivityRegistry::default());
+        let port = Arc::new(AntimeridianPort {
+            activity: Arc::clone(&activity),
+            finalize_used_progress_callback: std::sync::atomic::AtomicBool::new(false),
+            post_processing_active_in_finalize: std::sync::atomic::AtomicBool::new(false),
+        });
+        let worker = NativeDemDownloadWorker {
+            base: Arc::new(TelemetryOnlyWorker),
+            port: port.clone(),
+            store: None,
+            completed_dem_windows: Mutex::new(BTreeMap::new()),
+            transfer_activity: Arc::clone(&activity),
+            cdse_session: None,
+        };
+        let out_dir = std::env::temp_dir().join(format!("dem-anti-{}", Uuid::new_v4()));
+        let work1 = make_dem_download_work(
+            "dem-antimeridian",
+            "win-1",
+            &["win-1", "win-2"],
+            2,
+            &out_dir,
+            true,
+        );
+        let res1 = insar_download::DownloadWorker::execute(
+            &worker,
+            work1,
+            insar_download::WorkerControl::default(),
+            &mut |_| {},
+        );
+        assert_eq!(res1.outcome, insar_core::DownloadOutcome::Completed);
+        assert!(
+            !port
+                .finalize_used_progress_callback
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "window 1 alone must not finalize",
+        );
+        assert!(!activity.is_post_processing("dem-antimeridian"));
+
+        let work2 = make_dem_download_work(
+            "dem-antimeridian",
+            "win-2",
+            &["win-1", "win-2"],
+            2,
+            &out_dir,
+            true,
+        );
+        let mut events = Vec::new();
+        let res2 = insar_download::DownloadWorker::execute(
+            &worker,
+            work2,
+            insar_download::WorkerControl::default(),
+            &mut |p| events.push(p),
+        );
+        assert_eq!(res2.outcome, insar_core::DownloadOutcome::Completed);
+        assert!(
+            port.finalize_used_progress_callback
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "window 2 must call dem_finalize_windows via call_with_transfer_progress",
+        );
+        assert!(
+            port.post_processing_active_in_finalize
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "PostProcessingStarted during dem_finalize_windows must set post_processing == true",
+        );
+        assert!(
+            !activity.is_post_processing("dem-antimeridian"),
+            "post_processing must be cleared once execute returns",
+        );
+        assert_eq!(events.last().map(|p| p.bytes_per_second), Some(0.0));
     }
 
     #[test]

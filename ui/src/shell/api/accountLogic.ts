@@ -101,6 +101,7 @@ export function isDemTaskConvertingPhase(
       transferring: number;
       idle: number;
       waiting: number;
+      post_processing?: boolean;
     } | null;
     items_count?: number;
     completed_items_count?: number;
@@ -143,27 +144,20 @@ export function isDemTaskConvertingPhase(
   ) {
     return false;
   }
+  // Authoritative backend phase signal: `active_progress.post_processing` is
+  // set ONLY when the worker explicitly emits `DemTransferEvent::PostProcessingStarted`
+  // for local GDAL/geoid/SARscape conversion or antimeridian window merge.
+  // Never infer conversion from `active_progress.idle > 0 && network_bytes_received > 0`,
+  // which false-triggers during <1s tile rate-window warmups and inter-tile boundaries.
+  if (task.active_progress) {
+    return task.active_progress.post_processing === true;
+  }
   const hasActiveSpeed =
     typeof task.bytes_per_second === "number" &&
     Number.isFinite(task.bytes_per_second) &&
     task.bytes_per_second > 0;
   if (hasActiveSpeed) {
     return false;
-  }
-  // Authoritative backend phase signal: online DEM worker emits a zero-rate
-  // active progress row (`active_progress.idle > 0`, `transferring === 0`)
-  // right when tile download finishes and local mosaicking/datum/SARscape
-  // post-processing starts.
-  if (task.active_progress) {
-    if (task.active_progress.transferring > 0) {
-      return false;
-    }
-    if (
-      task.active_progress.idle > 0 &&
-      (task.network_bytes_received ?? 0) > 0
-    ) {
-      return true;
-    }
   }
   const items =
     loadedSceneItems && loadedSceneItems.length > 0
