@@ -18,6 +18,8 @@ struct CachedCatalogs {
     catalogs: Vec<StacIndexCatalog>,
 }
 
+const MAX_STAC_CACHE_ENTRIES: usize = 16;
+
 static STAC_INDEX_CACHE: OnceLock<Mutex<HashMap<String, CachedCatalogs>>> = OnceLock::new();
 
 fn cache_map() -> &'static Mutex<HashMap<String, CachedCatalogs>> {
@@ -25,15 +27,25 @@ fn cache_map() -> &'static Mutex<HashMap<String, CachedCatalogs>> {
 }
 
 pub fn clear_stac_index_cache() {
-    if let Ok(mut guard) = cache_map().lock() {
-        guard.clear();
-    }
+    let mut guard = cache_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clear();
 }
 
 pub fn search_stac_index(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
 ) -> Result<(Vec<OpenScienceDatasetHit>, Option<u64>), OpenScienceError> {
+    if request.query.is_empty()
+        || request.bbox.is_some()
+        || request.year_from.is_some()
+        || request.year_to.is_some()
+        || request.license.is_some()
+    {
+        return Ok((Vec::new(), Some(0)));
+    }
+
     let base = validate_api_base_url(&config.stac_index_base_url, config.allow_loopback_base_urls)?;
     let cache_key = base.as_str().trim_end_matches('/').to_owned();
 
@@ -56,16 +68,6 @@ pub fn search_stac_index(
         })
         .filter(|cat| matches_query_tokens(cat, &query_tokens))
         .map(map_stac_catalog)
-        .filter(|hit| {
-            if let Some(filter_license) = &request.license {
-                let lc = filter_license.to_ascii_lowercase();
-                hit.license
-                    .as_deref()
-                    .is_some_and(|l| l.to_ascii_lowercase().contains(&lc))
-            } else {
-                true
-            }
-        })
         .collect();
 
     let total_matched = matched_hits.len() as u64;
@@ -90,11 +92,12 @@ fn load_catalogs_cached(
     config: &OpenScienceClientConfig,
 ) -> Result<Vec<StacIndexCatalog>, OpenScienceError> {
     if ttl > Duration::ZERO {
-        if let Ok(guard) = cache_map().lock() {
-            if let Some(entry) = guard.get(base_url) {
-                if entry.fetched_at.elapsed() < ttl {
-                    return Ok(entry.catalogs.clone());
-                }
+        let guard = cache_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get(base_url) {
+            if entry.fetched_at.elapsed() < ttl {
+                return Ok(entry.catalogs.clone());
             }
         }
     }
@@ -110,16 +113,29 @@ fn load_catalogs_cached(
     let payload: StacIndexPayload = read_bounded_json(response, "STAC Index")?;
     let catalogs = payload.into_catalogs();
 
-    if ttl > Duration::ZERO {
-        if let Ok(mut guard) = cache_map().lock() {
-            guard.insert(
-                base_url.to_owned(),
-                CachedCatalogs {
-                    fetched_at: Instant::now(),
-                    catalogs: catalogs.clone(),
-                },
-            );
+    if ttl > Duration::ZERO && !catalogs.is_empty() {
+        let mut guard = cache_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_STAC_CACHE_ENTRIES && !guard.contains_key(base_url) {
+            guard.retain(|_, entry| entry.fetched_at.elapsed() < ttl);
+            if guard.len() >= MAX_STAC_CACHE_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
         }
+        guard.insert(
+            base_url.to_owned(),
+            CachedCatalogs {
+                fetched_at: Instant::now(),
+                catalogs: catalogs.clone(),
+            },
+        );
     }
 
     Ok(catalogs)
@@ -196,12 +212,7 @@ fn map_stac_catalog(cat: StacIndexCatalog) -> OpenScienceDatasetHit {
         authors: Vec::new(),
         publisher: Some("STAC Index".to_owned()),
         publication_year: None,
-        license: cat
-            .access
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+        license: None,
         source: OpenScienceSource::StacIndex,
         landing_url,
         bbox: None,
@@ -345,6 +356,59 @@ mod tests {
         assert_eq!(total2, Some(1));
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].title, "Earth Search STAC API");
+        assert_eq!(hits2[0].license, None);
         assert!(hits2[0].keywords.iter().any(|k| k == "STAC API"));
+
+        // Filter-only bbox or year queries must not dump all STAC catalogs.
+        let bbox_only = OpenScienceSearchRequest {
+            bbox: Some([-122.0, 34.0, -118.0, 38.0]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("bbox_only");
+        let (bbox_hits, bbox_total) = search_stac_index(&bbox_only, &config).expect("bbox_only");
+        assert!(bbox_hits.is_empty());
+        assert_eq!(bbox_total, Some(0));
+
+        let year_only = OpenScienceSearchRequest {
+            year_from: Some(2024),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("year_only");
+        let (year_hits, year_total) = search_stac_index(&year_only, &config).expect("year_only");
+        assert!(year_hits.is_empty());
+        assert_eq!(year_total, Some(0));
+    }
+
+    #[test]
+    fn stac_index_does_not_cache_empty_catalog_lists() {
+        let empty_resp: &'static str =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+        let (addr, handle) = serve_once(empty_resp);
+        let base_url = format!("http://{addr}");
+        let config = OpenScienceClientConfig {
+            stac_index_base_url: base_url.clone(),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            stac_cache_ttl: Duration::from_secs(60),
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let req = OpenScienceSearchRequest {
+            query: "sentinel".to_owned(),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("req");
+        let (hits, total) = search_stac_index(&req, &config).expect("empty stac search");
+        assert!(hits.is_empty());
+        assert_eq!(total, Some(0));
+        handle.join().expect("server thread");
+
+        let guard = cache_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!guard.contains_key(&base_url));
     }
 }

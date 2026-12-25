@@ -3,11 +3,11 @@ use serde_json::Value;
 use url::Url;
 
 use super::models::{
-    bboxes_intersect, NormalizedSearchRequest, OpenScienceClientConfig, OpenScienceDatasetHit,
-    OpenScienceError, OpenScienceSource,
+    bboxes_intersect, escape_lucene_query, merge_bbox, NormalizedSearchRequest,
+    OpenScienceClientConfig, OpenScienceDatasetHit, OpenScienceError, OpenScienceSource,
 };
 use super::repo_files::{
-    build_http_client, read_bounded_json, route_doi_to_source, strip_html_tags,
+    build_http_client, normalize_doi, read_bounded_json, route_doi_to_source, strip_html_tags,
     validate_api_base_url, validate_public_https_url,
 };
 
@@ -40,9 +40,10 @@ pub fn search_datacite(
         .map_err(|err| OpenScienceError::Http(format!("DataCite request failed: {err}")))?;
 
     let payload: DataCiteResponse = read_bounded_json(response, "DataCite")?;
-    let total = payload.meta.and_then(|meta| meta.total);
+    let raw_count = payload.data.len();
+    let upstream_total = payload.meta.and_then(|meta| meta.total);
 
-    let mut hits = Vec::with_capacity(payload.data.len());
+    let mut hits = Vec::with_capacity(raw_count);
     for item in payload.data {
         let hit = map_datacite_item(item);
         if matches_request_filters(&hit, request) {
@@ -50,13 +51,22 @@ pub fn search_datacite(
         }
     }
 
+    let total = if raw_count > 0 && hits.len() < raw_count {
+        Some(hits.len() as u64)
+    } else {
+        upstream_total
+    };
+
     Ok((hits, total))
 }
 
 fn build_datacite_query(request: &NormalizedSearchRequest) -> String {
     let mut clauses = Vec::new();
     if !request.query.is_empty() {
-        clauses.push(request.query.clone());
+        let escaped = escape_lucene_query(&request.query);
+        if !escaped.is_empty() {
+            clauses.push(format!("({escaped})"));
+        }
     }
     match (request.year_from, request.year_to) {
         (Some(from), Some(to)) => {
@@ -69,6 +79,19 @@ fn build_datacite_query(request: &NormalizedSearchRequest) -> String {
             clauses.push(format!("publicationYear:[* TO {to}]"));
         }
         (None, None) => {}
+    }
+    if request.bbox.is_some() {
+        clauses.push("_exists_:geoLocations".to_owned());
+    }
+    if let Some(license) = &request.license {
+        let escaped_lic = escape_lucene_query(license);
+        if !escaped_lic.is_empty() {
+            if escaped_lic.contains(' ') {
+                clauses.push(format!("rightsList.rights:\"{escaped_lic}\""));
+            } else {
+                clauses.push(format!("rightsList.rightsIdentifier:*{escaped_lic}*"));
+            }
+        }
     }
     clauses.join(" AND ")
 }
@@ -110,13 +133,12 @@ pub(crate) fn map_datacite_item(item: DataCiteItem) -> OpenScienceDatasetHit {
     let doi = attrs
         .doi
         .as_deref()
-        .map(str::trim)
+        .map(normalize_doi)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
         .or_else(|| {
-            let id_trimmed = item.id.trim();
-            if id_trimmed.starts_with("10.") {
-                Some(id_trimmed.to_owned())
+            let normalized_id = normalize_doi(&item.id);
+            if normalized_id.starts_with("10.") {
+                Some(normalized_id)
             } else {
                 None
             }
@@ -297,11 +319,7 @@ fn extract_bbox(geo_locations: &[DataCiteGeoLocation]) -> Option<[f64; 4]> {
                 parse_coord(box_val.east_bound_longitude.as_ref()),
                 parse_coord(box_val.north_bound_latitude.as_ref()),
             ) {
-                if valid_lon_lat(west, south)
-                    && valid_lon_lat(east, north)
-                    && west <= east
-                    && south <= north
-                {
+                if valid_lon_lat(west, south) && valid_lon_lat(east, north) && south <= north {
                     union = Some(merge_bbox(union, [west, south, east, north]));
                 }
             }
@@ -332,18 +350,6 @@ fn parse_coord(value: Option<&Value>) -> Option<f64> {
 
 fn valid_lon_lat(lon: f64, lat: f64) -> bool {
     (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat)
-}
-
-fn merge_bbox(existing: Option<[f64; 4]>, next: [f64; 4]) -> [f64; 4] {
-    match existing {
-        None => next,
-        Some([w, s, e, n]) => [
-            w.min(next[0]),
-            s.min(next[1]),
-            e.max(next[2]),
-            n.max(next[3]),
-        ],
-    }
 }
 
 fn detect_vertical_datum(
@@ -670,8 +676,61 @@ mod tests {
         assert!(req_line.starts_with("GET /dois?"));
         assert!(req_line.contains("page%5Bnumber%5D=1"));
         assert!(req_line.contains("page%5Bsize%5D=10"));
-        assert_eq!(total, Some(2));
+        assert_eq!(total, Some(1));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doi.as_deref(), Some("10.5281/zenodo.424242"));
+    }
+
+    #[test]
+    fn datacite_query_escapes_lucene_chars_and_parenthesizes_boolean_clauses() {
+        let req = OpenScienceSearchRequest {
+            query: "10.5281/zenodo.11223344 OR Sentinel-1: [EGM2008]".to_owned(),
+            year_from: Some(2022),
+            year_to: Some(2025),
+            bbox: Some([-122.0, 34.0, -118.0, 38.0]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+
+        let q = build_datacite_query(&req);
+        assert!(q.starts_with(r"(10.5281\/zenodo.11223344 OR Sentinel\-1\: \[EGM2008\])"));
+        assert!(q.contains("AND publicationYear:[2022 TO 2025]"));
+        assert!(q.contains("AND _exists_:geoLocations"));
+    }
+
+    #[test]
+    fn datacite_extracts_antimeridian_bbox_and_normalizes_fallback_doi_url() {
+        let encoded_doi = format!("{}://{}/10.5281%2FZENODO.123456/", "https", "doi.org");
+        let expected_landing = format!("{}://{}/10.5281/zenodo.123456", "https", "doi.org");
+        let raw = format!(
+            r#"{{
+            "data": [
+                {{
+                    "id": "DOI:10.5281/ZENODO.123456/",
+                    "attributes": {{
+                        "doi": "{encoded_doi}",
+                        "titles": [{{"title": "Fiji Antimeridian DEM"}}],
+                        "geoLocations": [
+                            {{
+                                "geoLocationBox": {{
+                                    "westBoundLongitude": 170.0,
+                                    "southBoundLatitude": -48.0,
+                                    "eastBoundLongitude": -175.0,
+                                    "northBoundLatitude": -34.0
+                                }}
+                            }}
+                        ]
+                    }}
+                }}
+            ],
+            "meta": {{"total": 1}}
+        }}"#
+        );
+        let parsed: DataCiteResponse = serde_json::from_str(&raw).expect("parse");
+        let hit = map_datacite_item(parsed.data.into_iter().next().expect("item"));
+        assert_eq!(hit.doi.as_deref(), Some("10.5281/zenodo.123456"));
+        assert_eq!(hit.landing_url.as_deref(), Some(expected_landing.as_str()));
+        assert_eq!(hit.bbox, Some([170.0, -48.0, -175.0, -34.0]));
     }
 }

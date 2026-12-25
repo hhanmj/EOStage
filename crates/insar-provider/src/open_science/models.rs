@@ -75,6 +75,8 @@ impl OpenScienceSearchRequest {
         let query = self.query.trim().to_owned();
         if query.is_empty()
             && self.bbox.is_none()
+            && self.year_from.is_none()
+            && self.year_to.is_none()
             && self.license.as_deref().is_none_or(|s| s.trim().is_empty())
         {
             return Err(OpenScienceError::InvalidRequest(
@@ -133,6 +135,45 @@ impl OpenScienceSearchRequest {
     }
 }
 
+pub(crate) fn escape_lucene_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for token in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in token.chars() {
+            if matches!(
+                ch,
+                '\\' | '+'
+                    | '-'
+                    | '='
+                    | '&'
+                    | '|'
+                    | '>'
+                    | '<'
+                    | '!'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '^'
+                    | '"'
+                    | '~'
+                    | '*'
+                    | '?'
+                    | ':'
+                    | '/'
+            ) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn validate_bbox(bbox: [f64; 4]) -> Result<[f64; 4], OpenScienceError> {
     let [min_lon, min_lat, max_lon, max_lat] = bbox;
     if !bbox.iter().all(|v| v.is_finite()) {
@@ -140,21 +181,96 @@ pub fn validate_bbox(bbox: [f64; 4]) -> Result<[f64; 4], OpenScienceError> {
             "bbox coordinates must be finite numbers".to_owned(),
         ));
     }
-    if min_lon < -180.0 || max_lon > 180.0 || min_lat < -90.0 || max_lat > 90.0 {
+    if !(-180.0..=180.0).contains(&min_lon)
+        || !(-180.0..=180.0).contains(&max_lon)
+        || !(-90.0..=90.0).contains(&min_lat)
+        || !(-90.0..=90.0).contains(&max_lat)
+    {
         return Err(OpenScienceError::InvalidRequest(
             "bbox coordinates out of WGS84 bounds".to_owned(),
         ));
     }
-    if min_lon > max_lon || min_lat > max_lat {
+    if min_lat > max_lat {
         return Err(OpenScienceError::InvalidRequest(
-            "bbox min coordinates must not exceed max coordinates".to_owned(),
+            "bbox min latitude must not exceed max latitude".to_owned(),
         ));
     }
     Ok(bbox)
 }
 
+fn lon_intervals(west: f64, east: f64) -> [(f64, f64); 2] {
+    if west <= east {
+        [(west, east), (west, east)]
+    } else {
+        [(west, 180.0), (-180.0, east)]
+    }
+}
+
 pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+    if a[1] > b[3] || a[3] < b[1] {
+        return false;
+    }
+    let a_lons = lon_intervals(a[0], a[2]);
+    let b_lons = lon_intervals(b[0], b[2]);
+    for (aw, ae) in a_lons {
+        for (bw, be) in b_lons {
+            if aw <= be && ae >= bw {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn merge_bbox(existing: Option<[f64; 4]>, next: [f64; 4]) -> [f64; 4] {
+    let Some([w, s, e, n]) = existing else {
+        return next;
+    };
+    let merged_s = s.min(next[1]);
+    let merged_n = n.max(next[3]);
+    let (nw, ne) = (next[0], next[2]);
+
+    let a_wraps = w > e;
+    let b_wraps = nw > ne;
+
+    let (merged_w, merged_e) = match (a_wraps, b_wraps) {
+        (false, false) => (w.min(nw), e.max(ne)),
+        (true, true) => {
+            let mw = w.min(nw);
+            let me = e.max(ne);
+            if mw <= me {
+                (-180.0, 180.0)
+            } else {
+                (mw, me)
+            }
+        }
+        (true, false) => merge_wrapping_and_simple(w, e, nw, ne),
+        (false, true) => merge_wrapping_and_simple(nw, ne, w, e),
+    };
+
+    [merged_w, merged_s, merged_e, merged_n]
+}
+
+fn merge_wrapping_and_simple(aw: f64, ae: f64, bw: f64, be: f64) -> (f64, f64) {
+    if bw >= aw || be <= ae {
+        return (aw, ae);
+    }
+    if be >= aw && bw <= ae {
+        return (-180.0, 180.0);
+    }
+    if be >= aw {
+        let mw = bw.min(aw);
+        return if mw <= ae { (-180.0, 180.0) } else { (mw, ae) };
+    }
+    if bw <= ae {
+        let me = be.max(ae);
+        return if aw <= me { (-180.0, 180.0) } else { (aw, me) };
+    }
+    if (aw - bw) <= (be - ae) {
+        (bw, ae)
+    } else {
+        (aw, be)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -266,4 +382,62 @@ pub enum OpenScienceError {
     Http(String),
     #[error("failed to parse upstream payload: {0}")]
     Parse(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_accepts_year_only_filter_queries() {
+        let req = OpenScienceSearchRequest {
+            year_from: Some(2024),
+            ..Default::default()
+        };
+        let norm = req.normalized().expect("year_from only should be valid");
+        assert_eq!(norm.query, "");
+        assert_eq!(norm.year_from, Some(2024));
+
+        let req_to = OpenScienceSearchRequest {
+            year_to: Some(2025),
+            ..Default::default()
+        };
+        assert!(req_to.normalized().is_ok());
+    }
+
+    #[test]
+    fn escape_lucene_query_escapes_special_syntax_and_dangling_operators() {
+        assert_eq!(
+            escape_lucene_query("10.5281/zenodo.11223344"),
+            r"10.5281\/zenodo.11223344"
+        );
+        assert_eq!(
+            escape_lucene_query("Sentinel-1: mm/yr [EGM2008] + - ! (a) {b} ~ ^ ? *"),
+            r"Sentinel\-1\: mm\/yr \[EGM2008\] \+ \- \! \(a\) \{b\} \~ \^ \? \*"
+        );
+    }
+
+    #[test]
+    fn antimeridian_bbox_validation_intersection_and_merge() {
+        let nz_fiji = [170.0, -48.0, -175.0, -34.0];
+        assert!(validate_bbox(nz_fiji).is_ok());
+        assert!(validate_bbox([181.0, -10.0, 170.0, 10.0]).is_err());
+        assert!(validate_bbox([170.0, 10.0, -175.0, -10.0]).is_err());
+
+        // Overlaps eastern side [170, 180]
+        assert!(bboxes_intersect(nz_fiji, [175.0, -40.0, 179.0, -35.0]));
+        // Overlaps western side [-180, -175]
+        assert!(bboxes_intersect(nz_fiji, [-179.0, -40.0, -176.0, -35.0]));
+        // Both crossing +-180 degrees
+        assert!(bboxes_intersect(nz_fiji, [175.0, -40.0, -178.0, -35.0]));
+        // Disjoint longitude
+        assert!(!bboxes_intersect(nz_fiji, [100.0, -40.0, 120.0, -35.0]));
+        assert!(!bboxes_intersect(nz_fiji, [-170.0, -40.0, -150.0, -35.0]));
+        // Disjoint latitude
+        assert!(!bboxes_intersect(nz_fiji, [175.0, 10.0, -178.0, 20.0]));
+
+        // Merging two antimeridian boxes preserves wrapping
+        let merged = merge_bbox(Some(nz_fiji), [168.0, -50.0, -170.0, -30.0]);
+        assert_eq!(merged, [168.0, -50.0, -170.0, -30.0]);
+    }
 }

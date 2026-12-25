@@ -78,11 +78,15 @@ pub fn search_open_science(
         combined_hits.extend(hits);
     }
 
-    let deduped_hits = deduplicate_hits(combined_hits);
-    let total = if reported_total == 0 {
+    let (mut deduped_hits, merged_duplicates) = deduplicate_hits(combined_hits);
+    rank_hits(&mut deduped_hits, &normalized);
+    deduped_hits.truncate(normalized.page_size as usize);
+
+    let adjusted_total = reported_total.saturating_sub(merged_duplicates as u64);
+    let total = if adjusted_total == 0 {
         deduped_hits.len() as u64
     } else {
-        reported_total.max(deduped_hits.len() as u64)
+        adjusted_total.max(deduped_hits.len() as u64)
     };
 
     Ok(OpenScienceSearchResponse {
@@ -109,6 +113,46 @@ fn query_single_source(
     Vec<OpenScienceDatasetHit>,
     Option<String>,
 ) {
+    if source == OpenScienceSource::Figshare && request.query.is_empty() {
+        return (
+            OpenScienceSourceStatus {
+                source,
+                ok: true,
+                hit_count: 0,
+                total_available: Some(0),
+                elapsed_ms: 0,
+                error: None,
+            },
+            Vec::new(),
+            Some(
+                "source 'figshare' skipped: text query is required for Figshare search".to_owned(),
+            ),
+        );
+    }
+    if source == OpenScienceSource::StacIndex
+        && (request.query.is_empty()
+            || request.bbox.is_some()
+            || request.year_from.is_some()
+            || request.year_to.is_some()
+            || request.license.is_some())
+    {
+        return (
+            OpenScienceSourceStatus {
+                source,
+                ok: true,
+                hit_count: 0,
+                total_available: Some(0),
+                elapsed_ms: 0,
+                error: None,
+            },
+            Vec::new(),
+            Some(
+                "source 'stac_index' skipped: STAC Index does not support bbox, year, or license filters"
+                    .to_owned(),
+            ),
+        );
+    }
+
     let started = Instant::now();
     let outcome = match source {
         OpenScienceSource::DataCite => search_datacite(request, config),
@@ -150,9 +194,10 @@ fn query_single_source(
     }
 }
 
-fn deduplicate_hits(hits: Vec<OpenScienceDatasetHit>) -> Vec<OpenScienceDatasetHit> {
+fn deduplicate_hits(hits: Vec<OpenScienceDatasetHit>) -> (Vec<OpenScienceDatasetHit>, usize) {
     let mut out: Vec<OpenScienceDatasetHit> = Vec::with_capacity(hits.len());
     let mut doi_index: HashMap<String, usize> = HashMap::new();
+    let mut merged_duplicates = 0usize;
 
     for hit in hits {
         if let Some(raw_doi) = hit.doi.as_deref() {
@@ -160,6 +205,7 @@ fn deduplicate_hits(hits: Vec<OpenScienceDatasetHit>) -> Vec<OpenScienceDatasetH
             if !key.is_empty() {
                 if let Some(&existing_idx) = doi_index.get(&key) {
                     merge_hit(&mut out[existing_idx], hit);
+                    merged_duplicates += 1;
                     continue;
                 }
                 doi_index.insert(key, out.len());
@@ -168,7 +214,78 @@ fn deduplicate_hits(hits: Vec<OpenScienceDatasetHit>) -> Vec<OpenScienceDatasetH
         out.push(hit);
     }
 
-    out
+    (out, merged_duplicates)
+}
+
+fn rank_hits(hits: &mut [OpenScienceDatasetHit], request: &NormalizedSearchRequest) {
+    let query_lc = request.query.to_ascii_lowercase();
+    let tokens: Vec<String> = query_lc
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    hits.sort_by(|a, b| {
+        let score_a = hit_rank_score(a, &query_lc, &tokens);
+        let score_b = hit_rank_score(b, &query_lc, &tokens);
+        score_b
+            .cmp(&score_a)
+            .then_with(|| {
+                b.publication_year
+                    .unwrap_or(0)
+                    .cmp(&a.publication_year.unwrap_or(0))
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn hit_rank_score(hit: &OpenScienceDatasetHit, query_lc: &str, tokens: &[String]) -> u32 {
+    let mut score: u32 = 0;
+    if !query_lc.is_empty() {
+        let title_lc = hit.title.to_ascii_lowercase();
+        if title_lc == query_lc {
+            score += 40;
+        } else if title_lc.contains(query_lc) {
+            score += 25;
+        }
+        let desc_lc = hit
+            .description
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let keywords_lc: Vec<String> = hit
+            .keywords
+            .iter()
+            .map(|k| k.to_ascii_lowercase())
+            .collect();
+        for token in tokens {
+            if title_lc.contains(token.as_str()) {
+                score += 8;
+            }
+            if keywords_lc.iter().any(|k| k.contains(token.as_str())) {
+                score += 5;
+            }
+            if desc_lc.contains(token.as_str()) {
+                score += 2;
+            }
+        }
+    }
+    if hit.files_loaded {
+        score += 10;
+    }
+    if hit.bbox.is_some() {
+        score += 8;
+    }
+    if hit.doi.is_some() {
+        score += 5;
+    }
+    if hit.license.is_some() {
+        score += 3;
+    }
+    if hit.description.is_some() {
+        score += 2;
+    }
+    score
 }
 
 fn merge_hit(target: &mut OpenScienceDatasetHit, incoming: OpenScienceDatasetHit) {
@@ -343,6 +460,7 @@ mod tests {
 
         // Overlapping Zenodo DOI should merge DataCite bbox + Zenodo files/description into 1 hit.
         assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.total, 1);
         let merged = &response.hits[0];
         assert_eq!(merged.bbox, Some([-120.0, 34.0, -117.0, 36.5]));
         assert!(merged.files_loaded);
@@ -352,5 +470,82 @@ mod tests {
             merged.description.as_deref(),
             Some("High-resolution slip dataset")
         );
+    }
+
+    #[test]
+    fn federated_search_ranks_hits_caps_page_size_and_skips_empty_query_figshare() {
+        let datacite_body = r#"{
+            "data": [
+                {
+                    "id": "10.1594/pangaea.100001",
+                    "attributes": {
+                        "doi": "10.1594/pangaea.100001",
+                        "titles": [{"title": "Unrelated Background Dataset"}],
+                        "publicationYear": 2020
+                    }
+                },
+                {
+                    "id": "10.1594/pangaea.100002",
+                    "attributes": {
+                        "doi": "10.1594/pangaea.100002",
+                        "titles": [{"title": "InSAR Velocity Map"}],
+                        "publicationYear": 2025,
+                        "geoLocations": [
+                            {
+                                "geoLocationPoint": {
+                                    "pointLongitude": -120.0,
+                                    "pointLatitude": 36.0
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "meta": {"total": 2}
+        }"#;
+        let datacite_resp = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                datacite_body.len(),
+                datacite_body
+            )
+            .into_boxed_str(),
+        );
+        let (dc_addr, dc_handle) = serve_once(datacite_resp);
+
+        let config = OpenScienceClientConfig {
+            datacite_base_url: format!("http://{dc_addr}"),
+            per_source_timeout: Duration::from_secs(5),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let request = OpenScienceSearchRequest {
+            query: "insar velocity".to_owned(),
+            sources: Some(vec![OpenScienceSource::DataCite]),
+            page_size: Some(1),
+            ..Default::default()
+        };
+
+        let response = search_open_science(&request, &config).expect("ranked search");
+        dc_handle.join().expect("datacite server");
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].title, "InSAR Velocity Map");
+
+        // Empty-query filter-only search skips Figshare cleanly with a warning.
+        let filter_req = OpenScienceSearchRequest {
+            query: String::new(),
+            sources: Some(vec![OpenScienceSource::Figshare]),
+            year_from: Some(2024),
+            ..Default::default()
+        };
+        let filter_resp = search_open_science(&filter_req, &config).expect("figshare skip");
+        assert!(filter_resp.hits.is_empty());
+        assert_eq!(filter_resp.total, 0);
+        assert_eq!(filter_resp.per_source_status.len(), 1);
+        assert!(filter_resp.per_source_status[0].ok);
+        assert_eq!(filter_resp.warnings.len(), 1);
+        assert!(filter_resp.warnings[0].contains("figshare"));
     }
 }

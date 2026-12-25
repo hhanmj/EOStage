@@ -14,20 +14,16 @@ fn map_open_science_error(err: OpenScienceError) -> ShellError {
     let (code, key) = match &err {
         OpenScienceError::InvalidRequest(_) => (
             "OPEN_SCIENCE_INVALID_REQUEST",
-            "errors.open_science.invalid_request",
+            "open_science.invalid_request",
         ),
         OpenScienceError::UnsupportedRepository(_) => (
             "OPEN_SCIENCE_UNSUPPORTED_REPO",
-            "errors.open_science.unsupported_repository",
+            "open_science.unsupported_repository",
         ),
-        OpenScienceError::InvalidUrl(_) => (
-            "OPEN_SCIENCE_BLOCKED_URL",
-            "errors.open_science.blocked_url",
-        ),
-        OpenScienceError::Http(_) | OpenScienceError::Parse(_) => (
-            "OPEN_SCIENCE_UPSTREAM_ERROR",
-            "errors.open_science.upstream_error",
-        ),
+        OpenScienceError::InvalidUrl(_) => ("OPEN_SCIENCE_BLOCKED_URL", "open_science.blocked_url"),
+        OpenScienceError::Http(_) | OpenScienceError::Parse(_) => {
+            ("OPEN_SCIENCE_UPSTREAM_ERROR", "open_science.upstream_error")
+        }
     };
     let mut shell_err = ShellError::with_code(code, key);
     shell_err.context = Some(err.to_string());
@@ -88,6 +84,7 @@ mod tests {
             execute_search_with_policy(OpenScienceSearchRequest::default(), ProxyPolicy::Direct)
                 .expect_err("empty search should fail validation");
         assert_eq!(err.code, "OPEN_SCIENCE_INVALID_REQUEST");
+        assert_eq!(err.message_key, "open_science.invalid_request");
         assert!(err.context.is_some());
     }
 
@@ -102,6 +99,7 @@ mod tests {
         )
         .expect_err("unknown DOI should return unsupported repo");
         assert_eq!(err.code, "OPEN_SCIENCE_UNSUPPORTED_REPO");
+        assert_eq!(err.message_key, "open_science.unsupported_repository");
         assert!(err.context.is_some());
     }
 
@@ -110,5 +108,6 @@ mod tests {
         let err =
             map_open_science_error(OpenScienceError::InvalidUrl("non-https blocked".to_owned()));
         assert_eq!(err.code, "OPEN_SCIENCE_BLOCKED_URL");
+        assert_eq!(err.message_key, "open_science.blocked_url");
     }
 }

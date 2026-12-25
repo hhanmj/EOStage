@@ -1,18 +1,21 @@
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Value;
 use url::{Host, Url};
 
 use crate::network_proxy::blocking_builder_with_proxy;
 
 use super::models::{
-    NormalizedSearchRequest, OpenScienceClientConfig, OpenScienceDatasetHit, OpenScienceError,
-    OpenScienceFileAsset, OpenScienceFilesRequest, OpenScienceFilesResponse, OpenScienceSource,
-    MAX_RESPONSE_BODY_BYTES,
+    escape_lucene_query, merge_bbox, NormalizedSearchRequest, OpenScienceClientConfig,
+    OpenScienceDatasetHit, OpenScienceError, OpenScienceFileAsset, OpenScienceFilesRequest,
+    OpenScienceFilesResponse, OpenScienceSource, MAX_RESPONSE_BODY_BYTES,
 };
 
 const USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
+const MAX_REDIRECT_HOPS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedRepoTarget {
@@ -27,17 +30,25 @@ pub fn normalize_doi(raw: &str) -> String {
             if host.eq_ignore_ascii_case("doi.org") || host.eq_ignore_ascii_case("dx.doi.org") {
                 return parsed
                     .path()
-                    .trim_start_matches('/')
+                    .replace("%2F", "/")
+                    .replace("%2f", "/")
+                    .trim_matches('/')
                     .trim()
                     .to_ascii_lowercase();
             }
         }
     }
-    let stripped = trimmed
-        .strip_prefix("doi:")
-        .or_else(|| trimmed.strip_prefix("DOI:"))
-        .unwrap_or(trimmed);
-    stripped.trim().to_ascii_lowercase()
+    let stripped = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("doi:") {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
+    stripped
+        .trim()
+        .replace("%2F", "/")
+        .replace("%2f", "/")
+        .trim_matches('/')
+        .to_ascii_lowercase()
 }
 
 pub fn route_doi_to_source(doi: &str) -> Option<OpenScienceSource> {
@@ -65,14 +76,14 @@ pub fn resolve_repo_target(
     let normalized = normalize_doi(raw);
 
     if let Some(rest) = normalized.strip_prefix("10.5281/zenodo.") {
-        let record_id = extract_leading_digits(rest).ok_or_else(|| {
+        let record_id = extract_exact_digits(rest).ok_or_else(|| {
             OpenScienceError::InvalidRequest(format!("invalid Zenodo DOI: {raw}"))
         })?;
         return Ok(ResolvedRepoTarget::Zenodo { record_id });
     }
 
     if let Some(rest) = normalized.strip_prefix("10.6084/m9.figshare.") {
-        let article_id = extract_leading_digits(rest).ok_or_else(|| {
+        let article_id = extract_figshare_doi_article_id(rest).ok_or_else(|| {
             OpenScienceError::InvalidRequest(format!("invalid Figshare DOI: {raw}"))
         })?;
         return Ok(ResolvedRepoTarget::Figshare { article_id });
@@ -97,10 +108,8 @@ pub fn resolve_repo_target(
                     }
                 }
             } else if host_lc == "figshare.com" || host_lc.ends_with(".figshare.com") {
-                if let Some(last) = segments.last() {
-                    if let Some(article_id) = extract_exact_digits(last) {
-                        return Ok(ResolvedRepoTarget::Figshare { article_id });
-                    }
+                if let Some(article_id) = extract_figshare_url_article_id(&segments) {
+                    return Ok(ResolvedRepoTarget::Figshare { article_id });
                 }
             }
         }
@@ -123,9 +132,39 @@ pub fn resolve_repo_target(
     )))
 }
 
-fn extract_leading_digits(input: &str) -> Option<String> {
-    let head = input.split('.').next().unwrap_or("");
-    extract_exact_digits(head)
+fn extract_figshare_doi_article_id(rest: &str) -> Option<String> {
+    let trimmed = rest.trim();
+    if let Some((id_part, version_part)) = trimmed.split_once('.') {
+        let article_id = extract_exact_digits(id_part)?;
+        let version_digits = version_part.strip_prefix('v')?;
+        extract_exact_digits(version_digits)?;
+        Some(article_id)
+    } else {
+        extract_exact_digits(trimmed)
+    }
+}
+
+fn extract_figshare_url_article_id(segments: &[&str]) -> Option<String> {
+    let pos = segments.iter().position(|s| *s == "articles")?;
+    let tail = &segments[pos + 1..];
+    if tail
+        .iter()
+        .any(|seg| *seg == "files" || *seg == "collections")
+    {
+        return None;
+    }
+    match tail.len() {
+        0 => None,
+        1 => extract_exact_digits(tail[0]),
+        n => {
+            let last = extract_exact_digits(tail[n - 1])?;
+            if let Some(prev) = extract_exact_digits(tail[n - 2]) {
+                Some(prev)
+            } else {
+                Some(last)
+            }
+        }
+    }
 }
 
 fn extract_exact_digits(input: &str) -> Option<String> {
@@ -162,6 +201,7 @@ pub fn validate_public_https_url(raw: &str) -> Result<Url, OpenScienceError> {
         Host::Domain(domain) => {
             let domain_lc = domain.trim_end_matches('.').to_ascii_lowercase();
             if domain_lc.is_empty()
+                || !domain_lc.contains('.')
                 || domain_lc == "localhost"
                 || domain_lc.ends_with(".localhost")
                 || domain_lc.ends_with(".local")
@@ -200,6 +240,11 @@ pub(crate) fn validate_api_base_url(
             OpenScienceError::InvalidUrl(format!("malformed base URL '{raw}': {err}"))
         })?;
         if matches!(parsed.scheme(), "http" | "https") && is_loopback_host(parsed.host()) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(OpenScienceError::InvalidUrl(
+                    "URLs with embedded credentials are not permitted".to_owned(),
+                ));
+            }
             return Ok(parsed);
         }
     }
@@ -208,15 +253,18 @@ pub(crate) fn validate_api_base_url(
 
 fn is_loopback_host(host: Option<Host<&str>>) -> bool {
     match host {
-        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
         None => false,
     }
 }
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
     let is_benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
     let is_reserved = octets[0] >= 240;
@@ -227,6 +275,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || ip.is_unspecified()
         || ip.is_multicast()
+        || is_this_network
         || is_cgnat
         || is_benchmark
         || is_reserved)
@@ -237,6 +286,25 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return is_public_ipv4(mapped);
     }
     let segments = ip.segments();
+    // Deprecated IPv4-compatible IPv6 (::/96)
+    if segments[0..6] == [0; 6] {
+        let embedded = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+        return is_public_ipv4(embedded);
+    }
+    // Local-use NAT64 (64:ff9b:1::/48, RFC 8215)
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+        return false;
+    }
+    // Well-known NAT64 (64:ff9b::/96, RFC 6052)
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
+        let embedded = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+        return is_public_ipv4(embedded);
+    }
+    // 6to4 (2002::/16, RFC 3056)
+    if segments[0] == 0x2002 {
+        let embedded = Ipv4Addr::from(((segments[1] as u32) << 16) | (segments[2] as u32));
+        return is_public_ipv4(embedded);
+    }
     let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
     let is_unicast_link_local = (segments[0] & 0xffc0) == 0xfe80;
     let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
@@ -248,11 +316,48 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || is_documentation)
 }
 
+pub(crate) fn redirect_target_allowed(
+    initial: Option<&Url>,
+    target: &Url,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    if allow_loopback && is_loopback_host(target.host()) {
+        let initial_is_loopback = initial.is_some_and(|u| is_loopback_host(u.host()));
+        if !initial_is_loopback {
+            return Err("redirect from public host to loopback host is blocked".to_owned());
+        }
+        if !matches!(target.scheme(), "http" | "https") {
+            return Err(format!("disallowed redirect scheme '{}'", target.scheme()));
+        }
+        if !target.username().is_empty() || target.password().is_some() {
+            return Err("redirect URL with embedded credentials is blocked".to_owned());
+        }
+        return Ok(());
+    }
+    validate_public_https_url(target.as_str())
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
 pub(crate) fn build_http_client(
     config: &OpenScienceClientConfig,
 ) -> Result<reqwest::blocking::Client, OpenScienceError> {
+    let allow_loopback = config.allow_loopback_base_urls;
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("HTTP redirect limit exceeded");
+        }
+        match redirect_target_allowed(attempt.previous().first(), attempt.url(), allow_loopback) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    });
+    let connect_timeout = config.per_source_timeout.min(Duration::from_secs(10));
     let builder = reqwest::blocking::Client::builder()
         .timeout(config.per_source_timeout)
+        .connect_timeout(connect_timeout)
+        .referer(false)
+        .redirect(redirect_policy)
         .user_agent(USER_AGENT);
     blocking_builder_with_proxy(builder, config.proxy_policy)
         .build()
@@ -340,6 +445,31 @@ pub fn resolve_repository_files(
     }
 }
 
+fn build_zenodo_query(request: &NormalizedSearchRequest) -> String {
+    let mut clauses = Vec::new();
+    if !request.query.is_empty() {
+        let escaped = escape_lucene_query(&request.query);
+        if !escaped.is_empty() {
+            clauses.push(format!("({escaped})"));
+        }
+    }
+    match (request.year_from, request.year_to) {
+        (Some(from), Some(to)) => {
+            clauses.push(format!(
+                "metadata.publication_date:[{from}-01-01 TO {to}-12-31]"
+            ));
+        }
+        (Some(from), None) => {
+            clauses.push(format!("metadata.publication_date:[{from}-01-01 TO *]"));
+        }
+        (None, Some(to)) => {
+            clauses.push(format!("metadata.publication_date:[* TO {to}-12-31]"));
+        }
+        (None, None) => {}
+    }
+    clauses.join(" AND ")
+}
+
 pub(crate) fn search_zenodo_records(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
@@ -350,10 +480,11 @@ pub(crate) fn search_zenodo_records(
         base.as_str().trim_end_matches('/')
     ))
     .map_err(|err| OpenScienceError::InvalidUrl(err.to_string()))?;
+    let composed_query = build_zenodo_query(request);
     {
         let mut pairs = url.query_pairs_mut();
-        if !request.query.is_empty() {
-            pairs.append_pair("q", &request.query);
+        if !composed_query.is_empty() {
+            pairs.append_pair("q", &composed_query);
         }
         pairs.append_pair("page", &request.page.to_string());
         pairs.append_pair("size", &request.page_size.to_string());
@@ -366,6 +497,7 @@ pub(crate) fn search_zenodo_records(
         .send()
         .map_err(|err| OpenScienceError::Http(format!("Zenodo search failed: {err}")))?;
     let payload: ZenodoSearchResponse = read_bounded_json(response, "Zenodo")?;
+    let raw_count = payload.hits.hits.len();
 
     let mut hits = Vec::new();
     for item in payload.hits.hits {
@@ -374,13 +506,21 @@ pub(crate) fn search_zenodo_records(
             hits.push(hit);
         }
     }
-    Ok((hits, payload.hits.total))
+    let total = if raw_count > 0 && hits.len() < raw_count {
+        Some(hits.len() as u64)
+    } else {
+        payload.hits.total
+    };
+    Ok((hits, total))
 }
 
 pub(crate) fn search_figshare_articles(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
 ) -> Result<(Vec<OpenScienceDatasetHit>, Option<u64>), OpenScienceError> {
+    if request.query.is_empty() {
+        return Ok((Vec::new(), Some(0)));
+    }
     let base = validate_api_base_url(&config.figshare_base_url, config.allow_loopback_base_urls)?;
     let url = format!("{}/v2/articles/search", base.as_str().trim_end_matches('/'));
     let body = serde_json::json!({
@@ -597,7 +737,7 @@ fn map_zenodo_record(record: ZenodoRecordPayload) -> OpenScienceDatasetHit {
         license: meta.license.and_then(|l| l.id),
         source: OpenScienceSource::Zenodo,
         landing_url,
-        bbox: None,
+        bbox: extract_zenodo_bbox(&meta.locations),
         keywords: meta.keywords,
         vertical_datum: None,
         file_count,
@@ -694,6 +834,33 @@ struct ZenodoRecordPayload {
     files: Vec<ZenodoFileEntry>,
 }
 
+fn extract_zenodo_bbox(locations: &[ZenodoLocation]) -> Option<[f64; 4]> {
+    let mut union: Option<[f64; 4]> = None;
+    for loc in locations {
+        if let Some(bbox) = loc.bbox {
+            if super::models::validate_bbox(bbox).is_ok() {
+                union = Some(merge_bbox(union, bbox));
+            }
+        }
+        let lat = parse_json_coord(loc.lat.as_ref().or(loc.latitude.as_ref()));
+        let lon = parse_json_coord(loc.lon.as_ref().or(loc.longitude.as_ref()));
+        if let (Some(lat), Some(lon)) = (lat, lon) {
+            if (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat) {
+                union = Some(merge_bbox(union, [lon, lat, lon, lat]));
+            }
+        }
+    }
+    union
+}
+
+fn parse_json_coord(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(num) => num.as_f64().filter(|v| v.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ZenodoMetadata {
     #[serde(default)]
@@ -708,6 +875,22 @@ struct ZenodoMetadata {
     license: Option<ZenodoLicense>,
     #[serde(default)]
     keywords: Vec<String>,
+    #[serde(default)]
+    locations: Vec<ZenodoLocation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZenodoLocation {
+    #[serde(default)]
+    lat: Option<Value>,
+    #[serde(default)]
+    lon: Option<Value>,
+    #[serde(default)]
+    latitude: Option<Value>,
+    #[serde(default)]
+    longitude: Option<Value>,
+    #[serde(default)]
+    bbox: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1008,5 +1191,169 @@ mod tests {
             Some("md5:0123456789abcdef")
         );
         assert_eq!(result.files[0].size_bytes, Some(2_097_152));
+    }
+
+    #[test]
+    fn url_and_ip_hardening_rejects_intranet_zero_net_loopback_creds_and_ipv6_transitions() {
+        // Single-label intranet hostnames
+        assert!(validate_public_https_url(&mk_url("https", "intranet", "/api")).is_err());
+        assert!(validate_public_https_url(&mk_url("https", "metadata", "/latest")).is_err());
+
+        // 0.0.0.0/8 ("This network")
+        assert!(!is_public_ipv4(Ipv4Addr::new(0, 0, 0, 1)));
+        assert!(!is_public_ipv4(Ipv4Addr::new(0, 255, 255, 255)));
+        assert!(validate_public_https_url(&mk_url("https", "0.0.0.1", "/x")).is_err());
+
+        // Embedded credentials on loopback base URL
+        assert!(
+            validate_api_base_url(&mk_url("http", "user:pass@127.0.0.1:8080", ""), true).is_err()
+        );
+        assert!(validate_api_base_url(&mk_url("http", "127.0.0.1:8080", ""), true).is_ok());
+
+        // IPv4-compatible IPv6 (::a.b.c.d)
+        assert!(!is_public_ipv6("::127.0.0.1".parse().expect("v6")));
+        assert!(!is_public_ipv6("::10.0.0.1".parse().expect("v6")));
+
+        // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+        assert!(!is_public_ipv6("64:ff9b::127.0.0.1".parse().expect("v6")));
+        assert!(!is_public_ipv6(
+            "64:ff9b::169.254.169.254".parse().expect("v6")
+        ));
+        assert!(is_public_ipv6("64:ff9b::1.1.1.1".parse().expect("v6")));
+        assert!(!is_public_ipv6("64:ff9b:1::1.1.1.1".parse().expect("v6")));
+
+        // 6to4 (2002::/16)
+        assert!(!is_public_ipv6("2002:7f00:0001::1".parse().expect("v6")));
+        assert!(!is_public_ipv6("2002:0a00:0001::1".parse().expect("v6")));
+        assert!(is_public_ipv6("2002:0101:0101::1".parse().expect("v6")));
+    }
+
+    #[test]
+    fn redirect_policy_blocks_scheme_downgrade_private_hosts_and_public_to_loopback() {
+        let public_initial =
+            Url::parse(&mk_url("https", "zenodo.org", "/api/records/1")).expect("url");
+        let loopback_target =
+            Url::parse(&mk_url("http", "127.0.0.1:8080", "/secret")).expect("url");
+        let private_target = Url::parse(&mk_url("https", "169.254.169.254", "/meta")).expect("url");
+        let downgrade_target =
+            Url::parse(&mk_url("http", "zenodo.org", "/api/records/1")).expect("url");
+        let https_public_target =
+            Url::parse(&mk_url("https", "api.datacite.org", "/dois")).expect("url");
+
+        assert!(redirect_target_allowed(Some(&public_initial), &loopback_target, false).is_err());
+        assert!(redirect_target_allowed(Some(&public_initial), &loopback_target, true).is_err());
+        assert!(redirect_target_allowed(Some(&public_initial), &private_target, true).is_err());
+        assert!(redirect_target_allowed(Some(&public_initial), &downgrade_target, true).is_err());
+        assert!(
+            redirect_target_allowed(Some(&public_initial), &https_public_target, false).is_ok()
+        );
+
+        // End-to-end HTTP redirect hop to a plaintext non-loopback host is rejected by client.
+        let location = mk_url("http", "zenodo.org", "/downgrade");
+        let redirect_resp = Box::leak(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_boxed_str(),
+        );
+        let (addr, handle) = serve_once(redirect_resp);
+        let config = OpenScienceClientConfig {
+            zenodo_base_url: format!("http://{addr}"),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+        let err = resolve_repository_files(
+            &OpenScienceFilesRequest {
+                doi_or_id: "10.5281/zenodo.12345".to_owned(),
+                source: None,
+            },
+            &config,
+        )
+        .expect_err("disallowed redirect must fail");
+        handle.join().expect("server thread");
+        assert!(matches!(err, OpenScienceError::Http(_)));
+    }
+
+    #[test]
+    fn figshare_url_variants_and_doi_edge_cases_resolve_cleanly() {
+        // Versioned Figshare landing URL extracts article_id, not version
+        let versioned = mk_url(
+            "https",
+            "figshare.com",
+            "/articles/dataset/insar_los/24681357/2",
+        );
+        assert_eq!(
+            resolve_repo_target(&versioned, None).expect("versioned figshare"),
+            ResolvedRepoTarget::Figshare {
+                article_id: "24681357".to_owned()
+            }
+        );
+        let unversioned = mk_url(
+            "https",
+            "figshare.com",
+            "/articles/dataset/insar_los/24681357",
+        );
+        assert_eq!(
+            resolve_repo_target(&unversioned, None).expect("unversioned figshare"),
+            ResolvedRepoTarget::Figshare {
+                article_id: "24681357".to_owned()
+            }
+        );
+        let api_url = mk_url("https", "api.figshare.com", "/v2/articles/24681357");
+        assert_eq!(
+            resolve_repo_target(&api_url, None).expect("figshare api"),
+            ResolvedRepoTarget::Figshare {
+                article_id: "24681357".to_owned()
+            }
+        );
+
+        // Non-article paths (/collections/, /files/) are rejected
+        let collection = mk_url("https", "figshare.com", "/collections/my_collection/987654");
+        assert!(resolve_repo_target(&collection, None).is_err());
+        let file_dl = mk_url("https", "ndownloader.figshare.com", "/files/555111");
+        assert!(resolve_repo_target(&file_dl, None).is_err());
+
+        // DOI normalization edge cases
+        assert_eq!(
+            normalize_doi("Doi:10.5281/ZENODO.123"),
+            "10.5281/zenodo.123"
+        );
+        let trailing = mk_url("https", "doi.org", "/10.5281/zenodo.123456/");
+        assert_eq!(normalize_doi(&trailing), "10.5281/zenodo.123456");
+        let encoded = mk_url("https", "dx.doi.org", "/10.5281%2Fzenodo.123456/");
+        assert_eq!(normalize_doi(&encoded), "10.5281/zenodo.123456");
+        assert_eq!(
+            resolve_repo_target("Doi:10.5281/zenodo.123456", None).expect("mixed case doi"),
+            ResolvedRepoTarget::Zenodo {
+                record_id: "123456".to_owned()
+            }
+        );
+
+        // Strict DOI suffix validation
+        assert!(resolve_repo_target("10.5281/zenodo.123456.extra", None).is_err());
+        assert!(resolve_repo_target("10.6084/m9.figshare.24681357.extra", None).is_err());
+        assert!(resolve_repo_target("10.6084/m9.figshare.24681357.v", None).is_err());
+    }
+
+    #[test]
+    fn zenodo_metadata_locations_extract_bbox_and_match_spatial_filter() {
+        let payload: ZenodoRecordPayload = serde_json::from_str(
+            r#"{
+                "id": 334455,
+                "doi": "10.5281/zenodo.334455",
+                "metadata": {
+                    "title": "Etna InSAR",
+                    "publication_date": "2025-01-10",
+                    "locations": [
+                        {"lat": 37.7, "lon": 14.9},
+                        {"lat": "37.8", "lon": "15.1"}
+                    ]
+                }
+            }"#,
+        )
+        .expect("parse zenodo record");
+        let hit = map_zenodo_record(payload);
+        assert_eq!(hit.bbox, Some([14.9, 37.7, 15.1, 37.8]));
     }
 }
