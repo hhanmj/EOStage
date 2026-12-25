@@ -19699,3 +19699,41 @@ fn geo_compute_propose_plan_approve_and_record_extension_execution() {
         detail.events
     );
 }
+
+#[test]
+fn stream_poll_never_emits_soft_stall_error_or_cancels_parked_plan() {
+    let f = fixture("watchdog-parked", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "geo_compute".into(),
+        description: "controlled local python compute".into(),
+        parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+    }];
+    f.replay.turns.lock().unwrap().push_back(tool_turn(
+        "gc-park",
+        "propose_plan",
+        json!({
+            "steps": [{
+                "tool_id": "geo_compute",
+                "input": {
+                    "workspace_id": "ws-default",
+                    "script_rel_path": "scripts/long.py"
+                }
+            }]
+        }),
+    ));
+    f.host
+        .send(&f.session, "执行耗时计算", SendContext::default())
+        .unwrap();
+    let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+    // Repeated stream_poll calls on a parked confirmation card must never emit error events.
+    for _ in 0..3 {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        assert!(
+            !page.events.iter().any(|e| e.kind == "error"),
+            "parked run must never emit error events during stream_poll: {:?}",
+            page.events
+        );
+    }
+    let plan_id = card["plan_id"].as_str().unwrap();
+    f.host.plan_reject(plan_id).unwrap();
+}

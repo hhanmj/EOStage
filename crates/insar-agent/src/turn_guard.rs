@@ -58,6 +58,19 @@ pub struct RetryLimitExceeded {
     pub max_retries: u32,
 }
 
+/// RAII guard that suspends the idle watchdog while a synchronous tool or
+/// approved plan step is actively executing on its own timeout budget.
+pub struct ToolOrPlanGuard {
+    guard: Arc<TurnExecutionGuard>,
+}
+
+impl Drop for ToolOrPlanGuard {
+    fn drop(&mut self) {
+        self.guard.in_flight_tools.fetch_sub(1, Ordering::SeqCst);
+        self.guard.record_progress();
+    }
+}
+
 /// Shared execution guard for a single active Agent turn.
 #[derive(Debug)]
 pub struct TurnExecutionGuard {
@@ -71,6 +84,9 @@ pub struct TurnExecutionGuard {
     soft_stall_ms: u64,
     hard_stall_ms: u64,
     last_progress_at: Mutex<Instant>,
+    soft_stall_notified: AtomicBool,
+    hard_timeout_notified: AtomicBool,
+    in_flight_tools: AtomicU32,
     /// Independent transfer/download tasks are never cancelled by this guard.
     download_tasks_isolated: bool,
 }
@@ -93,6 +109,9 @@ impl TurnExecutionGuard {
             soft_stall_ms: DEFAULT_SOFT_STALL_MS,
             hard_stall_ms: DEFAULT_HARD_STALL_MS,
             last_progress_at: Mutex::new(Instant::now()),
+            soft_stall_notified: AtomicBool::new(false),
+            hard_timeout_notified: AtomicBool::new(false),
+            in_flight_tools: AtomicU32::new(0),
             download_tasks_isolated: true,
         }
     }
@@ -103,15 +122,46 @@ impl TurnExecutionGuard {
         self
     }
 
-    /// Updates the monotonic progress timestamp used by the stall watchdog.
+    /// Marks the start of a synchronous tool or plan execution scope,
+    /// suspending the idle watchdog until the returned guard is dropped.
+    pub fn begin_tool_or_plan(self: &Arc<Self>) -> ToolOrPlanGuard {
+        self.in_flight_tools.fetch_add(1, Ordering::SeqCst);
+        self.record_progress();
+        ToolOrPlanGuard {
+            guard: Arc::clone(self),
+        }
+    }
+
+    /// Returns `true` while any tool or plan step holds an active guard.
+    pub fn is_tool_or_plan_in_flight(&self) -> bool {
+        self.in_flight_tools.load(Ordering::SeqCst) > 0
+    }
+
+    /// Updates the monotonic progress timestamp and clears the soft-stall
+    /// notification latch for the next idle window.
     pub fn record_progress(&self) {
         if let Ok(mut slot) = self.last_progress_at.lock() {
             *slot = Instant::now();
         }
+        self.soft_stall_notified.store(false, Ordering::SeqCst);
+    }
+
+    /// One-shot latch for non-terminal soft-stall notifications per stall window.
+    pub fn claim_soft_stall_notification(&self) -> bool {
+        !self.soft_stall_notified.swap(true, Ordering::SeqCst)
+    }
+
+    /// One-shot latch ensuring a hard-timeout terminal event is emitted at most once.
+    pub fn claim_hard_timeout_notification(&self) -> bool {
+        !self.hard_timeout_notified.swap(true, Ordering::SeqCst)
     }
 
     /// Evaluates elapsed idle time since the last recorded progress.
+    /// Returns `Healthy` whenever a tool or plan step is actively in flight.
     pub fn evaluate_watchdog(&self) -> WatchdogState {
+        if self.is_tool_or_plan_in_flight() {
+            return WatchdogState::Healthy;
+        }
         let elapsed_ms = self
             .last_progress_at
             .lock()
@@ -348,5 +398,44 @@ mod tests {
         assert_eq!(guard.evaluate_watchdog(), WatchdogState::Healthy);
         std::thread::sleep(Duration::from_millis(55));
         assert_eq!(guard.evaluate_watchdog(), WatchdogState::HardTimedOut);
+    }
+
+    #[test]
+    fn in_flight_tool_guard_suspends_watchdog_and_latches_fire_once() {
+        let guard = Arc::new(
+            TurnExecutionGuard::new(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AbortWriteFence::new(0)),
+                100,
+                2,
+            )
+            .with_stall_thresholds(20, 50),
+        );
+
+        {
+            let _tool = guard.begin_tool_or_plan();
+            assert!(guard.is_tool_or_plan_in_flight());
+            std::thread::sleep(Duration::from_millis(65));
+            assert_eq!(guard.evaluate_watchdog(), WatchdogState::Healthy);
+        }
+        assert!(!guard.is_tool_or_plan_in_flight());
+        // Dropping the guard resets progress so the new idle window starts fresh.
+        assert_eq!(guard.evaluate_watchdog(), WatchdogState::Healthy);
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(guard.evaluate_watchdog(), WatchdogState::SoftStalled);
+        assert!(guard.claim_soft_stall_notification());
+        assert!(!guard.claim_soft_stall_notification());
+
+        // Progress resets the soft-stall latch.
+        guard.record_progress();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(guard.claim_soft_stall_notification());
+
+        // Hard timeout notification fires strictly once.
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(guard.evaluate_watchdog(), WatchdogState::HardTimedOut);
+        assert!(guard.claim_hard_timeout_notification());
+        assert!(!guard.claim_hard_timeout_notification());
     }
 }

@@ -8284,6 +8284,7 @@ where
         {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
+        let _in_flight_guard = self.host.begin_run_tool_or_plan(&self.run_id);
         if self.force_wrap_up.load(Ordering::Relaxed) {
             let violations = self.wrap_up_violations.fetch_add(1, Ordering::Relaxed) + 1;
             if violations > 1 {
@@ -12479,6 +12480,13 @@ where
             || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
     }
 
+    fn begin_run_tool_or_plan(&self, run_id: &str) -> Option<crate::turn_guard::ToolOrPlanGuard> {
+        let guard = lock(&self.live)
+            .get(run_id)
+            .map(|entry| Arc::clone(&entry.turn_guard));
+        guard.map(|g| g.begin_tool_or_plan())
+    }
+
     fn record_run_progress(&self, run_id: &str) {
         if let Some(entry) = lock(&self.live).get(run_id) {
             entry.turn_guard.record_progress();
@@ -12491,6 +12499,12 @@ where
             let Some(entry) = live.get(run_id) else {
                 return crate::turn_guard::WatchdogState::Healthy;
             };
+            if entry.parked.is_some()
+                || entry.force_sealed.load(Ordering::Acquire)
+                || entry.turn_guard.is_tool_or_plan_in_flight()
+            {
+                return crate::turn_guard::WatchdogState::Healthy;
+            }
             let st = entry.turn_guard.evaluate_watchdog();
             let tok = if st == crate::turn_guard::WatchdogState::HardTimedOut {
                 entry.turn_guard.trigger_hard_cancel();
@@ -12776,9 +12790,9 @@ where
     pub fn stream_poll(&self, session_id: &str, cursor: u64) -> Result<StreamPage, HostError> {
         let dir = self.session_dir(session_id)?;
         let snapshot_at_ms = current_now_ms();
-        let (active_run_id, abort_generation, stalled_to_emit, timed_out_run) = {
+        let (active_run_id, abort_generation, timed_out_run) = {
             let live = lock(&self.live);
-            let mut active = (None, 0u64, None, None);
+            let mut active = (None, 0u64, None);
             if let Some((rid, run)) = live
                 .iter()
                 .filter(|(_, run)| {
@@ -12786,41 +12800,30 @@ where
                 })
                 .max_by_key(|(_, run)| run.session_epoch)
             {
-                let wd = run.turn_guard.evaluate_watchdog();
-                let mut stalled = None;
                 let mut timed_out = None;
-                match wd {
-                    crate::turn_guard::WatchdogState::Healthy => {}
-                    crate::turn_guard::WatchdogState::SoftStalled => {
-                        stalled = Some(rid.clone());
-                    }
-                    crate::turn_guard::WatchdogState::HardTimedOut => {
-                        run.turn_guard.trigger_hard_cancel();
-                        run.cancel.cancel();
-                        timed_out = Some(rid.clone());
+                // Skip watchdog while parked on user review or while a tool/plan
+                // step holds an active execution guard with its own timeout.
+                if run.parked.is_none() && !run.turn_guard.is_tool_or_plan_in_flight() {
+                    match run.turn_guard.evaluate_watchdog() {
+                        crate::turn_guard::WatchdogState::Healthy => {}
+                        crate::turn_guard::WatchdogState::SoftStalled => {
+                            // Never emit terminal kind="error" for non-terminal soft stall;
+                            // latch once per stall window for diagnostics.
+                            let _ = run.turn_guard.claim_soft_stall_notification();
+                        }
+                        crate::turn_guard::WatchdogState::HardTimedOut => {
+                            run.turn_guard.trigger_hard_cancel();
+                            run.cancel.cancel();
+                            if run.turn_guard.claim_hard_timeout_notification() {
+                                timed_out = Some(rid.clone());
+                            }
+                        }
                     }
                 }
-                active = (
-                    Some(rid.clone()),
-                    run.abort_fence.generation(),
-                    stalled,
-                    timed_out,
-                );
+                active = (Some(rid.clone()), run.abort_fence.generation(), timed_out);
             }
             active
         };
-        if let Some(stalled_run_id) = stalled_to_emit {
-            let _ = self.append_event(
-                session_id,
-                "error",
-                json!({
-                    "run_id": stalled_run_id,
-                    "code": "run_soft_stalled",
-                    "status": "running",
-                    "message": "当前运行暂时无新输出，正在等待恢复或超时终止",
-                }),
-            );
-        }
         if let Some(timeout_run_id) = timed_out_run {
             let _ = self.append_event(
                 session_id,
@@ -12829,7 +12832,7 @@ where
                     "run_id": timeout_run_id,
                     "code": "run_watchdog_timeout",
                     "status": "cancelled",
-                    "message": "当前运行长时间无响应，已自动触发终止",
+                    "message_zh": "当前运行长时间无响应，已自动触发终止",
                 }),
             );
         }
@@ -16766,6 +16769,7 @@ where
         let ParkedKind::Plan { ref plan_id } = parked.kind else {
             return Err(HostError::Invalid);
         };
+        self.record_run_progress(&parked.state.run_id);
         let plan_id = plan_id.clone();
         let plan_id = plan_id.as_str();
         let session_epoch = parked.state.session_epoch;
@@ -17048,6 +17052,7 @@ where
         let plan_id = plan_id.clone();
         let session_id = parked.state.session_id.clone();
         let run_id = parked.state.run_id.clone();
+        let _in_flight_guard = self.begin_run_tool_or_plan(&run_id);
         let session_epoch = parked.state.session_epoch;
         let truncated = Arc::clone(&parked.state.truncated);
         let cancel_tasks_on_truncate = Arc::clone(&parked.state.cancel_tasks_on_truncate);
@@ -17642,6 +17647,7 @@ where
         let (mut parked, _caller_guard) = self.take_parked_question(question_id)?;
         let session_id = parked.state.session_id.clone();
         let run_id = parked.state.run_id.clone();
+        self.record_run_progress(&run_id);
         let session_epoch = parked.state.session_epoch;
         let truncated = Arc::clone(&parked.state.truncated);
         if self.is_run_stale(&session_id, session_epoch, &truncated) {
@@ -20435,5 +20441,50 @@ mod tests {
         assert!(guard.trigger_hard_cancel());
         assert!(!fence.allow_streaming_flush());
         assert_eq!(fence.generation(), 1);
+    }
+
+    #[test]
+    fn watchdog_skips_parked_and_in_flight_and_emits_hard_timeout_once() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let fence = Arc::new(crate::ledger::AbortWriteFence::new(0));
+        let guard = Arc::new(
+            crate::turn_guard::TurnExecutionGuard::new(
+                Arc::clone(&cancel_flag),
+                Arc::clone(&fence),
+                100,
+                2,
+            )
+            .with_stall_thresholds(20, 45),
+        );
+
+        // (a) Parked or (b) in-flight guard suppresses watchdog even past hard threshold.
+        let tool_guard = guard.begin_tool_or_plan();
+        std::thread::sleep(Duration::from_millis(55));
+        assert_eq!(
+            guard.evaluate_watchdog(),
+            crate::turn_guard::WatchdogState::Healthy
+        );
+        drop(tool_guard);
+
+        // (c) SoftStalled claims notification once and does not cancel.
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            guard.evaluate_watchdog(),
+            crate::turn_guard::WatchdogState::SoftStalled
+        );
+        assert!(guard.claim_soft_stall_notification());
+        assert!(!guard.claim_soft_stall_notification());
+        assert!(!guard.is_hard_cancelled());
+
+        // (d) HardTimedOut triggers cancel and latches terminal emission strictly once.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            guard.evaluate_watchdog(),
+            crate::turn_guard::WatchdogState::HardTimedOut
+        );
+        guard.trigger_hard_cancel();
+        assert!(guard.is_hard_cancelled());
+        assert!(guard.claim_hard_timeout_notification());
+        assert!(!guard.claim_hard_timeout_notification());
     }
 }
