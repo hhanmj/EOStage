@@ -249,7 +249,7 @@ fn aws_pause_preserves_a_validated_part_and_resumes_with_range_and_if_range() {
         pause_elapsed < Duration::from_millis(500),
         "pause must abort in-flight DEM transfer within 500ms, took {pause_elapsed:?}"
     );
-    let (task_id, item_id) = native_dem_direct_transfer_ids("COPERNICUS_AWS", &destination);
+    let (task_id, item_id) = native_dem_direct_transfer_ids("COPERNICUS_AWS", None, &destination);
     let staging = insar_download::deterministic_staging_path_for(&destination, &task_id, &item_id);
     let part = insar_download::part_path(&staging);
     assert_eq!(std::fs::metadata(&part).unwrap().len(), 8);
@@ -639,9 +639,28 @@ fn accelerated_dem_providers_map_to_expected_profiles_and_allowlists() {
         "GEM15_PUBLIC",
         &test_url("https", "storage.googleusercontent.com", "/a.tif")
     ));
+    let gem15_hop0 = test_url(
+        "https",
+        "storage.googleapis.com",
+        "/climate-and-sustainability/gem-15/a.tif",
+    );
+    let gem15_gcs_redirect = test_url("https", "storage.googleusercontent.com", "/a.tif");
+    let gem15_evil_redirect = test_url("https", "evil.googleusercontent.com", "/a.tif");
+    assert!(insar_download::default_redirect_target_allowed(
+        &gem15_hop0,
+        &gem15_gcs_redirect
+    ));
     assert!(native_dem_redirect_url_allowed(
         "GEM15_PUBLIC",
-        &test_url("https", "storage.googleusercontent.com", "/a.tif")
+        &gem15_gcs_redirect
+    ));
+    assert!(!insar_download::default_redirect_target_allowed(
+        &gem15_hop0,
+        &gem15_evil_redirect
+    ));
+    assert!(!native_dem_redirect_url_allowed(
+        "GEM15_PUBLIC",
+        &gem15_evil_redirect
     ));
     assert!(!native_dem_redirect_url_allowed(
         "GEM15_PUBLIC",
@@ -1079,5 +1098,160 @@ fn multitile_dem_concurrent_pipeline_avoids_inter_tile_body_stopped_and_preserve
         "third tile must be w11_s21, got {}",
         tile_paths[2]
     );
+    let source_root = raw_path.with_file_name(format!(
+        ".{}.source-tiles",
+        raw_path.file_name().unwrap().to_str().unwrap()
+    ));
+    assert!(
+        !source_root.exists(),
+        "source_root must be cleanly removed after promotion with no .sha256 sidecars blocking rmdir: {}",
+        source_root.display()
+    );
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".eostage-stage") && !name.ends_with(".sha256"),
+            "unexpected staging or sha256 residue left in output dir: {name}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn native_dem_direct_transfer_ids_threads_task_id_to_isolate_staging_paths() {
+    let dest = PathBuf::from("/tmp/dem-out/tile_a.tif");
+    let (t1, i1) = native_dem_direct_transfer_ids("COPERNICUS_AWS", Some("task-alpha"), &dest);
+    let (t2, i2) = native_dem_direct_transfer_ids("COPERNICUS_AWS", Some("task-beta"), &dest);
+    let (t_default, i_default) = native_dem_direct_transfer_ids("COPERNICUS_AWS", None, &dest);
+    let (t_blank, _) = native_dem_direct_transfer_ids("COPERNICUS_AWS", Some("   "), &dest);
+    assert_eq!(t1, "task-alpha");
+    assert_eq!(t2, "task-beta");
+    assert_eq!(t_default, "native-dem-copernicus_aws");
+    assert_eq!(t_blank, "native-dem-copernicus_aws");
+    assert_eq!(i1, "tile_a.tif");
+    assert_eq!(i2, "tile_a.tif");
+    assert_eq!(i_default, "tile_a.tif");
+    let s1 = insar_download::deterministic_staging_path_for(&dest, &t1, &i1);
+    let s2 = insar_download::deterministic_staging_path_for(&dest, &t2, &i2);
+    assert_ne!(
+        s1, s2,
+        "concurrent DEM tasks targeting the same directory must get distinct staging paths"
+    );
+}
+
+#[test]
+fn multitile_dem_size_limit_abort_enforces_concurrent_budget_and_cleans_all_residue() {
+    // Each tile is ~33 KiB (valid GeoTIFF), well under the 60 KiB cap individually,
+    // but 3 concurrent tiles total ~99 KiB > 60 KiB and must abort atomically with zero residue.
+    let fixture = std::sync::Arc::new(build_valid_geotiff_fixture(128, 128));
+    let tile_len = fixture.len() as u64;
+    let cap = tile_len + (tile_len / 2);
+    assert!(tile_len < cap && tile_len * 2 > cap);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let data_server = fixture.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_server.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let payload = data_server.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0_u8; 4096];
+                        let Ok(n) = stream.read(&mut buf) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let total = payload.len();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"sz-lim-v1\"\r\nConnection: close\r\n\r\n"
+                        );
+                        if stream.write_all(header.as_bytes()).is_ok() {
+                            for chunk in payload.chunks(4096) {
+                                if stream.write_all(chunk).is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush();
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                        }
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!(
+        "insar-dem-size-limit-clean-{}-{}",
+        std::process::id(),
+        addr.port()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let source_root = root.join(".dem.source-tiles");
+    std::fs::create_dir_all(&source_root).unwrap();
+
+    let sources = vec![
+        NativeDemDownloadSource {
+            id: "tile_0".to_owned(),
+            url: format!("http://{addr}/tile_0.tif"),
+        },
+        NativeDemDownloadSource {
+            id: "tile_1".to_owned(),
+            url: format!("http://{addr}/tile_1.tif"),
+        },
+        NativeDemDownloadSource {
+            id: "tile_2".to_owned(),
+            url: format!("http://{addr}/tile_2.tif"),
+        },
+    ];
+
+    let err = download_native_dem_tiles_concurrent_with_limit(
+        &LazyNativeGisEngine::unavailable(),
+        insar_core::ProxyPolicy::Direct,
+        None,
+        "COPERNICUS_AWS",
+        Some("task-size-limit"),
+        &sources,
+        &source_root,
+        cap,
+        &|| false,
+        &mut |_| {},
+    )
+    .expect_err("concurrent tiles exceeding cap must abort with NATIVE_DEM_SIZE_LIMIT");
+
+    stop.store(true, Ordering::Release);
+    server_handle.join().unwrap();
+
+    assert!(
+        err.starts_with("NATIVE_DEM_SIZE_LIMIT:"),
+        "expected NATIVE_DEM_SIZE_LIMIT error, got: {err}"
+    );
+    if source_root.exists() {
+        let leftovers: Vec<String> = std::fs::read_dir(&source_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "size-limit abort must leave zero .part / .sha256 / staging residue, found: {leftovers:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(root);
 }

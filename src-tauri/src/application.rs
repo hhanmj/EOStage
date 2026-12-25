@@ -918,6 +918,11 @@ fn native_dem_download_with_progress(
         None
     };
 
+    let task_id = payload
+        .get("task_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     prepare_native_task_output_path(&output_root, &input)?;
     let source_root = input.with_file_name(format!(
         ".{}.source-tiles",
@@ -933,6 +938,7 @@ fn native_dem_download_with_progress(
             effective_proxy_policy,
             earthdata_auth.as_ref(),
             &provider,
+            task_id,
             &sources,
             &source_root,
             interrupted,
@@ -977,6 +983,7 @@ fn native_dem_download_with_progress(
                         remaining_bytes: MAX_NATIVE_DEM_DOWNLOAD_BYTES
                             .saturating_sub(downloaded_bytes),
                     },
+                    task_id,
                     interrupted,
                     progress,
                 ) {
@@ -995,6 +1002,16 @@ fn native_dem_download_with_progress(
             };
             downloaded_bytes = downloaded_bytes.saturating_add(source_bytes);
             if downloaded_bytes > MAX_NATIVE_DEM_DOWNLOAD_BYTES {
+                let (transfer_task_id, item_id) =
+                    native_dem_direct_transfer_ids(&provider, task_id, &source_path);
+                let staging = insar_download::deterministic_staging_path_for(
+                    &source_path,
+                    &transfer_task_id,
+                    &item_id,
+                );
+                insar_download::cleanup_staging_artifacts(&staging);
+                insar_download::cleanup_part_artifacts(&source_path);
+                let _ = std::fs::remove_file(&source_path);
                 return Err(
                     "NATIVE_DEM_SIZE_LIMIT: DEM source tiles exceed the 2 GiB task bound"
                         .to_owned(),
@@ -2635,20 +2652,28 @@ fn native_dem_redirect_url_allowed(provider: &str, url: &reqwest::Url) -> bool {
         "GEM15_PUBLIC" => {
             native_dem_hop0_url_allowed(provider, url)
                 || insar_core::dns_name_matches(host, "storage.googleapis.com")
-                || insar_core::dns_name_matches(host, "googleusercontent.com")
+                || insar_core::dns_name_matches(host, "storage.googleusercontent.com")
         }
         _ => false,
     }
 }
 
-fn native_dem_direct_transfer_ids(provider: &str, destination: &Path) -> (String, String) {
-    let task_id = format!("native-dem-{}", provider.to_ascii_lowercase());
+fn native_dem_direct_transfer_ids(
+    provider: &str,
+    task_id: Option<&str>,
+    destination: &Path,
+) -> (String, String) {
+    let effective_task_id = task_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("native-dem-{}", provider.to_ascii_lowercase()));
     let item_id = destination
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("dem-tile")
         .to_owned();
-    (task_id, item_id)
+    (effective_task_id, item_id)
 }
 
 fn validate_native_dem_geotiff_file(
@@ -2747,15 +2772,17 @@ fn download_native_dem_geotiff_via_facade_raw(
     url: &str,
     destination: &Path,
     provider: &str,
+    task_id: Option<&str>,
     remaining_bytes: u64,
     interrupted: &(dyn Fn() -> bool + Sync),
-    on_progress: &mut dyn FnMut(u64),
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<u64, String> {
-    let (task_id, item_id) = native_dem_direct_transfer_ids(provider, destination);
+    let (transfer_task_id, item_id) =
+        native_dem_direct_transfer_ids(provider, task_id, destination);
     let provider_hop0 = provider.to_owned();
     let provider_redirect = provider.to_owned();
     let req = insar_download::DirectTransferRequest::new(
-        task_id,
+        transfer_task_id,
         item_id,
         url,
         destination.to_path_buf(),
@@ -2785,7 +2812,7 @@ fn download_native_dem_geotiff_via_facade_raw(
         auth,
         interrupted,
         &|| false,
-        &mut |p| on_progress(p.delta_bytes),
+        &mut |p| on_progress(p.delta_bytes, p.total_bytes),
         |staged| validate_native_dem_geotiff_file(engine, staged),
     );
     match result {
@@ -2802,6 +2829,7 @@ fn download_native_dem_geotiff_via_facade(
     url: &str,
     destination: &Path,
     provider: &str,
+    task_id: Option<&str>,
     remaining_bytes: u64,
     interrupted: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
@@ -2815,9 +2843,10 @@ fn download_native_dem_geotiff_via_facade(
         url,
         destination,
         provider,
+        task_id,
         remaining_bytes,
         interrupted,
-        &mut |delta| {
+        &mut |delta, _total_bytes| {
             if !body_started {
                 body_started = true;
                 progress(insar_application_service::DemTransferEvent::BodyStarted);
@@ -2846,12 +2875,49 @@ fn download_native_dem_tiles_concurrent(
     proxy_policy: insar_core::ProxyPolicy,
     earthdata_auth: Option<&insar_download::TransferAuth>,
     provider: &str,
+    task_id: Option<&str>,
     sources: &[NativeDemDownloadSource],
     source_root: &Path,
     interrupted: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
 ) -> Result<Vec<PathBuf>, String> {
+    download_native_dem_tiles_concurrent_with_limit(
+        engine,
+        proxy_policy,
+        earthdata_auth,
+        provider,
+        task_id,
+        sources,
+        source_root,
+        MAX_NATIVE_DEM_DOWNLOAD_BYTES,
+        interrupted,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_native_dem_tiles_concurrent_with_limit(
+    engine: &LazyNativeGisEngine,
+    proxy_policy: insar_core::ProxyPolicy,
+    earthdata_auth: Option<&insar_download::TransferAuth>,
+    provider: &str,
+    task_id: Option<&str>,
+    sources: &[NativeDemDownloadSource],
+    source_root: &Path,
+    max_total_bytes: u64,
+    interrupted: &(dyn Fn() -> bool + Sync),
+    progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
+) -> Result<Vec<PathBuf>, String> {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    struct WorkerPanicAbortGuard<'a>(&'a AtomicBool);
+    impl Drop for WorkerPanicAbortGuard<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+    }
 
     if interrupted() {
         return Err("NATIVE_DEM_INTERRUPTED: task paused or cancelled".to_owned());
@@ -2860,8 +2926,11 @@ fn download_native_dem_tiles_concurrent(
     let worker_count = sources.len().clamp(1, NATIVE_DEM_MAX_CONCURRENT_TILES);
     let next_idx = AtomicUsize::new(0);
     let tile_slots: Mutex<Vec<Option<PathBuf>>> = Mutex::new(vec![None; sources.len()]);
+    let attempted_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let sibling_abort = AtomicBool::new(false);
+    let size_limit_aborted = AtomicBool::new(false);
     let first_error: Mutex<Option<String>> = Mutex::new(None);
+    let reserved_bytes = AtomicU64::new(0);
     let accounted_bytes = AtomicU64::new(0);
     let live_bytes = AtomicU64::new(0);
     let (progress_tx, progress_rx) = std::sync::mpsc::channel::<u64>();
@@ -2874,11 +2943,15 @@ fn download_native_dem_tiles_concurrent(
             let tx = progress_tx.clone();
             let next_idx = &next_idx;
             let tile_slots = &tile_slots;
+            let attempted_paths = &attempted_paths;
             let sibling_abort = &sibling_abort;
+            let size_limit_aborted = &size_limit_aborted;
             let first_error = &first_error;
+            let reserved_bytes = &reserved_bytes;
             let accounted_bytes = &accounted_bytes;
             let live_bytes = &live_bytes;
             scope.spawn(move || {
+                let _panic_guard = WorkerPanicAbortGuard(sibling_abort);
                 let worker_interrupted = || interrupted() || sibling_abort.load(Ordering::Acquire);
                 let record_fatal = |err: String| {
                     let mut guard = first_error
@@ -2888,6 +2961,13 @@ fn download_native_dem_tiles_concurrent(
                         *guard = Some(err);
                     }
                     sibling_abort.store(true, Ordering::Release);
+                };
+                let record_size_limit = || {
+                    size_limit_aborted.store(true, Ordering::Release);
+                    record_fatal(
+                        "NATIVE_DEM_SIZE_LIMIT: DEM source tiles exceed the 2 GiB task bound"
+                            .to_owned(),
+                    );
                 };
 
                 loop {
@@ -2900,6 +2980,10 @@ fn download_native_dem_tiles_concurrent(
                     }
                     let source = &sources[idx];
                     let source_path = source_root.join(format!("{}.tif", source.id));
+                    attempted_paths
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(source_path.clone());
                     let cached_bytes = std::fs::metadata(&source_path)
                         .ok()
                         .filter(|metadata| metadata.is_file() && metadata.len() > 0)
@@ -2916,19 +3000,20 @@ fn download_native_dem_tiles_concurrent(
                             }
                         });
                     if let Some(bytes) = cached_bytes {
+                        let reserved = reserved_bytes
+                            .fetch_add(bytes, Ordering::AcqRel)
+                            .saturating_add(bytes);
                         let total = accounted_bytes
                             .fetch_add(bytes, Ordering::AcqRel)
                             .saturating_add(bytes);
                         let live = live_bytes
                             .fetch_add(bytes, Ordering::AcqRel)
                             .saturating_add(bytes);
-                        if total > MAX_NATIVE_DEM_DOWNLOAD_BYTES
-                            || live > MAX_NATIVE_DEM_DOWNLOAD_BYTES
+                        if reserved > max_total_bytes
+                            || total > max_total_bytes
+                            || live > max_total_bytes
                         {
-                            record_fatal(
-                                "NATIVE_DEM_SIZE_LIMIT: DEM source tiles exceed the 2 GiB task bound"
-                                    .to_owned(),
-                            );
+                            record_size_limit();
                             break;
                         }
                         let mut slots = tile_slots
@@ -2939,15 +3024,17 @@ fn download_native_dem_tiles_concurrent(
                     }
 
                     let _ = std::fs::remove_file(&source_path);
-                    let used = accounted_bytes.load(Ordering::Acquire);
-                    let remaining = MAX_NATIVE_DEM_DOWNLOAD_BYTES.saturating_sub(used);
+                    let used = reserved_bytes
+                        .load(Ordering::Acquire)
+                        .max(accounted_bytes.load(Ordering::Acquire))
+                        .max(live_bytes.load(Ordering::Acquire));
+                    let remaining = max_total_bytes.saturating_sub(used);
                     if remaining == 0 {
-                        record_fatal(
-                            "NATIVE_DEM_SIZE_LIMIT: DEM source tiles exceed the 2 GiB task bound"
-                                .to_owned(),
-                        );
+                        record_size_limit();
                         break;
                     }
+                    let mut tile_reserved = 0_u64;
+                    let mut tile_streamed = 0_u64;
                     match download_native_dem_geotiff_via_facade_raw(
                         engine,
                         proxy_policy,
@@ -2955,32 +3042,65 @@ fn download_native_dem_tiles_concurrent(
                         &source.url,
                         &source_path,
                         provider,
+                        task_id,
                         remaining,
                         &worker_interrupted,
-                        &mut |delta| {
+                        &mut |delta, declared_total| {
+                            if let Some(declared) = declared_total {
+                                if declared > tile_reserved {
+                                    let extra = declared.saturating_sub(tile_reserved);
+                                    let new_reserved = reserved_bytes
+                                        .fetch_add(extra, Ordering::AcqRel)
+                                        .saturating_add(extra);
+                                    tile_reserved = declared;
+                                    if new_reserved > max_total_bytes {
+                                        record_size_limit();
+                                    }
+                                }
+                            }
                             if delta > 0 {
+                                tile_streamed = tile_streamed.saturating_add(delta);
+                                if tile_streamed > tile_reserved {
+                                    let extra = tile_streamed.saturating_sub(tile_reserved);
+                                    let new_reserved = reserved_bytes
+                                        .fetch_add(extra, Ordering::AcqRel)
+                                        .saturating_add(extra);
+                                    tile_reserved = tile_streamed;
+                                    if new_reserved > max_total_bytes {
+                                        record_size_limit();
+                                    }
+                                }
                                 let live = live_bytes
                                     .fetch_add(delta, Ordering::AcqRel)
                                     .saturating_add(delta);
-                                if live > MAX_NATIVE_DEM_DOWNLOAD_BYTES {
-                                    record_fatal(
-                                        "NATIVE_DEM_SIZE_LIMIT: DEM source tiles exceed the 2 GiB task bound"
-                                            .to_owned(),
-                                    );
+                                if live > max_total_bytes {
+                                    record_size_limit();
                                 }
                             }
                             let _ = tx.send(delta);
                         },
                     ) {
                         Ok(tile_bytes) => {
+                            if tile_bytes > tile_reserved {
+                                let extra = tile_bytes.saturating_sub(tile_reserved);
+                                let new_reserved = reserved_bytes
+                                    .fetch_add(extra, Ordering::AcqRel)
+                                    .saturating_add(extra);
+                                if new_reserved > max_total_bytes {
+                                    record_size_limit();
+                                    break;
+                                }
+                            } else if tile_reserved > tile_bytes {
+                                reserved_bytes.fetch_sub(
+                                    tile_reserved.saturating_sub(tile_bytes),
+                                    Ordering::AcqRel,
+                                );
+                            }
                             let total = accounted_bytes
                                 .fetch_add(tile_bytes, Ordering::AcqRel)
                                 .saturating_add(tile_bytes);
-                            if total > MAX_NATIVE_DEM_DOWNLOAD_BYTES {
-                                record_fatal(
-                                    "NATIVE_DEM_SIZE_LIMIT: DEM source tiles exceed the 2 GiB task bound"
-                                        .to_owned(),
-                                );
+                            if total > max_total_bytes {
+                                record_size_limit();
                                 break;
                             }
                             let mut slots = tile_slots
@@ -2992,11 +3112,16 @@ fn download_native_dem_tiles_concurrent(
                             if matches!(provider, "FABDEM_PUBLIC" | "GEM15_PUBLIC")
                                 && error.starts_with("NATIVE_DEM_TILE_NOT_FOUND_404:") =>
                         {
+                            if tile_reserved > 0 {
+                                reserved_bytes.fetch_sub(tile_reserved, Ordering::AcqRel);
+                            }
                             let _ = std::fs::remove_file(&source_path);
                             continue;
                         }
                         Err(error) => {
-                            if !sibling_abort.load(Ordering::Acquire) || !interrupted() {
+                            if error.starts_with("NATIVE_DEM_SIZE_LIMIT:") {
+                                record_size_limit();
+                            } else if !sibling_abort.load(Ordering::Acquire) || !interrupted() {
                                 record_fatal(error);
                             } else {
                                 sibling_abort.store(true, Ordering::Release);
@@ -3024,6 +3149,21 @@ fn download_native_dem_tiles_concurrent(
 
     if body_started {
         progress(insar_application_service::DemTransferEvent::BodyStopped);
+    }
+    if size_limit_aborted.load(Ordering::Acquire) {
+        let paths = attempted_paths
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for path in &paths {
+            let (transfer_task_id, item_id) =
+                native_dem_direct_transfer_ids(provider, task_id, path);
+            let staging =
+                insar_download::deterministic_staging_path_for(path, &transfer_task_id, &item_id);
+            insar_download::cleanup_staging_artifacts(&staging);
+            insar_download::cleanup_part_artifacts(path);
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir(source_root);
     }
     if let Some(err) = first_error
         .into_inner()
@@ -3063,6 +3203,7 @@ fn download_native_dem_geotiff(
         url,
         destination,
         policy,
+        None,
         interrupted,
         progress,
     )
@@ -3077,6 +3218,7 @@ fn download_native_dem_geotiff_with_proxy(
     url: &str,
     destination: &Path,
     policy: NativeDemTransferPolicy<'_>,
+    task_id: Option<&str>,
     interrupted: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
 ) -> Result<u64, String> {
@@ -3098,6 +3240,7 @@ fn download_native_dem_geotiff_with_proxy(
             url,
             destination,
             provider,
+            task_id,
             remaining_bytes,
             interrupted,
             progress,
