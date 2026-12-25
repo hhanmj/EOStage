@@ -4196,3 +4196,66 @@ test("hidden-to-visible sync transition resizes real-canvas map BEFORE fitBounds
     if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
   }
 });
+
+test("WorkbenchMap forwards onChangeDisplayOptions for MintPy overlays and hides controls for local_burst_dinsar", async () => {
+  const patches: Array<Record<string, unknown>> = [];
+  const makeLayer = (sourceKind: "hyp3" | "local_burst_dinsar") =>
+    ({
+      id: `insar-vel:${sourceKind}`,
+      title: `Test ${sourceKind}`,
+      visible: true,
+      opacity: 0.85,
+      colormap: "turbo_r",
+      unit: sourceKind === "local_burst_dinsar" ? "mm" : "mm/yr",
+      boundsWgs84: [110, 30, 111, 31],
+      pngDataUrl: "data:image/png;base64,AA==",
+      workspaceDir: "/tmp/ws",
+      condaEnvPath: null,
+      stackId: "s1",
+      p98AbsMmYr: 20,
+      referenceLat: 30.4,
+      referenceLon: 110.4,
+      referenceDate: "20260913",
+      dates: ["20260913", "20260925"],
+      provenance: {
+        stackName: "test-stack",
+        sourceKind,
+        engine: "MintPy",
+        engineVersion: "1.6.1",
+        gdalVersion: "3.9.2",
+        algorithm: "SBAS",
+        deramp: "linear",
+        troposphere: "no",
+        topographicResidual: "true",
+        activeVelocityFile: "velocity_corrected.h5",
+        timeseriesBaseSha8: "3d4a1f74",
+        createdAt: "2026-11-28T00:00:00Z",
+      },
+    }) as unknown as InsarMapOverlayLayer;
+
+  const makeBinding = (sourceKind: "hyp3" | "local_burst_dinsar"): InsarMapOverlayBinding => ({
+    layer: makeLayer(sourceKind),
+    inspectMode: "query",
+    pixelData: null,
+    queryingPixel: false,
+    inspectError: null,
+    compareReferenceLalo: null,
+    fitModel: "linear",
+    applyingFullRef: false,
+    onChangeDisplayOptions: (patch) => patches.push(patch as Record<string, unknown>),
+  });
+
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} insarMapBinding={makeBinding("hyp3")} />);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-map-display-controls"));
+  });
+  fireEvent.click(view.getByTestId("insar-map-cmap-jet_r"));
+  assert.deepEqual(patches, [{ colormap: "jet_r" }]);
+
+  // local_burst_dinsar must hide display controls even when onChangeDisplayOptions is wired.
+  view.rerender(<Harness globe={globe} insarMapBinding={makeBinding("local_burst_dinsar")} />);
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("insar-map-display-controls"), null);
+  });
+});

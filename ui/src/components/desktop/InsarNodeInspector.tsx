@@ -3176,28 +3176,46 @@ export function InsarNodeInspector({
                       return (
                         <div
                           data-testid="insar-qc-sbas-esd-status"
-                          className="flex items-center justify-between gap-2 text-sp-text-muted"
+                          className="flex items-start justify-between gap-2 text-sp-text-muted"
                         >
-                          <span>{t("panels.insarWorkbench.esdRowLabel")}</span>
-                          <span className="font-mono text-sp-text text-right">
-                            {!esdMetaPresent && esdApplied === 0
-                              ? t("panels.insarWorkbench.esdLegacyUnknown")
-                              : !esdElig
-                                ? t("panels.insarWorkbench.esdNotTriggered")
-                                : !esdEnabled
-                                  ? t("panels.insarWorkbench.esdDisabledManual")
-                                  : esdApplied > 0
-                                    ? t("panels.insarWorkbench.esdAppliedStack", {
-                                        applied: String(esdApplied),
-                                        total: String(totalPairs),
-                                        offset:
-                                          esdOff !== null
-                                            ? `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`
-                                            : "—",
-                                        coh: esdCoh !== null ? esdCoh.toFixed(2) : "—",
-                                      })
-                                    : t("panels.insarWorkbench.esdSkippedLowConf")}
+                          <span className="shrink-0 whitespace-nowrap">
+                            {t("panels.insarWorkbench.esdRowLabel")}
                           </span>
+                          {!esdMetaPresent && esdApplied === 0 ? (
+                            <span className="font-mono text-sp-text text-right leading-snug">
+                              {t("panels.insarWorkbench.esdLegacyUnknown")}
+                            </span>
+                          ) : !esdElig ? (
+                            <span className="font-mono text-sp-text text-right leading-snug">
+                              {t("panels.insarWorkbench.esdNotTriggered")}
+                            </span>
+                          ) : !esdEnabled ? (
+                            <span className="font-mono text-sp-text text-right leading-snug">
+                              {t("panels.insarWorkbench.esdDisabledManual")}
+                            </span>
+                          ) : esdApplied > 0 ? (
+                            <span className="flex flex-col items-end gap-0.5 font-mono text-sp-text text-right leading-snug">
+                              <span className="whitespace-nowrap">
+                                {t("panels.insarWorkbench.esdAppliedStackHead", {
+                                  applied: String(esdApplied),
+                                  total: String(totalPairs),
+                                })}
+                              </span>
+                              <span className="text-xs text-sp-text-muted whitespace-nowrap">
+                                {t("panels.insarWorkbench.esdAppliedStackMeta", {
+                                  offset:
+                                    esdOff !== null
+                                      ? `${esdOff >= 0 ? "+" : ""}${esdOff.toFixed(4)}`
+                                      : "—",
+                                  coh: esdCoh !== null ? esdCoh.toFixed(2) : "—",
+                                })}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="font-mono text-sp-text text-right leading-snug">
+                              {t("panels.insarWorkbench.esdSkippedLowConf")}
+                            </span>
+                          )}
                         </div>
                       );
                     })()}

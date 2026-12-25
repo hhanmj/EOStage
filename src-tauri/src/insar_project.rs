@@ -3118,14 +3118,20 @@ fn aggregate_stage_qc_reports(
                     } else if sqc.report.warnings.is_empty() {
                         StageQcStatus::Pass
                     } else {
-                        let is_localized_seam_notice = |w: &str| {
+                        let is_minority_localized_notice = |w: &str| {
                             let upper = w.to_ascii_uppercase();
                             upper.contains("SUBSWATH_LOW_OVERLAP_COHERENCE")
                                 || upper.contains("SUBSWATH_SEAM_RESIDUAL")
                                 || upper.contains("SBAS_STACK_LOW_OVERLAP_PAIRS")
                                 || upper.contains("SBAS_STACK_SEAM_RESIDUAL_HIGH")
+                                || upper.contains("SBAS_SUBSWATH_SEAM_RESIDUAL_HIGH")
                                 || upper.contains("SBAS_STACK_POST_MERGE_RMSE_HIGH")
+                                || upper.contains("ESD_LOW_CONFIDENCE_SKIPPED")
                         };
+                        let has_esd_skip_warning = sqc.report.warnings.iter().any(|w| {
+                            w.to_ascii_uppercase()
+                                .contains("ESD_LOW_CONFIDENCE_SKIPPED")
+                        });
                         let total_pairs = sqc.report.pair_count.max(sqc.report.pairs.len());
                         let completed_or_resumed =
                             sqc.report.completed_pairs + sqc.report.resumed_pairs;
@@ -3134,15 +3140,16 @@ fn aggregate_stage_qc_reports(
                                 .pairs
                                 .iter()
                                 .filter(|p| {
-                                    p.warnings.iter().any(|w| is_localized_seam_notice(w))
+                                    p.warnings.iter().any(|w| is_minority_localized_notice(w))
                                         || p.subswath_merge_qc.as_ref().is_some_and(|mqc| {
-                                            mqc.warnings.iter().any(|w| is_localized_seam_notice(w))
+                                            mqc.warnings
+                                                .iter()
+                                                .any(|w| is_minority_localized_notice(w))
                                                 || mqc.seams.iter().any(|seam| {
                                                     !seam.aligned_ok
-                                                        || seam
-                                                            .warnings
-                                                            .iter()
-                                                            .any(|w| is_localized_seam_notice(w))
+                                                        || seam.warnings.iter().any(|w| {
+                                                            is_minority_localized_notice(w)
+                                                        })
                                                 })
                                         })
                                 })
@@ -3150,7 +3157,10 @@ fn aggregate_stage_qc_reports(
                         } else {
                             sqc.report.low_overlap_warning_pairs
                         };
-                        let minority_seam_only = is_connected
+                        let empty_pairs_esd_unknown =
+                            sqc.report.pairs.is_empty() && has_esd_skip_warning;
+                        let minority_localized_only = is_connected
+                            && !empty_pairs_esd_unknown
                             && total_pairs >= 3
                             && completed_or_resumed > 0
                             && flagged_pair_count * 100 < total_pairs * 30
@@ -3158,8 +3168,8 @@ fn aggregate_stage_qc_reports(
                                 .report
                                 .warnings
                                 .iter()
-                                .all(|w| is_localized_seam_notice(w));
-                        if minority_seam_only {
+                                .all(|w| is_minority_localized_notice(w));
+                        if minority_localized_only {
                             for w in &sqc.report.warnings {
                                 info_notes.push(w.clone());
                             }
@@ -9857,5 +9867,212 @@ mod tests {
             !raw_manifest.contains("data:image/png;base64,"),
             "project.eostage.json must never embed base64 preview data URLs"
         );
+    }
+
+    #[test]
+    fn sbas_minority_esd_skip_and_seam_notices_downgrade_fail_closed() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        let created = create_project(
+            &state,
+            &app_data,
+            &InsarProjectCreateRequest {
+                name: "Minority ESD Skip".to_owned(),
+                root_dir: proj_root.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: None,
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        let stack_dir = proj_root.join("03_Ifg_Stacks").join("sbas_stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let fresh_sig = LocalSbasStackSignature {
+            schema_version: L2_SBAS_SIGNATURE_SCHEMA_VERSION,
+            epochs: Vec::new(),
+            dem_path: None,
+            max_temporal_baseline_days: 60.0,
+            max_perp_baseline_m: 200.0,
+            k_nearest: 3,
+            unwrap_method: "mcf".to_owned(),
+            coherence_threshold: 0.25,
+            multilook_range: 10,
+            multilook_azimuth: 2,
+            input_file_revisions: BTreeMap::new(),
+            subswaths: Vec::new(),
+            subswath_file_revisions: BTreeMap::new(),
+            effective_geocode_resolution_deg: None,
+            esd_enabled: true,
+            merge_config_json: serde_json::to_string(
+                &canonical_sbas_merge_config(None, None).unwrap(),
+            )
+            .unwrap(),
+        };
+        fs::write(
+            stack_dir.join(L2_SBAS_SIGNATURE_FILENAME),
+            serde_json::to_vec_pretty(&fresh_sig).unwrap(),
+        )
+        .unwrap();
+
+        let make_pair = |idx: usize, pair_warnings: Vec<&str>| {
+            serde_json::json!({
+                "pair_slug": format!("pair_{idx}"),
+                "hyp3_stem": format!("stem_{idx}"),
+                "reference_date": "20230101",
+                "secondary_date": "20230113",
+                "temporal_baseline_days": 12.0,
+                "perp_baseline_m": 15.0,
+                "skipped_resumed": false,
+                "mean_coherence": 0.72,
+                "valid_pixel_ratio": 0.9,
+                "unwrapped_valid_ratio": 0.85,
+                "unwrapper": "mcf",
+                "elapsed_ms": 10,
+                "warnings": pair_warnings
+            })
+        };
+        let write_qc = |pair_count: usize,
+                        pairs: Vec<serde_json::Value>,
+                        top_warnings: Vec<&str>,
+                        low_ovl: usize| {
+            fs::write(
+                stack_dir.join("sbas_stack_qc.json"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "epoch_count": 6,
+                    "pair_count": pair_count,
+                    "completed_pairs": pair_count,
+                    "resumed_pairs": 0,
+                    "target_grid": { "west_deg": 98.0, "north_deg": 32.0, "width": 64, "height": 64, "resolution_deg": 0.001 },
+                    "dem_source": "copdem.tif",
+                    "subswaths": ["IW2", "IW3"],
+                    "low_overlap_warning_pairs": low_ovl,
+                    "esd_eligible": true,
+                    "esd_enabled": true,
+                    "esd_metadata_present": true,
+                    "esd_applied_pairs": pair_count,
+                    "pairs": pairs,
+                    "network": {
+                        "epochs": [],
+                        "pairs": [],
+                        "reference_epoch_index": 0,
+                        "connected_components": 1,
+                        "target_grid": { "west_deg": 98.0, "north_deg": 32.0, "width": 64, "height": 64, "resolution_deg": 0.001 },
+                        "dem_source": "copdem.tif",
+                        "subswaths": ["IW2", "IW3"],
+                        "effective_geocode_resolution_deg": 0.001,
+                        "warnings": []
+                    },
+                    "total_elapsed_ms": 100,
+                    "cancelled": false,
+                    "warnings": top_warnings
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        // Case 1: 15-pair connected stack with 1 ESD_LOW_CONFIDENCE_SKIPPED + 2 SUBSWATH_SEAM_RESIDUAL_HIGH
+        // (3/15 = 20% < 30%) + SBAS_SUBSWATH_SEAM_RESIDUAL_HIGH -> Pass + info_notes.
+        let pairs_15: Vec<_> = (0..15)
+            .map(|i| {
+                if i == 0 {
+                    make_pair(i, vec!["ESD_LOW_CONFIDENCE_SKIPPED"])
+                } else if i == 1 || i == 2 {
+                    make_pair(i, vec!["SUBSWATH_SEAM_RESIDUAL_HIGH"])
+                } else {
+                    make_pair(i, Vec::new())
+                }
+            })
+            .collect();
+        write_qc(
+            15,
+            pairs_15,
+            vec![
+                "pair_0: ESD_LOW_CONFIDENCE_SKIPPED",
+                "pair_1: SUBSWATH_SEAM_RESIDUAL_HIGH",
+                "pair_2: SUBSWATH_SEAM_RESIDUAL_HIGH",
+                "SBAS_SUBSWATH_SEAM_RESIDUAL_HIGH",
+            ],
+            2,
+        );
+        let insp_pass = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let l2_pass = insp_pass
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_ifg_stack")
+            .unwrap();
+        assert_eq!(l2_pass.status, StageQcStatus::Pass);
+        assert!(l2_pass.warnings.is_empty());
+        assert_eq!(l2_pass.info_notes.len(), 4);
+
+        // Case 2: 10-pair connected stack with 3/10 (30%, not < 30%) ESD_LOW_CONFIDENCE_SKIPPED -> Warn.
+        let pairs_10: Vec<_> = (0..10)
+            .map(|i| {
+                if i < 3 {
+                    make_pair(i, vec!["ESD_LOW_CONFIDENCE_SKIPPED"])
+                } else {
+                    make_pair(i, Vec::new())
+                }
+            })
+            .collect();
+        write_qc(10, pairs_10, vec!["ESD_LOW_CONFIDENCE_SKIPPED"], 0);
+        let insp_warn = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id.clone()),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let l2_warn = insp_warn
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_ifg_stack")
+            .unwrap();
+        assert_eq!(l2_warn.status, StageQcStatus::Warn);
+        assert!(!l2_warn.warnings.is_empty());
+        assert!(l2_warn.info_notes.is_empty());
+
+        // Case 3: Empty pairs list with top-level ESD_LOW_CONFIDENCE_SKIPPED -> fail closed to Warn.
+        write_qc(
+            15,
+            Vec::new(),
+            vec!["pair_0: ESD_LOW_CONFIDENCE_SKIPPED"],
+            0,
+        );
+        let insp_empty = inspect_project(
+            &state,
+            &ifg,
+            &app_data,
+            &InsarProjectInspectRequest {
+                project_id: Some(created.project_id),
+                root_dir: None,
+            },
+        )
+        .unwrap();
+        let l2_empty = insp_empty
+            .qc_reports
+            .iter()
+            .find(|r| r.node_id == "l2_local_ifg_stack")
+            .unwrap();
+        assert_eq!(l2_empty.status, StageQcStatus::Warn);
+        assert!(!l2_empty.warnings.is_empty());
+        assert!(l2_empty.info_notes.is_empty());
     }
 }

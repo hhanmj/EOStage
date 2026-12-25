@@ -5045,6 +5045,7 @@ function WorkbenchMapComponent({
           onChangeInspectMode={insarMapBinding.onChangeInspectMode}
           onRemoveLayer={insarMapBinding.onRemoveLayer}
           onChangeFitModel={insarMapBinding.onChangeFitModel}
+          onChangeDisplayOptions={insarMapBinding.onChangeDisplayOptions}
           onSetCompareReference={insarMapBinding.onSetCompareReference}
           onApplyReferenceToFullMap={insarMapBinding.onApplyReferenceToFullMap}
           onResetReference={insarMapBinding.onResetReference}
