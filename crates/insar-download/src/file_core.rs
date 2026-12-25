@@ -139,17 +139,58 @@ pub fn part_completed_bytes(destination: &Path) -> u64 {
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     if let Some(meta) = PartMetaCheckpoint::load(destination) {
-        if meta.segmented.is_some() {
+        if let Some(seg) = meta.segmented.as_ref() {
             if meta.is_incomplete_segmented(size) {
                 return meta.total_segmented_written();
             }
-            if meta.is_segmented_complete() && meta.file_len == size {
+            if meta.is_segmented_complete() && meta.file_len == size && size > 0 {
                 return size;
+            }
+            if size == 0 && seg.is_valid_partition() {
+                return non_sparse_segmented_bytes_on_disk(destination, seg);
             }
             return 0;
         }
     }
     size
+}
+
+/// Sums verified on-disk bytes across `.part.seg-<start>` temp files for a non-sparse checkpoint.
+pub(crate) fn non_sparse_segmented_bytes_on_disk(
+    destination: &Path,
+    seg: &SegmentedProgressMeta,
+) -> u64 {
+    seg.segments
+        .iter()
+        .map(|entry| {
+            let max_len = entry.end.saturating_sub(entry.start);
+            let disk_len = fs::metadata(segment_temp_part_path(destination, entry.start))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            entry.written.min(disk_len).min(max_len)
+        })
+        .sum()
+}
+
+/// Returns `true` when every segment temp file for a completed non-sparse checkpoint exists on disk
+/// with at least `entry.end - entry.start` bytes.
+pub(crate) fn all_non_sparse_segments_present(
+    destination: &Path,
+    seg: &SegmentedProgressMeta,
+) -> bool {
+    seg.is_valid_partition()
+        && seg.segments.iter().all(|entry| {
+            let expected = entry.end.saturating_sub(entry.start);
+            fs::metadata(segment_temp_part_path(destination, entry.start))
+                .is_ok_and(|m| m.is_file() && m.len() >= expected)
+        })
+}
+
+fn has_any_non_sparse_segment_file(destination: &Path, seg: &SegmentedProgressMeta) -> bool {
+    seg.is_valid_partition()
+        && seg.segments.iter().any(|entry| {
+            entry.written > 0 && segment_temp_part_path(destination, entry.start).exists()
+        })
 }
 
 pub fn inspect_destination(
@@ -183,18 +224,18 @@ pub fn inspect_destination(
             // Non-sparse sequential fallback keeps `.part` at 0 bytes while storing
             // segment bytes inside `.part.seg-<start>` files until final merge.
             if size == 0
-                && seg.is_valid_partition()
                 && expected_size.is_none_or(|expected| seg.total_length == expected)
-                && seg.segments.iter().any(|entry| {
-                    entry.written > 0 && segment_temp_part_path(destination, entry.start).exists()
-                })
+                && (has_any_non_sparse_segment_file(destination, seg)
+                    || (meta.is_segmented_complete()
+                        && all_non_sparse_segments_present(destination, seg)))
             {
                 return Ok(FilePreparation::Resume {
-                    offset: meta.total_segmented_written(),
+                    offset: non_sparse_segmented_bytes_on_disk(destination, seg),
                 });
             }
             if !meta.is_segmented_complete() || meta.file_len != size {
                 PartMetaCheckpoint::clear(destination);
+                cleanup_segment_temp_files(destination);
                 return Ok(FilePreparation::Restart);
             }
         }
@@ -223,6 +264,7 @@ fn discard_unverified_part(destination: &Path) -> Result<(), DownloadFileError> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(DownloadFileError::Filesystem(error)),
     }
+    cleanup_segment_temp_files(destination);
     PartMetaCheckpoint::clear(destination);
     Ok(())
 }
@@ -298,18 +340,17 @@ pub fn inspect_destination_verified(
                 && meta.expected_checksum == current_checksum
                 && strong_validator
                 && meta.segmented.as_ref().is_some_and(|seg| {
-                    seg.is_valid_partition()
-                        && expected_size.is_none_or(|e| seg.total_length == e)
-                        && seg.segments.iter().any(|entry| {
-                            entry.written > 0
-                                && segment_temp_part_path(destination, entry.start).exists()
-                        })
+                    expected_size.is_none_or(|e| seg.total_length == e)
+                        && (has_any_non_sparse_segment_file(destination, seg)
+                            || (meta.is_segmented_complete()
+                                && all_non_sparse_segments_present(destination, seg)))
                 })
                 && (checksum.is_some() || meta.expected_size.is_some())
             {
-                return Ok(FilePreparation::Resume {
-                    offset: meta.total_segmented_written(),
+                let offset = meta.segmented.as_ref().map_or(0, |seg| {
+                    non_sparse_segmented_bytes_on_disk(destination, seg)
                 });
+                return Ok(FilePreparation::Resume { offset });
             }
         }
         discard_unverified_part(destination)?;
@@ -470,7 +511,30 @@ pub fn inspect_resolved_destination(
     };
     let size = metadata.len();
     if size == 0 {
+        if let Some(meta) = PartMetaCheckpoint::load(destination) {
+            if let Some(seg) = meta.segmented.as_ref() {
+                if expected_size.is_none_or(|expected| seg.total_length == expected)
+                    && (has_any_non_sparse_segment_file(destination, seg)
+                        || (meta.is_segmented_complete()
+                            && all_non_sparse_segments_present(destination, seg)))
+                {
+                    let offset = non_sparse_segmented_bytes_on_disk(destination, seg);
+                    return Ok(match (part_context, checksum.is_some()) {
+                        (ResolvedPartContext::CurrentExecution, _)
+                        | (ResolvedPartContext::RecoveredAfterRestart, true) => {
+                            FilePreparation::Resume { offset }
+                        }
+                        (ResolvedPartContext::RecoveredAfterRestart, false) => {
+                            PartMetaCheckpoint::clear(destination);
+                            cleanup_segment_temp_files(destination);
+                            FilePreparation::Restart
+                        }
+                    });
+                }
+            }
+        }
         PartMetaCheckpoint::clear(destination);
+        cleanup_segment_temp_files(destination);
         return Ok(FilePreparation::Restart);
     }
     if expected_size.is_some_and(|expected| size > expected) {
@@ -1510,33 +1574,56 @@ fn probe_volume_capabilities_existing(existing: &Path) -> VolumeCapabilities {
 fn probe_volume_capabilities_existing(existing: &Path) -> VolumeCapabilities {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Component;
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
 
     let is_remote = is_windows_remote_drive(existing);
     if is_remote {
         return classify_windows_fsname("", true);
     }
-    let Some(Component::Prefix(prefix)) = existing.components().next() else {
-        return VolumeCapabilities {
-            kind: FilesystemKind::Other,
-            is_local: true,
-            supports_sparse: false,
-        };
-    };
-    let mut root = prefix.as_os_str().to_owned();
-    let text = root.to_string_lossy();
-    if !(text.ends_with('\\') || text.ends_with('/')) {
-        root.push("\\");
-    }
-    let wide = root
+    let wide_existing = existing
+        .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
+    let mut vol_path_buf = vec![0_u16; 1024];
+    // SAFETY: `wide_existing` is NUL-terminated and `vol_path_buf` capacity matches buffer length.
+    let vol_ok = unsafe {
+        GetVolumePathNameW(
+            wide_existing.as_ptr(),
+            vol_path_buf.as_mut_ptr(),
+            vol_path_buf.len() as u32,
+        )
+    };
+    let wide_root = if vol_ok != 0 {
+        let len = vol_path_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(vol_path_buf.len());
+        let mut root = vol_path_buf[..len].to_vec();
+        root.push(0);
+        root
+    } else {
+        let Some(Component::Prefix(prefix)) = existing.components().next() else {
+            return VolumeCapabilities {
+                kind: FilesystemKind::Other,
+                is_local: true,
+                supports_sparse: false,
+            };
+        };
+        let mut root = prefix.as_os_str().to_owned();
+        let text = root.to_string_lossy();
+        if !(text.ends_with('\\') || text.ends_with('/')) {
+            root.push("\\");
+        }
+        root.encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
     let mut fs_name_buf = [0_u16; 64];
-    // SAFETY: `wide` is NUL-terminated and `fs_name_buf` has capacity matching its length.
+    // SAFETY: `wide_root` is NUL-terminated and `fs_name_buf` has capacity matching its length.
     let ok = unsafe {
         GetVolumeInformationW(
-            wide.as_ptr(),
+            wide_root.as_ptr(),
             std::ptr::null_mut(),
             0,
             std::ptr::null_mut(),
@@ -1868,6 +1955,13 @@ pub fn read_exact_at(
             "positional read is unsupported on this target",
         ))
     }
+}
+
+/// Opens or creates a sequential per-segment temp file with no-follow / hard-link guards.
+pub(crate) fn open_segment_temp_file_nofollow(path: &Path) -> Result<File, DownloadFileError> {
+    let file = open_part_restart_nofollow(path, true)?;
+    let _ = guarded_file_metadata(&file)?;
+    Ok(file)
 }
 
 /// Checks available space inside `staging_dir` via [`FreeSpaceProbe`].

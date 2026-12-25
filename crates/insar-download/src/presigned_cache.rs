@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use reqwest::header::{HeaderMap, CACHE_CONTROL};
@@ -20,6 +20,14 @@ pub const EARLY_EXPIRY_MARGIN: Duration = Duration::from_secs(90);
 
 /// Conservative fallback TTL when a redirected URL exposes no explicit expiry parameter.
 pub const CONSERVATIVE_DEFAULT_TTL: Duration = Duration::from_secs(180);
+
+/// Maximum accepted TTL (`7 days`) for any presigned URL or `Cache-Control` directive,
+/// guarding against malformed timestamps or clock skew.
+pub const MAX_PRESIGNED_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Short negative-cache window preventing waiting Followers from stampeding an origin
+/// after the single-flight Leader hits a terminal 401/403 rejection.
+const AUTH_FAILURE_WAVE_WINDOW: Duration = Duration::from_secs(15);
 
 /// Upper bound on cached presigned URL entries kept in process memory.
 const MAX_CACHE_ENTRIES: usize = 256;
@@ -113,11 +121,14 @@ pub fn parse_presigned_url_expiry(
         .or_else(|| parse_azure_sas_expiry(direct_url))
         .or_else(|| parse_cloudfront_expires(direct_url))
     {
-        return subtract_margin_clamped(raw_exp, EARLY_EXPIRY_MARGIN, now);
+        let max_exp = now.checked_add(MAX_PRESIGNED_TTL).unwrap_or(now);
+        let clamped_exp = raw_exp.min(max_exp);
+        return subtract_margin_clamped(clamped_exp, EARLY_EXPIRY_MARGIN, now);
     }
 
     if let Some(max_age) = parse_cache_control_max_age(headers) {
-        if let Some(raw_exp) = now.checked_add(Duration::from_secs(max_age)) {
+        let clamped_age = max_age.min(MAX_PRESIGNED_TTL.as_secs());
+        if let Some(raw_exp) = now.checked_add(Duration::from_secs(clamped_age)) {
             return subtract_margin_clamped(raw_exp, EARLY_EXPIRY_MARGIN, now);
         }
     }
@@ -161,7 +172,7 @@ fn parse_aws_sigv4_expiry(url: &Url) -> Option<SystemTime> {
 fn parse_azure_sas_expiry(url: &Url) -> Option<SystemTime> {
     let raw = url
         .query_pairs()
-        .find_map(|(k, v)| (k == "se").then(|| v.into_owned()))?;
+        .find_map(|(k, v)| k.eq_ignore_ascii_case("se").then(|| v.into_owned()))?;
     let trimmed = raw.trim();
     let ts = if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         dt.timestamp()
@@ -205,7 +216,39 @@ struct CacheEntry {
     cached: Option<CachedPresignedUrl>,
     generation: u64,
     refreshing: bool,
+    last_failed_generation: Option<u64>,
+    last_failure_until: Option<Instant>,
     last_touched: SystemTime,
+}
+
+/// Resolution result returned by a single-flight Leader during 401/403 re-sign.
+#[derive(Debug)]
+pub enum ResignResolveResult<T> {
+    Refreshed {
+        direct_url: Url,
+        headers: Box<HeaderMap>,
+        etag: Option<String>,
+        total_length: Option<u64>,
+        payload: T,
+    },
+    /// Upstream origin rejected credentials (401/403): abort waiting Followers in this wave
+    /// instead of waking them to stampede the origin serially.
+    AuthRejected(T),
+    /// Non-caching response (e.g. cancelled or transient): no fresh URL cached.
+    NotCached(Option<T>),
+}
+
+/// Outcome observed by callers entering [`PresignedUrlCache::resign_on_auth_rejection_wave`].
+#[derive(Debug)]
+pub enum ResignWaveOutcome<T> {
+    /// This caller became Leader and received a payload directly from upstream.
+    LeaderPayload(T),
+    /// A fresh presigned URL is available (either just refreshed by Leader or reused by Follower).
+    Refreshed(CachedPresignedUrl),
+    /// The Leader for this `failed_generation` hit an origin 401/403; Followers abort immediately.
+    WaveAuthRejected,
+    /// Caller cancelled while waiting.
+    Cancelled,
 }
 
 #[derive(Default)]
@@ -287,9 +330,13 @@ impl PresignedUrlCache {
             cached: None,
             generation: 0,
             refreshing: false,
+            last_failed_generation: None,
+            last_failure_until: None,
             last_touched: now,
         });
         entry.generation = entry.generation.saturating_add(1);
+        entry.last_failed_generation = None;
+        entry.last_failure_until = None;
         let cached = CachedPresignedUrl {
             direct_url,
             expires_at,
@@ -312,6 +359,161 @@ impl PresignedUrlCache {
         if let Some(entry) = guard.entries.get_mut(key) {
             if entry.cached.as_ref().map(|c| c.generation) == Some(generation) {
                 entry.cached = None;
+            }
+        }
+    }
+
+    /// Clears all cached entries (e.g. when the active proxy route changes).
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+        self.ready.notify_all();
+    }
+
+    /// Clears cached entries whose `scope` contains `substring` (e.g. retired session fingerprint).
+    pub fn invalidate_scope_containing(&self, substring: &str) {
+        if substring.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.retain(|k, _| !k.scope.contains(substring));
+        self.ready.notify_all();
+    }
+
+    /// Single-flight 401/403 re-sign barrier with wave failure propagation.
+    pub fn resign_on_auth_rejection_wave<F, T, E>(
+        &self,
+        key: &PresignedCacheKey,
+        failed_generation: u64,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        paused: &(dyn Fn() -> bool + Sync),
+        resolver: F,
+    ) -> Result<ResignWaveOutcome<T>, E>
+    where
+        F: FnOnce() -> Result<ResignResolveResult<T>, E>,
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if cancelled() || paused() {
+                return Ok(ResignWaveOutcome::Cancelled);
+            }
+            let now = SystemTime::now();
+            let mono_now = Instant::now();
+            if let Some(entry) = guard.entries.get_mut(key) {
+                if let Some(cached) = &entry.cached {
+                    if cached.generation != failed_generation && cached.is_fresh_at(now) {
+                        entry.last_touched = now;
+                        return Ok(ResignWaveOutcome::Refreshed(cached.clone()));
+                    }
+                }
+                if entry.last_failed_generation == Some(failed_generation)
+                    && entry
+                        .last_failure_until
+                        .is_some_and(|until| mono_now < until)
+                {
+                    return Ok(ResignWaveOutcome::WaveAuthRejected);
+                }
+                if !entry.refreshing {
+                    if entry.cached.as_ref().map(|c| c.generation) == Some(failed_generation) {
+                        entry.cached = None;
+                    }
+                    entry.refreshing = true;
+                    break;
+                }
+                let (next_guard, _) = self
+                    .ready
+                    .wait_timeout(guard, SINGLE_FLIGHT_WAIT_SLICE)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                continue;
+            }
+            Self::evict_if_full(&mut guard.entries, key);
+            guard.entries.insert(
+                key.clone(),
+                CacheEntry {
+                    cached: None,
+                    generation: 0,
+                    refreshing: true,
+                    last_failed_generation: None,
+                    last_failure_until: None,
+                    last_touched: now,
+                },
+            );
+            break;
+        }
+        drop(guard);
+
+        struct RefreshGuard<'a> {
+            cache: &'a PresignedUrlCache,
+            key: &'a PresignedCacheKey,
+        }
+        impl Drop for RefreshGuard<'_> {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .cache
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = guard.entries.get_mut(self.key) {
+                    entry.refreshing = false;
+                }
+                self.cache.ready.notify_all();
+            }
+        }
+        let _refresh_guard = RefreshGuard { cache: self, key };
+
+        match resolver() {
+            Ok(ResignResolveResult::Refreshed {
+                direct_url,
+                headers,
+                etag,
+                total_length,
+                payload,
+            }) => {
+                let _ = self.put(
+                    key.clone(),
+                    direct_url,
+                    &headers,
+                    etag,
+                    total_length,
+                    SystemTime::now(),
+                );
+                Ok(ResignWaveOutcome::LeaderPayload(payload))
+            }
+            Ok(ResignResolveResult::AuthRejected(payload)) => {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = guard.entries.get_mut(key) {
+                    entry.last_failed_generation = Some(failed_generation);
+                    entry.last_failure_until = Some(Instant::now() + AUTH_FAILURE_WAVE_WINDOW);
+                }
+                Ok(ResignWaveOutcome::LeaderPayload(payload))
+            }
+            Ok(ResignResolveResult::NotCached(Some(payload))) => {
+                Ok(ResignWaveOutcome::LeaderPayload(payload))
+            }
+            Ok(ResignResolveResult::NotCached(None)) => Ok(ResignWaveOutcome::Cancelled),
+            Err(err) => {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = guard.entries.get_mut(key) {
+                    entry.last_failed_generation = Some(failed_generation);
+                    entry.last_failure_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+                Err(err)
             }
         }
     }
@@ -374,6 +576,15 @@ impl PresignedUrlCache {
                         return Ok(Some(cached.clone()));
                     }
                 }
+                if let Some(failed) = failed_generation {
+                    if entry.last_failed_generation == Some(failed)
+                        && entry
+                            .last_failure_until
+                            .is_some_and(|until| Instant::now() < until)
+                    {
+                        return Ok(None);
+                    }
+                }
                 if !entry.refreshing {
                     // Only the first caller seeing the stale generation invalidates it and re-signs.
                     if let Some(failed) = failed_generation {
@@ -402,6 +613,8 @@ impl PresignedUrlCache {
                     cached: None,
                     generation: 0,
                     refreshing: true,
+                    last_failed_generation: None,
+                    last_failure_until: None,
                     last_touched: now,
                 },
             );
@@ -428,10 +641,36 @@ impl PresignedUrlCache {
         }
         let _refresh_guard = RefreshGuard { cache: self, key };
 
-        let resolved = resolver()?;
-        let Some((direct_url, headers, etag, total_length)) = resolved else {
-            return Ok(None);
+        let resolved = match resolver() {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                if let Some(failed) = failed_generation {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = guard.entries.get_mut(key) {
+                        entry.last_failed_generation = Some(failed);
+                        entry.last_failure_until = Some(Instant::now() + AUTH_FAILURE_WAVE_WINDOW);
+                    }
+                }
+                return Ok(None);
+            }
+            Err(err) => {
+                if let Some(failed) = failed_generation {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = guard.entries.get_mut(key) {
+                        entry.last_failed_generation = Some(failed);
+                        entry.last_failure_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+                return Err(err);
+            }
         };
+        let (direct_url, headers, etag, total_length) = resolved;
         let now = SystemTime::now();
         let cached = self.put(key.clone(), direct_url, &headers, etag, total_length, now);
         Ok(Some(cached))
@@ -608,5 +847,98 @@ mod tests {
             );
             assert_eq!(res.generation, initial.generation + 1);
         }
+    }
+
+    #[test]
+    fn sas_case_insensitive_and_ttl_capped_at_seven_days() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+        let empty = HeaderMap::new();
+        let sas_upper = Url::parse(
+            "https://acct.blob.core.windows.net/c/a.tif?SE=2026-01-01T01%3A00%3A00Z&sig=abc",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_presigned_url_expiry(&sas_upper, &empty, base),
+            base + Duration::from_secs(3510)
+        );
+        let far_future = Url::parse(&format!(
+            "https://d123.cloudfront.net/a.h5?Expires={}",
+            1_767_225_600 + 365 * 24 * 3600
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_presigned_url_expiry(&far_future, &empty, base),
+            base + MAX_PRESIGNED_TTL - EARLY_EXPIRY_MARGIN
+        );
+        let mut huge_cc = HeaderMap::new();
+        huge_cc.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=999999999"),
+        );
+        assert_eq!(
+            parse_presigned_url_expiry(
+                &Url::parse("https://cdn.example.org/a.bin").unwrap(),
+                &huge_cc,
+                base,
+            ),
+            base + MAX_PRESIGNED_TTL - EARLY_EXPIRY_MARGIN
+        );
+    }
+
+    #[test]
+    fn resign_wave_propagates_origin_401_without_follower_stampede() {
+        let cache = Arc::new(PresignedUrlCache::new());
+        let source = Url::parse("https://datapool.asf.alaska.edu/file.h5").unwrap();
+        let key = PresignedCacheKey::new(&source, "asf_earthdata:p=1:a=1");
+        let stale = Url::parse("https://cdn.cloudfront.net/file.h5?v=1").unwrap();
+        let initial = cache.put(
+            key.clone(),
+            stale,
+            &HeaderMap::new(),
+            None,
+            Some(1024),
+            SystemTime::now(),
+        );
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let wave_rejects = Arc::new(AtomicUsize::new(0));
+        let leader_hits = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            let origin_hits = Arc::clone(&origin_hits);
+            let wave_rejects = Arc::clone(&wave_rejects);
+            let leader_hits = Arc::clone(&leader_hits);
+            handles.push(thread::spawn(move || {
+                let outcome = cache
+                    .resign_on_auth_rejection_wave::<_, u16, ()>(
+                        &key,
+                        initial.generation,
+                        &|| false,
+                        &|| false,
+                        || {
+                            origin_hits.fetch_add(1, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(40));
+                            Ok(ResignResolveResult::AuthRejected(401))
+                        },
+                    )
+                    .unwrap();
+                match outcome {
+                    ResignWaveOutcome::LeaderPayload(401) => {
+                        leader_hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ResignWaveOutcome::WaveAuthRejected => {
+                        wave_rejects.fetch_add(1, Ordering::SeqCst);
+                    }
+                    other => panic!("unexpected wave outcome: {other:?}"),
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(leader_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(wave_rejects.load(Ordering::SeqCst), 5);
     }
 }

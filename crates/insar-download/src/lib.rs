@@ -366,7 +366,8 @@ pub use nisar_subset_writer::{
 pub use presigned_cache::{
     is_third_party_object_storage_host, parse_presigned_url_expiry,
     should_strip_credentials_on_redirect, CachedPresignedUrl, PresignedCacheKey, PresignedUrlCache,
-    CONSERVATIVE_DEFAULT_TTL, EARLY_EXPIRY_MARGIN,
+    ResignResolveResult, ResignWaveOutcome, CONSERVATIVE_DEFAULT_TTL, EARLY_EXPIRY_MARGIN,
+    MAX_PRESIGNED_TTL,
 };
 #[cfg(feature = "nisar-subset-live-acceptance")]
 #[doc(hidden)]
@@ -418,7 +419,8 @@ pub use transfer_engine_prefs::{
 };
 pub use transfer_tuning::{
     full_jitter_exponential_backoff, global_bandwidth_limiter, global_host_concurrency_tracker,
-    parse_retry_after_or_reset_headers, AcquireOutcome, BandwidthLimiter, DomainConcurrencyConfig,
-    DomainConnectionPermit, DomainProfile, HostConcurrencyTracker, RelativeSpeedConfig,
-    DEFAULT_MIN_SPLIT_CHUNK_BYTES, DEFAULT_RESUME_OVERLAP_BYTES,
+    parse_retry_after_or_reset_headers, AcquireOutcome, BandwidthLimiter, CooldownWaitOutcome,
+    DomainConcurrencyConfig, DomainConnectionPermit, DomainProfile, HostConcurrencyTracker,
+    PermitWaitOutcome, RelativeSpeedConfig, DEFAULT_MIN_SPLIT_CHUNK_BYTES,
+    DEFAULT_RESUME_OVERLAP_BYTES,
 };

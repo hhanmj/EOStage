@@ -735,3 +735,303 @@ fn legacy_single_stream_checkpoint_upgrades_seamlessly_into_segmented_download()
         "range_reqs={range_reqs} max_conc={max_conc}"
     );
 }
+
+#[test]
+fn truncated_legacy_single_stream_part_is_never_upgraded_or_zero_filled() {
+    let temp = TempDir::new("legacy-truncated");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    // Sidecar claims 128 KiB, while disk file only holds 64 KiB (corrupt/truncated).
+    let claimed_prefix = 128 * 1024;
+    let actual_disk_len = 64 * 1024;
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "legacy-trunc",
+        Duration::from_millis(2),
+        32 * 1024,
+    );
+    let dest = temp.0.join("non_strict_scene.bin");
+    let p_path = part_path(&dest);
+    fs::write(&p_path, &payload[..actual_disk_len]).unwrap();
+    let mtime = fs::metadata(&p_path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let meta_path = PathBuf::from(format!("{}.meta.json", p_path.display()));
+    let sidecar = serde_json::json!({
+        "schema_version": 1,
+        "file_len": claimed_prefix,
+        "mtime_secs": mtime.as_secs(),
+        "mtime_nanos": mtime.subsec_nanos(),
+        "url_sha256": sha256_hex(srv.url.as_bytes()),
+        "etag": "\"legacy-trunc\"",
+        "last_modified": null,
+        "segmented": null,
+        "expected_size": payload.len(),
+        "expected_checksum": null,
+        "part_sha256": null,
+    });
+    fs::write(meta_path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_ssd_staging(false, false, None);
+
+    let req = TransferRequest::new(
+        "t-trunc",
+        "i-trunc",
+        &srv.url,
+        dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap();
+    let res = engine.download(&req, &|| false, &|| false, &mut |_| {});
+    let _ = srv.finish();
+    assert_eq!(res.outcome, DownloadOutcome::Completed, "{:?}", res.failure);
+    assert_eq!(
+        engine.segmented_transfers_count(),
+        0,
+        "truncated legacy .part must fail closed and NOT upgrade to segmented with set_len"
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&dest).unwrap()),
+        expected_sha,
+        "file must have exact bytes with zero silent zero-fill corruption"
+    );
+}
+
+#[test]
+fn exfat_pre_merge_complete_segments_recover_without_dl002() {
+    let temp = TempDir::new("exfat-premerge");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let checksum = ExpectedChecksum::new("sha256", &expected_sha).unwrap();
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "exfat-premerge-v1",
+        Duration::from_millis(1),
+        32 * 1024,
+    );
+    let dest = temp.0.join("complete_unmerged.h5");
+    let p_path = part_path(&dest);
+    // Simulate crash right after all .part.seg-* files finished, while .part is still 0 bytes.
+    fs::write(&p_path, b"").unwrap();
+    let half = payload.len() / 2;
+    fs::write(format!("{}.seg-0", p_path.display()), &payload[..half]).unwrap();
+    fs::write(format!("{}.seg-{half}", p_path.display()), &payload[half..]).unwrap();
+    let mtime = fs::metadata(&p_path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let meta_path = PathBuf::from(format!("{}.meta.json", p_path.display()));
+    let sidecar = serde_json::json!({
+        "schema_version": 1,
+        "file_len": 0,
+        "mtime_secs": mtime.as_secs(),
+        "mtime_nanos": mtime.subsec_nanos(),
+        "url_sha256": sha256_hex(srv.url.as_bytes()),
+        "etag": "\"exfat-premerge-v1\"",
+        "last_modified": null,
+        "segmented": {
+            "total_length": payload.len(),
+            "segments": [
+                { "start": 0, "end": half, "written": half },
+                { "start": half, "end": payload.len(), "written": payload.len() - half }
+            ]
+        },
+        "expected_size": payload.len(),
+        "expected_checksum": ["sha256", expected_sha],
+        "part_sha256": null,
+    });
+    fs::write(meta_path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_volume_sparse_override(Some(false))
+    .with_ssd_staging(false, false, None);
+
+    let req = TransferRequest::new(
+        "t-premerge",
+        "i-premerge",
+        &srv.url,
+        dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum))
+    .with_strict_part_context(true);
+    let res = engine.download(&req, &|| false, &|| false, &mut |_| {});
+    let (range_reqs, _) = srv.finish();
+    assert_eq!(res.outcome, DownloadOutcome::Completed, "{:?}", res.failure);
+    assert_eq!(
+        range_reqs, 0,
+        "complete segments must merge locally without re-downloading"
+    );
+    assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+    assert!(!PathBuf::from(format!("{}.seg-0", p_path.display())).exists());
+    assert!(!PathBuf::from(format!("{}.seg-{half}", p_path.display())).exists());
+}
+
+#[test]
+fn aimd_cap_governs_live_permits_and_mixed_single_stream_cdse_stays_within_four() {
+    use insar_core::ProxyPolicy;
+
+    // 1) Proxy change clears cached presigned URLs.
+    let transfer = HttpTransfer::new(TransferOptions::default()).unwrap();
+    let cache = Arc::clone(transfer.presigned_cache());
+    let src = Url::parse("https://datapool.asf.alaska.edu/test.h5").unwrap();
+    let key = PresignedCacheKey::new(&src, "asf_earthdata:p=old:a=old");
+    cache.put(
+        key.clone(),
+        Url::parse("https://d123.cloudfront.net/test.h5?Expires=4102444800").unwrap(),
+        &HeaderMap::new(),
+        None,
+        Some(1024),
+        SystemTime::now(),
+    );
+    assert!(cache.get_fresh(&key, SystemTime::now()).is_some());
+    assert!(transfer.set_proxy_policy(ProxyPolicy::Direct));
+    assert!(cache.get_fresh(&key, SystemTime::now()).is_none());
+
+    // 2) AIMD state.cap strictly governs live acquire_profile_permit (not just max_total_conns).
+    let tracker = Arc::new(HostConcurrencyTracker::with_timings(
+        Duration::from_millis(1),
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+    ));
+    let _ = tracker.aimd_record_rate_limit(DomainProfile::CdseCopernicus, Some(Duration::ZERO));
+    assert_eq!(
+        tracker.profile_effective_cap(DomainProfile::CdseCopernicus),
+        1
+    );
+    let p1 = tracker
+        .acquire_profile_permit(DomainProfile::CdseCopernicus, &|| false)
+        .unwrap();
+    let t_wait = Arc::clone(&tracker);
+    let acquired_second = Arc::new(AtomicBool::new(false));
+    let acq_flag = Arc::clone(&acquired_second);
+    let waiter = thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let cancel_bg = Arc::new(cancel);
+        let _ = t_wait.acquire_profile_permit(DomainProfile::CdseCopernicus, &|| {
+            cancel_bg.load(Ordering::Relaxed)
+        });
+        acq_flag.store(true, Ordering::Release);
+    });
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        !acquired_second.load(Ordering::Acquire),
+        "second permit must stay blocked while AIMD state.cap == 1"
+    );
+    drop(p1);
+    waiter.join().unwrap();
+    assert!(acquired_second.load(Ordering::Acquire));
+
+    // 3) Mixed single-stream + segmented CDSE load never exceeds 4 active connections.
+    let temp = TempDir::new("cdse-mixed");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "cdse-mixed-v1",
+        Duration::from_millis(15),
+        32 * 1024,
+    );
+    let cdse_tracker = Arc::new(HostConcurrencyTracker::default());
+    let mut handles = Vec::new();
+    for idx in 0..6 {
+        let dest = temp.0.join(format!("mixed_{idx}.zip"));
+        let url = srv.url.clone();
+        let tracker = Arc::clone(&cdse_tracker);
+        let expected_sha = expected_sha.clone();
+        let len = payload.len() as u64;
+        let segs = if idx < 3 { 8 } else { 1 }; // mix segmented + single-stream!
+        handles.push(thread::spawn(move || {
+            let engine = HttpTransfer::new(TransferOptions {
+                max_attempts: 2,
+                backoff: Duration::from_millis(10),
+                timeout: Duration::from_secs(10),
+                chunk_size: 32 * 1024,
+                ..TransferOptions::default()
+            })
+            .unwrap()
+            .with_per_file_segments(segs)
+            .with_segment_threshold_bytes(64 * 1024)
+            .with_domain_profile_override(Some(DomainProfile::CdseCopernicus))
+            .with_host_concurrency_tracker(tracker)
+            .with_ssd_staging(false, false, None);
+            let req =
+                TransferRequest::new("t-mix", format!("i-{idx}"), &url, dest.clone(), Some(len))
+                    .unwrap();
+            let res = engine.download(&req, &|| false, &|| false, &mut |_| {});
+            assert_eq!(res.outcome, DownloadOutcome::Completed, "{:?}", res.failure);
+            assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let (_reqs, max_conc) = srv.finish();
+    assert!(
+        max_conc <= 4,
+        "CDSE mixed segmented+single-stream breached hard cap 4: observed {max_conc}"
+    );
+}
+
+#[test]
+fn unknown_size_non_sparse_target_skips_auto_ssd_staging_and_completes_cleanly() {
+    let temp = TempDir::new("unknown-size-exfat");
+    let staging = TempDir::new("unknown-size-stage");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "unknown-sz-v1",
+        Duration::from_millis(2),
+        32 * 1024,
+    );
+    let dest = temp.0.join("unknown_size.h5");
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_volume_sparse_override(Some(false))
+    .with_ssd_staging(false, true, Some(staging.0.clone()));
+
+    let req = TransferRequest::new("t-unk", "i-unk", &srv.url, dest.clone(), None).unwrap();
+    let res = engine.download(&req, &|| false, &|| false, &mut |_| {});
+    let _ = srv.finish();
+    assert_eq!(res.outcome, DownloadOutcome::Completed, "{:?}", res.failure);
+    assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+    assert_eq!(
+        engine.ssd_staging_promotions_count(),
+        0,
+        "unknown-size non-sparse target must NOT auto-stage onto system SSD without known headroom"
+    );
+}

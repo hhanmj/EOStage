@@ -557,7 +557,9 @@ fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<Duration> {
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Some(Duration::from_secs(secs.min(120)));
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+    let normalized = crate::hdf5_range_transfer::parse_canonical_http_date(trimmed);
+    let candidate = normalized.as_deref().unwrap_or(trimmed);
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(candidate) {
         let target_ts = dt.timestamp();
         let now_ts = now
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -615,6 +617,21 @@ impl DomainAimdState {
             clean_completions: 0,
         }
     }
+}
+
+/// Result of waiting on a domain cooldown window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CooldownWaitOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+}
+
+/// Result of waiting for a [`DomainConnectionPermit`].
+pub enum PermitWaitOutcome {
+    Acquired(DomainConnectionPermit),
+    Paused,
+    Cancelled,
 }
 
 /// RAII permit enforcing per-domain active connection ceilings (e.g. CDSE <= 4, Bhoonidhi <= 2).
@@ -760,7 +777,9 @@ impl HostConcurrencyTracker {
 
         let delay = match header_retry_after {
             Some(explicit) => explicit.min(Duration::from_secs(120)),
-            None => full_jitter_exponential_backoff(state.throttle_attempt),
+            None => {
+                full_jitter_exponential_backoff(state.throttle_attempt).max(cfg.min_retry_after)
+            }
         };
         let next_cooldown = now.checked_add(delay).unwrap_or(now);
         state.cooldown_until = state.cooldown_until.max(next_cooldown);
@@ -810,13 +829,27 @@ impl HostConcurrencyTracker {
         profile: DomainProfile,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
+        self.sleep_profile_cooldown_pausable(profile, cancelled, &|| false)
+            != CooldownWaitOutcome::Completed
+    }
+
+    /// Cancel- and pause-responsive sleep until `profile`'s shared cooldown expires.
+    pub fn sleep_profile_cooldown_pausable(
+        &self,
+        profile: DomainProfile,
+        cancelled: &dyn Fn() -> bool,
+        paused: &dyn Fn() -> bool,
+    ) -> CooldownWaitOutcome {
         loop {
             if cancelled() {
-                return true;
+                return CooldownWaitOutcome::Cancelled;
+            }
+            if paused() {
+                return CooldownWaitOutcome::Paused;
             }
             let remaining = self.profile_cooldown_remaining(profile);
             if remaining.is_zero() {
-                return false;
+                return CooldownWaitOutcome::Completed;
             }
             thread::sleep(remaining.min(Duration::from_millis(20)));
         }
@@ -829,6 +862,20 @@ impl HostConcurrencyTracker {
         profile: DomainProfile,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<DomainConnectionPermit> {
+        match self.acquire_profile_permit_pausable(profile, cancelled, &|| false) {
+            PermitWaitOutcome::Acquired(permit) => Some(permit),
+            PermitWaitOutcome::Paused | PermitWaitOutcome::Cancelled => None,
+        }
+    }
+
+    /// Acquires a per-domain connection permit enforcing `state.cap.clamp(1, max_total_conns)`
+    /// while responding immediately to both `cancelled` and `paused`.
+    pub fn acquire_profile_permit_pausable(
+        self: &Arc<Self>,
+        profile: DomainProfile,
+        cancelled: &dyn Fn() -> bool,
+        paused: &dyn Fn() -> bool,
+    ) -> PermitWaitOutcome {
         let cfg = profile.config();
         let mut guard = self
             .domain_states
@@ -836,7 +883,10 @@ impl HostConcurrencyTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if cancelled() {
-                return None;
+                return PermitWaitOutcome::Cancelled;
+            }
+            if paused() {
+                return PermitWaitOutcome::Paused;
             }
             let now = Instant::now();
             let state = guard
@@ -854,11 +904,10 @@ impl HostConcurrencyTracker {
                 guard = next_guard;
                 continue;
             }
-            // Hard cap always wins even if an external caller requests more concurrency.
-            let allowed = cfg.max_total_conns.max(1);
+            let allowed = state.cap.clamp(1, cfg.max_total_conns.max(1));
             if state.active_conns < allowed {
                 state.active_conns = state.active_conns.saturating_add(1);
-                return Some(DomainConnectionPermit {
+                return PermitWaitOutcome::Acquired(DomainConnectionPermit {
                     tracker: Arc::clone(self),
                     profile,
                 });
