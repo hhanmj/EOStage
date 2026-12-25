@@ -87,18 +87,26 @@ export function canSceneShowMapPreview(
     null;
   if (!bbox) return false;
 
-  if (directPreviewImageUrlFor(scene)) return true;
-  if (proxyablePreviewImageUrlFor(scene)) return true;
-  const meta = scene.native_metadata as Record<string, unknown> | undefined;
-
+  // Tile-backed previews can legitimately span >60° (e.g. global ESA WorldCover tiles).
   if (scene.sar_product && (landsatMapTilePreview(scene.sar_product) || sentinel2MapTilePreview(scene.sar_product))) {
     return true;
   }
   if (hlsMapTilePreview(scene)) return true;
 
   const optPlan = opticalQuicklookPlan(scene);
+  if (optPlan && optPlan.kind === "mpc_tile") {
+    return true;
+  }
+
+  // Static single-image quicklook overlays are suppressed for antimeridian-wrapped
+  // (`west >= east`) or >60° globe-spanning bboxes so never show a dead preview toggle.
+  if (!isSafeQuicklookOverlayBbox(bbox)) return false;
+
+  if (directPreviewImageUrlFor(scene)) return true;
+  if (proxyablePreviewImageUrlFor(scene)) return true;
+  const meta = scene.native_metadata as Record<string, unknown> | undefined;
+
   if (optPlan && optPlan.kind !== "unavailable") {
-    if (optPlan.kind === "mpc_tile") return true;
     return Boolean(batchId);
   }
 
@@ -649,7 +657,10 @@ export function useWorkbenchMapPreview({
   const latestPinned = pinnedPreviews.length > 0 ? pinnedPreviews[pinnedPreviews.length - 1] : null;
   const hasMapPreviewAvailable = explicitToggleMode
     ? pinnedPreviewIds.size > 0
-    : Boolean((availablePreviewTileLayer || selectedScenePreviewUrl) && selectedScenePreviewBbox);
+    : Boolean(
+        availablePreviewTileLayer ||
+          (selectedScenePreviewUrl && isSafeQuicklookOverlayBbox(selectedScenePreviewBbox)),
+      );
   const activePreviewTileLayer = explicitToggleMode
     ? (mapPreviewEnabled ? (latestPinned?.tileLayer ?? null) : null)
     : (mapPreviewEnabled ? availablePreviewTileLayer : null);

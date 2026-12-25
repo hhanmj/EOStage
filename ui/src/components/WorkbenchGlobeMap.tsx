@@ -1574,10 +1574,13 @@ export function WorkbenchGlobeMap({
           | [number, number, number, number]
           | null
           | undefined;
-        const targetBbox: Bbox | null =
+        const rawPropBbox: Bbox | null =
           Array.isArray(propBbox) && propBbox.length === 4
             ? { west: propBbox[0], south: propBbox[1], east: propBbox[2], north: propBbox[3], crs: "EPSG:4326" }
-            : bboxFromGeometry(feature?.geometry);
+            : null;
+        const targetBbox: Bbox | null =
+          resolveGlobeFocusBbox(rawPropBbox, feature?.geometry) ??
+          bboxFromGeometry(feature?.geometry);
         if (pendingDblClickFocusTimerRef.current !== null) {
           globalThis.clearTimeout(pendingDblClickFocusTimerRef.current);
           pendingDblClickFocusTimerRef.current = null;
@@ -1977,10 +1980,14 @@ export function WorkbenchGlobeMap({
     if (!map || !styleReadyRef.current) return;
     const becameVisible = !prevVisibleRef.current;
     const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
+    const resolvedFocusBbox = focusBoundsRequest
+      ? resolveGlobeFocusBbox(focusBoundsRequest.bbox)
+      : null;
+    const resolvedFitBbox = resolveGlobeFocusBbox(fitBbox);
     const hasPendingFocus = Boolean(
-      focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox),
+      focusBoundsRequest && focusToken !== lastFocusSeqRef.current && resolvedFocusBbox,
     );
-    const fitSig = validBbox(fitBbox) ? bboxSignature(fitBbox) : "";
+    const fitSig = resolvedFitBbox ? bboxSignature(resolvedFitBbox) : "";
     const hasPendingFit = Boolean(
       fitSig && fitSig !== lastFitSigRef.current && !(drawActiveRef.current && drawModeRef.current === "edit"),
     );
@@ -2043,15 +2050,15 @@ export function WorkbenchGlobeMap({
     prevVisibleRef.current = true;
     pendingResizeFocusRef.current = false;
 
-    if (hasPendingFocus && focusBoundsRequest) {
+    if (hasPendingFocus && focusBoundsRequest && resolvedFocusBbox) {
       lastFocusSeqRef.current = focusToken;
-      if (validBbox(fitBbox)) lastFitSigRef.current = bboxSignature(fitBbox);
-      applyCameraFocus(map, focusBoundsRequest.bbox);
+      if (resolvedFitBbox) lastFitSigRef.current = bboxSignature(resolvedFitBbox);
+      applyCameraFocus(map, resolvedFocusBbox);
       return;
     }
-    if (hasPendingFit && validBbox(fitBbox)) {
+    if (hasPendingFit && resolvedFitBbox) {
       lastFitSigRef.current = fitSig;
-      applyCameraFocus(map, fitBbox);
+      applyCameraFocus(map, resolvedFitBbox);
     }
   }, [fitBbox, fitResetEpoch, focusBoundsRequest, isVisible, styleVersion, resizeFocusTick, applyCameraFocus]);
 

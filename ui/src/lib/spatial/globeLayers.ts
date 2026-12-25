@@ -710,9 +710,18 @@ export function buildGlobeLayers(input: {
         hovered: id === input.hoveredSceneId,
         color,
         isGeneral,
-        bbox: validBbox(scene.footprint_bbox)
-          ? [scene.footprint_bbox.west, scene.footprint_bbox.south, scene.footprint_bbox.east, scene.footprint_bbox.north]
-          : null,
+        bbox: (() => {
+          const fb = scene.footprint_bbox;
+          if (
+            fb &&
+            [fb.west, fb.south, fb.east, fb.north].every(Number.isFinite) &&
+            fb.south < fb.north &&
+            fb.west !== fb.east
+          ) {
+            return [fb.west, fb.south, fb.east, fb.north];
+          }
+          return null;
+        })(),
       },
     }];
   });

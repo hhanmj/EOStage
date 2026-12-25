@@ -1288,44 +1288,43 @@ fn json_ring_to_pts(ring: &[Value]) -> Vec<[f64; 2]> {
 /// Splits a polygon (outer + holes) at ±180° when it crosses the antimeridian
 /// so every emitted GeoJSON polygon stays strictly within `[-180, 180]`.
 fn split_polygon_at_antimeridian(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> Vec<Vec<Value>> {
-    let unwrapped_outer = unwrap_lon_ring(outer);
+    let mut unwrapped_outer = unwrap_lon_ring(outer);
     if unwrapped_outer.len() < 4 {
         return Vec::new();
     }
-    let min_lon = unwrapped_outer
+    let mut min_lon = unwrapped_outer
         .iter()
         .map(|p| p[0])
         .fold(f64::INFINITY, f64::min);
-    let max_lon = unwrapped_outer
+    let mut max_lon = unwrapped_outer
         .iter()
         .map(|p| p[0])
         .fold(f64::NEG_INFINITY, f64::max);
 
-    let cut = if min_lon < 180.0 && max_lon > 180.0 {
-        Some((180.0, 0.0, -360.0))
-    } else if min_lon < -180.0 && max_lon > -180.0 {
-        Some((-180.0, 360.0, 0.0))
-    } else {
-        None
-    };
-
-    let Some((cut_lon, left_shift, right_shift)) = cut else {
-        let mut rings = vec![Value::Array(ring_pts_to_json(outer))];
-        for hole in holes {
-            if hole.len() >= 4 {
-                rings.push(Value::Array(ring_pts_to_json(hole)));
-            }
+    // Normalize pure single-hemisphere shifted intervals (e.g. UTM60 [174, 180]
+    // encoded with -180.0 as vertex 0, giving [-186, -180], or UTM01 giving [180, 186])
+    // back into canonical [-180.0, 180.0].
+    if max_lon <= -180.0 {
+        for p in &mut unwrapped_outer {
+            p[0] += 360.0;
         }
-        return vec![rings];
-    };
+        min_lon += 360.0;
+        max_lon += 360.0;
+    } else if min_lon >= 180.0 {
+        for p in &mut unwrapped_outer {
+            p[0] -= 360.0;
+        }
+        min_lon -= 360.0;
+        max_lon -= 360.0;
+    }
 
+    let mid = (min_lon + max_lon) * 0.5;
     let unwrapped_holes: Vec<Vec<[f64; 2]>> = holes
         .iter()
         .filter(|h| h.len() >= 4)
         .map(|h| {
             let mut uh = unwrap_lon_ring(h);
             // Align hole into the same unwrapped longitude frame as the outer ring.
-            let mid = (min_lon + max_lon) * 0.5;
             if let Some(first_x) = uh.first().map(|p| p[0]) {
                 let k = ((mid - first_x) / 360.0).round() * 360.0;
                 if k != 0.0 {
@@ -1338,6 +1337,35 @@ fn split_polygon_at_antimeridian(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) ->
         })
         .collect();
 
+    let cut = if min_lon < 180.0 && max_lon > 180.0 {
+        Some((180.0, 0.0, -360.0))
+    } else if min_lon < -180.0 && max_lon > -180.0 {
+        Some((-180.0, 360.0, 0.0))
+    } else {
+        None
+    };
+
+    let Some((cut_lon, left_shift, right_shift)) = cut else {
+        // Emit `unwrapped_outer` (clamped into [-180, 180]) rather than raw `outer`
+        // so boundary-touching mixed-sign rings like [174, -180] stay [174, 180] (6° wide)
+        // instead of wrapping into [-180, 174] (354° wide across Asia).
+        let clamped_outer: Vec<[f64; 2]> = unwrapped_outer
+            .iter()
+            .map(|p| [p[0].clamp(-180.0, 180.0), p[1]])
+            .collect();
+        let mut rings = vec![Value::Array(ring_pts_to_json(&clamped_outer))];
+        for uh in &unwrapped_holes {
+            let clamped_hole: Vec<[f64; 2]> = uh
+                .iter()
+                .map(|p| [p[0].clamp(-180.0, 180.0), p[1]])
+                .collect();
+            if clamped_hole.len() >= 4 {
+                rings.push(Value::Array(ring_pts_to_json(&clamped_hole)));
+            }
+        }
+        return vec![rings];
+    };
+
     let mut out = Vec::with_capacity(2);
     for (keep_le, shift) in [(true, left_shift), (false, right_shift)] {
         let mut clipped_outer = clip_ring_lon_half_plane(&unwrapped_outer, cut_lon, keep_le);
@@ -1348,8 +1376,15 @@ fn split_polygon_at_antimeridian(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) ->
             p[0] = (p[0] + shift).clamp(-180.0, 180.0);
         }
         let mut rings = vec![Value::Array(ring_pts_to_json(&clipped_outer))];
+        // Inset clipped holes slightly off the seam so they never share a collinear
+        // boundary segment with the clipped exterior ring (keeps simple-feature topology valid).
+        let hole_cut = if keep_le {
+            cut_lon - 1e-9
+        } else {
+            cut_lon + 1e-9
+        };
         for uh in &unwrapped_holes {
-            let mut ch = clip_ring_lon_half_plane(uh, cut_lon, keep_le);
+            let mut ch = clip_ring_lon_half_plane(uh, hole_cut, keep_le);
             if !ch.is_empty() {
                 for p in &mut ch {
                     p[0] = (p[0] + shift).clamp(-180.0, 180.0);
@@ -1525,6 +1560,26 @@ pub fn umm_spatial_polygon_and_bbox(umm: &Value, fallback_bbox: [f64; 4]) -> ([f
             rect.get("NorthBoundingCoordinate").and_then(Value::as_f64),
         ) {
             if w > e && (w - e) < 360.0 {
+                // Normalize degenerate boundary-touching rectangles (w == 180 or e == -180)
+                // into canonical single-hemisphere bboxes instead of leaving west > east.
+                if (180.0 - w).abs() <= 1e-12 && e > -180.0 {
+                    return (
+                        [-180.0, s, e, n],
+                        json!({
+                            "type": "Polygon",
+                            "coordinates": [[[-180.0, s], [e, s], [e, n], [-180.0, n], [-180.0, s]]]
+                        }),
+                    );
+                }
+                if (e - (-180.0)).abs() <= 1e-12 && w < 180.0 {
+                    return (
+                        [w, s, 180.0, n],
+                        json!({
+                            "type": "Polygon",
+                            "coordinates": [[[w, s], [180.0, s], [180.0, n], [w, n], [w, s]]]
+                        }),
+                    );
+                }
                 let mut parts: Vec<Value> = Vec::with_capacity(2);
                 if 180.0 - w > 1e-12 {
                     parts.push(json!([[[w, s], [180.0, s], [180.0, n], [w, n], [w, s]]]));
@@ -2579,5 +2634,88 @@ mod tests {
                 .len(),
             2
         );
+
+        // Single-hemisphere UTM60 polygon touching 180° encoded as -180.0 must stay
+        // [174.0, 180.0] (6° wide), NEVER [-180.0, 174.0] (354° wide across Asia/Yunnan).
+        for pts in [
+            json!([
+                { "Longitude": 174.0, "Latitude": 64.0 },
+                { "Longitude": -180.0, "Latitude": 64.0 },
+                { "Longitude": -180.0, "Latitude": 72.0 },
+                { "Longitude": 174.0, "Latitude": 72.0 }
+            ]),
+            json!([
+                { "Longitude": -180.0, "Latitude": 64.0 },
+                { "Longitude": -180.0, "Latitude": 72.0 },
+                { "Longitude": 174.0, "Latitude": 72.0 },
+                { "Longitude": 174.0, "Latitude": 64.0 }
+            ]),
+        ] {
+            let utm60_touch = json!({
+                "SpatialExtent": {
+                    "HorizontalSpatialDomain": {
+                        "Geometry": { "GPolygons": [{ "Boundary": { "Points": pts } }] }
+                    }
+                }
+            });
+            let (b, g) = umm_spatial_polygon_and_bbox(&utm60_touch, [101.8, 23.0, 102.7, 23.5]);
+            assert_eq!(b, [174.0, 64.0, 180.0, 72.0]);
+            assert_eq!(g["type"], json!("Polygon"));
+            let ring = g["coordinates"][0].as_array().expect("ring");
+            for coord in ring {
+                let lon = coord[0].as_f64().expect("lon");
+                assert!(
+                    (174.0..=180.0).contains(&lon),
+                    "expected lon in [174, 180], got {lon} in {g}"
+                );
+            }
+        }
+
+        // Single-hemisphere UTM01 polygon touching -180° encoded as +180.0 stays [-180.0, -174.0].
+        let utm01_touch = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "GPolygons": [{
+                            "Boundary": { "Points": [
+                                { "Longitude": 180.0, "Latitude": 64.0 },
+                                { "Longitude": -174.0, "Latitude": 64.0 },
+                                { "Longitude": -174.0, "Latitude": 72.0 },
+                                { "Longitude": 180.0, "Latitude": 72.0 }
+                            ]}
+                        }]
+                    }
+                }
+            }
+        });
+        let (b01, g01) = umm_spatial_polygon_and_bbox(&utm01_touch, [101.8, 23.0, 102.7, 23.5]);
+        assert_eq!(b01, [-180.0, 64.0, -174.0, 72.0]);
+        for coord in g01["coordinates"][0].as_array().expect("ring") {
+            let lon = coord[0].as_f64().expect("lon");
+            assert!(
+                (-180.0..=-174.0).contains(&lon),
+                "expected lon in [-180, -174], got {lon}"
+            );
+        }
+
+        // Boundary-touching BoundingRectangle with w == 180.0 normalizes to [-180.0, e].
+        let rect_w180 = json!({
+            "SpatialExtent": {
+                "HorizontalSpatialDomain": {
+                    "Geometry": {
+                        "BoundingRectangles": [{
+                            "WestBoundingCoordinate": 180.0,
+                            "SouthBoundingCoordinate": 64.0,
+                            "EastBoundingCoordinate": -174.0,
+                            "NorthBoundingCoordinate": 72.0
+                        }]
+                    }
+                }
+            }
+        });
+        let (rw_bbox, rw_geom) =
+            umm_spatial_polygon_and_bbox(&rect_w180, [101.8, 23.0, 102.7, 23.5]);
+        assert_eq!(rw_bbox, [-180.0, 64.0, -174.0, 72.0]);
+        assert_eq!(rw_geom["type"], json!("Polygon"));
     }
 }

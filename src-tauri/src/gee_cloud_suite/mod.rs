@@ -233,13 +233,51 @@ enum EffectiveGeeProxy {
 
 fn is_supported_http_proxy_url(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5h://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks4a://")
+        || lower.starts_with("socks4://")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_windows_registry_gee_proxy(raw: &str) -> Option<String> {
+fn matches_gee_win_proxy_override(override_raw: &str, host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    for raw_entry in override_raw.split([';', ',']) {
+        let entry = raw_entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "<local>" {
+            if !h.contains('.') || h == "localhost" || h == "::1" || h.starts_with("127.") {
+                return true;
+            }
+            continue;
+        }
+        if let Some(suffix) = entry.strip_prefix("*.") {
+            if h == suffix || h.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if let Some(prefix) = entry.strip_suffix(".*") {
+            if h.starts_with(&format!("{prefix}.")) {
+                return true;
+            }
+        } else if h == entry {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_registry_gee_proxy(raw: &str, target_host: &str) -> Option<String> {
     let mut enabled = false;
     let mut server = String::new();
+    let mut override_raw = String::new();
     for line in raw.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 3 {
@@ -252,10 +290,15 @@ fn parse_windows_registry_gee_proxy(raw: &str) -> Option<String> {
                 enabled = clean == "0x1" || clean == "1";
             }
             "ProxyServer" => server = val.trim().to_owned(),
+            "ProxyOverride" => override_raw = val.trim().to_owned(),
             _ => {}
         }
     }
     if !enabled || server.is_empty() {
+        return None;
+    }
+    if !override_raw.trim().is_empty() && matches_gee_win_proxy_override(&override_raw, target_host)
+    {
         return None;
     }
     if !server.contains('=') {
@@ -270,6 +313,7 @@ fn parse_windows_registry_gee_proxy(raw: &str) -> Option<String> {
     }
     let mut https_addr: Option<String> = None;
     let mut http_addr: Option<String> = None;
+    let mut socks_addr: Option<String> = None;
     for seg in server.split(';') {
         if let Some((proto, addr)) = seg.split_once('=') {
             let p = proto.trim().to_ascii_lowercase();
@@ -281,18 +325,32 @@ fn parse_windows_registry_gee_proxy(raw: &str) -> Option<String> {
                 https_addr = Some(a.to_owned());
             } else if p == "http" {
                 http_addr = Some(a.to_owned());
+            } else if p == "socks" || p == "socks5" || p == "socks5h" {
+                socks_addr = Some(a.to_owned());
             }
         }
     }
-    let chosen = https_addr.or(http_addr)?;
-    let lower = chosen.to_ascii_lowercase();
-    if is_supported_http_proxy_url(&lower) {
-        Some(chosen)
-    } else if !lower.contains("://") {
-        Some(format!("http://{chosen}"))
-    } else {
-        None
+    if let Some(chosen) = https_addr.or(http_addr) {
+        let lower = chosen.to_ascii_lowercase();
+        return if is_supported_http_proxy_url(&lower) {
+            Some(chosen)
+        } else if !lower.contains("://") {
+            Some(format!("http://{chosen}"))
+        } else {
+            None
+        };
     }
+    if let Some(chosen) = socks_addr {
+        let lower = chosen.to_ascii_lowercase();
+        return if is_supported_http_proxy_url(&lower) {
+            Some(chosen)
+        } else if !lower.contains("://") {
+            Some(format!("socks5h://{chosen}"))
+        } else {
+            None
+        };
+    }
+    None
 }
 
 fn resolve_effective_gee_proxy(app_data_dir: &Path) -> EffectiveGeeProxy {
@@ -312,7 +370,7 @@ fn resolve_effective_gee_proxy(app_data_dir: &Path) -> EffectiveGeeProxy {
         insar_core::ResolvedProxyPolicy::System => {}
     }
 
-    // 2. Check process environment variables (only HTTP/HTTPS URLs; reqwest has no `socks` feature)
+    // 2. Check process environment variables (supports HTTP/HTTPS and SOCKS5/SOCKS5H)
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -387,7 +445,8 @@ fn resolve_effective_gee_proxy(app_data_dir: &Path) -> EffectiveGeeProxy {
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(url) = parse_windows_registry_gee_proxy(&text) {
+                if let Some(url) = parse_windows_registry_gee_proxy(&text, "oauth2.googleapis.com")
+                {
                     return EffectiveGeeProxy::ProxyUrl(url);
                 }
             }
@@ -920,23 +979,27 @@ pub fn resolve_gee_access_token(
         }
     }
 
-    let jwt = sign_service_account_jwt(email, pem, &mat.token_uri)?;
+    let safe_token_uri =
+        crate::geodata_tools::validate_gee_token_uri_for_dir(app_data_dir, &mat.token_uri)?;
+    let jwt = sign_service_account_jwt(email, pem, &safe_token_uri)?;
     let retry_delays_ms: [Option<u64>; 3] = [Some(250), Some(600), None];
     let mut status_code = 0_u16;
     let mut raw_bytes = Vec::new();
     let mut last_net_err: Option<String> = None;
 
     for retry_delay in retry_delays_ms {
-        match crate::geodata_tools::execute_ssrf_guarded_gee_post_form(
-            app_data_dir,
-            &mat.token_uri,
-            &[
+        // Send OAuth2 token exchange directly through `client` (`build_gee_http_client`)
+        // so proxied requests issue `CONNECT oauth2.googleapis.com:443` with remote DNS
+        // resolution instead of local DNS pre-resolution / IP-pinning.
+        match client
+            .post(&safe_token_uri)
+            .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", jwt.as_str()),
-            ],
-            30,
-            "GEE_OAUTH_TOKEN_EXCHANGE",
-        ) {
+            ])
+            .send()
+            .map_err(|e| format!("GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED ({safe_token_uri}): {e}"))
+        {
             Ok(resp) => {
                 let st = resp.status().as_u16();
                 match crate::geodata_tools::read_text_response_bounded(
@@ -11575,25 +11638,96 @@ mod tests {
     fn parse_windows_registry_gee_proxy_supports_single_and_per_protocol_entries() {
         let disabled =
             "    ProxyEnable    REG_DWORD    0x0\n    ProxyServer    REG_SZ    127.0.0.1:7897\n";
-        assert_eq!(parse_windows_registry_gee_proxy(disabled), None);
+        assert_eq!(
+            parse_windows_registry_gee_proxy(disabled, "oauth2.googleapis.com"),
+            None
+        );
 
         let single =
             "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7897\n";
         assert_eq!(
-            parse_windows_registry_gee_proxy(single),
+            parse_windows_registry_gee_proxy(single, "oauth2.googleapis.com"),
             Some("http://127.0.0.1:7897".to_owned())
         );
 
         let per_proto = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=127.0.0.1:8080;https=127.0.0.1:7897\n";
         assert_eq!(
-            parse_windows_registry_gee_proxy(per_proto),
+            parse_windows_registry_gee_proxy(per_proto, "oauth2.googleapis.com"),
             Some("http://127.0.0.1:7897".to_owned())
         );
 
         let http_only = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=127.0.0.1:8080\n";
         assert_eq!(
-            parse_windows_registry_gee_proxy(http_only),
+            parse_windows_registry_gee_proxy(http_only, "oauth2.googleapis.com"),
             Some("http://127.0.0.1:8080".to_owned())
+        );
+
+        let socks_only = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    socks=127.0.0.1:7897\n";
+        assert_eq!(
+            parse_windows_registry_gee_proxy(socks_only, "oauth2.googleapis.com"),
+            Some("socks5h://127.0.0.1:7897".to_owned())
+        );
+
+        let with_override = "    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    127.0.0.1:7897\n    ProxyOverride    REG_SZ    <local>;*.googleapis.com\n";
+        assert_eq!(
+            parse_windows_registry_gee_proxy(with_override, "oauth2.googleapis.com"),
+            None
+        );
+        assert_eq!(
+            parse_windows_registry_gee_proxy(with_override, "accounts.google.com"),
+            Some("http://127.0.0.1:7897".to_owned())
+        );
+        assert_eq!(
+            parse_windows_registry_gee_proxy(with_override, "localhost"),
+            None
+        );
+    }
+
+    #[test]
+    fn gee_oauth_proxy_sends_hostname_connect_without_local_dns_pinning() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let proxy_addr = listener.local_addr().expect("mock proxy addr");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                *captured_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-gee-proxy-connect-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        std::fs::write(
+            tmp.join("network-settings.json"),
+            format!(
+                r#"{{"global_mode":"direct","proxy_enabled":true,"proxy_url":"http://{proxy_addr}","source_overrides":{{"gee":"manual"}}}}"#
+            ),
+        )
+        .expect("write network settings");
+
+        let client = build_gee_http_client(&tmp, 10).expect("build gee client");
+        let _ = client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[("grant_type", "refresh_token")])
+            .send();
+        drop(client);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let wire = captured.lock().unwrap().clone();
+        assert!(
+            wire.starts_with("CONNECT oauth2.googleapis.com:443 HTTP/1.1"),
+            "GEE OAuth2 proxy request must preserve hostname for remote DNS/split-routing, got: {wire}"
         );
     }
 }

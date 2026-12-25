@@ -651,6 +651,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     availableScenesSummary: "Available scenes: {filtered} / {total} · Native {scale}m",
     preflightSuccess: "Preflight passed: {total} total scenes, {filtered} cloud-filtered scenes (native {scale}m, {chunks} chunks)",
     retryProxyCheck: "Retry Connection",
+    openNetworkSettings: "Open Network & Proxy Settings",
     thresholdAreaSuffix: " · Qualified area {area} km²",
     regionMeanSuffix: " · Regional mean {mean}",
     changeDetectSuccess: "Generated before/after change layers and enabled split-screen map swipe{extra}",

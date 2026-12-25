@@ -16,6 +16,7 @@ import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { useDelayedFlag, useFullTurnSpin } from "@/hooks/useLoadingPrimitives";
 import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
+import { isNetworkTransportFailure } from "@/shell/api/networkSettingsLogic";
 import { formatBytes } from "@/shell/api/agentStreamLogic";
 import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
 import { GEE_PUBLIC_CATALOG_INDEX, isStaticGeeAssetId } from "@/lib/geePublicCatalogIndex";
@@ -1049,12 +1050,18 @@ export function GeeWorkbenchPanel({
   };
 
   const geeErrorDiagnosticText = [
-    statusNote?.rawCode ?? "",
+    statusNote?.rawCode && statusNote.rawCode !== "V3_OPEN_GEODATA_QUERY_FAILED"
+      ? statusNote.rawCode
+      : "",
     statusNote?.rawText ?? "",
     statusNote?.text ?? "",
   ]
     .filter(Boolean)
     .join(" ");
+  const geeErrorFilteredCodes =
+    statusNote?.rawCode && statusNote.rawCode !== "V3_OPEN_GEODATA_QUERY_FAILED"
+      ? [statusNote.rawCode]
+      : null;
   const hasGeeErrorBanner = Boolean(statusNote && !statusNote.ok && !tooLargeError);
   const {
     canSwitchToSystemProxyAndRetry: canSwitchGeeProxyAndRetry,
@@ -1066,14 +1073,20 @@ export function GeeWorkbenchPanel({
       channelId: "gee",
       errorText: geeErrorDiagnosticText || null,
     },
-    codes: statusNote?.rawCode ? [statusNote.rawCode] : null,
+    codes: geeErrorFilteredCodes,
     message: geeErrorDiagnosticText || null,
   });
   const isGeeNetworkOrOauthFailure =
     hasGeeErrorBanner &&
-    /(GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED|GEE_OAUTH_TOKEN_EXCHANGE_NETWORK_ERROR|V3_OPEN_GEODATA_QUERY_FAILED|error sending request|timed?\s*out|etimedout|connection|proxy|network|oauth2\.googleapis\.com|无法连接|超时|代理|ネットワーク|タイムアウト)/i.test(
-      geeErrorDiagnosticText
-    );
+    isNetworkTransportFailure({
+      codes: geeErrorFilteredCodes,
+      message: geeErrorDiagnosticText || null,
+    });
+  const handleOpenNetworkSettings = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new window.CustomEvent("eostage:open-network-settings"));
+    }
+  };
   const handleGeeRetryLastAction = () => {
     if (lastFailedActionRef.current) {
       lastFailedActionRef.current();
@@ -1891,16 +1904,27 @@ export function GeeWorkbenchPanel({
                     </button>
                   )}
                   {!canSwitchGeeProxyAndRetry && isGeeNetworkOrOauthFailure && (
-                    <button
-                      type="button"
-                      data-testid="gee-proxy-retry-btn"
-                      disabled={busyMode !== null}
-                      onClick={handleGeeRetryLastAction}
-                      className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      <span>{t("mapWorkbench.gee.retryProxyCheck")}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        data-testid="gee-proxy-retry-btn"
+                        disabled={busyMode !== null}
+                        onClick={handleGeeRetryLastAction}
+                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>{t("mapWorkbench.gee.retryProxyCheck")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="gee-open-network-settings-btn"
+                        onClick={handleOpenNetworkSettings}
+                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                      >
+                        <Globe className="h-3 w-3" />
+                        <span>{t("mapWorkbench.gee.openNetworkSettings")}</span>
+                      </button>
+                    </>
                   )}
                 </div>
               )}

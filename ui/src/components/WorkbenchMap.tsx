@@ -2740,6 +2740,20 @@ function WorkbenchMapComponent({
       onPolygonDraw(saved);
     }
   }, [onPolygonDraw]);
+  useEffect(() => {
+    if (!editingVertices || drawDisabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        handleCancelEditVertices();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [editingVertices, drawDisabled, handleCancelEditVertices]);
   const effectiveGeodataOverlay = localGeodataRasterOverlay ?? geodataRasterOverlay ?? null;
   const getWorkspaceGeeSnapshot = useCallback(
     () => getGeeLayerStoreSnapshot(mapWorkspaceId),
@@ -4874,7 +4888,11 @@ function WorkbenchMapComponent({
         onPolygonDraw={onPolygonDraw}
         onPointDraw={onPointDraw}
         onDrawActiveChange={(next) => {
-          if (!next) setEditingVertices(false);
+          if (!next && editingVertices) {
+            handleCancelEditVertices();
+          } else if (!next) {
+            setEditingVertices(false);
+          }
           onDrawActiveChange(next);
         }}
         probeModeActive={geeProbeMode}
@@ -5143,10 +5161,10 @@ function WorkbenchMapComponent({
           role="toolbar"
           data-testid="aoi-vertex-edit-bar"
           aria-label={t("panels.map.editAoiVertices")}
-          className="pointer-events-auto absolute bottom-12 left-1/2 z-[760] flex -translate-x-1/2 items-center gap-2 rounded-full border border-sp-line bg-sp-surface/95 px-3 py-1.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl"
+          className="pointer-events-auto absolute bottom-12 left-1/2 z-[760] flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-sp-line bg-sp-surface/95 px-3 py-1.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl"
         >
           <PencilRuler className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
-          <span className="whitespace-nowrap font-medium text-sp-text-secondary">
+          <span className="min-w-0 truncate font-medium text-sp-text-secondary">
             {t("panels.map.editingAoiVerticesHint")}
           </span>
           <button

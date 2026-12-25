@@ -2884,11 +2884,63 @@ test("GeeWorkbenchPanel surfaces retry action on GEE_OAUTH_TOKEN_EXCHANGE_REQUES
   const note = view.getByTestId("gee-workbench-status-note");
   assert.ok(note.textContent?.includes("GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED"));
 
+  // Under SmartSplit (gee = system), both Retry and Open Network Settings render.
   const retryBtn =
     view.queryByTestId("gee-switch-proxy-retry-btn") ??
     view.getByTestId("gee-proxy-retry-btn");
+  if (!view.queryByTestId("gee-switch-proxy-retry-btn")) {
+    let openedNetworkSettings = false;
+    const listener = () => { openedNetworkSettings = true; };
+    window.addEventListener("eostage:open-network-settings", listener);
+    fireEvent.click(view.getByTestId("gee-open-network-settings-btn"));
+    window.removeEventListener("eostage:open-network-settings", listener);
+    assert.equal(openedNetworkSettings, true);
+  }
   fireEvent.click(retryBtn);
 
   await settle(40);
   assert.equal(preflightCalls, 2);
+});
+
+test("GeeWorkbenchPanel does NOT show network retry actions on non-network V3_OPEN_GEODATA_QUERY_FAILED errors (403 / missing credentials)", async () => {
+  for (const ctx of [
+    "GEE_CREDENTIALS_NOT_CONFIGURED: 请先在设置中配置 GEE 凭据",
+    "HTTP 403 Forbidden: Caller does not have required permission",
+  ]) {
+    setGeeQueryInvokerForTest(async (payload) => {
+      const ds = payload.dataset;
+      if (ds === "gee_quota_status") {
+        return {
+          ok: true,
+          configured: false,
+          account_tier: "free",
+          account_tier_label: "Free",
+          local_ledger: { total_requests: 0, total_wall_seconds: 0, profiled_eecu_seconds: 0, has_eecu_profile: false },
+          cloud_monitoring: { unlocked: false },
+        };
+      }
+      if (ds === "gee_catalog_search") return { ok: true, items: [] };
+      if (ds === "gee_check_availability") {
+        throw { code: "V3_OPEN_GEODATA_QUERY_FAILED", context: ctx };
+      }
+      return { ok: true };
+    });
+
+    const view = render(
+      <GeeWorkbenchPanel
+        workingAoi={{ west: 102.0, south: 23.0, east: 102.3, north: 23.3 }}
+        aoiLabel="红河县"
+        startDate="2025-04-01"
+        endDate="2025-06-30"
+        onStartDateChange={() => {}}
+        onEndDateChange={() => {}}
+      />
+    );
+    fireEvent.click(view.getByTestId("gee-preflight-btn"));
+    await settle(40);
+    assert.equal(view.queryByTestId("gee-proxy-retry-btn"), null, `must hide retry on: ${ctx}`);
+    assert.equal(view.queryByTestId("gee-switch-proxy-retry-btn"), null, `must hide switch-retry on: ${ctx}`);
+    assert.equal(view.queryByTestId("gee-open-network-settings-btn"), null, `must hide open-network-settings on: ${ctx}`);
+    view.unmount();
+  }
 });

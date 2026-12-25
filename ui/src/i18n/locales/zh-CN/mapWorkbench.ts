@@ -643,6 +643,7 @@ export const mapWorkbench = {
     availableScenesSummary: "可用景数：{filtered} / {total} 景 · 原生 {scale}m",
     preflightSuccess: "预检通过：总计 {total} 景，云量过滤后可用 {filtered} 景（原生 {scale}m，共 {chunks} 个分块）",
     retryProxyCheck: "重试连接",
+    openNetworkSettings: "打开网络与代理设置",
     thresholdAreaSuffix: " · 达标面积 {area} km²",
     regionMeanSuffix: " · 区域均值 {mean}",
     changeDetectSuccess: "已生成前后两期变化图层并自动开启主地图左右卷帘对比{extra}",
