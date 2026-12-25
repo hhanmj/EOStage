@@ -2014,11 +2014,20 @@ pub struct ApplicationServiceConfig {
     capability_observations: CapabilityRuntimeObservations,
     suppress_embedded_nisar_admission: bool,
     verification_only: bool,
+    test_allow_loopback: bool,
 }
 
 impl ApplicationServiceConfig {
     pub fn is_verification_only(&self) -> bool {
         self.verification_only
+    }
+
+    /// Explicit test-fixture seam permitting loopback URLs on Sentinel-2 band
+    /// delivery integration tests. Production callers must never enable this.
+    #[doc(hidden)]
+    pub fn with_test_allow_loopback_for_fixture(mut self) -> Self {
+        self.test_allow_loopback = true;
+        self
     }
 }
 
@@ -2038,6 +2047,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2053,6 +2063,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2069,6 +2080,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2084,6 +2096,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2099,6 +2112,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2114,6 +2128,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2132,6 +2147,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: true,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2153,6 +2169,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: true,
+            test_allow_loopback: false,
         }
     }
 
@@ -3297,6 +3314,7 @@ struct Sentinel2L1cBandWorker {
     base: Arc<dyn DownloadWorker>,
     cdse_session: Option<Arc<insar_download::CdseOAuthSession>>,
     network_policy: RwLock<ProviderNetworkPolicy>,
+    allow_loopback_fixture: bool,
 }
 
 fn native_dem_download_failure(error: Option<&str>) -> DownloadFailure {
@@ -4078,45 +4096,26 @@ impl Sentinel2L1cBandWorker {
             };
         }
 
-        let client = match sentinel2_band_delivery::build_optical_http_client(
-            *self
-                .network_policy
-                .read()
-                .unwrap_or_else(|e| e.into_inner()),
-            "EOStage/Sentinel2L1cTransfer",
-            std::time::Duration::from_secs(300),
-        ) {
-            Ok(client) => client,
-            Err(_) => {
-                return DownloadItemResult {
-                    task_id,
-                    item_id,
-                    outcome: DownloadOutcome::Failed,
-                    destination,
-                    bytes_written: 0,
-                    attempt_count: 1,
-                    failure: Some(DownloadFailure {
-                        code: "S2_L1C_HTTP_UNAVAILABLE".to_owned(),
-                        reason_zh: "无法初始化 Sentinel-2 L1C 下载客户端".to_owned(),
-                        retryable: false,
-                    }),
-                    finished_at: now(),
-                };
-            }
-        };
+        let proxy_policy = self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .route();
 
-        let part_path = destination.with_file_name(format!("{file_name}.part"));
         let _ =
             self.transfer_activity
                 .body_started(&task_id, &item_id, 1, std::time::Instant::now());
         let mut received = 0u64;
         let dl_res = sentinel2_band_delivery::download_http_asset_to_path_with_cdse_retry(
-            &client,
+            proxy_policy,
             source_url,
-            &part_path,
+            &destination,
+            expected_size_bytes,
             self.cdse_session.as_ref(),
             requires_cdse_auth,
-            &|| control.is_cancelled() || control.is_paused(),
+            self.allow_loopback_fixture,
+            &|| control.is_cancelled(),
+            &|| control.is_paused(),
             &mut |delta| {
                 received = received.saturating_add(delta);
                 let observed_at = std::time::Instant::now();
@@ -4147,7 +4146,7 @@ impl Sentinel2L1cBandWorker {
                 .body_stopped(&task_id, &item_id, 1, std::time::Instant::now());
 
         if control.is_cancelled() {
-            let _ = std::fs::remove_file(&part_path);
+            insar_download::cleanup_part_artifacts(&destination);
             return DownloadItemResult {
                 task_id,
                 item_id,
@@ -4160,7 +4159,6 @@ impl Sentinel2L1cBandWorker {
             };
         }
         if control.is_paused() {
-            let _ = std::fs::remove_file(&part_path);
             return DownloadItemResult {
                 task_id,
                 item_id,
@@ -4175,23 +4173,6 @@ impl Sentinel2L1cBandWorker {
 
         match dl_res {
             Ok(bytes) => {
-                if let Err(err) = std::fs::rename(&part_path, &destination) {
-                    let _ = std::fs::remove_file(&part_path);
-                    return DownloadItemResult {
-                        task_id,
-                        item_id,
-                        outcome: DownloadOutcome::Failed,
-                        destination,
-                        bytes_written: 0,
-                        attempt_count: 1,
-                        failure: Some(DownloadFailure {
-                            code: "S2_L1C_FINALIZE_FAILED".to_owned(),
-                            reason_zh: format!("无法保存波段文件到目标目录: {err}"),
-                            retryable: false,
-                        }),
-                        finished_at: now(),
-                    };
-                }
                 progress(DownloadItemProgress {
                     task_id: task_id.clone(),
                     item_id: item_id.clone(),
@@ -4214,7 +4195,9 @@ impl Sentinel2L1cBandWorker {
                 }
             }
             Err((code, reason_zh, retryable)) => {
-                let _ = std::fs::remove_file(&part_path);
+                if !retryable {
+                    insar_download::cleanup_part_artifacts(&destination);
+                }
                 DownloadItemResult {
                     task_id,
                     item_id,
@@ -14333,6 +14316,7 @@ impl ApplicationService {
                     .unwrap_or(channel_policies.cdse),
             ),
             transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
+            allow_loopback_fixture: self.config.test_allow_loopback,
         });
         let worker: Arc<dyn DownloadWorker> =
             Arc::new(gacos_import_worker::NativeGacosImportWorker {
@@ -24024,5 +24008,173 @@ mod tests {
             "VERTICAL_GRID_IDENTITY_MISMATCH: hash mismatch",
         ));
         assert_eq!(mismatch_grid.code, "VERTICAL_GRID_IDENTITY_MISMATCH");
+    }
+
+    #[test]
+    fn sentinel2_band_worker_preserves_part_on_retryable_error_and_cleans_on_fatal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::RwLock;
+
+        use crate::{
+            DownloadItemProgress, DownloadItemResult, DownloadOutcome, DownloadWork,
+            DownloadWorker, NisarExecutionPlanFreezeAuthority, Sentinel2L1cBandWorker,
+            WorkerControl,
+        };
+
+        struct StubBaseWorker;
+        impl DownloadWorker for StubBaseWorker {
+            fn execute(
+                &self,
+                _work: DownloadWork,
+                _control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                unreachable!("stub base worker must not be called")
+            }
+            fn execute_with_authority(
+                &self,
+                _work: DownloadWork,
+                _control: WorkerControl,
+                _plan_freeze: &NisarExecutionPlanFreezeAuthority,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                unreachable!("stub base worker must not be called")
+            }
+        }
+
+        let spawn_status_server = |status_line: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(4) {
+                    let Ok(mut s) = stream else { break };
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            addr
+        };
+
+        let temp_root =
+            std::env::temp_dir().join(format!("eostage_s2_part_cleanup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let dir = temp_root.join("sentinel2_l1c");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let worker = Sentinel2L1cBandWorker {
+            base: Arc::new(StubBaseWorker),
+            cdse_session: None,
+            network_policy: RwLock::new(insar_core::ProviderNetworkPolicy::default()),
+            transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
+            allow_loopback_fixture: true,
+        };
+
+        let make_work = |file_name: &str, url: String| {
+            let mut payload = serde_json::Map::new();
+            payload.insert(
+                "sentinel2_l1c_band_spec".to_owned(),
+                serde_json::json!({
+                    "source_url": url,
+                    "directory": "sentinel2_l1c",
+                    "file_name": file_name,
+                    "requires_cdse_auth": false,
+                }),
+            );
+            let item = insar_core::SnapshotItem {
+                item_id: file_name.to_owned(),
+                provider_id: "cdse".to_owned(),
+                display_name: file_name.to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload,
+                asset_access: None,
+                execution_policy: None,
+            };
+            let task = insar_core::FrozenTaskSnapshot {
+                schema_version: 1,
+                task_id: "s2-cleanup-test".to_owned(),
+                batch_id: "batch-1".to_owned(),
+                provider_id: "cdse".to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                aoi_name: "test".to_owned(),
+                aoi_geojson: None,
+                query: serde_json::Map::new(),
+                candidates: vec![item.clone()],
+                initial_selected_item_ids: vec![file_name.to_owned()],
+                output_root: temp_root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                operation: None,
+                orbit_association: None,
+            };
+            DownloadWork { task, item }
+        };
+
+        let seed_part = |dest: &std::path::Path| {
+            let part = insar_download::part_path(dest);
+            let meta = std::path::PathBuf::from(format!("{}.meta.json", part.to_string_lossy()));
+            let seg = std::path::PathBuf::from(format!("{}.seg-0", part.to_string_lossy()));
+            std::fs::write(&part, b"partial-bytes").unwrap();
+            std::fs::write(&meta, b"{}").unwrap();
+            std::fs::write(&seg, b"seg-bytes").unwrap();
+            (part, meta, seg)
+        };
+
+        // Retryable 503 must preserve .part / .part.meta.json / .part.seg-0.
+        let addr_503 = spawn_status_server("503 Service Unavailable");
+        let dest_503 = dir.join("B04_503.jp2");
+        let (part_503, meta_503, seg_503) = seed_part(&dest_503);
+        let res_503 = worker.execute_band_item(
+            make_work("B04_503.jp2", format!("http://{addr_503}/B04.jp2")),
+            WorkerControl::default(),
+            &mut |_| {},
+        );
+        assert_eq!(res_503.outcome, DownloadOutcome::Failed);
+        assert!(
+            res_503.failure.as_ref().is_some_and(|f| f.retryable),
+            "503 failure must be retryable: {:?}",
+            res_503.failure
+        );
+        assert!(part_503.exists(), "retryable error must preserve .part");
+        assert!(
+            meta_503.exists(),
+            "retryable error must preserve .part.meta.json"
+        );
+        assert!(
+            seg_503.exists(),
+            "retryable error must preserve .part.seg-0"
+        );
+
+        // Non-retryable 404 must remove .part / .part.meta.json / .part.seg-0.
+        let addr_404 = spawn_status_server("404 Not Found");
+        let dest_404 = dir.join("B04_404.jp2");
+        let (part_404, meta_404, seg_404) = seed_part(&dest_404);
+        let res_404 = worker.execute_band_item(
+            make_work("B04_404.jp2", format!("http://{addr_404}/B04.jp2")),
+            WorkerControl::default(),
+            &mut |_| {},
+        );
+        assert_eq!(res_404.outcome, DownloadOutcome::Failed);
+        assert!(
+            res_404.failure.as_ref().is_some_and(|f| !f.retryable),
+            "404 failure must be non-retryable: {:?}",
+            res_404.failure
+        );
+        assert!(!part_404.exists(), "non-retryable error must delete .part");
+        assert!(
+            !meta_404.exists(),
+            "non-retryable error must delete .part.meta.json"
+        );
+        assert!(
+            !seg_404.exists(),
+            "non-retryable error must delete .part.seg-0"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

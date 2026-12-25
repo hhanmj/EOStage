@@ -1594,58 +1594,44 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
         }
 
         let auth = if let Some(tok) = bearer_override {
-            EarthdataAuthMaterials {
-                bearer: Some(tok.to_owned()),
-                basic: None,
-            }
+            insar_download::TransferAuth::bearer(tok)
+                .map_err(|e| format!("SWOT_L2_AUTH_ERR: {e}"))?
         } else {
-            resolve_earthdata_auth_materials(SWOT_L2_AUTH_ERR_MSG)?
+            let m = resolve_earthdata_auth_materials(SWOT_L2_AUTH_ERR_MSG)?;
+            crate::direct_download_bridge::transfer_auth_from_parts(
+                m.bearer.as_deref(),
+                m.basic.as_ref(),
+            )?
         };
-        let resp = execute_edl_manual_get_with_loopback(
-            app_data_dir,
-            &data_url,
-            &auth,
-            SWOT_L2_AUTH_ERR_MSG,
-            allow_debug_loopback,
-        )?;
-        // Without a PO.DAAC UMM checksum the landed bytes must still be
-        // verifiable: require the HTTP Content-Length (cross-checked against the
-        // CMR-reported size when present) instead of accepting an unbounded
-        // chunked stream.
-        let content_length = resp.content_length();
-        if expected_checksum.is_none() {
-            let Some(cl) = content_length else {
-                return Err(format!(
-                    "SWOT_L2_UNVERIFIED_RESPONSE: 远端响应既无 PO.DAAC 校验和也无 Content-Length，拒绝落盘未经验证的 {safe_name}"
-                ));
-            };
-            if cl == 0 {
-                return Err(format!(
-                    "SWOT_L2_UNVERIFIED_RESPONSE: 远端响应长度为 0 字节 ({safe_name})"
-                ));
-            }
-            if let Some(declared) = matched["file_size_bytes"].as_u64().filter(|size| *size > 0) {
-                if declared != cl {
-                    return Err(format!(
-                        "SWOT_L2_SIZE_MISMATCH: CMR 声明大小 {declared} 字节与响应 Content-Length {cl} 字节不一致 ({safe_name})"
-                    ));
-                }
-            }
-        }
+        let declared_size = matched["file_size_bytes"].as_u64().filter(|size| *size > 0);
         // The SHA-256 of the staged bytes is always computed so a checksum-less
         // granule still lands with a durable `<file>.sha256` integrity record.
         let mut staged_sha256: Option<String> = None;
-        let written = stream_http_to_validated_dest_with_path(
-            resp,
-            &dest,
-            MAX_SCIENCE_DOWNLOAD_BYTES,
-            &format!("SWOT_L2_DOWNLOAD ({target_id})"),
+        let context_tag = format!("SWOT_L2_DOWNLOAD ({target_id})");
+        let done = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
+            crate::direct_download_bridge::DirectBridgeParams {
+                app_data_dir,
+                url: &data_url,
+                dest: &dest,
+                domain_profile: insar_download::DomainProfile::AsfEarthdata,
+                max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                expected_size: declared_size,
+                checksum: expected_checksum.clone(),
+                strict_part_context: expected_checksum.is_none(),
+                allow_loopback: allow_debug_loopback,
+                timeout_secs: 600,
+                context_tag: &context_tag,
+                host_allowlist_fn: Some(is_trusted_edl_or_science_host),
+                cancel_flag: None,
+            },
+            &auth,
+            is_trusted_edl_redirect_host,
             |f, staging_path| {
                 validate_science_artifact_open_file(f, expected_ext)
                     .map_err(|e| format!("SWOT_L2_INVALID_ARCHIVE_STRUCTURE: {e}"))?;
                 // Probe the staged bytes by the PLANNED file name: the unique
-                // staging path carries a `.download.tmp` suffix whose format is
-                // unknown to the structural probe.
+                // staging path carries a staging suffix whose format is unknown
+                // to the structural probe.
                 let staged_len = f.metadata().map(|meta| meta.len()).unwrap_or(0);
                 match insar_download::probe_existing_file(&*f, staged_len, safe_name) {
                     Ok(insar_download::StructuralIntegrity::Intact) => {}
@@ -1672,12 +1658,39 @@ pub(crate) fn execute_swot_l2_query_with_hooks(
                 staged_sha256 = Some(swot_sha256_file_hex(staging_path)?);
                 Ok(())
             },
-        )?;
-        if let Some(cl) = content_length {
-            if written != cl {
+        )
+        .map_err(|err| {
+            if err.reason_zh.contains("expected_remote_total_mismatch")
+                || (err.reason_zh.contains("大小") && err.reason_zh.contains("不一致"))
+            {
+                format!("SWOT_L2_SIZE_MISMATCH: {} ({safe_name})", err.reason_zh)
+            } else if err.reason_zh.contains("unverifiable_response")
+                || (err.code == "DL002"
+                    && (err.reason_zh.contains("长度")
+                        || err.reason_zh.contains("Content-Length")
+                        || err.reason_zh.contains("无长度")
+                        || err.reason_zh.contains("无法验证")))
+            {
+                format!(
+                    "SWOT_L2_UNVERIFIED_RESPONSE: 远端响应既无 PO.DAAC 校验和也无有效 Content-Length ({safe_name}): {}",
+                    err.reason_zh
+                )
+            } else if err.code == "VALIDATION_FAILED" {
+                err.reason_zh
+            } else if err.reason_zh.contains("校验和") {
+                format!("SWOT_L2_CHECKSUM_MISMATCH: 下载的 {safe_name} 未通过 PO.DAAC UMM 校验和验证")
+            } else if err.http_status == Some(401) || err.http_status == Some(403) {
+                SWOT_L2_AUTH_ERR_MSG.to_owned()
+            } else {
+                crate::direct_download_bridge::format_direct_error(&context_tag, err)
+            }
+        })?;
+        let written = done.bytes_written;
+        if let Some(declared) = declared_size {
+            if written != declared {
                 let _ = std::fs::remove_file(&dest);
                 return Err(format!(
-                    "SWOT_L2_SIZE_MISMATCH: 写入 {written} 字节与响应 Content-Length {cl} 字节不一致 ({safe_name})"
+                    "SWOT_L2_SIZE_MISMATCH: 写入 {written} 字节与 CMR 声明大小 {declared} 字节不一致 ({safe_name})"
                 ));
             }
         }

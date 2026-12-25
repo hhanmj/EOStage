@@ -131,7 +131,7 @@ fn manual_pause_with_stale_revision_clears_network_recovery_eligibility() {
     let database = dir.0.join("store.sqlite3");
     seed(&database, &dir.0.join("out"));
     let service = ApplicationService::with_dem_operation_port(
-        ApplicationServiceConfig::business_store(&database),
+        ApplicationServiceConfig::business_store(&database).with_test_allow_loopback_for_fixture(),
         Arc::new(UnusedPort),
     );
     service
@@ -173,7 +173,7 @@ fn application_service_save_network_settings_recovers_paused_task_through_new_pr
     let output = dir.0.join("out");
     seed(&database, &output);
     let service = ApplicationService::with_dem_operation_port(
-        ApplicationServiceConfig::business_store(&database),
+        ApplicationServiceConfig::business_store(&database).with_test_allow_loopback_for_fixture(),
         Arc::new(UnusedPort),
     );
     service
