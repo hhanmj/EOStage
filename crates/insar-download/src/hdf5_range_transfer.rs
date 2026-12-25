@@ -308,8 +308,7 @@ pub(crate) fn science_allocated_range_evidence_v2(
     let header = unsafe { &*header_ptr };
     let mapped = usize::try_from(header.mapped_extents)
         .map_err(|_| Hdf5RangeTransferError::AllocationEvidenceUnsupported)?;
-    if mapped > SCIENCE_ALLOCATED_RANGE_MAX_COUNT_V2
-        || mapped == SCIENCE_ALLOCATED_RANGE_MAX_COUNT_V2
+    if mapped >= SCIENCE_ALLOCATED_RANGE_MAX_COUNT_V2
         || header.extent_count as usize != SCIENCE_ALLOCATED_RANGE_MAX_COUNT_V2
     {
         return Err(Hdf5RangeTransferError::AllocationEvidenceUnsupported);

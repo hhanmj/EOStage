@@ -10,12 +10,13 @@ use super::writer_baseline::{
     EDGE_CHUNK_BASELINE, EDGE_CHUNK_LAYOUT,
 };
 use super::*;
+#[cfg(any(windows, target_os = "macos"))]
 use crate::nisar_subset_stream_v2::{
     V2AfterTileHookForTest, V2StreamBudgetForTest, V2StreamPass, V2VerifyReadFaultForTest,
 };
-use crate::nisar_subset_writer::{
-    NisarSubsetWriteError as Error, V2CandidateFaultForTest, WriterFailpointV2,
-};
+#[cfg(any(windows, target_os = "macos"))]
+use crate::nisar_subset_writer::V2CandidateFaultForTest;
+use crate::nisar_subset_writer::{NisarSubsetWriteError as Error, WriterFailpointV2};
 
 fn write(
     fixture: &ScienceCompleteFixture,
@@ -68,6 +69,7 @@ fn assert_resumes_to_the_baseline(
     );
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn assert_candidate_kept_as_validated(output: &Path) {
     assert_eq!(
         crate::nisar_subset_writer::tests::recovery_anchor_state_for_test(output),

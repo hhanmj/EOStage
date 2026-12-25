@@ -962,7 +962,9 @@ fn serve_accepts_a_multi_megabyte_frozen_workbench_request() {
 
 #[test]
 fn binary_stdout_contains_only_protocol_json() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_insar-service"))
+    let sidecar_bin = std::env::var("CARGO_BIN_EXE_insar-service")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_insar-service").to_owned());
+    let mut child = Command::new(sidecar_bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

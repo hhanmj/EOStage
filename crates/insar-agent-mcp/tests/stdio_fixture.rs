@@ -10,7 +10,10 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn reviewed_test_binary_stdio_mcp_round_trip() {
     // Cargo sets this path only when the explicitly gated local test executable is built.
-    let path = PathBuf::from(env!("CARGO_BIN_EXE_mcp_fixture"));
+    let path = PathBuf::from(
+        std::env::var("CARGO_BIN_EXE_mcp_fixture")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mcp_fixture").to_owned()),
+    );
     let cancel = CancellationToken::new();
     let client = tokio::time::timeout(
         Duration::from_secs(15),
@@ -36,7 +39,10 @@ async fn reviewed_test_binary_stdio_mcp_round_trip() {
 async fn the_server_process_does_not_inherit_the_desktop_environment() {
     // A credential-like variable of the parent; only the reviewed allowlist may pass.
     std::env::set_var("EOSTAGE_FIXTURE_PARENT_ONLY", "fixture-parent-value");
-    let path = PathBuf::from(env!("CARGO_BIN_EXE_mcp_fixture"));
+    let path = PathBuf::from(
+        std::env::var("CARGO_BIN_EXE_mcp_fixture")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mcp_fixture").to_owned()),
+    );
     let cancel = CancellationToken::new();
     let client = tokio::time::timeout(
         Duration::from_secs(15),
@@ -65,7 +71,10 @@ async fn the_server_process_does_not_inherit_the_desktop_environment() {
 #[cfg(feature = "internal-test-server")]
 #[tokio::test]
 async fn a_server_that_never_initializes_times_out_instead_of_hanging() {
-    let path = PathBuf::from(env!("CARGO_BIN_EXE_mcp_fixture"));
+    let path = PathBuf::from(
+        std::env::var("CARGO_BIN_EXE_mcp_fixture")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mcp_fixture").to_owned()),
+    );
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(
         Duration::from_secs(10),
@@ -90,7 +99,10 @@ async fn proxy_and_certificate_settings_pass_only_without_an_account_in_them() {
     std::env::set_var("ALL_PROXY", "http://fixture-user:fixture-pass@127.0.0.1:9");
     std::env::set_var("NO_PROXY", "localhost,127.0.0.1");
     std::env::set_var("SSL_CERT_FILE", "fixture-ca-bundle.pem");
-    let path = PathBuf::from(env!("CARGO_BIN_EXE_mcp_fixture"));
+    let path = PathBuf::from(
+        std::env::var("CARGO_BIN_EXE_mcp_fixture")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mcp_fixture").to_owned()),
+    );
     let cancel = CancellationToken::new();
     let spawned = tokio::time::timeout(
         Duration::from_secs(15),
