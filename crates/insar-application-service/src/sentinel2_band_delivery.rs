@@ -450,6 +450,26 @@ fn match_jp2_for_band(file_name: &str, band: &str) -> bool {
     lower.ends_with(&format!("_{}.jp2", band.to_ascii_lowercase()))
 }
 
+pub(crate) fn is_allowed_sentinel2_l1c_band_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || parsed.port_or_known_default() != Some(443) {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if host == "download.dataspace.copernicus.eu" {
+        return true;
+    }
+    if host == "storage.googleapis.com" {
+        return parsed.path().starts_with("/gcp-public-data-sentinel-2/");
+    }
+    host == "sentinel-cogs.s3.us-west-2.amazonaws.com" || host == "earth-search.aws.element84.com"
+}
+
 fn try_resolve_inline_l1c_assets(
     item: &SnapshotItem,
     asset_keys: &[String],
@@ -477,7 +497,7 @@ fn try_resolve_inline_l1c_assets(
             .and_then(Value::as_str)?
             .trim()
             .to_owned();
-        if href.is_empty() {
+        if href.is_empty() || !is_allowed_sentinel2_l1c_band_url(&href) {
             return None;
         }
         let file_name = obj
@@ -812,6 +832,7 @@ pub(crate) fn download_http_asset_to_path_with_cdse_retry(
     expected_size_bytes: Option<u64>,
     cdse_session: Option<&Arc<insar_download::CdseOAuthSession>>,
     requires_cdse_auth: bool,
+    allow_loopback_fixture: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
     paused: &(dyn Fn() -> bool + Sync),
     on_bytes: &mut dyn FnMut(u64),
@@ -825,7 +846,7 @@ pub(crate) fn download_http_asset_to_path_with_cdse_retry(
         cdse_session,
         requires_cdse_auth,
         None,
-        !requires_cdse_auth,
+        allow_loopback_fixture,
         cancelled,
         paused,
         on_bytes,
@@ -911,6 +932,13 @@ pub(crate) fn download_http_asset_with_facade(
             (None, insar_download::TransferAuth::None)
         };
 
+        let host_allowlist: Option<insar_download::HostAllowlistFn> = if allow_loopback {
+            None
+        } else {
+            Some(Arc::new(|u: &url::Url| {
+                is_allowed_sentinel2_l1c_band_url(u.as_str())
+            }))
+        };
         let request = insar_download::DirectTransferRequest::new(
             "sentinel2_band_delivery",
             &item_id,
@@ -922,24 +950,19 @@ pub(crate) fn download_http_asset_with_facade(
         .with_domain_profile(domain_profile)
         .with_proxy_policy(proxy_policy)
         .with_allow_loopback(allow_loopback)
+        .with_host_allowlist(host_allowlist)
         .with_probe_unknown_size_for_segmented(true);
 
-        let mut last_bytes = 0u64;
+        let mut newly_written = 0u64;
         let res = facade.transfer_to_dest(&request, &auth, cancelled, paused, &mut |p| {
-            let delta = p.bytes_completed.saturating_sub(last_bytes);
-            if delta > 0 {
-                last_bytes = p.bytes_completed;
-                on_bytes(delta);
+            if p.delta_bytes > 0 {
+                newly_written = newly_written.saturating_add(p.delta_bytes);
+                on_bytes(p.delta_bytes);
             }
         });
 
         match res {
-            Ok(done) => {
-                if done.bytes_written > last_bytes {
-                    on_bytes(done.bytes_written - last_bytes);
-                }
-                return Ok(done.bytes_written);
-            }
+            Ok(done) => return Ok(done.bytes_written),
             Err(err)
                 if err.http_status == Some(401) && requires_cdse_auth && !refreshed_after_401 =>
             {
@@ -1109,5 +1132,46 @@ mod tests {
             observed <= 4,
             "CDSE band concurrency exceeded 4: {observed}"
         );
+    }
+
+    #[test]
+    fn production_sentinel2_band_delivery_rejects_loopback_and_unallowlisted_urls() {
+        let tmp = std::env::temp_dir().join(format!("eostage_s2_ssrf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("B04.jp2");
+
+        let err = download_http_asset_to_path_with_cdse_retry(
+            insar_core::ProxyPolicy::Direct,
+            "http://127.0.0.1:9/B04.jp2",
+            &dest,
+            None,
+            None,
+            false,
+            false,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        )
+        .expect_err("loopback must be rejected when allow_loopback_fixture=false");
+        assert_eq!(err.0, "SSRF_REJECTED_URL");
+        assert!(!dest.exists());
+
+        assert!(is_allowed_sentinel2_l1c_band_url(
+            "https://download.dataspace.copernicus.eu/odata/v1/Products(1)/$value"
+        ));
+        assert!(is_allowed_sentinel2_l1c_band_url(
+            "https://storage.googleapis.com/gcp-public-data-sentinel-2/tiles/50/R/KV/B04.jp2"
+        ));
+        assert!(!is_allowed_sentinel2_l1c_band_url(
+            "https://storage.googleapis.com/other-bucket/B04.jp2"
+        ));
+        assert!(!is_allowed_sentinel2_l1c_band_url(
+            "https://evil.example/B04.jp2"
+        ));
+        assert!(!is_allowed_sentinel2_l1c_band_url(
+            "http://127.0.0.1:8080/B04.jp2"
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

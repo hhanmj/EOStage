@@ -2256,6 +2256,7 @@ pub(crate) fn execute_optical_derived_item(
                         None,
                         Some(session),
                         true,
+                        false,
                         &|| control.is_cancelled(),
                         &|| control.is_paused(),
                         &mut |delta| {

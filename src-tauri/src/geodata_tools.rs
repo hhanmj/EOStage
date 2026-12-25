@@ -24266,7 +24266,7 @@ pub fn execute_open_geodata_query_with_progress(
                             expected_size: None,
                             checksum: None,
                             strict_part_context: false,
-                            allow_loopback: true,
+                            allow_loopback: cfg!(debug_assertions),
                             timeout_secs: 600,
                             context_tag: &format!("MPC_STAC_DOWNLOAD ({collection}/{item_id})"),
                             host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
@@ -24998,7 +24998,7 @@ pub fn execute_open_geodata_query_with_progress(
                             allow_loopback: false,
                             timeout_secs: 600,
                             context_tag: &format!("EARTHDATA_SCIENCE_DOWNLOAD ({short_name}/{item_id})"),
-                            host_allowlist_fn: None,
+                            host_allowlist_fn: Some(is_trusted_edl_or_science_host),
                             cancel_flag: None,
                         },
                         &auth,
@@ -25219,7 +25219,7 @@ pub fn execute_open_geodata_query_with_progress(
                             allow_loopback: false,
                             timeout_secs: 600,
                             context_tag: &format!("EARTHDATA_OPEN_EO_DOWNLOAD ({}/{item_id})", spec.code),
-                            host_allowlist_fn: None,
+                            host_allowlist_fn: Some(is_trusted_edl_or_science_host),
                             cancel_flag: None,
                         },
                         &auth,
@@ -25986,7 +25986,7 @@ pub fn execute_open_geodata_query_with_progress(
                         downloaded_bytes = existing_len;
                         downloaded_file = Some(out_file.to_string_lossy().to_string());
                     } else {
-                        let raw_dl_file = make_unique_tmp_path(&out_dir, &safe_frame, "tif");
+                        let raw_dl_file = out_dir.join(format!("{safe_frame}.licsar_raw.tif"));
                         let done = crate::direct_download_bridge::download_direct_validated(
                             crate::direct_download_bridge::DirectBridgeParams {
                                 app_data_dir,
@@ -26013,6 +26013,15 @@ pub fn execute_open_geodata_query_with_progress(
                             },
                         )
                         .map_err(|err| {
+                            if err.cancelled || err.paused {
+                                if err.cancelled {
+                                    let _ = fs::remove_file(&raw_dl_file);
+                                }
+                                return crate::direct_download_bridge::format_direct_error(
+                                    "LICSAR_GEOTIFF_DOWNLOAD",
+                                    err,
+                                );
+                            }
                             let _ = fs::remove_file(&raw_dl_file);
                             if err.code == "VALIDATION_FAILED" {
                                 err.reason_zh
@@ -26659,7 +26668,7 @@ pub fn execute_open_geodata_query_with_progress(
                             allow_loopback: false,
                             timeout_secs: 600,
                             context_tag: &format!("NISAR_OE_DOWNLOAD ({item_id})"),
-                            host_allowlist_fn: None,
+                            host_allowlist_fn: Some(is_trusted_edl_or_science_host),
                             cancel_flag: None,
                         },
                         &auth,
@@ -28988,6 +28997,12 @@ pub fn execute_open_geodata_query_with_progress(
                             Ok(done) => {
                                 written_opt = Some(done.bytes_written);
                                 break;
+                            }
+                            Err(err) if err.cancelled || err.paused => {
+                                return Err(crate::direct_download_bridge::format_direct_error(
+                                    &format!("BHOONIDHI_SBAND_DOWNLOAD ({item_id})"),
+                                    err,
+                                ));
                             }
                             Err(err) if err.http_status == Some(401) && attempt < 3 => {
                                 let (nt, ng) = sess_guard.refresh_after_rejection(tok_gen)?;
@@ -32503,7 +32518,12 @@ fn cleanup_external_item_part_safely(output_root: &Path, task_id: &str, item_id:
         let name_ok = part_path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.') && n.ends_with(".eostage.part"));
+            .is_some_and(|n| {
+                n.starts_with('.')
+                    && (n.ends_with(".eostage.part")
+                        || n.ends_with(".eostage-stage")
+                        || n.ends_with(".eostage-stage.part"))
+            });
         let under_root = part_path.is_absolute()
             && !part_path
                 .components()
@@ -32516,6 +32536,7 @@ fn cleanup_external_item_part_safely(output_root: &Path, task_id: &str, item_id:
                     }
             });
         if name_ok && under_root {
+            insar_download::cleanup_staging_artifacts(&part_path);
             remove_external_part_and_meta(&part_path, Some(&meta_path));
             return;
         }

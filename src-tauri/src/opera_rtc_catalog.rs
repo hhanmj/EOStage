@@ -916,7 +916,7 @@ pub(crate) fn execute_opera_rtc_query_with_hooks(
                 allow_loopback: allow_debug_loopback,
                 timeout_secs: 600,
                 context_tag: &format!("OPERA_RTC_DOWNLOAD ({}/{target_id})", parsed.layer.slug()),
-                host_allowlist_fn: None,
+                host_allowlist_fn: Some(is_trusted_edl_or_science_host),
                 cancel_flag: None,
             },
             &auth,
@@ -1018,7 +1018,7 @@ pub(crate) fn execute_opera_rtc_query_with_hooks(
                             "OPERA_RTC_DOWNLOAD ({}/{target_id})",
                             parsed.layer.slug()
                         ),
-                        host_allowlist_fn: None,
+                        host_allowlist_fn: Some(is_trusted_edl_or_science_host),
                         cancel_flag: None,
                     },
                     &auth,

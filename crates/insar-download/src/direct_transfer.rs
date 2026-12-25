@@ -12,10 +12,11 @@
 //! - Hard `max_bytes` ceiling enforced on both headers and streamed bytes.
 //! - Symlink-safe pre-promotion validation and resumable `.part` transfers.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use insar_core::{DownloadOutcome, ProxyPolicy};
@@ -29,10 +30,12 @@ use crate::file_core::{
     cleanup_segment_temp_files, part_path, DiskStagingMode, PartMetaCheckpoint,
 };
 use crate::http_transfer::{
-    HttpTransfer, TransferAuth, TransferOptions, TransferRequest, TransferUpdate,
+    HostAllowlistFn, HttpTransfer, TransferAuth, TransferOptions, TransferRequest, TransferUpdate,
 };
 use crate::presigned_cache::PresignedUrlCache;
-use crate::redirect_policy::{default_redirect_target_allowed, is_loopback_url};
+use crate::redirect_policy::{
+    is_disallowed_non_public_host, is_loopback_url, is_public_initial_host_allowed,
+};
 use crate::transfer_tuning::{
     global_host_concurrency_tracker, BandwidthLimiter, DomainProfile, HostConcurrencyTracker,
 };
@@ -42,6 +45,7 @@ use crate::ExpectedChecksum;
 #[derive(Clone, Debug)]
 pub struct DirectTransferProgress {
     pub bytes_completed: u64,
+    pub delta_bytes: u64,
     pub total_bytes: Option<u64>,
     pub bytes_per_second: f64,
     pub attempt: u32,
@@ -61,6 +65,9 @@ pub struct DirectTransferResult {
     pub disk_staging_mode: DiskStagingMode,
     pub domain_profile: DomainProfile,
     pub sha256_hex: Option<String>,
+    pub final_url: Option<String>,
+    pub content_disposition: Option<String>,
+    pub content_type: Option<String>,
 }
 
 /// Typed error returned by [`DirectTransferFacade`].
@@ -84,7 +91,7 @@ impl fmt::Display for DirectTransferError {
 impl std::error::Error for DirectTransferError {}
 
 /// Request parameters for a single direct transfer executed by [`DirectTransferFacade`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DirectTransferRequest {
     pub task_id: String,
     pub item_id: String,
@@ -101,6 +108,21 @@ pub struct DirectTransferRequest {
     pub allow_loopback: bool,
     pub probe_unknown_size_for_segmented: bool,
     pub options: Option<TransferOptions>,
+    pub host_allowlist: Option<HostAllowlistFn>,
+}
+
+impl fmt::Debug for DirectTransferRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectTransferRequest")
+            .field("task_id", &self.task_id)
+            .field("item_id", &self.item_id)
+            .field("destination", &self.destination)
+            .field("expected_size", &self.expected_size)
+            .field("max_bytes", &self.max_bytes)
+            .field("domain_profile", &self.domain_profile)
+            .field("allow_loopback", &self.allow_loopback)
+            .finish()
+    }
 }
 
 impl DirectTransferRequest {
@@ -126,6 +148,7 @@ impl DirectTransferRequest {
             allow_loopback: false,
             probe_unknown_size_for_segmented: true,
             options: None,
+            host_allowlist: None,
         }
     }
 
@@ -183,7 +206,26 @@ impl DirectTransferRequest {
         self.options = options;
         self
     }
+
+    /// Sets an explicit URL allowlist enforced on Hop 0, every redirect hop,
+    /// and any 403 re-sign retry URL.
+    pub fn with_host_allowlist(mut self, allowlist: Option<HostAllowlistFn>) -> Self {
+        self.host_allowlist = allowlist;
+        self
+    }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EnginePoolKey {
+    proxy_token: u64,
+    timeout_secs: u64,
+    max_attempts: u32,
+    domain_profile: DomainProfile,
+    per_file_segments: u8,
+    segment_threshold_bytes: Option<u64>,
+}
+
+const MAX_POOLED_ENGINES: usize = 16;
 
 static GLOBAL_PRESIGNED_CACHE: OnceLock<Arc<PresignedUrlCache>> = OnceLock::new();
 static GLOBAL_DIRECT_TRANSFER_FACADE: OnceLock<DirectTransferFacade> = OnceLock::new();
@@ -200,6 +242,7 @@ pub struct DirectTransferFacade {
     bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
     default_options: TransferOptions,
     default_proxy_policy: ProxyPolicy,
+    client_pool: Arc<Mutex<HashMap<EnginePoolKey, Arc<HttpTransfer>>>>,
 }
 
 impl Default for DirectTransferFacade {
@@ -223,6 +266,7 @@ impl DirectTransferFacade {
                 accepted_poll_timeout: Duration::from_secs(600),
             },
             default_proxy_policy: ProxyPolicy::Direct,
+            client_pool: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -349,7 +393,8 @@ impl DirectTransferFacade {
             return Err(paused_error(0));
         }
 
-        let parsed_url = validate_initial_url(&req.url, req.allow_loopback)?;
+        let parsed_url =
+            validate_initial_url(&req.url, req.allow_loopback, req.host_allowlist.as_deref())?;
         let domain_profile = req
             .domain_profile
             .unwrap_or_else(|| DomainProfile::classify_url(&parsed_url));
@@ -442,26 +487,26 @@ impl DirectTransferFacade {
             .max(1);
         let effective_proxy = req.proxy_policy.unwrap_or(self.default_proxy_policy);
         let options = req.options.unwrap_or(self.default_options);
-        let mut engine = HttpTransfer::new_with_proxy_policy(options, effective_proxy)
-            .map_err(|e| DirectTransferError {
-                code: "CLIENT_BUILD_FAILED".to_owned(),
-                reason_zh: e.to_string(),
-                retryable: false,
-                cancelled: false,
-                paused: false,
-                http_status: None,
-                bytes_written: 0,
-            })?
-            .with_domain_profile_override(Some(domain_profile))
-            .with_per_file_segments(effective_segments)
-            .with_host_concurrency_tracker(Arc::clone(&self.host_concurrency))
-            .with_presigned_cache(Arc::clone(&self.presigned_cache));
-        if let Some(threshold) = req.segment_threshold_bytes {
-            engine = engine.with_segment_threshold_bytes(threshold);
-        }
-        if let Some(ref limiter) = self.bandwidth_limiter {
-            engine = engine.with_bandwidth_limiter(Arc::clone(limiter));
-        }
+        let pool_key = EnginePoolKey {
+            proxy_token: insar_provider::network_proxy::ProxyFingerprint::for_policy(
+                effective_proxy,
+            )
+            .token(),
+            timeout_secs: options.timeout.as_secs(),
+            max_attempts: options.max_attempts,
+            domain_profile,
+            per_file_segments: effective_segments,
+            segment_threshold_bytes: req.segment_threshold_bytes,
+        };
+        let engine = self.get_or_build_engine(
+            pool_key,
+            options,
+            effective_proxy,
+            domain_profile,
+            effective_segments,
+            req.segment_threshold_bytes,
+        )?;
+        let seg_before = engine.segmented_transfers_count();
 
         let mut current_url = parsed_url;
         let mut resign_slot = resign_url;
@@ -488,7 +533,8 @@ impl DirectTransferFacade {
             .with_probe_unknown_size_for_segmented(
                 req.probe_unknown_size_for_segmented
                     && domain_profile != DomainProfile::IsroBhoonidhi,
-            );
+            )
+            .with_host_allowlist(req.host_allowlist.clone());
 
             // Prevent cross-host redirect reuse of an explicitly stale URL on retry.
             transfer_req.destination = transfer_dest.clone();
@@ -496,10 +542,11 @@ impl DirectTransferFacade {
             let mut last_report = Instant::now();
             let mut window_started = Instant::now();
             let mut window_bytes = 0u64;
+            let mut pending_delta = 0u64;
             let mut prev_bytes = 0u64;
             let mut ema_bps = 0.0_f64;
             let mut reported_once = false;
-            let engine_ref = &engine;
+            let engine_ref = engine.as_ref();
             let res = engine_ref.download_authenticated(
                 &transfer_req,
                 auth,
@@ -511,10 +558,12 @@ impl DirectTransferFacade {
                         bytes_completed,
                     } => {
                         prev_bytes = bytes_completed;
+                        pending_delta = 0;
                         window_bytes = 0;
                         window_started = Instant::now();
                         progress(DirectTransferProgress {
                             bytes_completed,
+                            delta_bytes: 0,
                             total_bytes: req.expected_size,
                             bytes_per_second: 0.0,
                             attempt,
@@ -527,6 +576,7 @@ impl DirectTransferFacade {
                         let delta = p.bytes_completed.saturating_sub(prev_bytes);
                         prev_bytes = p.bytes_completed;
                         window_bytes = window_bytes.saturating_add(delta);
+                        pending_delta = pending_delta.saturating_add(delta);
                         if !reported_once || last_report.elapsed() >= Duration::from_millis(200) {
                             let win_secs = window_started.elapsed().as_secs_f64().max(0.05);
                             let inst_bps = window_bytes as f64 / win_secs;
@@ -537,6 +587,7 @@ impl DirectTransferFacade {
                             };
                             progress(DirectTransferProgress {
                                 bytes_completed: p.bytes_completed,
+                                delta_bytes: pending_delta,
                                 total_bytes: p.total_bytes.or(req.expected_size),
                                 bytes_per_second: ema_bps,
                                 attempt: p.attempt,
@@ -544,6 +595,7 @@ impl DirectTransferFacade {
                                 domain_profile,
                                 stalled: false,
                             });
+                            pending_delta = 0;
                             reported_once = true;
                             last_report = Instant::now();
                             if window_started.elapsed() >= Duration::from_millis(500) {
@@ -561,6 +613,7 @@ impl DirectTransferFacade {
                         window_started = Instant::now();
                         progress(DirectTransferProgress {
                             bytes_completed,
+                            delta_bytes: pending_delta,
                             total_bytes: req.expected_size,
                             bytes_per_second: 0.0,
                             attempt,
@@ -568,22 +621,39 @@ impl DirectTransferFacade {
                             domain_profile,
                             stalled: true,
                         });
+                        pending_delta = 0;
                     }
                     TransferUpdate::BodyStopped { .. } | TransferUpdate::StallReconnect { .. } => {}
                 },
             );
+            if pending_delta > 0 && matches!(res.outcome, DownloadOutcome::Completed) {
+                progress(DirectTransferProgress {
+                    bytes_completed: prev_bytes,
+                    delta_bytes: pending_delta,
+                    total_bytes: req.expected_size.or(Some(prev_bytes)),
+                    bytes_per_second: ema_bps,
+                    attempt: res.attempt_count.max(1),
+                    disk_staging_mode: engine_ref.last_disk_staging_mode(),
+                    domain_profile,
+                    stalled: false,
+                });
+            }
 
             if matches!(res.outcome, DownloadOutcome::Failed) {
-                let is_auth_rej = res
+                let status = res
                     .failure
                     .as_ref()
-                    .is_some_and(|f| f.code == "DL004" || f.reason_zh.contains("status=403"));
+                    .and_then(|f| extract_http_status(&f.code, &f.reason_zh));
+                let is_auth_rej =
+                    status == Some(403) || res.failure.as_ref().is_some_and(|f| f.code == "DL004");
                 if is_auth_rej {
                     if let Some(resign_fn) = resign_slot.take() {
                         if let Ok(new_url_str) = resign_fn() {
-                            if let Ok(new_url) =
-                                validate_initial_url(&new_url_str, req.allow_loopback)
-                            {
+                            if let Ok(new_url) = validate_initial_url(
+                                &new_url_str,
+                                req.allow_loopback,
+                                req.host_allowlist.as_deref(),
+                            ) {
                                 current_url = new_url;
                                 continue;
                             }
@@ -595,7 +665,8 @@ impl DirectTransferFacade {
         };
 
         let disk_staging_mode = engine.last_disk_staging_mode();
-        let segmented = engine.segmented_transfers_count() > 0;
+        let segmented = engine.segmented_transfers_count() > seg_before;
+        let resp_meta = engine.take_response_metadata(&transfer_dest);
         match result.outcome {
             DownloadOutcome::Completed | DownloadOutcome::Skipped => {
                 if let Some(max_bytes) = req.max_bytes {
@@ -643,6 +714,11 @@ impl DirectTransferFacade {
                     disk_staging_mode,
                     domain_profile,
                     sha256_hex,
+                    final_url: resp_meta.as_ref().map(|m| m.final_url.clone()),
+                    content_disposition: resp_meta
+                        .as_ref()
+                        .and_then(|m| m.content_disposition.clone()),
+                    content_type: resp_meta.and_then(|m| m.content_type),
                 })
             }
             DownloadOutcome::Cancelled | DownloadOutcome::Interrupted => {
@@ -674,6 +750,55 @@ impl DirectTransferFacade {
             }
         }
     }
+    fn get_or_build_engine(
+        &self,
+        key: EnginePoolKey,
+        options: TransferOptions,
+        effective_proxy: ProxyPolicy,
+        domain_profile: DomainProfile,
+        effective_segments: u8,
+        threshold_bytes: Option<u64>,
+    ) -> Result<Arc<HttpTransfer>, DirectTransferError> {
+        {
+            let guard = self
+                .client_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let mut engine = HttpTransfer::new_with_proxy_policy(options, effective_proxy)
+            .map_err(|e| DirectTransferError {
+                code: "CLIENT_BUILD_FAILED".to_owned(),
+                reason_zh: e.to_string(),
+                retryable: false,
+                cancelled: false,
+                paused: false,
+                http_status: None,
+                bytes_written: 0,
+            })?
+            .with_domain_profile_override(Some(domain_profile))
+            .with_per_file_segments(effective_segments)
+            .with_host_concurrency_tracker(Arc::clone(&self.host_concurrency))
+            .with_presigned_cache(Arc::clone(&self.presigned_cache));
+        if let Some(threshold) = threshold_bytes {
+            engine = engine.with_segment_threshold_bytes(threshold);
+        }
+        if let Some(ref limiter) = self.bandwidth_limiter {
+            engine = engine.with_bandwidth_limiter(Arc::clone(limiter));
+        }
+        let arc = Arc::new(engine);
+        let mut guard = self
+            .client_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_POOLED_ENGINES {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&arc));
+        Ok(arc)
+    }
 }
 
 fn cancelled_error(bytes_written: u64) -> DirectTransferError {
@@ -700,7 +825,11 @@ fn paused_error(bytes_written: u64) -> DirectTransferError {
     }
 }
 
-fn validate_initial_url(raw: &str, allow_loopback: bool) -> Result<Url, DirectTransferError> {
+fn validate_initial_url(
+    raw: &str,
+    allow_loopback: bool,
+    host_allowlist: Option<&(dyn Fn(&Url) -> bool + Send + Sync)>,
+) -> Result<Url, DirectTransferError> {
     let url = Url::parse(raw.trim()).map_err(|e| DirectTransferError {
         code: "INVALID_URL".to_owned(),
         reason_zh: format!("下载地址无效 ({e})"),
@@ -746,10 +875,28 @@ fn validate_initial_url(raw: &str, allow_loopback: bool) -> Result<Url, DirectTr
         }
         return Ok(url);
     }
-    if url.scheme() != "https" || !default_redirect_target_allowed(&url, &url) {
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || is_disallowed_non_public_host(&url)
+    {
         return Err(DirectTransferError {
             code: "SSRF_REJECTED_URL".to_owned(),
             reason_zh: "下载地址未通过安全域名与 HTTPS 校验".to_owned(),
+            retryable: false,
+            cancelled: false,
+            paused: false,
+            http_status: None,
+            bytes_written: 0,
+        });
+    }
+    let allowed = match host_allowlist {
+        Some(custom) => custom(&url),
+        None => is_public_initial_host_allowed(&url),
+    };
+    if !allowed {
+        return Err(DirectTransferError {
+            code: "SSRF_REJECTED_URL".to_owned(),
+            reason_zh: "下载地址域名不在允许的安全白名单内".to_owned(),
             retryable: false,
             cancelled: false,
             paused: false,
@@ -802,6 +949,11 @@ fn verify_parent_dir_nofollow(parent: &Path) -> Result<(), DirectTransferError> 
     Ok(())
 }
 
+/// Computes the deterministic staging path used by [`DirectTransferFacade::transfer_validated`].
+pub fn deterministic_staging_path_for(dest: &Path, task_id: &str, item_id: &str) -> PathBuf {
+    deterministic_staging_path(dest, task_id, item_id)
+}
+
 fn deterministic_staging_path(dest: &Path, task_id: &str, item_id: &str) -> PathBuf {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let stem = dest
@@ -819,11 +971,23 @@ fn deterministic_staging_path(dest: &Path, task_id: &str, item_id: &str) -> Path
     parent.join(format!(".{stem}.{tag}.eostage-stage"))
 }
 
+/// Removes a staging/destination target together with its `.part`, `.part.meta.json`,
+/// and any non-sparse `.part.seg-*` fragment files.
+pub fn cleanup_staging_artifacts(staging: &Path) {
+    cleanup_staging_and_part(staging);
+}
+
+/// Removes only partial/checkpoint artifacts (`.part`, `.part.meta.json`, `.part.seg-*`)
+/// for `destination`, without deleting an already-promoted destination file.
+pub fn cleanup_part_artifacts(destination: &Path) {
+    let _ = fs::remove_file(part_path(destination));
+    cleanup_segment_temp_files(destination);
+    PartMetaCheckpoint::clear(destination);
+}
+
 fn cleanup_staging_and_part(staging: &Path) {
     let _ = fs::remove_file(staging);
-    let _ = fs::remove_file(part_path(staging));
-    cleanup_segment_temp_files(staging);
-    PartMetaCheckpoint::clear(staging);
+    cleanup_part_artifacts(staging);
 }
 
 fn atomic_promote_verified(staging: &Path, dest: &Path) -> Result<(), DirectTransferError> {
@@ -860,16 +1024,15 @@ fn atomic_promote_verified(staging: &Path, dest: &Path) -> Result<(), DirectTran
 }
 
 fn extract_http_status(code: &str, reason: &str) -> Option<u16> {
-    if code == "DL004" {
-        return Some(401);
-    }
     if let Some(pos) = reason.find("status=") {
         let digits: String = reason[pos + 7..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
         if let Ok(status) = digits.parse::<u16>() {
-            return Some(status);
+            if (100..=599).contains(&status) {
+                return Some(status);
+            }
         }
     }
     if let Some(pos) = reason.find("HTTP ") {
@@ -882,6 +1045,9 @@ fn extract_http_status(code: &str, reason: &str) -> Option<u16> {
                 return Some(status);
             }
         }
+    }
+    if code == "DL004" {
+        return Some(401);
     }
     None
 }

@@ -2008,11 +2008,20 @@ pub struct ApplicationServiceConfig {
     capability_observations: CapabilityRuntimeObservations,
     suppress_embedded_nisar_admission: bool,
     verification_only: bool,
+    test_allow_loopback: bool,
 }
 
 impl ApplicationServiceConfig {
     pub fn is_verification_only(&self) -> bool {
         self.verification_only
+    }
+
+    /// Explicit test-fixture seam permitting loopback URLs on Sentinel-2 band
+    /// delivery integration tests. Production callers must never enable this.
+    #[doc(hidden)]
+    pub fn with_test_allow_loopback_for_fixture(mut self) -> Self {
+        self.test_allow_loopback = true;
+        self
     }
 }
 
@@ -2032,6 +2041,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2047,6 +2057,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2063,6 +2074,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2078,6 +2090,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2093,6 +2106,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2108,6 +2122,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2126,6 +2141,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: true,
             verification_only: false,
+            test_allow_loopback: false,
         }
     }
 
@@ -2147,6 +2163,7 @@ impl ApplicationServiceConfig {
             auth_revoke_acceptance_profile: None,
             suppress_embedded_nisar_admission: false,
             verification_only: true,
+            test_allow_loopback: false,
         }
     }
 
@@ -3288,6 +3305,7 @@ struct Sentinel2L1cBandWorker {
     base: Arc<dyn DownloadWorker>,
     cdse_session: Option<Arc<insar_download::CdseOAuthSession>>,
     network_policy: RwLock<ProviderNetworkPolicy>,
+    allow_loopback_fixture: bool,
 }
 
 fn native_dem_download_failure(error: Option<&str>) -> DownloadFailure {
@@ -4005,7 +4023,6 @@ impl Sentinel2L1cBandWorker {
             .unwrap_or_else(|e| e.into_inner())
             .route();
 
-        let part_path = destination.with_file_name(format!("{file_name}.part"));
         let _ =
             self.transfer_activity
                 .body_started(&task_id, &item_id, 1, std::time::Instant::now());
@@ -4013,10 +4030,11 @@ impl Sentinel2L1cBandWorker {
         let dl_res = sentinel2_band_delivery::download_http_asset_to_path_with_cdse_retry(
             proxy_policy,
             source_url,
-            &part_path,
+            &destination,
             expected_size_bytes,
             self.cdse_session.as_ref(),
             requires_cdse_auth,
+            self.allow_loopback_fixture,
             &|| control.is_cancelled(),
             &|| control.is_paused(),
             &mut |delta| {
@@ -4049,8 +4067,7 @@ impl Sentinel2L1cBandWorker {
                 .body_stopped(&task_id, &item_id, 1, std::time::Instant::now());
 
         if control.is_cancelled() {
-            let _ = std::fs::remove_file(&part_path);
-            let _ = std::fs::remove_file(insar_download::part_path(&part_path));
+            insar_download::cleanup_part_artifacts(&destination);
             return DownloadItemResult {
                 task_id,
                 item_id,
@@ -4077,23 +4094,6 @@ impl Sentinel2L1cBandWorker {
 
         match dl_res {
             Ok(bytes) => {
-                if let Err(err) = std::fs::rename(&part_path, &destination) {
-                    let _ = std::fs::remove_file(&part_path);
-                    return DownloadItemResult {
-                        task_id,
-                        item_id,
-                        outcome: DownloadOutcome::Failed,
-                        destination,
-                        bytes_written: 0,
-                        attempt_count: 1,
-                        failure: Some(DownloadFailure {
-                            code: "S2_L1C_FINALIZE_FAILED".to_owned(),
-                            reason_zh: format!("无法保存波段文件到目标目录: {err}"),
-                            retryable: false,
-                        }),
-                        finished_at: now(),
-                    };
-                }
                 progress(DownloadItemProgress {
                     task_id: task_id.clone(),
                     item_id: item_id.clone(),
@@ -4116,7 +4116,7 @@ impl Sentinel2L1cBandWorker {
                 }
             }
             Err((code, reason_zh, retryable)) => {
-                let _ = std::fs::remove_file(&part_path);
+                insar_download::cleanup_part_artifacts(&destination);
                 DownloadItemResult {
                     task_id,
                     item_id,
@@ -14216,6 +14216,7 @@ impl ApplicationService {
                     .unwrap_or(channel_policies.cdse),
             ),
             transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
+            allow_loopback_fixture: self.config.test_allow_loopback,
         });
         let worker: Arc<dyn DownloadWorker> =
             Arc::new(gacos_import_worker::NativeGacosImportWorker {

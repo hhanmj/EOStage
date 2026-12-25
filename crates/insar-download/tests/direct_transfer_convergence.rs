@@ -857,3 +857,110 @@ fn validator_failure_preserves_existing_dest_and_403_resign_succeeds() {
         assert_eq!(sym_err.code, "SYMLINK_REJECTED");
     }
 }
+
+#[test]
+fn unallowlisted_external_fqdn_rejected_and_http_401_vs_403_preserved() {
+    let tmp = TempDir::new("ssrf_and_status");
+    let facade = DirectTransferFacade::new()
+        .with_host_concurrency_tracker(Arc::new(HostConcurrencyTracker::default()))
+        .with_presigned_cache(Arc::new(PresignedUrlCache::new()));
+
+    // Non-loopback unallowlisted external FQDN MUST be rejected at Hop 0 (no tautology).
+    let evil_err = facade
+        .transfer_to_dest(
+            &DirectTransferRequest::new(
+                "evil-hop0",
+                "e1",
+                "https://evil.example/payload.tif",
+                tmp.path().join("evil.tif"),
+            )
+            .with_allow_loopback(false),
+            &TransferAuth::None,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        )
+        .expect_err("unallowlisted external FQDN must be rejected");
+    assert_eq!(evil_err.code, "SSRF_REJECTED_URL");
+    assert!(!tmp.path().join("evil.tif").exists());
+
+    // 403 resign returning an unallowlisted external FQDN MUST also be rejected.
+    let listener_403 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_403 = listener_403.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener_403.incoming().take(2) {
+            let Ok(mut stream) = stream else { break };
+            let _ = parse_http_headers(&stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let err_403 = facade
+        .transfer_validated_with_resign(
+            &DirectTransferRequest::new(
+                "status-403",
+                "s403",
+                format!("http://{addr_403}/forbidden.tif"),
+                tmp.path().join("f403.tif"),
+            )
+            .with_options(Some(TransferOptions {
+                max_attempts: 1,
+                backoff: Duration::from_millis(10),
+                timeout: Duration::from_secs(10),
+                chunk_size: 64 * 1024,
+                max_accepted_polls: 5,
+                accepted_poll_timeout: Duration::from_secs(10),
+            }))
+            .with_allow_loopback(true),
+            &TransferAuth::None,
+            || Ok("https://evil.example/resigned.tif".to_owned()),
+            &|| false,
+            &|| false,
+            &mut |_| {},
+            |_| Ok(()),
+        )
+        .expect_err("403 with evil resign must fail with HTTP 403");
+    assert_eq!(
+        err_403.http_status,
+        Some(403),
+        "403 must NOT be conflated to 401: {err_403:?}"
+    );
+
+    // 401 must remain distinctly Some(401).
+    let listener_401 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_401 = listener_401.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener_401.incoming().take(2) {
+            let Ok(mut stream) = stream else { break };
+            let _ = parse_http_headers(&stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let err_401 = facade
+        .transfer_to_dest(
+            &DirectTransferRequest::new(
+                "status-401",
+                "s401",
+                format!("http://{addr_401}/unauth.tif"),
+                tmp.path().join("f401.tif"),
+            )
+            .with_options(Some(TransferOptions {
+                max_attempts: 1,
+                backoff: Duration::from_millis(10),
+                timeout: Duration::from_secs(10),
+                chunk_size: 64 * 1024,
+                max_accepted_polls: 5,
+                accepted_poll_timeout: Duration::from_secs(10),
+            }))
+            .with_allow_loopback(true),
+            &TransferAuth::None,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        )
+        .expect_err("401 must fail with HTTP 401");
+    assert_eq!(err_401.http_status, Some(401));
+}

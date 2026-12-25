@@ -203,18 +203,94 @@ pub(crate) fn is_bhoonidhi_host(url: &Url) -> bool {
     is_standard_https(url) && candidate_domain_in(url, BHOONIDHI_ALLOWLIST_DOMAINS)
 }
 
+pub(crate) fn is_ip_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => {
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+                || v6.to_ipv4_mapped().is_some_and(is_disallowed_ipv4))
+        }
+    }
+}
+
+/// Resolves `url` (bounded by `timeout`) and rejects any loopback, private,
+/// link-local, or reserved IP address to defend against DNS rebinding on direct
+/// (non-proxied) connections.
+pub(crate) fn resolve_and_validate_public_host(
+    url: &Url,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    if is_loopback_url(url) {
+        return Err("loopback host blocked".to_owned());
+    }
+    if let Some(ip) = parse_url_ip(url) {
+        return if is_ip_public(ip) {
+            Ok(())
+        } else {
+            Err("non-public literal IP blocked".to_owned())
+        };
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "missing host".to_owned())?
+        .to_owned();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "missing port".to_owned())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::net::ToSocketAddrs;
+        let _ = tx.send((host.as_str(), port).to_socket_addrs());
+    });
+    let addrs = rx
+        .recv_timeout(timeout)
+        .map_err(|_| "dns lookup timed out".to_owned())?
+        .map_err(|e| format!("dns lookup failed: {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if !is_ip_public(addr.ip()) {
+            return Err("hostname resolved to non-public IP".to_owned());
+        }
+    }
+    if !saw_any {
+        return Err("dns returned no addresses".to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn is_public_initial_host_allowed(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !is_disallowed_non_public_host(url)
+        && candidate_domain_in(url, PUBLIC_REDIRECT_ALLOWLIST_DOMAINS)
+}
+
+pub(crate) fn is_earthdata_auth_host_str(host: &str) -> bool {
+    const EARTHDATA_AUTH_DOMAINS: &[&str] = &[
+        "earthdata.nasa.gov",
+        "earthdatacloud.nasa.gov",
+        "eosdis.nasa.gov",
+        "nasa.gov",
+        "asf.alaska.edu",
+        "nsidc.org",
+        "ornl.gov",
+    ];
+    EARTHDATA_AUTH_DOMAINS
+        .iter()
+        .any(|allowed| dns_domain_matches(host, allowed))
+}
+
 pub(crate) fn is_earthdata_auth_host(url: &Url) -> bool {
     is_standard_https(url)
-        && candidate_domain_in(
-            url,
-            &[
-                "earthdata.nasa.gov",
-                "earthdatacloud.nasa.gov",
-                "eosdis.nasa.gov",
-                "nasa.gov",
-                "asf.alaska.edu",
-            ],
-        )
+        && parse_url_ip(url).is_none()
+        && url.host_str().is_some_and(is_earthdata_auth_host_str)
 }
 
 pub(crate) fn nisar_range_redirect_allowed(

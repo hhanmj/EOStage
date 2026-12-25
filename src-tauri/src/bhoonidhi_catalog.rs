@@ -651,7 +651,7 @@ fn validate_staged_bhoonidhi_archive(
     open_file.seek(SeekFrom::Start(0)).map_err(|e| {
         format!("BHOONIDHI_INVALID_ARCHIVE_STRUCTURE ({item_id}): seek failed ({e})")
     })?;
-    let mut head = [0u8; 256];
+    let mut head = [0u8; 512];
     let n = open_file.read(&mut head).unwrap_or(0);
     let head_slice = &head[..n];
     open_file.seek(SeekFrom::Start(0)).map_err(|e| {
@@ -707,7 +707,7 @@ fn validate_staged_bhoonidhi_archive(
         return Ok("h5");
     }
 
-    if cd_hint == Some("tar") {
+    if cd_hint == Some("tar") || (head_slice.len() >= 263 && &head_slice[257..262] == b"ustar") {
         validate_tar_stream(open_file).map_err(|err| {
             format!("BHOONIDHI_INVALID_ARCHIVE_STRUCTURE ({item_id}): TAR 校验失败 ({err})")
         })?;
@@ -1247,6 +1247,12 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                         written_opt = Some(done.bytes_written);
                         break;
                     }
+                    Err(err) if err.cancelled || err.paused => {
+                        return Err(crate::direct_download_bridge::format_direct_error(
+                            &context_tag,
+                            err,
+                        ));
+                    }
                     Err(err) if err.http_status == Some(401) => {
                         if attempt == 0 {
                             let (nt, ng) = session.refresh_after_rejection(tok_gen)?;
@@ -1306,10 +1312,11 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                 .ok_or_else(|| format!("BHOONIDHI_RATE_LIMITED: 下载失败 ({item_id})"))?;
             let dest_path = out_dir.join(format!("{canonical_stem}.{verified_ext}"));
             preflight_safe_output_file(&dest_path, &context_tag)?;
-            fs::rename(&staging_dest, &dest_path).map_err(|e| {
-                let _ = fs::remove_file(&staging_dest);
-                format!("{context_tag}: 原子替换目标文件失败 ({e})")
-            })?;
+            crate::direct_download_bridge::atomic_replace_cross_platform(
+                &staging_dest,
+                &dest_path,
+                &context_tag,
+            )?;
 
             downloaded_bytes = written;
             downloaded_file = Some(dest_path.to_string_lossy().to_string());
@@ -2758,5 +2765,36 @@ mod tests {
         .expect("feature maps without panicking");
         assert!(mapped["geometry"].is_null());
         assert!(mapped["bbox"].is_null());
+    }
+
+    #[test]
+    fn validate_staged_bhoonidhi_archive_detects_uncompressed_posix_tar_without_cd_hint() {
+        let mut tar_buf = vec![0u8; 2048];
+        let name = b"sample.txt";
+        tar_buf[..name.len()].copy_from_slice(name);
+        tar_buf[100..108].copy_from_slice(b"0000644\0");
+        tar_buf[108..116].copy_from_slice(b"0000000\0");
+        tar_buf[116..124].copy_from_slice(b"0000000\0");
+        tar_buf[124..136].copy_from_slice(b"00000000004\0");
+        tar_buf[136..148].copy_from_slice(b"14000000000\0");
+        tar_buf[148..156].copy_from_slice(b"        ");
+        tar_buf[156] = b'0';
+        tar_buf[257..263].copy_from_slice(b"ustar\0");
+        tar_buf[263..265].copy_from_slice(b"00");
+        let chksum: u32 = tar_buf[..512].iter().map(|b| u32::from(*b)).sum();
+        let chksum_str = format!("{chksum:06o}\0 ");
+        tar_buf[148..156].copy_from_slice(chksum_str.as_bytes());
+        tar_buf[512..516].copy_from_slice(b"data");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage_bhoonidhi_tar_test_{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&tmp, &tar_buf).unwrap();
+        let mut f = fs::OpenOptions::new().read(true).open(&tmp).unwrap();
+        let ext = validate_staged_bhoonidhi_archive(&mut f, None, "TAR_ITEM")
+            .expect("valid POSIX tar must pass without cd_hint");
+        assert_eq!(ext, "tar");
+        let _ = fs::remove_file(&tmp);
     }
 }

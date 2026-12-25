@@ -45,8 +45,8 @@ use crate::file_core::{
 };
 use crate::hdf5_range_transfer::parse_canonical_http_date;
 use crate::presigned_cache::{
-    should_strip_credentials_on_redirect, PresignedCacheKey, PresignedUrlCache,
-    ResignResolveResult, ResignWaveOutcome,
+    is_third_party_object_storage_host, should_strip_credentials_on_redirect, PresignedCacheKey,
+    PresignedUrlCache, ResignResolveResult, ResignWaveOutcome,
 };
 use crate::segment_planner::{
     accept_ranges_supports_bytes, parse_content_range, parse_entity_tag,
@@ -72,6 +72,8 @@ use crate::{
     ResolvedAsset, ResolvedMethod, ResolvedPartContext,
 };
 
+pub type HostAllowlistFn = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TransferRequest {
     pub task_id: String,
@@ -92,6 +94,8 @@ pub struct TransferRequest {
     /// to discover the authoritative remote size and unlock segmented Range
     /// delivery when the server supports `206 Partial Content`.
     pub probe_unknown_size_for_segmented: bool,
+    /// Optional per-request URL allowlist enforced on every redirect hop.
+    pub host_allowlist: Option<HostAllowlistFn>,
 }
 
 #[derive(Clone, Debug)]
@@ -332,6 +336,7 @@ impl TransferRequest {
             strict_part_context: false,
             max_bytes: None,
             probe_unknown_size_for_segmented: false,
+            host_allowlist: None,
         })
     }
 
@@ -358,6 +363,12 @@ impl TransferRequest {
     /// so direct transfers can use multi-segment Range downloads when supported.
     pub fn with_probe_unknown_size_for_segmented(mut self, probe: bool) -> Self {
         self.probe_unknown_size_for_segmented = probe;
+        self
+    }
+
+    /// Enforces a custom URL allowlist across the initial request and every redirect hop.
+    pub fn with_host_allowlist(mut self, allowlist: Option<HostAllowlistFn>) -> Self {
+        self.host_allowlist = allowlist;
         self
     }
 
@@ -1239,6 +1250,8 @@ pub struct HttpTransfer {
     /// Downloader D3: the SHA-256 each streaming landing computed, keyed by
     /// destination, until the worker takes it for the landing ledger.
     landed_sha256: std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
+    /// Final response URL and format headers captured for post-redirect filename/type discovery.
+    response_metadata: std::sync::Mutex<std::collections::HashMap<PathBuf, ResponseHeaderSnapshot>>,
     engine_config: TransferEngineRuntimeConfig,
     staging_free_space_probe: Arc<dyn FreeSpaceProbe>,
     bandwidth_limiter_override: Option<Arc<BandwidthLimiter>>,
@@ -2048,6 +2061,7 @@ impl HttpTransfer {
             #[cfg(test)]
             checkpoint_interval_bytes: None,
             landed_sha256: std::sync::Mutex::new(std::collections::HashMap::new()),
+            response_metadata: std::sync::Mutex::new(std::collections::HashMap::new()),
             engine_config,
             staging_free_space_probe: default_free_space_probe(),
             bandwidth_limiter_override: None,
@@ -2720,6 +2734,35 @@ impl HttpTransfer {
     /// `destination` computed while writing it, if any.
     pub(crate) fn take_landed_sha256(&self, destination: &Path) -> Option<String> {
         self.landed_sha256.lock().ok()?.remove(destination)
+    }
+
+    fn record_response_metadata(&self, destination: &Path, response: &Response) {
+        let snapshot = ResponseHeaderSnapshot {
+            final_url: response.url().as_str().to_owned(),
+            content_disposition: response
+                .headers()
+                .get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            content_type: response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+        };
+        if let Ok(mut map) = self.response_metadata.lock() {
+            if map.len() >= 1024 {
+                map.clear();
+            }
+            map.insert(destination.to_path_buf(), snapshot);
+        }
+    }
+
+    pub(crate) fn take_response_metadata(
+        &self,
+        destination: &Path,
+    ) -> Option<ResponseHeaderSnapshot> {
+        self.response_metadata.lock().ok()?.remove(destination)
     }
 
     fn lock_earthdata_session(&self) -> std::sync::MutexGuard<'_, EarthdataSessionCache> {
@@ -3847,6 +3890,19 @@ impl HttpTransfer {
                 if let Some(if_range) = if_range {
                     builder = builder.header(IF_RANGE, if_range);
                 }
+            }
+            if matches!(self.proxy_policy(), ProxyPolicy::Direct)
+                && !crate::redirect_policy::is_loopback_url(initial_url)
+                && crate::redirect_policy::resolve_and_validate_public_host(
+                    &current_url,
+                    Duration::from_secs(5),
+                )
+                .is_err()
+            {
+                return Err(AttemptError::redirect_rejected(
+                    initial_url,
+                    Some(&current_url),
+                ));
             }
             let response = builder.send().map_err(|error| {
                 self.record_host_transport_error(
@@ -5467,6 +5523,36 @@ impl HttpTransfer {
             // atomic promotion and `.sha256` sidecar publication.
             let probe_unknown =
                 request.expected_size.is_none() && request.probe_unknown_size_for_segmented;
+            let initial_profile = self.effective_domain_profile(&initial_url);
+            let hop_redirect_allowed = |init: &Url, cand: &Url| -> bool {
+                if !crate::redirect_policy::default_redirect_target_allowed(init, cand) {
+                    return false;
+                }
+                if let Some(ref custom) = request.host_allowlist {
+                    return custom(cand);
+                }
+                true
+            };
+            let should_send_auth = |current_url: &Url| -> bool {
+                if matches!(auth, TransferAuth::None) {
+                    return false;
+                }
+                if crate::redirect_policy::is_loopback_url(&initial_url) {
+                    return same_origin(&initial_url, current_url);
+                }
+                if is_third_party_object_storage_host(current_url) {
+                    return false;
+                }
+                if !can_send_auth_on_url(current_url, initial_profile) {
+                    return false;
+                }
+                *current_url == initial_url
+                    || !should_strip_credentials_on_redirect(
+                        &initial_url,
+                        current_url,
+                        auth_allowed_redirect,
+                    )
+            };
             if !is_stall_retry
                 && self.should_attempt_segmented_with_authority(
                     &request.destination,
@@ -5496,13 +5582,12 @@ impl HttpTransfer {
                     paused,
                     progress,
                     &|builder, current_url| {
-                        let strip = *current_url != initial_url
-                            && should_strip_credentials_on_redirect(
-                                &initial_url,
-                                current_url,
-                                auth_allowed_redirect,
-                            );
-                        if !strip {
+                        if matches!(auth, TransferAuth::None)
+                            && same_origin(&initial_url, current_url)
+                        {
+                            return Ok(builder);
+                        }
+                        if should_send_auth(current_url) {
                             Ok(match auth {
                                 TransferAuth::None => builder,
                                 TransferAuth::Bearer(token) => builder.bearer_auth(token.expose()),
@@ -5514,12 +5599,15 @@ impl HttpTransfer {
                             Ok(self.uncredentialed_client()?.get(current_url.clone()))
                         }
                     },
-                    &crate::redirect_policy::default_redirect_target_allowed,
+                    &hop_redirect_allowed,
                     &auth_allowed_redirect,
                 )? {
                     SegmentedAttemptOutcome::Completed(result) => return Ok(result),
-                    SegmentedAttemptOutcome::AuthRejected(_) => {
-                        return Err(AttemptError::credential());
+                    SegmentedAttemptOutcome::AuthRejected(resp) => {
+                        return Err(AttemptError::credential_for_status(
+                            resp.status(),
+                            initial_profile,
+                        ));
                     }
                     SegmentedAttemptOutcome::FallbackWithFullResponse(resp, permit) => {
                         resume_from = 0;
@@ -5589,13 +5677,12 @@ impl HttpTransfer {
                     resume_if_range.as_deref(),
                     cancelled,
                     |builder, current_url| {
-                        let strip = *current_url != initial_url
-                            && should_strip_credentials_on_redirect(
-                                &initial_url,
-                                current_url,
-                                auth_allowed_redirect,
-                            );
-                        if !strip {
+                        if matches!(auth, TransferAuth::None)
+                            && same_origin(&initial_url, current_url)
+                        {
+                            return Ok(builder);
+                        }
+                        if should_send_auth(current_url) {
                             Ok(match auth {
                                 TransferAuth::None => builder,
                                 TransferAuth::Bearer(token) => builder.bearer_auth(token.expose()),
@@ -5607,7 +5694,7 @@ impl HttpTransfer {
                             Ok(self.uncredentialed_client()?.get(current_url.clone()))
                         }
                     },
-                    crate::redirect_policy::default_redirect_target_allowed,
+                    hop_redirect_allowed,
                 )?;
                 let Some(response) = response else {
                     return Ok(interrupted(&request.destination, attempt));
@@ -6664,8 +6751,9 @@ impl HttpTransfer {
         domain_profile: DomainProfile,
     ) -> Result<TransferResult, AttemptError> {
         let status = response.status();
+        self.record_response_metadata(&request.destination, &response);
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            return Err(AttemptError::credential());
+            return Err(AttemptError::credential_for_status(status, domain_profile));
         }
         if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
             crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
@@ -7345,6 +7433,7 @@ impl HttpTransfer {
                 )));
             };
             initial_probe_permit = probe_permit;
+            self.record_response_metadata(&request.destination, &probe_resp);
             let status = probe_resp.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 return Ok(SegmentedAttemptOutcome::AuthRejected(probe_resp));
@@ -9286,13 +9375,60 @@ fn redirect_scheme_allowed(initial: &Url, next: &Url) -> bool {
 }
 
 fn trusted_earthdata_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    host == "urs.earthdata.nasa.gov"
-        || host.ends_with(".earthdata.nasa.gov")
-        || host == "asf.alaska.edu"
-        || host.ends_with(".asf.alaska.edu")
-        || host == "earthdatacloud.nasa.gov"
-        || host.ends_with(".earthdatacloud.nasa.gov")
+    crate::redirect_policy::is_earthdata_auth_host_str(host)
+}
+
+fn can_send_auth_on_url(url: &Url, profile: DomainProfile) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if is_third_party_object_storage_host(url) {
+        return false;
+    }
+    match profile {
+        DomainProfile::AsfEarthdata => trusted_earthdata_host(host),
+        DomainProfile::CdseCopernicus => {
+            crate::redirect_policy::dns_domain_matches(host, "dataspace.copernicus.eu")
+                || crate::redirect_policy::dns_domain_matches(host, "copernicus.eu")
+        }
+        DomainProfile::IsroBhoonidhi => crate::redirect_policy::is_bhoonidhi_host(url),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResponseHeaderSnapshot {
+    pub(crate) final_url: String,
+    pub(crate) content_disposition: Option<String>,
+    pub(crate) content_type: Option<String>,
+}
+
+#[cfg(test)]
+mod earthdata_auth_host_tests {
+    use super::*;
+
+    #[test]
+    fn federated_daac_preserves_earthdata_auth_and_third_party_s3_strips_it() {
+        let laads = Url::parse("https://ladsweb.modaps.eosdis.nasa.gov/archive/a.h5").unwrap();
+        let nsidc = Url::parse("https://n5eil01u.ecs.nsidc.org/DP4/a.h5").unwrap();
+        let ornl = Url::parse("https://daac.ornl.gov/orders/a.nc").unwrap();
+        let urs = Url::parse("https://urs.earthdata.nasa.gov/oauth/authorize").unwrap();
+        let s3 = Url::parse("https://bucket.s3.amazonaws.com/a.h5?X-Amz-Signature=1").unwrap();
+        let cf = Url::parse("https://d123.cloudfront.net/a.h5").unwrap();
+        let evil = Url::parse("https://evil.example/a.h5").unwrap();
+
+        assert!(can_send_auth_on_url(&laads, DomainProfile::AsfEarthdata));
+        assert!(can_send_auth_on_url(&nsidc, DomainProfile::AsfEarthdata));
+        assert!(can_send_auth_on_url(&ornl, DomainProfile::AsfEarthdata));
+        assert!(auth_allowed_redirect(&laads, &urs));
+        assert!(auth_allowed_redirect(&nsidc, &urs));
+        assert!(auth_allowed_redirect(&ornl, &urs));
+        assert!(!can_send_auth_on_url(&s3, DomainProfile::AsfEarthdata));
+        assert!(!can_send_auth_on_url(&cf, DomainProfile::AsfEarthdata));
+        assert!(!can_send_auth_on_url(&evil, DomainProfile::AsfEarthdata));
+        assert!(!auth_allowed_redirect(&laads, &s3));
+        assert!(!auth_allowed_redirect(&nsidc, &cf));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -9866,11 +10002,36 @@ impl AttemptError {
         }
     }
 
-    fn credential() -> Self {
+    fn credential_for_status(status: StatusCode, profile: DomainProfile) -> Self {
+        let code_u16 = status.as_u16();
+        let canonical = status.canonical_reason().unwrap_or("unknown");
+        let is_earthdata_or_generic = matches!(
+            profile,
+            DomainProfile::AsfEarthdata | DomainProfile::Generic
+        );
+        let reason_zh = if status == StatusCode::FORBIDDEN {
+            if is_earthdata_or_generic {
+                format!(
+                    "Earthdata 或远端服务器拒绝访问当前资源（HTTP 403 Forbidden），请确认账号权限或资源可用性。 HTTP response status={code_u16} reason={canonical}"
+                )
+            } else {
+                format!(
+                    "远端服务器拒绝访问当前资源（HTTP 403 Forbidden），请确认账号权限或资源可用性。 HTTP response status={code_u16} reason={canonical}"
+                )
+            }
+        } else if is_earthdata_or_generic {
+            format!(
+                "Earthdata 或远端认证凭据被拒绝（HTTP {code_u16} {canonical}），请检查账号密码、令牌或会话状态。 HTTP response status={code_u16} reason={canonical}"
+            )
+        } else {
+            format!(
+                "远端认证凭据被拒绝（HTTP {code_u16} {canonical}），请检查账号密码、令牌或会话状态。 HTTP response status={code_u16} reason={canonical}"
+            )
+        };
         Self::from_parts(
             DownloadFailure {
                 code: "DL004".to_string(),
-                reason_zh: "Earthdata 凭据被拒绝，请检查 Token、账号密码或 .netrc。".to_string(),
+                reason_zh,
                 retryable: false,
             },
             false,
