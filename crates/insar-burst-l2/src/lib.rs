@@ -18,6 +18,7 @@ pub mod preview;
 pub mod resample;
 pub mod sbas;
 pub mod stitch;
+pub mod subswath_merge;
 pub mod tiff_out;
 pub mod tops_ramp;
 pub mod types;
@@ -43,11 +44,13 @@ pub use esd::{
 pub use fft2d::{fft_1d_inplace, fft_2d_inplace};
 pub use geocode::{
     compute_los_enu_angles, compute_spacecraft_heading_deg, format_hyp3_compat_stem,
-    geocode_to_wgs84, geocode_to_wgs84_with_geometry, sample_label_nearest,
+    geocode_to_wgs84, geocode_to_wgs84_cropped, geocode_to_wgs84_cropped_congruent,
+    geocode_to_wgs84_with_geometry, sample_label_nearest, sample_phase_congruent_bilinear,
     sample_phase_unit_bilinear, sample_scalar_bilinear, validate_hyp3_compat_polarization,
     write_geocoded_geotiffs, write_mercator_overlay_pngs, write_mintpy_hyp3_compat_pair,
-    GeocodeConfig, GeocodeQcReport, GeocodedProduct, MintpyPairMetadata, RadarLayers, TargetGrid,
-    DEFAULT_GEOCODE_RESOLUTION_DEG,
+    CroppedGeocodedProduct, GeocodeConfig, GeocodeQcReport, GeocodedProduct, MintpyPairMetadata,
+    RadarLayers, TargetGrid, DEFAULT_GEOCODE_RESOLUTION_DEG,
+    DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG, MAX_GEOCODE_PIXELS,
 };
 pub use geometry::{
     compute_baselines, ecef_to_llh, ground_ecef_to_radar, llh_to_ecef, radar_to_ground_ecef,
@@ -69,13 +72,18 @@ pub use preview::{
 pub use resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
 pub use sbas::{
     preflight_local_sbas_stack, run_local_sbas_stack, LocalEpochBurstInput, LocalSbasStackRequest,
-    LocalStackNetworkConfig, SbasEpochSummary, SbasNetworkPlan, SbasPairResultSummary,
-    SbasPairSpec, SbasStackProgress, SbasStackReport, PAIR_DONE_FILENAME, SBAS_STACK_QC_FILENAME,
-    SBAS_STACK_SCHEMA_VERSION,
+    LocalStackNetworkConfig, LocalSubswathBursts, SbasEpochSummary, SbasNetworkPlan,
+    SbasPairResultSummary, SbasPairSpec, SbasStackProgress, SbasStackReport, PAIR_DONE_FILENAME,
+    SBAS_STACK_QC_FILENAME, SBAS_STACK_SCHEMA_VERSION,
 };
 pub use stitch::{
     preflight_multi_burst_pair, run_multi_burst_dinsar, stitch_midline_seam, BurstPairPaths,
     MultiBurstIfgRequest, StitchedFullResIfg,
+};
+pub use subswath_merge::{
+    merge_geocoded_subswath_inputs, merge_geocoded_subswaths, preflight_multi_subswath_pair,
+    run_multi_subswath_dinsar, GeocodedSubswathInput, MultiSubswathIfgRequest, SeamBlendMode,
+    SubswathBurstPairInput, SubswathMergeConfig, SubswathMergeQcReport, SubswathSeamQc,
 };
 pub use tiff_out::{
     write_float32_geotiff, write_wgs84_float32_geotiff, write_wgs84_u8_geotiff, GeoGcp,
@@ -315,6 +323,7 @@ pub fn run_single_burst_dinsar(
             re_wrapped_rmse_rad: prod.re_wrapped_rmse_rad,
             reference_pixel: prod.reference_pixel,
             reference_latlon: [ref_lat, ref_lon],
+            reference_wrapped_phase_rad: prod.reference_wrapped_phase_rad,
             los_min_mm: prod.los_min_mm,
             los_max_mm: prod.los_max_mm,
             los_mean_mm: prod.los_mean_mm,
@@ -672,6 +681,7 @@ pub fn run_single_burst_dinsar(
         unwrap_qc,
         geocode_qc,
         esd_qc: None,
+        subswath_merge_qc: None,
         elapsed_ms_by_stage: stage_ms,
         total_elapsed_ms: t_total.elapsed().as_millis() as u64,
         artifacts,

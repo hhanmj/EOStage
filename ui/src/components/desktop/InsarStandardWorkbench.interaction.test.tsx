@@ -21,6 +21,7 @@ import {
   type StageQcReport,
 } from "@/shell/api/insarProject";
 import { InsarProcessingPage } from "./InsarProcessingPage";
+import { InsarNodeInspector } from "./InsarNodeInspector";
 import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
 import {
   InsarInversionTab,
@@ -3865,4 +3866,671 @@ test("R5-1: hydrateAndPushOverviewToMap cancels stale push on workspace switch o
   pendingStatus.get("/tmp/ws_c")!.resolve(makeStatus("/tmp/ws_c", "run-c"));
   await pC;
   assert.equal(pushedOverlays.length, 1);
+});
+
+test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3(1) and localize seam QC warnings", async () => {
+  setCurrentLocale("en");
+  const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  const rslcNode = sop01.nodes.find((n) => n.node_id === "l1_rslc_select")!;
+  const geoNode = sop01.nodes.find((n) => n.node_id === "l3_dinsar_geocode_qc")!;
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_sw_test",
+    name: "Multi-Subswath Test",
+    root_dir: "/tmp/proj_sw_test",
+    created_at: "2026-12-25T00:00:00Z",
+    updated_at: "2026-12-25T00:00:00Z",
+    active_recipe_id: "sop_01_local_dinsar",
+    active_l2_engine: "rust_local",
+    local_burst_inputs: {
+      master_tiff: "/tmp/iw2_m.tiff",
+      master_xml: "/tmp/iw2_m.xml",
+      secondary_tiff: "/tmp/iw2_s.tiff",
+      secondary_xml: "/tmp/iw2_s.xml",
+      extra_burst_pairs: [],
+      subswath_groups: [],
+      esd_enabled: true,
+    },
+    param_overrides: {},
+    runs: [],
+  };
+
+  const view = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sw_test",
+      recipe: sop01,
+      node: rslcNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l1_rslc_select",
+        layer: "L1",
+        status: "pending",
+        stale_due_to_override: false,
+        metrics: {},
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onPreflightLocalBurst: async () => undefined,
+      localBurstInputs: manifest.local_burst_inputs,
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-subswath-groups-section"));
+  });
+
+  fireEvent.click(view.getByTestId("insar-subswath-toggle-IW1"));
+  fireEvent.click(view.getByTestId("insar-subswath-toggle-IW2"));
+  fireEvent.click(view.getByTestId("insar-subswath-toggle-IW3"));
+
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("insar-subswath-summary-badge").textContent,
+      "IW1\u00d71 \u00b7 IW2\u00d71 \u00b7 IW3\u00d71",
+    );
+  });
+
+  // [Carbon B-1] Smart prefill: primary is IW2 -> IW2 prefilled, IW1 & IW3 initialized empty!
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW2-pair-0-master_tiff") as HTMLInputElement).value,
+    "/tmp/iw2_m.tiff",
+  );
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+    "",
+  );
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW3-pair-0-master_tiff") as HTMLInputElement).value,
+    "",
+  );
+  // [Codex M4] Empty/partial group pair shows inline validation error and disables Save/Preflight.
+  assert.ok(view.getByTestId("insar-subswath-validation-error"));
+  assert.equal(
+    (view.getByTestId("insar-burst-preflight-btn") as HTMLButtonElement).disabled,
+    true,
+  );
+  // [Codex m1] Dirty burstDraft survives same-project inspection refresh!
+  fireEvent.change(view.getByTestId("insar-subswath-IW1-pair-0-master_tiff"), {
+    target: { value: "/tmp/iw1_m.tiff" },
+  });
+  view.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sw_test",
+      recipe: sop01,
+      node: rslcNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l1_rslc_select",
+        layer: "L1",
+        status: "pending",
+        stale_due_to_override: false,
+        metrics: {},
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onPreflightLocalBurst: async () => undefined,
+      localBurstInputs: { ...manifest.local_burst_inputs, dem_path: "/tmp/refreshed.dem" },
+    }),
+  );
+  assert.equal(
+    (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+    "/tmp/iw1_m.tiff",
+  );
+
+  view.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sw_test",
+      recipe: sop01,
+      node: geoNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l3_dinsar_geocode_qc",
+        layer: "L3",
+        status: "warn",
+        stale_due_to_override: false,
+        metrics: {
+          geocode_crs_epsg: 4326,
+          subswath_merge_qc: {
+            anchor_subswath: "IW2",
+            subswaths: ["IW1", "IW2", "IW3"],
+            total_burst_count: 9,
+            blend_mode: { kind: "cosine_feather", half_width_px: 6 },
+            seams: [
+              {
+                target_subswath: "IW1",
+                post_align_residual_rad: 0.42,
+                overlap_pixels_high_coh: 48117,
+              },
+            ],
+          },
+        },
+        warnings: [
+          "SUBSWATH_SEAM_RESIDUAL_HIGH",
+          "SUBSWATH_LOW_OVERLAP_COHERENCE",
+          "SUBSWATH_POST_MERGE_RMSE_HIGH",
+        ],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onPreflightLocalBurst: async () => undefined,
+      localBurstInputs: manifest.local_burst_inputs,
+    }),
+  );
+
+  fireEvent.click(view.getByText("QC Gate"));
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-qc-subswath-summary"));
+    assert.match(view.container.textContent ?? "", /IW1\+IW2\+IW3/);
+    assert.match(view.container.textContent ?? "", /0\.420 rad/);
+    assert.match(view.container.textContent ?? "", /48,117 px/);
+    assert.equal(view.getByTestId("insar-qc-metric-geocode_crs_epsg").textContent?.includes("4326"), true);
+    assert.equal(view.container.textContent?.includes("4,326"), false);
+    assert.equal(view.queryByTestId("insar-qc-metric-subswath_merge_qc"), null);
+    assert.match(view.container.textContent ?? "", /High subswath seam residual/);
+    assert.match(view.container.textContent ?? "", /Insufficient high-coherence overlap pixels/);
+    assert.match(view.container.textContent ?? "", /Post-merge WGS84 primary re-wrapped phase RMSE/);
+    assert.doesNotMatch(view.container.textContent ?? "", /SUBSWATH_SEAM_RESIDUAL_HIGH/);
+    assert.doesNotMatch(view.container.textContent ?? "", /SUBSWATH_POST_MERGE_RMSE_HIGH/);
+  });
+
+  // [Live-QA Polish #1] Viewport warning banner localizes seam warnings (zero raw UPPER_SNAKE_CASE).
+  const { InsarSyncedViewport } = await import("./InsarSyncedViewport");
+  const vp = render(
+    React.createElement(InsarSyncedViewport, {
+      activeNodeId: "l3_dinsar_geocode_qc",
+      activeRecipeId: "sop_01_local_dinsar",
+      compareMode: false,
+      runs: [],
+      selectedCompareRunIds: [],
+      scenes: [],
+      pairingNetwork: null,
+      linkedStack: null,
+      jobsPanelNode: null,
+      hasResults: false,
+      resultMeta: null,
+      logs: [],
+      workspaceDir: null,
+      onOpenClassicStep: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      localBurstQcReport: {
+        node_id: "l3_dinsar_geocode_qc",
+        layer: "L3",
+        status: "warn",
+        stale_due_to_override: false,
+        metrics: {
+          subswath: "IW1_IW2_IW3",
+          polarization: "VV",
+          temporal_baseline_days: 12,
+          perp_baseline_m: 15,
+          mean_coherence: 0.72,
+          valid_pixel_ratio: 0.9,
+        },
+        warnings: [
+          "SUBSWATH_SEAM_RESIDUAL_HIGH",
+          "SUBSWATH_LOW_OVERLAP_COHERENCE",
+          "SUBSWATH_POST_MERGE_RMSE_HIGH",
+        ],
+        evidence_paths: [],
+      },
+    }),
+  );
+  await waitFor(() => {
+    const warnBox = vp.getByTestId("insar-burst-warnings").textContent ?? "";
+    assert.match(warnBox, /High subswath seam residual/);
+    assert.match(warnBox, /Insufficient high-coherence overlap pixels/);
+    assert.match(warnBox, /Post-merge WGS84 primary re-wrapped phase RMSE/);
+    assert.doesNotMatch(warnBox, /SUBSWATH_SEAM_RESIDUAL_HIGH/);
+    assert.doesNotMatch(warnBox, /SUBSWATH_LOW_OVERLAP_COHERENCE/);
+    assert.doesNotMatch(warnBox, /SUBSWATH_POST_MERGE_RMSE_HIGH/);
+  });
+});
+
+test("Round-2: deferred nested picker isolation, failed save keeps dirty draft, invalid groups block DEM save/ESD toggle, and IW1/2/3 subtitle", async () => {
+  setCurrentLocale("en");
+  const { registerTestDesktopShellBridge, clearTestDesktopShellBridge } = await import(
+    "@/lib/desktopShellBridge"
+  );
+  const { InsarAssetExplorer } = await import("./InsarAssetExplorer");
+
+  let resolvePick!: (val: string | null) => void;
+  let pickCalled = false;
+  const pickPromise = new Promise<string | null>((resolve) => {
+    resolvePick = resolve;
+  });
+  const win = window as unknown as Record<string, unknown>;
+  const prevTauri = win.__TAURI_INTERNALS__;
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => {
+      if (cmd !== "plugin:dialog|open") return null;
+      pickCalled = true;
+      return pickPromise;
+    },
+  };
+  registerTestDesktopShellBridge({ kind: "tauri" } as Parameters<
+    typeof registerTestDesktopShellBridge
+  >[0]);
+
+  try {
+    const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+    const rslcNode = sop01.nodes.find((n) => n.node_id === "l1_rslc_select")!;
+    const demNode = sop01.nodes.find((n) => n.node_id === "l1_dem_orbit")!;
+    const coregNode = sop01.nodes.find((n) => n.node_id === "l2_local_coreg_ifg")!;
+
+    let saveCalls = 0;
+    const makePair = (p: string) => ({
+      master_tiff: p ? `${p}_m.tiff` : "",
+      master_xml: p ? `${p}_m.xml` : "",
+      secondary_tiff: p ? `${p}_s.tiff` : "",
+      secondary_xml: p ? `${p}_s.xml` : "",
+    });
+    const inputsA = {
+      master_tiff: "/tmp/projA_m.tiff",
+      master_xml: "/tmp/projA_m.xml",
+      secondary_tiff: "/tmp/projA_s.tiff",
+      secondary_xml: "/tmp/projA_s.xml",
+      extra_burst_pairs: [],
+      subswath_groups: [
+        { subswath: "IW1", pairs: [makePair("/tmp/a_iw1"), makePair("/tmp/a_iw1_2")] },
+        { subswath: "IW2", pairs: [makePair("/tmp/a_iw2")] },
+      ],
+      esd_enabled: true,
+    };
+    const inputsB = {
+      master_tiff: "/tmp/projB_m.tiff",
+      master_xml: "/tmp/projB_m.xml",
+      secondary_tiff: "/tmp/projB_s.tiff",
+      secondary_xml: "/tmp/projB_s.xml",
+      extra_burst_pairs: [],
+      subswath_groups: [
+        { subswath: "IW1", pairs: [makePair("/tmp/b_iw1")] },
+        { subswath: "IW2", pairs: [makePair("/tmp/b_iw2")] },
+      ],
+      esd_enabled: true,
+    };
+
+    const view = render(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_A",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          saveCalls += 1;
+          return false; // Simulate failed save
+        },
+        localBurstInputs: inputsA,
+      }),
+    );
+
+    // [Codex R2-4] Open nested file picker on project A, switch to project B mid-flight, then resolve.
+    fireEvent.click(view.getByTestId("insar-subswath-IW1-pair-0-browse-master_tiff"));
+    await waitFor(() => {
+      assert.equal(pickCalled, true);
+    });
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_B",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          saveCalls += 1;
+          return false;
+        },
+        localBurstInputs: inputsB,
+      }),
+    );
+    resolvePick("/tmp/STALE_FROM_PROJECT_A.tiff");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+      (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/b_iw1_m.tiff",
+      "stale picker resolution from project A must not inject into project B",
+    );
+
+    // [Codex R2-11] Failed Save keeps burstDraft dirty across same-project refresh.
+    fireEvent.change(view.getByTestId("insar-subswath-IW1-pair-0-master_tiff"), {
+      target: { value: "/tmp/b_unsaved_edit.tiff" },
+    });
+    fireEvent.click(view.getByTestId("insar-burst-save-inputs-btn"));
+    await waitFor(() => {
+      assert.equal(saveCalls, 1);
+    });
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_B",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => false,
+        localBurstInputs: { ...inputsB, dem_path: "/tmp/refresh.dem" },
+      }),
+    );
+    assert.equal(
+      (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/b_unsaved_edit.tiff",
+      "dirty draft must survive same-project refresh after failed save",
+    );
+
+    // [Carbon m-1] Invalid subswath_groups disables DEM save button and ESD toggle, emitting 0 RPCs.
+    const invalidInputs = {
+      ...inputsA,
+      subswath_groups: [
+        { subswath: "IW1", pairs: [makePair(""), makePair("/tmp/a_iw1_2")] },
+        { subswath: "IW2", pairs: [makePair("/tmp/a_iw2")] },
+      ],
+    };
+    let blockedRpcCalls = 0;
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_C",
+        recipe: sop01,
+        node: demNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          blockedRpcCalls += 1;
+          return true;
+        },
+        localBurstInputs: invalidInputs,
+      }),
+    );
+    const demSaveBtn = view.getByTestId("insar-burst-save-dem-btn") as HTMLButtonElement;
+    assert.equal(demSaveBtn.disabled, true);
+    fireEvent.click(demSaveBtn);
+    assert.equal(blockedRpcCalls, 0);
+
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_C",
+        recipe: sop01,
+        node: coregNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => {
+          blockedRpcCalls += 1;
+          return true;
+        },
+        localBurstInputs: invalidInputs,
+      }),
+    );
+    const esdToggle = view.getByTestId("insar-burst-esd-toggle") as HTMLInputElement;
+    assert.equal(esdToggle.disabled, true);
+    fireEvent.click(esdToggle);
+    assert.equal(blockedRpcCalls, 0);
+
+    // [Visual Polish] InsarAssetExplorer renders compact IW1/2/3 for 3-subswath contiguous folder.
+    const ae = render(
+      React.createElement(InsarAssetExplorer, {
+        open: true,
+        onClose: () => undefined,
+        manifest: null,
+        availableRecipes: BUILTIN_RECIPES,
+        availableStacks: [],
+        selectedAssetId: null,
+        onSelectAsset: () => undefined,
+        compareMode: false,
+        onToggleCompareMode: () => undefined,
+        selectedCompareRunIds: [],
+        onToggleCompareRunId: () => undefined,
+        onOpenProjectDir: () => undefined,
+        onCreateProject: async () => undefined,
+        onAdoptProject: async () => undefined,
+        createDialogOpen: false,
+        onSetCreateDialogOpen: () => undefined,
+        assets: {
+          project_root: "/tmp/proj",
+          scanned_at: "2026-12-25T00:00:00Z",
+          total_entries_scanned: 1,
+          truncated: false,
+          buckets: [
+            {
+              bucket_key: "03_ifg_stacks",
+              dir_name: "03_Ifg_Stacks",
+              dir_path: "/tmp/proj/03_Ifg_Stacks",
+              exists_on_disk: true,
+              empty_reason: null,
+              truncated: false,
+              items: [
+                {
+                  asset_id: "asset_ms_1",
+                  bucket: "03_ifg_stacks",
+                  rel_path:
+                    "03_Ifg_Stacks/20250105_20250117_VV_IW1_IW2_IW3_sw3_a1b2c3d4/los_displacement_wgs84.tif",
+                  label:
+                    "20250105_20250117_VV_IW1_IW2_IW3_sw3_a1b2c3d4/los_displacement_wgs84.tif",
+                  kind: "file",
+                  size_bytes: 1024,
+                  modified_at: "2026-12-25T00:00:00Z",
+                  producer_node_id: "l3_dinsar_geocode_qc",
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    await waitFor(() => {
+      assert.match(ae.container.textContent ?? "", /20250105→20250117 · IW1\/2\/3/);
+    });
+  } finally {
+    clearTestDesktopShellBridge();
+    if (prevTauri === undefined) {
+      delete win.__TAURI_INTERNALS__;
+    } else {
+      win.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
+});
+
+test("Round-3: edit B during save A stays dirty, extra_burst_pairs survive browse, and deleting row cancels open picker", async () => {
+  setCurrentLocale("en");
+  const { registerTestDesktopShellBridge, clearTestDesktopShellBridge } = await import(
+    "@/lib/desktopShellBridge"
+  );
+  const resolvers: Array<(v: string | null) => void> = [];
+  const win = window as unknown as Record<string, unknown>;
+  const prevTauri = win.__TAURI_INTERNALS__;
+  win.__TAURI_INTERNALS__ = {
+    invoke: async (cmd: string) => {
+      if (cmd !== "plugin:dialog|open") return null;
+      return new Promise<string | null>((resolve) => {
+        resolvers.push(resolve);
+      });
+    },
+  };
+  registerTestDesktopShellBridge({ kind: "tauri" } as Parameters<
+    typeof registerTestDesktopShellBridge
+  >[0]);
+
+  try {
+    const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+    const rslcNode = sop01.nodes.find((n) => n.node_id === "l1_rslc_select")!;
+    let resolveSaveA!: (ok: boolean) => void;
+    const baseInputs = {
+      master_tiff: "/tmp/init_m.tiff",
+      master_xml: "/tmp/init_m.xml",
+      secondary_tiff: "/tmp/init_s.tiff",
+      secondary_xml: "/tmp/init_s.xml",
+      extra_burst_pairs: [
+        {
+          master_tiff: "/tmp/ext_m.tiff",
+          master_xml: "/tmp/ext_m.xml",
+          secondary_tiff: "/tmp/ext_s.tiff",
+          secondary_xml: "/tmp/ext_s.xml",
+        },
+      ],
+      subswath_groups: [
+        {
+          subswath: "IW1",
+          pairs: [
+            {
+              master_tiff: "/tmp/iw1_0_m.tiff",
+              master_xml: "/tmp/iw1_0_m.xml",
+              secondary_tiff: "/tmp/iw1_0_s.tiff",
+              secondary_xml: "/tmp/iw1_0_s.xml",
+            },
+            {
+              master_tiff: "/tmp/iw1_1_m.tiff",
+              master_xml: "/tmp/iw1_1_m.xml",
+              secondary_tiff: "/tmp/iw1_1_s.tiff",
+              secondary_xml: "/tmp/iw1_1_s.xml",
+            },
+          ],
+        },
+        {
+          subswath: "IW2",
+          pairs: [
+            {
+              master_tiff: "/tmp/iw2_0_m.tiff",
+              master_xml: "/tmp/iw2_0_m.xml",
+              secondary_tiff: "/tmp/iw2_0_s.tiff",
+              secondary_xml: "/tmp/iw2_0_s.xml",
+            },
+          ],
+        },
+      ],
+      esd_enabled: true,
+    };
+
+    const view = render(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r3",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () =>
+          new Promise<boolean>((resolve) => {
+            resolveSaveA = resolve;
+          }),
+        localBurstInputs: baseInputs,
+      }),
+    );
+
+    // [R3-2] Start save A, make edit B while A is in flight, resolve A -> edit B stays dirty.
+    fireEvent.change(view.getByTestId("insar-burst-input-master_tiff"), {
+      target: { value: "/tmp/save_a.tiff" },
+    });
+    fireEvent.click(view.getByTestId("insar-burst-save-inputs-btn"));
+    fireEvent.change(view.getByTestId("insar-burst-input-master_tiff"), {
+      target: { value: "/tmp/edit_b_newer.tiff" },
+    });
+    resolveSaveA(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    view.rerender(
+      React.createElement(InsarNodeInspector, {
+        projectId: "proj_r3",
+        recipe: sop01,
+        node: rslcNode,
+        activeL2Engine: "rust_local",
+        qcReport: null,
+        isStale: false,
+        paramOverrides: {},
+        effectiveParams: {},
+        onUpdateParam: () => undefined,
+        onResetSopDefaults: () => undefined,
+        onUpdateLocalBurstInputs: async () => true,
+        localBurstInputs: { ...baseInputs, master_tiff: "/tmp/save_a.tiff" },
+      }),
+    );
+    assert.equal(
+      (view.getByTestId("insar-burst-input-master_tiff") as HTMLInputElement).value,
+      "/tmp/edit_b_newer.tiff",
+      "edit B made during save A must stay dirty after save A resolves",
+    );
+
+    // [R3-4] Edit extra_burst_pairs, then browse primary master_tiff -> extra_burst_pairs kept.
+    fireEvent.change(view.getByTestId("insar-burst-extra-0-master_tiff"), {
+      target: { value: "/tmp/ext_updated.tiff" },
+    });
+    fireEvent.click(view.getByTestId("insar-burst-browse-master_tiff"));
+    await waitFor(() => {
+      assert.equal(resolvers.length, 1);
+    });
+    resolvers[0]("/tmp/browsed_primary.tiff");
+    await waitFor(() => {
+      assert.equal(
+        (view.getByTestId("insar-burst-input-master_tiff") as HTMLInputElement).value,
+        "/tmp/browsed_primary.tiff",
+      );
+    });
+    assert.equal(
+      (view.getByTestId("insar-burst-extra-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/ext_updated.tiff",
+      "browsing primary file must not drop edited extra_burst_pairs",
+    );
+
+    // [R3-5] Open picker on IW1 pair 0, delete pair 0 mid-flight, resolve picker -> discarded.
+    fireEvent.click(view.getByTestId("insar-subswath-IW1-pair-0-browse-master_tiff"));
+    await waitFor(() => {
+      assert.equal(resolvers.length, 2);
+    });
+    fireEvent.click(view.getByTestId("insar-subswath-IW1-remove-pair-0"));
+    resolvers[1]("/tmp/STALE_DELETED_ROW.tiff");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+      (view.getByTestId("insar-subswath-IW1-pair-0-master_tiff") as HTMLInputElement).value,
+      "/tmp/iw1_1_m.tiff",
+      "deleting pair row while picker is open must discard stale picker result",
+    );
+  } finally {
+    clearTestDesktopShellBridge();
+    if (prevTauri === undefined) {
+      delete win.__TAURI_INTERNALS__;
+    } else {
+      win.__TAURI_INTERNALS__ = prevTauri;
+    }
+  }
 });

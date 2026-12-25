@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::esd::EsdQcReport;
 use crate::geocode::{GeocodeConfig, GeocodeQcReport};
 use crate::goldstein::GoldsteinConfig;
+use crate::subswath_merge::SubswathMergeQcReport;
 use crate::unwrap::{UnwrapConfig, UnwrapQcReport};
 
 /// Geometry projection mode for coregistration and reference phase computation.
@@ -203,6 +204,8 @@ pub struct BurstIfgQcReport {
     pub geocode_qc: Option<GeocodeQcReport>,
     #[serde(default)]
     pub esd_qc: Option<EsdQcReport>,
+    #[serde(default)]
+    pub subswath_merge_qc: Option<SubswathMergeQcReport>,
     pub elapsed_ms_by_stage: BTreeMap<String, u64>,
     pub total_elapsed_ms: u64,
     pub artifacts: Vec<ArtifactEntry>,

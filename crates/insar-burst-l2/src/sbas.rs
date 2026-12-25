@@ -63,6 +63,13 @@ fn default_geocode_res() -> f64 {
     DEFAULT_GEOCODE_RESOLUTION_DEG
 }
 
+/// Optional per-subswath burst list for multi-subswath (`IW1+IW2+IW3`) SBAS epochs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalSubswathBursts {
+    pub subswath: String,
+    pub bursts: Vec<LocalEpochBurstInput>,
+}
+
 /// Single-burst input descriptor for one acquisition epoch in a local SBAS stack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalEpochBurstInput {
@@ -74,6 +81,8 @@ pub struct LocalEpochBurstInput {
     pub eof_path: Option<PathBuf>,
     #[serde(default)]
     pub burst_selector: Option<BurstSelector>,
+    #[serde(default)]
+    pub subswaths: Vec<LocalSubswathBursts>,
 }
 
 /// Network construction and processing parameters for a local multi-epoch SBAS stack.
@@ -350,6 +359,11 @@ fn load_and_validate_epochs(
     let mut loaded: Vec<LoadedEpoch> = Vec::with_capacity(req.epochs.len());
     let mut seen_tiffs: BTreeSet<PathBuf> = BTreeSet::new();
     for (idx, ep) in req.epochs.iter().enumerate() {
+        if !ep.subswaths.is_empty() {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "epoch {idx} specifies non-empty subswaths: multi-subswath local SBAS is not supported in Phase 3A; use single-subswath epochs for SBAS or multi-subswath D-InSAR"
+            )));
+        }
         if !ep.tiff_path.is_file() {
             return Err(BurstL2Error::InvalidRequest(format!(
                 "epoch {idx} TIFF does not exist: {}",

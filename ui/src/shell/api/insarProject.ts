@@ -106,6 +106,36 @@ export interface BurstPairInputPaths {
   secondary_xml: string;
 }
 
+export interface SubswathBurstGroup {
+  subswath: "IW1" | "IW2" | "IW3";
+  pairs: BurstPairInputPaths[];
+}
+
+export interface SubswathSeamQc {
+  anchor_subswath: string;
+  target_subswath: string;
+  overlap_pixels_total: number;
+  overlap_pixels_high_coh: number;
+  median_diff_rad: number;
+  applied_integer_cycles: number;
+  applied_shift_rad: number;
+  post_align_residual_rad: number;
+  post_align_mad_rad: number;
+  used_subcycle_bias: boolean;
+  aligned_ok: boolean;
+  warnings: string[];
+}
+
+export interface SubswathMergeQcReport {
+  anchor_subswath: string;
+  subswaths: string[];
+  blend_mode: { kind: "midline_hard_cut" } | { kind: "cosine_feather"; half_width_px: number };
+  allow_subcycle_bias: boolean;
+  seams: SubswathSeamQc[];
+  merged_valid_pixel_ratio: number;
+  warnings: string[];
+}
+
 export interface LocalBurstPairInputs {
   master_tiff?: string | null;
   master_xml?: string | null;
@@ -115,6 +145,7 @@ export interface LocalBurstPairInputs {
   master_eof?: string | null;
   secondary_eof?: string | null;
   extra_burst_pairs?: BurstPairInputPaths[];
+  subswath_groups?: SubswathBurstGroup[];
   esd_enabled?: boolean;
 }
 
@@ -272,6 +303,7 @@ export interface LocalBurstIfgRequest {
   overwrite?: boolean;
   allow_zero_temporal_baseline?: boolean;
   extra_burst_pairs?: BurstPairInputPaths[];
+  subswath_groups?: SubswathBurstGroup[];
   esd_enabled?: boolean;
 }
 

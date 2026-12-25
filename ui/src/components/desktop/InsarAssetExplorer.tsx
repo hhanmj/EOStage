@@ -120,10 +120,25 @@ function localizeAssetDisplay(
     const parent = item.label.slice(0, slashIdx);
     const basename = item.label.slice(slashIdx + 1);
     if (parent && basename) {
+      const multiSwMatch =
+        /^(\d{8})_(\d{8})_(?:(?:VV|VH|HH|HV)_)?((?:IW[123])(?:_IW[123]){1,2})_sw[23](?:_[0-9a-f]{8})?$/i.exec(
+          parent,
+        );
       const pairMatch = /^(\d{8})_(\d{8})_(IW[123]|EW[1-5])(?:_.*)?$/i.exec(parent);
-      const compactParent = pairMatch
-        ? `${pairMatch[1]}→${pairMatch[2]} · ${pairMatch[3].toUpperCase()}`
-        : parent;
+      const compactMultiSw = multiSwMatch
+        ? (() => {
+            const parts = multiSwMatch[3].toUpperCase().split("_");
+            if (parts.length === 3 && parts[0] === "IW1" && parts[1] === "IW2" && parts[2] === "IW3") {
+              return "IW1/2/3";
+            }
+            return parts.join("+");
+          })()
+        : null;
+      const compactParent = multiSwMatch && compactMultiSw
+        ? `${multiSwMatch[1]}→${multiSwMatch[2]} · ${compactMultiSw}`
+        : pairMatch
+          ? `${pairMatch[1]}→${pairMatch[2]} · ${pairMatch[3].toUpperCase()}`
+          : parent;
       return {
         title: middleTruncateFilename(basename, 24),
         subtitle: compactParent,

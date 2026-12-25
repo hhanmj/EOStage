@@ -584,23 +584,47 @@ export function InsarStandardWorkbenchView({
     };
   }, [canCallProjectApi]);
 
+  const burstSaveReqIdRef = useRef(0);
   const handleUpdateLocalBurstInputs = useCallback(
-    async (inputs: LocalBurstPairInputs) => {
-      if (!canCallProjectApi || !inspection) return;
+    async (inputs: LocalBurstPairInputs): Promise<boolean> => {
+      if (!canCallProjectApi || !inspection) return false;
+      const groups = inputs.subswath_groups ?? [];
+      if (
+        groups.length === 1 ||
+        groups.some(
+          (g) =>
+            g.pairs.length === 0 ||
+            g.pairs.some(
+              (p) =>
+                !p.master_tiff.trim() ||
+                !p.master_xml.trim() ||
+                !p.secondary_tiff.trim() ||
+                !p.secondary_xml.trim(),
+            ),
+        )
+      ) {
+        return false;
+      }
       const targetProjectId = inspection.manifest.project_id;
+      const reqId = ++burstSaveReqIdRef.current;
       try {
         const next = await updateInsarProjectRecipe({
           project_id: targetProjectId,
           local_burst_inputs: inputs,
         });
-        if (activeProjectIdRef.current === targetProjectId) {
+        if (
+          activeProjectIdRef.current === targetProjectId &&
+          burstSaveReqIdRef.current === reqId
+        ) {
           applyInspection(next);
         }
+        return true;
       } catch (err) {
         emitTopToast({
           tone: "danger",
           text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
         });
+        return false;
       }
     },
     [applyInspection, canCallProjectApi, inspection, t],
@@ -651,6 +675,43 @@ export function InsarStandardWorkbenchView({
         }
         normalizedExtra.push(norm);
       }
+      const rawSwGroups = inputs.subswath_groups ?? [];
+      if (rawSwGroups.length === 1) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.subswathGroupsMinHint"),
+        }));
+        return;
+      }
+      for (const grp of rawSwGroups) {
+        if (grp.pairs.length === 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: "1",
+            }),
+          }));
+          return;
+        }
+        const badIdx = grp.pairs.findIndex(
+          (p) =>
+            !p.master_tiff.trim() ||
+            !p.master_xml.trim() ||
+            !p.secondary_tiff.trim() ||
+            !p.secondary_xml.trim(),
+        );
+        if (badIdx >= 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: String(badIdx + 1),
+            }),
+          }));
+          return;
+        }
+      }
       setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
@@ -679,11 +740,22 @@ export function InsarStandardWorkbenchView({
           unwrap_min_component_pixels: Number(
             inspection.effective_params.unwrap_min_component_pixels ?? 64,
           ),
-          geocode_enabled: Boolean(inspection.effective_params.geocode_enabled ?? true),
-          geocode_resolution_deg: Number(
-            inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
-          ),
+          geocode_enabled:
+            (inputs.subswath_groups?.length ?? 0) >= 2
+              ? true
+              : Boolean(inspection.effective_params.geocode_enabled ?? true),
+          geocode_resolution_deg:
+            (inputs.subswath_groups?.length ?? 0) >= 2 &&
+            !Object.prototype.hasOwnProperty.call(
+              inspection.manifest.param_overrides,
+              "geocode_resolution_deg",
+            )
+              ? 0.00036
+              : Number(
+                  inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
+                ),
           extra_burst_pairs: normalizedExtra,
+          subswath_groups: inputs.subswath_groups ?? [],
           esd_enabled: inputs.esd_enabled ?? true,
         });
         setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
@@ -742,6 +814,43 @@ export function InsarStandardWorkbenchView({
         }
         normalizedExtra.push(norm);
       }
+      const rawSwGroups = inputs.subswath_groups ?? [];
+      if (rawSwGroups.length === 1) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.subswathGroupsMinHint"),
+        }));
+        return;
+      }
+      for (const grp of rawSwGroups) {
+        if (grp.pairs.length === 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: "1",
+            }),
+          }));
+          return;
+        }
+        const badIdx = grp.pairs.findIndex(
+          (p) =>
+            !p.master_tiff.trim() ||
+            !p.master_xml.trim() ||
+            !p.secondary_tiff.trim() ||
+            !p.secondary_xml.trim(),
+        );
+        if (badIdx >= 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: String(badIdx + 1),
+            }),
+          }));
+          return;
+        }
+      }
       const normalizedInputs: LocalBurstPairInputs = {
         master_tiff: inputs.master_tiff.trim(),
         master_xml: inputs.master_xml.trim(),
@@ -751,6 +860,7 @@ export function InsarStandardWorkbenchView({
         master_eof: inputs.master_eof?.trim() || null,
         secondary_eof: inputs.secondary_eof?.trim() || null,
         extra_burst_pairs: normalizedExtra,
+        subswath_groups: inputs.subswath_groups ?? [],
         esd_enabled: inputs.esd_enabled ?? true,
       };
       const mlRange = Number(inspection.effective_params.multilook_range ?? 10);
@@ -768,10 +878,18 @@ export function InsarStandardWorkbenchView({
       const unwrapMinPx = Number(
         inspection.effective_params.unwrap_min_component_pixels ?? 64,
       );
-      const geocodeEnabled = Boolean(inspection.effective_params.geocode_enabled ?? true);
-      const geocodeResDeg = Number(
-        inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
+      const isMultiSw = (inputs.subswath_groups?.length ?? 0) >= 2;
+      const hasExplicitGeoRes = Object.prototype.hasOwnProperty.call(
+        inspection.manifest.param_overrides,
+        "geocode_resolution_deg",
       );
+      const geocodeEnabled = isMultiSw
+        ? true
+        : Boolean(inspection.effective_params.geocode_enabled ?? true);
+      const geocodeResDeg =
+        isMultiSw && !hasExplicitGeoRes
+          ? 0.00036
+          : Number(inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778);
       const totalBursts = 1 + normalizedExtra.length;
       setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
@@ -813,6 +931,7 @@ export function InsarStandardWorkbenchView({
           geocode_enabled: geocodeEnabled,
           geocode_resolution_deg: geocodeResDeg,
           extra_burst_pairs: normalizedExtra,
+          subswath_groups: normalizedInputs.subswath_groups ?? [],
           esd_enabled: normalizedInputs.esd_enabled,
           overwrite: true,
         });
@@ -1564,7 +1683,7 @@ export function InsarStandardWorkbenchView({
                 : undefined
             }
             localBurstInputs={inspection?.manifest.local_burst_inputs ?? null}
-            onUpdateLocalBurstInputs={(inp) => void handleUpdateLocalBurstInputs(inp)}
+            onUpdateLocalBurstInputs={(inp) => handleUpdateLocalBurstInputs(inp)}
             onPreflightLocalBurst={handlePreflightLocalBurst}
             localBurstPreflightResult={activeBurstPreflightResult}
             localBurstPreflightError={activeBurstPreflightError}

@@ -17,8 +17,12 @@ use crate::xml_meta::BurstPhysicsMeta;
 /// Default 1 arc-second WGS84 grid spacing (~30.8 m at equator, aligned with SRTM/Copernicus DEM).
 pub const DEFAULT_GEOCODE_RESOLUTION_DEG: f64 = 0.000_277_777_777_777_777_8;
 
+/// Default multi-subswath (`IW1+IW2+IW3`) WGS84 grid spacing (~40 m at equator,
+/// matching HyP3 `INT40` so a 250x180 km full frame stays ~28M px within `MAX_GEOCODE_PIXELS`).
+pub const DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG: f64 = 0.000_36;
+
 /// Hard memory safety limit on WGS84 output grid cell count.
-const MAX_GEOCODE_PIXELS: usize = 64_000_000;
+pub const MAX_GEOCODE_PIXELS: usize = 64_000_000;
 
 /// Maximum edge length in pixels for transparent EPSG:3857 MapLibre PNG overlays.
 const MAX_MAP_OVERLAY_EDGE: usize = 2048;
@@ -125,6 +129,86 @@ impl TargetGrid {
                 "intersection WGS84 area is smaller than one pixel".to_string(),
             ));
         }
+        let grid = Self {
+            west_deg: west,
+            north_deg: north,
+            width,
+            height,
+            resolution_deg,
+        };
+        grid.validate()?;
+        Ok(grid)
+    }
+
+    /// Computes the union `TargetGrid` from a non-empty list of `[west, south, east, north]`
+    /// WGS84 bboxes (e.g. across `IW1`, `IW2`, `IW3` subswaths), padded by 2 pixels per edge
+    /// and fail-closed validated against `MAX_GEOCODE_PIXELS`.
+    pub fn from_union_bboxes(
+        bboxes_wsen: &[[f64; 4]],
+        resolution_deg: f64,
+    ) -> Result<Self, BurstL2Error> {
+        if bboxes_wsen.is_empty() {
+            return Err(BurstL2Error::InvalidRequest(
+                "cannot compute TargetGrid union from empty bbox list".to_string(),
+            ));
+        }
+        if !resolution_deg.is_finite() || !(5e-5..=0.05).contains(&resolution_deg) {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "resolution_deg must be finite in [5e-5, 0.05], got {resolution_deg}"
+            )));
+        }
+        let mut west = f64::INFINITY;
+        let mut south = f64::INFINITY;
+        let mut east = f64::NEG_INFINITY;
+        let mut north = f64::NEG_INFINITY;
+        for b in bboxes_wsen {
+            if !b.iter().all(|v| v.is_finite()) {
+                return Err(BurstL2Error::InvalidRequest(
+                    "non-finite WGS84 bbox encountered while building union TargetGrid".to_string(),
+                ));
+            }
+            if !(b[0] < b[2] && b[1] < b[3]) {
+                return Err(BurstL2Error::InvalidRequest(format!(
+                    "degenerate WGS84 bbox [{}, {}, {}, {}] in union TargetGrid",
+                    b[0], b[1], b[2], b[3]
+                )));
+            }
+            west = west.min(b[0]);
+            south = south.min(b[1]);
+            east = east.max(b[2]);
+            north = north.max(b[3]);
+        }
+        let pad = 2.0 * resolution_deg;
+        west = (west - pad).max(-180.0);
+        east = (east + pad).min(180.0);
+        south = (south - pad).max(-85.0);
+        north = (north + pad).min(85.0);
+        if !(west.is_finite()
+            && south.is_finite()
+            && east.is_finite()
+            && north.is_finite()
+            && west < east
+            && south < north)
+        {
+            return Err(BurstL2Error::InvalidRequest(
+                "invalid union WGS84 bounds for TargetGrid".to_string(),
+            ));
+        }
+        let width_f = ((east - west) / resolution_deg).ceil();
+        let height_f = ((north - south) / resolution_deg).ceil();
+        if !width_f.is_finite()
+            || !height_f.is_finite()
+            || width_f <= 0.0
+            || height_f <= 0.0
+            || width_f > (usize::MAX as f64)
+            || height_f > (usize::MAX as f64)
+        {
+            return Err(BurstL2Error::ArithmeticOverflow(
+                "union TargetGrid dimensions".to_string(),
+            ));
+        }
+        let width = width_f as usize;
+        let height = height_f as usize;
         let grid = Self {
             west_deg: west,
             north_deg: north,
@@ -262,6 +346,26 @@ pub struct GeocodedProduct {
     pub lv_phi_rad: Option<Vec<f32>>,
     pub valid_pixel_ratio: f64,
     pub dem_fallback_ratio: f64,
+}
+
+/// Compact subswath geocoded output cropped strictly to its local bounding-box window
+/// `(row_offset, col_offset, local_height, local_width)` on a shared full-frame `TargetGrid`.
+pub struct CroppedGeocodedProduct {
+    pub grid: TargetGrid,
+    pub row_offset: usize,
+    pub col_offset: usize,
+    pub local_height: usize,
+    pub local_width: usize,
+    pub unwrapped_phase: Vec<f32>,
+    pub wrapped_phase: Vec<f32>,
+    pub coherence: Vec<f32>,
+    pub conn_comp: Option<Vec<u8>>,
+    pub dem_hae_m: Option<Vec<f32>>,
+    pub lv_theta_rad: Option<Vec<f32>>,
+    pub lv_phi_rad: Option<Vec<f32>>,
+    pub valid_pixel_count: usize,
+    pub inside_pixel_count: u64,
+    pub dem_fallback_count: u64,
 }
 
 impl GeocodedProduct {
@@ -421,6 +525,32 @@ pub fn geocode_to_wgs84_with_geometry(
     let ml_rg = layers.multilook_range as f64;
     let export_geom = cfg.export_mintpy_geometry;
 
+    // When projecting a single subswath onto a wider shared union TargetGrid, skip
+    // rows/cols guaranteed to lie outside the subswath footprint + topographic margin.
+    let (row_min, row_max, col_min, col_max) = if cfg.target_grid.is_some() {
+        let margin_deg = if dem.is_some() {
+            0.08_f64.max(8.0 * dx)
+        } else {
+            0.03_f64.max(8.0 * dx)
+        };
+        let sub_w = bbox_wsen[0] - margin_deg;
+        let sub_s = bbox_wsen[1] - margin_deg;
+        let sub_e = bbox_wsen[2] + margin_deg;
+        let sub_n = bbox_wsen[3] + margin_deg;
+        let r0 = ((north - sub_n) / dy).floor().max(0.0) as usize;
+        let r1 = (((north - sub_s) / dy).ceil().max(0.0) as usize).min(geo_h);
+        let c0 = ((sub_w - west) / dx).floor().max(0.0) as usize;
+        let c1 = (((sub_e - west) / dx).ceil().max(0.0) as usize).min(geo_w);
+        (
+            r0.min(geo_h),
+            r1.max(r0.min(geo_h)),
+            c0.min(geo_w),
+            c1.max(c0.min(geo_w)),
+        )
+    } else {
+        (0, geo_h, 0, geo_w)
+    };
+
     struct GeoRowOut {
         los: Vec<f32>,
         unw: Vec<f32>,
@@ -468,7 +598,23 @@ pub fn geocode_to_wgs84_with_geometry(
             let mut inside = 0u64;
             let mut eta_hint = eta_mid;
 
-            for col in 0..geo_w {
+            if row < row_min || row >= row_max || col_min >= col_max {
+                return GeoRowOut {
+                    los,
+                    unw,
+                    wrap,
+                    coh,
+                    cc,
+                    dem_h,
+                    lv_theta,
+                    lv_phi,
+                    valid,
+                    fallback,
+                    inside,
+                };
+            }
+
+            for col in col_min..col_max {
                 let lon = west + ((col as f64) + 0.5) * dx;
                 let (h_m, used_fallback) = if let Some(sg) = active_subgrid {
                     match sg.sample_bilinear(lat, lon) {
@@ -645,6 +791,345 @@ pub fn geocode_to_wgs84_with_geometry(
         lv_phi_rad,
         valid_pixel_ratio,
         dem_fallback_ratio,
+    })
+}
+
+/// Backward WGS84 geocoding cropped strictly to the burst/subswath footprint window inside
+/// a shared full-frame `TargetGrid` (avoids allocating full-width NaN padding across subswaths
+/// and omits `los_displacement_mm`, which is recomputed after final merged re-referencing).
+#[allow(clippy::too_many_arguments)]
+pub fn geocode_to_wgs84_cropped(
+    meta: &BurstPhysicsMeta,
+    orbit: &OrbitInterpolator,
+    dem: Option<&GeoTiffDem>,
+    shared_subgrid: Option<&DemSubgrid>,
+    layers: &RadarLayers<'_>,
+    conn_comp_radar: Option<&[u32]>,
+    target_grid: &TargetGrid,
+    export_mintpy_geometry: bool,
+) -> Result<CroppedGeocodedProduct, BurstL2Error> {
+    geocode_to_wgs84_cropped_congruent(
+        meta,
+        orbit,
+        dem,
+        shared_subgrid,
+        layers,
+        conn_comp_radar,
+        target_grid,
+        export_mintpy_geometry,
+        None,
+    )
+}
+
+/// Cropped backward WGS84 geocoding that preserves exact `mod 2*pi` congruence between
+/// `unwrapped_phase` and `wrapped_phase` whenever `reference_wrapped_phase_rad` is supplied
+/// and all 4 bilinear neighbors belong to the finite primary connected component (`conn_comp == 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn geocode_to_wgs84_cropped_congruent(
+    meta: &BurstPhysicsMeta,
+    orbit: &OrbitInterpolator,
+    dem: Option<&GeoTiffDem>,
+    shared_subgrid: Option<&DemSubgrid>,
+    layers: &RadarLayers<'_>,
+    conn_comp_radar: Option<&[u32]>,
+    target_grid: &TargetGrid,
+    export_mintpy_geometry: bool,
+    reference_wrapped_phase_rad: Option<f64>,
+) -> Result<CroppedGeocodedProduct, BurstL2Error> {
+    target_grid.validate()?;
+    let expected = layers
+        .width
+        .checked_mul(layers.height)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("radar layer size".to_string()))?;
+    if layers.unwrapped_phase.len() != expected
+        || layers.wrapped_phase.len() != expected
+        || layers.coherence.len() != expected
+    {
+        return Err(BurstL2Error::InvalidRequest(
+            "radar layers must all match width * height".to_string(),
+        ));
+    }
+    if let Some(cc) = conn_comp_radar {
+        if cc.len() != expected {
+            return Err(BurstL2Error::InvalidRequest(
+                "conn_comp_radar must match width * height".to_string(),
+            ));
+        }
+    }
+
+    let (bbox_wsen, h_range) = meta
+        .geogrid
+        .burst_bounds(meta.lines_per_burst, meta.samples_per_burst);
+    let west = target_grid.west_deg;
+    let north = target_grid.north_deg;
+    let geo_w = target_grid.width;
+    let geo_h = target_grid.height;
+    let dx = target_grid.resolution_deg;
+    let dy = target_grid.resolution_deg;
+
+    let margin_deg = if dem.is_some() {
+        0.08_f64.max(8.0 * dx)
+    } else {
+        0.03_f64.max(8.0 * dx)
+    };
+    let sub_w = bbox_wsen[0] - margin_deg;
+    let sub_s = bbox_wsen[1] - margin_deg;
+    let sub_e = bbox_wsen[2] + margin_deg;
+    let sub_n = bbox_wsen[3] + margin_deg;
+    let row_offset = (((north - sub_n) / dy).floor().max(0.0) as usize).min(geo_h);
+    let row_end = (((north - sub_s) / dy).ceil().max(0.0) as usize)
+        .min(geo_h)
+        .max(row_offset);
+    let col_offset = (((sub_w - west) / dx).floor().max(0.0) as usize).min(geo_w);
+    let col_end = (((sub_e - west) / dx).ceil().max(0.0) as usize)
+        .min(geo_w)
+        .max(col_offset);
+    let local_height = row_end - row_offset;
+    let local_width = col_end - col_offset;
+    let total_local = local_width
+        .checked_mul(local_height)
+        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("cropped geocode size".to_string()))?;
+
+    if total_local == 0 {
+        return Ok(CroppedGeocodedProduct {
+            grid: *target_grid,
+            row_offset,
+            col_offset,
+            local_height: 0,
+            local_width: 0,
+            unwrapped_phase: Vec::new(),
+            wrapped_phase: Vec::new(),
+            coherence: Vec::new(),
+            conn_comp: export_mintpy_geometry.then(Vec::new),
+            dem_hae_m: export_mintpy_geometry.then(Vec::new),
+            lv_theta_rad: export_mintpy_geometry.then(Vec::new),
+            lv_phi_rad: export_mintpy_geometry.then(Vec::new),
+            valid_pixel_count: 0,
+            inside_pixel_count: 0,
+            dem_fallback_count: 0,
+        });
+    }
+
+    let owned_subgrid = if shared_subgrid.is_some() {
+        None
+    } else {
+        match dem {
+            Some(d) => d.extract_subgrid(bbox_wsen, 0.05)?,
+            None => None,
+        }
+    };
+    let active_subgrid = shared_subgrid.or(owned_subgrid.as_ref());
+
+    let mean_height_m = 0.5 * (h_range[0] + h_range[1]);
+    let eta_mid = meta.burst_mid_time_offset_s();
+    let max_line = meta.lines_per_burst.saturating_sub(1) as f64;
+    let max_sample = meta.samples_per_burst.saturating_sub(1) as f64;
+    let ml_az = layers.multilook_azimuth as f64;
+    let ml_rg = layers.multilook_range as f64;
+
+    struct CropRowOut {
+        unw: Vec<f32>,
+        wrap: Vec<f32>,
+        coh: Vec<f32>,
+        cc: Vec<u8>,
+        dem_h: Vec<f32>,
+        lv_theta: Vec<f32>,
+        lv_phi: Vec<f32>,
+        valid: usize,
+        fallback: u64,
+        inside: u64,
+    }
+
+    let rows: Vec<CropRowOut> = (row_offset..row_end)
+        .into_par_iter()
+        .map(|row| {
+            let lat = north - ((row as f64) + 0.5) * dy;
+            let mut unw = vec![f32::NAN; local_width];
+            let mut wrap = vec![f32::NAN; local_width];
+            let mut coh = vec![f32::NAN; local_width];
+            let mut cc = if export_mintpy_geometry {
+                vec![0u8; local_width]
+            } else {
+                Vec::new()
+            };
+            let mut dem_h = if export_mintpy_geometry {
+                vec![f32::NAN; local_width]
+            } else {
+                Vec::new()
+            };
+            let mut lv_theta = if export_mintpy_geometry {
+                vec![f32::NAN; local_width]
+            } else {
+                Vec::new()
+            };
+            let mut lv_phi = if export_mintpy_geometry {
+                vec![f32::NAN; local_width]
+            } else {
+                Vec::new()
+            };
+            let mut valid = 0usize;
+            let mut fallback = 0u64;
+            let mut inside = 0u64;
+            let mut eta_hint = eta_mid;
+
+            for lc in 0..local_width {
+                let col = col_offset + lc;
+                let lon = west + ((col as f64) + 0.5) * dx;
+                let (h_m, used_fallback) = if let Some(sg) = active_subgrid {
+                    match sg.sample_bilinear(lat, lon) {
+                        Some(h) if h.is_finite() => (h, false),
+                        _ => (mean_height_m, true),
+                    }
+                } else if let Some(d) = dem {
+                    match d.sample_bilinear(lat, lon) {
+                        Ok(Some(h)) if h.is_finite() => (h, false),
+                        _ => (mean_height_m, true),
+                    }
+                } else {
+                    (mean_height_m, true)
+                };
+                let x_ecef = llh_to_ecef(lat, lon, h_m);
+                let Ok((line_full, sample_full, _r_m)) =
+                    ground_ecef_to_radar(meta, orbit, x_ecef, eta_hint)
+                else {
+                    continue;
+                };
+                let eta_sol = meta.azimuth_time_at_line(line_full);
+                eta_hint = eta_sol;
+                if line_full < 0.0
+                    || line_full > max_line
+                    || sample_full < 0.0
+                    || sample_full > max_sample
+                {
+                    continue;
+                }
+                let li = line_full.round() as usize;
+                let fv = meta.first_valid_sample[li];
+                let lv = meta.last_valid_sample[li];
+                if fv < 0 || lv < fv || sample_full < (fv as f64) || sample_full > (lv as f64) {
+                    continue;
+                }
+                inside += 1;
+                if used_fallback {
+                    fallback += 1;
+                }
+                let l_ml = (line_full + 0.5) / ml_az - 0.5;
+                let s_ml = (sample_full + 0.5) / ml_rg - 0.5;
+                let u_val = sample_scalar_bilinear(
+                    layers.unwrapped_phase,
+                    layers.width,
+                    layers.height,
+                    l_ml,
+                    s_ml,
+                );
+                let w_val = match reference_wrapped_phase_rad {
+                    Some(ref_w) if ref_w.is_finite() => sample_phase_congruent_bilinear(
+                        layers.wrapped_phase,
+                        layers.unwrapped_phase,
+                        conn_comp_radar,
+                        layers.width,
+                        layers.height,
+                        l_ml,
+                        s_ml,
+                        ref_w,
+                    ),
+                    _ => sample_phase_unit_bilinear(
+                        layers.wrapped_phase,
+                        layers.width,
+                        layers.height,
+                        l_ml,
+                        s_ml,
+                    ),
+                };
+                let c_val = sample_scalar_bilinear(
+                    layers.coherence,
+                    layers.width,
+                    layers.height,
+                    l_ml,
+                    s_ml,
+                );
+                wrap[lc] = w_val;
+                coh[lc] = c_val;
+                unw[lc] = u_val;
+                if export_mintpy_geometry {
+                    dem_h[lc] = h_m as f32;
+                    if let Ok(sat) = orbit.evaluate_offset(meta.burst_start_time, eta_sol) {
+                        let (th, ph) = compute_los_enu_angles(x_ecef, sat.pos, lat, lon);
+                        lv_theta[lc] = th;
+                        lv_phi[lc] = ph;
+                    }
+                    if let Some(cc_grid) = conn_comp_radar {
+                        cc[lc] =
+                            sample_label_nearest(cc_grid, layers.width, layers.height, l_ml, s_ml);
+                    }
+                }
+                if w_val.is_finite() || c_val.is_finite() || u_val.is_finite() {
+                    valid += 1;
+                }
+            }
+
+            CropRowOut {
+                unw,
+                wrap,
+                coh,
+                cc,
+                dem_h,
+                lv_theta,
+                lv_phi,
+                valid,
+                fallback,
+                inside,
+            }
+        })
+        .collect();
+
+    let mut unwrapped_phase = Vec::with_capacity(total_local);
+    let mut wrapped_phase = Vec::with_capacity(total_local);
+    let mut coherence = Vec::with_capacity(total_local);
+    let mut conn_comp = export_mintpy_geometry.then(|| Vec::with_capacity(total_local));
+    let mut dem_hae_m = export_mintpy_geometry.then(|| Vec::with_capacity(total_local));
+    let mut lv_theta_rad = export_mintpy_geometry.then(|| Vec::with_capacity(total_local));
+    let mut lv_phi_rad = export_mintpy_geometry.then(|| Vec::with_capacity(total_local));
+    let mut valid_pixel_count = 0usize;
+    let mut inside_pixel_count = 0u64;
+    let mut dem_fallback_count = 0u64;
+    for r in rows {
+        unwrapped_phase.extend(r.unw);
+        wrapped_phase.extend(r.wrap);
+        coherence.extend(r.coh);
+        if let Some(ref mut v) = conn_comp {
+            v.extend(r.cc);
+        }
+        if let Some(ref mut v) = dem_hae_m {
+            v.extend(r.dem_h);
+        }
+        if let Some(ref mut v) = lv_theta_rad {
+            v.extend(r.lv_theta);
+        }
+        if let Some(ref mut v) = lv_phi_rad {
+            v.extend(r.lv_phi);
+        }
+        valid_pixel_count += r.valid;
+        inside_pixel_count += r.inside;
+        dem_fallback_count += r.fallback;
+    }
+
+    Ok(CroppedGeocodedProduct {
+        grid: *target_grid,
+        row_offset,
+        col_offset,
+        local_height,
+        local_width,
+        unwrapped_phase,
+        wrapped_phase,
+        coherence,
+        conn_comp,
+        dem_hae_m,
+        lv_theta_rad,
+        lv_phi_rad,
+        valid_pixel_count,
+        inside_pixel_count,
+        dem_fallback_count,
     })
 }
 
@@ -1079,6 +1564,79 @@ pub fn sample_scalar_bilinear(
     } else {
         f32::NAN
     }
+}
+
+/// Wraps any finite angle in radians into `(-pi, pi]`.
+#[inline]
+fn wrap_to_pi(rad: f64) -> f64 {
+    let w =
+        (rad + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+    if w <= -std::f64::consts::PI {
+        std::f64::consts::PI
+    } else {
+        w
+    }
+}
+
+/// Bilinearly interpolates wrapped phase with exact `mod 2*pi` congruence to
+/// `unwrapped_phase` when all 4 contributing neighbors have finite unwrapped phase
+/// and belong to the primary connected component (`conn_comp == 1`). Falls back to
+/// complex unit-vector interpolation when unwrap is NaN or crosses a component boundary.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_phase_congruent_bilinear(
+    wrapped: &[f32],
+    unwrapped: &[f32],
+    conn_comp_radar: Option<&[u32]>,
+    width: usize,
+    height: usize,
+    row: f64,
+    col: f64,
+    reference_wrapped_phase_rad: f64,
+) -> f32 {
+    if width == 0
+        || height == 0
+        || !row.is_finite()
+        || !col.is_finite()
+        || !reference_wrapped_phase_rad.is_finite()
+        || row < -0.5
+        || col < -0.5
+        || row > (height as f64) - 0.5
+        || col > (width as f64) - 0.5
+    {
+        return f32::NAN;
+    }
+    let r_clamped = row.clamp(0.0, (height - 1) as f64);
+    let c_clamped = col.clamp(0.0, (width - 1) as f64);
+    let r0 = r_clamped.floor() as usize;
+    let c0 = c_clamped.floor() as usize;
+    let r1 = (r0 + 1).min(height - 1);
+    let c1 = (c0 + 1).min(width - 1);
+    let fr = r_clamped - (r0 as f64);
+    let fc = c_clamped - (c0 as f64);
+
+    let idxs = [
+        r0 * width + c0,
+        r0 * width + c1,
+        r1 * width + c0,
+        r1 * width + c1,
+    ];
+    let weights = [
+        (1.0 - fr) * (1.0 - fc),
+        (1.0 - fr) * fc,
+        fr * (1.0 - fc),
+        fr * fc,
+    ];
+    let all_primary_unw = idxs
+        .iter()
+        .all(|&idx| unwrapped[idx].is_finite() && conn_comp_radar.is_none_or(|cc| cc[idx] == 1));
+    if all_primary_unw {
+        let mut interp_unw = 0.0f64;
+        for (&idx, &w) in idxs.iter().zip(weights.iter()) {
+            interp_unw += (unwrapped[idx] as f64) * w;
+        }
+        return wrap_to_pi(interp_unw + reference_wrapped_phase_rad) as f32;
+    }
+    sample_phase_unit_bilinear(wrapped, width, height, row, col)
 }
 
 /// Complex unit-vector bilinear interpolation for cyclic wrapped phase (`[-pi, +pi]`),

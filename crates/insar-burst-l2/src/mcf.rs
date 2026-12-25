@@ -2040,6 +2040,7 @@ fn integrate_mcf_solution(
         los_displacement_mm,
         conn_comp,
         reference_pixel,
+        reference_wrapped_phase_rad: comp_ref_wrap.get(1).copied().unwrap_or(0.0),
         residue_count,
         residue_density,
         connected_components: active_comp_count,
