@@ -1210,3 +1210,55 @@ export function channelReadinessFromViews(views: AgentChannelView[]): ChannelRea
       : t("agent.channels.unconfigured"),
   };
 }
+
+import type { CompactionStatusEvent } from "./workspaceComputeTypes.ts";
+
+/**
+ * Extracts the latest `compaction_status` event emitted by the backend
+ * Pinned-Context Compaction engine from a session event stream.
+ */
+export function extractLatestCompactionStatus(
+  events: readonly AgentStreamEvent[],
+): CompactionStatusEvent | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    const kind = String((ev as { kind?: unknown }).kind ?? "");
+    if (kind !== "compaction_status") continue;
+    const payload = (ev.payload ?? {}) as Record<string, unknown>;
+    const phase = payload.phase;
+    if (phase !== "started" && phase !== "completed" && phase !== "failed") continue;
+    return {
+      phase,
+      before_tokens: Number(payload.before_tokens ?? 0),
+      after_tokens: Number(payload.after_tokens ?? 0),
+      compacted_turns: Number(payload.compacted_turns ?? 0),
+      preserved_aoi: Boolean(payload.preserved_aoi),
+      preserved_constraints_count: Number(payload.preserved_constraints_count ?? 0),
+      preserved_mounts_count: Number(payload.preserved_mounts_count ?? 0),
+      error_code: typeof payload.error_code === "string" ? payload.error_code : null,
+    };
+  }
+  return null;
+}
+
+/**
+ * Collects all `steer_id` and `optimistic_id` values confirmed by `steer_applied`
+ * stream events so the UI reconciles queued steer pills without duplicate bubbles.
+ */
+export function extractAppliedSteerIds(
+  events: readonly AgentStreamEvent[],
+): Set<string> {
+  const applied = new Set<string>();
+  for (const ev of events) {
+    const kind = String((ev as { kind?: unknown }).kind ?? "");
+    if (kind !== "steer_applied") continue;
+    const payload = (ev.payload ?? {}) as Record<string, unknown>;
+    if (typeof payload.steer_id === "string" && payload.steer_id) {
+      applied.add(payload.steer_id);
+    }
+    if (typeof payload.optimistic_id === "string" && payload.optimistic_id) {
+      applied.add(payload.optimistic_id);
+    }
+  }
+  return applied;
+}

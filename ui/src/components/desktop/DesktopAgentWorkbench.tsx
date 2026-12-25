@@ -15,6 +15,23 @@ import {
   type SessionLedgerMeta,
 } from "./agent/threadStateLedger";
 import { buildSessionTaskCardLedger } from "./agent/taskCardLedger";
+import { WorkspaceV2Bar } from "./workspace/WorkspaceV2Bar";
+import { GeoComputeLineagePanel } from "./compute/GeoComputeLineagePanel";
+import { GeoLineageDrawer } from "./compute/GeoLineageDrawer";
+import {
+  agentRunSteer,
+  agentRunSteerClear,
+  agentRunSteerWithdraw,
+} from "@/lib/workspaceComputeBridge";
+import {
+  extractAppliedSteerIds,
+  extractLatestCompactionStatus,
+} from "@/shell/api/agentStreamLogic";
+import type {
+  SteerChannel,
+  SteerItem,
+  WorkspaceDetailView,
+} from "@/shell/api/workspaceComputeTypes";
 
 /**
  * DesktopAgentWorkbench.tsx
@@ -3465,6 +3482,71 @@ function saveStoredSessionDraft(key: string, value: string): void {
     >
   >([]);
   const [isSteering, setIsSteering] = useState(false);
+  const [activeWorkspaceV2, setActiveWorkspaceV2] = useState<WorkspaceDetailView | null>(null);
+  const [lineageDrawerState, setLineageDrawerState] = useState<{
+    open: boolean;
+    workspaceId: string | null;
+    runId: string | null;
+  }>({ open: false, workspaceId: null, runId: null });
+  const [steerQueueItems, setSteerQueueItems] = useState<SteerItem[]>([]);
+  const appliedSteerIds = useMemo(() => extractAppliedSteerIds(events), [events]);
+  const visibleSteerQueue = useMemo(
+    () =>
+      steerQueueItems.filter(
+        (item) =>
+          !appliedSteerIds.has(item.steer_id) &&
+          (!item.optimistic_id || !appliedSteerIds.has(item.optimistic_id))
+      ),
+    [steerQueueItems, appliedSteerIds]
+  );
+  const latestCompactionStatus = useMemo(
+    () => extractLatestCompactionStatus(events),
+    [events]
+  );
+  useEffect(() => {
+    if (!activeRunId) setSteerQueueItems([]);
+  }, [activeRunId]);
+  const handleEnqueueSteer = useCallback(
+    async (channel: SteerChannel, text: string) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid || !activeRunId) return;
+      const optimisticId = `opt-${Date.now()}`;
+      try {
+        const item = await agentRunSteer(sid, activeRunId, channel, text, optimisticId);
+        setSteerQueueItems((prev) => [...prev, item]);
+      } catch (err) {
+        setActionError(
+          t("agent.steerQueue.enqueueError", {
+            error: String(err),
+          })
+        );
+      }
+    },
+    [activeRunId, t]
+  );
+  const handleWithdrawSteer = useCallback(
+    async (steerId: string) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid || !activeRunId) return;
+      try {
+        await agentRunSteerWithdraw(sid, activeRunId, steerId);
+        setSteerQueueItems((prev) => prev.filter((item) => item.steer_id !== steerId));
+      } catch {
+        // ignore if already consumed
+      }
+    },
+    [activeRunId]
+  );
+  const handleClearSteerQueue = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid || !activeRunId) return;
+    try {
+      await agentRunSteerClear(sid, activeRunId);
+      setSteerQueueItems([]);
+    } catch {
+      // ignore if already cleared
+    }
+  }, [activeRunId]);
   const regenInFlightRef = useRef(false);
   const [regenInFlight, setRegenInFlight] = useState(false);
   const pendingSteerPayloadRef = useRef<{
@@ -7626,11 +7708,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
           )}
 
           {panelTab === "files" && (
-            <ArtifactFilesPanel
-              files={sessionExportedFiles}
-              selectedPath={filesPanelSelectedPath}
-              onSelectPath={setFilesPanelSelectedPath}
-            />
+            <div className="flex h-full min-h-0 flex-col">
+              <div className="min-h-0 flex-1 overflow-auto">
+                <ArtifactFilesPanel
+                  files={sessionExportedFiles}
+                  selectedPath={filesPanelSelectedPath}
+                  onSelectPath={setFilesPanelSelectedPath}
+                />
+              </div>
+              <GeoComputeLineagePanel
+                workspaceId={activeWorkspaceV2?.workspace.workspace_id ?? null}
+                onOpenLineageDrawer={(wsId, runId) =>
+                  setLineageDrawerState({ open: true, workspaceId: wsId, runId: runId ?? null })
+                }
+              />
+            </div>
           )}
         </div>
       </aside>
@@ -7687,6 +7779,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
             </div>
           </div>
         )}
+
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-3 py-1.5">
+          <WorkspaceV2Bar onActiveWorkspaceChange={setActiveWorkspaceV2} />
+        </div>
 
         {/* 主体分栏：对话区与右侧面板 (.agent-split) */}
         <div
@@ -8370,6 +8466,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   void handleLocateToolRoundOnMap(round, focusTarget)
                                 }
                                 onViewOnMap={() => void handleFocusScenesOnMap(focusTarget)}
+                                onOpenLineage={(wsId, runId) =>
+                                  setLineageDrawerState({ open: true, workspaceId: wsId, runId })
+                                }
                               />
 
                               {!foldMeta && searchCard && (
@@ -9133,6 +9232,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         onSteerQueued={handleSteerQueued}
                         onEditQueued={handleEditQueued}
                         onRemoveQueued={handleRemoveQueued}
+                        isRunning={Boolean(activeRunId)}
+                        steerQueue={visibleSteerQueue}
+                        onEnqueueSteer={handleEnqueueSteer}
+                        onWithdrawSteer={handleWithdrawSteer}
+                        onClearSteerQueue={handleClearSteerQueue}
                         workbenchHandoff={
                           pendingWorkbenchHandoff && workbenchHandoffLabel
                             ? {
@@ -9184,6 +9288,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
                     contextRuns={calibratedContextRuns}
                     contextEvents={events}
+                    compactionStatus={latestCompactionStatus}
                     permissionView={displayedPermissionViewValue}
                     permissionStatus={permissionStatus}
                     permissionPending={pendingSessionMode !== null}
@@ -9309,6 +9414,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
         images={messageLightbox?.images ?? []}
         initialIndex={messageLightbox?.initialIndex ?? 0}
         onClose={() => setMessageLightbox(null)}
+      />
+
+      <GeoLineageDrawer
+        open={lineageDrawerState.open}
+        workspaceId={lineageDrawerState.workspaceId ?? activeWorkspaceV2?.workspace.workspace_id ?? null}
+        initialRunId={lineageDrawerState.runId}
+        onClose={() => setLineageDrawerState((prev) => ({ ...prev, open: false }))}
       />
     </div>
   );

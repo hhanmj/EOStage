@@ -10,6 +10,7 @@ import type {
   CreateTaskOptions,
 } from "../shell/api/types.ts";
 import type { DesktopAgentBridge } from "../shell/api/agentBridgeTypes.ts";
+export type * from "../shell/api/workspaceComputeTypes.ts";
 import type {
   AppendTaskFromSourceBatchRequest,
   ApplicationSearchProgress,

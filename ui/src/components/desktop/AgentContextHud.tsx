@@ -9,7 +9,8 @@
  */
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Gauge, Database } from "lucide-react";
+import { AlertTriangle, Archive, Gauge, Database, Loader2 } from "lucide-react";
+import type { CompactionStatusEvent } from "@/shell/api/workspaceComputeTypes";
 import { cn } from "@/lib/utils";
 import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import {
@@ -33,6 +34,7 @@ export interface AgentContextHudProps {
   modelLabel?: string;
   compact?: boolean;
   compactionPulse?: boolean;
+  compactionStatus?: CompactionStatusEvent | null;
   onOpenSettings?: () => void;
 }
 
@@ -162,6 +164,7 @@ export function AgentContextHud({
   modelLabel,
   compact = false,
   compactionPulse = false,
+  compactionStatus = null,
 }: AgentContextHudProps) {
   const { t } = useI18n();
   const [hudMode, setHudMode] = useState<ContextHudMode>(
@@ -435,6 +438,40 @@ export function AgentContextHud({
       onMouseLeave={() => setHoveredTab(null)}
       className="relative inline-flex flex-nowrap items-center gap-1 select-none shrink-0"
     >
+      {compactionStatus && (
+        <button
+          type="button"
+          data-testid="agent-compaction-indicator"
+          onClick={() => handlePillClick("context")}
+          title={t("agent.compaction.tokenDelta", {
+            before: formatCompactTokens(compactionStatus.before_tokens),
+            after: formatCompactTokens(compactionStatus.after_tokens),
+          })}
+          className={cn(
+            "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+            compactionStatus.phase === "failed"
+              ? "border-sp-danger-text/30 bg-sp-danger-bg text-sp-danger-text"
+              : compactionStatus.phase === "started"
+                ? "border-sp-line bg-sp-hover text-sp-accent"
+                : "border-sp-line bg-sp-success-bg text-sp-success-text"
+          )}
+        >
+          {compactionStatus.phase === "started" ? (
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+          ) : compactionStatus.phase === "failed" ? (
+            <AlertTriangle className="h-3 w-3 shrink-0" />
+          ) : (
+            <Archive className="h-3 w-3 shrink-0" />
+          )}
+          <span className="truncate">
+            {compactionStatus.phase === "started"
+              ? t("agent.compaction.startedBadge")
+              : compactionStatus.phase === "failed"
+                ? t("agent.compaction.failedBadge")
+                : t("agent.compaction.completedBadge")}
+          </span>
+        </button>
+      )}
       {/* 详细模式 (`pro`)：底栏仅保留核心无重复指标（轮步 / 总用量 / 纯圆环），细节下沉至对应浮层 */}
       {isPro && (
         <>
@@ -759,6 +796,52 @@ export function AgentContextHud({
                         tokens: formatCompactTokens(snap.remainingToCompactTokens),
                       })}
                     </div>
+                  </div>
+                )}
+                {compactionStatus && (
+                  <div
+                    data-testid="agent-compaction-details"
+                    className="mt-1.5 space-y-1 border-t border-sp-line pt-1.5 text-xs text-sp-text-secondary"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span>
+                        {t("agent.compaction.tokenDelta", {
+                          before: formatCompactTokens(compactionStatus.before_tokens),
+                          after: formatCompactTokens(compactionStatus.after_tokens),
+                        })}
+                      </span>
+                      <span className="text-sp-text-muted">
+                        {t("agent.compaction.compactedTurns", {
+                          count: compactionStatus.compacted_turns,
+                        })}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {compactionStatus.preserved_aoi && (
+                        <span className="rounded-full bg-sp-card px-2 py-0.5 text-xs text-sp-text">
+                          {t("agent.compaction.preservedAoi")}
+                        </span>
+                      )}
+                      {compactionStatus.preserved_constraints_count > 0 && (
+                        <span className="rounded-full bg-sp-card px-2 py-0.5 text-xs text-sp-text">
+                          {t("agent.compaction.preservedConstraints", {
+                            count: compactionStatus.preserved_constraints_count,
+                          })}
+                        </span>
+                      )}
+                      {compactionStatus.preserved_mounts_count > 0 && (
+                        <span className="rounded-full bg-sp-card px-2 py-0.5 text-xs text-sp-text">
+                          {t("agent.compaction.preservedMounts", {
+                            count: compactionStatus.preserved_mounts_count,
+                          })}
+                        </span>
+                      )}
+                    </div>
+                    {compactionStatus.error_code && (
+                      <div className="text-xs text-sp-danger-text">
+                        {t("agent.compaction.errorCode", { code: compactionStatus.error_code })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

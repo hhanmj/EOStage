@@ -28,6 +28,27 @@ import type {
   AgentQuestionItem,
   AgentQuestionStatus,
 } from "../../lib/generated/v3-contracts.ts";
+import type {
+  WorkspaceRecord,
+  WorkspaceSummaryView,
+  WorkspaceDetailView,
+  WorkspaceDataMountView,
+  WorkspaceSpatialContext,
+  PythonEnvView,
+  WorkspaceCreatePayload,
+  WorkspaceUpdatePayload,
+  WorkspaceMountUpsertPayload,
+  WorkspaceSpatialUpdatePayload,
+  RunManifestView,
+  WorkspaceLineageView,
+  LineageVerifyView,
+  QuicklookDataUrlView,
+  ReproScriptExportView,
+  SteerChannel,
+  SteerItem,
+  PinnedConstraint,
+} from "./workspaceComputeTypes.ts";
+export type * from "./workspaceComputeTypes.ts";
 
 export type {
   AgentWorkItem,
@@ -189,4 +210,33 @@ export type DesktopAgentBridge = {
   permissionModeSetSession(sessionId: string, mode: AgentPermissionMode | null): Promise<AgentPermissionModeView>;
   stopAll(): Promise<AgentStopAllResult>;
   activityStatus(): Promise<AgentActivityStatus>;
+  workspaceV2List?(includeArchived?: boolean): Promise<WorkspaceSummaryView[]>;
+  workspaceV2GetDetail?(workspaceId: string): Promise<WorkspaceDetailView>;
+  workspaceV2Create?(payload: WorkspaceCreatePayload): Promise<WorkspaceDetailView>;
+  workspaceV2Update?(payload: WorkspaceUpdatePayload): Promise<WorkspaceDetailView>;
+  workspaceV2Archive?(workspaceId: string, archived?: boolean): Promise<WorkspaceRecord>;
+  workspaceV2Delete?(workspaceId: string): Promise<void>;
+  workspaceV2SelectActive?(workspaceId: string): Promise<WorkspaceDetailView>;
+  workspaceV2MountsList?(workspaceId: string): Promise<WorkspaceDataMountView[]>;
+  workspaceV2MountUpsert?(payload: WorkspaceMountUpsertPayload): Promise<WorkspaceDataMountView>;
+  workspaceV2MountRemove?(workspaceId: string, aliasOrMountId: string): Promise<boolean>;
+  workspaceV2SpatialSave?(workspaceId: string, spatial: WorkspaceSpatialUpdatePayload): Promise<WorkspaceSpatialContext>;
+  workspaceV2SpatialUpdate?(workspaceId: string, spatial: WorkspaceSpatialUpdatePayload): Promise<WorkspaceSpatialContext>;
+  workspaceV2SyncManifest?(workspaceId: string): Promise<WorkspaceDetailView>;
+  workspaceV2ListPythonEnvs?(workspaceId?: string | null): Promise<PythonEnvView[]>;
+  workspaceV2PickDirectory?(title?: string | null, defaultPath?: string | null): Promise<string | null>;
+  computeReadRunManifest?(workspaceId: string, runId: string): Promise<RunManifestView>;
+  computeReadLineageEntries?(workspaceId: string, limit?: number | null): Promise<WorkspaceLineageView>;
+  computeReadWorkspaceLineage?(workspaceId: string, limit?: number | null): Promise<WorkspaceLineageView>;
+  computeVerifyLineageChain?(workspaceId: string): Promise<LineageVerifyView>;
+  computeReadQuicklookDataUrl?(workspaceId: string, pngRelPath: string): Promise<QuicklookDataUrlView>;
+  computeExportReproScript?(workspaceId: string, runId: string): Promise<ReproScriptExportView>;
+  runSteer?(sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null): Promise<SteerItem>;
+  runSteerEnqueue?(sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null): Promise<SteerItem>;
+  runSteerList?(sessionId: string, runId: string, channel?: SteerChannel | null): Promise<SteerItem[]>;
+  runSteerWithdraw?(sessionId: string, runId: string, steerId: string): Promise<boolean>;
+  runSteerClear?(sessionId: string, runId: string, channel?: SteerChannel | null): Promise<number>;
+  sessionPinnedConstraintsList?(sessionId: string): Promise<PinnedConstraint[]>;
+  sessionPinnedConstraintsUpsert?(sessionId: string, constraint: PinnedConstraint): Promise<PinnedConstraint[]>;
+  sessionPinnedConstraintsRemove?(sessionId: string, constraintId: string): Promise<PinnedConstraint[]>;
 };

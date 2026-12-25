@@ -68,6 +68,7 @@ import {
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentContextHud } from "./AgentContextHud";
+import type { CompactionStatusEvent } from "@/shell/api/workspaceComputeTypes";
 import { resolveActiveModelMeta } from "@/shell/api/channelModels";
 import { readSessionModelSelection } from "@/shell/api/agentModelSelectionMemory";
 import {
@@ -141,6 +142,7 @@ export interface AgentComposerProps {
   onOpenPerfSettings?: () => void;
   contextRuns?: readonly ContextTelemetryRunSummary[];
   contextEvents?: readonly ContextTelemetryEventLike[];
+  compactionStatus?: CompactionStatusEvent | null;
   permissionView: AgentPermissionModeView | null;
   permissionStatus: "loading" | "ready" | "error";
   permissionPending?: boolean;
@@ -225,6 +227,7 @@ export function AgentComposer({
   onChannelGoSettings,
   contextRuns = [],
   contextEvents = [],
+  compactionStatus = null,
   permissionView,
   permissionStatus,
   permissionPending = false,
@@ -1598,6 +1601,7 @@ export function AgentComposer({
                 maxContextTokens={activeModelMeta.contextWindow}
                 modelLabel={activeModelMeta.modelLabel}
                 compact={compact}
+                compactionStatus={compactionStatus}
               />
 
               <AgentModelPicker

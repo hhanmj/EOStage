@@ -33,6 +33,24 @@ import type {
   AgentWebSearchSettingsSave,
   AgentWebSearchSettingsView,
   AgentWebSearchTestResult,
+  WorkspaceRecord,
+  WorkspaceSummaryView,
+  WorkspaceDetailView,
+  WorkspaceDataMountView,
+  WorkspaceSpatialContext,
+  PythonEnvView,
+  WorkspaceCreatePayload,
+  WorkspaceUpdatePayload,
+  WorkspaceMountUpsertPayload,
+  WorkspaceSpatialUpdatePayload,
+  RunManifestView,
+  WorkspaceLineageView,
+  LineageVerifyView,
+  QuicklookDataUrlView,
+  ReproScriptExportView,
+  SteerChannel,
+  SteerItem,
+  PinnedConstraint,
 } from "../shell/api/agentBridgeTypes.ts";
 import { t } from "../i18n/index.ts";
 import { explainMessageKey } from "../shell/api/errorExplanations.ts";
@@ -5856,6 +5874,65 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("agent_stop_all") as Promise<AgentStopAllResult>,
       activityStatus: () =>
         dependencies.invoke("agent_activity_status") as Promise<AgentActivityStatus>,
+      workspaceV2List: (includeArchived?: boolean) =>
+        dependencies.invoke("workspace_v2_list", { includeArchived: includeArchived ?? null }) as Promise<WorkspaceSummaryView[]>,
+      workspaceV2GetDetail: (workspaceId: string) =>
+        dependencies.invoke("workspace_v2_get_detail", { workspaceId }) as Promise<WorkspaceDetailView>,
+      workspaceV2Create: (payload: WorkspaceCreatePayload) =>
+        dependencies.invoke("workspace_v2_create", { payload }) as Promise<WorkspaceDetailView>,
+      workspaceV2Update: (payload: WorkspaceUpdatePayload) =>
+        dependencies.invoke("workspace_v2_update", { payload }) as Promise<WorkspaceDetailView>,
+      workspaceV2Archive: (workspaceId: string, archived?: boolean) =>
+        dependencies.invoke("workspace_v2_archive", { workspaceId, archived: archived ?? null }) as Promise<WorkspaceRecord>,
+      workspaceV2Delete: async (workspaceId: string) => {
+        await dependencies.invoke("workspace_v2_delete", { workspaceId });
+      },
+      workspaceV2SelectActive: (workspaceId: string) =>
+        dependencies.invoke("workspace_v2_select_active", { workspaceId }) as Promise<WorkspaceDetailView>,
+      workspaceV2MountsList: (workspaceId: string) =>
+        dependencies.invoke("workspace_v2_mounts_list", { workspaceId }) as Promise<WorkspaceDataMountView[]>,
+      workspaceV2MountUpsert: (payload: WorkspaceMountUpsertPayload) =>
+        dependencies.invoke("workspace_v2_mount_upsert", { payload }) as Promise<WorkspaceDataMountView>,
+      workspaceV2MountRemove: (workspaceId: string, aliasOrMountId: string) =>
+        dependencies.invoke("workspace_v2_mount_remove", { workspaceId, aliasOrMountId }) as Promise<boolean>,
+      workspaceV2SpatialSave: (workspaceId: string, spatial: WorkspaceSpatialUpdatePayload) =>
+        dependencies.invoke("workspace_v2_spatial_save", { workspaceId, spatial }) as Promise<WorkspaceSpatialContext>,
+      workspaceV2SpatialUpdate: (workspaceId: string, spatial: WorkspaceSpatialUpdatePayload) =>
+        dependencies.invoke("workspace_v2_spatial_update", { workspaceId, spatial }) as Promise<WorkspaceSpatialContext>,
+      workspaceV2SyncManifest: (workspaceId: string) =>
+        dependencies.invoke("workspace_v2_sync_manifest", { workspaceId }) as Promise<WorkspaceDetailView>,
+      workspaceV2ListPythonEnvs: (workspaceId?: string | null) =>
+        dependencies.invoke("workspace_v2_list_python_envs", { workspaceId: workspaceId ?? null }) as Promise<PythonEnvView[]>,
+      workspaceV2PickDirectory: (title?: string | null, defaultPath?: string | null) =>
+        dependencies.invoke("workspace_v2_pick_directory", { title: title ?? null, defaultPath: defaultPath ?? null }) as Promise<string | null>,
+      computeReadRunManifest: (workspaceId: string, runId: string) =>
+        dependencies.invoke("compute_read_run_manifest", { workspaceId, runId }) as Promise<RunManifestView>,
+      computeReadLineageEntries: (workspaceId: string, limit?: number | null) =>
+        dependencies.invoke("compute_read_lineage_entries", { workspaceId, limit: limit ?? null }) as Promise<WorkspaceLineageView>,
+      computeReadWorkspaceLineage: (workspaceId: string, limit?: number | null) =>
+        dependencies.invoke("compute_read_workspace_lineage", { workspaceId, limit: limit ?? null }) as Promise<WorkspaceLineageView>,
+      computeVerifyLineageChain: (workspaceId: string) =>
+        dependencies.invoke("compute_verify_lineage_chain", { workspaceId }) as Promise<LineageVerifyView>,
+      computeReadQuicklookDataUrl: (workspaceId: string, pngRelPath: string) =>
+        dependencies.invoke("compute_read_quicklook_data_url", { workspaceId, pngRelPath }) as Promise<QuicklookDataUrlView>,
+      computeExportReproScript: (workspaceId: string, runId: string) =>
+        dependencies.invoke("compute_export_repro_script", { workspaceId, runId }) as Promise<ReproScriptExportView>,
+      runSteer: (sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null) =>
+        dependencies.invoke("agent_run_steer", { sessionId, runId, channel, text, optimisticId: optimisticId ?? null }) as Promise<SteerItem>,
+      runSteerEnqueue: (sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null) =>
+        dependencies.invoke("agent_run_steer_enqueue", { sessionId, runId, channel, text, optimisticId: optimisticId ?? null }) as Promise<SteerItem>,
+      runSteerList: (sessionId: string, runId: string, channel?: SteerChannel | null) =>
+        dependencies.invoke("agent_run_steer_list", { sessionId, runId, channel: channel ?? null }) as Promise<SteerItem[]>,
+      runSteerWithdraw: (sessionId: string, runId: string, steerId: string) =>
+        dependencies.invoke("agent_run_steer_withdraw", { sessionId, runId, steerId }) as Promise<boolean>,
+      runSteerClear: (sessionId: string, runId: string, channel?: SteerChannel | null) =>
+        dependencies.invoke("agent_run_steer_clear", { sessionId, runId, channel: channel ?? null }) as Promise<number>,
+      sessionPinnedConstraintsList: (sessionId: string) =>
+        dependencies.invoke("agent_session_pinned_constraints_list", { sessionId }) as Promise<PinnedConstraint[]>,
+      sessionPinnedConstraintsUpsert: (sessionId: string, constraint: PinnedConstraint) =>
+        dependencies.invoke("agent_session_pinned_constraints_upsert", { sessionId, constraint }) as Promise<PinnedConstraint[]>,
+      sessionPinnedConstraintsRemove: (sessionId: string, constraintId: string) =>
+        dependencies.invoke("agent_session_pinned_constraints_remove", { sessionId, constraintId }) as Promise<PinnedConstraint[]>,
     },
     app: {
       getInfo: async () => {

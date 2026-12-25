@@ -6,7 +6,7 @@
  * 2. 平时默认收拢展示「当前研究区 · 已检出影像数 · 已勾选景数 · 本会话下载任务进度」速览，点击直达右侧分屏地图或任务面板。
  */
 
-import React from "react";
+import React, { useState } from "react";
 import {
   CheckSquare,
   Download,
@@ -15,11 +15,14 @@ import {
   MapPin,
   Paperclip,
   Pencil,
+  SendHorizontal,
+  Trash2,
   X,
   Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import type { SteerChannel, SteerItem } from "@/shell/api/workspaceComputeTypes";
 
 export interface QueuedComposerMessage {
   id: string;
@@ -45,6 +48,11 @@ export interface AgentComposerEyebrowProps {
   onSteerQueued: (id: string) => void;
   onEditQueued: (id: string) => void;
   onRemoveQueued: (id: string) => void;
+  isRunning?: boolean;
+  steerQueue?: readonly SteerItem[];
+  onEnqueueSteer?: (channel: SteerChannel, text: string) => Promise<void> | void;
+  onWithdrawSteer?: (steerId: string) => Promise<void> | void;
+  onClearSteerQueue?: () => Promise<void> | void;
   workbenchHandoff?: {
     label: string;
     onDismiss: () => void;
@@ -70,11 +78,41 @@ export function AgentComposerEyebrow({
   onSteerQueued,
   onEditQueued,
   onRemoveQueued,
+  isRunning = false,
+  steerQueue = [],
+  onEnqueueSteer,
+  onWithdrawSteer,
+  onClearSteerQueue,
   workbenchHandoff = null,
 }: AgentComposerEyebrowProps) {
   const { t } = useI18n();
+  const [steerDraft, setSteerDraft] = useState("");
+  const [steerChannel, setSteerChannel] = useState<SteerChannel>("steer");
+  const [submittingSteer, setSubmittingSteer] = useState(false);
 
-  if (isSteering || queuedMessages.length > 0) {
+  const handleSteerSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = steerDraft.trim();
+    if (!trimmed || !onEnqueueSteer || submittingSteer) return;
+    setSubmittingSteer(true);
+    try {
+      await onEnqueueSteer(steerChannel, trimmed);
+      setSteerDraft("");
+    } finally {
+      setSubmittingSteer(false);
+    }
+  };
+
+  const steerChannelLabel = (ch: SteerChannel) =>
+    ch === "follow_up"
+      ? t("agent.steerQueue.channelFollowUp")
+      : ch === "aside"
+        ? t("agent.steerQueue.channelAside")
+        : t("agent.steerQueue.channelSteer");
+
+  const showSteerBar = Boolean(onEnqueueSteer && (isRunning || steerQueue.length > 0));
+
+  if (isSteering || queuedMessages.length > 0 || showSteerBar) {
     return (
       <div
         data-testid="agent-queued-messages-eyebrow"
@@ -146,6 +184,101 @@ export function AgentComposerEyebrow({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+        {showSteerBar && (
+          <div
+            data-testid="agent-steer-queue-bar"
+            className="flex flex-col gap-1.5 rounded-sp-md border border-sp-line bg-sp-card/80 px-2.5 py-2"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-sp-text-secondary">
+                <Zap className="h-3.5 w-3.5 text-sp-accent" />
+                <span>{t("agent.steerQueue.barLabel")}</span>
+                {steerQueue.length > 0 && (
+                  <span
+                    data-testid="agent-steer-queued-count"
+                    className="rounded-full bg-sp-hover px-2 py-0.5 text-xs font-medium text-sp-accent"
+                  >
+                    {t("agent.steerQueue.queuedCount", { count: steerQueue.length })}
+                  </span>
+                )}
+              </span>
+              {steerQueue.length > 0 && onClearSteerQueue && (
+                <button
+                  type="button"
+                  data-testid="btn-clear-steer-queue"
+                  onClick={() => void onClearSteerQueue()}
+                  className="inline-flex items-center gap-1 rounded-sp-sm px-1.5 py-0.5 text-xs text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-danger-text cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>{t("agent.steerQueue.clearAllBtn")}</span>
+                </button>
+              )}
+            </div>
+
+            {steerQueue.length > 0 && (
+              <div className="flex flex-col gap-1">
+                {steerQueue.map((item) => (
+                  <div
+                    key={item.steer_id}
+                    data-testid="agent-steer-queue-item"
+                    className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs"
+                  >
+                    <span className="shrink-0 rounded-full bg-sp-hover px-2 py-0.5 text-xs font-medium text-sp-accent">
+                      {steerChannelLabel(item.channel)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-sp-text select-text">
+                      {item.text}
+                    </span>
+                    {onWithdrawSteer && (
+                      <button
+                        type="button"
+                        data-testid={`btn-withdraw-steer-${item.steer_id}`}
+                        onClick={() => void onWithdrawSteer(item.steer_id)}
+                        aria-label={t("agent.steerQueue.withdrawBtn")}
+                        title={t("agent.steerQueue.withdrawBtn")}
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {isRunning && onEnqueueSteer && (
+              <form onSubmit={handleSteerSubmit} className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="btn-toggle-steer-channel"
+                  onClick={() =>
+                    setSteerChannel((prev) => (prev === "steer" ? "follow_up" : "steer"))
+                  }
+                  className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs font-medium text-sp-text-secondary transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                >
+                  {steerChannelLabel(steerChannel)}
+                </button>
+                <input
+                  type="text"
+                  data-testid="input-steer-queue"
+                  value={steerDraft}
+                  onChange={(e) => setSteerDraft(e.target.value)}
+                  placeholder={t("agent.steerQueue.inputPlaceholder")}
+                  className="min-w-0 flex-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  data-testid="btn-submit-steer-queue"
+                  disabled={!steerDraft.trim() || submittingSteer}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm bg-sp-accent px-2.5 py-1 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <SendHorizontal className="h-3 w-3" />
+                  <span>{t("agent.steerQueue.sendSteer")}</span>
+                </button>
+              </form>
+            )}
           </div>
         )}
         {workbenchHandoff && (

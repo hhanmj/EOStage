@@ -7,6 +7,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { GeoComputeCard, parseGeoComputeOutput } from "./compute/GeoComputeCard";
 import { ChevronRight, ExternalLink, FileText, LockKeyhole, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -123,6 +124,7 @@ export interface AgentToolGroupCardProps {
   onOpenWorkStepsSettings?: () => void;
   onLocateOnMap?: (round: AgentToolRoundPayload) => void;
   onViewOnMap?: (round: AgentToolRoundPayload) => void;
+  onOpenLineage?: (workspaceId: string, runId: string) => void;
 }
 
 export function AgentToolGroupCard({
@@ -138,6 +140,7 @@ export function AgentToolGroupCard({
   hasSubsequentUserInput = false,
   onLocateOnMap,
   onViewOnMap: _onViewOnMap,
+  onOpenLineage,
 }: AgentToolGroupCardProps) {
   const { t } = useI18n();
   const [workStepsPrefs, setWorkStepsPrefsState] = useState(() => getWorkStepsPrefs());
@@ -448,6 +451,10 @@ export function AgentToolGroupCard({
                 (typeof rawRec?.output_summary === "string" && rawRec.output_summary.trim()
                   ? rawRec.output_summary.trim()
                   : null);
+              const geoComputeOutput =
+                parseGeoComputeOutput(rawRec?.output) ??
+                parseGeoComputeOutput(rawRec?.result) ??
+                parseGeoComputeOutput(outputSummary);
               const rawRoundWithSources = rawRound as StreamToolRoundPayload | undefined;
               const rowWebSources = Array.isArray(rawRoundWithSources?.web_sources)
                 ? rawRoundWithSources.web_sources
@@ -455,6 +462,7 @@ export function AgentToolGroupCard({
               const hasExpandableDetail = Boolean(
                 inputSummary ||
                   outputSummary ||
+                  geoComputeOutput ||
                   rowWebSources.length > 0 ||
                   (row.summaryZh && row.summaryZh.trim().length > 0) ||
                   (displayBrief && displayBrief.trim().length > 0)
@@ -631,6 +639,7 @@ export function AgentToolGroupCard({
                         isRowDetailOpen &&
                           (inputSummary ||
                             outputSummary ||
+                            geoComputeOutput ||
                             displayBrief ||
                             row.summaryZh ||
                             rowWebSources.length > 0)
@@ -641,25 +650,34 @@ export function AgentToolGroupCard({
                         data-testid="agent-tool-row-detail-drawer"
                         className="mt-1.5 rounded-md border border-sp-line bg-sp-card/70 px-2.5 py-2 space-y-1 text-xs leading-relaxed text-sp-text-secondary break-words whitespace-normal select-text"
                       >
-                        {inputSummary && (
-                          <div>
-                            <span className="font-semibold text-sp-text-muted mr-1.5">
-                              传入参数：
-                            </span>
-                            <code className="font-mono break-all text-sp-text">
-                              {inputSummary}
-                            </code>
-                          </div>
-                        )}
-                        {(outputSummary || displayBrief) && (
-                          <div>
-                            <span className="font-semibold text-sp-text-muted mr-1.5">
-                              返回结果：
-                            </span>
-                            <span className="text-sp-text">
-                              {outputSummary || displayBrief}
-                            </span>
-                          </div>
+                        {geoComputeOutput ? (
+                          <GeoComputeCard
+                            output={geoComputeOutput}
+                            onOpenLineage={onOpenLineage}
+                          />
+                        ) : (
+                          <>
+                            {inputSummary && (
+                              <div>
+                                <span className="font-semibold text-sp-text-muted mr-1.5">
+                                  传入参数：
+                                </span>
+                                <code className="font-mono break-all text-sp-text">
+                                  {inputSummary}
+                                </code>
+                              </div>
+                            )}
+                            {(outputSummary || displayBrief) && (
+                              <div>
+                                <span className="font-semibold text-sp-text-muted mr-1.5">
+                                  返回结果：
+                                </span>
+                                <span className="text-sp-text">
+                                  {outputSummary || displayBrief}
+                                </span>
+                              </div>
+                            )}
+                          </>
                         )}
                         {rowWebSources.length > 0 && (
                           <div className="flex flex-wrap gap-1 pt-1">
