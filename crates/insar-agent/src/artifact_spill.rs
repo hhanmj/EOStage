@@ -610,16 +610,23 @@ impl ArtifactSpiller {
 
         let text = match &parsed {
             ParsedHandleUri::LocalLog { .. } => {
+                let allow_leading_continuation = offset_bytes > 0;
                 if !eof {
-                    if let Err(err) = std::str::from_utf8(&bytes) {
-                        if err.error_len().is_none() && err.valid_up_to() > 0 {
-                            bytes.truncate(err.valid_up_to());
+                    let lead_skip = if allow_leading_continuation {
+                        count_leading_utf8_continuation_bytes(&bytes)
+                    } else {
+                        0
+                    };
+                    if let Err(err) = std::str::from_utf8(&bytes[lead_skip..]) {
+                        let aligned_len = lead_skip.saturating_add(err.valid_up_to());
+                        if err.error_len().is_none() && aligned_len > 0 {
+                            bytes.truncate(aligned_len);
                             next_offset_bytes = offset_bytes.saturating_add(bytes.len() as u64);
                             eof = bytes.is_empty() || next_offset_bytes >= total_bytes;
                         }
                     }
                 }
-                decode_log_chunk_utf8(&bytes, eof)
+                decode_log_chunk_utf8(&bytes, eof, allow_leading_continuation)
             }
             _ => String::from_utf8(bytes.clone()).ok(),
         };
@@ -917,10 +924,7 @@ fn decode_base64_strict(
     Ok(decoded)
 }
 
-fn decode_log_chunk_utf8(bytes: &[u8], eof: bool) -> Option<String> {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return Some(s.to_owned());
-    }
+fn count_leading_utf8_continuation_bytes(bytes: &[u8]) -> usize {
     let mut lead_skip = 0usize;
     while lead_skip < bytes.len()
         && lead_skip < 3
@@ -928,6 +932,22 @@ fn decode_log_chunk_utf8(bytes: &[u8], eof: bool) -> Option<String> {
     {
         lead_skip += 1;
     }
+    lead_skip
+}
+
+fn decode_log_chunk_utf8(
+    bytes: &[u8],
+    eof: bool,
+    allow_leading_continuation: bool,
+) -> Option<String> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_owned());
+    }
+    let lead_skip = if allow_leading_continuation {
+        count_leading_utf8_continuation_bytes(bytes)
+    } else {
+        0
+    };
     let slice = &bytes[lead_skip..];
     match std::str::from_utf8(slice) {
         Ok(s) => Some(s.to_owned()),
@@ -1663,6 +1683,68 @@ mod tests {
         let mid_chunk = spiller.read_handle_range(&uri, 1, 128).unwrap();
         assert!(mid_chunk.text.is_some());
         assert!(!mid_chunk.text.as_deref().unwrap_or_default().is_empty());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn read_handle_range_aligns_offsets_after_leading_continuation_bytes_and_never_stalls() {
+        let ws = temp_workspace("utf8-mid-start-align");
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+
+        // Three 4-byte emojis (12 bytes total). Starting at offset 1 with max_bytes = 5
+        // lands inside the first emoji and splits the second emoji at the chunk tail.
+        let (handle, _) = spiller.spill_text_next("run-emoji", "😀😀😀").unwrap();
+        let uri = handle.uri();
+
+        let mut offset = 1u64;
+        let mut reassembled = String::new();
+        let mut pages = 0usize;
+        loop {
+            let chunk = spiller.read_handle_range(&uri, offset, 5).unwrap();
+            let text = chunk
+                .text
+                .expect("LocalLog chunks must decode cleanly after skipping partial lead bytes");
+            reassembled.push_str(&text);
+            pages += 1;
+            if chunk.eof {
+                assert_eq!(chunk.next_offset_bytes, 12);
+                break;
+            }
+            assert!(
+                chunk.next_offset_bytes > offset,
+                "pagination must make strictly positive progress"
+            );
+            offset = chunk.next_offset_bytes;
+            assert!(pages < 10, "pagination did not converge");
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(reassembled, "😀😀");
+
+        // Guard: max_bytes < 4 (cannot fit a 4-byte emoji) must still make strictly positive
+        // progress and reach EOF cleanly without stalling at offset 0.
+        let (single_handle, _) = spiller.spill_text_next("run-emoji-tiny", "😀").unwrap();
+        let single_uri = single_handle.uri();
+
+        let mut tiny_offset = 0u64;
+        let mut tiny_pages = 0usize;
+        loop {
+            let chunk = spiller
+                .read_handle_range(&single_uri, tiny_offset, 2)
+                .unwrap();
+            tiny_pages += 1;
+            assert!(
+                chunk.next_offset_bytes > tiny_offset,
+                "max_bytes = 2 on 4-byte emoji must still advance offset"
+            );
+            if chunk.eof {
+                assert_eq!(chunk.next_offset_bytes, 4);
+                break;
+            }
+            tiny_offset = chunk.next_offset_bytes;
+            assert!(tiny_pages < 5, "tiny-window pagination did not converge");
+        }
+        assert_eq!(tiny_pages, 2);
 
         let _ = fs::remove_dir_all(&ws);
     }
