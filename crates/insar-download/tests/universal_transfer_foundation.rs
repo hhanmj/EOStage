@@ -1035,3 +1035,564 @@ fn unknown_size_non_sparse_target_skips_auto_ssd_staging_and_completes_cleanly()
         "unknown-size non-sparse target must NOT auto-stage onto system SSD without known headroom"
     );
 }
+
+#[test]
+fn unknown_size_explicit_ssd_staging_aborts_on_oversized_content_length() {
+    use insar_download::disk_guard::{FreeSpaceProbe, VolumeSpace};
+    use std::path::Path;
+
+    struct FixedFreeSpace(u64);
+    impl FreeSpaceProbe for FixedFreeSpace {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            Some(VolumeSpace {
+                free_bytes: self.0,
+                total_bytes: 100 * 1024 * 1024 * 1024,
+            })
+        }
+    }
+
+    // Server advertises a 2 GiB Content-Length on a single-stream response, then closes early.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_request(&mut stream);
+            let two_gib = 2_u64 * 1024 * 1024 * 1024;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {two_gib}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let temp = TempDir::new("explicit-stage-oversized");
+    let staging = TempDir::new("explicit-stage-dir");
+    let dest = temp.0.join("giant.bin");
+    // 5 GiB passes initial 4 GiB floor for size==None, but fails 2 GiB + 4 GiB = 6 GiB recheck!
+    let probe = Arc::new(FixedFreeSpace(5 * 1024 * 1024 * 1024));
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(1)
+    .with_ssd_staging(true, false, Some(staging.0.clone()))
+    .with_staging_free_space_probe(probe);
+
+    let req = TransferRequest::new(
+        "t-oversize",
+        "i-oversize",
+        &format!("http://{addr}/giant.bin"),
+        dest.clone(),
+        None,
+    )
+    .unwrap();
+    let res = engine.download(&req, &|| false, &|| false, &mut |_| {});
+    let _ = srv.join();
+    assert_eq!(res.outcome, DownloadOutcome::Failed);
+    assert!(!dest.exists());
+    let failure = res.failure.as_ref().expect("expected DL005 failure");
+    assert_eq!(failure.code, "DL005", "{failure:?}");
+    assert!(!failure.retryable, "{failure:?}");
+    let staged_bytes: u64 = fs::read_dir(&staging.0)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
+    assert_eq!(
+        staged_bytes, 0,
+        "oversized unknown-size explicit staging transfer must abort before writing body bytes"
+    );
+}
+
+#[test]
+fn pausing_single_stream_bhoonidhi_releases_domain_permits_for_sibling() {
+    use insar_core::ProxyPolicy;
+
+    let temp = TempDir::new("bhoonidhi-pause-permit");
+    let payload = Arc::new(make_payload(128 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    // Slow chunk pacing so the first single-stream transfer stays mid-body when paused.
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "bh-pause-v1",
+        Duration::from_millis(60),
+        16 * 1024,
+    );
+    let tracker = Arc::new(HostConcurrencyTracker::default());
+    let engine = Arc::new(
+        HttpTransfer::new(TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_secs(10),
+            chunk_size: 16 * 1024,
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_per_file_segments(1)
+        .with_domain_profile_override(Some(DomainProfile::IsroBhoonidhi))
+        .with_host_concurrency_tracker(Arc::clone(&tracker))
+        .with_ssd_staging(false, false, None),
+    );
+    let _ = engine.set_proxy_policy(ProxyPolicy::Direct);
+
+    // Bhoonidhi starts at AIMD initial cap 1; one active single-stream download saturates it.
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+
+    let dest = temp.0.join("bh_paused_0.h5");
+    let url = srv.url.clone();
+    let p_flag = Arc::clone(&paused_flag);
+    let c_flag = Arc::clone(&cancel_flag);
+    let entered_bg = Arc::clone(&entered);
+    let engine_bg = Arc::clone(&engine);
+    let len = payload.len() as u64;
+    let paused_handle = thread::spawn(move || {
+        let req = TransferRequest::new("t-bh-p", "i-0", &url, dest, Some(len)).unwrap();
+        let _ = engine_bg.download(
+            &req,
+            &|| c_flag.load(Ordering::Acquire),
+            &|| p_flag.load(Ordering::Acquire),
+            &mut |upd| {
+                if let TransferUpdate::Progress(p) = upd {
+                    if p.bytes_completed > 0 {
+                        entered_bg.store(true, Ordering::Release);
+                    }
+                }
+            },
+        );
+    });
+
+    // Wait until the Bhoonidhi single-stream download is actively holding the permit, then pause.
+    let wait_start = Instant::now();
+    while !entered.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.load(Ordering::Acquire));
+    assert_eq!(
+        tracker.profile_active_connections(DomainProfile::IsroBhoonidhi),
+        1
+    );
+    paused_flag.store(true, Ordering::Release);
+    let release_start = Instant::now();
+    while tracker.profile_active_connections(DomainProfile::IsroBhoonidhi) > 0
+        && release_start.elapsed() < Duration::from_secs(5)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        tracker.profile_active_connections(DomainProfile::IsroBhoonidhi),
+        0,
+        "paused single-stream Bhoonidhi download must release its domain permit immediately"
+    );
+
+    // Sibling active task MUST acquire the released permit and finish while the first stays paused!
+    let sibling_dest = temp.0.join("bh_sibling.h5");
+    let sibling_req = TransferRequest::new(
+        "t-bh-sib",
+        "i-sib",
+        &srv.url,
+        sibling_dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap();
+    let sib_res = engine.download(&sibling_req, &|| false, &|| false, &mut |_| {});
+    assert_eq!(
+        sib_res.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        sib_res.failure
+    );
+    assert_eq!(sha256_hex(&fs::read(&sibling_dest).unwrap()), expected_sha);
+
+    cancel_flag.store(true, Ordering::Release);
+    paused_flag.store(false, Ordering::Release);
+    paused_handle.join().unwrap();
+    let _ = srv.finish();
+}
+
+#[test]
+fn pause_during_429_cooldown_and_resign_never_emits_dl002() {
+    let temp = TempDir::new("pause-429-no-dl002");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let tracker = Arc::new(HostConcurrencyTracker::default());
+    // Seed a 1s cooldown on CdseCopernicus so workers hit cooldown immediately on send.
+    let _ = tracker.aimd_record_rate_limit(
+        DomainProfile::CdseCopernicus,
+        Some(Duration::from_millis(800)),
+    );
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "pause-cdse-v1",
+        Duration::from_millis(2),
+        32 * 1024,
+    );
+    let dest = temp.0.join("paused_during_cooldown.zip");
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 32 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(2)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_domain_profile_override(Some(DomainProfile::CdseCopernicus))
+    .with_host_concurrency_tracker(tracker)
+    .with_ssd_staging(false, false, None);
+    let req = TransferRequest::new(
+        "t-p429",
+        "i-p429",
+        &srv.url,
+        dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap();
+    let paused = Arc::new(AtomicBool::new(true));
+    let paused_bg = Arc::clone(&paused);
+    let unpauser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        paused_bg.store(false, Ordering::Release);
+    });
+    let res = engine.download(
+        &req,
+        &|| false,
+        &|| paused.load(Ordering::Acquire),
+        &mut |_| {},
+    );
+    unpauser.join().unwrap();
+    let _ = srv.finish();
+    // Must return Interrupted (paused), NEVER non-retryable DL002 BodyFinalSizeMismatch!
+    assert_eq!(
+        res.outcome,
+        DownloadOutcome::Interrupted,
+        "pause during cooldown must never fail with DL002: {:?}",
+        res.failure
+    );
+    // Resume after cooldown completes cleanly with exact SHA-256.
+    let srv2 = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "pause-cdse-v1",
+        Duration::from_millis(2),
+        32 * 1024,
+    );
+    let req2 = TransferRequest::new(
+        "t-p429",
+        "i-p429",
+        &srv2.url,
+        dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap();
+    let res2 = engine.download(&req2, &|| false, &|| false, &mut |_| {});
+    let _ = srv2.finish();
+    assert_eq!(
+        res2.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        res2.failure
+    );
+    assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+}
+
+#[test]
+fn follower_cdn_403_never_overrides_leader_origin_401() {
+    use insar_download::{
+        AuthRefreshPolicyId, ResolvedAsset, ResolvedMethod, ResolvedTransferResult,
+        ResolvedTransferSession,
+    };
+
+    let temp = TempDir::new("origin-401-priority");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+
+    // CDN returns 206 for the initial probe/first request, then 403 for all subsequent requests.
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cdn_listener.set_nonblocking(true).unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let cdn_stop = Arc::new(AtomicBool::new(false));
+    let cdn_stop_bg = Arc::clone(&cdn_stop);
+    let cdn_reqs = Arc::new(AtomicUsize::new(0));
+    let cdn_reqs_bg = Arc::clone(&cdn_reqs);
+    let cdn_body = Arc::clone(&payload);
+    let cdn_srv = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !cdn_stop_bg.load(Ordering::Relaxed) {
+            match cdn_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let req = read_request(&mut stream);
+                    if req.is_empty() {
+                        continue;
+                    }
+                    let n = cdn_reqs_bg.fetch_add(1, Ordering::SeqCst);
+                    let data = Arc::clone(&cdn_body);
+                    workers.push(thread::spawn(move || {
+                        let total = data.len();
+                        if n == 0 {
+                            if let Some((s, e)) = parse_range(&req, total) {
+                                let slice = &data[s..=e];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(slice);
+                                let _ = stream.flush();
+                                return;
+                            }
+                        }
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    // Origin redirects on the 1st call (caching CDN URL), then returns 401 Unauthorized on re-sign!
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin_listener.set_nonblocking(true).unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_stop = Arc::new(AtomicBool::new(false));
+    let origin_stop_bg = Arc::clone(&origin_stop);
+    let origin_reqs = Arc::new(AtomicUsize::new(0));
+    let origin_reqs_bg = Arc::clone(&origin_reqs);
+    let origin_srv = thread::spawn(move || {
+        while !origin_stop_bg.load(Ordering::Relaxed) {
+            match origin_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let req = read_request(&mut stream);
+                    if req.is_empty() {
+                        continue;
+                    }
+                    let n = origin_reqs_bg.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let resp = format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{cdn_addr}/obj.h5?Expires=4102444800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        thread::sleep(Duration::from_millis(40));
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let origin_url = format!("http://{origin_addr}/granule.h5");
+    let dest = temp.0.join("origin401.h5");
+    let shared_cache = Arc::new(PresignedUrlCache::new());
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_presigned_cache(shared_cache)
+    .with_ssd_staging(false, false, None);
+
+    let asset = ResolvedAsset::new(&origin_url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(payload.len() as u64));
+    let req = TransferRequest::new(
+        "t-401",
+        "i-401",
+        &origin_url,
+        dest,
+        Some(payload.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(
+        ExpectedChecksum::new("sha256", &expected_sha).unwrap(),
+    ));
+    let mut session = ResolvedTransferSession::new(1).unwrap();
+    let res = engine.download_resolved(
+        &req,
+        &asset,
+        AuthRefreshPolicyId::EarthdataStandardV1,
+        &mut session,
+        &|| false,
+        &|| false,
+        &mut |_| {},
+    );
+
+    origin_stop.store(true, Ordering::Relaxed);
+    cdn_stop.store(true, Ordering::Relaxed);
+    let _ = origin_srv.join();
+    let _ = cdn_srv.join();
+
+    // Leader's origin 401 MUST win over any follower's stale CDN 403!
+    assert_eq!(
+        origin_reqs.load(Ordering::SeqCst),
+        2,
+        "single-flight wave must hit origin exactly once for re-sign (1 initial + 1 re-sign)"
+    );
+    match res {
+        ResolvedTransferResult::AuthRejected(rejection) => {
+            assert_eq!(rejection.status_code, 401);
+        }
+        ResolvedTransferResult::Finished(other) => {
+            panic!("expected AuthRejected from authoritative origin 401, got Finished: {other:?}");
+        }
+    }
+}
+
+#[test]
+fn cookie_session_switch_and_logout_miss_presigned_cache() {
+    use insar_download::{
+        AuthRefreshPolicyId, ResolvedAsset, ResolvedMethod, ResolvedTransferResult,
+        ResolvedTransferSession,
+    };
+
+    let temp = TempDir::new("cookie-cache-isolation");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+
+    let cdn_srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "ck-v1",
+        Duration::from_millis(1),
+        32 * 1024,
+    );
+    let cdn_url = cdn_srv.url.clone();
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin_listener.set_nonblocking(true).unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_stop = Arc::new(AtomicBool::new(false));
+    let origin_stop_bg = Arc::clone(&origin_stop);
+    let origin_reqs = Arc::new(AtomicUsize::new(0));
+    let origin_reqs_bg = Arc::clone(&origin_reqs);
+    let origin_srv = thread::spawn(move || {
+        while !origin_stop_bg.load(Ordering::Relaxed) {
+            match origin_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let req = read_request(&mut stream);
+                    if req.is_empty() {
+                        continue;
+                    }
+                    origin_reqs_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {cdn_url}?Expires=4102444800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let origin_url = format!("http://{origin_addr}/burst.tiff");
+    let shared_cache = Arc::new(PresignedUrlCache::new());
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 32 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(2)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_presigned_cache(shared_cache)
+    .with_ssd_staging(false, false, None);
+
+    let run = |label: &str, cookie: Option<&str>| {
+        let dest = temp.0.join(format!("{label}.tiff"));
+        let mut asset = ResolvedAsset::new(&origin_url, ResolvedMethod::Get)
+            .unwrap()
+            .with_expected_size(Some(payload.len() as u64));
+        if let Some(val) = cookie {
+            asset.insert_cookie("asf-urs", val).unwrap();
+        }
+        let req = TransferRequest::new(
+            "t-ck",
+            format!("i-{label}"),
+            &origin_url,
+            dest.clone(),
+            Some(payload.len() as u64),
+        )
+        .unwrap()
+        .with_checksum(Some(
+            ExpectedChecksum::new("sha256", &expected_sha).unwrap(),
+        ));
+        let mut session = ResolvedTransferSession::new(1).unwrap();
+        let res = engine.download_resolved(
+            &req,
+            &asset,
+            AuthRefreshPolicyId::EarthdataStandardV1,
+            &mut session,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        );
+        match res {
+            ResolvedTransferResult::Finished(r) => {
+                assert_eq!(
+                    r.outcome,
+                    DownloadOutcome::Completed,
+                    "{label}: {:?}",
+                    r.failure
+                );
+            }
+            ResolvedTransferResult::AuthRejected(rej) => {
+                panic!("{label}: unexpected auth rejection {rej:?}");
+            }
+        }
+        assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+    };
+
+    run("cookie_a", Some("session-account-a"));
+    assert_eq!(origin_reqs.load(Ordering::SeqCst), 1);
+
+    // Switching Cookie A -> Cookie B MUST miss the presigned cache.
+    run("cookie_b", Some("session-account-b"));
+    assert_eq!(origin_reqs.load(Ordering::SeqCst), 2);
+
+    // Same Cookie B MUST hit the presigned cache.
+    run("cookie_b_repeat", Some("session-account-b"));
+    assert_eq!(origin_reqs.load(Ordering::SeqCst), 2);
+
+    // Logging out (None) MUST miss the presigned cache.
+    run("logged_out", None);
+    assert_eq!(origin_reqs.load(Ordering::SeqCst), 3);
+
+    origin_stop.store(true, Ordering::Relaxed);
+    let _ = origin_srv.join();
+    let _ = cdn_srv.finish();
+}

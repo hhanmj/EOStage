@@ -209,6 +209,7 @@ pub fn inspect_destination(
 
     let part = part_path(destination);
     let Some(metadata) = optional_file_metadata(&part)? else {
+        cleanup_segment_temp_files(destination);
         PartMetaCheckpoint::clear(destination);
         return Ok(FilePreparation::Restart);
     };
@@ -319,6 +320,7 @@ pub fn inspect_destination_verified(
 
     let part = part_path(destination);
     let Some(metadata) = optional_file_metadata(&part)? else {
+        cleanup_segment_temp_files(destination);
         PartMetaCheckpoint::clear(destination);
         return Ok(FilePreparation::Restart);
     };
@@ -419,6 +421,15 @@ pub fn inspect_destination_verified(
                 if sha256_of_prefix(&part, size).is_ok_and(|actual| actual == recorded) {
                     return Ok(FilePreparation::FinalizePart { bytes: size });
                 }
+                discard_unverified_part(destination)?;
+                return Ok(FilePreparation::Restart);
+            }
+            let strong_validator = meta
+                .etag
+                .as_deref()
+                .is_some_and(crate::resolved_part_checkpoint::strong_etag);
+            if strong_validator && meta.expected_size == Some(size) {
+                return Ok(FilePreparation::Resume { offset: size });
             }
             discard_unverified_part(destination)?;
             return Ok(FilePreparation::Restart);
@@ -506,6 +517,7 @@ pub fn inspect_resolved_destination(
 
     let part = part_path(destination);
     let Some(metadata) = optional_file_metadata(&part)? else {
+        cleanup_segment_temp_files(destination);
         PartMetaCheckpoint::clear(destination);
         return Ok(FilePreparation::Restart);
     };
@@ -555,6 +567,7 @@ pub fn inspect_resolved_destination(
                 });
             }
             if !meta.is_segmented_complete() || meta.file_len != size {
+                cleanup_segment_temp_files(destination);
                 PartMetaCheckpoint::clear(destination);
                 return Ok(FilePreparation::Restart);
             }
@@ -1803,8 +1816,12 @@ pub fn merge_segment_temp_files_sequential(
         let mut remaining = expected_len;
         while remaining > 0 {
             if is_cancelled() {
+                // Truncate the in-progress merge file to 0 bytes while preserving `.part`
+                // and `.part.seg-*` so the next resume merges locally without re-downloading.
+                let _ = writer.flush();
+                let _ = writer.get_ref().set_len(0);
+                let _ = writer.get_ref().sync_data();
                 drop(writer);
-                let _ = fs::remove_file(&part);
                 return Err(DownloadFileError::Cancelled);
             }
             let to_read = remaining.min(buf.len() as u64) as usize;

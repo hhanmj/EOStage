@@ -1253,6 +1253,7 @@ const TRANSPORT_ERROR_REBUILD_THRESHOLD: u32 = 3;
 struct TransportErrorWindow {
     window_started: Instant,
     consecutive_errors: u32,
+    force_close_next: bool,
 }
 
 impl Default for TransportErrorWindow {
@@ -1260,6 +1261,7 @@ impl Default for TransportErrorWindow {
         Self {
             window_started: Instant::now(),
             consecutive_errors: 0,
+            force_close_next: false,
         }
     }
 }
@@ -2207,13 +2209,9 @@ impl HttpTransfer {
         }
     }
 
-    pub(crate) fn record_host_transport_error(
-        &self,
-        url: &Url,
-        is_connect_or_timeout: bool,
-    ) -> bool {
+    pub(crate) fn record_host_transport_error(&self, url: &Url, is_connect_or_timeout: bool) {
         if !is_connect_or_timeout {
-            return false;
+            return;
         }
         let host_key = crate::transfer_tuning::canonical_host_key(url).unwrap_or_default();
         let mut windows = self
@@ -2240,10 +2238,19 @@ impl HttpTransfer {
         if entry.consecutive_errors >= TRANSPORT_ERROR_REBUILD_THRESHOLD {
             entry.window_started = now;
             entry.consecutive_errors = 0;
-            true
-        } else {
-            false
+            entry.force_close_next = true;
         }
+    }
+
+    pub(crate) fn take_host_force_close(&self, url: &Url) -> bool {
+        let host_key = crate::transfer_tuning::canonical_host_key(url).unwrap_or_default();
+        let mut windows = self
+            .transport_error_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        windows
+            .get_mut(&host_key)
+            .is_some_and(|entry| std::mem::replace(&mut entry.force_close_next, false))
     }
 
     pub(crate) fn record_transport_success(&self) {
@@ -2403,8 +2410,14 @@ impl HttpTransfer {
     }
 
     /// Computes a non-plaintext cache scope isolating domain profile, proxy route,
-    /// and credential/session identity so presigned URLs never bleed across accounts or proxies.
-    fn presigned_cache_scope(&self, profile: DomainProfile, auth_context_tag: &str) -> String {
+    /// credential/session identity, and active origin cookies so presigned URLs never
+    /// bleed across accounts, logouts, or proxies.
+    fn presigned_cache_scope(
+        &self,
+        profile: DomainProfile,
+        initial_url: &Url,
+        auth_context_tag: &str,
+    ) -> String {
         let proxy_fp = format!(
             "{:?}",
             *self
@@ -2416,7 +2429,14 @@ impl HttpTransfer {
             let cache = self.lock_earthdata_session();
             format!("{}:{}", cache.epoch, cache.generation)
         };
-        let auth_digest = part_url_sha256(&format!("{auth_context_tag}|edl={edl_epoch_gen}"));
+        let cookie_digest = self
+            .cookie_jar
+            .cookies(initial_url)
+            .and_then(|v| v.to_str().ok().map(part_url_sha256))
+            .unwrap_or_default();
+        let auth_digest = part_url_sha256(&format!(
+            "{auth_context_tag}|edl={edl_epoch_gen}|ck={cookie_digest}"
+        ));
         let proxy_digest = part_url_sha256(&proxy_fp);
         format!(
             "{}:p={}:a={}",
@@ -2554,7 +2574,7 @@ impl HttpTransfer {
                 headers,
             );
         }
-        None
+        parse_retry_after_or_reset_headers(headers, status, SystemTime::now())
     }
 
     fn resolve_segment_policy(
@@ -2632,11 +2652,11 @@ impl HttpTransfer {
         if !stage_requested {
             return None;
         }
-        // For non-sparse targets (ExFAT / FAT32 / network volumes), only auto-stage
-        // onto a sparse-capable local SSD when safe headroom (>= 1.5x + 4 GiB) exists;
-        // when size is unknown, conservatively avoid staging so unknown multi-GB files
-        // never exhaust the system drive.
-        if non_sparse_target && !enabled {
+        // For ANY auto-staging mode (sparse or non-sparse slow target), require a
+        // sparse-capable local SSD staging directory with known size and safe headroom
+        // (>= 1.5x + 4 GiB); when size is unknown, conservatively write directly to target
+        // so unknown multi-GB payloads never exhaust the system drive.
+        if !enabled {
             let stage_caps = probe_volume_capabilities(&staging_dir);
             if !stage_caps.supports_sparse {
                 return None;
@@ -2648,6 +2668,12 @@ impl HttpTransfer {
                 .volume_space(&staging_dir)
                 .is_some_and(|space| space.free_bytes >= required);
             if !has_headroom {
+                return None;
+            }
+            if large_archive(destination, size)
+                && !part_path(&staging_target_path(&staging_dir, destination)).exists()
+                && direct_archive(destination, self.engine_config.slow_target_override)
+            {
                 return None;
             }
             self.set_disk_staging_mode(DiskStagingMode::AutoSsdStaging);
@@ -3787,7 +3813,8 @@ impl HttpTransfer {
             } else {
                 apply_access(client.get(current_url.clone()), &current_url)?
             };
-            if force_connection_close {
+            let auto_close = self.take_host_force_close(&current_url);
+            if force_connection_close || auto_close {
                 builder = builder.header(reqwest::header::CONNECTION, "close");
             }
             if let Some(range) = range_header {
@@ -3799,7 +3826,7 @@ impl HttpTransfer {
                 }
             }
             let response = builder.send().map_err(|error| {
-                let _ = self.record_host_transport_error(
+                self.record_host_transport_error(
                     &current_url,
                     error.is_connect() || error.is_timeout(),
                 );
@@ -4362,7 +4389,7 @@ impl HttpTransfer {
                         ));
                     }
                     if error.failure.reason_zh.contains("network_cause=") {
-                        let _ = self.record_host_transport_error(&effective_request.url, true);
+                        self.record_host_transport_error(&effective_request.url, true);
                     }
                     last_failure = error.failure;
                     if !apply_part_action(&effective_request.destination, error.part) {
@@ -4398,7 +4425,7 @@ impl HttpTransfer {
             };
             let base_delay = self.options.backoff.saturating_mul(attempt);
             let delay = next_retry_after.map_or(base_delay, |hint| base_delay.max(hint));
-            if wait_backoff(delay, cancelled) {
+            if wait_backoff_pausable(delay, cancelled, paused) != CooldownWaitOutcome::Completed {
                 return ResolvedTransferResult::Finished(interrupted(
                     &effective_request.destination,
                     session.attempts_used(),
@@ -4530,9 +4557,10 @@ impl HttpTransfer {
                 matches!(preparation, FilePreparation::Resume { .. }) && !session.force_restart;
             let mut prefetched_response: Option<(Response, Option<DomainConnectionPermit>)> = None;
             let resolved_auth_tag = format!(
-                "resolved:{}:{}:{}",
+                "resolved:{}:{}:{}:{}",
                 auth_refresh_policy as u8,
                 asset.auth_kind() as u8,
+                asset.credential_fingerprint_sha256(),
                 runtime_bearer
                     .map(|b| part_url_sha256(b.expose()))
                     .unwrap_or_default()
@@ -4638,7 +4666,7 @@ impl HttpTransfer {
             }
 
             let resolved_profile = self.effective_domain_profile(&request.url);
-            let (response, single_overlap, _single_stream_permit) = if let Some((resp, permit)) =
+            let (response, single_overlap, mut single_stream_permit) = if let Some((resp, permit)) =
                 prefetched_response
             {
                 (resp, 0_u64, permit)
@@ -4854,6 +4882,12 @@ impl HttpTransfer {
                 .map(|binding| (binding, response_validator.clone()));
             session.record_response_validator(response_validator, validator_diagnostic)?;
             let expected = expected_size.or(remote_total);
+            self.recheck_ssd_staging_headroom(
+                &request.destination,
+                final_destination,
+                remote_total,
+                expected_size,
+            )?;
             let mut part_opened = false;
             let stream_result = self.stream_response_to_part(
                 request,
@@ -4876,6 +4910,8 @@ impl HttpTransfer {
                     .map(|(binding, validator)| (binding.as_str(), validator)),
                 &mut || part_opened = true,
                 &mut session.speed_collapse,
+                Some(&mut single_stream_permit),
+                resolved_profile,
             );
             if part_opened {
                 session.mark_part_opened();
@@ -4912,7 +4948,7 @@ impl HttpTransfer {
                         ));
                     }
                     if zero_progress_stalls > 0 {
-                        let _ = self.record_host_transport_error(&request.url, true);
+                        self.record_host_transport_error(&request.url, true);
                     }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
@@ -5277,7 +5313,7 @@ impl HttpTransfer {
                         return interrupted(&effective_request.destination, attempt);
                     }
                     if error.failure.reason_zh.contains("network_cause=") {
-                        let _ = self.record_host_transport_error(&effective_request.url, true);
+                        self.record_host_transport_error(&effective_request.url, true);
                     }
                     last_failure = error.failure;
                     if !apply_part_action(&effective_request.destination, error.part) {
@@ -5306,7 +5342,7 @@ impl HttpTransfer {
             };
             let base_delay = self.options.backoff.saturating_mul(attempt);
             let delay = next_retry_after.map_or(base_delay, |hint| base_delay.max(hint));
-            if wait_backoff(delay, cancelled) {
+            if wait_backoff_pausable(delay, cancelled, paused) != CooldownWaitOutcome::Completed {
                 return interrupted(&effective_request.destination, attempt);
             }
         }
@@ -5494,7 +5530,7 @@ impl HttpTransfer {
             };
 
             let legacy_profile = self.effective_domain_profile(&request.url);
-            let (response, single_overlap, _single_stream_permit) = if let Some((resp, permit)) =
+            let (response, single_overlap, mut single_stream_permit) = if let Some((resp, permit)) =
                 prefetched_response
             {
                 (resp, 0_u64, permit)
@@ -5588,6 +5624,8 @@ impl HttpTransfer {
                 paused,
                 progress,
                 speed_collapse,
+                Some(&mut single_stream_permit),
+                legacy_profile,
             ) {
                 Ok(result) => return Ok(result),
                 Err(err) if err.stall_resume_offset.is_some() => {
@@ -5614,7 +5652,7 @@ impl HttpTransfer {
                         ));
                     }
                     if zero_progress_stalls > 0 {
-                        let _ = self.record_host_transport_error(&request.url, true);
+                        self.record_host_transport_error(&request.url, true);
                     }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
@@ -5740,6 +5778,47 @@ impl HttpTransfer {
         Ok(true)
     }
 
+    /// Secondary SSD staging headroom check once a response reveals the real total size
+    /// (protects unknown-size `size == None` transfers under both explicit and auto staging).
+    fn recheck_ssd_staging_headroom(
+        &self,
+        effective_destination: &Path,
+        final_destination: &Path,
+        discovered_total: Option<u64>,
+        prior_expected: Option<u64>,
+    ) -> Result<(), AttemptError> {
+        if effective_destination == final_destination {
+            return Ok(());
+        }
+        let Some(total) = discovered_total else {
+            return Ok(());
+        };
+        if prior_expected.is_some_and(|known| total <= known) {
+            return Ok(());
+        }
+        let Some(staging_dir) = effective_destination.parent() else {
+            return Ok(());
+        };
+        let explicit_enabled = self
+            .engine_config
+            .ssd_staging_override
+            .as_ref()
+            .map_or_else(
+                || active_transfer_engine_prefs().ssd_staging_enabled,
+                |cfg| cfg.enabled,
+            );
+        let required = if explicit_enabled {
+            total
+                .saturating_sub(part_allocated_size(effective_destination))
+                .saturating_add(EXFAT_STAGING_HEADROOM_FLOOR_BYTES)
+        } else {
+            required_ssd_staging_bytes(total)
+        };
+        check_ssd_staging_space(&*self.staging_free_space_probe, staging_dir, required)
+            .map_err(AttemptError::file)?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stream_response_to_part(
         &self,
@@ -5761,6 +5840,8 @@ impl HttpTransfer {
         checkpoint: Option<(&str, &RemoteValidator)>,
         on_open: &mut dyn FnMut(),
         speed_collapse: &mut crate::stream_health::SpeedCollapseWatchdog,
+        mut single_stream_permit: Option<&mut Option<DomainConnectionPermit>>,
+        domain_profile: DomainProfile,
     ) -> Result<TransferResult, AttemptError> {
         let response_status = IntegrityResponseStatusClass::from_status(response.status());
         let integrity_diagnostic = |subtype, size_relation| IntegrityDiagnostic {
@@ -6060,12 +6141,37 @@ impl HttpTransfer {
                             progress(TransferUpdate::BodyStopped { attempt });
                             body_active = false;
                         }
+                        // Release the domain permit while paused so peer tasks on capped
+                        // domains (e.g. Bhoonidhi <= 2, CDSE <= 4) never starve or deadlock.
+                        if let Some(slot) = single_stream_permit.as_deref_mut() {
+                            let _ = slot.take();
+                        }
                         while paused() {
                             if cancelled() {
                                 writer.flush().map_err(AttemptError::file_io)?;
                                 return Ok(Some(interrupted(&request.destination, attempt)));
                             }
                             thread::sleep(Duration::from_millis(50));
+                        }
+                        if let Some(slot) = single_stream_permit.as_deref_mut() {
+                            if domain_profile != DomainProfile::Generic {
+                                match self
+                                    .effective_host_concurrency()
+                                    .acquire_profile_permit_pausable(
+                                        domain_profile,
+                                        cancelled,
+                                        paused,
+                                    ) {
+                                    PermitWaitOutcome::Acquired(p) => *slot = Some(p),
+                                    PermitWaitOutcome::Paused | PermitWaitOutcome::Cancelled => {
+                                        writer.flush().map_err(AttemptError::file_io)?;
+                                        return Ok(Some(interrupted(
+                                            &request.destination,
+                                            attempt,
+                                        )));
+                                    }
+                                }
+                            }
                         }
                         watchdog.reset();
                         stream_guard = Some(limiter.begin_stream());
@@ -6242,7 +6348,7 @@ impl HttpTransfer {
                         expected.unwrap_or(written).saturating_sub(written),
                         speed_collapse.elapsed(),
                     ) {
-                        let _ = self.record_host_transport_error(&request.url, true);
+                        self.record_host_transport_error(&request.url, true);
                         writer.flush().map_err(AttemptError::file_io)?;
                         writer
                             .get_ref()
@@ -6519,17 +6625,16 @@ impl HttpTransfer {
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
         speed_collapse: &mut crate::stream_health::SpeedCollapseWatchdog,
+        single_stream_permit: Option<&mut Option<DomainConnectionPermit>>,
+        domain_profile: DomainProfile,
     ) -> Result<TransferResult, AttemptError> {
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(AttemptError::credential());
         }
         if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(crate::transient_retry::parse_retry_after_header);
+            let retry_after =
+                Self::bhoonidhi_aware_retry_after(&request.url, status, response.headers());
             if matches!(
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -6571,6 +6676,12 @@ impl HttpTransfer {
             ));
         }
         let expected = request.expected_size.or(remote_total);
+        self.recheck_ssd_staging_headroom(
+            &request.destination,
+            final_destination,
+            remote_total,
+            request.expected_size,
+        )?;
         // Fail closed: a strict verified transfer without a Provider checksum
         // must be able to prove the landed bytes with the HTTP Content-Length.
         // A chunked / unknown-length response is refused instead of being
@@ -6606,6 +6717,8 @@ impl HttpTransfer {
             None,
             &mut || {},
             &mut *speed_collapse,
+            single_stream_permit,
+            domain_profile,
         )?;
         if result.outcome == DownloadOutcome::Completed {
             self.effective_host_concurrency()
@@ -6901,7 +7014,7 @@ impl HttpTransfer {
         }
         let part_verification_ctx =
             PartVerificationContext::for_transfer(Some(total_length), checksum, None);
-        let scope = self.presigned_cache_scope(effective_profile, auth_context_tag);
+        let scope = self.presigned_cache_scope(effective_profile, &request.url, auth_context_tag);
         let presigned_key = PresignedCacheKey::new(&request.url, &scope);
         let refused_resume_restarts = checksum.is_some();
         let frozen_checksum = checksum.and_then(|c| {
@@ -7150,29 +7263,90 @@ impl HttpTransfer {
             };
             let if_range = prior_validator.as_ref().and_then(if_range_value);
             let probe_permit = if effective_profile != DomainProfile::Generic {
-                let Some(permit) = self
+                match self
                     .effective_host_concurrency()
-                    .acquire_profile_permit(effective_profile, cancelled)
-                else {
+                    .acquire_profile_permit_pausable(effective_profile, cancelled, paused)
+                {
+                    PermitWaitOutcome::Acquired(permit) => Some(permit),
+                    PermitWaitOutcome::Paused | PermitWaitOutcome::Cancelled => {
+                        return Ok(SegmentedAttemptOutcome::Completed(interrupted(
+                            &request.destination,
+                            attempt,
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            let cached_probe = self
+                .presigned_cache
+                .get_fresh(&presigned_key, SystemTime::now());
+            let mut used_cached_probe_url: Option<Url> = None;
+            let mut cached_probe_response: Option<Response> = None;
+            if let Some(cached) = cached_probe {
+                let strip = should_strip_credentials_on_redirect(
+                    &request.url,
+                    &cached.direct_url,
+                    can_carry_credentials,
+                );
+                let client = if strip {
+                    self.uncredentialed_client()?
+                } else {
+                    self.active_streaming_client()
+                };
+                if let Some(resp) = self.send_with_range_header_ex(
+                    &client,
+                    &cached.direct_url,
+                    Some(&range_header),
+                    if_range,
+                    false,
+                    cancelled,
+                    paused,
+                    |b, u| {
+                        if strip {
+                            Ok(b)
+                        } else {
+                            apply_access(b, u)
+                        }
+                    },
+                    |a, b| redirect_allowed(a, b),
+                    can_carry_credentials,
+                )? {
+                    if matches!(
+                        resp.status(),
+                        StatusCode::UNAUTHORIZED
+                            | StatusCode::FORBIDDEN
+                            | StatusCode::NOT_FOUND
+                            | StatusCode::GONE
+                    ) {
+                        self.presigned_cache
+                            .invalidate_if_generation(&presigned_key, cached.generation);
+                    } else {
+                        used_cached_probe_url = Some(cached.direct_url);
+                        cached_probe_response = Some(resp);
+                    }
+                } else {
                     return Ok(SegmentedAttemptOutcome::Completed(interrupted(
                         &request.destination,
                         attempt,
                     )));
-                };
-                Some(permit)
-            } else {
-                None
-            };
-            let Some(probe_resp) = self.send_with_range_header(
-                &self.active_streaming_client(),
-                &request.url,
-                Some(&range_header),
-                if_range,
-                cancelled,
-                |b, u| apply_access(b, u),
-                |a, b| redirect_allowed(a, b),
-            )?
-            else {
+                }
+            }
+            let Some(probe_resp) = (match cached_probe_response {
+                Some(resp) => Some(resp),
+                None => self.send_with_range_header_ex(
+                    &self.active_streaming_client(),
+                    &request.url,
+                    Some(&range_header),
+                    if_range,
+                    false,
+                    cancelled,
+                    paused,
+                    |b, u| apply_access(b, u),
+                    |a, b| redirect_allowed(a, b),
+                    can_carry_credentials,
+                )?,
+            }) else {
                 return Ok(SegmentedAttemptOutcome::Completed(interrupted(
                     &request.destination,
                     attempt,
@@ -7396,7 +7570,9 @@ impl HttpTransfer {
                 })
                 .collect();
             let reusable_zero_resp = if probe_single_byte_for_authoritative_total {
-                if probe_resp.url() != &request.url
+                if let Some(cached_url) = used_cached_probe_url.take() {
+                    initial_direct_range_url = Some(cached_url);
+                } else if probe_resp.url() != &request.url
                     && redirect_allowed(&request.url, probe_resp.url())
                 {
                     let cached = self.presigned_cache.put(
@@ -7413,7 +7589,9 @@ impl HttpTransfer {
                 drop(initial_probe_permit.take());
                 None
             } else {
-                if probe_resp.url() != &request.url
+                if let Some(cached_url) = used_cached_probe_url.take() {
+                    initial_direct_range_url = Some(cached_url);
+                } else if probe_resp.url() != &request.url
                     && redirect_allowed(&request.url, probe_resp.url())
                 {
                     let cached = self.presigned_cache.put(
@@ -7616,7 +7794,17 @@ impl HttpTransfer {
                     if let Err(err) = outcome {
                         worker_abort.store(true, Ordering::Release);
                         if let Ok(mut slot) = worker_error.lock() {
-                            if slot.is_none() {
+                            // Authoritative origin auth rejections always supersede stale
+                            // third-party CDN/S3 403s returned by waiting wave followers.
+                            let replace = matches!(
+                                (slot.as_ref(), &err),
+                                (None, _)
+                                    | (
+                                        Some(SegmentedWorkerOutcome::WaveFollowerAuthRejected(_)),
+                                        SegmentedWorkerOutcome::OriginAuthRejected(_),
+                                    )
+                            );
+                            if replace {
                                 *slot = Some(err);
                             }
                         }
@@ -7717,14 +7905,15 @@ impl HttpTransfer {
                     SegmentedWorkerOutcome::FallbackSingleStream => {
                         Ok(SegmentedAttemptOutcome::FallbackSingleStream)
                     }
-                    SegmentedWorkerOutcome::AuthRejected(resp) => {
+                    SegmentedWorkerOutcome::OriginAuthRejected(resp)
+                    | SegmentedWorkerOutcome::WaveFollowerAuthRejected(resp) => {
                         Ok(SegmentedAttemptOutcome::AuthRejected(*resp))
                     }
                 };
             }
         }
 
-        if cancelled() {
+        if cancelled() || paused() {
             return Ok(SegmentedAttemptOutcome::Completed(interrupted(
                 &request.destination,
                 attempt,
@@ -7769,31 +7958,31 @@ impl HttpTransfer {
             cancelled,
         )?;
         let landed_sha = promotion_sha256.clone();
-        if let Err(err) = self.finalize_and_promote(
+        // Persist verified `part_sha256` before promotion so a cancel/crash between
+        // hashing and atomic rename never forces a checksum-less strict task to re-download.
+        if request.strict_part_context && checksum.is_none() {
+            if let Ok(meta_file) = fs::File::open(part_path(&request.destination)) {
+                let mut ctx = part_verification_ctx.clone();
+                ctx.part_sha256 = Some(landed_sha.clone());
+                let _ = save_part_meta_checkpoint_with_verification(
+                    &request.destination,
+                    &meta_file,
+                    &url_digest,
+                    response_etag.clone(),
+                    response_last_modified.clone(),
+                    Some(snapshot.clone()),
+                    &ctx,
+                );
+            }
+        }
+        self.finalize_and_promote(
             &request.destination,
             final_destination,
             Some(total_length),
             validation,
             promotion_sha256,
             cancelled,
-        ) {
-            if request.strict_part_context && checksum.is_none() {
-                if let Ok(meta_file) = fs::File::open(part_path(&request.destination)) {
-                    let mut ctx = part_verification_ctx.clone();
-                    ctx.part_sha256 = Some(landed_sha.clone());
-                    let _ = save_part_meta_checkpoint_with_verification(
-                        &request.destination,
-                        &meta_file,
-                        &url_digest,
-                        response_etag.clone(),
-                        response_last_modified.clone(),
-                        Some(snapshot),
-                        &ctx,
-                    );
-                }
-            }
-            return Err(err);
-        }
+        )?;
         if request.strict_part_context {
             write_sha256_sidecar(final_destination, &landed_sha);
         }
@@ -8133,9 +8322,11 @@ impl HttpTransfer {
                                     }
                                     Ok(ResignWaveOutcome::WaveAuthRejected) => {
                                         pool.release_segment(seg_id, worker_id, false);
-                                        return Err(SegmentedWorkerOutcome::AuthRejected(
-                                            Box::new(rejected_direct_resp),
-                                        ));
+                                        return Err(
+                                            SegmentedWorkerOutcome::WaveFollowerAuthRejected(
+                                                Box::new(rejected_direct_resp),
+                                            ),
+                                        );
                                     }
                                     Ok(ResignWaveOutcome::Cancelled) => Ok(None),
                                     Err(err) => Err(err),
@@ -8161,6 +8352,11 @@ impl HttpTransfer {
                     let resp = match final_attempt {
                         Ok(Some(resp)) => resp,
                         Ok(None) => {
+                            if !cancelled() && !worker_abort.load(Ordering::Acquire) && paused() {
+                                drop(_domain_permit);
+                                pool.release_segment(seg_id, worker_id, false);
+                                break 'segment;
+                            }
                             pool.release_segment(seg_id, worker_id, false);
                             return Ok(());
                         }
@@ -8177,7 +8373,7 @@ impl HttpTransfer {
                                 segment_zero_progress_retries += 1;
                                 if attempt_err.failure.reason_zh.contains("network_cause=") {
                                     force_connection_close = true;
-                                    let _ = self.record_host_transport_error(target_url, true);
+                                    self.record_host_transport_error(target_url, true);
                                 }
                                 let base_delay = self
                                     .options
@@ -8224,7 +8420,7 @@ impl HttpTransfer {
                     let status = resp.status();
                     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                         pool.release_segment(seg_id, worker_id, false);
-                        return Err(SegmentedWorkerOutcome::AuthRejected(Box::new(resp)));
+                        return Err(SegmentedWorkerOutcome::OriginAuthRejected(Box::new(resp)));
                     }
                     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                         let retry_after =
@@ -8501,7 +8697,7 @@ impl HttpTransfer {
                                 ));
                             }
                             force_connection_close = true;
-                            let _ = self.record_host_transport_error(initial_url, true);
+                            self.record_host_transport_error(initial_url, true);
                             self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                             segment_stall_reconnects.fetch_add(1, Ordering::Relaxed);
                             let reconnects = segment_stall_reconnects.load(Ordering::Relaxed);
@@ -8640,7 +8836,7 @@ impl HttpTransfer {
                         speed_collapse.elapsed(),
                     ) {
                         force_connection_close = true;
-                        let _ = self.record_host_transport_error(initial_url, true);
+                        self.record_host_transport_error(initial_url, true);
                         stalled_this_stream = true;
                         break;
                     }
@@ -8727,7 +8923,7 @@ impl HttpTransfer {
                         segment_transient_retries += 1;
                         if attempt_err.failure.reason_zh.contains("network_cause=") {
                             force_connection_close = true;
-                            let _ = self.record_host_transport_error(initial_url, true);
+                            self.record_host_transport_error(initial_url, true);
                         }
                         let base_delay = self
                             .options
@@ -8769,7 +8965,7 @@ impl HttpTransfer {
                         ));
                     }
                     force_connection_close = true;
-                    let _ = self.record_host_transport_error(initial_url, true);
+                    self.record_host_transport_error(initial_url, true);
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     segment_stall_reconnects.fetch_add(1, Ordering::Relaxed);
                     let reconnects = segment_stall_reconnects.load(Ordering::Relaxed);
@@ -8829,7 +9025,8 @@ enum SegmentedAttemptOutcome {
 enum SegmentedWorkerOutcome {
     Attempt(AttemptError),
     FallbackSingleStream,
-    AuthRejected(Box<Response>),
+    OriginAuthRejected(Box<Response>),
+    WaveFollowerAuthRejected(Box<Response>),
 }
 
 struct StallWatchdog {
@@ -10594,17 +10791,34 @@ fn part_size(destination: &Path) -> u64 {
     part_completed_bytes(destination)
 }
 
-fn wait_backoff(duration: Duration, cancelled: &(dyn Fn() -> bool + Sync)) -> bool {
+fn wait_backoff_pausable(
+    duration: Duration,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    paused: &(dyn Fn() -> bool + Sync),
+) -> CooldownWaitOutcome {
     let mut remaining = duration;
     while !remaining.is_zero() {
         if cancelled() {
-            return true;
+            return CooldownWaitOutcome::Cancelled;
+        }
+        if paused() {
+            return CooldownWaitOutcome::Paused;
         }
         let interval = remaining.min(Duration::from_millis(50));
         thread::sleep(interval);
         remaining = remaining.saturating_sub(interval);
     }
-    cancelled()
+    if cancelled() {
+        CooldownWaitOutcome::Cancelled
+    } else if paused() {
+        CooldownWaitOutcome::Paused
+    } else {
+        CooldownWaitOutcome::Completed
+    }
+}
+
+fn wait_backoff(duration: Duration, cancelled: &(dyn Fn() -> bool + Sync)) -> bool {
+    wait_backoff_pausable(duration, cancelled, &|| false) != CooldownWaitOutcome::Completed
 }
 
 fn same_origin(left: &Url, right: &Url) -> bool {
@@ -13228,7 +13442,7 @@ mod tests {
                 reqwest::StatusCode::TOO_MANY_REQUESTS,
                 &apisix_headers,
             ),
-            None
+            Some(Duration::from_secs(36))
         );
     }
 
@@ -14920,6 +15134,221 @@ mod tests {
             opt_elapsed < serial_elapsed,
             "expected optimized run faster than serial baseline (serial={serial_elapsed:?}, opt={opt_elapsed:?}, speedup={speedup:.2}x)"
         );
+    }
+
+    #[test]
+    fn jwt_bearer_switch_misses_presigned_cache_in_download_resolved() {
+        use super::{ExpectedChecksum, PresignedUrlCache, ResolvedTransferSession, SystemTime};
+        use sha2::Digest;
+        use std::sync::atomic::AtomicUsize;
+
+        let sha_hex = |bytes: &[u8]| {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(bytes);
+            let digest = hasher.finalize();
+            let mut out = String::with_capacity(digest.len() * 2);
+            for b in digest {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+            }
+            out
+        };
+        let read_head = |stream: &mut std::net::TcpStream| {
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "insar-jwt-presigned-isolation-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let payload = Arc::new(vec![0x5a_u8; 256 * 1024]);
+        let expected_sha = sha_hex(&payload);
+
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        cdn_listener.set_nonblocking(true).unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let cdn_stop = Arc::new(AtomicBool::new(false));
+        let cdn_stop_bg = Arc::clone(&cdn_stop);
+        let cdn_data = Arc::clone(&payload);
+        let cdn_srv = thread::spawn(move || {
+            while !cdn_stop_bg.load(Ordering::Relaxed) {
+                match cdn_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = read_head(&mut stream);
+                        if req.is_empty() {
+                            continue;
+                        }
+                        let total = cdn_data.len();
+                        let range = req.lines().find_map(|line| {
+                            let val = line
+                                .split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("range"))?
+                                .1
+                                .trim();
+                            let spec = val.strip_prefix("bytes=")?;
+                            let (s, e) = spec.split_once('-')?;
+                            let start = s.parse::<usize>().ok()?;
+                            let end = if e.is_empty() {
+                                total - 1
+                            } else {
+                                e.parse::<usize>().ok()?.min(total - 1)
+                            };
+                            Some((start, end))
+                        });
+                        if let Some((s, e)) = range {
+                            let slice = &cdn_data[s..=e];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: \"jwt-v1\"\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"jwt-v1\"\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&cdn_data);
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin_listener.set_nonblocking(true).unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_stop = Arc::new(AtomicBool::new(false));
+        let origin_stop_bg = Arc::clone(&origin_stop);
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_bg = Arc::clone(&origin_hits);
+        let origin_srv = thread::spawn(move || {
+            while !origin_stop_bg.load(Ordering::Relaxed) {
+                match origin_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = read_head(&mut stream);
+                        if req.is_empty() {
+                            continue;
+                        }
+                        origin_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{cdn_addr}/scene.h5?Expires=4102444800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let origin_url = format!("http://{origin_addr}/scene.h5");
+        let engine = HttpTransfer::new_without_system_proxy(TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_secs(5),
+            chunk_size: 32 * 1024,
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_per_file_segments(2)
+        .with_segment_threshold_bytes(64 * 1024)
+        .with_presigned_cache(Arc::new(PresignedUrlCache::new()))
+        .with_ssd_staging(false, false, None);
+
+        let run = |label: &str, token: Option<&str>| {
+            let dest = dir.join(format!("{label}.h5"));
+            let mut asset = ResolvedAsset::new(&origin_url, ResolvedMethod::Get)
+                .unwrap()
+                .with_expected_size(Some(payload.len() as u64));
+            if let Some(tok) = token {
+                asset.set_bearer_authorization_for_test(tok).unwrap();
+            }
+            let req = TransferRequest::new(
+                "t-jwt",
+                format!("i-{label}"),
+                &origin_url,
+                dest.clone(),
+                Some(payload.len() as u64),
+            )
+            .unwrap()
+            .with_checksum(Some(
+                ExpectedChecksum::new("sha256", &expected_sha).unwrap(),
+            ));
+            let mut session = ResolvedTransferSession::new(1).unwrap();
+            let res = engine.download_resolved(
+                &req,
+                &asset,
+                AuthRefreshPolicyId::EarthdataStandardV1,
+                &mut session,
+                &|| false,
+                &|| false,
+                &mut |_| {},
+            );
+            match res {
+                ResolvedTransferResult::Finished(r) => {
+                    assert_eq!(
+                        r.outcome,
+                        DownloadOutcome::Completed,
+                        "{label}: {:?}",
+                        r.failure
+                    );
+                }
+                ResolvedTransferResult::AuthRejected(rej) => {
+                    panic!("{label}: unexpected auth rejection {rej:?}");
+                }
+            }
+            assert_eq!(sha_hex(&fs::read(&dest).unwrap()), expected_sha);
+        };
+
+        run("jwt_a", Some("jwt-account-a"));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+        // Switching JWT Bearer Token A -> Token B MUST miss the presigned cache.
+        run("jwt_b", Some("jwt-account-b"));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+        // Same JWT Bearer Token B MUST reuse the cached presigned URL.
+        run("jwt_b_repeat", Some("jwt-account-b"));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+        // Logging out (no token) MUST miss the presigned cache.
+        run("logged_out", None);
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
+
+        origin_stop.store(true, Ordering::Relaxed);
+        cdn_stop.store(true, Ordering::Relaxed);
+        let _ = origin_srv.join();
+        let _ = cdn_srv.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
