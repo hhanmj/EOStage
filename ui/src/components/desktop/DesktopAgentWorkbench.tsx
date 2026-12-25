@@ -7021,9 +7021,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
               aria-label={t("agent.workbench.collapsePanel")}
               title={t("agent.workbench.collapsePanel")}
               onClick={() => handleClosePanel("button")}
-              className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-black/[0.06] dark:hover:bg-white/10 hover:text-sp-text cursor-pointer transition-colors shrink-0"
+              className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text/75 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/10 hover:text-sp-text cursor-pointer transition-colors shrink-0"
             >
-              <ChevronRight className="w-3.5 h-3.5" />
+              <ChevronRight className="w-3.5 h-3.5" strokeWidth={2} />
             </button>
           ) : (
             <button

@@ -8,6 +8,7 @@ import {
   ArtifactContextMenu,
   clampContextMenuPosition,
   formatArtifactSize,
+  splitFilenameForMiddleTruncate,
   type ArtifactActionKind,
   type ArtifactContextMenuItem,
 } from "./ArtifactContextMenu";
@@ -40,6 +41,25 @@ test("formatArtifactSize formats bytes human-readably", () => {
   assert.equal(formatArtifactSize(2048), "2.0 KB");
   assert.equal(formatArtifactSize(1_572_864), "1.5 MB");
   assert.equal(formatArtifactSize(null), "—");
+});
+
+test("splitFilenameForMiddleTruncate preserves extensions cleanly", () => {
+  assert.deepEqual(splitFilenameForMiddleTruncate("displacement_summary.csv"), {
+    stem: "displacement_summary",
+    tail: ".csv",
+  });
+  assert.deepEqual(splitFilenameForMiddleTruncate("S1A_IW_SLC_long_name_final.tif"), {
+    stem: "S1A_IW_SLC_long_name_final",
+    tail: ".tif",
+  });
+  assert.deepEqual(splitFilenameForMiddleTruncate(".gitignore"), {
+    stem: ".gitignore",
+    tail: "",
+  });
+  assert.deepEqual(splitFilenameForMiddleTruncate("README"), {
+    stem: "README",
+    tail: "",
+  });
 });
 
 test("ArtifactContextMenu portals to document.body with read-only header and all 8 actions", () => {
@@ -91,6 +111,10 @@ test("ArtifactContextMenu portals to document.body with read-only header and all
 
   for (const act of expectedActions) {
     const btn = within(menu).getByTestId(`artifact-menu-action-${act}`);
+    if (act === "copy_file") {
+      assert.match(btn.textContent ?? "", /复制文件|Copy File/);
+      assert.ok(btn.getAttribute("title")?.length);
+    }
     fireEvent.click(btn);
   }
 

@@ -37,6 +37,7 @@ import {
 } from "./AgentArtifactDeliveryBar";
 import {
   ArtifactContextMenu,
+  MiddleTruncatedFilename,
   formatArtifactSize,
   type ArtifactActionKind,
   type ArtifactContextMenuItem,
@@ -401,9 +402,10 @@ export function ArtifactFilesPanel({
                       </span>
                     )}
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sp-text" title={file.filename}>
-                        {file.filename}
-                      </span>
+                      <MiddleTruncatedFilename
+                        filename={file.filename}
+                        className="text-sp-text"
+                      />
                       <span className="block truncate text-xs text-sp-text-muted tabular-nums">
                         {displayFormat.toUpperCase()} ·{" "}
                         {formatArtifactSize(meta?.size_bytes ?? file.size_bytes)}
@@ -422,9 +424,11 @@ export function ArtifactFilesPanel({
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {activeFile && (
           <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-2.5">
-            <span className="min-w-0 truncate text-xs font-medium text-sp-text" title={activeFile.path}>
-              {activeFile.filename}
-            </span>
+            <MiddleTruncatedFilename
+              filename={activeFile.filename}
+              title={activeFile.path}
+              className="flex-1 text-xs font-medium text-sp-text"
+            />
             <div className="flex shrink-0 items-center gap-0.5">
               <button
                 type="button"

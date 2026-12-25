@@ -77,9 +77,16 @@ test("AgentArtifactDeliveryBar renders top utility bar, thumbnails, copy-all, fo
     </I18nProvider>,
   );
 
-  // Deduplicated to 2 cards
+  // Deduplicated to 2 cards with uniform h-12 height and indivisible extension tail
   const cards = view.getAllByTestId("exported-file-link");
   assert.equal(cards.length, 2);
+  assert.ok(cards[0].className.includes("h-12"));
+  assert.ok(cards[1].className.includes("h-12"));
+  const csvTail = Array.from(cards[1].querySelectorAll("span")).find(
+    (el) => el.textContent === ".csv",
+  );
+  assert.ok(csvTail !== undefined);
+  assert.ok(csvTail.className.includes("shrink-0"));
 
   await waitFor(() => {
     assert.ok(thumbCalls >= 1);

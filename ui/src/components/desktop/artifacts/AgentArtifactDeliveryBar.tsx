@@ -32,6 +32,7 @@ import {
 import type { AgentExportCard } from "@/lib/generated/v3-contracts";
 import {
   ArtifactContextMenu,
+  MiddleTruncatedFilename,
   formatArtifactSize,
   type ArtifactActionKind,
   type ArtifactContextMenuItem,
@@ -416,8 +417,7 @@ export function AgentArtifactDeliveryBar({
                 openMenuAt(file, event.clientX, event.clientY);
               }}
               className={cn(
-                "group relative flex max-w-[240px] items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card pr-1 transition-colors duration-fast ease-sp hover:bg-sp-hover",
-                visual ? "h-12 pl-1.5" : "h-9 pl-2",
+                "group relative flex h-12 min-h-[48px] max-w-[272px] items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card pl-1.5 pr-1 transition-colors duration-fast ease-sp hover:bg-sp-hover",
                 missing && "opacity-55",
               )}
             >
@@ -446,17 +446,15 @@ export function AgentArtifactDeliveryBar({
                     className="h-9 w-9 shrink-0 rounded-sp-sm border border-sp-line object-cover bg-sp-canvas"
                   />
                 ) : (
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sp-sm bg-sp-surface-muted text-sp-text-secondary">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-sp-sm border border-sp-line/70 bg-sp-surface-muted text-sp-text-secondary">
                     <Icon className="h-4 w-4" aria-hidden="true" />
                   </span>
                 )}
                 <span className="flex min-w-0 flex-1 flex-col">
-                  <span
-                    className="truncate text-[12px] font-medium text-sp-text"
-                    title={file.filename}
-                  >
-                    {file.filename}
-                  </span>
+                  <MiddleTruncatedFilename
+                    filename={file.filename}
+                    className="text-[12px] font-medium text-sp-text"
+                  />
                   <span className="flex items-center gap-1 text-xs text-sp-text-muted tabular-nums">
                     {ext && <span className="font-mono uppercase">{ext}</span>}
                     {typeof sizeBytes === "number" && (

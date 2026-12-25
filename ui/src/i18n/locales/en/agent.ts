@@ -528,6 +528,7 @@ export const agent: Messages["agent"] = {
     openDefault: "Open with Default App",
     openWith: "Open With…",
     copyFile: "Copy File",
+    copyFileHint: "Paste into chat or slides",
     copyPath: "Copy Path",
     saveAs: "Save As…",
     revealMac: "Reveal in Finder",

@@ -527,6 +527,7 @@ export const agent: Messages["agent"] = {
     openDefault: "既定のアプリで開く",
     openWith: "プログラムから開く…",
     copyFile: "ファイルをコピー",
+    copyFileHint: "チャットや資料に貼付可",
     copyPath: "パスをコピー",
     saveAs: "名前を付けて保存…",
     revealMac: "Finder で表示",
