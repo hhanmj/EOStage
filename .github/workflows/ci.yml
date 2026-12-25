@@ -263,7 +263,7 @@ jobs:
       - name: Build Rust workspace nextest archive
         run: |
           . scripts/initialize_linux_native_build.sh
-          cargo nextest archive --locked --workspace --archive-file nextest-archive.tar.zst
+          cargo nextest archive --all-targets --locked --workspace --archive-file nextest-archive.tar.zst
 
       - name: Upload nextest test archive
         uses: actions/upload-artifact@v4
@@ -301,7 +301,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     env:
       HDF5_PLUGIN_PRELOAD: "::"
       HDF5_USE_FILE_LOCKING: "FALSE"
@@ -325,13 +325,13 @@ jobs:
         with:
           name: linux-nextest-archive
 
-      - name: Run Rust workspace tests in isolated processes (shard ${{ matrix.shard }}/3)
+      - name: Run Rust workspace tests in isolated processes (shard ${{ matrix.shard }}/4)
         run: |
           unset HDF5_PLUGIN_PATH HDF5_VOL_CONNECTOR HDF5_DRIVER HDF5_DRIVER_CONFIG
           cargo nextest run \
             --archive-file nextest-archive.tar.zst \
             --workspace-remap . \
-            --partition hash:${{ matrix.shard }}/3 \
+            --partition hash:${{ matrix.shard }}/4 \
             --profile ci \
             --no-fail-fast \
             --status-level fail \
@@ -339,7 +339,7 @@ jobs:
 
   rust-and-licenses:
     # Preserve the exact required branch-protection check name while running
-    # Ubuntu Rust build/lint/licenses once and sharding workspace tests 3 ways.
+    # Ubuntu Rust build/lint/licenses once and sharding workspace tests 4 ways.
     needs: [changes, rust-ubuntu-build, rust-ubuntu-tests]
     if: always()
     runs-on: ubuntu-latest
