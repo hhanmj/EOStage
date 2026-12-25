@@ -1977,10 +1977,22 @@ export function InsarProcessingPage({
           }}
           onRequestPushToMap={
             onPushToMap
-              ? () => {
-                  workbenchControllerRef.current?.pushOverviewToMap(
-                    activeProjectRef.current?.manifest.name ?? null,
-                  );
+              ? async (workspaceDirOverride) => {
+                  const proj = activeProjectRef.current;
+                  const targetWs =
+                    workspaceDirOverride?.trim() ||
+                    proj?.manifest.linked_mintpy_workspace_dir?.trim() ||
+                    null;
+                  const ctrl = workbenchControllerRef.current;
+                  if (!ctrl) return;
+                  if (targetWs) {
+                    await ctrl.hydrateAndPushOverviewToMap(
+                      targetWs,
+                      proj?.manifest.name ?? null,
+                    );
+                  } else {
+                    ctrl.pushOverviewToMap(proj?.manifest.name ?? null);
+                  }
                 }
               : undefined
           }

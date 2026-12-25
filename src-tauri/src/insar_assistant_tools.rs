@@ -45,10 +45,12 @@ use crate::insar_mintpy::{
 };
 use crate::insar_project::{
     create_project, find_recipe, inspect_project_readonly, is_disallowed_root_or_system_dir,
-    normalize_param_overrides, resolve_canonical_project_root, update_project_recipe,
-    InsarL2EngineKind, InsarProjectCreateRequest, InsarProjectInspectRequest,
-    InsarProjectRuntimeState, InsarProjectUpdateRecipeRequest, InsarSopRecipeId,
-    LocalBurstPairInputs, LocalBurstRunSignature, LocalSbasEpochInput, LocalSbasStackInputs,
+    normalize_param_overrides, record_project_run, resolve_canonical_project_root,
+    update_project_recipe, InsarL2EngineKind, InsarProjectCreateRequest,
+    InsarProjectInspectRequest, InsarProjectRecordRunRequest, InsarProjectRunEntry,
+    InsarProjectRuntimeState, InsarProjectUpdateRecipeRequest, InsarRunMetricsSnapshot,
+    InsarSopRecipeId, LocalBurstPairInputs, LocalBurstRunSignature, LocalSbasEpochInput,
+    LocalSbasStackInputs,
 };
 
 pub const INSAR_PROJECT_UPDATED_EVENT: &str = "insar:project-updated";
@@ -2081,11 +2083,57 @@ fn exec_run_local_sbas_and_mintpy(
     };
     match run_pipeline(&runtime.mintpy_runtime, data_dir, &mintpy_req) {
         Ok(mintpy_status) => {
-            runtime.emit_project_updated(&project_id, "local_sbas_mintpy_done", None);
+            // [R4-2] Record the assistant's MintPy run in manifest.runs (matching GUI)
+            // so downstream inspection and push-to-map stay synchronized.
+            let run_entry = InsarProjectRunEntry {
+                run_id: mintpy_status.run_id.clone(),
+                recipe_id: InsarSopRecipeId::Sop02LocalSbas,
+                l2_engine: InsarL2EngineKind::RustLocal,
+                created_at: mintpy_status.updated_at.clone(),
+                finished_at: Some(mintpy_status.updated_at.clone()),
+                final_state: mintpy_status.state.clone(),
+                workspace_dir: Some(mintpy_status.workspace_dir.clone()),
+                mintpy_dir: Some(mintpy_status.mintpy_dir.clone()),
+                snapshot_dir: None,
+                param_overrides_snapshot: BTreeMap::new(),
+                metrics: InsarRunMetricsSnapshot {
+                    pair_count: Some(report.pair_count),
+                    epoch_count: None,
+                    ..InsarRunMetricsSnapshot::default()
+                },
+                mode_quality_status: mintpy_status
+                    .mode_quality
+                    .as_ref()
+                    .map(|q| q.status.clone()),
+                mode_quality_verdict_id: mintpy_status
+                    .mode_quality
+                    .as_ref()
+                    .map(|q| q.verdict_id.clone()),
+                preview_png_path: None,
+                preview_png_data_url: None,
+                map_overlay_png_path: None,
+                map_overlay_bounds_latlon: None,
+                timeseries_base_sha256: mintpy_status.timeseries_base_sha256.clone(),
+            };
+            let _ = record_project_run(
+                &runtime.project_state,
+                data_dir,
+                &InsarProjectRecordRunRequest {
+                    project_id: Some(project_id.clone()),
+                    root_dir: None,
+                    run: run_entry,
+                },
+            );
+            runtime.emit_project_updated(
+                &project_id,
+                "local_sbas_mintpy_done",
+                Some(&mintpy_status.run_id),
+            );
             json!({
                 "ok": true,
                 "tool_id": tool_id,
                 "project_id": project_id,
+                "run_id": mintpy_status.run_id,
                 "run_mintpy_requested": true,
                 "mintpy_executed": true,
                 "mintpy_status": mintpy_status,
@@ -2175,14 +2223,34 @@ fn verify_overlay_artifact_exists(
                         ),
                     ));
                 };
-                // [R3-3] Fail closed if requested run_id is not the latest/active MintPy run
-                // currently staged in mintpy/, so push-to-map never displays a different run.
-                let latest_run_id = insp
+                // [R4-2] Authoritative on-disk run_status.json takes precedence over
+                // manifest.runs when checking which MintPy run is currently staged.
+                let disk_active_run_id = insp
                     .manifest
-                    .runs
-                    .iter()
-                    .max_by(|a, b| a.finished_at.cmp(&b.finished_at))
-                    .map(|r| r.run_id.as_str());
+                    .linked_mintpy_workspace_dir
+                    .as_deref()
+                    .and_then(|ws| {
+                        let status_path = Path::new(ws).join("mintpy/.eostage/run_status.json");
+                        let md = fs::symlink_metadata(&status_path).ok()?;
+                        if md.file_type().is_symlink() || !md.is_file() {
+                            return None;
+                        }
+                        let raw = fs::read_to_string(&status_path).ok()?;
+                        let parsed: Value = serde_json::from_str(&raw).ok()?;
+                        parsed
+                            .get("run_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
+                let latest_run_id = disk_active_run_id.as_deref().or_else(|| {
+                    insp.manifest
+                        .runs
+                        .iter()
+                        .max_by(|a, b| a.finished_at.cmp(&b.finished_at))
+                        .map(|r| r.run_id.as_str())
+                });
                 if latest_run_id.is_some_and(|latest| latest != target_run_id) {
                     return Err((
                         "INSAR_MAP_OVERLAY_RUN_NOT_ACTIVE",
@@ -2338,10 +2406,19 @@ fn token_contains_local_path_or_secret(tok: &str) -> (&'static str, bool) {
     ("", false)
 }
 
+fn is_quote_boundary_after(next: Option<char>) -> bool {
+    match next {
+        None => true,
+        Some(c) => {
+            c.is_whitespace() || matches!(c, ':' | ',' | ';' | ')' | ']' | '}' | '!' | '?' | '.')
+        }
+    }
+}
+
 fn redact_quoted_local_spans(text: &str) -> String {
-    // [R3-5] Replace complete single-quoted '...' and double-quoted "..." spans
-    // containing local path prefixes BEFORE whitespace splitting so paths with
-    // spaces (e.g. 'D:/My Data/scene.tif' or quoted volume paths) never leak.
+    // [R3-5 / R4-3] Replace complete single-quoted '...' and double-quoted "..." spans
+    // containing local path prefixes BEFORE whitespace splitting so paths with spaces
+    // AND legal interior apostrophes (e.g. 'D:/Bob's Data/scene.tif') redact completely.
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -2349,17 +2426,21 @@ fn redact_quoted_local_spans(text: &str) -> String {
         let ch = chars[i];
         if ch == '\'' || ch == '"' {
             let mut j = i + 1;
-            while j < chars.len() && chars[j] != ch {
+            let mut matched_end: Option<usize> = None;
+            while j < chars.len() {
+                if chars[j] == ch && is_quote_boundary_after(chars.get(j + 1).copied()) {
+                    let inner: String = chars[i + 1..j].iter().collect();
+                    if token_contains_local_path_or_secret(&inner).1 {
+                        matched_end = Some(j);
+                        break;
+                    }
+                }
                 j += 1;
             }
-            if j < chars.len() {
-                let inner: String = chars[i + 1..j].iter().collect();
-                let (replacement, hit) = token_contains_local_path_or_secret(&inner);
-                if hit {
-                    out.push_str(replacement);
-                    i = j + 1;
-                    continue;
-                }
+            if let Some(end) = matched_end {
+                out.push_str("[local]");
+                i = end + 1;
+                continue;
             }
         }
         out.push(ch);
@@ -2786,6 +2867,16 @@ mod tests {
         assert!(!spaced_s.contains("Drive/sub/a.tif"));
         assert!(!spaced_s.contains("scene.tif"));
         assert!(!spaced_s.contains("a.tif"));
+
+        // [R4-3] Paths with embedded apostrophes inside single quotes must redact completely.
+        let apos = sanitize(
+            &json!({ "err": "Failed opening 'D:/Bob's Data/scene.tif': missing" }),
+            MAX_SANITIZED_OUTPUT_BYTES,
+        );
+        let apos_s = serde_json::to_string(&apos).unwrap();
+        assert!(!apos_s.contains("Bob"));
+        assert!(!apos_s.contains("Data"));
+        assert!(!apos_s.contains("scene.tif"));
     }
 
     #[test]
@@ -3286,6 +3377,64 @@ mod tests {
             &rt,
         );
         assert_eq!(active["ok"], true);
+
+        // [R4-2] Authoritative on-disk mintpy/.eostage/run_status.json takes precedence
+        // over manifest.runs: once run-disk-b is written on disk, run-disk-b is accepted
+        // and previously active manifest run-active is rejected!
+        fs::create_dir_all(proj_dir.join("ws_b/mintpy/.eostage")).unwrap();
+        fs::write(
+            proj_dir.join("ws_b/mintpy/.eostage/run_status.json"),
+            serde_json::to_vec_pretty(&json!({ "run_id": "run-disk-b", "state": "completed" }))
+                .unwrap(),
+        )
+        .unwrap();
+        manifest["runs"].as_array_mut().unwrap().push(json!({
+            "run_id": "run-disk-b",
+            "created_at": "2026-10-01T02:00:00Z",
+            "finished_at": "2026-10-01T02:30:00Z",
+            "final_state": "completed",
+            "recipe_id": "sop_02_local_sbas",
+            "l2_engine": "rust_local",
+            "workspace_dir": proj_dir.join("ws_b").to_string_lossy(),
+            "mintpy_dir": proj_dir.join("ws_b/mintpy").to_string_lossy(),
+            "param_overrides_snapshot": {},
+            "metrics": {}
+        }));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let disk_b = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": created.project_id,
+                "source_kind": "local_sbas_mintpy",
+                "layer_kind": "velocity",
+                "run_id": "run-disk-b"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(disk_b["ok"], true);
+
+        let stale_manifest_run = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": created.project_id,
+                "source_kind": "local_sbas_mintpy",
+                "layer_kind": "velocity",
+                "run_id": "run-active"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(stale_manifest_run["ok"], false);
+        assert_eq!(
+            stale_manifest_run["code"],
+            "INSAR_MAP_OVERLAY_RUN_NOT_ACTIVE"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

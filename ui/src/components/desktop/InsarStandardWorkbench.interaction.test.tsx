@@ -3613,3 +3613,152 @@ test("Phase 3B: local_burst_dinsar overlay-ready fetches fresh inspection, honor
   assert.equal(mintpyPushCalls, 0);
   view.unmount();
 });
+
+test("R4-1: appended run B triggers fresh MintPy hydration and awaited push-to-map receives B workspace", async () => {
+  const sop02 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_02_local_sbas")!;
+  let runs: InsarProjectManifest["runs"] = [
+    {
+      run_id: "run-a",
+      recipe_id: "sop_02_local_sbas",
+      l2_engine: "rust_local",
+      created_at: "2026-10-01T00:00:00Z",
+      finished_at: "2026-10-01T01:00:00Z",
+      final_state: "completed",
+      workspace_dir: "/tmp/proj_r41/ws_a",
+      mintpy_dir: "/tmp/proj_r41/ws_a/mintpy",
+      param_overrides_snapshot: {},
+      metrics: {},
+    },
+  ];
+  let linkedWs = "/tmp/proj_r41/ws_a";
+  const makeInspection = (): InsarProjectInspection => ({
+    manifest: {
+      schema_version: 1,
+      project_id: "proj_r41",
+      name: "R4-1 Fresh MintPy",
+      root_dir: "/tmp/proj_r41",
+      created_at: "2026-10-01T00:00:00Z",
+      updated_at: "2026-10-02T01:00:00Z",
+      active_recipe_id: "sop_02_local_sbas",
+      active_l2_engine: "rust_local",
+      linked_manifest_id: null,
+      linked_mintpy_workspace_dir: linkedWs,
+      param_overrides: {},
+      runs: [...runs],
+    },
+    recipe: sop02,
+    available_recipes: BUILTIN_RECIPES,
+    assets: {
+      project_root: "/tmp/proj_r41",
+      scanned_at: "2026-10-02T01:00:00Z",
+      buckets: [],
+      total_entries_scanned: 0,
+      truncated: false,
+    },
+    qc_reports: sop02.nodes.map((n) => ({
+      node_id: n.node_id,
+      layer: n.layer,
+      status: "pending",
+      stale_due_to_override: false,
+      metrics: {},
+      warnings: [],
+      evidence_paths: [],
+    })),
+    effective_params: {},
+    overall_qc_status: "pending",
+  });
+
+  const hydratedWs: Array<string | null> = [];
+  const pushedWs: Array<string | null | undefined> = [];
+  let overlayHandler: ((evt: InsarMapOverlayReadyEvent) => void) | null = null;
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: "proj_r41",
+        name: "R4-1 Fresh MintPy",
+        root_dir: "/tmp/proj_r41",
+        active_recipe_id: "sop_02_local_sbas",
+        active_l2_engine: "rust_local",
+        updated_at: "2026-10-02T01:00:00Z",
+        exists_on_disk: true,
+      },
+    ],
+    createProject: async () => makeInspection(),
+    inspectProject: async () => makeInspection(),
+    updateRecipe: async () => makeInspection(),
+    recordRun: async () => makeInspection(),
+    openProjectDir: async () => undefined,
+    subscribeInsarMapOverlayReady: async (handler) => {
+      overlayHandler = handler;
+      return () => undefined;
+    },
+  });
+
+  const view = render(
+    React.createElement(InsarStandardWorkbenchView, {
+      active: true,
+      onSwitchToClassicStep: () => undefined,
+      earthdataReady: false,
+      creditsSummary: "0",
+      mintpyReady: true,
+      mintpyLabel: "MintPy 1.6.4",
+      assistantOpen: false,
+      onToggleAssistant: () => undefined,
+      onOpenAccountSettings: () => undefined,
+      scenes: [],
+      pairingNetwork: null,
+      availableStacks: [],
+      jobsPanelNode: null,
+      pipelineState: "idle",
+      hasResults: true,
+      resultMeta: null,
+      modeQuality: null,
+      workspaceDir: linkedWs,
+      logsTail: [],
+      logsByStep: [],
+      onHydrateWorkspace: (ws) => {
+        hydratedWs.push(ws);
+      },
+      onRequestPushToMap: async (ws) => {
+        await Promise.resolve();
+        pushedWs.push(ws);
+      },
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(overlayHandler);
+    assert.equal(hydratedWs.length, 1);
+  });
+
+  // Append run B chronologically after run A (same ws or new ws_b) and emit overlay-ready.
+  linkedWs = "/tmp/proj_r41/ws_b";
+  runs = [
+    ...runs,
+    {
+      run_id: "run-b",
+      recipe_id: "sop_02_local_sbas",
+      l2_engine: "rust_local",
+      created_at: "2026-10-02T00:00:00Z",
+      finished_at: "2026-10-02T01:00:00Z",
+      final_state: "completed",
+      workspace_dir: "/tmp/proj_r41/ws_b",
+      mintpy_dir: "/tmp/proj_r41/ws_b/mintpy",
+      param_overrides_snapshot: {},
+      metrics: {},
+    },
+  ];
+  overlayHandler!({
+    project_id: "proj_r41",
+    source_kind: "local_sbas_mintpy",
+    layer_kind: "velocity",
+    run_id: "run-b",
+  });
+
+  await waitFor(() => {
+    assert.deepEqual(hydratedWs, ["/tmp/proj_r41/ws_a", "/tmp/proj_r41/ws_b"]);
+    assert.deepEqual(pushedWs, ["/tmp/proj_r41/ws_b"]);
+  });
+  view.unmount();
+});

@@ -173,6 +173,10 @@ export interface InsarInversionWorkbenchController {
   cancelPipeline: (overrideWorkspaceDir?: string | null) => Promise<void>;
   hydrateWorkspace: (workspaceDir: string | null) => Promise<void>;
   pushOverviewToMap: (preferredTitle?: string | null) => void;
+  hydrateAndPushOverviewToMap: (
+    workspaceDir: string | null,
+    preferredTitle?: string | null,
+  ) => Promise<void>;
   importLocalDir: () => Promise<void>;
   verifyStack: (stackId: string) => Promise<void>;
   prepareWorkspace: (stackId: string) => Promise<void>;
@@ -1509,6 +1513,61 @@ export function InsarInversionTab({
           stackName: cleanTitle,
           sourceKind: activeStack?.source_kind ?? "hyp3",
           pipelineStatus,
+          deramp: corrDeramp,
+          troposphere: tropoMethod,
+          topographicResidual: corrTopoRes,
+        });
+        if (overlay) {
+          onPushToMap(overlay);
+        }
+      },
+      hydrateAndPushOverviewToMap: async (
+        targetWs: string | null,
+        preferredTitle?: string | null,
+      ) => {
+        if (!onPushToMap) return;
+        const trimmed = targetWs?.trim() || "";
+        if (!trimmed) return;
+        // [R4-1] Always await fresh disk/IPC overview query before pushing so a
+        // newly completed MintPy run B never closes over stale run A overviewData.
+        let freshOverview: MintpyOverviewData | null = null;
+        let freshStatus: InsarPipelineRunStatus | null = pipelineStatus;
+        try {
+          const snap = await insarMintpyGetRunStatus(trimmed);
+          if (!mountedRef.current) return;
+          freshStatus = snap;
+          setPipelineStatus(snap);
+          if (snap.state === "completed") {
+            freshOverview = (await insarMintpyQueryResult({
+              workspace_dir: trimmed,
+              conda_env_path: effectiveCondaPrefix,
+            })) as MintpyOverviewData;
+            if (mountedRef.current) {
+              setOverviewData(freshOverview);
+              setPipelineStatus((prev) =>
+                prev
+                  ? { ...prev, mode_quality: freshOverview?.mode_quality ?? prev.mode_quality ?? null }
+                  : prev,
+              );
+            }
+          }
+        } catch {
+          return;
+        }
+        if (!freshOverview) return;
+        const rawStackName = activeStack?.name?.trim() || null;
+        const cleanTitle =
+          preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
+            ? preferredTitle.trim()
+            : rawStackName || preferredTitle?.trim() || null;
+        const overlay = buildInsarMapOverlayFromResult({
+          overview: freshOverview,
+          workspaceDir: trimmed,
+          condaEnvPath: effectiveCondaPrefix,
+          stackId: activeStack?.stack_id ?? null,
+          stackName: cleanTitle,
+          sourceKind: activeStack?.source_kind ?? "hyp3",
+          pipelineStatus: freshStatus,
           deramp: corrDeramp,
           troposphere: tropoMethod,
           topographicResidual: corrTopoRes,

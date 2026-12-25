@@ -96,7 +96,7 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestImportLocalDir?: () => void;
   onRequestVerifyStack?: (stackId: string) => void;
   onRequestPrepareWorkspace?: (stackId: string) => void;
-  onRequestPushToMap?: () => void;
+  onRequestPushToMap?: (workspaceDir?: string | null) => Promise<void> | void;
   onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
 }
 
@@ -235,7 +235,17 @@ export function InsarStandardWorkbenchView({
           );
         }
         const ws = next.manifest.linked_mintpy_workspace_dir?.trim() || null;
-        const latestRunId = next.manifest.runs[0]?.run_id ?? "";
+        // [R4-1] manifest.runs is appended chronologically; pick the newest run
+        // by max finished_at (falling back to the last entry), NEVER runs[0].
+        const latestRun =
+          next.manifest.runs.length > 0
+            ? next.manifest.runs.reduce((best, cur) => {
+                const bTs = best.finished_at ?? best.created_at ?? "";
+                const cTs = cur.finished_at ?? cur.created_at ?? "";
+                return cTs >= bTs ? cur : best;
+              })
+            : null;
+        const latestRunId = latestRun?.run_id ?? "";
         const hydrateKey = `${next.manifest.project_id}::${ws ?? ""}::${latestRunId}`;
         if (hydrateKey !== lastHydratedKeyRef.current) {
           lastHydratedKeyRef.current = hydrateKey;
@@ -1330,13 +1340,13 @@ export function InsarStandardWorkbenchView({
         return;
       }
       if (evt.source_kind === "local_sbas_mintpy") {
-        // [R3-3] Refresh project inspection before pushing MintPy velocity overlay;
-        // NEVER invoke onRequestPushToMap if inspectInsarProject fails or returns null.
+        // [R3-3 / R4-1] Refresh project inspection and await fresh MintPy overview
+        // hydration before pushing; NEVER push if inspectInsarProject fails or returns null.
         void inspectInsarProject({ project_id: evt.project_id })
-          .then((fresh) => {
+          .then(async (fresh) => {
             if (disposed || activeProjectIdRef.current !== evt.project_id || !fresh) return;
             applyInspection(fresh);
-            onRequestPushToMap?.();
+            await onRequestPushToMap?.(fresh.manifest.linked_mintpy_workspace_dir ?? null);
           })
           .catch(() => undefined);
       }

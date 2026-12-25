@@ -103,10 +103,12 @@ export function InsarWorkbenchTopbar({
   return (
     <header
       data-testid="insar-workbench-topbar"
-      className="min-h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 py-1.5 flex flex-wrap items-center justify-between gap-2"
+      className="min-h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 py-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5"
     >
-      {/* Row 1 / Left Cluster: Explorer Toggle + Project Select + SOP Select (+ L2 Engine Pill on wide) */}
-      <div className="flex flex-nowrap items-center gap-2 min-w-0 flex-1">
+      {/* Row 1 / Left Cluster: Explorer Toggle + Project Select + SOP Select (+ L2 Engine Pill on xl+)
+          NOTE: Must NOT use flex-1 (flex-basis: 0%) inside flex-wrap, or Row 1 collapses below
+          its children's min-width and collides with Row 2 at 720px (1080px - 360px drawer). */}
+      <div className="flex flex-nowrap items-center gap-2 shrink-0 max-w-full min-w-0">
         <button
           type="button"
           data-testid="insar-asset-explorer-toggle"
@@ -126,7 +128,7 @@ export function InsarWorkbenchTopbar({
           )}
         </button>
 
-        <div className="min-w-[120px] max-w-[190px] flex-1">
+        <div className="w-[152px] min-w-[120px] shrink">
           <SpSelect
             data-testid="insar-project-select"
             value={activeProjectId ?? ""}
@@ -144,7 +146,7 @@ export function InsarWorkbenchTopbar({
 
         <span className="h-4 w-px bg-sp-divider shrink-0 hidden xl:inline-block" aria-hidden="true" />
 
-        <div className="min-w-[132px] max-w-[220px] flex-1">
+        <div className="w-[184px] min-w-[132px] shrink">
           <SpSelect
             data-testid="insar-sop-select"
             value={activeRecipeId ?? ""}
@@ -183,7 +185,7 @@ export function InsarWorkbenchTopbar({
       </div>
 
       {/* Row 2 / Right Cluster: 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
-      <div className="flex flex-nowrap items-center gap-2 shrink-0">
+      <div className="flex flex-nowrap items-center gap-2 shrink-0 max-w-full">
         <div
           role="tablist"
           data-testid="insar-workbench-mode-switch"
