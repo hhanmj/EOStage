@@ -262,7 +262,7 @@ export function InsarStructuredPipeline({
               data-testid="insar-pipeline-quick-run-btn"
               disabled={!canRunPipeline || isPlannedEngine}
               onClick={onRunPipeline}
-              className="eo-settings-btn-primary h-7 px-2.5 text-xs whitespace-nowrap disabled:opacity-45"
+              className="eo-settings-btn-primary h-7 px-2.5 text-xs whitespace-nowrap disabled:opacity-45 dark:disabled:bg-white/10 dark:disabled:text-white/40"
             >
               <Play className="h-3 w-3 shrink-0" strokeWidth={1.75} />
               <span>
@@ -280,7 +280,7 @@ export function InsarStructuredPipeline({
         role="tablist"
         aria-label={t(recipe.label_key as MessageKey)}
         className={cn(
-          "grid grid-cols-2 sm:grid-cols-3 @[760px]:grid-cols-5 @[1060px]:flex @[1060px]:items-stretch -mx-4 px-4 overflow-x-auto",
+          "flex overflow-x-auto pb-0.5 @[700px]:grid @[700px]:grid-cols-5 @[1060px]:flex @[1060px]:items-stretch -mx-4 px-4",
           isPlannedEngine ? "gap-1.5 py-1.5" : "divide-x divide-sp-divider/60",
         )}
       >

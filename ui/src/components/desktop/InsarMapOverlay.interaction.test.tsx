@@ -692,3 +692,17 @@ test("R2-3: wrapped_phase and coherence local overlays render honest non-LOS col
     cleanup();
   }
 });
+
+test("R3-4: Twilight shifted and Viridis CSS gradients match preview.rs exact RGB stops", async () => {
+  const { TWILIGHT_SHIFTED_LEGEND_GRADIENT, VIRIDIS_LEGEND_GRADIENT } = await import(
+    "@/lib/insarMintpyPlot"
+  );
+  // Exact 0-point (50% stop) from crates/insar-burst-l2/src/preview.rs twilight_shifted_rgb.
+  assert.ok(TWILIGHT_SHIFTED_LEGEND_GRADIENT.includes("rgb(226, 217, 226) 50%"));
+  assert.ok(TWILIGHT_SHIFTED_LEGEND_GRADIENT.includes("rgb(47, 20, 54) 0%"));
+  assert.ok(TWILIGHT_SHIFTED_LEGEND_GRADIENT.includes("rgb(47, 20, 54) 100%"));
+  // Exact endpoints and midpoint from crates/insar-burst-l2/src/preview.rs viridis_rgb.
+  assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(68, 1, 84) 0%"));
+  assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(38, 130, 142) 50%"));
+  assert.ok(VIRIDIS_LEGEND_GRADIENT.includes("rgb(253, 231, 37) 100%"));
+});

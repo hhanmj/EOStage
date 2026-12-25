@@ -161,28 +161,6 @@ const INSAR_PARAM_LABEL_KEYS: Record<InsarSuggestedParamKey, MessageKey> = {
   referenceLalo: "panels.hyp3.inversionRefLaloLabel",
 };
 
-function shortModelLabel(
-  selection: AgentModelSelection | null,
-  channels: AgentChannelView[],
-  disabled: boolean,
-): string {
-  if (disabled) return "";
-  if (selection) {
-    const ch = channels.find((c) => c.id === selection.channel_id);
-    const modelMeta = ch?.models?.find((m) => m.id === selection.model_id);
-    const raw = modelMeta?.name || selection.model_id || ch?.display_name || ch?.id || "";
-    return raw.replace(/^.*\//, "");
-  }
-  const fallback =
-    channels.find((c) => c.is_default && c.key_ready) ??
-    channels.find((c) => c.key_ready) ??
-    channels[0];
-  if (!fallback) return "";
-  const modelMeta = fallback.models?.find((m) => m.id === fallback.model) ?? fallback.models?.[0];
-  const raw = modelMeta?.name || fallback.model || modelMeta?.id || fallback.display_name || fallback.id || "";
-  return raw.replace(/^.*\//, "");
-}
-
 function formatParamDisplayValue(
   key: InsarSuggestedParamKey,
   value: string,
@@ -1299,11 +1277,6 @@ export function InsarAssistantDrawer({
 
   const isRunning = Boolean(activeRunId) || isSending;
   const canSend = inputText.trim().length > 0 && !isRunning && !channelReadiness.disabled;
-  const currentModelLabel = shortModelLabel(
-    effectiveModelSelection,
-    enabledChannels,
-    channelReadiness.disabled,
-  );
   const handoffBusy = handoffState === "waiting_stop" || handoffState === "promoting";
   const hasConversation = classifiedItems.length > 0 || Boolean(liveDelta);
 
@@ -1474,16 +1447,6 @@ export function InsarAssistantDrawer({
             {stepBadge} {stepTitle} · {statusPill.label}
           </span>
         </button>
-
-        {currentModelLabel && (
-          <span
-            data-testid="insar-assistant-model-pill"
-            className="shrink-0 truncate max-w-[210px] rounded-sp-xs border border-sp-line bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary"
-            title={currentModelLabel}
-          >
-            {currentModelLabel}
-          </span>
-        )}
       </div>
 
       {/* 已保存历史会话抽屉 */}
@@ -1562,17 +1525,7 @@ export function InsarAssistantDrawer({
           )}
 
           {!hasConversation ? (
-            <div className="flex flex-col gap-3 pt-2">
-              <div className="space-y-1">
-                <div className="text-sm font-semibold text-sp-text">
-                  {t("panels.hyp3.insarAssistantWelcomeTitle")}
-                </div>
-                <p className="text-xs text-sp-text-secondary">
-                  {t("panels.hyp3.insarAssistantWelcomeSubtitle", {
-                    step: `${stepBadge} ${stepTitle}`,
-                  })}
-                </p>
-              </div>
+            <div className="flex flex-col gap-2.5 pt-1">
               <div className="flex flex-col gap-1.5">
                 {starterPrompts.map((item, idx) => (
                   <button

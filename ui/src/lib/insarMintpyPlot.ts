@@ -32,10 +32,10 @@ export const RDBU_R_LEGEND_GRADIENT =
   "linear-gradient(90deg, #053061 0%, #2166ac 17%, #4393c3 33%, #92c5de 42%, #f7f7f7 50%, #f4a582 58%, #d6604d 67%, #b2182b 83%, #67001f 100%)";
 
 export const TWILIGHT_SHIFTED_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #301437 0%, #5c2a62 17%, #3c5488 33%, #8ea4c8 50%, #d2a99c 67%, #9e3d36 83%, #301437 100%)";
+  "linear-gradient(90deg, rgb(47, 20, 54) 0%, rgb(98, 62, 146) 12.5%, rgb(89, 134, 198) 25%, rgb(152, 193, 217) 37.5%, rgb(226, 217, 226) 50%, rgb(216, 165, 128) 62.5%, rgb(191, 92, 82) 75%, rgb(123, 38, 74) 87.5%, rgb(47, 20, 54) 100%)";
 
 export const VIRIDIS_LEGEND_GRADIENT =
-  "linear-gradient(90deg, #440154 0%, #3b528b 25%, #21918c 50%, #5ec962 75%, #fde725 100%)";
+  "linear-gradient(90deg, rgb(68, 1, 84) 0%, rgb(72, 40, 120) 12.5%, rgb(62, 74, 137) 25%, rgb(49, 104, 142) 37.5%, rgb(38, 130, 142) 50%, rgb(31, 158, 137) 62.5%, rgb(53, 183, 121) 75%, rgb(109, 205, 89) 87.5%, rgb(253, 231, 37) 100%)";
 
 export interface MintpyPixelTimeSeriesInput {
   dates: readonly string[];

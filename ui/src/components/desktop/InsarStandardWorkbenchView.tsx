@@ -235,7 +235,8 @@ export function InsarStandardWorkbenchView({
           );
         }
         const ws = next.manifest.linked_mintpy_workspace_dir?.trim() || null;
-        const hydrateKey = `${next.manifest.project_id}::${ws ?? ""}`;
+        const latestRunId = next.manifest.runs[0]?.run_id ?? "";
+        const hydrateKey = `${next.manifest.project_id}::${ws ?? ""}::${latestRunId}`;
         if (hydrateKey !== lastHydratedKeyRef.current) {
           lastHydratedKeyRef.current = hydrateKey;
           onHydrateWorkspace?.(ws);
@@ -1329,18 +1330,15 @@ export function InsarStandardWorkbenchView({
         return;
       }
       if (evt.source_kind === "local_sbas_mintpy") {
-        // [R2-2] Refresh project inspection before pushing MintPy velocity overlay.
+        // [R3-3] Refresh project inspection before pushing MintPy velocity overlay;
+        // NEVER invoke onRequestPushToMap if inspectInsarProject fails or returns null.
         void inspectInsarProject({ project_id: evt.project_id })
           .then((fresh) => {
-            if (disposed || activeProjectIdRef.current !== evt.project_id) return;
+            if (disposed || activeProjectIdRef.current !== evt.project_id || !fresh) return;
             applyInspection(fresh);
             onRequestPushToMap?.();
           })
-          .catch(() => {
-            if (!disposed && activeProjectIdRef.current === evt.project_id) {
-              onRequestPushToMap?.();
-            }
-          });
+          .catch(() => undefined);
       }
     }).then((fn) => {
       if (disposed) {

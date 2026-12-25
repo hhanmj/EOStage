@@ -105,8 +105,8 @@ export function InsarWorkbenchTopbar({
       data-testid="insar-workbench-topbar"
       className="min-h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 py-1.5 flex flex-wrap items-center justify-between gap-2"
     >
-      {/* Left Cluster: Explorer Toggle + Project Select + SOP Select + L2 Engine Pill */}
-      <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+      {/* Row 1 / Left Cluster: Explorer Toggle + Project Select + SOP Select (+ L2 Engine Pill on wide) */}
+      <div className="flex flex-nowrap items-center gap-2 min-w-0 flex-1">
         <button
           type="button"
           data-testid="insar-asset-explorer-toggle"
@@ -126,7 +126,7 @@ export function InsarWorkbenchTopbar({
           )}
         </button>
 
-        <div className="w-[clamp(120px,15vw,180px)] min-w-[120px] shrink-0">
+        <div className="min-w-[120px] max-w-[190px] flex-1">
           <SpSelect
             data-testid="insar-project-select"
             value={activeProjectId ?? ""}
@@ -142,9 +142,9 @@ export function InsarWorkbenchTopbar({
           />
         </div>
 
-        <span className="h-4 w-px bg-sp-divider shrink-0 hidden sm:inline-block" aria-hidden="true" />
+        <span className="h-4 w-px bg-sp-divider shrink-0 hidden xl:inline-block" aria-hidden="true" />
 
-        <div className="w-[clamp(128px,17vw,212px)] min-w-[128px] shrink-0">
+        <div className="min-w-[132px] max-w-[220px] flex-1">
           <SpSelect
             data-testid="insar-sop-select"
             value={activeRecipeId ?? ""}
@@ -171,7 +171,7 @@ export function InsarWorkbenchTopbar({
                 : t(l2EngineLabelKey(activeL2Engine, isPlanned))
             }
             className={cn(
-              "hidden md:inline-flex h-6 items-center rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0",
+              "hidden xl:inline-flex h-6 items-center rounded-sp-sm border px-2 text-xs font-medium whitespace-nowrap shrink-0",
               isPlanned
                 ? "border-dashed border-sp-text-muted/60 bg-sp-surface text-sp-text-muted"
                 : "border-sp-line bg-sp-surface text-sp-text-secondary",
@@ -182,8 +182,8 @@ export function InsarWorkbenchTopbar({
         )}
       </div>
 
-      {/* Right Cluster: 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
-      <div className="flex items-center gap-2 shrink-0">
+      {/* Row 2 / Right Cluster: 2-Segment Mode Switch + Env Readiness + Assistant Toggle */}
+      <div className="flex flex-nowrap items-center gap-2 shrink-0">
         <div
           role="tablist"
           data-testid="insar-workbench-mode-switch"

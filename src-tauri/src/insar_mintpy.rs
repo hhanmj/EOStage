@@ -2739,10 +2739,65 @@ pub fn run_pipeline(
     run_pipeline_with_events(runtime, app_data_dir, req, None)
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_root_alias(path: &Path) -> bool {
+    let expected = match path.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(path)
+        .map(|target| {
+            let s = target.to_string_lossy();
+            s == expected || s == format!("/{expected}")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_root_alias(_path: &Path) -> bool {
+    false
+}
+
 pub(crate) fn reject_symlinked_mintpy_subtrees(workspace_dir: &Path) -> Result<(), ShellError> {
+    // [R3-1] When the planned workspace directory does not exist yet (e.g. fresh
+    // local_sbas_stack before SBAS runs), validate all existing ancestors and return Ok(())
+    // instead of failing on unconditional canonicalize.
+    if !workspace_dir.exists() && fs::symlink_metadata(workspace_dir).is_err() {
+        let mut accum = PathBuf::new();
+        for comp in workspace_dir.components() {
+            accum.push(comp.as_os_str());
+            if let Ok(md) = fs::symlink_metadata(&accum) {
+                if md.file_type().is_symlink() && !is_macos_root_alias(&accum) {
+                    return Err(insar_err(
+                        "INSAR_UNSAFE_PATH",
+                        "工作区祖先路径包含符号链接，已拒绝。",
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let ws_md = fs::symlink_metadata(workspace_dir)
+        .map_err(|e| insar_err("INSAR_UNSAFE_PATH", &format!("无法读取工作区目录: {e}")))?;
+    if ws_md.file_type().is_symlink() || !ws_md.is_dir() {
+        return Err(insar_err(
+            "INSAR_UNSAFE_PATH",
+            "工作区目录不能是符号链接或非目录文件。",
+        ));
+    }
     let canon_ws = fs::canonicalize(workspace_dir)
         .map_err(|e| insar_err("INSAR_UNSAFE_PATH", &format!("无法解析工作区目录: {e}")))?;
-    for rel in ["mintpy", "aligned", "mintpy/derived"] {
+    // [R3-2] Confine all MintPy subtrees including .eostage, inputs, pic, and derived.
+    for rel in [
+        "mintpy",
+        "aligned",
+        "mintpy/derived",
+        "mintpy/.eostage",
+        "mintpy/inputs",
+        "mintpy/pic",
+    ] {
         let target = workspace_dir.join(rel);
         if let Ok(md) = fs::symlink_metadata(&target) {
             if md.file_type().is_symlink() || !md.is_dir() {
@@ -2759,6 +2814,21 @@ pub(crate) fn reject_symlinked_mintpy_subtrees(workspace_dir: &Path) -> Result<(
                     "INSAR_UNSAFE_PATH",
                     &format!("工作区子目录 `{rel}` 逃逸出工作区根目录。"),
                 ));
+            }
+        }
+    }
+    // Also reject ANY direct symlink entry under `mintpy/` before cleanup or write.
+    let mintpy_dir = workspace_dir.join("mintpy");
+    if let Ok(entries) = fs::read_dir(&mintpy_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(md) = fs::symlink_metadata(&p) {
+                if md.file_type().is_symlink() {
+                    return Err(insar_err(
+                        "INSAR_UNSAFE_PATH",
+                        "MintPy 目录内检测到符号链接条目，已拒绝写入。",
+                    ));
+                }
             }
         }
     }

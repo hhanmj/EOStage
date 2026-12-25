@@ -2121,7 +2121,7 @@ fn verify_overlay_artifact_exists(
     source_kind: &str,
     layer_kind: &str,
     run_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), (&'static str, String)> {
     match source_kind {
         "local_burst_dinsar" => {
             let metric_key = match layer_kind {
@@ -2129,8 +2129,9 @@ fn verify_overlay_artifact_exists(
                 "wrapped_phase" => "map_overlay_phase_3857_data_url",
                 "coherence" => "map_overlay_coh_3857_data_url",
                 other => {
-                    return Err(format!(
-                        "layer_kind `{other}` is not produced by local_burst_dinsar"
+                    return Err((
+                        "INSAR_MAP_OVERLAY_MISSING",
+                        format!("layer_kind `{other}` is not produced by local_burst_dinsar"),
                     ))
                 }
             };
@@ -2142,8 +2143,9 @@ fn verify_overlay_artifact_exists(
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
             if !has_overlay {
-                return Err(format!(
-                    "missing local_burst_dinsar overlay artifact `{layer_kind}` on disk"
+                return Err((
+                    "INSAR_MAP_OVERLAY_MISSING",
+                    format!("missing local_burst_dinsar overlay artifact `{layer_kind}` on disk"),
                 ));
             }
             Ok(())
@@ -2151,8 +2153,11 @@ fn verify_overlay_artifact_exists(
         "local_sbas_mintpy" => {
             // [R2-2] MintPy L3 map overlay strictly renders velocity.
             if layer_kind != "velocity" {
-                return Err(format!(
-                    "layer_kind `{layer_kind}` is not supported by local_sbas_mintpy map overlay; only `velocity` is supported"
+                return Err((
+                    "INSAR_MAP_OVERLAY_MISSING",
+                    format!(
+                        "layer_kind `{layer_kind}` is not supported by local_sbas_mintpy map overlay; only `velocity` is supported"
+                    ),
                 ));
             }
             let velocity_files = ["mintpy/velocity.h5", "mintpy/geo/geo_velocity.h5"];
@@ -2163,10 +2168,42 @@ fn verify_overlay_artifact_exists(
                     .iter()
                     .find(|r| r.run_id == target_run_id)
                 else {
-                    return Err(format!(
-                        "local_sbas_mintpy run_id `{target_run_id}` not found in project manifest"
+                    return Err((
+                        "INSAR_MAP_OVERLAY_MISSING",
+                        format!(
+                            "local_sbas_mintpy run_id `{target_run_id}` not found in project manifest"
+                        ),
                     ));
                 };
+                // [R3-3] Fail closed if requested run_id is not the latest/active MintPy run
+                // currently staged in mintpy/, so push-to-map never displays a different run.
+                let latest_run_id = insp
+                    .manifest
+                    .runs
+                    .iter()
+                    .max_by(|a, b| a.finished_at.cmp(&b.finished_at))
+                    .map(|r| r.run_id.as_str());
+                if latest_run_id.is_some_and(|latest| latest != target_run_id) {
+                    return Err((
+                        "INSAR_MAP_OVERLAY_RUN_NOT_ACTIVE",
+                        format!(
+                            "local_sbas_mintpy run_id `{target_run_id}` is not the active MintPy run staged for map display"
+                        ),
+                    ));
+                }
+                if let (Some(run_ws), Some(active_ws)) = (
+                    run.workspace_dir.as_deref(),
+                    insp.manifest.linked_mintpy_workspace_dir.as_deref(),
+                ) {
+                    if run_ws.trim() != active_ws.trim() {
+                        return Err((
+                            "INSAR_MAP_OVERLAY_RUN_NOT_ACTIVE",
+                            format!(
+                                "local_sbas_mintpy run_id `{target_run_id}` does not match the linked active workspace"
+                            ),
+                        ));
+                    }
+                }
                 let run_has_preview = run
                     .preview_png_data_url
                     .as_deref()
@@ -2176,8 +2213,11 @@ fn verify_overlay_artifact_exists(
                     base.join("velocity.h5").is_file() || base.join("geo/geo_velocity.h5").is_file()
                 });
                 if !run_has_preview && !run_has_vel_file {
-                    return Err(format!(
-                        "missing velocity artifact for local_sbas_mintpy run_id `{target_run_id}`"
+                    return Err((
+                        "INSAR_MAP_OVERLAY_MISSING",
+                        format!(
+                            "missing velocity artifact for local_sbas_mintpy run_id `{target_run_id}`"
+                        ),
                     ));
                 }
                 return Ok(());
@@ -2196,11 +2236,17 @@ fn verify_overlay_artifact_exists(
                     .is_some_and(|s| !s.trim().is_empty())
             });
             if !ws_has_file && !run_has_preview {
-                return Err("missing local_sbas_mintpy velocity artifact on disk".to_owned());
+                return Err((
+                    "INSAR_MAP_OVERLAY_MISSING",
+                    "missing local_sbas_mintpy velocity artifact on disk".to_owned(),
+                ));
             }
             Ok(())
         }
-        other => Err(format!("unsupported source_kind `{other}`")),
+        other => Err((
+            "INSAR_MAP_OVERLAY_MISSING",
+            format!("unsupported source_kind `{other}`"),
+        )),
     }
 }
 
@@ -2228,13 +2274,13 @@ fn exec_push_result_to_map(
             return err_response(tool_id, &err.code, err.context.unwrap_or(err.message_key))
         }
     };
-    if let Err(reason) = verify_overlay_artifact_exists(
+    if let Err((code, reason)) = verify_overlay_artifact_exists(
         &insp,
         &args.source_kind,
         &args.layer_kind,
         args.run_id.as_deref(),
     ) {
-        return err_response(tool_id, "INSAR_MAP_OVERLAY_MISSING", reason);
+        return err_response(tool_id, code, reason);
     }
     let project_id = insp.manifest.project_id;
     runtime.emit_map_overlay_ready(
@@ -2292,6 +2338,36 @@ fn token_contains_local_path_or_secret(tok: &str) -> (&'static str, bool) {
     ("", false)
 }
 
+fn redact_quoted_local_spans(text: &str) -> String {
+    // [R3-5] Replace complete single-quoted '...' and double-quoted "..." spans
+    // containing local path prefixes BEFORE whitespace splitting so paths with
+    // spaces (e.g. 'D:/My Data/scene.tif' or quoted volume paths) never leak.
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' || ch == '"' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != ch {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[i + 1..j].iter().collect();
+                let (replacement, hit) = token_contains_local_path_or_secret(&inner);
+                if hit {
+                    out.push_str(replacement);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 fn scrub_prose(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     if lower.contains("signature=")
@@ -2301,8 +2377,9 @@ fn scrub_prose(text: &str) -> String {
     {
         return "[redacted]".to_owned();
     }
-    let mut out = String::with_capacity(text.len());
-    for chunk in text.split_inclusive(char::is_whitespace) {
+    let pre = redact_quoted_local_spans(text);
+    let mut out = String::with_capacity(pre.len());
+    for chunk in pre.split_inclusive(char::is_whitespace) {
         let trimmed = chunk.trim_end_matches(char::is_whitespace);
         let ws = &chunk[trimmed.len()..];
         let (replacement, hit) = token_contains_local_path_or_secret(trimmed);
@@ -2693,6 +2770,22 @@ mod tests {
         let dotted_s = serde_json::to_string(&dotted).unwrap();
         assert!(!dotted_s.contains("SSD_512GB"));
         assert!(!dotted_s.contains("secret"));
+
+        // [R3-5] Quoted local paths containing spaces MUST be redacted as a single token.
+        let spaced = sanitize(
+            &json!({
+                "win": "Failed opening 'D:/My Data/scene.tif'!",
+                "mac": concat!("Missing \"/", "Volumes/My Drive/sub/a.tif\" on host")
+            }),
+            MAX_SANITIZED_OUTPUT_BYTES,
+        );
+        let spaced_s = serde_json::to_string(&spaced).unwrap();
+        assert!(!spaced_s.contains("My Data"));
+        assert!(!spaced_s.contains("Data/scene.tif"));
+        assert!(!spaced_s.contains("My Drive"));
+        assert!(!spaced_s.contains("Drive/sub/a.tif"));
+        assert!(!spaced_s.contains("scene.tif"));
+        assert!(!spaced_s.contains("a.tif"));
     }
 
     #[test]
@@ -3089,6 +3182,110 @@ mod tests {
         assert_eq!(res["ok"], false);
         assert_eq!(res["code"], "INSAR_UNSAFE_PATH");
         assert!(escape_dir.read_dir().unwrap().next().is_none());
+
+        // [R3-1] Non-existent planned local_sbas_stack MUST pass reject_symlinked_mintpy_subtrees!
+        let fresh_ws = proj_dir.join("03_Ifg_Stacks/never_created_sbas_stack");
+        assert!(
+            reject_symlinked_mintpy_subtrees(&fresh_ws).is_ok(),
+            "planned non-existent workspace must pass symlink pre-check"
+        );
+
+        // [R3-2] Real mintpy/ dir with symlinked mintpy/.eostage MUST be rejected!
+        let real_ws = proj_dir.join("03_Ifg_Stacks/real_mintpy_ws");
+        fs::create_dir_all(real_ws.join("mintpy")).unwrap();
+        symlink(&escape_dir, real_ws.join("mintpy/.eostage")).unwrap();
+        let sym_err = reject_symlinked_mintpy_subtrees(&real_ws)
+            .expect_err("symlinked mintpy/.eostage must be rejected");
+        assert_eq!(sym_err.code, "INSAR_UNSAFE_PATH");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn push_result_to_map_rejects_inactive_historical_mintpy_run_id() {
+        let base = temp_dir("push_inactive_run");
+        let data_dir = base.join("data");
+        let proj_dir = base.join("proj");
+        fs::create_dir_all(&data_dir).unwrap();
+        let rt = InsarAssistantRuntime::default();
+        let created = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "MultiRun".to_owned(),
+                root_dir: proj_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(
+                    proj_dir.join("ws_b").to_string_lossy().into_owned(),
+                ),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(proj_dir.join("ws_b/mintpy")).unwrap();
+        fs::write(proj_dir.join("ws_b/mintpy/velocity.h5"), b"vel").unwrap();
+        let manifest_path = proj_dir.join("project.eostage.json");
+        let mut manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["runs"] = json!([
+            {
+                "run_id": "run-old",
+                "created_at": "2026-10-01T00:00:00Z",
+                "finished_at": "2026-10-01T01:00:00Z",
+                "final_state": "completed",
+                "recipe_id": "sop_02_local_sbas",
+                "l2_engine": "rust_local",
+                "workspace_dir": proj_dir.join("ws_a").to_string_lossy(),
+                "mintpy_dir": proj_dir.join("ws_a/mintpy").to_string_lossy(),
+                "param_overrides_snapshot": {},
+                "metrics": {}
+            },
+            {
+                "run_id": "run-active",
+                "created_at": "2026-10-02T00:00:00Z",
+                "finished_at": "2026-10-02T01:00:00Z",
+                "final_state": "completed",
+                "recipe_id": "sop_02_local_sbas",
+                "l2_engine": "rust_local",
+                "workspace_dir": proj_dir.join("ws_b").to_string_lossy(),
+                "mintpy_dir": proj_dir.join("ws_b/mintpy").to_string_lossy(),
+                "param_overrides_snapshot": {},
+                "metrics": {}
+            }
+        ]);
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let inactive = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": created.project_id,
+                "source_kind": "local_sbas_mintpy",
+                "layer_kind": "velocity",
+                "run_id": "run-old"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(inactive["ok"], false);
+        assert_eq!(inactive["code"], "INSAR_MAP_OVERLAY_RUN_NOT_ACTIVE");
+
+        let active = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": created.project_id,
+                "source_kind": "local_sbas_mintpy",
+                "layer_kind": "velocity",
+                "run_id": "run-active"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(active["ok"], true);
         let _ = fs::remove_dir_all(&base);
     }
 
