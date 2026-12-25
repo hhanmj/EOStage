@@ -1,4 +1,5 @@
 import { taskOutputDir } from "@/shell/api/taskLogic";
+import { isContinentalPassSpan } from "@/lib/asfFullSceneTask";
 import { taskCardSizeLine } from "@/shell/api/taskCardLogic";
 import { formatRunStarted } from "@/shell/api/agentRunBadges";
 import {
@@ -6990,7 +6991,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         const target = id
                           ? effectiveScenes.find((s) => s.scene_id === id)
                           : null;
-                        if (target?.footprint_bbox) {
+                        if (
+                          target?.footprint_bbox &&
+                          !(isContinentalPassSpan(target) && Boolean(workbenchAoi))
+                        ) {
                           triggerFocusBounds(target.footprint_bbox);
                         }
                       }}

@@ -450,7 +450,16 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     fireEvent.click(card);
     await waitFor(() => assert.ok(getByTestId("data-source-catalog-modal")));
 
-    // 按 Escape 关闭
+    // 等待弹窗 50ms 自动聚焦搜索框完成后再验证 Escape：空搜索框时第一次 Esc 失焦，第二次 Esc 关闭弹窗
+    // （避免 CI 负载波动导致 50ms setTimeout 随机落在第一次 Esc 前后）
+    await waitFor(() => {
+      const modal = getByTestId("data-source-catalog-modal");
+      const searchInput = modal.querySelector("input");
+      assert.ok(searchInput && document.activeElement === searchInput);
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    assert.ok(getByTestId("data-source-catalog-modal"));
+    assert.notStrictEqual(document.activeElement, getByTestId("data-source-catalog-modal").querySelector("input"));
     fireEvent.keyDown(window, { key: "Escape" });
     assert.strictEqual(queryByTestId("data-source-catalog-modal"), null);
 
