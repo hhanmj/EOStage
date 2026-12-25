@@ -35,6 +35,7 @@ mod macos_cdp_bridge;
 pub mod macos_self_update;
 pub mod mcp_client;
 mod oauth_login;
+pub mod open_science_commands;
 pub mod pmtiles_writer;
 mod transfer_engine_commands;
 pub mod ui_smoke;
@@ -2889,6 +2890,8 @@ fn run_desktop_with_application_service(
             commands::shell_download_and_apply_app_update,
             transfer_engine_commands::transfer_engine_get_prefs,
             transfer_engine_commands::transfer_engine_save_prefs,
+            open_science_commands::open_science_search,
+            open_science_commands::open_science_resolve_files,
             commands::ui_smoke_status,
             commands::ui_smoke_report,
             commands::ui_smoke_phase,

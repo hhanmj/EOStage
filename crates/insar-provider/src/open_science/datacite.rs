@@ -1,0 +1,677 @@
+use serde::Deserialize;
+use serde_json::Value;
+use url::Url;
+
+use super::models::{
+    bboxes_intersect, NormalizedSearchRequest, OpenScienceClientConfig, OpenScienceDatasetHit,
+    OpenScienceError, OpenScienceSource,
+};
+use super::repo_files::{
+    build_http_client, read_bounded_json, route_doi_to_source, strip_html_tags,
+    validate_api_base_url, validate_public_https_url,
+};
+
+pub fn search_datacite(
+    request: &NormalizedSearchRequest,
+    config: &OpenScienceClientConfig,
+) -> Result<(Vec<OpenScienceDatasetHit>, Option<u64>), OpenScienceError> {
+    let base = validate_api_base_url(&config.datacite_base_url, config.allow_loopback_base_urls)?;
+    let mut url = Url::parse(&format!("{}/dois", base.as_str().trim_end_matches('/')))
+        .map_err(|err| OpenScienceError::InvalidUrl(err.to_string()))?;
+
+    let composed_query = build_datacite_query(request);
+    {
+        let mut pairs = url.query_pairs_mut();
+        if !composed_query.is_empty() {
+            pairs.append_pair("query", &composed_query);
+        }
+        pairs.append_pair("page[number]", &request.page.to_string());
+        pairs.append_pair("page[size]", &request.page_size.to_string());
+    }
+
+    let client = build_http_client(config)?;
+    let response = client
+        .get(url)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/vnd.api+json, application/json",
+        )
+        .send()
+        .map_err(|err| OpenScienceError::Http(format!("DataCite request failed: {err}")))?;
+
+    let payload: DataCiteResponse = read_bounded_json(response, "DataCite")?;
+    let total = payload.meta.and_then(|meta| meta.total);
+
+    let mut hits = Vec::with_capacity(payload.data.len());
+    for item in payload.data {
+        let hit = map_datacite_item(item);
+        if matches_request_filters(&hit, request) {
+            hits.push(hit);
+        }
+    }
+
+    Ok((hits, total))
+}
+
+fn build_datacite_query(request: &NormalizedSearchRequest) -> String {
+    let mut clauses = Vec::new();
+    if !request.query.is_empty() {
+        clauses.push(request.query.clone());
+    }
+    match (request.year_from, request.year_to) {
+        (Some(from), Some(to)) => {
+            clauses.push(format!("publicationYear:[{from} TO {to}]"));
+        }
+        (Some(from), None) => {
+            clauses.push(format!("publicationYear:[{from} TO *]"));
+        }
+        (None, Some(to)) => {
+            clauses.push(format!("publicationYear:[* TO {to}]"));
+        }
+        (None, None) => {}
+    }
+    clauses.join(" AND ")
+}
+
+fn matches_request_filters(hit: &OpenScienceDatasetHit, request: &NormalizedSearchRequest) -> bool {
+    if let Some(year_from) = request.year_from {
+        if hit.publication_year.is_some_and(|y| y < year_from) {
+            return false;
+        }
+    }
+    if let Some(year_to) = request.year_to {
+        if hit.publication_year.is_some_and(|y| y > year_to) {
+            return false;
+        }
+    }
+    if let Some(filter_license) = &request.license {
+        let filter_lc = filter_license.to_ascii_lowercase();
+        let matched = hit
+            .license
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains(&filter_lc));
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(req_bbox) = request.bbox {
+        let matched = hit
+            .bbox
+            .is_some_and(|hit_bbox| bboxes_intersect(hit_bbox, req_bbox));
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn map_datacite_item(item: DataCiteItem) -> OpenScienceDatasetHit {
+    let attrs = item.attributes;
+    let doi = attrs
+        .doi
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let id_trimmed = item.id.trim();
+            if id_trimmed.starts_with("10.") {
+                Some(id_trimmed.to_owned())
+            } else {
+                None
+            }
+        });
+
+    let source = doi
+        .as_deref()
+        .and_then(route_doi_to_source)
+        .unwrap_or(OpenScienceSource::DataCite);
+
+    let title = attrs
+        .titles
+        .iter()
+        .filter_map(|entry| entry.title.as_deref())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("Untitled Dataset")
+        .to_owned();
+
+    let description = extract_description(&attrs.descriptions);
+    let authors = extract_authors(&attrs.creators);
+    let publisher = extract_publisher(attrs.publisher.as_ref());
+    let license = extract_license(&attrs.rights_list);
+    let landing_url = attrs
+        .url
+        .as_deref()
+        .and_then(|raw| validate_public_https_url(raw).ok())
+        .map(|u| u.to_string())
+        .or_else(|| {
+            doi.as_deref()
+                .map(|d| format!("{}://{}/{d}", "https", "doi.org"))
+                .and_then(|u| validate_public_https_url(&u).ok())
+                .map(|u| u.to_string())
+        });
+    let bbox = extract_bbox(&attrs.geo_locations);
+    let keywords = extract_keywords(&attrs.subjects);
+    let vertical_datum = detect_vertical_datum(&title, description.as_deref(), &keywords);
+
+    OpenScienceDatasetHit {
+        id: if item.id.trim().is_empty() {
+            doi.clone().unwrap_or_else(|| "datacite:unknown".to_owned())
+        } else {
+            item.id.trim().to_owned()
+        },
+        doi,
+        title,
+        description,
+        authors,
+        publisher,
+        publication_year: attrs.publication_year,
+        license,
+        source,
+        landing_url,
+        bbox,
+        keywords,
+        vertical_datum,
+        file_count: None,
+        total_size_bytes: None,
+        files_loaded: false,
+        files: Vec::new(),
+    }
+}
+
+fn extract_description(descriptions: &[DataCiteDescription]) -> Option<String> {
+    let preferred = descriptions.iter().find(|d| {
+        d.description_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("Abstract"))
+            && d.description
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+    });
+    let chosen = preferred.or_else(|| {
+        descriptions.iter().find(|d| {
+            d.description
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+    });
+    chosen
+        .and_then(|d| d.description.as_deref())
+        .map(strip_html_tags)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_authors(creators: &[DataCiteCreator]) -> Vec<String> {
+    let mut authors = Vec::new();
+    for creator in creators {
+        if let Some(name) = creator
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            authors.push(name.to_owned());
+            continue;
+        }
+        let given = creator.given_name.as_deref().map(str::trim).unwrap_or("");
+        let family = creator.family_name.as_deref().map(str::trim).unwrap_or("");
+        let combined = match (given.is_empty(), family.is_empty()) {
+            (false, false) => format!("{given} {family}"),
+            (false, true) => given.to_owned(),
+            (true, false) => family.to_owned(),
+            (true, true) => continue,
+        };
+        authors.push(combined);
+    }
+    authors
+}
+
+fn extract_publisher(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Value::Object(map) => map
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        _ => None,
+    }
+}
+
+fn extract_license(rights_list: &[DataCiteRight]) -> Option<String> {
+    for right in rights_list {
+        if let Some(id) = right
+            .rights_identifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+        if let Some(label) = right
+            .rights
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(label.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_keywords(subjects: &[DataCiteSubject]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in subjects {
+        if let Some(raw) = item.subject.as_deref() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn extract_bbox(geo_locations: &[DataCiteGeoLocation]) -> Option<[f64; 4]> {
+    let mut union: Option<[f64; 4]> = None;
+
+    for loc in geo_locations {
+        if let Some(box_val) = &loc.geo_location_box {
+            if let (Some(west), Some(south), Some(east), Some(north)) = (
+                parse_coord(box_val.west_bound_longitude.as_ref()),
+                parse_coord(box_val.south_bound_latitude.as_ref()),
+                parse_coord(box_val.east_bound_longitude.as_ref()),
+                parse_coord(box_val.north_bound_latitude.as_ref()),
+            ) {
+                if valid_lon_lat(west, south)
+                    && valid_lon_lat(east, north)
+                    && west <= east
+                    && south <= north
+                {
+                    union = Some(merge_bbox(union, [west, south, east, north]));
+                }
+            }
+        }
+
+        if let Some(point) = &loc.geo_location_point {
+            if let (Some(lon), Some(lat)) = (
+                parse_coord(point.point_longitude.as_ref()),
+                parse_coord(point.point_latitude.as_ref()),
+            ) {
+                if valid_lon_lat(lon, lat) {
+                    union = Some(merge_bbox(union, [lon, lat, lon, lat]));
+                }
+            }
+        }
+    }
+
+    union
+}
+
+fn parse_coord(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(num) => num.as_f64().filter(|v| v.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn valid_lon_lat(lon: f64, lat: f64) -> bool {
+    (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat)
+}
+
+fn merge_bbox(existing: Option<[f64; 4]>, next: [f64; 4]) -> [f64; 4] {
+    match existing {
+        None => next,
+        Some([w, s, e, n]) => [
+            w.min(next[0]),
+            s.min(next[1]),
+            e.max(next[2]),
+            n.max(next[3]),
+        ],
+    }
+}
+
+fn detect_vertical_datum(
+    title: &str,
+    description: Option<&str>,
+    keywords: &[String],
+) -> Option<String> {
+    const KNOWN_DATUMS: &[&str] = &[
+        "EGM2008", "EGM96", "WGS84", "NAVD88", "EVRF2007", "ITRF2014", "ITRF2020",
+    ];
+    let mut haystack = title.to_ascii_uppercase();
+    if let Some(desc) = description {
+        haystack.push(' ');
+        haystack.push_str(&desc.to_ascii_uppercase());
+    }
+    for kw in keywords {
+        haystack.push(' ');
+        haystack.push_str(&kw.to_ascii_uppercase());
+    }
+    KNOWN_DATUMS
+        .iter()
+        .find(|&&datum| haystack.contains(datum))
+        .map(|&datum| datum.to_owned())
+}
+
+#[derive(Debug, Deserialize)]
+struct DataCiteResponse {
+    #[serde(default)]
+    data: Vec<DataCiteItem>,
+    #[serde(default)]
+    meta: Option<DataCiteMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataCiteMeta {
+    #[serde(default)]
+    total: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DataCiteItem {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) attributes: DataCiteAttributes,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DataCiteAttributes {
+    #[serde(default)]
+    doi: Option<String>,
+    #[serde(default)]
+    titles: Vec<DataCiteTitle>,
+    #[serde(default)]
+    descriptions: Vec<DataCiteDescription>,
+    #[serde(default)]
+    creators: Vec<DataCiteCreator>,
+    #[serde(default)]
+    publisher: Option<Value>,
+    #[serde(default)]
+    publication_year: Option<u16>,
+    #[serde(default)]
+    rights_list: Vec<DataCiteRight>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    subjects: Vec<DataCiteSubject>,
+    #[serde(default)]
+    geo_locations: Vec<DataCiteGeoLocation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataCiteTitle {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataCiteDescription {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    description_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataCiteCreator {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    given_name: Option<String>,
+    #[serde(default)]
+    family_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataCiteRight {
+    #[serde(default)]
+    rights: Option<String>,
+    #[serde(default)]
+    rights_identifier: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DataCiteSubject {
+    #[serde(default)]
+    subject: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataCiteGeoLocation {
+    #[serde(default)]
+    geo_location_box: Option<DataCiteGeoBox>,
+    #[serde(default)]
+    geo_location_point: Option<DataCiteGeoPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataCiteGeoBox {
+    #[serde(default)]
+    west_bound_longitude: Option<Value>,
+    #[serde(default)]
+    south_bound_latitude: Option<Value>,
+    #[serde(default)]
+    east_bound_longitude: Option<Value>,
+    #[serde(default)]
+    north_bound_latitude: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataCiteGeoPoint {
+    #[serde(default)]
+    point_longitude: Option<Value>,
+    #[serde(default)]
+    point_latitude: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network_proxy::loopback::serve_once;
+    use crate::open_science::models::OpenScienceSearchRequest;
+
+    #[test]
+    fn parses_datacite_v2_geo_box_point_creators_licenses_and_routes_doi() {
+        let landing = format!("{}://{}/records/11223344", "https", "zenodo.org");
+        let raw = format!(
+            r#"{{
+            "data": [
+                {{
+                    "id": "10.5281/zenodo.11223344",
+                    "attributes": {{
+                        "doi": "10.5281/zenodo.11223344",
+                        "titles": [{{"title": "Central Valley InSAR Velocity (EGM2008)"}}],
+                        "descriptions": [
+                            {{"description": "Other note", "descriptionType": "Other"}},
+                            {{"description": "<p>Sentinel-1 LOS velocity product.</p>", "descriptionType": "Abstract"}}
+                        ],
+                        "creators": [
+                            {{"name": "Ada Lovelace"}},
+                            {{"givenName": "Grace", "familyName": "Hopper"}}
+                        ],
+                        "publisher": {{"name": "Zenodo"}},
+                        "publicationYear": 2025,
+                        "rightsList": [
+                            {{"rights": "Creative Commons Attribution 4.0", "rightsIdentifier": "cc-by-4.0"}}
+                        ],
+                        "url": "{landing}",
+                        "subjects": [{{"subject": "InSAR"}}, {{"subject": "insar"}}, {{"subject": "Subsidence"}}],
+                        "geoLocations": [
+                            {{
+                                "geoLocationBox": {{
+                                    "westBoundLongitude": "-121.5",
+                                    "southBoundLatitude": 35.2,
+                                    "eastBoundLongitude": -118.8,
+                                    "northBoundLatitude": "37.4"
+                                }}
+                            }}
+                        ]
+                    }}
+                }},
+                {{
+                    "id": "10.6084/m9.figshare.556677",
+                    "attributes": {{
+                        "doi": "10.6084/m9.figshare.556677",
+                        "titles": [{{"title": "Volcano Point Deformation"}}],
+                        "publisher": "Figshare",
+                        "publicationYear": 2024,
+                        "geoLocations": [
+                            {{
+                                "geoLocationPoint": {{
+                                    "pointLongitude": 15.0,
+                                    "pointLatitude": 37.75
+                                }}
+                            }}
+                        ]
+                    }}
+                }},
+                {{
+                    "id": "10.1594/pangaea.999999",
+                    "attributes": {{
+                        "titles": []
+                    }}
+                }}
+            ],
+            "meta": {{"total": 3}}
+        }}"#
+        );
+
+        let parsed: DataCiteResponse = serde_json::from_str(&raw).expect("parse datacite response");
+        let hits: Vec<_> = parsed.data.into_iter().map(map_datacite_item).collect();
+        assert_eq!(hits.len(), 3);
+
+        assert_eq!(hits[0].source, OpenScienceSource::Zenodo);
+        assert_eq!(hits[0].title, "Central Valley InSAR Velocity (EGM2008)");
+        assert_eq!(
+            hits[0].description.as_deref(),
+            Some("Sentinel-1 LOS velocity product.")
+        );
+        assert_eq!(hits[0].authors, vec!["Ada Lovelace", "Grace Hopper"]);
+        assert_eq!(hits[0].publisher.as_deref(), Some("Zenodo"));
+        assert_eq!(hits[0].publication_year, Some(2025));
+        assert_eq!(hits[0].license.as_deref(), Some("cc-by-4.0"));
+        assert_eq!(hits[0].bbox, Some([-121.5, 35.2, -118.8, 37.4]));
+        assert_eq!(hits[0].keywords, vec!["InSAR", "Subsidence"]);
+        assert_eq!(hits[0].vertical_datum.as_deref(), Some("EGM2008"));
+
+        assert_eq!(hits[1].source, OpenScienceSource::Figshare);
+        assert_eq!(hits[1].bbox, Some([15.0, 37.75, 15.0, 37.75]));
+        assert_eq!(hits[1].publisher.as_deref(), Some("Figshare"));
+
+        assert_eq!(hits[2].source, OpenScienceSource::DataCite);
+        assert_eq!(hits[2].title, "Untitled Dataset");
+        assert_eq!(hits[2].bbox, None);
+    }
+
+    #[test]
+    fn datacite_loopback_search_applies_query_and_bbox_filter() {
+        let body = r#"{
+            "data": [
+                {
+                    "id": "10.5281/zenodo.424242",
+                    "attributes": {
+                        "doi": "10.5281/zenodo.424242",
+                        "titles": [{"title": "California Subsidence"}],
+                        "publicationYear": 2024,
+                        "rightsList": [{"rightsIdentifier": "cc-by-4.0"}],
+                        "geoLocations": [
+                            {
+                                "geoLocationBox": {
+                                    "westBoundLongitude": -121.0,
+                                    "southBoundLatitude": 35.5,
+                                    "eastBoundLongitude": -119.0,
+                                    "northBoundLatitude": 37.0
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "id": "10.5281/zenodo.999999",
+                    "attributes": {
+                        "doi": "10.5281/zenodo.999999",
+                        "titles": [{"title": "Antarctica Ice Velocity"}],
+                        "publicationYear": 2024,
+                        "rightsList": [{"rightsIdentifier": "cc-by-4.0"}],
+                        "geoLocations": [
+                            {
+                                "geoLocationBox": {
+                                    "westBoundLongitude": -60.0,
+                                    "southBoundLatitude": -75.0,
+                                    "eastBoundLongitude": -50.0,
+                                    "northBoundLatitude": -70.0
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "meta": {"total": 2}
+        }"#;
+        let response = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        );
+        let (addr, handle) = serve_once(response);
+
+        let req = OpenScienceSearchRequest {
+            query: "subsidence".to_owned(),
+            bbox: Some([-122.0, 34.0, -118.0, 38.0]),
+            year_from: Some(2023),
+            year_to: Some(2025),
+            license: Some("cc-by".to_owned()),
+            page: Some(1),
+            page_size: Some(10),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+
+        let config = OpenScienceClientConfig {
+            datacite_base_url: format!("http://{addr}"),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+
+        let (hits, total) = search_datacite(&req, &config).expect("datacite search");
+        let req_line = handle
+            .join()
+            .expect("server thread")
+            .expect("request captured");
+        assert!(req_line.starts_with("GET /dois?"));
+        assert!(req_line.contains("page%5Bnumber%5D=1"));
+        assert!(req_line.contains("page%5Bsize%5D=10"));
+        assert_eq!(total, Some(2));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doi.as_deref(), Some("10.5281/zenodo.424242"));
+    }
+}
