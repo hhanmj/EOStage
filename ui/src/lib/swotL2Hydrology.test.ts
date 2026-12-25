@@ -424,5 +424,25 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
     assert.equal(isContinentalPassSpan(lakeSpScene), true);
 
     assert.equal(isContinentalPassSpan(mediumPassScene), true);
+
+    // Non-SWOT 10°x10° scenes (e.g. JRC GSW tile or high-latitude Sentinel-1) must NEVER be classified as SWOT continental pass.
+    const jrcTileScene = {
+      dataset: "science.jrc.gsw.v1",
+      scene_id: "occurrence_100E_30Nv1_4_2021",
+      file_name: "occurrence_100E_30Nv1_4_2021.tif",
+      native_metadata: {},
+      footprint_bbox: { west: 100.0, south: 20.0, east: 110.0, north: 30.0, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    const highLatS1Scene = {
+      dataset: "SENTINEL-1",
+      scene_id: "S1A_IW_SLC__1SDV_20261201T000000_001",
+      file_name: "S1A_IW_SLC__1SDV_20261201T000000_001.SAFE",
+      native_metadata: {},
+      footprint_bbox: { west: 10.0, south: 76.0, east: 19.0, north: 79.0, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    assert.equal(isContinentalPassSpan(jrcTileScene), false);
+    assert.equal(isContinentalPassSpan(highLatS1Scene), false);
   });
 });

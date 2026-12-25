@@ -29,8 +29,7 @@ import {
 } from "@/lib/catalogProductInfo";
 import {
   canSceneShowMapPreview,
-  directPreviewImageUrlFor,
-  proxyablePreviewImageUrlFor,
+  swotChartImageUrlFor,
 } from "@/hooks/useWorkbenchMapPreview";
 import {
   isNonGeoreferencedChartPreview,
@@ -221,9 +220,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
     typeof rawMetaObj?.wayback_release_num === "string";
   const isWaybackChanged = isWaybackRow && rawMetaObj?.has_local_change === true;
   const isSwotChartRow = isNonGeoreferencedChartPreview(scene);
-  const hasSwotChartUrl =
-    isSwotChartRow &&
-    Boolean(directPreviewImageUrlFor(scene) || proxyablePreviewImageUrlFor(scene));
+  const hasSwotChartUrl = isSwotChartRow && Boolean(swotChartImageUrlFor(scene));
   const rowSwotScaleKind = swotScaleKind(scene);
   const declassOrderUrl =
     typeof rawMetaObj?.order_url === "string" &&

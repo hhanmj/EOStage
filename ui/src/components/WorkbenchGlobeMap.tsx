@@ -819,9 +819,11 @@ function ensureAoiOnTop(map: MapLibreMap): void {
     "globe-aoi-fill-outline",
     "globe-hovered-halo",
     "globe-scene-fill-outline",
+    "globe-scene-fill-outline-dashed",
     "globe-selected-fill",
     "globe-selected-halo",
     "globe-selected-fill-outline",
+    "globe-selected-fill-outline-dashed",
     AOI_FILL_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
@@ -1628,6 +1630,13 @@ export function WorkbenchGlobeMap({
         const feature = layersRef.current.scenes.features.find(
           (f) => (f.properties as Record<string, unknown> | undefined)?.sceneId === sceneId,
         );
+        const isContinentalPass =
+          (feature?.properties as Record<string, unknown> | undefined)?.isContinentalPass === true;
+        const hasActiveAoi = layersRef.current.aoi.features.length > 0;
+        if (isContinentalPass && hasActiveAoi) {
+          onSceneDoubleClickRef.current?.(sceneId);
+          return;
+        }
         const propBbox = (feature?.properties as Record<string, unknown> | undefined)?.bbox as
           | [number, number, number, number]
           | null

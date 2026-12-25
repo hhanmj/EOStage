@@ -124,7 +124,7 @@ function footprintSpanDegrees(
 export function isSwotPassVectorProduct(
   scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata"> | null | undefined,
 ): boolean {
-  if (!isSwotSceneRow(scene)) return false;
+  if (!scene || !isSwotSceneRow(scene)) return false;
   const metadata = (scene!.native_metadata ?? {}) as Record<string, unknown>;
   const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
   const subproduct = text(metadata.subproduct).toLowerCase();
@@ -140,7 +140,7 @@ export function isSwotPassVectorProduct(
 export function isSwotRasterProduct(
   scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata"> | null | undefined,
 ): boolean {
-  if (!isSwotSceneRow(scene)) return false;
+  if (!scene || !isSwotSceneRow(scene)) return false;
   if (isSwotPassVectorProduct(scene)) return false;
   const metadata = (scene!.native_metadata ?? {}) as Record<string, unknown>;
   const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
@@ -182,7 +182,7 @@ export function swotScaleKind(
 export function isContinentalPassSpan(
   scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata" | "footprint_bbox" | "footprint_geojson"> | null | undefined,
 ): boolean {
-  if (!scene) return false;
+  if (!scene || !isSwotSceneRow(scene)) return false;
   if (isSwotPassVectorProduct(scene)) return true;
   if (isContinentalPassSwotFootprint(scene)) return true;
   const span = footprintSpanDegrees(scene);
@@ -203,7 +203,7 @@ export function isContinentalPassSpan(
 export function isContinentalPassSwotFootprint(
   scene: Pick<SceneRow, "dataset" | "scene_id" | "file_name" | "native_metadata" | "footprint_bbox" | "footprint_geojson"> | null | undefined,
 ): boolean {
-  if (!isSwotSceneRow(scene)) return false;
+  if (!scene || !isSwotSceneRow(scene)) return false;
   const metadata = (scene!.native_metadata ?? {}) as Record<string, unknown>;
   const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
   const isPassVectorProduct = isSwotPassVectorProduct(scene);

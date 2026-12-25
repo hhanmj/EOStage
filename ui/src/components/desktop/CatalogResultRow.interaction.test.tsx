@@ -792,4 +792,63 @@ test("SWOT Raster opens non-georeferenced chart lightbox and hides map pin toggl
   assert.equal(lakeView.getByTestId("row-swot-scale-badge").textContent, "洲级过境条带（矢量）");
   const placeholder = lakeView.getByTestId("thumbnail-swot-vector-placeholder");
   assert.ok(placeholder.getAttribute("title")?.includes("矢量水文包"));
+
+  cleanup();
+
+  // SWOT Raster with browse_url ONLY inside native_metadata (no root thumbnail_url):
+  // clicking thumbnail opens Lightbox directly with loaded <img> even while pending.
+  const metadataOnlyUrl = "https://data.lpdaac.earthdatacloud.nasa.gov/swot-chart-fixture.png";
+  const swotRasterMetaOnly: SceneRow = {
+    scene_id: "SWOT_L2_HR_Raster_250m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01",
+    file_name: "SWOT_L2_HR_Raster_250m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01.nc",
+    platform: "SWOT",
+    dataset: "science.swot.l2-hr.hydrology.v1",
+    product_type: "Raster 250m",
+    footprint_bbox: { west: 102.38, south: 22.77, east: 103.83, north: 24.1, crs: "EPSG:4326" },
+    native_metadata: {
+      subproduct: "Raster",
+      resolution: "250m",
+      geometry_source: "gpolygon",
+      browse_url: metadataOnlyUrl,
+    },
+  } as SceneRow;
+  const metaOnlyView = render(
+    <CatalogResultRow scene={swotRasterMetaOnly} family="thematic" />,
+  );
+  const thumbBtn = metaOnlyView.getByTestId("row-thumbnail-chart-btn");
+  thumbBtn.focus();
+  fireEvent.click(thumbBtn);
+  const modalImg = metaOnlyView
+    .getByTestId("swot-chart-lightbox-modal")
+    .querySelector("img") as HTMLImageElement | null;
+  assert.ok(modalImg !== null, "Lightbox must render <img> from native_metadata.browse_url");
+  assert.equal(modalImg!.getAttribute("src"), metadataOnlyUrl);
+  // img load error transitions cleanly to failed state instead of leaving a broken icon.
+  fireEvent.error(modalImg!);
+  assert.equal(
+    metaOnlyView.getByTestId("swot-chart-lightbox-modal").querySelector("img"),
+    null,
+  );
+  // Closing restores focus to the trigger button that opened the modal.
+  fireEvent.keyDown(window, { key: "Escape" });
+  assert.equal(document.activeElement, thumbBtn);
+
+  cleanup();
+
+  // SWOT Raster with NO browse URL falls back to generic missing-quicklook placeholder (not vector package).
+  const swotRasterNoBrowse: SceneRow = {
+    scene_id: "SWOT_L2_HR_Raster_100m_UTM48Q_NOBROWSE_060_396_057F_20261217T085343_20261217T085404_PID2_01",
+    file_name: "SWOT_L2_HR_Raster_100m_UTM48Q_NOBROWSE_060_396_057F_20261217T085343_20261217T085404_PID2_01.nc",
+    platform: "SWOT",
+    dataset: "science.swot.l2-hr.hydrology.v1",
+    product_type: "Raster 100m",
+    footprint_bbox: { west: 102.38, south: 22.77, east: 103.83, north: 24.1, crs: "EPSG:4326" },
+    native_metadata: { subproduct: "Raster", resolution: "100m", geometry_source: "gpolygon" },
+  } as SceneRow;
+  const noBrowseView = render(
+    <CatalogResultRow scene={swotRasterNoBrowse} family="thematic" />,
+  );
+  assert.equal(noBrowseView.queryByTestId("thumbnail-swot-vector-placeholder"), null);
+  assert.equal(noBrowseView.queryByTestId("row-swot-chart-preview"), null);
+  assert.equal(noBrowseView.getByTestId("row-swot-scale-badge").textContent, "128km 瓦片");
 });

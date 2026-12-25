@@ -6,8 +6,8 @@ import { useI18n } from "@/i18n";
 import {
   isNonGeoreferencedChartPreview,
   isSwotPassVectorProduct,
-  isSwotSceneRow,
 } from "@/lib/asfFullSceneTask";
+import { swotChartImageUrlFor } from "@/hooks/useWorkbenchMapPreview";
 import {
   thumbnailUrlFor,
   isAllowedByCsp,
@@ -52,7 +52,8 @@ export function ThumbnailSlot({
   sceneRef.current = scene;
   const hasScene = Boolean(scene);
 
-  const url = thumbnailUrlFor(scene);
+  const isChartScene = isNonGeoreferencedChartPreview(scene as SceneRow | null | undefined);
+  const url = isChartScene ? swotChartImageUrlFor(scene) : thumbnailUrlFor(scene);
   const isAllowed = Boolean(url && isAllowedByCsp(url));
   const isProxyable = Boolean(url && !isAllowed && isProxyablePreviewUrl(url));
   const opticalPlan = url ? null : opticalQuicklookPlan(scene as SceneRow | null | undefined);
@@ -184,11 +185,8 @@ export function ThumbnailSlot({
   }, [url, isAllowed, isProxyable, hasScene, opticalKey, opticalPlan?.kind, batchId]);
 
   const displayUrl = url && isAllowed ? url : (proxiedUrl || opticalUrl);
-  const isChartScene = isNonGeoreferencedChartPreview(scene as SceneRow | null | undefined);
   const isSwotVectorNoBrowse =
-    !url &&
-    (isSwotPassVectorProduct(scene as SceneRow | null | undefined) ||
-      isSwotSceneRow(scene as SceneRow | null | undefined));
+    !url && isSwotPassVectorProduct(scene as SceneRow | null | undefined);
   if (state === "loaded" && displayUrl) {
     const imgEl = (
       <img
@@ -228,32 +226,70 @@ export function ThumbnailSlot({
   }
 
   if (state === "pending") {
-    return (
+    const pendingBox = (
       <div
         ref={containerRef}
         className={cn(
           "w-12 h-12 rounded-sp-sm ring-1 ring-sp-line bg-sp-card select-none shrink-0",
+          onClickChartPreview ? "cursor-pointer hover:ring-sp-accent transition-colors" : "",
           className
         )}
-        title={t("mapWorkbench.thumbnail.loading")}
-        aria-label={t("mapWorkbench.thumbnail.loading")}
+        title={onClickChartPreview ? t("mapWorkbench.thumbnail.swotChartClickToInspect") : t("mapWorkbench.thumbnail.loading")}
+        aria-label={onClickChartPreview ? t("mapWorkbench.thumbnail.swotChartClickToInspect") : t("mapWorkbench.thumbnail.loading")}
       />
     );
+    if (onClickChartPreview) {
+      return (
+        <button
+          type="button"
+          data-testid="row-thumbnail-chart-btn"
+          title={t("mapWorkbench.thumbnail.swotChartClickToInspect")}
+          aria-label={t("mapWorkbench.thumbnail.swotChartClickToInspect")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickChartPreview();
+          }}
+          className="rounded-sp-sm p-0 border-0 bg-transparent shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent cursor-pointer"
+        >
+          {pendingBox}
+        </button>
+      );
+    }
+    return pendingBox;
   }
 
   if (state === "failed") {
-    return (
+    const failedBox = (
       <div
         className={cn(
           "w-12 h-12 rounded-sp-sm ring-1 ring-sp-line bg-sp-card flex items-center justify-center text-xs font-semibold text-sp-text-muted select-none shrink-0",
+          onClickChartPreview ? "cursor-pointer hover:ring-sp-accent transition-colors" : "",
           className
         )}
-        title={t("mapWorkbench.thumbnail.failed")}
-        aria-label={t("mapWorkbench.thumbnail.failed")}
+        title={onClickChartPreview ? t("mapWorkbench.thumbnail.swotChartClickToInspect") : t("mapWorkbench.thumbnail.failed")}
+        aria-label={onClickChartPreview ? t("mapWorkbench.thumbnail.swotChartClickToInspect") : t("mapWorkbench.thumbnail.failed")}
       >
         <ImageOff className="h-4 w-4 text-sp-text-muted/70" aria-hidden="true" />
       </div>
     );
+    if (onClickChartPreview) {
+      return (
+        <button
+          type="button"
+          data-testid="row-thumbnail-chart-btn"
+          title={t("mapWorkbench.thumbnail.swotChartClickToInspect")}
+          aria-label={t("mapWorkbench.thumbnail.swotChartClickToInspect")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickChartPreview();
+          }}
+          className="rounded-sp-sm p-0 border-0 bg-transparent shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent cursor-pointer"
+        >
+          {failedBox}
+        </button>
+      );
+    }
+    return failedBox;
   }
 
   const reason = placeholderReason(scene);

@@ -73,6 +73,21 @@ export function proxyablePreviewImageUrlFor(
   return null;
 }
 
+/**
+ * Shared URL resolver for SWOT non-georeferenced chart thumbnails & Lightbox modal.
+ * Checks direct CSP-allowed URLs, proxyable PO.DAAC metadata URLs, and raw asset thumbnails.
+ */
+export function swotChartImageUrlFor(
+  scene: Partial<SceneRow> | null | undefined,
+): string | null {
+  if (!scene) return null;
+  return (
+    directPreviewImageUrlFor(scene as SceneRow) ??
+    proxyablePreviewImageUrlFor(scene as SceneRow) ??
+    thumbnailUrlFor(scene)
+  );
+}
+
 export function canSceneShowMapPreview(
   scene: SceneRow | null | undefined,
   batchId?: string | null,

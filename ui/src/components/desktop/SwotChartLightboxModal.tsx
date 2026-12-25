@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { LineChart, Maximize2, Minimize2, X, Loader2, ImageOff } from "lucide-react";
 import { useI18n } from "@/i18n";
@@ -7,8 +7,8 @@ import { formatBytes } from "@/shell/api/rowProjection";
 import {
   isAllowedByCsp,
   isProxyablePreviewUrl,
-  thumbnailUrlFor,
 } from "@/shell/api/thumbnailLogic";
+import { swotChartImageUrlFor } from "@/hooks/useWorkbenchMapPreview";
 import { sharedGeodataPreviewQueue } from "@/shell/api/geodataPreviewLoader";
 import { cn } from "@/lib/utils";
 
@@ -40,7 +40,9 @@ export function SwotChartLightboxModal({
 }: SwotChartLightboxModalProps) {
   const { t } = useI18n();
   const [zoomed, setZoomed] = useState(false);
-  const rawUrl = thumbnailUrlFor(scene);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const rawUrl = swotChartImageUrlFor(scene);
   const isAllowed = Boolean(rawUrl && isAllowedByCsp(rawUrl));
   const isProxyable = Boolean(rawUrl && !isAllowed && isProxyablePreviewUrl(rawUrl));
   const [proxiedUrl, setProxiedUrl] = useState<string | null>(() =>
@@ -61,6 +63,20 @@ export function SwotChartLightboxModal({
   }, [open, scene.scene_id]);
 
   useEffect(() => {
+    if (!open || typeof document === "undefined") return;
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+    return () => {
+      const prev = previouslyFocusedRef.current;
+      previouslyFocusedRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -74,12 +90,19 @@ export function SwotChartLightboxModal({
   }, [open, onClose]);
 
   useEffect(() => {
-    if (!open || !rawUrl) return;
+    if (!open) return;
+    if (!rawUrl) {
+      setProxiedUrl(null);
+      setLoadState("failed");
+      return;
+    }
     if (isAllowed) {
+      setProxiedUrl(null);
       setLoadState("loaded");
       return;
     }
     if (!isProxyable) {
+      setProxiedUrl(null);
       setLoadState("failed");
       return;
     }
@@ -90,6 +113,7 @@ export function SwotChartLightboxModal({
       return;
     }
     let cancelled = false;
+    setProxiedUrl(null);
     setLoadState("loading");
     void sharedGeodataPreviewQueue.enqueue(rawUrl).then((res) => {
       if (cancelled) return;
@@ -97,6 +121,7 @@ export function SwotChartLightboxModal({
         setProxiedUrl(res.dataUrl);
         setLoadState("loaded");
       } else {
+        setProxiedUrl(null);
         setLoadState("failed");
       }
     });
@@ -181,6 +206,7 @@ export function SwotChartLightboxModal({
               )}
             </button>
             <button
+              ref={closeBtnRef}
               type="button"
               data-testid="swot-chart-lightbox-close"
               aria-label={t("mapWorkbench.swotPreview.close")}
@@ -250,6 +276,7 @@ export function SwotChartLightboxModal({
             <img
               src={displayUrl}
               alt={granuleId}
+              onError={() => setLoadState("failed")}
               className={cn(
                 "rounded-sp-sm bg-white shadow-sm",
                 zoomed
