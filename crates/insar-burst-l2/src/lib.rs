@@ -18,6 +18,7 @@ pub mod preview;
 pub mod resample;
 pub mod sbas;
 pub mod stitch;
+pub mod subswath_merge;
 pub mod tiff_out;
 pub mod tops_ramp;
 pub mod types;
@@ -47,7 +48,8 @@ pub use geocode::{
     sample_phase_unit_bilinear, sample_scalar_bilinear, validate_hyp3_compat_polarization,
     write_geocoded_geotiffs, write_mercator_overlay_pngs, write_mintpy_hyp3_compat_pair,
     GeocodeConfig, GeocodeQcReport, GeocodedProduct, MintpyPairMetadata, RadarLayers, TargetGrid,
-    DEFAULT_GEOCODE_RESOLUTION_DEG,
+    DEFAULT_GEOCODE_RESOLUTION_DEG, DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+    MAX_GEOCODE_PIXELS,
 };
 pub use geometry::{
     compute_baselines, ecef_to_llh, ground_ecef_to_radar, llh_to_ecef, radar_to_ground_ecef,
@@ -69,13 +71,18 @@ pub use preview::{
 pub use resample::{compute_cint16_scale, quantize_cint16, SincKernelLut, CINT16_NODATA};
 pub use sbas::{
     preflight_local_sbas_stack, run_local_sbas_stack, LocalEpochBurstInput, LocalSbasStackRequest,
-    LocalStackNetworkConfig, SbasEpochSummary, SbasNetworkPlan, SbasPairResultSummary,
-    SbasPairSpec, SbasStackProgress, SbasStackReport, PAIR_DONE_FILENAME, SBAS_STACK_QC_FILENAME,
-    SBAS_STACK_SCHEMA_VERSION,
+    LocalStackNetworkConfig, LocalSubswathBursts, SbasEpochSummary, SbasNetworkPlan,
+    SbasPairResultSummary, SbasPairSpec, SbasStackProgress, SbasStackReport, PAIR_DONE_FILENAME,
+    SBAS_STACK_QC_FILENAME, SBAS_STACK_SCHEMA_VERSION,
 };
 pub use stitch::{
     preflight_multi_burst_pair, run_multi_burst_dinsar, stitch_midline_seam, BurstPairPaths,
     MultiBurstIfgRequest, StitchedFullResIfg,
+};
+pub use subswath_merge::{
+    merge_geocoded_subswaths, preflight_multi_subswath_pair, run_multi_subswath_dinsar,
+    MultiSubswathIfgRequest, SeamBlendMode, SubswathBurstPairInput, SubswathMergeConfig,
+    SubswathMergeQcReport, SubswathSeamQc,
 };
 pub use tiff_out::{
     write_float32_geotiff, write_wgs84_float32_geotiff, write_wgs84_u8_geotiff, GeoGcp,
@@ -672,6 +679,7 @@ pub fn run_single_burst_dinsar(
         unwrap_qc,
         geocode_qc,
         esd_qc: None,
+        subswath_merge_qc: None,
         elapsed_ms_by_stage: stage_ms,
         total_elapsed_ms: t_total.elapsed().as_millis() as u64,
         artifacts,

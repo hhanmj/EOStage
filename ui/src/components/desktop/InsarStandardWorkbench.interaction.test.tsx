@@ -21,6 +21,7 @@ import {
   type StageQcReport,
 } from "@/shell/api/insarProject";
 import { InsarProcessingPage } from "./InsarProcessingPage";
+import { InsarNodeInspector } from "./InsarNodeInspector";
 import { InsarStandardWorkbenchView } from "./InsarStandardWorkbenchView";
 import {
   InsarInversionTab,
@@ -3865,4 +3866,110 @@ test("R5-1: hydrateAndPushOverviewToMap cancels stale push on workspace switch o
   pendingStatus.get("/tmp/ws_c")!.resolve(makeStatus("/tmp/ws_c", "run-c"));
   await pC;
   assert.equal(pushedOverlays.length, 1);
+});
+
+test("SOP-01 subswath group toggles render summary badge IW1(1) · IW2(1) · IW3(1) and localize seam QC warnings", async () => {
+  setCurrentLocale("en");
+  const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
+  const rslcNode = sop01.nodes.find((n) => n.node_id === "l1_rslc_select")!;
+  const geoNode = sop01.nodes.find((n) => n.node_id === "l3_dinsar_geocode_qc")!;
+  const manifest: InsarProjectManifest = {
+    schema_version: 1,
+    project_id: "proj_sw_test",
+    name: "Multi-Subswath Test",
+    root_dir: "/tmp/proj_sw_test",
+    created_at: "2026-12-25T00:00:00Z",
+    updated_at: "2026-12-25T00:00:00Z",
+    active_recipe_id: "sop_01_local_dinsar",
+    active_l2_engine: "rust_local",
+    local_burst_inputs: {
+      master_tiff: "/tmp/iw2_m.tiff",
+      master_xml: "/tmp/iw2_m.xml",
+      secondary_tiff: "/tmp/iw2_s.tiff",
+      secondary_xml: "/tmp/iw2_s.xml",
+      extra_burst_pairs: [],
+      subswath_groups: [],
+      esd_enabled: true,
+    },
+    param_overrides: {},
+    runs: [],
+  };
+
+  const view = render(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sw_test",
+      recipe: sop01,
+      node: rslcNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l1_rslc_select",
+        layer: "L1",
+        status: "pending",
+        stale_due_to_override: false,
+        metrics: {},
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      localBurstInputs: manifest.local_burst_inputs,
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-subswath-groups-section"));
+  });
+
+  fireEvent.click(view.getByTestId("insar-subswath-toggle-IW1"));
+  fireEvent.click(view.getByTestId("insar-subswath-toggle-IW2"));
+  fireEvent.click(view.getByTestId("insar-subswath-toggle-IW3"));
+
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("insar-subswath-summary-badge").textContent,
+      "IW1(1) · IW2(1) · IW3(1)",
+    );
+  });
+
+  view.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "proj_sw_test",
+      recipe: sop01,
+      node: geoNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l3_dinsar_geocode_qc",
+        layer: "L3",
+        status: "warn",
+        stale_due_to_override: false,
+        metrics: {
+          subswath_merge_qc: {
+            anchor_subswath: "IW2",
+            subswaths: ["IW1", "IW2", "IW3"],
+            seams: [{ target_subswath: "IW1", post_align_residual_rad: 0.42 }],
+          },
+        },
+        warnings: ["SUBSWATH_SEAM_RESIDUAL_HIGH", "SUBSWATH_LOW_OVERLAP_COHERENCE"],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      localBurstInputs: manifest.local_burst_inputs,
+    }),
+  );
+
+  fireEvent.click(view.getByText("QC Gate"));
+
+  await waitFor(() => {
+    assert.match(view.container.textContent ?? "", /IW1\+IW2\+IW3/);
+    assert.match(view.container.textContent ?? "", /0\.420 rad/);
+    assert.match(view.container.textContent ?? "", /High subswath seam residual/);
+    assert.match(view.container.textContent ?? "", /Insufficient high-coherence overlap pixels/);
+  });
 });

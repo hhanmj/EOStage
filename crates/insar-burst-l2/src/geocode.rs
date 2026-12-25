@@ -17,8 +17,12 @@ use crate::xml_meta::BurstPhysicsMeta;
 /// Default 1 arc-second WGS84 grid spacing (~30.8 m at equator, aligned with SRTM/Copernicus DEM).
 pub const DEFAULT_GEOCODE_RESOLUTION_DEG: f64 = 0.000_277_777_777_777_777_8;
 
+/// Default multi-subswath (`IW1+IW2+IW3`) WGS84 grid spacing (~40 m at equator,
+/// matching HyP3 `INT40` so a 250x180 km full frame stays ~28M px within `MAX_GEOCODE_PIXELS`).
+pub const DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG: f64 = 0.000_36;
+
 /// Hard memory safety limit on WGS84 output grid cell count.
-const MAX_GEOCODE_PIXELS: usize = 64_000_000;
+pub const MAX_GEOCODE_PIXELS: usize = 64_000_000;
 
 /// Maximum edge length in pixels for transparent EPSG:3857 MapLibre PNG overlays.
 const MAX_MAP_OVERLAY_EDGE: usize = 2048;
@@ -125,6 +129,86 @@ impl TargetGrid {
                 "intersection WGS84 area is smaller than one pixel".to_string(),
             ));
         }
+        let grid = Self {
+            west_deg: west,
+            north_deg: north,
+            width,
+            height,
+            resolution_deg,
+        };
+        grid.validate()?;
+        Ok(grid)
+    }
+
+    /// Computes the union `TargetGrid` from a non-empty list of `[west, south, east, north]`
+    /// WGS84 bboxes (e.g. across `IW1`, `IW2`, `IW3` subswaths), padded by 2 pixels per edge
+    /// and fail-closed validated against `MAX_GEOCODE_PIXELS`.
+    pub fn from_union_bboxes(
+        bboxes_wsen: &[[f64; 4]],
+        resolution_deg: f64,
+    ) -> Result<Self, BurstL2Error> {
+        if bboxes_wsen.is_empty() {
+            return Err(BurstL2Error::InvalidRequest(
+                "cannot compute TargetGrid union from empty bbox list".to_string(),
+            ));
+        }
+        if !resolution_deg.is_finite() || !(5e-5..=0.05).contains(&resolution_deg) {
+            return Err(BurstL2Error::InvalidRequest(format!(
+                "resolution_deg must be finite in [5e-5, 0.05], got {resolution_deg}"
+            )));
+        }
+        let mut west = f64::INFINITY;
+        let mut south = f64::INFINITY;
+        let mut east = f64::NEG_INFINITY;
+        let mut north = f64::NEG_INFINITY;
+        for b in bboxes_wsen {
+            if !b.iter().all(|v| v.is_finite()) {
+                return Err(BurstL2Error::InvalidRequest(
+                    "non-finite WGS84 bbox encountered while building union TargetGrid".to_string(),
+                ));
+            }
+            if !(b[0] < b[2] && b[1] < b[3]) {
+                return Err(BurstL2Error::InvalidRequest(format!(
+                    "degenerate WGS84 bbox [{}, {}, {}, {}] in union TargetGrid",
+                    b[0], b[1], b[2], b[3]
+                )));
+            }
+            west = west.min(b[0]);
+            south = south.min(b[1]);
+            east = east.max(b[2]);
+            north = north.max(b[3]);
+        }
+        let pad = 2.0 * resolution_deg;
+        west = (west - pad).max(-180.0);
+        east = (east + pad).min(180.0);
+        south = (south - pad).max(-85.0);
+        north = (north + pad).min(85.0);
+        if !(west.is_finite()
+            && south.is_finite()
+            && east.is_finite()
+            && north.is_finite()
+            && west < east
+            && south < north)
+        {
+            return Err(BurstL2Error::InvalidRequest(
+                "invalid union WGS84 bounds for TargetGrid".to_string(),
+            ));
+        }
+        let width_f = ((east - west) / resolution_deg).ceil();
+        let height_f = ((north - south) / resolution_deg).ceil();
+        if !width_f.is_finite()
+            || !height_f.is_finite()
+            || width_f <= 0.0
+            || height_f <= 0.0
+            || width_f > (usize::MAX as f64)
+            || height_f > (usize::MAX as f64)
+        {
+            return Err(BurstL2Error::ArithmeticOverflow(
+                "union TargetGrid dimensions".to_string(),
+            ));
+        }
+        let width = width_f as usize;
+        let height = height_f as usize;
         let grid = Self {
             west_deg: west,
             north_deg: north,
@@ -421,6 +505,32 @@ pub fn geocode_to_wgs84_with_geometry(
     let ml_rg = layers.multilook_range as f64;
     let export_geom = cfg.export_mintpy_geometry;
 
+    // When projecting a single subswath onto a wider shared union TargetGrid, skip
+    // rows/cols guaranteed to lie outside the subswath footprint + topographic margin.
+    let (row_min, row_max, col_min, col_max) = if cfg.target_grid.is_some() {
+        let margin_deg = if dem.is_some() {
+            0.08_f64.max(8.0 * dx)
+        } else {
+            0.03_f64.max(8.0 * dx)
+        };
+        let sub_w = bbox_wsen[0] - margin_deg;
+        let sub_s = bbox_wsen[1] - margin_deg;
+        let sub_e = bbox_wsen[2] + margin_deg;
+        let sub_n = bbox_wsen[3] + margin_deg;
+        let r0 = ((north - sub_n) / dy).floor().max(0.0) as usize;
+        let r1 = (((north - sub_s) / dy).ceil().max(0.0) as usize).min(geo_h);
+        let c0 = ((sub_w - west) / dx).floor().max(0.0) as usize;
+        let c1 = (((sub_e - west) / dx).ceil().max(0.0) as usize).min(geo_w);
+        (
+            r0.min(geo_h),
+            r1.max(r0.min(geo_h)),
+            c0.min(geo_w),
+            c1.max(c0.min(geo_w)),
+        )
+    } else {
+        (0, geo_h, 0, geo_w)
+    };
+
     struct GeoRowOut {
         los: Vec<f32>,
         unw: Vec<f32>,
@@ -468,7 +578,23 @@ pub fn geocode_to_wgs84_with_geometry(
             let mut inside = 0u64;
             let mut eta_hint = eta_mid;
 
-            for col in 0..geo_w {
+            if row < row_min || row >= row_max || col_min >= col_max {
+                return GeoRowOut {
+                    los,
+                    unw,
+                    wrap,
+                    coh,
+                    cc,
+                    dem_h,
+                    lv_theta,
+                    lv_phi,
+                    valid,
+                    fallback,
+                    inside,
+                };
+            }
+
+            for col in col_min..col_max {
                 let lon = west + ((col as f64) + 0.5) * dx;
                 let (h_m, used_fallback) = if let Some(sg) = active_subgrid {
                     match sg.sample_bilinear(lat, lon) {

@@ -684,6 +684,7 @@ export function InsarStandardWorkbenchView({
             inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
           ),
           extra_burst_pairs: normalizedExtra,
+          subswath_groups: inputs.subswath_groups ?? [],
           esd_enabled: inputs.esd_enabled ?? true,
         });
         setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
@@ -751,6 +752,7 @@ export function InsarStandardWorkbenchView({
         master_eof: inputs.master_eof?.trim() || null,
         secondary_eof: inputs.secondary_eof?.trim() || null,
         extra_burst_pairs: normalizedExtra,
+        subswath_groups: inputs.subswath_groups ?? [],
         esd_enabled: inputs.esd_enabled ?? true,
       };
       const mlRange = Number(inspection.effective_params.multilook_range ?? 10);
@@ -813,6 +815,7 @@ export function InsarStandardWorkbenchView({
           geocode_enabled: geocodeEnabled,
           geocode_resolution_deg: geocodeResDeg,
           extra_burst_pairs: normalizedExtra,
+          subswath_groups: normalizedInputs.subswath_groups ?? [],
           esd_enabled: normalizedInputs.esd_enabled,
           overwrite: true,
         });

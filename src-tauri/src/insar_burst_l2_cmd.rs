@@ -12,10 +12,13 @@ use std::time::Instant;
 use insar_burst_l2::{
     parse_burst_xml_file, preflight_burst_pair,
     preflight_local_sbas_stack as engine_preflight_sbas, preflight_multi_burst_pair,
-    run_local_sbas_stack as engine_run_sbas, run_multi_burst_dinsar, run_single_burst_dinsar,
-    BurstIfgQcReport, BurstIfgRequest, BurstPairPaths, EsdConfig, LocalEpochBurstInput,
+    preflight_multi_subswath_pair, run_local_sbas_stack as engine_run_sbas, run_multi_burst_dinsar,
+    run_multi_subswath_dinsar, run_single_burst_dinsar, BurstIfgQcReport, BurstIfgRequest,
+    BurstPairPaths, EsdConfig, GeocodeConfig, LocalEpochBurstInput,
     LocalSbasStackRequest as EngineSbasRequest, LocalStackNetworkConfig, MultiBurstIfgRequest,
-    PreflightPlan, SbasNetworkPlan, SbasStackReport, UnwrapConfig, UnwrapMethod,
+    MultiSubswathIfgRequest, PreflightPlan, SbasNetworkPlan, SbasStackReport,
+    SubswathBurstPairInput, SubswathMergeConfig, UnwrapConfig, UnwrapMethod,
+    DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +28,7 @@ use crate::insar_mintpy::encode_safe_png_data_url;
 use crate::insar_project::{
     resolve_canonical_project_root, update_project_recipe, BurstPairInputPaths,
     InsarProjectRuntimeState, InsarProjectUpdateRecipeRequest, LocalBurstRunSignature,
-    LocalSbasEpochInput, LocalSbasStackSignature, L2_RUN_SIGNATURE_FILENAME,
+    LocalSbasEpochInput, LocalSbasStackSignature, SubswathBurstGroup, L2_RUN_SIGNATURE_FILENAME,
     L2_SBAS_SIGNATURE_FILENAME, L2_SBAS_SIGNATURE_SCHEMA_VERSION,
 };
 
@@ -117,6 +120,8 @@ pub struct LocalBurstIfgRequest {
     pub allow_zero_temporal_baseline: Option<bool>,
     #[serde(default)]
     pub extra_burst_pairs: Vec<BurstPairInputPaths>,
+    #[serde(default)]
+    pub subswath_groups: Vec<SubswathBurstGroup>,
     #[serde(default)]
     pub esd_enabled: Option<bool>,
 }
@@ -449,6 +454,157 @@ fn validate_extra_burst_pairs_count(pairs: &[BurstPairInputPaths]) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn validate_subswath_groups(
+    groups: &[SubswathBurstGroup],
+) -> Result<Vec<(String, Vec<BurstPairPaths>)>, ShellError> {
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !(2..=3).contains(&groups.len()) {
+        return Err(shell_err(
+            "INSAR_L2_INVALID_INPUT",
+            &format!(
+                "Multi-subswath processing requires 2 or 3 distinct subswaths (IW1/IW2/IW3), got {}.",
+                groups.len()
+            ),
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(groups.len());
+    for (gidx, grp) in groups.iter().enumerate() {
+        let sw = grp.subswath.trim().to_ascii_uppercase();
+        if !matches!(sw.as_str(), "IW1" | "IW2" | "IW3") {
+            return Err(shell_err(
+                "INSAR_L2_INVALID_INPUT",
+                &format!(
+                    "subswath_groups[{gidx}].subswath must be IW1, IW2, or IW3 (got '{}').",
+                    grp.subswath
+                ),
+            ));
+        }
+        if !seen.insert(sw.clone()) {
+            return Err(shell_err(
+                "INSAR_L2_INVALID_INPUT",
+                &format!("Duplicate subswath `{sw}` in subswath_groups."),
+            ));
+        }
+        if grp.pairs.is_empty() || grp.pairs.len() > 9 {
+            return Err(shell_err(
+                "INSAR_L2_INVALID_INPUT",
+                &format!(
+                    "Subswath `{sw}` must contain 1..=9 burst pairs (got {}).",
+                    grp.pairs.len()
+                ),
+            ));
+        }
+        let mut pairs = Vec::with_capacity(grp.pairs.len());
+        for (pidx, p) in grp.pairs.iter().enumerate() {
+            let mt = validate_input_file_path(
+                &format!("subswath_groups[{gidx}].pairs[{pidx}].master_tiff"),
+                &p.master_tiff,
+            )?;
+            let mx = validate_input_file_path(
+                &format!("subswath_groups[{gidx}].pairs[{pidx}].master_xml"),
+                &p.master_xml,
+            )?;
+            let st = validate_input_file_path(
+                &format!("subswath_groups[{gidx}].pairs[{pidx}].secondary_tiff"),
+                &p.secondary_tiff,
+            )?;
+            let sx = validate_input_file_path(
+                &format!("subswath_groups[{gidx}].pairs[{pidx}].secondary_xml"),
+                &p.secondary_xml,
+            )?;
+            pairs.push(BurstPairPaths {
+                master_tiff: mt,
+                master_xml: mx,
+                secondary_tiff: st,
+                secondary_xml: sx,
+                master_burst_selector: None,
+                secondary_burst_selector: None,
+            });
+        }
+        out.push((sw, pairs));
+    }
+    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(out)
+}
+
+fn build_multi_subswath_request(
+    primary: &BurstIfgRequest,
+    req: &LocalBurstIfgRequest,
+    validated_groups: Vec<(String, Vec<BurstPairPaths>)>,
+) -> MultiSubswathIfgRequest {
+    let geo_res = req
+        .geocode_resolution_deg
+        .unwrap_or(DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG);
+    MultiSubswathIfgRequest {
+        subswaths: validated_groups
+            .into_iter()
+            .map(|(subswath, pairs)| SubswathBurstPairInput { subswath, pairs })
+            .collect(),
+        master_eof: primary.master_eof.clone(),
+        secondary_eof: primary.secondary_eof.clone(),
+        dem_path: primary.dem_path.clone(),
+        output_dir: primary.output_dir.clone(),
+        multilook_range: primary.multilook_range,
+        multilook_azimuth: primary.multilook_azimuth,
+        coherence_window_range: primary.coherence_window_range,
+        coherence_window_azimuth: primary.coherence_window_azimuth,
+        geometry_mode: primary.geometry_mode,
+        sinc_window: primary.sinc_window,
+        allow_zero_temporal_baseline: primary.allow_zero_temporal_baseline,
+        overwrite: primary.overwrite,
+        include_preview_legend: false,
+        goldstein: primary.goldstein,
+        unwrap: primary.unwrap,
+        geocode: GeocodeConfig {
+            enabled: true,
+            resolution_deg: geo_res,
+            export_mintpy_geometry: true,
+            target_grid: None,
+        },
+        esd: EsdConfig {
+            enabled: req.esd_enabled.unwrap_or(true),
+            ..EsdConfig::default()
+        },
+        merge: SubswathMergeConfig::default(),
+        export_mintpy_compat: false,
+        mintpy_pair_dir: None,
+    }
+}
+
+fn derive_multi_subswath_slug(
+    groups: &[(String, Vec<BurstPairPaths>)],
+) -> Result<String, ShellError> {
+    let first = groups
+        .first()
+        .and_then(|(_, p)| p.first())
+        .ok_or_else(|| shell_err("INSAR_L2_INVALID_INPUT", "subswath_groups is empty."))?;
+    let m_meta =
+        parse_burst_xml_file(&first.master_xml, Some(&first.master_tiff), None).map_err(|e| {
+            shell_err(
+                "INSAR_L2_XML_PARSE_FAILED",
+                &format!("Master burst metadata error: {e}"),
+            )
+        })?;
+    let s_meta = parse_burst_xml_file(&first.secondary_xml, Some(&first.secondary_tiff), None)
+        .map_err(|e| {
+            shell_err(
+                "INSAR_L2_XML_PARSE_FAILED",
+                &format!("Secondary burst metadata error: {e}"),
+            )
+        })?;
+    let sw_label: Vec<&str> = groups.iter().map(|(n, _)| n.as_str()).collect();
+    Ok(sanitize_slug(&format!(
+        "{}_{}_{}_sw{}",
+        m_meta.acquisition_date_compact(),
+        s_meta.acquisition_date_compact(),
+        sw_label.join("_"),
+        groups.len(),
+    )))
+}
+
 /// Performs read-only preflight validation of a local Sentinel-1 burst pair.
 pub fn preflight_local_burst_ifg(
     project_state: &InsarProjectRuntimeState,
@@ -456,19 +612,25 @@ pub fn preflight_local_burst_ifg(
     req: &LocalBurstIfgRequest,
 ) -> Result<LocalBurstPreflightResponse, ShellError> {
     validate_extra_burst_pairs_count(&req.extra_burst_pairs)?;
+    let validated_sw = validate_subswath_groups(&req.subswath_groups)?;
+    let is_multi_sw = validated_sw.len() >= 2;
     let master_tiff = validate_input_file_path("master_tiff", &req.master_tiff)?;
     let master_xml = validate_input_file_path("master_xml", &req.master_xml)?;
     let secondary_tiff = validate_input_file_path("secondary_tiff", &req.secondary_tiff)?;
     let secondary_xml = validate_input_file_path("secondary_xml", &req.secondary_xml)?;
 
     let total_bursts = 1 + req.extra_burst_pairs.len();
-    let (pair_slug, rslc_slug) = derive_output_slugs(
-        &master_xml,
-        &master_tiff,
-        &secondary_xml,
-        &secondary_tiff,
-        total_bursts,
-    )?;
+    let (pair_slug, rslc_slug) = if is_multi_sw {
+        (derive_multi_subswath_slug(&validated_sw)?, String::new())
+    } else {
+        derive_output_slugs(
+            &master_xml,
+            &master_tiff,
+            &secondary_xml,
+            &secondary_tiff,
+            total_bursts,
+        )?
+    };
 
     let has_project = req
         .project_id
@@ -481,7 +643,8 @@ pub fn preflight_local_burst_ifg(
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
 
-    let effective_write_rslc = req.write_rslc.unwrap_or(true) && req.extra_burst_pairs.is_empty();
+    let effective_write_rslc =
+        req.write_rslc.unwrap_or(true) && req.extra_burst_pairs.is_empty() && !is_multi_sw;
     let (out_dir, rslc_dir, out_preview, rslc_preview) = if has_project {
         let (_pid, canon_root) = resolve_canonical_project_root(
             project_state,
@@ -510,7 +673,10 @@ pub fn preflight_local_burst_ifg(
     };
 
     let burst_req = build_burst_request(req, out_dir, rslc_dir, true)?;
-    let plan = if req.extra_burst_pairs.is_empty() {
+    let plan = if is_multi_sw {
+        let ms = build_multi_subswath_request(&burst_req, req, validated_sw);
+        preflight_multi_subswath_pair(&ms)
+    } else if req.extra_burst_pairs.is_empty() {
         preflight_burst_pair(&burst_req)
     } else {
         let multi = build_multi_burst_request(&burst_req, req)?;
@@ -645,6 +811,8 @@ pub fn run_local_burst_ifg(
     req: &LocalBurstIfgRequest,
 ) -> Result<LocalBurstIfgRunResponse, ShellError> {
     validate_extra_burst_pairs_count(&req.extra_burst_pairs)?;
+    let validated_sw = validate_subswath_groups(&req.subswath_groups)?;
+    let is_multi_sw = validated_sw.len() >= 2;
     let master_tiff = validate_input_file_path("master_tiff", &req.master_tiff)?;
     let master_xml = validate_input_file_path("master_xml", &req.master_xml)?;
     let secondary_tiff = validate_input_file_path("secondary_tiff", &req.secondary_tiff)?;
@@ -658,16 +826,21 @@ pub fn run_local_burst_ifg(
     )?;
     let _run_guard = try_claim_dinsar_run(&project_id)?;
     let total_bursts = 1 + req.extra_burst_pairs.len();
-    let (pair_slug, rslc_slug) = derive_output_slugs(
-        &master_xml,
-        &master_tiff,
-        &secondary_xml,
-        &secondary_tiff,
-        total_bursts,
-    )?;
+    let (pair_slug, rslc_slug) = if is_multi_sw {
+        (derive_multi_subswath_slug(&validated_sw)?, String::new())
+    } else {
+        derive_output_slugs(
+            &master_xml,
+            &master_tiff,
+            &secondary_xml,
+            &secondary_tiff,
+            total_bursts,
+        )?
+    };
 
     let out_dir = resolve_contained_output_dir(&canon_root, "03_Ifg_Stacks", &pair_slug, true)?;
-    let effective_write_rslc = req.write_rslc.unwrap_or(true) && req.extra_burst_pairs.is_empty();
+    let effective_write_rslc =
+        req.write_rslc.unwrap_or(true) && req.extra_burst_pairs.is_empty() && !is_multi_sw;
     let rslc_dir = if effective_write_rslc {
         Some(resolve_contained_output_dir(
             &canon_root,
@@ -697,7 +870,10 @@ pub fn run_local_burst_ifg(
         );
     };
 
-    let result = if req.extra_burst_pairs.is_empty() {
+    let result = if is_multi_sw {
+        let ms = build_multi_subswath_request(&burst_req, req, validated_sw);
+        run_multi_subswath_dinsar(&ms, Some(&progress_cb))
+    } else if req.extra_burst_pairs.is_empty() {
         run_single_burst_dinsar(&burst_req, Some(&progress_cb))
     } else {
         let multi = build_multi_burst_request(&burst_req, req)?;
@@ -751,6 +927,23 @@ pub fn run_local_burst_ifg(
                 master_xml: p.master_xml.trim().to_owned(),
                 secondary_tiff: p.secondary_tiff.trim().to_owned(),
                 secondary_xml: p.secondary_xml.trim().to_owned(),
+            })
+            .collect(),
+        subswath_groups: req
+            .subswath_groups
+            .iter()
+            .map(|g| SubswathBurstGroup {
+                subswath: g.subswath.trim().to_ascii_uppercase(),
+                pairs: g
+                    .pairs
+                    .iter()
+                    .map(|p| BurstPairInputPaths {
+                        master_tiff: p.master_tiff.trim().to_owned(),
+                        master_xml: p.master_xml.trim().to_owned(),
+                        secondary_tiff: p.secondary_tiff.trim().to_owned(),
+                        secondary_xml: p.secondary_xml.trim().to_owned(),
+                    })
+                    .collect(),
             })
             .collect(),
         esd_enabled: req.esd_enabled.unwrap_or(true),
@@ -902,6 +1095,7 @@ pub(crate) fn build_sbas_engine_request(
             xml_path: xml.clone(),
             eof_path: eof.clone(),
             burst_selector: None,
+            subswaths: Vec::new(),
         });
         sig_epochs.push(LocalSbasEpochInput {
             date,
@@ -1287,6 +1481,7 @@ mod tests {
             overwrite: Some(true),
             allow_zero_temporal_baseline: Some(false),
             extra_burst_pairs: Vec::new(),
+            subswath_groups: Vec::new(),
             esd_enabled: Some(true),
         };
         let out = base.join("out");
@@ -1533,6 +1728,7 @@ mod tests {
                     xml_path: xml.clone(),
                     eof_path: None,
                     burst_selector: None,
+                    subswaths: Vec::new(),
                 },
                 LocalEpochBurstInput {
                     date: None,
@@ -1540,6 +1736,7 @@ mod tests {
                     xml_path: xml,
                     eof_path: None,
                     burst_selector: None,
+                    subswaths: Vec::new(),
                 },
             ],
             dem_path: None,
@@ -1550,5 +1747,43 @@ mod tests {
         assert!(err.to_string().contains("duplicate epoch TIFF path"));
         assert!(!out.exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_subswath_groups_rejects_singleton_duplicate_invalid_and_over_limit() {
+        assert!(validate_subswath_groups(&[]).unwrap().is_empty());
+        let one = BurstPairInputPaths {
+            master_tiff: "/tmp/a.tiff".to_owned(),
+            master_xml: "/tmp/a.xml".to_owned(),
+            secondary_tiff: "/tmp/b.tiff".to_owned(),
+            secondary_xml: "/tmp/b.xml".to_owned(),
+        };
+        assert!(validate_subswath_groups(&[SubswathBurstGroup {
+            subswath: "IW1".to_owned(),
+            pairs: vec![one.clone()],
+        }])
+        .is_err());
+        assert!(validate_subswath_groups(&[
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![one.clone()],
+            },
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![one.clone()],
+            },
+        ])
+        .is_err());
+        assert!(validate_subswath_groups(&[
+            SubswathBurstGroup {
+                subswath: "IW1".to_owned(),
+                pairs: vec![one.clone()],
+            },
+            SubswathBurstGroup {
+                subswath: "IW4".to_owned(),
+                pairs: vec![one],
+            },
+        ])
+        .is_err());
     }
 }

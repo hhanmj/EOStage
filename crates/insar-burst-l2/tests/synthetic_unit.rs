@@ -19,7 +19,11 @@ use insar_burst_l2::types::{BurstIfgRequest, SincWindow};
 use insar_burst_l2::xml_meta::{
     AzimuthFmRate, BurstPhysicsMeta, DcEstimate, GeoGridPoint, GeoGridTable,
 };
-use insar_burst_l2::{preflight_burst_pair, run_single_burst_dinsar};
+use insar_burst_l2::{
+    merge_geocoded_subswaths, phase_to_los_mm, preflight_burst_pair, run_single_burst_dinsar,
+    wrap_principal, GeocodedProduct, SeamBlendMode, SubswathMergeConfig, TargetGrid,
+    DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+};
 use insar_s1_safe::tiff_io::{MeasurementTiffSpec, MeasurementTiffWriter};
 use insar_s1_safe::types::{PassDirection, Platform, Polarization, Subswath, UtcTimestamp};
 use num_complex::{Complex32, Complex64};
@@ -3523,4 +3527,201 @@ fn hyp3_compat_export_preserves_truthful_polarization_and_mode() {
     )
     .is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synth_subswath_geo(
+    w: usize,
+    h: usize,
+    col_start: usize,
+    col_end: usize,
+    cycle_shift: i32,
+    subcycle_bias: f64,
+    coh_override_fn: impl Fn(usize, usize) -> f32,
+    phase_fn: impl Fn(usize, usize) -> f64,
+) -> GeocodedProduct {
+    let total = w * h;
+    let res = DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG;
+    let mut unwrapped_phase = vec![f32::NAN; total];
+    let mut wrapped_phase = vec![f32::NAN; total];
+    let mut los_displacement_mm = vec![f32::NAN; total];
+    let mut coherence = vec![f32::NAN; total];
+    let mut conn_comp = vec![0u8; total];
+    let mut dem_hae_m = vec![f32::NAN; total];
+    let mut lv_theta_rad = vec![f32::NAN; total];
+    let mut lv_phi_rad = vec![f32::NAN; total];
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let shift = (cycle_shift as f64) * two_pi + subcycle_bias;
+    let wl = 0.055_465_76_f64;
+    let mut valid = 0usize;
+    for r in 0..h {
+        for c in col_start..col_end {
+            let p = r * w + c;
+            let phi = phase_fn(r, c);
+            let shifted = phi + shift;
+            unwrapped_phase[p] = shifted as f32;
+            wrapped_phase[p] = wrap_principal(phi) as f32;
+            los_displacement_mm[p] = phase_to_los_mm(shifted, wl) as f32;
+            coherence[p] = coh_override_fn(r, c);
+            conn_comp[p] = 1;
+            dem_hae_m[p] = 4200.0 + (r as f32) * 1.5 + (c as f32) * 0.8;
+            lv_theta_rad[p] = 0.88 - (c as f32) * 0.001;
+            lv_phi_rad[p] = -2.92;
+            valid += 1;
+        }
+    }
+    GeocodedProduct {
+        width: w,
+        height: h,
+        west_deg: 87.0,
+        south_deg: 28.0 - (h as f64) * res,
+        east_deg: 87.0 + (w as f64) * res,
+        north_deg: 28.0,
+        resolution_deg: res,
+        los_displacement_mm,
+        unwrapped_phase,
+        wrapped_phase,
+        coherence,
+        conn_comp: Some(conn_comp),
+        dem_hae_m: Some(dem_hae_m),
+        lv_theta_rad: Some(lv_theta_rad),
+        lv_phi_rad: Some(lv_phi_rad),
+        valid_pixel_ratio: valid as f64 / total as f64,
+        dem_fallback_ratio: 0.0,
+    }
+}
+
+#[test]
+fn target_grid_from_union_bboxes_validates_and_rejects_oversized() {
+    let ok = TargetGrid::from_union_bboxes(
+        &[[86.0, 28.0, 86.5, 28.5], [86.4, 28.0, 87.0, 28.5]],
+        DEFAULT_MULTI_SUBSWATH_GEOCODE_RESOLUTION_DEG,
+    )
+    .expect("valid union grid");
+    assert!(ok.width > 2000 && ok.height > 1000);
+    assert!(ok.west_deg < 86.0 && ok.east_deg() > 87.0);
+
+    // Empty / non-finite / degenerate / oversized (>64M px) must all fail closed.
+    assert!(TargetGrid::from_union_bboxes(&[], 0.001).is_err());
+    assert!(TargetGrid::from_union_bboxes(&[[f64::NAN, 28.0, 86.5, 28.5]], 0.001).is_err());
+    assert!(TargetGrid::from_union_bboxes(&[[86.5, 28.0, 86.0, 28.5]], 0.001).is_err());
+    assert!(
+        TargetGrid::from_union_bboxes(&[[80.0, 20.0, 95.0, 35.0]], 0.000_277_777_777_777_777_8)
+            .is_err(),
+        "oversized grid > 64M px must be rejected"
+    );
+}
+
+#[test]
+fn merge_geocoded_subswaths_iw1_iw2_iw3_recovers_exact_cycles_and_is_deterministic() {
+    let w = 90usize;
+    let h = 24usize;
+    let wl = 0.055_465_76_f64;
+    let phase_fn = |r: usize, c: usize| -> f64 {
+        let x = (c as f64 - 45.0) / 14.0;
+        let y = (r as f64 - 12.0) / 6.0;
+        0.08 * (c as f64) + 7.5 * (-(x * x + y * y)).exp()
+    };
+    // ~30% low-coherence noise in overlap bands to test robust median rejection.
+    let coh_fn = |r: usize, c: usize| -> f32 {
+        if ((r * 7 + c * 13) % 10) < 3 {
+            0.20
+        } else {
+            0.82
+        }
+    };
+
+    let iw1 = synth_subswath_geo(w, h, 0, 38, 3, 0.015, coh_fn, phase_fn);
+    let iw2 = synth_subswath_geo(w, h, 26, 64, 0, 0.0, coh_fn, phase_fn);
+    let iw3 = synth_subswath_geo(w, h, 52, 90, -2, -0.012, coh_fn, phase_fn);
+
+    let cfg = SubswathMergeConfig::default();
+    let (m1, qc1) =
+        merge_geocoded_subswaths(&[("IW3", &iw3), ("IW1", &iw1), ("IW2", &iw2)], wl, &cfg)
+            .expect("merge unordered IW3/IW1/IW2");
+    let (m2, qc2) =
+        merge_geocoded_subswaths(&[("IW1", &iw1), ("IW2", &iw2), ("IW3", &iw3)], wl, &cfg)
+            .expect("merge canonical IW1/IW2/IW3");
+
+    assert_eq!(qc1.anchor_subswath, "IW2");
+    assert_eq!(qc1.subswaths, vec!["IW1", "IW2", "IW3"]);
+    assert!(
+        qc1.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        qc1.warnings
+    );
+    assert_eq!(qc1, qc2, "QC report must be independent of input ordering");
+
+    let s1 = qc1
+        .seams
+        .iter()
+        .find(|s| s.target_subswath == "IW1")
+        .unwrap();
+    let s3 = qc1
+        .seams
+        .iter()
+        .find(|s| s.target_subswath == "IW3")
+        .unwrap();
+    assert_eq!(s1.applied_integer_cycles, 3);
+    assert_eq!(s3.applied_integer_cycles, -2);
+    assert!(s1.post_align_residual_rad.abs() < 0.05);
+    assert!(s3.post_align_residual_rad.abs() < 0.05);
+    assert!(s1.aligned_ok && s3.aligned_ok);
+
+    // Every pixel must be unified to conn_comp == 1 and match bit-deterministically.
+    assert_eq!(m1.unwrapped_phase, m2.unwrapped_phase);
+    assert_eq!(m1.wrapped_phase, m2.wrapped_phase);
+    assert_eq!(m1.los_displacement_mm, m2.los_displacement_mm);
+    assert!(m1.conn_comp.as_ref().unwrap().iter().all(|&v| v == 1));
+
+    // Check wrapped phase continuity across IW1/IW2 seam (col 31..33) even across +/-pi wraps.
+    for r in 0..h {
+        let p_l = m1.wrapped_phase[r * w + 31] as f64;
+        let p_r = m1.wrapped_phase[r * w + 32] as f64;
+        let d_wrap = wrap_principal(p_r - p_l).abs();
+        let expected_d = wrap_principal(phase_fn(r, 32) - phase_fn(r, 31)).abs();
+        assert!(
+            (d_wrap - expected_d).abs() < 0.08,
+            "seam wrapped jump at row {r}: got {d_wrap:.4}, expected {expected_d:.4}"
+        );
+    }
+
+    // Verify MidlineHardCut also succeeds cleanly.
+    let (mh, qch) = merge_geocoded_subswaths(
+        &[("IW1", &iw1), ("IW2", &iw2), ("IW3", &iw3)],
+        wl,
+        &SubswathMergeConfig {
+            blend_mode: SeamBlendMode::MidlineHardCut,
+            ..cfg
+        },
+    )
+    .expect("MidlineHardCut merge");
+    assert_eq!(qch.anchor_subswath, "IW2");
+    assert!(mh.los_displacement_mm.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn merge_geocoded_subswaths_emits_low_overlap_and_high_residual_warnings() {
+    let w = 60usize;
+    let h = 20usize;
+    let wl = 0.055_465_76_f64;
+    let iw1 = synth_subswath_geo(w, h, 0, 34, 1, 0.9, |_, _| 0.85, |_, c| 0.05 * c as f64);
+    let iw2 = synth_subswath_geo(w, h, 30, 60, 0, 0.0, |_, _| 0.85, |_, c| 0.05 * c as f64);
+    let (_m, qc) = merge_geocoded_subswaths(
+        &[("IW1", &iw1), ("IW2", &iw2)],
+        wl,
+        &SubswathMergeConfig {
+            min_overlap_pixels: 200,
+            residual_warn_rad: 0.35,
+            ..SubswathMergeConfig::default()
+        },
+    )
+    .expect("merge with warnings");
+    assert!(qc
+        .warnings
+        .contains(&"SUBSWATH_LOW_OVERLAP_COHERENCE".to_string()));
+    assert!(qc
+        .warnings
+        .contains(&"SUBSWATH_SEAM_RESIDUAL_HIGH".to_string()));
+    assert!(qc.seams[0].post_align_residual_rad.abs() > 0.35);
 }

@@ -63,6 +63,13 @@ fn default_geocode_res() -> f64 {
     DEFAULT_GEOCODE_RESOLUTION_DEG
 }
 
+/// Optional per-subswath burst list for multi-subswath (`IW1+IW2+IW3`) SBAS epochs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalSubswathBursts {
+    pub subswath: String,
+    pub bursts: Vec<LocalEpochBurstInput>,
+}
+
 /// Single-burst input descriptor for one acquisition epoch in a local SBAS stack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalEpochBurstInput {
@@ -74,6 +81,8 @@ pub struct LocalEpochBurstInput {
     pub eof_path: Option<PathBuf>,
     #[serde(default)]
     pub burst_selector: Option<BurstSelector>,
+    #[serde(default)]
+    pub subswaths: Vec<LocalSubswathBursts>,
 }
 
 /// Network construction and processing parameters for a local multi-epoch SBAS stack.
