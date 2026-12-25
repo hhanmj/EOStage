@@ -3808,6 +3808,11 @@ pub(crate) mod unix_dir_io {
         }
     }
 
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn dev_to_u64(dev: libc::dev_t) -> u64 {
+        dev as u64
+    }
+
     pub(crate) fn openat_exclusive_write(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
         let cname = cstr_from_os_io(name)?;
         let fd = unsafe {
@@ -5131,7 +5136,9 @@ fn rollback_batch_after_error(
         let still_owns_committed = {
             let pe = &pinned_entries[c_idx];
             let stat_matches = match unix_dir_io::fstatat_nofollow(pe.dst_fd, &pe.dst_name) {
-                Ok(Some(cur_st)) => (cur_st.st_dev as u64, cur_st.st_ino) == (ce.dev, ce.ino),
+                Ok(Some(cur_st)) => {
+                    (unix_dir_io::dev_to_u64(cur_st.st_dev), cur_st.st_ino) == (ce.dev, ce.ino)
+                }
                 _ => false,
             };
             let hash_matches = unix_dir_io::hash_file_sha256(&mut ce.file)
@@ -5172,7 +5179,9 @@ fn rollback_batch_after_error(
                 {
                     let probe_stat_matches =
                         match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
-                            Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
+                            Ok(Some(st)) => {
+                                (unix_dir_io::dev_to_u64(st.st_dev), st.st_ino) == (ce.dev, ce.ino)
+                            }
                             _ => false,
                         };
                     let probe_matches = probe_stat_matches
@@ -5264,7 +5273,9 @@ fn rollback_batch_after_error(
                 {
                     let probe_stat_matches =
                         match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
-                            Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
+                            Ok(Some(st)) => {
+                                (unix_dir_io::dev_to_u64(st.st_dev), st.st_ino) == (ce.dev, ce.ino)
+                            }
                             _ => false,
                         };
                     let probe_matches = probe_stat_matches
@@ -5668,7 +5679,9 @@ fn publish_file_batch_atomically_impl(
                     unix_dir_io::fstatat_nofollow(staging_dir.dir_fd_raw(), &bak_name_os)
                         .ok()
                         .flatten()
-                        .is_some_and(|st| (st.st_dev as u64, st.st_ino) == orig_id)
+                        .is_some_and(|st| {
+                            (unix_dir_io::dev_to_u64(st.st_dev), st.st_ino) == orig_id
+                        })
                 }
                 #[cfg(not(unix))]
                 {

@@ -1503,7 +1503,7 @@ fn write_file_atomic_in_dir_fd_inner(
     match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
         Ok(Some(st))
             if unix_dir_io::is_reg_stat(&st)
-                && st.st_dev as u64 == exp_dev
+                && unix_dir_io::dev_to_u64(st.st_dev) == exp_dev
                 && st.st_ino == exp_ino => {}
         _ => {
             let outcome = restore_backup(&backup_name);
@@ -3208,7 +3208,10 @@ pub fn prepare_geo_vector_job(
                             &ctx.job_dir_name,
                         ) {
                             if crate::stream_ops::unix_dir_io::is_dir_stat(&cur_st)
-                                && (cur_st.st_dev as u64, cur_st.st_ino) == ctx.job_dir_dev_ino
+                                && (
+                                    crate::stream_ops::unix_dir_io::dev_to_u64(cur_st.st_dev),
+                                    cur_st.st_ino,
+                                ) == ctx.job_dir_dev_ino
                             {
                                 let _ = crate::stream_ops::unix_dir_io::unlinkat_anchored_flags(
                                     ctx.parent_fd.as_raw_fd(),
