@@ -1,0 +1,737 @@
+//! Comprehensive deterministic unit and high-RTT loopback A/B tests for
+//! the universal transfer foundation (credential-isolated redirects, single-flight
+//! presigned 401/403 re-sign, CDSE domain hard caps + AIMD 429 backoff, unlocked
+//! strict checksummed segmented concurrency, legacy checkpoint upgrade, and
+//! non-sparse ExFAT zero-fill-freeze protection).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use insar_core::DownloadOutcome;
+use insar_download::{
+    part_path, DiskStagingMode, DomainProfile, ExpectedChecksum, HostConcurrencyTracker,
+    HttpTransfer, PresignedCacheKey, PresignedUrlCache, TransferAuth, TransferOptions,
+    TransferRequest, TransferUpdate,
+};
+use reqwest::header::HeaderMap;
+use reqwest::Url;
+use sha2::{Digest, Sha256};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn make_payload(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 31 + 17) % 251) as u8).collect()
+}
+
+fn parse_range(req: &str, total: usize) -> Option<(usize, usize)> {
+    let line = req
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("range:"))?;
+    let spec = line
+        .split_once(':')?
+        .1
+        .trim()
+        .strip_prefix("bytes=")?
+        .trim();
+    let (s, e) = spec.split_once('-')?;
+    let start: usize = s.parse().ok()?;
+    let end = if e.is_empty() {
+        total - 1
+    } else {
+        e.parse::<usize>().ok()?.min(total - 1)
+    };
+    (start <= end && start < total).then_some((start, end))
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0_u8; 1024];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "insar-universal-xfer-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// High-RTT Range loopback server simulating cross-ocean latency per request and per chunk.
+struct HighRttRangeServer {
+    url: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    range_requests: Arc<AtomicUsize>,
+    max_concurrent: Arc<AtomicUsize>,
+}
+
+impl HighRttRangeServer {
+    fn start(
+        payload: Arc<Vec<u8>>,
+        etag: &'static str,
+        rtt_per_chunk: Duration,
+        chunk_bytes: usize,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let range_requests = Arc::new(AtomicUsize::new(0));
+        let rr_bg = Arc::clone(&range_requests);
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mc_bg = Arc::clone(&max_concurrent);
+        let cur_concurrent = Arc::new(AtomicUsize::new(0));
+        let cc_bg = Arc::clone(&cur_concurrent);
+
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = read_request(&mut stream);
+                        if req.is_empty() {
+                            continue;
+                        }
+                        let data = Arc::clone(&payload);
+                        let rr = Arc::clone(&rr_bg);
+                        let mc = Arc::clone(&mc_bg);
+                        let cc = Arc::clone(&cc_bg);
+                        workers.push(thread::spawn(move || {
+                            let active = cc.fetch_add(1, Ordering::SeqCst) + 1;
+                            mc.fetch_max(active, Ordering::SeqCst);
+                            let total = data.len();
+                            if let Some((start, end)) = parse_range(&req, total) {
+                                rr.fetch_add(1, Ordering::SeqCst);
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\n\
+                                     ETag: \"{etag}\"\r\n\
+                                     Accept-Ranges: bytes\r\n\
+                                     Content-Range: bytes {start}-{end}/{total}\r\n\
+                                     Content-Length: {}\r\n\
+                                     Connection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                for chunk in slice.chunks(chunk_bytes.max(1)) {
+                                    thread::sleep(rtt_per_chunk);
+                                    if stream.write_all(chunk).is_err() {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\n\
+                                     ETag: \"{etag}\"\r\n\
+                                     Accept-Ranges: bytes\r\n\
+                                     Content-Length: {total}\r\n\
+                                     Connection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                for chunk in data.chunks(chunk_bytes.max(1)) {
+                                    thread::sleep(rtt_per_chunk);
+                                    if stream.write_all(chunk).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = stream.flush();
+                            cc.fetch_sub(1, Ordering::SeqCst);
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        Self {
+            url: format!("http://{addr}/swot_l2.nc"),
+            stop,
+            handle: Some(handle),
+            range_requests,
+            max_concurrent,
+        }
+    }
+
+    fn finish(mut self) -> (usize, usize) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        (
+            self.range_requests.load(Ordering::SeqCst),
+            self.max_concurrent.load(Ordering::SeqCst),
+        )
+    }
+}
+
+#[test]
+fn cross_host_redirect_strips_authorization_and_cookie_completely() {
+    let temp = TempDir::new("redirect-strip");
+    let payload = Arc::new(make_payload(64 * 1024));
+    let expected_sha = sha256_hex(&payload);
+
+    // "CDN" server on a distinct loopback port records every header it receives.
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+    let cdn_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cdn_hdrs_bg = Arc::clone(&cdn_headers);
+    let cdn_body = Arc::clone(&payload);
+    let cdn_stop = Arc::new(AtomicBool::new(false));
+    let cdn_stop_bg = Arc::clone(&cdn_stop);
+    cdn_listener.set_nonblocking(true).unwrap();
+    let cdn_srv = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !cdn_stop_bg.load(Ordering::Relaxed) {
+            match cdn_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let req = read_request(&mut stream);
+                    if req.is_empty() {
+                        continue;
+                    }
+                    cdn_hdrs_bg.lock().unwrap().push(req.clone());
+                    let data = Arc::clone(&cdn_body);
+                    workers.push(thread::spawn(move || {
+                        let total = data.len();
+                        let Some((s, e)) = parse_range(&req, total) else {
+                            return;
+                        };
+                        let slice = &data[s..=e];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             ETag: \"cdn-v1\"\r\n\
+                             Content-Range: bytes {s}-{e}/{total}\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(slice);
+                        let _ = stream.flush();
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    // Origin server issues Set-Cookie + 307 redirect to distinct CDN port.
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_stop = Arc::new(AtomicBool::new(false));
+    let origin_stop_bg = Arc::clone(&origin_stop);
+    origin_listener.set_nonblocking(true).unwrap();
+    let origin_srv = thread::spawn(move || {
+        while !origin_stop_bg.load(Ordering::Relaxed) {
+            match origin_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let req = read_request(&mut stream);
+                    if req.is_empty() {
+                        continue;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\n\
+                         Set-Cookie: session=topsecret-cookie-value; Path=/\r\n\
+                         Location: http://{cdn_addr}/object.bin?Expires=4102444800\r\n\
+                         Content-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dest = temp.0.join("redirected.bin");
+    let transfer = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(16 * 1024)
+    .with_ssd_staging(false, false, None);
+
+    let req = TransferRequest::new(
+        "t-redir",
+        "i-redir",
+        &format!("http://{origin_addr}/granule.bin"),
+        dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(
+        ExpectedChecksum::new("sha256", &expected_sha).unwrap(),
+    ))
+    .with_strict_part_context(true);
+
+    let auth = TransferAuth::bearer("topsecret-bearer-token").unwrap();
+    let result = transfer.download_authenticated(&req, &auth, &|| false, &|| false, &mut |_| {});
+
+    origin_stop.store(true, Ordering::Relaxed);
+    cdn_stop.store(true, Ordering::Relaxed);
+    let _ = origin_srv.join();
+    let _ = cdn_srv.join();
+
+    assert_eq!(
+        result.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        result.failure
+    );
+    assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+
+    let seen_cdn = cdn_headers.lock().unwrap();
+    assert!(
+        !seen_cdn.is_empty(),
+        "CDN must receive redirected Range requests"
+    );
+    for req_text in seen_cdn.iter() {
+        let lower = req_text.to_ascii_lowercase();
+        assert!(
+            !lower.contains("authorization:"),
+            "Authorization header leaked to third-party CDN: {req_text}"
+        );
+        assert!(
+            !lower.contains("topsecret-bearer-token"),
+            "Bearer secret leaked to third-party CDN: {req_text}"
+        );
+        assert!(
+            !lower.contains("cookie:"),
+            "Cookie header leaked to third-party CDN: {req_text}"
+        );
+        assert!(
+            !lower.contains("topsecret-cookie-value"),
+            "Session cookie leaked to third-party CDN: {req_text}"
+        );
+    }
+}
+
+#[test]
+fn strict_part_context_unlocks_segmented_concurrency_and_achieves_3x_speedup_over_single_stream() {
+    let temp = TempDir::new("swot-ab");
+    let payload = Arc::new(make_payload(1024 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let checksum = ExpectedChecksum::new("sha256", &expected_sha).unwrap();
+
+    // Baseline A: single-stream (1 segment) under high RTT (16ms per 32 KiB chunk => ~512ms).
+    let srv_a = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "swot-etag",
+        Duration::from_millis(16),
+        32 * 1024,
+    );
+    let dest_a = temp.0.join("single.nc");
+    let engine_a = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(10),
+        chunk_size: 32 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(1)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_ssd_staging(false, false, None);
+    let req_a = TransferRequest::new(
+        "t-a",
+        "i-a",
+        &srv_a.url,
+        dest_a.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum.clone()))
+    .with_strict_part_context(true);
+    let t0 = Instant::now();
+    let res_a = engine_a.download(&req_a, &|| false, &|| false, &mut |_| {});
+    let dur_a = t0.elapsed();
+    let _ = srv_a.finish();
+    assert_eq!(
+        res_a.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        res_a.failure
+    );
+    assert_eq!(sha256_hex(&fs::read(&dest_a).unwrap()), expected_sha);
+
+    // Candidate B: strict_part_context = true unlocked to 8 segments!
+    let srv_b = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "swot-etag",
+        Duration::from_millis(16),
+        32 * 1024,
+    );
+    let dest_b = temp.0.join("segmented.nc");
+    let engine_b = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(10),
+        chunk_size: 32 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(8)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_ssd_staging(false, false, None);
+    let req_b = TransferRequest::new(
+        "t-b",
+        "i-b",
+        &srv_b.url,
+        dest_b.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum))
+    .with_strict_part_context(true);
+    let t1 = Instant::now();
+    let res_b = engine_b.download(&req_b, &|| false, &|| false, &mut |_| {});
+    let dur_b = t1.elapsed();
+    let (range_reqs, max_conc) = srv_b.finish();
+    assert_eq!(
+        res_b.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        res_b.failure
+    );
+    assert_eq!(sha256_hex(&fs::read(&dest_b).unwrap()), expected_sha);
+    assert_eq!(engine_b.segmented_transfers_count(), 1);
+    assert!(
+        range_reqs >= 8,
+        "expected >=8 Range requests, got {range_reqs}"
+    );
+    assert!(
+        max_conc >= 4,
+        "expected >=4 concurrent Range streams, got {max_conc}"
+    );
+
+    // Verify `.sha256` sidecar written cleanly for strict transfer.
+    let sidecar_path = PathBuf::from(format!("{}.sha256", dest_b.display()));
+    let sidecar = fs::read_to_string(sidecar_path).unwrap();
+    assert!(sidecar.starts_with(&expected_sha));
+
+    let speedup = dur_a.as_secs_f64() / dur_b.as_secs_f64().max(1e-6);
+    eprintln!(
+        "HIGH_RTT_AB_BENCHMARK single_ms={} segmented_8_ms={} speedup={speedup:.2}x max_conc={max_conc} range_reqs={range_reqs}",
+        dur_a.as_millis(),
+        dur_b.as_millis(),
+    );
+    assert!(
+        speedup >= 3.0,
+        "expected >=3.0x speedup for strict segmented 8-way vs single-stream, got {speedup:.2}x (single={}ms, seg={}ms)",
+        dur_a.as_millis(),
+        dur_b.as_millis()
+    );
+}
+
+#[test]
+fn non_sparse_exfat_skips_set_len_and_completes_with_exact_sha256_and_resume() {
+    let temp = TempDir::new("exfat-seq");
+    let payload = Arc::new(make_payload(512 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let checksum = ExpectedChecksum::new("sha256", &expected_sha).unwrap();
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "exfat-etag",
+        Duration::from_millis(8),
+        32 * 1024,
+    );
+
+    let dest = temp.0.join("nisar_exfat.h5");
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_volume_sparse_override(Some(false))
+    .with_ssd_staging(false, false, None);
+
+    let req = TransferRequest::new(
+        "t-exfat",
+        "i-exfat",
+        &srv.url,
+        dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum))
+    .with_strict_part_context(true);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let saw_zero_len_part = Arc::new(AtomicBool::new(false));
+    let cancel_cb = Arc::clone(&cancel);
+    let zero_cb = Arc::clone(&saw_zero_len_part);
+    let dest_cb = dest.clone();
+
+    let first = engine.download(
+        &req,
+        &|| cancel_cb.load(Ordering::Relaxed),
+        &|| false,
+        &mut |upd| {
+            if let TransferUpdate::Progress(p) = upd {
+                if p.bytes_completed >= 64 * 1024 {
+                    if let Ok(meta) = fs::metadata(part_path(&dest_cb)) {
+                        if meta.len() == 0 {
+                            zero_cb.store(true, Ordering::Release);
+                        }
+                    }
+                    cancel_cb.store(true, Ordering::Release);
+                }
+            }
+        },
+    );
+    assert_eq!(first.outcome, DownloadOutcome::Interrupted);
+    assert!(
+        saw_zero_len_part.load(Ordering::Acquire),
+        "non-sparse ExFAT path must NEVER preallocate .part via set_len(total_length)"
+    );
+    assert_eq!(
+        engine.last_disk_staging_mode(),
+        DiskStagingMode::SequentialExfatSafe
+    );
+    assert!(engine.set_len_skipped_non_sparse_count() >= 1);
+
+    // Resume to completion and verify exact SHA-256!
+    let second = engine.download(&req, &|| false, &|| false, &mut |_| {});
+    let _ = srv.finish();
+    assert_eq!(
+        second.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        second.failure
+    );
+    assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+}
+
+#[test]
+fn cdse_domain_profile_never_exceeds_four_concurrent_connections_across_tasks() {
+    let temp = TempDir::new("cdse-cap");
+    let payload = Arc::new(make_payload(256 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "cdse-etag",
+        Duration::from_millis(20),
+        32 * 1024,
+    );
+    let tracker = Arc::new(HostConcurrencyTracker::default());
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let dest = temp.0.join(format!("cdse_item_{idx}.zip"));
+        let url = srv.url.clone();
+        let tracker = Arc::clone(&tracker);
+        let expected_sha = expected_sha.clone();
+        let len = payload.len() as u64;
+        handles.push(thread::spawn(move || {
+            let engine = HttpTransfer::new(TransferOptions {
+                max_attempts: 2,
+                backoff: Duration::from_millis(10),
+                timeout: Duration::from_secs(10),
+                chunk_size: 32 * 1024,
+                ..TransferOptions::default()
+            })
+            .unwrap()
+            .with_per_file_segments(8) // Intentionally over-requested!
+            .with_segment_threshold_bytes(64 * 1024)
+            .with_domain_profile_override(Some(DomainProfile::CdseCopernicus))
+            .with_host_concurrency_tracker(tracker)
+            .with_ssd_staging(false, false, None);
+            let req =
+                TransferRequest::new("t-cdse", format!("i-{idx}"), &url, dest.clone(), Some(len))
+                    .unwrap();
+            let res = engine.download(&req, &|| false, &|| false, &mut |_| {});
+            assert_eq!(res.outcome, DownloadOutcome::Completed, "{:?}", res.failure);
+            assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let (_reqs, max_conc) = srv.finish();
+    assert!(
+        max_conc <= 4,
+        "CDSE hard guardrail breached: observed {max_conc} concurrent connections (limit is 4)"
+    );
+}
+
+#[test]
+fn single_flight_presigned_cache_prevents_resign_stampede_on_403() {
+    let cache = Arc::new(PresignedUrlCache::new());
+    let src = Url::parse("https://datapool.asf.alaska.edu/swot.nc").unwrap();
+    let key = PresignedCacheKey::new(&src, "asf_earthdata");
+    let initial = cache.put(
+        key.clone(),
+        Url::parse("https://d123.cloudfront.net/swot.nc?Expires=4102444800").unwrap(),
+        &HeaderMap::new(),
+        Some("\"e1\"".to_owned()),
+        Some(1024),
+        SystemTime::now(),
+    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+    for _ in 0..6 {
+        let c = Arc::clone(&cache);
+        let k = key.clone();
+        let h = Arc::clone(&hits);
+        threads.push(thread::spawn(move || {
+            c.resign_on_auth_rejection::<_, ()>(&k, initial.generation, &|| false, || {
+                h.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(50));
+                Ok(Some((
+                    Url::parse("https://d123.cloudfront.net/swot.nc?Expires=4102448400").unwrap(),
+                    HeaderMap::new(),
+                    Some("\"e1\"".to_owned()),
+                    Some(1024),
+                )))
+            })
+            .unwrap()
+            .unwrap()
+        }));
+    }
+    let out: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(out.iter().all(|u| u.generation == initial.generation + 1));
+}
+
+#[test]
+fn legacy_single_stream_checkpoint_upgrades_seamlessly_into_segmented_download() {
+    let temp = TempDir::new("legacy-upgrade");
+    let payload = Arc::new(make_payload(512 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let prefix_len = 128 * 1024;
+    let prefix_sha = sha256_hex(&payload[..prefix_len]);
+    let checksum = ExpectedChecksum::new("sha256", &expected_sha).unwrap();
+
+    let srv = HighRttRangeServer::start(
+        Arc::clone(&payload),
+        "legacy-v1",
+        Duration::from_millis(4),
+        32 * 1024,
+    );
+    let dest = temp.0.join("legacy_scene.bin");
+    let p_path = part_path(&dest);
+    fs::write(&p_path, &payload[..prefix_len]).unwrap();
+    let mtime = fs::metadata(&p_path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let meta_path = PathBuf::from(format!("{}.meta.json", p_path.display()));
+    let sidecar = serde_json::json!({
+        "schema_version": 1,
+        "file_len": prefix_len,
+        "mtime_secs": mtime.as_secs(),
+        "mtime_nanos": mtime.subsec_nanos(),
+        "url_sha256": sha256_hex(srv.url.as_bytes()),
+        "etag": "\"legacy-v1\"",
+        "last_modified": null,
+        "segmented": null,
+        "expected_size": payload.len(),
+        "expected_checksum": ["sha256", expected_sha],
+        "part_sha256": prefix_sha,
+    });
+    fs::write(meta_path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+
+    let engine = HttpTransfer::new(TransferOptions {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    })
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(64 * 1024)
+    .with_ssd_staging(false, false, None);
+
+    let req = TransferRequest::new(
+        "t-legacy-up",
+        "i-legacy-up",
+        &srv.url,
+        dest.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap()
+    .with_checksum(Some(checksum))
+    .with_strict_part_context(true);
+
+    let res = engine.download(&req, &|| false, &|| false, &mut |_| {});
+    let (range_reqs, max_conc) = srv.finish();
+    assert_eq!(res.outcome, DownloadOutcome::Completed, "{:?}", res.failure);
+    assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+    assert_eq!(
+        engine.segmented_transfers_count(),
+        1,
+        "legacy single-stream checkpoint must upgrade into segmented concurrency"
+    );
+    assert!(
+        range_reqs >= 2 && max_conc >= 2,
+        "range_reqs={range_reqs} max_conc={max_conc}"
+    );
+}

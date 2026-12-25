@@ -174,8 +174,21 @@ pub fn inspect_destination(
     let size = metadata.len();
     let part_meta = PartMetaCheckpoint::load(destination);
     if let Some(meta) = part_meta.as_ref() {
-        if meta.segmented.is_some() {
+        if let Some(seg) = meta.segmented.as_ref() {
             if meta.is_incomplete_segmented(size) {
+                return Ok(FilePreparation::Resume {
+                    offset: meta.total_segmented_written(),
+                });
+            }
+            // Non-sparse sequential fallback keeps `.part` at 0 bytes while storing
+            // segment bytes inside `.part.seg-<start>` files until final merge.
+            if size == 0
+                && seg.is_valid_partition()
+                && expected_size.is_none_or(|expected| seg.total_length == expected)
+                && seg.segments.iter().any(|entry| {
+                    entry.written > 0 && segment_temp_part_path(destination, entry.start).exists()
+                })
+            {
                 return Ok(FilePreparation::Resume {
                     offset: meta.total_segmented_written(),
                 });
@@ -269,6 +282,36 @@ pub fn inspect_destination_verified(
     };
     let size = metadata.len();
     if size == 0 {
+        // Check for a valid non-sparse sequential segmented resume sidecar before discarding.
+        if let Some(meta) = PartMetaCheckpoint::load(destination) {
+            let mtime_matches =
+                file_mtime_tuple(&metadata) == Some((meta.mtime_secs, meta.mtime_nanos));
+            let current_checksum =
+                checksum.map(|c| (c.algorithm().name().to_owned(), c.value().to_owned()));
+            let strong_validator = meta
+                .etag
+                .as_deref()
+                .is_some_and(crate::resolved_part_checkpoint::strong_etag);
+            if mtime_matches
+                && meta.file_len == 0
+                && meta.url_sha256 == url_sha256
+                && meta.expected_checksum == current_checksum
+                && strong_validator
+                && meta.segmented.as_ref().is_some_and(|seg| {
+                    seg.is_valid_partition()
+                        && expected_size.is_none_or(|e| seg.total_length == e)
+                        && seg.segments.iter().any(|entry| {
+                            entry.written > 0
+                                && segment_temp_part_path(destination, entry.start).exists()
+                        })
+                })
+                && (checksum.is_some() || meta.expected_size.is_some())
+            {
+                return Ok(FilePreparation::Resume {
+                    offset: meta.total_segmented_written(),
+                });
+            }
+        }
         discard_unverified_part(destination)?;
         return Ok(FilePreparation::Restart);
     }
@@ -279,13 +322,16 @@ pub fn inspect_destination_verified(
         return Ok(FilePreparation::Restart);
     };
     let mtime_matches = file_mtime_tuple(&metadata) == Some((meta.mtime_secs, meta.mtime_nanos));
-    if meta.segmented.is_some()
-        || meta.url_sha256 != url_sha256
-        || meta.file_len != size
-        || !mtime_matches
-    {
+    if meta.url_sha256 != url_sha256 || meta.file_len != size || !mtime_matches {
         discard_unverified_part(destination)?;
         return Ok(FilePreparation::Restart);
+    }
+    let segmented_meta = meta.segmented.as_ref();
+    if let Some(seg) = segmented_meta {
+        if !seg.is_valid_partition() {
+            discard_unverified_part(destination)?;
+            return Ok(FilePreparation::Restart);
+        }
     }
     if meta.expected_size.is_some()
         && expected_size.is_some()
@@ -311,6 +357,44 @@ pub fn inspect_destination_verified(
         )
     });
     if meta.expected_checksum != current_checksum {
+        discard_unverified_part(destination)?;
+        return Ok(FilePreparation::Restart);
+    }
+
+    if let Some(seg) = segmented_meta {
+        if effective_expected.is_some_and(|expected| seg.total_length != expected) {
+            discard_unverified_part(destination)?;
+            return Ok(FilePreparation::Restart);
+        }
+        if meta.is_segmented_complete() && effective_expected == Some(size) {
+            if let Some(checksum) = checksum {
+                if verify_file_checksum(&part, checksum).is_ok() {
+                    return Ok(FilePreparation::FinalizePart { bytes: size });
+                }
+                discard_unverified_part(destination)?;
+                return Ok(FilePreparation::Restart);
+            }
+            if let Some(recorded) = meta.part_sha256.as_deref() {
+                if sha256_of_prefix(&part, size).is_ok_and(|actual| actual == recorded) {
+                    return Ok(FilePreparation::FinalizePart { bytes: size });
+                }
+            }
+            discard_unverified_part(destination)?;
+            return Ok(FilePreparation::Restart);
+        }
+        let strong_validator = meta
+            .etag
+            .as_deref()
+            .is_some_and(crate::resolved_part_checkpoint::strong_etag);
+        if !strong_validator || !meta.is_incomplete_segmented(size) {
+            discard_unverified_part(destination)?;
+            return Ok(FilePreparation::Restart);
+        }
+        if checksum.is_some() || meta.expected_size.is_some() {
+            return Ok(FilePreparation::Resume {
+                offset: meta.total_segmented_written(),
+            });
+        }
         discard_unverified_part(destination)?;
         return Ok(FilePreparation::Restart);
     }
@@ -1094,26 +1178,6 @@ impl PartMetaCheckpoint {
     }
 }
 
-/// Builds and persists a `.part.meta.json` checkpoint from the current `.part` file handle.
-pub fn save_part_meta_checkpoint(
-    destination: &Path,
-    part_file: &File,
-    url_sha256: &str,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    segmented: Option<SegmentedProgressMeta>,
-) -> Result<(), std::io::Error> {
-    save_part_meta_checkpoint_with_verification(
-        destination,
-        part_file,
-        url_sha256,
-        etag,
-        last_modified,
-        segmented,
-        &PartVerificationContext::default(),
-    )
-}
-
 /// Builds and persists a `.part.meta.json` checkpoint that also records the
 /// verification context (remote size, Provider checksum, streamed SHA-256).
 pub fn save_part_meta_checkpoint_with_verification(
@@ -1143,19 +1207,381 @@ pub fn save_part_meta_checkpoint_with_verification(
     checkpoint.save(destination)
 }
 
-/// Opens (or creates) `.part` with read/write no-follow flags and pre-allocates `total_length`.
+/// Classified filesystem family for sparse-file and staging decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesystemKind {
+    Apfs,
+    Hfs,
+    Ntfs,
+    ReFs,
+    Ext4,
+    Xfs,
+    Btrfs,
+    F2fs,
+    ExFat,
+    Fat,
+    Network,
+    Other,
+}
+
+/// Detected capabilities of the volume hosting a download destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeCapabilities {
+    pub kind: FilesystemKind,
+    pub is_local: bool,
+    pub supports_sparse: bool,
+}
+
+impl VolumeCapabilities {
+    pub fn is_fast_sparse_local(self) -> bool {
+        self.is_local && self.supports_sparse
+    }
+}
+
+/// Active disk persistence strategy chosen for a download target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskStagingMode {
+    /// Sparse-capable local volume using direct preallocated positional writes.
+    DirectSparse,
+    /// Non-sparse or slow target staged onto a sparse-capable local SSD first.
+    AutoSsdStaging,
+    /// Non-sparse target written via bounded-memory sequential segment temp files.
+    SequentialExfatSafe,
+}
+
+/// Extra headroom floor (`4 GiB`) required on a local SSD before auto-staging a non-sparse target.
+pub const EXFAT_STAGING_HEADROOM_FLOOR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Computes safe local SSD free space required to auto-stage `total_length` bytes (`1.5x + 4 GiB`).
+pub fn required_ssd_staging_bytes(total_length: u64) -> u64 {
+    total_length
+        .saturating_add(total_length / 2)
+        .saturating_add(EXFAT_STAGING_HEADROOM_FLOOR_BYTES)
+}
+
+/// Returns the nearest existing ancestor directory without following symlinks.
+pub(crate) fn nearest_existing_ancestor(start: &Path) -> Option<PathBuf> {
+    for candidate in start.ancestors() {
+        let candidate = if candidate.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            candidate
+        };
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => return meta.is_dir().then(|| candidate.to_path_buf()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Pure macOS `statfs.f_fstypename` classifier so external ExFAT/FAT drives with
+/// `MNT_LOCAL` are never treated as fast sparse local volumes.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn classify_macos_fstypename(name: &str, mnt_local: bool) -> VolumeCapabilities {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "apfs" => VolumeCapabilities {
+            kind: FilesystemKind::Apfs,
+            is_local: mnt_local,
+            supports_sparse: mnt_local,
+        },
+        "hfs" => VolumeCapabilities {
+            kind: FilesystemKind::Hfs,
+            is_local: mnt_local,
+            supports_sparse: mnt_local,
+        },
+        "exfat" => VolumeCapabilities {
+            kind: FilesystemKind::ExFat,
+            is_local: mnt_local,
+            supports_sparse: false,
+        },
+        "msdos" | "fat" | "fat12" | "fat16" | "fat32" | "vfat" => VolumeCapabilities {
+            kind: FilesystemKind::Fat,
+            is_local: mnt_local,
+            supports_sparse: false,
+        },
+        "smbfs" | "nfs" | "afpfs" | "webdav" | "cifs" => VolumeCapabilities {
+            kind: FilesystemKind::Network,
+            is_local: false,
+            supports_sparse: false,
+        },
+        "ntfs" => VolumeCapabilities {
+            kind: FilesystemKind::Ntfs,
+            is_local: mnt_local,
+            supports_sparse: false,
+        },
+        "tmpfs" => VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: true,
+            supports_sparse: true,
+        },
+        _ => VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: mnt_local,
+            supports_sparse: false,
+        },
+    }
+}
+
+/// Pure Windows `GetVolumeInformationW` filesystem name classifier.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn classify_windows_fsname(name: &str, is_remote: bool) -> VolumeCapabilities {
+    if is_remote {
+        return VolumeCapabilities {
+            kind: FilesystemKind::Network,
+            is_local: false,
+            supports_sparse: false,
+        };
+    }
+    let upper = name.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "NTFS" => VolumeCapabilities {
+            kind: FilesystemKind::Ntfs,
+            is_local: true,
+            supports_sparse: true,
+        },
+        "REFS" => VolumeCapabilities {
+            kind: FilesystemKind::ReFs,
+            is_local: true,
+            supports_sparse: true,
+        },
+        "EXFAT" => VolumeCapabilities {
+            kind: FilesystemKind::ExFat,
+            is_local: true,
+            supports_sparse: false,
+        },
+        "FAT" | "FAT12" | "FAT16" | "FAT32" => VolumeCapabilities {
+            kind: FilesystemKind::Fat,
+            is_local: true,
+            supports_sparse: false,
+        },
+        _ => VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: true,
+            supports_sparse: false,
+        },
+    }
+}
+
+/// Pure Linux `statfs.f_type` magic number classifier.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn classify_linux_fs_type(f_type: u64) -> VolumeCapabilities {
+    const EXT4_SUPER_MAGIC: u64 = 0xef53;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const F2FS_SUPER_MAGIC: u64 = 0xf2f5_2010;
+    const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+    const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+    const SMB_SUPER_MAGIC: u64 = 0x517b;
+    const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+    const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+
+    match f_type {
+        EXT4_SUPER_MAGIC => VolumeCapabilities {
+            kind: FilesystemKind::Ext4,
+            is_local: true,
+            supports_sparse: true,
+        },
+        XFS_SUPER_MAGIC => VolumeCapabilities {
+            kind: FilesystemKind::Xfs,
+            is_local: true,
+            supports_sparse: true,
+        },
+        BTRFS_SUPER_MAGIC => VolumeCapabilities {
+            kind: FilesystemKind::Btrfs,
+            is_local: true,
+            supports_sparse: true,
+        },
+        F2FS_SUPER_MAGIC => VolumeCapabilities {
+            kind: FilesystemKind::F2fs,
+            is_local: true,
+            supports_sparse: true,
+        },
+        ZFS_SUPER_MAGIC | TMPFS_MAGIC | OVERLAYFS_SUPER_MAGIC => VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: true,
+            supports_sparse: true,
+        },
+        EXFAT_SUPER_MAGIC => VolumeCapabilities {
+            kind: FilesystemKind::ExFat,
+            is_local: true,
+            supports_sparse: false,
+        },
+        MSDOS_SUPER_MAGIC => VolumeCapabilities {
+            kind: FilesystemKind::Fat,
+            is_local: true,
+            supports_sparse: false,
+        },
+        NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC => {
+            VolumeCapabilities {
+                kind: FilesystemKind::Network,
+                is_local: false,
+                supports_sparse: false,
+            }
+        }
+        _ => VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: false,
+            supports_sparse: false,
+        },
+    }
+}
+
+/// Probes the filesystem capabilities for `path` (falling back to the nearest existing ancestor).
+pub fn probe_volume_capabilities(path: &Path) -> VolumeCapabilities {
+    let target = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(path);
+    let Some(existing) = nearest_existing_ancestor(target) else {
+        return VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: false,
+            supports_sparse: false,
+        };
+    };
+    probe_volume_capabilities_existing(&existing)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_volume_capabilities_existing(existing: &Path) -> VolumeCapabilities {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(existing.as_os_str().as_bytes()) else {
+        return VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: false,
+            supports_sparse: false,
+        };
+    };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `statfs` initializes `info` on return 0.
+    let info = unsafe {
+        if libc::statfs(cpath.as_ptr(), info.as_mut_ptr()) != 0 {
+            return VolumeCapabilities {
+                kind: FilesystemKind::Other,
+                is_local: false,
+                supports_sparse: false,
+            };
+        }
+        info.assume_init()
+    };
+    // SAFETY: `f_fstypename` is a NUL-terminated fixed C char array initialized by `statfs`.
+    let fs_name = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let mnt_local = info.f_flags & libc::MNT_LOCAL as u32 != 0;
+    classify_macos_fstypename(&fs_name, mnt_local)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_volume_capabilities_existing(existing: &Path) -> VolumeCapabilities {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(existing.as_os_str().as_bytes()) else {
+        return VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: false,
+            supports_sparse: false,
+        };
+    };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `statfs` initializes `info` on return 0.
+    let info = unsafe {
+        if libc::statfs(cpath.as_ptr(), info.as_mut_ptr()) != 0 {
+            return VolumeCapabilities {
+                kind: FilesystemKind::Other,
+                is_local: false,
+                supports_sparse: false,
+            };
+        }
+        info.assume_init()
+    };
+    classify_linux_fs_type(info.f_type as u64)
+}
+
 #[cfg(windows)]
-fn set_sparse_file_best_effort(file: &File) {
+fn probe_volume_capabilities_existing(existing: &Path) -> VolumeCapabilities {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Component;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    let is_remote = is_windows_remote_drive(existing);
+    if is_remote {
+        return classify_windows_fsname("", true);
+    }
+    let Some(Component::Prefix(prefix)) = existing.components().next() else {
+        return VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: true,
+            supports_sparse: false,
+        };
+    };
+    let mut root = prefix.as_os_str().to_owned();
+    let text = root.to_string_lossy();
+    if !(text.ends_with('\\') || text.ends_with('/')) {
+        root.push("\\");
+    }
+    let wide = root
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut fs_name_buf = [0_u16; 64];
+    // SAFETY: `wide` is NUL-terminated and `fs_name_buf` has capacity matching its length.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name_buf.as_mut_ptr(),
+            fs_name_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return VolumeCapabilities {
+            kind: FilesystemKind::Other,
+            is_local: true,
+            supports_sparse: false,
+        };
+    }
+    let len = fs_name_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name_buf.len());
+    let fs_name = String::from_utf16_lossy(&fs_name_buf[..len]);
+    classify_windows_fsname(&fs_name, false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn probe_volume_capabilities_existing(_existing: &Path) -> VolumeCapabilities {
+    VolumeCapabilities {
+        kind: FilesystemKind::Other,
+        is_local: false,
+        supports_sparse: false,
+    }
+}
+
+/// Attempts to mark `file` sparse on Windows and returns whether the kernel accepted it.
+/// ExFAT and FAT32 return failure; callers MUST NOT treat failure as sparse-capable.
+#[cfg(windows)]
+fn set_sparse_file(file: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     let mut bytes_returned: u32 = 0;
-    // Mark multi-GB `.part` files sparse on NTFS before extending EOF so initial
-    // preallocation does not materialize or lock gigabytes of zeroed clusters,
-    // preventing multi-second handle hangs on task pause/cancel.
-    unsafe {
-        let _ = DeviceIoControl(
+    // SAFETY: `file` owns a valid open handle for the duration of the synchronous ioctl.
+    let ok = unsafe {
+        DeviceIoControl(
             file.as_raw_handle() as _,
             FSCTL_SET_SPARSE,
             std::ptr::null(),
@@ -1164,33 +1590,160 @@ fn set_sparse_file_best_effort(file: &File) {
             0,
             &mut bytes_returned,
             std::ptr::null_mut(),
-        );
-    }
+        )
+    };
+    ok != 0
 }
 
-pub fn open_part_preallocated_for_segmented(
+/// Opens (or creates) `.part` with read/write no-follow flags and pre-allocates `total_length`
+/// only when the underlying volume supports sparse files. Returns `(file, did_preallocate)`.
+pub fn open_part_preallocated_for_segmented_with_caps(
     destination: &Path,
     total_length: u64,
     reset: bool,
-) -> Result<File, DownloadFileError> {
+    supports_sparse: bool,
+) -> Result<(File, bool), DownloadFileError> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
     let part = part_path(destination);
     let file = open_part_restart_nofollow(&part, true)?;
     let metadata = guarded_file_metadata(&file)?;
-    if total_length > 0 {
+    #[allow(unused_mut)]
+    let mut sparse_ok = supports_sparse;
+    if total_length > 0 && sparse_ok {
         #[cfg(windows)]
-        set_sparse_file_best_effort(&file);
+        {
+            sparse_ok = set_sparse_file(&file);
+        }
     }
     if reset {
         PartMetaCheckpoint::clear(destination);
         file.set_len(0)?;
-        file.set_len(total_length)?;
-    } else if metadata.len() != total_length {
+        if sparse_ok {
+            file.set_len(total_length)?;
+        }
+    } else if sparse_ok && metadata.len() != total_length {
         file.set_len(total_length)?;
     }
+    Ok((file, sparse_ok))
+}
+
+/// Opens (or creates) `.part` with read/write no-follow flags, probing volume sparse capability
+/// so ExFAT/FAT32/network volumes never stall in synchronous zero-filling `set_len(total_length)`.
+pub fn open_part_preallocated_for_segmented(
+    destination: &Path,
+    total_length: u64,
+    reset: bool,
+) -> Result<File, DownloadFileError> {
+    let caps = probe_volume_capabilities(destination);
+    let (file, _preallocated) = open_part_preallocated_for_segmented_with_caps(
+        destination,
+        total_length,
+        reset,
+        caps.supports_sparse,
+    )?;
     Ok(file)
+}
+
+/// Returns the path of a sequential per-segment temp file keyed by immutable `seg_start` offset.
+/// Keying by `seg_start` guarantees stability across work-stealing splits and resume sorting.
+pub fn segment_temp_part_path(destination: &Path, seg_start: u64) -> PathBuf {
+    let part = part_path(destination);
+    let mut os = OsString::from(part.as_os_str());
+    os.push(format!(".seg-{seg_start}"));
+    PathBuf::from(os)
+}
+
+/// Removes temporary per-segment files created by the sequential non-sparse fallback.
+pub fn cleanup_segment_temp_files(destination: &Path) {
+    let part = part_path(destination);
+    let Some(parent) = part.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Some(prefix_name) = part.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{prefix_name}.seg-");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Sequentially merges completed per-segment temp files into `<destination>.part` using a
+/// bounded `8 MiB` buffer so ExFAT/FAT32 volumes receive strictly sequential writes without
+/// ever calling `set_len(total_length)` or buffering the whole file in RAM.
+pub fn merge_segment_temp_files_sequential(
+    destination: &Path,
+    segments: &[SegmentProgressEntry],
+    total_length: u64,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), DownloadFileError> {
+    const MERGE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut sorted: Vec<&SegmentProgressEntry> = segments.iter().collect();
+    sorted.sort_by_key(|seg| (seg.start, seg.end));
+    let mut cursor = 0_u64;
+    for seg in &sorted {
+        if seg.start != cursor || seg.end <= seg.start || !seg.is_complete() {
+            return Err(DownloadFileError::IntegrityMismatch);
+        }
+        cursor = seg.end;
+    }
+    if cursor != total_length {
+        return Err(DownloadFileError::IntegrityMismatch);
+    }
+
+    let part = part_path(destination);
+    let target_file = open_part_restart_nofollow(&part, true)?;
+    guarded_file_metadata(&target_file)?;
+    target_file.set_len(0)?;
+    let mut writer = BufWriter::with_capacity(MERGE_BUFFER_BYTES, target_file);
+    let mut buf = vec![0_u8; MERGE_BUFFER_BYTES];
+
+    for seg in sorted {
+        let expected_len = seg.end - seg.start;
+        let seg_path = segment_temp_part_path(destination, seg.start);
+        let mut reader = open_checked_download_read(&seg_path)?;
+        let mut remaining = expected_len;
+        while remaining > 0 {
+            if is_cancelled() {
+                drop(writer);
+                let _ = fs::remove_file(&part);
+                return Err(DownloadFileError::Cancelled);
+            }
+            let to_read = remaining.min(buf.len() as u64) as usize;
+            let n = match reader.read(&mut buf[..to_read]) {
+                Ok(0) => {
+                    drop(writer);
+                    let _ = fs::remove_file(&part);
+                    return Err(DownloadFileError::IntegrityMismatch);
+                }
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    drop(writer);
+                    let _ = fs::remove_file(&part);
+                    return Err(DownloadFileError::Filesystem(err));
+                }
+            };
+            writer.write_all(&buf[..n])?;
+            remaining -= n as u64;
+        }
+    }
+    writer.flush()?;
+    writer.get_ref().sync_data()?;
+    drop(writer);
+    cleanup_segment_temp_files(destination);
+    Ok(())
 }
 
 /// Cross-platform positional file write helper used by concurrent HTTP Range segment workers.
@@ -1358,12 +1911,26 @@ pub fn staging_target_path(staging_dir: &Path, destination: &Path) -> PathBuf {
 }
 
 /// Heuristic slow-volume check identifying network shares, UNC paths, Windows
-/// mapped remote drives (`DRIVE_REMOTE`), and external mount points.
+/// mapped remote drives (`DRIVE_REMOTE`), non-sparse filesystems (ExFAT/FAT32),
+/// and external mount points.
 pub fn is_slow_target_volume(destination: &Path) -> bool {
     let raw = destination.to_string_lossy();
-    classify_slow_target_volume(&raw, cfg!(target_os = "macos"), || {
+    if classify_slow_target_volume(&raw, cfg!(target_os = "macos"), || {
         is_windows_remote_drive(destination)
-    })
+    }) {
+        return true;
+    }
+    let target = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(destination);
+    if let Some(existing) = nearest_existing_ancestor(target) {
+        let caps = probe_volume_capabilities_existing(&existing);
+        if !caps.is_fast_sparse_local() {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn classify_slow_target_volume(
@@ -1605,5 +2172,101 @@ mod promotion_mapping_tests {
         let macos_mount = ["", "Volumes", "sample", "data"].join("/");
         assert!(classify_slow_target_volume(&macos_mount, true, || false));
         assert!(!classify_slow_target_volume(&macos_mount, false, || false));
+    }
+
+    #[test]
+    fn cross_platform_filesystem_classifiers_flag_exfat_and_fat_non_sparse() {
+        // macOS external ExFAT USB drive sets MNT_LOCAL=true, must NOT be treated as sparse local!
+        let mac_exfat = classify_macos_fstypename("exfat", true);
+        assert_eq!(mac_exfat.kind, FilesystemKind::ExFat);
+        assert!(!mac_exfat.supports_sparse);
+        assert!(!mac_exfat.is_fast_sparse_local());
+
+        let mac_fat = classify_macos_fstypename("msdos", true);
+        assert_eq!(mac_fat.kind, FilesystemKind::Fat);
+        assert!(!mac_fat.supports_sparse);
+
+        let mac_apfs = classify_macos_fstypename("apfs", true);
+        assert_eq!(mac_apfs.kind, FilesystemKind::Apfs);
+        assert!(mac_apfs.supports_sparse);
+        assert!(mac_apfs.is_fast_sparse_local());
+
+        let mac_hfs = classify_macos_fstypename("hfs", true);
+        assert_eq!(mac_hfs.kind, FilesystemKind::Hfs);
+        assert!(mac_hfs.supports_sparse);
+
+        let mac_smb = classify_macos_fstypename("smbfs", false);
+        assert_eq!(mac_smb.kind, FilesystemKind::Network);
+        assert!(!mac_smb.supports_sparse);
+
+        // Windows filesystem classifier.
+        assert!(classify_windows_fsname("NTFS", false).supports_sparse);
+        assert!(classify_windows_fsname("ReFS", false).supports_sparse);
+        assert!(!classify_windows_fsname("exFAT", false).supports_sparse);
+        assert!(!classify_windows_fsname("FAT32", false).supports_sparse);
+        assert!(!classify_windows_fsname("NTFS", true).supports_sparse);
+
+        // Linux statfs f_type magic classifier.
+        assert!(classify_linux_fs_type(0xef53).supports_sparse); // EXT4
+        assert!(classify_linux_fs_type(0x5846_5342).supports_sparse); // XFS
+        assert!(!classify_linux_fs_type(0x2011_bab0).supports_sparse); // EXFAT_SUPER_MAGIC
+        assert!(!classify_linux_fs_type(0x4d44).supports_sparse); // MSDOS_SUPER_MAGIC
+        assert!(!classify_linux_fs_type(0x6969).supports_sparse); // NFS_SUPER_MAGIC
+    }
+
+    #[test]
+    fn required_ssd_staging_bytes_enforces_1_5x_plus_4gib_floor() {
+        let two_gib = 2 * 1024 * 1024 * 1024_u64;
+        assert_eq!(
+            required_ssd_staging_bytes(two_gib),
+            3 * 1024 * 1024 * 1024 + EXFAT_STAGING_HEADROOM_FLOOR_BYTES
+        );
+        assert_eq!(
+            required_ssd_staging_bytes(0),
+            EXFAT_STAGING_HEADROOM_FLOOR_BYTES
+        );
+    }
+
+    #[test]
+    fn non_sparse_open_skips_set_len_and_sequential_merge_reconstructs_exact_bytes() {
+        let temp = TempRoot::new("non-sparse-seq");
+        let dest = temp.0.join("archive.bin");
+        let total = 300_u64;
+        let (file, did_preallocate) =
+            open_part_preallocated_for_segmented_with_caps(&dest, total, true, false).unwrap();
+        assert!(!did_preallocate);
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        drop(file);
+
+        let segs = vec![
+            SegmentProgressEntry {
+                start: 100,
+                end: 200,
+                written: 100,
+            },
+            SegmentProgressEntry {
+                start: 0,
+                end: 100,
+                written: 100,
+            },
+            SegmentProgressEntry {
+                start: 200,
+                end: 300,
+                written: 100,
+            },
+        ];
+        fs::write(segment_temp_part_path(&dest, 0), vec![0xAA; 100]).unwrap();
+        fs::write(segment_temp_part_path(&dest, 100), vec![0xBB; 100]).unwrap();
+        fs::write(segment_temp_part_path(&dest, 200), vec![0xCC; 100]).unwrap();
+
+        merge_segment_temp_files_sequential(&dest, &segs, total, &|| false).unwrap();
+        let merged = fs::read(part_path(&dest)).unwrap();
+        assert_eq!(merged.len(), 300);
+        assert!(merged[0..100].iter().all(|&b| b == 0xAA));
+        assert!(merged[100..200].iter().all(|&b| b == 0xBB));
+        assert!(merged[200..300].iter().all(|&b| b == 0xCC));
+        assert!(!segment_temp_part_path(&dest, 0).exists());
+        assert!(!segment_temp_part_path(&dest, 100).exists());
+        assert!(!segment_temp_part_path(&dest, 200).exists());
     }
 }

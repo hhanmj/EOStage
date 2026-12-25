@@ -4,10 +4,10 @@ use std::fs;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use insar_core::{
     sanitize_external_error_message, AssetRole, DownloadFailure, DownloadOutcome, ProxyPolicy,
@@ -32,13 +32,19 @@ use crate::asset_resolver::{
 use crate::checksum::{ChecksumAccumulator, Sha256Accumulator};
 use crate::disk_guard::{default_free_space_probe, FreeSpaceProbe};
 use crate::file_core::{
-    check_ssd_staging_space, finalize_part_cancellable, finalize_part_with_sha256_cancellable,
-    is_slow_target_volume, open_checked_download_read, open_part_preallocated_for_segmented,
-    part_completed_bytes, part_url_sha256, promote_staged_part_to_destination, read_exact_at,
-    save_part_meta_checkpoint, save_part_meta_checkpoint_with_verification, staging_target_path,
-    write_all_at, PartMetaCheckpoint, PartVerificationContext, SegmentProgressEntry,
+    check_ssd_staging_space, cleanup_segment_temp_files, finalize_part_cancellable,
+    finalize_part_with_sha256_cancellable, is_slow_target_volume,
+    merge_segment_temp_files_sequential, nearest_existing_ancestor, open_checked_download_read,
+    open_part_preallocated_for_segmented_with_caps, part_completed_bytes, part_url_sha256,
+    probe_volume_capabilities, promote_staged_part_to_destination, read_exact_at,
+    required_ssd_staging_bytes, save_part_meta_checkpoint_with_verification,
+    segment_temp_part_path, staging_target_path, write_all_at, DiskStagingMode, FilesystemKind,
+    PartMetaCheckpoint, PartVerificationContext, SegmentProgressEntry, VolumeCapabilities,
 };
 use crate::hdf5_range_transfer::parse_canonical_http_date;
+use crate::presigned_cache::{
+    should_strip_credentials_on_redirect, PresignedCacheKey, PresignedUrlCache,
+};
 use crate::segment_planner::{
     accept_ranges_supports_bytes, parse_content_range, parse_entity_tag,
     partition_half_open_ranges, plan_segments, validate_probe_response, validate_segment_response,
@@ -49,9 +55,10 @@ use crate::segment_planner::{
 };
 use crate::transfer_engine_prefs::{active_transfer_engine_prefs, normalize_per_file_segments};
 use crate::transfer_tuning::{
-    global_bandwidth_limiter, global_host_concurrency_tracker, AcquireOutcome, ActiveStreamGuard,
-    BandwidthLimiter, DynamicSegmentPool, HostConcurrencyTracker, RelativeSpeedConfig,
-    RelativeSpeedTracker, DEFAULT_MIN_SPLIT_CHUNK_BYTES, DEFAULT_RESUME_OVERLAP_BYTES,
+    global_bandwidth_limiter, global_host_concurrency_tracker, parse_retry_after_or_reset_headers,
+    AcquireOutcome, ActiveStreamGuard, BandwidthLimiter, DomainConnectionPermit, DomainProfile,
+    DynamicSegmentPool, HostConcurrencyTracker, RelativeSpeedConfig, RelativeSpeedTracker,
+    DEFAULT_MIN_SPLIT_CHUNK_BYTES, DEFAULT_RESUME_OVERLAP_BYTES,
 };
 use crate::{
     inspect_destination, inspect_destination_verified, inspect_resolved_destination,
@@ -916,22 +923,6 @@ fn large_archive(path: &Path, size: Option<u64>) -> bool {
             .is_some_and(|v| v.eq_ignore_ascii_case("zip") || v.eq_ignore_ascii_case("safe"))
 }
 
-fn nearest_existing_ancestor(start: &Path) -> Option<PathBuf> {
-    for candidate in start.ancestors() {
-        let candidate = if candidate.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            candidate
-        };
-        match fs::symlink_metadata(candidate) {
-            Ok(meta) => return meta.is_dir().then(|| candidate.to_path_buf()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
 fn direct_archive(path: &Path, slow: Option<bool>) -> bool {
     let Some(parent) = path.parent() else {
         return false;
@@ -961,29 +952,7 @@ fn direct_archive(path: &Path, slow: Option<bool>) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn local_volume(parent: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: path is NUL terminated and statfs initializes info on success.
-    let info = unsafe {
-        if libc::statfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
-            return false;
-        }
-        info.assume_init()
-    };
-    #[cfg(target_os = "macos")]
-    {
-        info.f_flags & libc::MNT_LOCAL as u32 != 0
-    }
-    #[cfg(target_os = "linux")]
-    {
-        matches!(
-            info.f_type as u64,
-            0xef53 | 0x9123683e | 0x58465342 | 0x2fc12fc1 | 0x794c7630
-        )
-    }
+    probe_volume_capabilities(parent).is_fast_sparse_local()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1192,6 +1161,8 @@ struct TransferEngineRuntimeConfig {
     max_stall_reconnects: u32,
     ssd_staging_override: Option<SsdStagingOverride>,
     slow_target_override: Option<bool>,
+    volume_sparse_override: Option<bool>,
+    domain_profile_override: Option<DomainProfile>,
     speed_collapse_config: crate::stream_health::SpeedCollapseConfig,
 }
 
@@ -1215,6 +1186,8 @@ impl Default for TransferEngineRuntimeConfig {
             max_stall_reconnects: DEFAULT_MAX_STALL_RECONNECTS,
             ssd_staging_override: None,
             slow_target_override: None,
+            volume_sparse_override: None,
+            domain_profile_override: None,
             speed_collapse_config: Default::default(),
         }
     }
@@ -1254,12 +1227,21 @@ pub struct HttpTransfer {
     /// Stage 2 exact-range requests (bounded to prevent unbounded growth).
     direct_range_urls:
         std::sync::Mutex<std::collections::HashMap<String, Arc<SharedDirectRangeUrl>>>,
-    /// Rolling window for transport errors so a single transient error or body
-    /// read failure never wipes healthy keep-alive connection pools.
-    transport_error_window: std::sync::Mutex<TransportErrorWindow>,
+    /// Process-shared single-flight 302/307 presigned URL cache with TTL parsing
+    /// and 401/403 re-sign barrier.
+    presigned_cache: Arc<PresignedUrlCache>,
+    /// Tracks active disk staging mode (`0` DirectSparse, `1` AutoSsdStaging, `2` SequentialExfatSafe).
+    last_disk_staging_mode: AtomicU8,
+    /// Count of segmented opens that safely skipped `set_len(total_length)` on non-sparse volumes.
+    set_len_skipped_non_sparse_count: AtomicU64,
+    /// Per-host rolling transport error windows so transient jitter on one host
+    /// never destroys healthy keep-alive pools serving sibling streams or hosts.
+    transport_error_windows:
+        std::sync::Mutex<std::collections::HashMap<String, TransportErrorWindow>>,
 }
 
 const MAX_SHARED_DIRECT_RANGE_URLS: usize = 64;
+const MAX_TRANSPORT_ERROR_HOSTS: usize = 64;
 const TRANSPORT_ERROR_REBUILD_WINDOW: Duration = Duration::from_secs(3);
 const TRANSPORT_ERROR_REBUILD_THRESHOLD: u32 = 3;
 
@@ -1676,6 +1658,136 @@ fn decode_earthdata_jwt_payload(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Sequential per-segment temp file writer used on non-sparse volumes (ExFAT / FAT32 /
+/// network shares) so multi-segment downloads never invoke `file.set_len(total_length)` and
+/// issue strictly sequential writes per segment file.
+struct SequentialSegmentWriter {
+    destination: PathBuf,
+    files: Mutex<std::collections::HashMap<u64, fs::File>>,
+}
+
+impl SequentialSegmentWriter {
+    fn new(destination: PathBuf) -> Self {
+        Self {
+            destination,
+            files: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn ensure_file_locked<'a>(
+        destination: &Path,
+        files: &'a mut std::collections::HashMap<u64, fs::File>,
+        seg_start: u64,
+    ) -> Result<&'a mut fs::File, std::io::Error> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = files.entry(seg_start) {
+            let path = segment_temp_part_path(destination, seg_start);
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(path)?;
+            slot.insert(file);
+        }
+        Ok(files.get_mut(&seg_start).expect("inserted"))
+    }
+
+    fn write_at(
+        &self,
+        _seg_id: usize,
+        seg_start: u64,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<(), std::io::Error> {
+        let local_offset = offset.checked_sub(seg_start).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "segment write underflow")
+        })?;
+        let mut guard = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = Self::ensure_file_locked(&self.destination, &mut guard, seg_start)?;
+        write_all_at(file, buf, local_offset)
+    }
+
+    fn read_exact_at(
+        &self,
+        _seg_id: usize,
+        seg_start: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), std::io::Error> {
+        let local_offset = offset.checked_sub(seg_start).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "segment read underflow")
+        })?;
+        let mut guard = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = Self::ensure_file_locked(&self.destination, &mut guard, seg_start)?;
+        read_exact_at(file, buf, local_offset)
+    }
+
+    fn sync_all(&self) -> Result<(), std::io::Error> {
+        let guard = self
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for file in guard.values() {
+            file.sync_data()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum SegmentWriteBackend {
+    SparseShared(Arc<fs::File>),
+    SequentialTemp(Arc<SequentialSegmentWriter>),
+}
+
+impl SegmentWriteBackend {
+    fn write_at(
+        &self,
+        seg_id: usize,
+        seg_start: u64,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<(), std::io::Error> {
+        match self {
+            Self::SparseShared(file) => write_all_at(file, buf, offset),
+            Self::SequentialTemp(writer) => writer.write_at(seg_id, seg_start, offset, buf),
+        }
+    }
+
+    fn read_exact_at(
+        &self,
+        seg_id: usize,
+        seg_start: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), std::io::Error> {
+        match self {
+            Self::SparseShared(file) => read_exact_at(file, buf, offset),
+            Self::SequentialTemp(writer) => writer.read_exact_at(seg_id, seg_start, offset, buf),
+        }
+    }
+
+    fn sync_all(&self) -> Result<(), std::io::Error> {
+        match self {
+            Self::SparseShared(file) => file.sync_data(),
+            Self::SequentialTemp(writer) => writer.sync_all(),
+        }
+    }
+
+    fn meta_file(&self, destination: &Path) -> Option<fs::File> {
+        match self {
+            Self::SparseShared(file) => file.try_clone().ok(),
+            Self::SequentialTemp(_) => fs::File::open(part_path(destination)).ok(),
+        }
+    }
+}
+
 impl HttpTransfer {
     pub fn new(options: TransferOptions) -> Result<Self, TransferRequestError> {
         Self::new_with_proxy_policy(options, ProxyPolicy::System)
@@ -1923,7 +2035,10 @@ impl HttpTransfer {
             slow_connection_shed_count: AtomicU64::new(0),
             resume_overlap_verified_count: AtomicU64::new(0),
             direct_range_urls: std::sync::Mutex::new(std::collections::HashMap::new()),
-            transport_error_window: std::sync::Mutex::new(TransportErrorWindow::default()),
+            presigned_cache: Arc::new(PresignedUrlCache::new()),
+            last_disk_staging_mode: AtomicU8::new(0),
+            set_len_skipped_non_sparse_count: AtomicU64::new(0),
+            transport_error_windows: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -2061,20 +2176,21 @@ impl HttpTransfer {
             return;
         }
         let should_rebuild = {
-            let mut state = self
-                .transport_error_window
+            let mut windows = self
+                .transport_error_windows
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let entry = windows.entry(String::new()).or_default();
             let now = Instant::now();
-            if now.duration_since(state.window_started) > TRANSPORT_ERROR_REBUILD_WINDOW {
-                state.window_started = now;
-                state.consecutive_errors = 1;
+            if now.duration_since(entry.window_started) > TRANSPORT_ERROR_REBUILD_WINDOW {
+                entry.window_started = now;
+                entry.consecutive_errors = 1;
             } else {
-                state.consecutive_errors = state.consecutive_errors.saturating_add(1);
+                entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
             }
-            if state.consecutive_errors >= TRANSPORT_ERROR_REBUILD_THRESHOLD {
-                state.window_started = now;
-                state.consecutive_errors = 0;
+            if entry.consecutive_errors >= TRANSPORT_ERROR_REBUILD_THRESHOLD {
+                entry.window_started = now;
+                entry.consecutive_errors = 0;
                 true
             } else {
                 false
@@ -2085,13 +2201,56 @@ impl HttpTransfer {
         }
     }
 
-    pub(crate) fn record_transport_success(&self) {
-        let mut state = self
-            .transport_error_window
+    pub(crate) fn record_host_transport_error(&self, url: &Url, is_connect_or_timeout: bool) {
+        if !is_connect_or_timeout {
+            return;
+        }
+        let host_key = crate::transfer_tuning::canonical_host_key(url).unwrap_or_default();
+        let mut windows = self
+            .transport_error_windows
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if state.consecutive_errors > 0 {
-            state.consecutive_errors = 0;
+        if windows.len() >= MAX_TRANSPORT_ERROR_HOSTS && !windows.contains_key(&host_key) {
+            if let Some(oldest) = windows
+                .iter()
+                .min_by_key(|(_, w)| w.window_started)
+                .map(|(k, _)| k.clone())
+            {
+                windows.remove(&oldest);
+            }
+        }
+        let entry = windows.entry(host_key).or_default();
+        let now = Instant::now();
+        if now.duration_since(entry.window_started) > TRANSPORT_ERROR_REBUILD_WINDOW {
+            entry.window_started = now;
+            entry.consecutive_errors = 1;
+        } else {
+            entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+        }
+        if entry.consecutive_errors >= TRANSPORT_ERROR_REBUILD_THRESHOLD {
+            entry.window_started = now;
+            entry.consecutive_errors = 0;
+        }
+    }
+
+    pub(crate) fn record_transport_success(&self) {
+        let mut windows = self
+            .transport_error_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = windows.get_mut("") {
+            entry.consecutive_errors = 0;
+        }
+    }
+
+    pub(crate) fn record_host_transport_success(&self, url: &Url) {
+        let host_key = crate::transfer_tuning::canonical_host_key(url).unwrap_or_default();
+        let mut windows = self
+            .transport_error_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = windows.get_mut(&host_key) {
+            entry.consecutive_errors = 0;
         }
     }
 
@@ -2170,6 +2329,70 @@ impl HttpTransfer {
     pub fn with_slow_target_volume_override(mut self, slow: Option<bool>) -> Self {
         self.engine_config.slow_target_override = slow;
         self
+    }
+
+    /// Overrides destination volume sparse-file capability detection for deterministic testing.
+    pub fn with_volume_sparse_override(mut self, supports_sparse: Option<bool>) -> Self {
+        self.engine_config.volume_sparse_override = supports_sparse;
+        self
+    }
+
+    /// Overrides upstream [`DomainProfile`] classification (for loopback guardrail testing).
+    pub fn with_domain_profile_override(mut self, profile: Option<DomainProfile>) -> Self {
+        self.engine_config.domain_profile_override = profile;
+        self
+    }
+
+    /// Overrides the shared [`PresignedUrlCache`] used by this transfer instance.
+    pub fn with_presigned_cache(mut self, cache: Arc<PresignedUrlCache>) -> Self {
+        self.presigned_cache = cache;
+        self
+    }
+
+    /// Returns the shared [`PresignedUrlCache`] owned by this transfer instance.
+    pub fn presigned_cache(&self) -> &Arc<PresignedUrlCache> {
+        &self.presigned_cache
+    }
+
+    /// Returns the last [`DiskStagingMode`] selected by this transfer instance.
+    pub fn last_disk_staging_mode(&self) -> DiskStagingMode {
+        match self.last_disk_staging_mode.load(Ordering::Relaxed) {
+            1 => DiskStagingMode::AutoSsdStaging,
+            2 => DiskStagingMode::SequentialExfatSafe,
+            _ => DiskStagingMode::DirectSparse,
+        }
+    }
+
+    fn set_disk_staging_mode(&self, mode: DiskStagingMode) {
+        let code = match mode {
+            DiskStagingMode::DirectSparse => 0,
+            DiskStagingMode::AutoSsdStaging => 1,
+            DiskStagingMode::SequentialExfatSafe => 2,
+        };
+        self.last_disk_staging_mode.store(code, Ordering::Relaxed);
+    }
+
+    /// Number of segmented opens that safely skipped `set_len(total_length)` on non-sparse volumes.
+    pub fn set_len_skipped_non_sparse_count(&self) -> u64 {
+        self.set_len_skipped_non_sparse_count
+            .load(Ordering::Relaxed)
+    }
+
+    fn effective_volume_capabilities(&self, path: &Path) -> VolumeCapabilities {
+        let mut caps = probe_volume_capabilities(path);
+        if let Some(supports_sparse) = self.engine_config.volume_sparse_override {
+            caps.supports_sparse = supports_sparse;
+            if !supports_sparse {
+                caps.kind = FilesystemKind::ExFat;
+            }
+        }
+        caps
+    }
+
+    fn effective_domain_profile(&self, url: &Url) -> DomainProfile {
+        self.engine_config
+            .domain_profile_override
+            .unwrap_or_else(|| DomainProfile::classify_url(url))
     }
 
     /// Overrides the free-space probe used when validating `ssd_staging_dir` headroom.
@@ -2272,10 +2495,17 @@ impl HttpTransfer {
         status: StatusCode,
         headers: &reqwest::header::HeaderMap,
     ) -> Option<Duration> {
-        let explicit = headers
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(crate::transient_retry::parse_retry_after_header);
+        let explicit = parse_retry_after_or_reset_headers(
+            &{
+                let mut only_ra = reqwest::header::HeaderMap::new();
+                if let Some(v) = headers.get(RETRY_AFTER) {
+                    only_ra.insert(RETRY_AFTER, v.clone());
+                }
+                only_ra
+            },
+            status,
+            SystemTime::now(),
+        );
         if explicit.is_some() {
             return explicit;
         }
@@ -2355,23 +2585,49 @@ impl HttpTransfer {
             }
         };
         let staging_dir = dir?;
+        let target_caps = self.effective_volume_capabilities(destination);
+        let non_sparse_target = !target_caps.supports_sparse;
         let slow_disk = self
             .engine_config
             .slow_target_override
-            .unwrap_or_else(|| is_slow_target_volume(destination));
+            .unwrap_or_else(|| non_sparse_target || is_slow_target_volume(destination));
         let stage_requested = enabled || (auto_slow && slow_disk);
         if !stage_requested {
             return None;
+        }
+        // For non-sparse targets (ExFAT / FAT32 / network volumes), only auto-stage
+        // onto a sparse-capable local SSD when safe headroom (>= 1.5x + 4 GiB) exists;
+        // otherwise return None so segmented transfers use the bounded-memory sequential
+        // ExFAT-safe fallback without risking filling the system drive.
+        if non_sparse_target && !enabled {
+            let stage_caps = probe_volume_capabilities(&staging_dir);
+            if !stage_caps.supports_sparse {
+                return None;
+            }
+            if let Some(total) = size {
+                let required = required_ssd_staging_bytes(total);
+                let has_headroom = self
+                    .staging_free_space_probe
+                    .volume_space(&staging_dir)
+                    .is_some_and(|space| space.free_bytes >= required);
+                if !has_headroom {
+                    return None;
+                }
+            }
+            self.set_disk_staging_mode(DiskStagingMode::AutoSsdStaging);
+            return Some(staging_dir);
         }
         if large_archive(destination, size) {
             // Keep the original landing path for a resumable staged transfer.
             if part_path(&staging_target_path(&staging_dir, destination)).exists()
                 || !direct_archive(destination, self.engine_config.slow_target_override)
             {
+                self.set_disk_staging_mode(DiskStagingMode::AutoSsdStaging);
                 return Some(staging_dir);
             }
             return None;
         }
+        self.set_disk_staging_mode(DiskStagingMode::AutoSsdStaging);
         Some(staging_dir)
     }
 
@@ -3409,6 +3665,34 @@ impl HttpTransfer {
         range_header: Option<&str>,
         if_range: Option<&str>,
         cancelled: &(dyn Fn() -> bool + Sync),
+        apply_access: F,
+        redirect_allowed: R,
+    ) -> Result<Option<Response>, AttemptError>
+    where
+        F: FnMut(RequestBuilder, &Url) -> Result<RequestBuilder, AttemptError>,
+        R: FnMut(&Url, &Url) -> bool,
+    {
+        self.send_with_range_header_ex(
+            client,
+            initial_url,
+            range_header,
+            if_range,
+            false,
+            cancelled,
+            apply_access,
+            redirect_allowed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_with_range_header_ex<F, R>(
+        &self,
+        client: &Client,
+        initial_url: &Url,
+        range_header: Option<&str>,
+        if_range: Option<&str>,
+        force_connection_close: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
         mut apply_access: F,
         mut redirect_allowed: R,
     ) -> Result<Option<Response>, AttemptError>
@@ -3436,7 +3720,18 @@ impl HttpTransfer {
             ) {
                 return Ok(None);
             }
+            let profile = self.effective_domain_profile(&current_url);
+            if profile != DomainProfile::Generic
+                && self
+                    .effective_host_concurrency()
+                    .sleep_profile_cooldown(profile, cancelled)
+            {
+                return Ok(None);
+            }
             let mut builder = apply_access(client.get(current_url.clone()), &current_url)?;
+            if force_connection_close {
+                builder = builder.header(reqwest::header::CONNECTION, "close");
+            }
             if let Some(range) = range_header {
                 builder = builder
                     .header(RANGE, range)
@@ -3446,12 +3741,13 @@ impl HttpTransfer {
                 }
             }
             let response = builder.send().map_err(|error| {
-                self.record_transport_error_and_maybe_rebuild(
+                self.record_host_transport_error(
+                    &current_url,
                     error.is_connect() || error.is_timeout(),
                 );
                 AttemptError::transport(error)
             })?;
-            self.record_transport_success();
+            self.record_host_transport_success(&current_url);
             crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
                 response.url(),
                 response.status().as_u16(),
@@ -4007,7 +4303,7 @@ impl HttpTransfer {
                         ));
                     }
                     if error.failure.reason_zh.contains("network_cause=") {
-                        self.rebuild_after_transport_error();
+                        self.record_host_transport_error(&effective_request.url, true);
                     }
                     last_failure = error.failure;
                     if !apply_part_action(&effective_request.destination, error.part) {
@@ -4175,7 +4471,6 @@ impl HttpTransfer {
                 matches!(preparation, FilePreparation::Resume { .. }) && !session.force_restart;
             let mut prefetched_response: Option<Response> = None;
             if !is_stall_retry
-                && session.recovered_checkpoint.is_none()
                 && self.should_attempt_segmented_with_authority(
                     &request.destination,
                     &request.url,
@@ -4522,7 +4817,7 @@ impl HttpTransfer {
                         ));
                     }
                     if zero_progress_stalls > 0 {
-                        self.rebuild_after_transport_error();
+                        self.record_host_transport_error(&request.url, true);
                     }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
@@ -4886,7 +5181,7 @@ impl HttpTransfer {
                         return interrupted(&effective_request.destination, attempt);
                     }
                     if error.failure.reason_zh.contains("network_cause=") {
-                        self.rebuild_after_transport_error();
+                        self.record_host_transport_error(&effective_request.url, true);
                     }
                     last_failure = error.failure;
                     if !apply_part_action(&effective_request.destination, error.part) {
@@ -5001,11 +5296,11 @@ impl HttpTransfer {
 
             let allow_resume_existing_meta = matches!(preparation, FilePreparation::Resume { .. });
             let mut prefetched_response: Option<Response> = None;
-            // Strict (checksum-verified) transfers stay single-stream: the
-            // sidecar keeps a full-file streamed SHA-256 and a segmented
-            // `.part` cannot be resumed/verified across restarts.
+            // Strict (checksum-verified) transfers now use segmented HTTP Range
+            // concurrency safely: sidecars persist verification context and the
+            // completed `.part` is verified via `verify_and_hash_part` before
+            // atomic promotion and `.sha256` sidecar publication.
             if !is_stall_retry
-                && !request.strict_part_context
                 && self.should_attempt_segmented(
                     &request.destination,
                     &request.url,
@@ -5191,7 +5486,7 @@ impl HttpTransfer {
                         ));
                     }
                     if zero_progress_stalls > 0 {
-                        self.rebuild_after_transport_error();
+                        self.record_host_transport_error(&request.url, true);
                     }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
@@ -5819,7 +6114,7 @@ impl HttpTransfer {
                         expected.unwrap_or(written).saturating_sub(written),
                         speed_collapse.elapsed(),
                     ) {
-                        self.rebuild_after_transport_error();
+                        self.record_host_transport_error(&request.url, true);
                         writer.flush().map_err(AttemptError::file_io)?;
                         writer
                             .get_ref()
@@ -6221,12 +6516,21 @@ impl HttpTransfer {
         resume_from: u64,
         allow_resume_existing_meta: bool,
     ) -> bool {
+        let profile = self.effective_domain_profile(url);
+        let profile_max = profile.config().max_segments;
+        let learned_cap = self.effective_host_concurrency().effective_cap(url);
+        let effective_segments = learned_cap
+            .map_or_else(
+                || self.effective_per_file_segments(),
+                |cap| self.effective_per_file_segments().min(cap),
+            )
+            .min(profile_max);
         if allow_resume_existing_meta {
             let url_digest = part_url_sha256(url.as_str());
-            return PartMetaCheckpoint::load(destination).is_some_and(|meta| {
-                meta.url_sha256 == url_digest
-                    && meta.segmented.as_ref().is_some_and(|seg| {
-                        seg.is_valid_partition()
+            if let Some(meta) = PartMetaCheckpoint::load(destination) {
+                if meta.url_sha256 == url_digest {
+                    if let Some(seg) = meta.segmented.as_ref() {
+                        return seg.is_valid_partition()
                             && match expected_size {
                                 Some(len) => seg.total_length == len,
                                 None => {
@@ -6234,9 +6538,30 @@ impl HttpTransfer {
                                         && seg.total_length
                                             >= self.engine_config.segment_threshold_bytes
                                 }
+                            };
+                    }
+                    // Upgrade legacy single-stream `.part` checkpoint seamlessly into
+                    // segmented workers covering `[offset, total)` when sparse-safe.
+                    let supports_sparse = self
+                        .effective_volume_capabilities(destination)
+                        .supports_sparse;
+                    let has_strong_etag = meta
+                        .etag
+                        .as_deref()
+                        .is_some_and(crate::resolved_part_checkpoint::strong_etag);
+                    if supports_sparse && has_strong_etag && effective_segments > 1 {
+                        if let Some(total) = expected_size.or(meta.expected_size) {
+                            if resume_from > 0
+                                && resume_from < total
+                                && total >= self.engine_config.segment_threshold_bytes
+                            {
+                                return true;
                             }
-                    })
-            });
+                        }
+                    }
+                }
+            }
+            return false;
         }
         let Some(len) = expected_size.or(if remote_size_authoritative {
             size_hint
@@ -6248,11 +6573,6 @@ impl HttpTransfer {
         if resume_from > 0 {
             return false;
         }
-        let learned_cap = self.effective_host_concurrency().effective_cap(url);
-        let effective_segments = learned_cap.map_or_else(
-            || self.effective_per_file_segments(),
-            |cap| self.effective_per_file_segments().min(cap),
-        );
         effective_segments > 1 && len >= self.engine_config.segment_threshold_bytes
     }
 
@@ -6348,34 +6668,72 @@ impl HttpTransfer {
             .as_deref()
             .and_then(|s| s.prior_response_validator())
             .cloned();
-        let (provider_hint, maximum_segment_policy) =
+        let (provider_hint, base_max_policy) =
             Self::resolve_segment_policy(auth_refresh_policy, &request.url);
+        let effective_profile = self.effective_domain_profile(&request.url);
+        let profile_max_segments = effective_profile.config().max_segments;
+        let maximum_segment_policy = {
+            let profile_cap =
+                MaximumSegmentPolicy::AtMost(SegmentLevel::from_count(profile_max_segments));
+            match (base_max_policy, profile_cap) {
+                (MaximumSegmentPolicy::AtMost(a), MaximumSegmentPolicy::AtMost(b)) => {
+                    MaximumSegmentPolicy::AtMost(if a.count() <= b.count() { a } else { b })
+                }
+                (MaximumSegmentPolicy::AtMost(a), _) => MaximumSegmentPolicy::AtMost(a),
+                (_, b) => b,
+            }
+        };
         let base_segments = self.effective_per_file_segments_for_provider(provider_hint);
         let learned_cap = self
             .effective_host_concurrency()
             .effective_cap(&request.url);
         let effective_segments = learned_cap
             .map_or(base_segments, |cap| base_segments.min(cap))
+            .min(profile_max_segments)
             .max(1);
         let requested_level =
             maximum_segment_policy.clamp_level(SegmentLevel::from_count(effective_segments));
         let url_digest = part_url_sha256(request.url.as_str());
-        let existing_meta = if allow_resume_existing_meta {
-            PartMetaCheckpoint::load(&request.destination).filter(|meta| {
-                meta.url_sha256 == url_digest
-                    && meta.segmented.as_ref().is_some_and(|seg| {
-                        seg.total_length == total_length && seg.is_valid_partition()
-                    })
+        let supports_sparse = self
+            .effective_volume_capabilities(&request.destination)
+            .supports_sparse;
+        let loaded_meta = if allow_resume_existing_meta {
+            PartMetaCheckpoint::load(&request.destination)
+                .filter(|meta| meta.url_sha256 == url_digest)
+        } else {
+            None
+        };
+        let existing_meta = loaded_meta
+            .as_ref()
+            .filter(|meta| {
+                meta.segmented
+                    .as_ref()
+                    .is_some_and(|seg| seg.total_length == total_length && seg.is_valid_partition())
+            })
+            .cloned();
+        let legacy_single_stream_meta = if existing_meta.is_none() && supports_sparse {
+            loaded_meta.filter(|meta| {
+                meta.segmented.is_none()
+                    && meta.file_len > 0
+                    && meta.file_len < total_length
+                    && meta
+                        .etag
+                        .as_deref()
+                        .is_some_and(crate::resolved_part_checkpoint::strong_etag)
             })
         } else {
             None
         };
         if existing_meta.is_none()
+            && legacy_single_stream_meta.is_none()
             && (requested_level == SegmentLevel::One
                 || total_length < self.engine_config.segment_threshold_bytes)
         {
             return Ok(SegmentedAttemptOutcome::NotApplicable);
         }
+        let part_verification_ctx =
+            PartVerificationContext::for_transfer(Some(total_length), checksum, None);
+        let presigned_key = PresignedCacheKey::new(&request.url, effective_profile.config().id);
         let refused_resume_restarts = checksum.is_some();
         let frozen_checksum = checksum.and_then(|c| {
             let algorithm = match c.algorithm() {
@@ -6393,7 +6751,9 @@ impl HttpTransfer {
         let minimum_segment_bytes = (self.engine_config.segment_threshold_bytes / 8).max(1);
 
         let mut initial_direct_range_url: Option<Url> = None;
-        let is_resume_from_existing_meta = existing_meta.is_some();
+        let mut initial_probe_permit: Option<DomainConnectionPermit> = None;
+        let is_resume_from_existing_meta =
+            existing_meta.is_some() || legacy_single_stream_meta.is_some();
         let (
             plan,
             initial_segments,
@@ -6447,6 +6807,7 @@ impl HttpTransfer {
                     Some(total_length),
                     cancelled,
                 )?;
+                let landed_sha = sha.clone();
                 self.finalize_and_promote(
                     &request.destination,
                     final_destination,
@@ -6455,10 +6816,17 @@ impl HttpTransfer {
                     sha,
                     cancelled,
                 )?;
+                if request.strict_part_context {
+                    write_sha256_sidecar(final_destination, &landed_sha);
+                }
                 self.segmented_transfers_count
                     .fetch_add(1, Ordering::Relaxed);
                 self.effective_host_concurrency()
                     .record_clean_completion(&request.url);
+                if effective_profile != DomainProfile::Generic {
+                    self.effective_host_concurrency()
+                        .aimd_record_clean_completion(effective_profile);
+                }
                 return Ok(SegmentedAttemptOutcome::Completed(success(
                     DownloadOutcome::Completed,
                     total_length,
@@ -6511,6 +6879,61 @@ impl HttpTransfer {
                     .collect()
             });
             (plan, segs, None, meta.etag, meta.last_modified)
+        } else if let Some(legacy_meta) = legacy_single_stream_meta {
+            let prefix_len = legacy_meta.file_len;
+            let etag = parse_entity_tag(legacy_meta.etag.as_deref());
+            let last_modified = legacy_meta.last_modified.as_deref().map(LastModified::new);
+            let prior_identity = match (&etag, &last_modified) {
+                (EntityTag::Strong(value), _) => StableObjectIdentity::StableStrongEtag {
+                    value: value.clone(),
+                    length: total_length,
+                },
+                (_, Some(lm)) => StableObjectIdentity::ConditionalLastModified {
+                    value: lm.clone(),
+                    length: total_length,
+                },
+                _ => return Ok(SegmentedAttemptOutcome::FallbackSingleStream),
+            };
+            let decision = plan_segments(&SegmentPlanningInput {
+                remote_length: RemoteLength::Known(total_length),
+                range_capability: RangeCapability::Proven,
+                etag,
+                last_modified,
+                frozen_checksum: frozen_checksum.clone(),
+                context: SegmentPlanContext::ProcessRestart { prior_identity },
+                requested_level,
+                minimum_segment_bytes: 1,
+                maximum_segment_policy,
+            });
+            let SegmentPlanningDecision::Segmented(plan) = decision else {
+                return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+            };
+            let remaining = total_length - prefix_len;
+            let tail_ranges = partition_half_open_ranges(
+                remaining,
+                SegmentLevel::from_count(requested_level.count().min(remaining).min(8) as u8),
+            )
+            .map_err(|_| AttemptError::fatal())?;
+            let mut segs = Vec::with_capacity(1 + tail_ranges.len());
+            segs.push(SegmentProgressEntry {
+                start: 0,
+                end: prefix_len,
+                written: prefix_len,
+            });
+            for r in tail_ranges {
+                segs.push(SegmentProgressEntry {
+                    start: prefix_len + r.start,
+                    end: prefix_len + r.end,
+                    written: 0,
+                });
+            }
+            (
+                plan,
+                segs,
+                None,
+                legacy_meta.etag,
+                legacy_meta.last_modified,
+            )
         } else {
             let probe_single_byte_for_authoritative_total =
                 remote_size_authoritative && expected_size.is_none();
@@ -6523,6 +6946,20 @@ impl HttpTransfer {
                 format!("bytes={}-{}", first_range.start, first_range.end - 1)
             };
             let if_range = prior_validator.as_ref().and_then(if_range_value);
+            let probe_permit = if effective_profile != DomainProfile::Generic {
+                let Some(permit) = self
+                    .effective_host_concurrency()
+                    .acquire_profile_permit(effective_profile, cancelled)
+                else {
+                    return Ok(SegmentedAttemptOutcome::Completed(interrupted(
+                        &request.destination,
+                        attempt,
+                    )));
+                };
+                Some(permit)
+            } else {
+                None
+            };
             let Some(probe_resp) = self.send_with_range_header(
                 &self.active_streaming_client(),
                 &request.url,
@@ -6538,6 +6975,7 @@ impl HttpTransfer {
                     attempt,
                 )));
             };
+            initial_probe_permit = probe_permit;
             let status = probe_resp.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 return Ok(SegmentedAttemptOutcome::AuthRejected(probe_resp));
@@ -6735,13 +7173,35 @@ impl HttpTransfer {
                 })
                 .collect();
             let reusable_zero_resp = if probe_single_byte_for_authoritative_total {
+                if probe_resp.url() != &request.url
+                    && redirect_allowed(&request.url, probe_resp.url())
+                {
+                    let cached = self.presigned_cache.put(
+                        presigned_key.clone(),
+                        probe_resp.url().clone(),
+                        probe_resp.headers(),
+                        etag_raw.clone(),
+                        Some(total_length),
+                        SystemTime::now(),
+                    );
+                    initial_direct_range_url = Some(cached.direct_url);
+                }
                 drop(probe_resp);
+                drop(initial_probe_permit.take());
                 None
             } else {
                 if probe_resp.url() != &request.url
                     && redirect_allowed(&request.url, probe_resp.url())
                 {
-                    initial_direct_range_url = Some(probe_resp.url().clone());
+                    let cached = self.presigned_cache.put(
+                        presigned_key.clone(),
+                        probe_resp.url().clone(),
+                        probe_resp.headers(),
+                        etag_raw.clone(),
+                        Some(total_length),
+                        SystemTime::now(),
+                    );
+                    initial_direct_range_url = Some(cached.direct_url);
                 }
                 Some(probe_resp)
             };
@@ -6749,13 +7209,44 @@ impl HttpTransfer {
         };
 
         let is_resume = is_resume_from_existing_meta;
-        let initial_bytes_completed: u64 = initial_segments
+        let (part_file, did_preallocate) = open_part_preallocated_for_segmented_with_caps(
+            &request.destination,
+            total_length,
+            !is_resume,
+            supports_sparse,
+        )
+        .map_err(AttemptError::file)?;
+        if !did_preallocate {
+            self.set_len_skipped_non_sparse_count
+                .fetch_add(1, Ordering::Relaxed);
+            self.set_disk_staging_mode(DiskStagingMode::SequentialExfatSafe);
+        } else if request.destination == final_destination {
+            self.set_disk_staging_mode(DiskStagingMode::DirectSparse);
+        }
+
+        let mut adjusted_initial_segments = initial_segments;
+        if !did_preallocate {
+            if !is_resume {
+                cleanup_segment_temp_files(&request.destination);
+            } else {
+                // Clamp each segment's recorded `written` to the actual on-disk temp file length
+                // so pause/resume/cancel on non-sparse volumes is always crash-safe.
+                for seg in &mut adjusted_initial_segments {
+                    let seg_path = segment_temp_part_path(&request.destination, seg.start);
+                    let disk_len = fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0);
+                    let max_len = seg.end.saturating_sub(seg.start);
+                    seg.written = seg.written.min(disk_len).min(max_len);
+                }
+            }
+        }
+
+        let initial_bytes_completed: u64 = adjusted_initial_segments
             .iter()
             .map(|s| s.written.min(s.end.saturating_sub(s.start)))
             .sum();
         let Some(pool) = DynamicSegmentPool::new(
             total_length,
-            initial_segments,
+            adjusted_initial_segments,
             self.engine_config.min_split_chunk_bytes,
             probe_response_for_zero.is_some(),
         ) else {
@@ -6763,9 +7254,6 @@ impl HttpTransfer {
         };
         let pool = Arc::new(pool);
 
-        let part_file =
-            open_part_preallocated_for_segmented(&request.destination, total_length, !is_resume)
-                .map_err(AttemptError::file)?;
         if let Some(s) = session.as_deref_mut() {
             s.mark_part_opened();
         }
@@ -6773,15 +7261,25 @@ impl HttpTransfer {
         let meta_save_lock = Arc::new(Mutex::new(()));
         {
             let _save_guard = meta_save_lock.lock();
-            let _ = save_part_meta_checkpoint(
+            let _ = save_part_meta_checkpoint_with_verification(
                 &request.destination,
                 &part_file,
                 &url_digest,
                 response_etag.clone(),
                 response_last_modified.clone(),
                 Some(pool.snapshot_meta()),
+                &part_verification_ctx,
             );
         }
+
+        let write_backend = if did_preallocate {
+            SegmentWriteBackend::SparseShared(Arc::new(part_file))
+        } else {
+            drop(part_file);
+            SegmentWriteBackend::SequentialTemp(Arc::new(SequentialSegmentWriter::new(
+                request.destination.clone(),
+            )))
+        };
 
         let worker_count_usize = usize::try_from(requested_level.count())
             .unwrap_or(1)
@@ -6795,7 +7293,6 @@ impl HttpTransfer {
         ));
         let total_completed = Arc::new(AtomicU64::new(initial_bytes_completed));
         let segment_stall_reconnects = Arc::new(AtomicU64::new(0));
-        let shared_file = Arc::new(part_file);
         let worker_abort = Arc::new(AtomicBool::new(false));
         let worker_error: Arc<Mutex<Option<SegmentedWorkerOutcome>>> = Arc::new(Mutex::new(None));
         let done_workers = Arc::new(AtomicU64::new(0));
@@ -6825,21 +7322,24 @@ impl HttpTransfer {
         }
 
         let shared_direct_range_url = Arc::new(std::sync::RwLock::new(initial_direct_range_url));
+        let verification_ctx_ref = &part_verification_ctx;
+        let presigned_key_ref = &presigned_key;
 
         thread::scope(|scope| {
             let mut probe_zero = probe_response_for_zero.take();
+            let mut probe_zero_permit = initial_probe_permit.take();
             for worker_id in 0..worker_count_usize {
-                let initial_resp = if worker_id == 0 {
-                    probe_zero.take()
+                let (initial_resp, initial_permit) = if worker_id == 0 {
+                    (probe_zero.take(), probe_zero_permit.take())
                 } else {
-                    None
+                    (None, None)
                 };
                 let pool = Arc::clone(&pool);
                 let meta_save_lock = Arc::clone(&meta_save_lock);
                 let speed_tracker = Arc::clone(&speed_tracker);
                 let total_completed = total_completed.clone();
                 let segment_stall_reconnects = segment_stall_reconnects.clone();
-                let shared_file = shared_file.clone();
+                let write_backend = write_backend.clone();
                 let worker_abort = worker_abort.clone();
                 let worker_error = worker_error.clone();
                 let done_workers = done_workers.clone();
@@ -6861,9 +7361,12 @@ impl HttpTransfer {
                         is_resume,
                         refused_resume_restarts,
                         initial_resp,
+                        initial_permit,
                         plan_ref,
                         dest_ref,
                         url_ref,
+                        effective_profile,
+                        presigned_key_ref,
                         &shared_direct_url,
                         etag_ref,
                         lm_ref,
@@ -6872,7 +7375,8 @@ impl HttpTransfer {
                         &observed_live_validator,
                         url_digest_ref,
                         if_range_ref,
-                        &shared_file,
+                        verification_ctx_ref,
+                        &write_backend,
                         &pool,
                         &meta_save_lock,
                         &speed_tracker,
@@ -6951,23 +7455,25 @@ impl HttpTransfer {
             .fetch_add(pool.split_count(), Ordering::Relaxed);
 
         if !cancelled() {
-            shared_file.sync_data().map_err(AttemptError::file_io)?;
+            write_backend.sync_all().map_err(AttemptError::file_io)?;
         }
         {
             let _save_guard = meta_save_lock.lock();
-            let _ = save_part_meta_checkpoint(
-                &request.destination,
-                &shared_file,
-                &url_digest,
-                response_etag.clone(),
-                response_last_modified.clone(),
-                Some(pool.snapshot_meta()),
-            );
+            if let Some(meta_file) = write_backend.meta_file(&request.destination) {
+                let _ = save_part_meta_checkpoint_with_verification(
+                    &request.destination,
+                    &meta_file,
+                    &url_digest,
+                    response_etag.clone(),
+                    response_last_modified.clone(),
+                    Some(pool.snapshot_meta()),
+                    &part_verification_ctx,
+                );
+            }
         }
-        // Release the `.part` file handle immediately after checkpointing so
-        // cancel/pause paths on Windows never leave a multi-GB handle open while
-        // reporting results or winding down errors.
-        drop(shared_file);
+        // Release all `.part` / `.part.seg*` file handles immediately after checkpointing so
+        // cancel/pause paths on Windows never leave handles open while merging or winding down.
+        drop(write_backend);
 
         if let Some((live_val, live_diag)) = observed_live_validator
             .lock()
@@ -7000,6 +7506,7 @@ impl HttpTransfer {
             )));
         }
 
+        let snapshot = pool.snapshot_meta();
         if !pool.is_all_complete() {
             return Err(AttemptError::integrity(
                 false,
@@ -7011,6 +7518,16 @@ impl HttpTransfer {
                     IntegritySizeRelation::Mismatch,
                 ),
             ));
+        }
+
+        if !did_preallocate {
+            merge_segment_temp_files_sequential(
+                &request.destination,
+                &snapshot.segments,
+                total_length,
+                cancelled,
+            )
+            .map_err(AttemptError::file)?;
         }
 
         let promotion_sha256 = verify_and_hash_part(
@@ -7026,6 +7543,7 @@ impl HttpTransfer {
             Some(total_length),
             cancelled,
         )?;
+        let landed_sha = promotion_sha256.clone();
         self.finalize_and_promote(
             &request.destination,
             final_destination,
@@ -7034,10 +7552,17 @@ impl HttpTransfer {
             promotion_sha256,
             cancelled,
         )?;
+        if request.strict_part_context {
+            write_sha256_sidecar(final_destination, &landed_sha);
+        }
         self.segmented_transfers_count
             .fetch_add(1, Ordering::Relaxed);
         self.effective_host_concurrency()
             .record_clean_completion(&request.url);
+        if effective_profile != DomainProfile::Generic {
+            self.effective_host_concurrency()
+                .aimd_record_clean_completion(effective_profile);
+        }
         Ok(SegmentedAttemptOutcome::Completed(success(
             DownloadOutcome::Completed,
             total_length,
@@ -7053,9 +7578,12 @@ impl HttpTransfer {
         is_resume: bool,
         refused_resume_restarts: bool,
         mut pending_response: Option<Response>,
+        mut pending_permit: Option<DomainConnectionPermit>,
         plan: &SegmentPlan,
         destination: &Path,
         initial_url: &Url,
+        effective_profile: DomainProfile,
+        presigned_key: &PresignedCacheKey,
         direct_range_url: &std::sync::RwLock<Option<Url>>,
         expected_etag: Option<&str>,
         expected_lm: Option<&str>,
@@ -7064,7 +7592,8 @@ impl HttpTransfer {
         observed_live_validator: &Arc<Mutex<Option<(RemoteValidator, IntegrityDiagnostic)>>>,
         url_digest: &str,
         if_range: Option<&str>,
-        shared_file: &Arc<fs::File>,
+        verification_ctx: &PartVerificationContext,
+        write_backend: &SegmentWriteBackend,
         pool: &Arc<DynamicSegmentPool>,
         meta_save_lock: &Arc<Mutex<()>>,
         speed_tracker: &Arc<RelativeSpeedTracker>,
@@ -7084,14 +7613,17 @@ impl HttpTransfer {
         let limiter = self.effective_bandwidth_limiter();
         let save_snapshot_once = || {
             let _save_guard = meta_save_lock.lock();
-            let _ = save_part_meta_checkpoint(
-                destination,
-                shared_file,
-                url_digest,
-                expected_etag.map(str::to_owned),
-                expected_lm.map(str::to_owned),
-                Some(pool.snapshot_meta()),
-            );
+            if let Some(meta_file) = write_backend.meta_file(destination) {
+                let _ = save_part_meta_checkpoint_with_verification(
+                    destination,
+                    &meta_file,
+                    url_digest,
+                    expected_etag.map(str::to_owned),
+                    expected_lm.map(str::to_owned),
+                    Some(pool.snapshot_meta()),
+                    verification_ctx,
+                );
+            }
         };
 
         'worker: loop {
@@ -7099,7 +7631,7 @@ impl HttpTransfer {
                 return Ok(());
             }
             if paused() {
-                let _ = shared_file.sync_data();
+                let _ = write_backend.sync_all();
                 save_snapshot_once();
                 while paused() {
                     if cancelled() || worker_abort.load(Ordering::Acquire) {
@@ -7113,10 +7645,12 @@ impl HttpTransfer {
                 break 'worker;
             };
             let seg_id = acquired.seg_id;
+            let seg_start = acquired.start;
             let mut partial_eof_retries: u32 = 0;
             let allow_segment_transient_retries = self.options.max_attempts > 1;
             let mut segment_transient_retries: u32 = 0;
             let mut segment_zero_progress_retries: u32 = 0;
+            let mut force_connection_close = false;
 
             let mut speed_collapse =
                 crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
@@ -7137,6 +7671,13 @@ impl HttpTransfer {
                     pending_response.take()
                 } else {
                     pending_response = None;
+                    pending_permit = None;
+                    None
+                };
+                let handed_off_permit = if open_probe_resp.is_some() {
+                    pending_permit.take()
+                } else {
+                    pending_permit = None;
                     None
                 };
                 let overlap = if open_probe_resp.is_some() {
@@ -7146,25 +7687,77 @@ impl HttpTransfer {
                 };
                 let req_start = offset - overlap;
 
+                let _domain_permit: Option<DomainConnectionPermit> = if handed_off_permit.is_some()
+                {
+                    handed_off_permit
+                } else if effective_profile != DomainProfile::Generic {
+                    let permit = self
+                        .effective_host_concurrency()
+                        .acquire_profile_permit(effective_profile, &|| {
+                            cancelled() || worker_abort.load(Ordering::Acquire)
+                        });
+                    if permit.is_none() {
+                        pool.release_segment(seg_id, worker_id, false);
+                        return Ok(());
+                    }
+                    permit
+                } else {
+                    None
+                };
+
                 let response = if let Some(resp) = open_probe_resp {
                     resp
                 } else {
                     let range_header = format!("bytes={req_start}-{}", req_end - 1);
-                    let cached_direct_url = direct_range_url
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                        .filter(fresh_range_url);
+                    let cached_entry = self
+                        .presigned_cache
+                        .get_fresh(presigned_key, SystemTime::now());
+                    let cached_direct_url = cached_entry
+                        .as_ref()
+                        .map(|entry| entry.direct_url.clone())
+                        .or_else(|| {
+                            direct_range_url
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                                .filter(fresh_range_url)
+                        });
+                    let cached_generation = cached_entry.as_ref().map(|entry| entry.generation);
+                    let use_close_header = force_connection_close;
+                    force_connection_close = false;
                     let target_url = cached_direct_url.as_ref().unwrap_or(initial_url);
-                    let first_attempt = self.send_with_range_header(
-                        &self.active_streaming_client(),
-                        target_url,
-                        Some(&range_header),
-                        if_range,
-                        cancelled,
-                        |b, u| apply_access(b, u),
-                        |a, b| redirect_allowed(a, b),
-                    );
+                    let strip_creds_for_direct = cached_direct_url.is_some()
+                        && should_strip_credentials_on_redirect(
+                            initial_url,
+                            target_url,
+                            auth_allowed_redirect,
+                        );
+                    let first_attempt = if strip_creds_for_direct {
+                        match self.uncredentialed_client() {
+                            Ok(uncred) => self.send_with_range_header_ex(
+                                &uncred,
+                                target_url,
+                                Some(&range_header),
+                                if_range,
+                                use_close_header,
+                                cancelled,
+                                |b, _| Ok(b),
+                                |a, b| redirect_allowed(a, b),
+                            ),
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        self.send_with_range_header_ex(
+                            &self.active_streaming_client(),
+                            target_url,
+                            Some(&range_header),
+                            if_range,
+                            use_close_header,
+                            cancelled,
+                            |b, u| apply_access(b, u),
+                            |a, b| redirect_allowed(a, b),
+                        )
+                    };
                     let final_attempt = match first_attempt {
                         Ok(Some(r))
                             if cached_direct_url.is_some()
@@ -7181,15 +7774,116 @@ impl HttpTransfer {
                                 }
                             }
                             drop(r);
-                            self.send_with_range_header(
-                                &self.active_streaming_client(),
-                                initial_url,
-                                Some(&range_header),
-                                if_range,
-                                cancelled,
-                                |b, u| apply_access(b, u),
-                                |a, b| redirect_allowed(a, b),
-                            )
+                            // Single-flight 401/403 re-sign barrier: only one caller re-authenticates
+                            // upstream while sibling workers wait for the fresh presigned URL.
+                            if let Some(failed_gen) = cached_generation {
+                                let mut direct_probe_resp: Option<Response> = None;
+                                let resign_res = self.presigned_cache.resign_on_auth_rejection(
+                                    presigned_key,
+                                    failed_gen,
+                                    &|| cancelled() || worker_abort.load(Ordering::Acquire),
+                                    || {
+                                        let reauth_resp = self.send_with_range_header_ex(
+                                            &self.active_streaming_client(),
+                                            initial_url,
+                                            Some(&range_header),
+                                            if_range,
+                                            true,
+                                            cancelled,
+                                            |b, u| apply_access(b, u),
+                                            |a, b| redirect_allowed(a, b),
+                                        )?;
+                                        let Some(resp) = reauth_resp else {
+                                            return Ok(None);
+                                        };
+                                        if resp.status() == StatusCode::PARTIAL_CONTENT
+                                            && resp.url() != initial_url
+                                            && redirect_allowed(initial_url, resp.url())
+                                        {
+                                            let url = resp.url().clone();
+                                            let hdrs = resp.headers().clone();
+                                            let etag = hdrs
+                                                .get(ETAG)
+                                                .and_then(|v| v.to_str().ok())
+                                                .map(str::to_owned);
+                                            direct_probe_resp = Some(resp);
+                                            return Ok(Some((
+                                                url,
+                                                hdrs,
+                                                etag,
+                                                Some(plan.total_length()),
+                                            )));
+                                        }
+                                        direct_probe_resp = Some(resp);
+                                        Ok(None)
+                                    },
+                                );
+                                match resign_res {
+                                    Ok(_) if direct_probe_resp.is_some() => {
+                                        if let Some(resp) = direct_probe_resp.as_ref() {
+                                            if resp.status() == StatusCode::PARTIAL_CONTENT
+                                                && resp.url() != initial_url
+                                                && redirect_allowed(initial_url, resp.url())
+                                            {
+                                                *direct_range_url
+                                                    .write()
+                                                    .unwrap_or_else(|e| e.into_inner()) =
+                                                    Some(resp.url().clone());
+                                            }
+                                        }
+                                        Ok(direct_probe_resp)
+                                    }
+                                    Ok(Some(refreshed)) => {
+                                        *direct_range_url
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            Some(refreshed.direct_url.clone());
+                                        if should_strip_credentials_on_redirect(
+                                            initial_url,
+                                            &refreshed.direct_url,
+                                            auth_allowed_redirect,
+                                        ) {
+                                            match self.uncredentialed_client() {
+                                                Ok(uncred) => self.send_with_range_header_ex(
+                                                    &uncred,
+                                                    &refreshed.direct_url,
+                                                    Some(&range_header),
+                                                    if_range,
+                                                    false,
+                                                    cancelled,
+                                                    |b, _| Ok(b),
+                                                    |a, b| redirect_allowed(a, b),
+                                                ),
+                                                Err(err) => Err(err),
+                                            }
+                                        } else {
+                                            self.send_with_range_header_ex(
+                                                &self.active_streaming_client(),
+                                                &refreshed.direct_url,
+                                                Some(&range_header),
+                                                if_range,
+                                                false,
+                                                cancelled,
+                                                |b, u| apply_access(b, u),
+                                                |a, b| redirect_allowed(a, b),
+                                            )
+                                        }
+                                    }
+                                    Ok(None) => Ok(None),
+                                    Err(err) => Err(err),
+                                }
+                            } else {
+                                self.send_with_range_header_ex(
+                                    &self.active_streaming_client(),
+                                    initial_url,
+                                    Some(&range_header),
+                                    if_range,
+                                    true,
+                                    cancelled,
+                                    |b, u| apply_access(b, u),
+                                    |a, b| redirect_allowed(a, b),
+                                )
+                            }
                         }
                         other => other,
                     };
@@ -7201,7 +7895,7 @@ impl HttpTransfer {
                         }
                         Err(attempt_err) => {
                             save_snapshot_once();
-                            let _ = shared_file.sync_data();
+                            let _ = write_backend.sync_all();
                             if allow_segment_transient_retries
                                 && attempt_err.retryable
                                 && attempt_err.part == PartAction::Keep
@@ -7211,7 +7905,8 @@ impl HttpTransfer {
                                 segment_transient_retries += 1;
                                 segment_zero_progress_retries += 1;
                                 if attempt_err.failure.reason_zh.contains("network_cause=") {
-                                    self.rebuild_after_transport_error();
+                                    force_connection_close = true;
+                                    self.record_host_transport_error(target_url, true);
                                 }
                                 let base_delay = self
                                     .options
@@ -7239,8 +7934,21 @@ impl HttpTransfer {
                         && redirect_allowed(initial_url, resp.url())
                         && fresh_range_url(resp.url())
                     {
+                        let etag_owned = resp
+                            .headers()
+                            .get(ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let cached = self.presigned_cache.put(
+                            presigned_key.clone(),
+                            resp.url().clone(),
+                            resp.headers(),
+                            etag_owned,
+                            Some(plan.total_length()),
+                            SystemTime::now(),
+                        );
                         *direct_range_url.write().unwrap_or_else(|e| e.into_inner()) =
-                            Some(resp.url().clone());
+                            Some(cached.direct_url);
                     }
                     let status = resp.status();
                     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -7259,6 +7967,15 @@ impl HttpTransfer {
                                 worker_count as u8,
                                 retry_after,
                             );
+                            if effective_profile != DomainProfile::Generic {
+                                let header_wait = parse_retry_after_or_reset_headers(
+                                    resp.headers(),
+                                    status,
+                                    SystemTime::now(),
+                                );
+                                self.effective_host_concurrency()
+                                    .aimd_record_rate_limit(effective_profile, header_wait);
+                            }
                         }
                         pool.release_segment(seg_id, worker_id, false);
                         return Err(SegmentedWorkerOutcome::Attempt(
@@ -7443,10 +8160,12 @@ impl HttpTransfer {
                         ))
                     })?;
                     let mut expected_buf = vec![0_u8; overlap_len];
-                    read_exact_at(shared_file, &mut expected_buf, req_start).map_err(|err| {
-                        pool.release_segment(seg_id, worker_id, false);
-                        SegmentedWorkerOutcome::Attempt(AttemptError::file_io(err))
-                    })?;
+                    write_backend
+                        .read_exact_at(seg_id, seg_start, req_start, &mut expected_buf)
+                        .map_err(|err| {
+                            pool.release_segment(seg_id, worker_id, false);
+                            SegmentedWorkerOutcome::Attempt(AttemptError::file_io(err))
+                        })?;
                     expected_buf
                 } else {
                     Vec::new()
@@ -7471,7 +8190,7 @@ impl HttpTransfer {
                 if !expected_overlap.is_empty() {
                     let mut on_pause = || -> Result<(), AttemptError> {
                         save_snapshot_once();
-                        let _ = shared_file.sync_data();
+                        let _ = write_backend.sync_all();
                         Ok(())
                     };
                     match self.verify_stream_overlap(
@@ -7499,7 +8218,7 @@ impl HttpTransfer {
                             drop(stream_guard);
                             drop(reader);
                             save_snapshot_once();
-                            let _ = shared_file.sync_data();
+                            let _ = write_backend.sync_all();
                             zero_progress_stalls += 1;
                             if stall_reconnects > self.engine_config.max_stall_reconnects
                                 || zero_progress_stalls > 2
@@ -7512,7 +8231,8 @@ impl HttpTransfer {
                                     ),
                                 ));
                             }
-                            self.rebuild_after_transport_error();
+                            force_connection_close = true;
+                            self.record_host_transport_error(initial_url, true);
                             self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                             segment_stall_reconnects.fetch_add(1, Ordering::Relaxed);
                             let reconnects = segment_stall_reconnects.load(Ordering::Relaxed);
@@ -7547,7 +8267,7 @@ impl HttpTransfer {
                         drop(stream_guard.take());
                         speed_tracker.clear_worker(worker_id);
                         save_snapshot_once();
-                        let _ = shared_file.sync_data();
+                        let _ = write_backend.sync_all();
                         while paused() {
                             if cancelled() || worker_abort.load(Ordering::Acquire) {
                                 pool.release_segment(seg_id, worker_id, false);
@@ -7620,9 +8340,12 @@ impl HttpTransfer {
                     if claim.allowed > 0 {
                         let allowed_usize = claim.allowed as usize;
                         let write_start = Instant::now();
-                        if let Err(err) =
-                            write_all_at(shared_file, &buf[..allowed_usize], claim.write_offset)
-                        {
+                        if let Err(err) = write_backend.write_at(
+                            seg_id,
+                            seg_start,
+                            claim.write_offset,
+                            &buf[..allowed_usize],
+                        ) {
                             pool.rollback_claimed(seg_id, claim.allowed);
                             drop(stream_guard);
                             speed_tracker.clear_worker(worker_id);
@@ -7655,7 +8378,8 @@ impl HttpTransfer {
                         pool.live_remaining(seg_id),
                         speed_collapse.elapsed(),
                     ) {
-                        self.rebuild_after_transport_error();
+                        force_connection_close = true;
+                        self.record_host_transport_error(initial_url, true);
                         stalled_this_stream = true;
                         break;
                     }
@@ -7716,7 +8440,7 @@ impl HttpTransfer {
                 if let Some(attempt_err) = stream_read_error {
                     speed_tracker.clear_worker(worker_id);
                     save_snapshot_once();
-                    let _ = shared_file.sync_data();
+                    let _ = write_backend.sync_all();
                     if bytes_written_this_stream > 0 {
                         segment_zero_progress_retries = 0;
                     } else {
@@ -7730,7 +8454,8 @@ impl HttpTransfer {
                     if can_retry {
                         segment_transient_retries += 1;
                         if attempt_err.failure.reason_zh.contains("network_cause=") {
-                            self.rebuild_after_transport_error();
+                            force_connection_close = true;
+                            self.record_host_transport_error(initial_url, true);
                         }
                         let base_delay = self
                             .options
@@ -7756,7 +8481,7 @@ impl HttpTransfer {
                     self.effective_host_concurrency().stall(initial_url);
                     speed_tracker.clear_worker(worker_id);
                     save_snapshot_once();
-                    let _ = shared_file.sync_data();
+                    let _ = write_backend.sync_all();
                     if bytes_written_this_stream > 0 {
                         zero_progress_stalls = 0;
                         stall_reconnects += 1;
@@ -7771,7 +8496,8 @@ impl HttpTransfer {
                             AttemptError::stall_exhausted(stall_reconnects, zero_progress_stalls),
                         ));
                     }
-                    self.rebuild_after_transport_error();
+                    force_connection_close = true;
+                    self.record_host_transport_error(initial_url, true);
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     segment_stall_reconnects.fetch_add(1, Ordering::Relaxed);
                     let reconnects = segment_stall_reconnects.load(Ordering::Relaxed);
