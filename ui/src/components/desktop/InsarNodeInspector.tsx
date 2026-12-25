@@ -3180,7 +3180,7 @@ export function InsarNodeInspector({
                         >
                           <span>{t("panels.insarWorkbench.esdRowLabel")}</span>
                           <span className="font-mono text-sp-text text-right">
-                            {!esdMetaPresent && !esdElig && esdApplied === 0
+                            {!esdMetaPresent && esdApplied === 0
                               ? t("panels.insarWorkbench.esdLegacyUnknown")
                               : !esdElig
                                 ? t("panels.insarWorkbench.esdNotTriggered")

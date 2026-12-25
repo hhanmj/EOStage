@@ -468,6 +468,7 @@ export function InsarInversionTab({
 
   const [queryingPixel, setQueryingPixel] = useState<boolean>(false);
   const [applyingCorrections, setApplyingCorrections] = useState<boolean>(false);
+  const applyingCorrectionsOpRef = useRef<number>(0);
   const [checkingWeather, setCheckingWeather] = useState<boolean>(false);
   const [exportingFormat, setExportingFormat] = useState<string | null>(null);
   const [lastExportInfo, setLastExportInfo] = useState<{
@@ -1499,6 +1500,8 @@ export function InsarInversionTab({
       hydrateWorkspace: async (wsDir: string | null) => {
         const gen = ++hydrateGenRef.current;
         const dGen = ++velocityDisplayGenRef.current;
+        applyingCorrectionsOpRef.current += 1;
+        setApplyingCorrections(false);
         const trimmed = wsDir?.trim() ?? "";
         activeWorkspaceRef.current = trimmed;
         requestedVelocityDisplayRef.current = {
@@ -1812,7 +1815,7 @@ export function InsarInversionTab({
     const capturedWorkspace = activePipelineWs.trim();
     if (!capturedWorkspace) return;
     const hGen = hydrateGenRef.current;
-    const dGen = ++velocityDisplayGenRef.current;
+    const opId = ++applyingCorrectionsOpRef.current;
     setApplyingCorrections(true);
     setPipelineError(null);
     setPipelineErrorCode(null);
@@ -1841,7 +1844,11 @@ export function InsarInversionTab({
         prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
       );
 
+      // Codex R3-1: claim a fresh display generation AFTER applyCorrections resolves
+      // and query with the latest requested display options so concurrent colormap/filter
+      // clicks never leave pre-correction velocities rendered.
       const reqOpts = requestedVelocityDisplayRef.current;
+      const postDisplayGen = ++velocityDisplayGenRef.current;
       const ov = (await insarMintpyQueryResult({
         workspace_dir: capturedWorkspace,
         conda_env_path: effectiveCondaPrefix,
@@ -1853,7 +1860,7 @@ export function InsarInversionTab({
         !mountedRef.current ||
         activeWorkspaceRef.current !== capturedWorkspace ||
         hydrateGenRef.current !== hGen ||
-        velocityDisplayGenRef.current !== dGen
+        velocityDisplayGenRef.current !== postDisplayGen
       ) {
         return;
       }
@@ -1875,7 +1882,9 @@ export function InsarInversionTab({
         setPipelineError(extractHyp3ErrorMessage(err));
       }
     } finally {
-      if (mountedRef.current && activeWorkspaceRef.current === capturedWorkspace) {
+      // Codex R3-2: clear only if this operation still owns applyingCorrections,
+      // while hydrateWorkspace resets applyingCorrections immediately on A->B switch.
+      if (mountedRef.current && applyingCorrectionsOpRef.current === opId) {
         setApplyingCorrections(false);
       }
     }

@@ -4833,7 +4833,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const refToken = insarMapGenTrackerRef.current.beginRefApply();
-      const displayGenAtStart = ++insarMapDisplayGenRef.current;
       const snapshotLayer = insarMapOverlay;
       const refStr = `${lat.toFixed(6)},${lon.toFixed(6)}`;
       setInsarMapApplyingRef(true);
@@ -4849,18 +4848,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             snapshotLayer.provenance.topographicResidual !== "false",
         });
         if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
-        // Codex R2-m2: honor the latest requested display options (or skip overwrite if a newer display click raced in).
+        // Codex R3-1: always rebuild post-correction raster using the latest requested display
+        // options and a fresh display generation so concurrent colormap/filter clicks never
+        // leave pre-correction velocities rendered.
         const latestOpts = requestedMapDisplayRef.current ?? {
           colormap: normalizeVelocityColormap(snapshotLayer.colormap),
           minSpatialCoh: snapshotLayer.minSpatialCoh ?? 0.4,
           maxVelocityStdMmYr: snapshotLayer.maxVelocityStdMmYr ?? 15.0,
           vabsOverrideMmYr: snapshotLayer.vabsOverrideMmYr ?? null,
         };
-        if (insarMapDisplayGenRef.current !== displayGenAtStart) {
-          setInsarMapCompareRefLalo(null);
-          await queryInsarMapPixel(snapshotLayer, lat, lon, insarMapFitModel, null);
-          return;
-        }
+        const postGen = ++insarMapDisplayGenRef.current;
         const ov = (await insarMintpyQueryResult({
           workspace_dir: snapshotLayer.workspaceDir,
           conda_env_path: snapshotLayer.condaEnvPath,
@@ -4871,7 +4868,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         })) as MintpyOverviewData;
         if (
           !insarMapGenTrackerRef.current.isRefApplyCurrent(refToken) ||
-          insarMapDisplayGenRef.current !== displayGenAtStart
+          insarMapDisplayGenRef.current !== postGen
         ) {
           return;
         }

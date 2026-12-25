@@ -5665,6 +5665,43 @@ test("Carbon R1 + Codex R1: local burst rdbu_r sign parity, compare legacy defau
     (esdView.getByTestId("insar-qc-sbas-esd-status").textContent ?? "").includes("Legacy cache"),
   );
 
+  // Codex R3-3 / Carbon Minor-R3-1: eligible legacy SBAS resume with all-None esd_qc
+  // (esd_eligible=true, esd_metadata_present=false, esd_applied_pairs=0) MUST render Legacy cache.
+  esdView.rerender(
+    React.createElement(InsarNodeInspector, {
+      projectId: "p_esd_legacy_elig",
+      recipe: sop02,
+      node: stackNode,
+      activeL2Engine: "rust_local",
+      qcReport: {
+        node_id: "l2_local_ifg_stack",
+        layer: "L2",
+        status: "pass",
+        stale_due_to_override: false,
+        metrics: {
+          subswaths: ["IW2", "IW3"],
+          pair_count: 5,
+          esd_eligible: true,
+          esd_enabled: true,
+          esd_metadata_present: false,
+          esd_applied_pairs: 0,
+        },
+        warnings: [],
+        evidence_paths: [],
+      },
+      isStale: false,
+      paramOverrides: {},
+      effectiveParams: {},
+      onUpdateParam: () => undefined,
+      onResetSopDefaults: () => undefined,
+      onSwitchToHyp3Cloud: () => undefined,
+      onOpenClassicStep: () => undefined,
+    }),
+  );
+  assert.ok(
+    (esdView.getByTestId("insar-qc-sbas-esd-status").textContent ?? "").includes("Legacy cache"),
+  );
+
   // Codex R2-m1: legacy typed D-InSAR subswath_merge_qc with esd_metadata_present=false
   // and esd_eligible=false MUST show "Legacy cache" (NOT "Not triggered").
   const sop01 = BUILTIN_RECIPES.find((r) => r.recipe_id === "sop_01_local_dinsar")!;
@@ -5822,6 +5859,165 @@ test("Codex R2-1 + R2-m2: rapid Jet+Strict merges pending opts, hydrate before d
       stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 15, display_vabs_mm_yr: 15 },
     });
     await hydrateB;
+  } finally {
+    setInsarMintpyTestAdapterForTests(null);
+  }
+});
+
+test("Codex R3-1 + R3-2: post-correction rebuild honors concurrent jet_r click and A->B clears applyingCorrections", async () => {
+  setCurrentLocale("en");
+  const { setInsarMintpyTestAdapterForTests } = await import("@/shell/api/insarMintpy");
+  const { InsarInversionTab } = await import("./InsarInversionTab");
+  type Ctrl = import("./InsarInversionTab").InsarInversionWorkbenchController;
+  const ctrlRef: { current: Ctrl | null } = { current: null };
+
+  const queryCalls: Array<{
+    req: Record<string, unknown>;
+    resolve: (v: Record<string, unknown>) => void;
+  }> = [];
+  const corrCalls: Array<{
+    req: Record<string, unknown>;
+    resolve: (v: Record<string, unknown>) => void;
+  }> = [];
+  const statusCalls: Array<{
+    ws: string;
+    resolve: (v: import("@/shell/api/insarMintpy").InsarPipelineRunStatus) => void;
+  }> = [];
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: (ws) =>
+      new Promise((resolve) => {
+        statusCalls.push({ ws, resolve });
+      }),
+    queryResult: (req) =>
+      new Promise((resolve) => {
+        queryCalls.push({ req: req as unknown as Record<string, unknown>, resolve });
+      }),
+    applyCorrections: (req) =>
+      new Promise((resolve) => {
+        corrCalls.push({ req: req as unknown as Record<string, unknown>, resolve });
+      }),
+  });
+
+  const makeStatus = (runId: string, ws: string) => ({
+    run_id: runId,
+    workspace_dir: ws,
+    mintpy_dir: `${ws}/mintpy`,
+    state: "completed" as const,
+    current_step: null,
+    stages: [],
+    cfg_path: `${ws}/mintpy/smallbaselineApp.cfg`,
+    timeseries_base_path: null,
+    timeseries_base_sha256: null,
+    peak_memory_bytes: null,
+    updated_at: "2026-12-25T00:00:00Z",
+    error: null,
+    logs_tail: [],
+  });
+
+  try {
+    const view = render(
+      React.createElement(InsarInversionTab, {
+        active: true,
+        activeSubStep: "05",
+        jobs: [],
+        selectedBatchName: null,
+        onSelectBatchName: () => undefined,
+        onOpenAccountSettings: () => undefined,
+        workbenchControllerRef: ctrlRef,
+      }),
+    );
+
+    // Hydrate workspace A with initial turbo_r overview (p95=10, PNG AAAA).
+    const hydrateA = ctrlRef.current!.hydrateWorkspace("/tmp/ws_r3_a");
+    statusCalls[0].resolve(makeStatus("r3_a", "/tmp/ws_r3_a"));
+    await waitFor(() => assert.equal(queryCalls.length, 1));
+    queryCalls[0].resolve({
+      ok: true,
+      colormap: "turbo_r",
+      preview_png_data_url: "data:image/png;base64,AAAA",
+      dates: ["20260101", "20260113"],
+      stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 10, display_vabs_mm_yr: 10 },
+    });
+    await hydrateA;
+    await waitFor(() => assert.ok(view.getByTestId("insar-apply-corrections-btn")));
+
+    // R3-1: start applyCorrections, switch colormap to jet_r while correction is in flight,
+    // let that pre-correction display query finish, then resolve correction.
+    fireEvent.click(view.getByTestId("insar-apply-corrections-btn"));
+    await waitFor(() => {
+      assert.equal(corrCalls.length, 1);
+      assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, true);
+    });
+
+    const pJet = ctrlRef.current!.updateVelocityDisplay({ colormap: "jet_r" }, "/tmp/ws_r3_a");
+    assert.equal(queryCalls.length, 2);
+    assert.equal(queryCalls[1].req.colormap, "jet_r");
+    queryCalls[1].resolve({
+      ok: true,
+      colormap: "jet_r",
+      preview_png_data_url: "data:image/png;base64,BBBB",
+      dates: ["20260101", "20260113"],
+      stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 10, display_vabs_mm_yr: 10 },
+    });
+    await pJet;
+
+    // Now resolve applyCorrections -> must trigger a FRESH post-correction query with jet_r!
+    corrCalls[0].resolve({ ok: true });
+    await waitFor(() => assert.equal(queryCalls.length, 3));
+    assert.equal(queryCalls[2].req.colormap, "jet_r");
+    queryCalls[2].resolve({
+      ok: true,
+      colormap: "jet_r",
+      preview_png_data_url: "data:image/png;base64,CCCC",
+      dates: ["20260101", "20260113"],
+      stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 42, display_vabs_mm_yr: 42 },
+    });
+    await waitFor(() => {
+      const img = view.getByTestId("insar-velocity-preview-img") as HTMLImageElement;
+      const bar = view.getByTestId("insar-result-panel-colorbar");
+      assert.equal(img.getAttribute("src"), "data:image/png;base64,CCCC");
+      assert.equal(bar.getAttribute("data-colormap"), "jet_r");
+      assert.equal(bar.getAttribute("data-vabs"), "42");
+      assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, false);
+    });
+
+    // R3-2: start another correction on A, switch A -> B mid-flight -> B's button must be
+    // immediately cleared (enabled) and remain enabled when A's promise settles.
+    fireEvent.click(view.getByTestId("insar-apply-corrections-btn"));
+    await waitFor(() => {
+      assert.equal(corrCalls.length, 2);
+      assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, true);
+    });
+
+    const hydrateB = ctrlRef.current!.hydrateWorkspace("/tmp/ws_r3_b");
+    statusCalls[1].resolve(makeStatus("r3_b", "/tmp/ws_r3_b"));
+    await waitFor(() => assert.equal(queryCalls.length, 4));
+    queryCalls[3].resolve({
+      ok: true,
+      colormap: "turbo_r",
+      preview_png_data_url: "data:image/png;base64,DDDD",
+      dates: ["20260201", "20260213"],
+      stats: { applied_min_spatial_coh: 0.4, p95_abs_mm_yr: 18, display_vabs_mm_yr: 18 },
+    });
+    await hydrateB;
+    await waitFor(() => {
+      assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, false);
+      assert.equal(
+        view.getByTestId("insar-result-panel-colorbar").getAttribute("data-vabs"),
+        "18",
+      );
+    });
+
+    // Settling A's old correction must NOT re-disable or corrupt B.
+    corrCalls[1].resolve({ ok: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(queryCalls.length, 4);
+    assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, false);
+    assert.equal(
+      view.getByTestId("insar-result-panel-colorbar").getAttribute("data-vabs"),
+      "18",
+    );
   } finally {
     setInsarMintpyTestAdapterForTests(null);
   }
