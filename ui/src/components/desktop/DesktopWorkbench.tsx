@@ -98,6 +98,12 @@ import {
 import { DesktopAgentDrawer, type AgentSpatialArtifact } from "./DesktopAgentDrawer";
 import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWorkbench";
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
+import {
+  workspaceV2Create,
+  workspaceV2List,
+  workspaceV2PickDirectory,
+  workspaceV2SelectActive,
+} from "@/lib/workspaceComputeBridge";
 import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import {
@@ -14158,6 +14164,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
   const [paletteSessions, setPaletteSessions] = useState<AgentSessionSummary[]>([]);
   const [paletteWorkspaces, setPaletteWorkspaces] = useState<AgentWorkspace[]>([]);
+  const [activeWorkspaceV2Id, setActiveWorkspaceV2Id] = useState<string | null>(null);
   const agentSessionManualOutputDirsRef = useRef<Map<string, string>>(new Map());
   const activeConfirmIds = downloadConfirmationDraft?.selectedProductIds ?? landsatDownloadRequest?.itemIds ?? null;
   const activeConfirmPrefill = downloadConfirmationDraft?.destinationPrefill ?? landsatDownloadRequest?.outputRoot ?? "";
@@ -14437,14 +14444,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const refreshPaletteSessions = useCallback(async () => {
     if (isFixtureBackend()) return;
     const agent = getDesktopShellBridge()?.agent;
-    if (!agent?.sessionsList) return;
     try {
-      const [list, wsList] = await Promise.all([
-        agent.sessionsList(),
-        agent.workspacesList ? agent.workspacesList().catch(() => []) : Promise.resolve([]),
+      const [list, wsV2List] = await Promise.all([
+        agent?.sessionsList ? agent.sessionsList().catch(() => []) : Promise.resolve([]),
+        workspaceV2List(false).catch(() => []),
       ]);
       setPaletteSessions(list);
-      setPaletteWorkspaces(wsList);
+      setPaletteWorkspaces(
+        wsV2List.map((item) => ({
+          workspace_id: item.workspace.workspace_id,
+          name: item.workspace.name,
+          folder: item.workspace.root_dir ?? item.workspace.scratch_root ?? null,
+          created_at: item.workspace.created_at,
+        })),
+      );
+      const activeV2 = wsV2List.find((item) => item.active)?.workspace.workspace_id ?? null;
+      setActiveWorkspaceV2Id(activeV2);
     } catch {
       // ignore transient reload failures
     }
@@ -14474,10 +14489,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   useEffect(() => {
     void refreshPaletteSessions();
-    const unsubscribe = subscribeSessionsChanged(() => {
+    const handleSync = () => {
       void refreshPaletteSessions();
-    });
-    return unsubscribe;
+    };
+    const unsubscribeSessions = subscribeSessionsChanged(handleSync);
+    const unsubscribeHostWorkspace = subscribeDesktopHostEvent("agent:workspace-sync", handleSync);
+    if (typeof window !== "undefined") {
+      window.addEventListener("agent:workspace-sync", handleSync);
+    }
+    return () => {
+      unsubscribeSessions();
+      unsubscribeHostWorkspace();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("agent:workspace-sync", handleSync);
+      }
+    };
   }, [refreshPaletteSessions, agentOpenSessionId, agentActivity.liveRunIds.length]);
 
   const activeSessionKey = agentOpenSessionId ?? agentSessionMemory.recall() ?? null;
@@ -14553,6 +14579,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [route]);
 
   const activeWorkspace = useMemo(() => {
+    if (activeWorkspaceV2Id) {
+      const v2Active = paletteWorkspaces.find((w) => w.workspace_id === activeWorkspaceV2Id);
+      if (v2Active) return v2Active;
+    }
     const sessId = agentOpenSessionId ?? activeAgentSessionId;
     if (sessId) {
       const sess = paletteSessions.find((s) => s.session_id === sessId);
@@ -14561,16 +14591,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     }
     return null;
-  }, [activeAgentSessionId, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
+  }, [activeAgentSessionId, activeWorkspaceV2Id, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
 
   const handleSelectWorkspace = useCallback(
     async (workspaceId: string) => {
       const agent = getDesktopShellBridge()?.agent;
-      if (agent?.workspaceV2SelectActive) {
-        await agent.workspaceV2SelectActive(workspaceId).catch(() => {});
+      try {
+        await workspaceV2SelectActive(workspaceId);
+        setActiveWorkspaceV2Id(workspaceId);
         if (typeof window !== "undefined") {
           window.dispatchEvent(new Event("agent:workspace-sync"));
         }
+      } catch {
+        setTaskOutcomeNotice({
+          tone: "danger",
+          text: translate("shell.sessions.workspaceCreateFailed"),
+        });
+        return;
       }
       const wsSessions = paletteSessions.filter((s) => s.workspace_id === workspaceId);
       if (wsSessions.length > 0) {
@@ -14602,11 +14639,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleCreateWorkspace = useCallback(async () => {
     const agent = getDesktopShellBridge()?.agent;
-    if (!agent?.workspacesCreate) {
-      navigate("agent");
-      return;
-    }
     try {
+      const defaultRoot =
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath) ||
+        null;
+      const pickedDir = await workspaceV2PickDirectory(
+        translate("agent.workspaceV2.rootDirLabel"),
+        defaultRoot,
+      );
+      if (!pickedDir) return;
       const baseName = translate("shell.sessions.defaultWorkspace");
       const existingNames = new Set(paletteWorkspaces.map((w) => w.name.trim()));
       let uniqueName = baseName;
@@ -14615,13 +14657,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         uniqueName = `${baseName} ${suffix}`;
         suffix += 1;
       }
-      const created = await agent.workspacesCreate(uniqueName);
+      const createdDetail = await workspaceV2Create({
+        name: uniqueName,
+        root_dir: pickedDir,
+      });
+      const activeDetail = await workspaceV2SelectActive(createdDetail.workspace.workspace_id);
+      const mapped: AgentWorkspace = {
+        workspace_id: activeDetail.workspace.workspace_id,
+        name: activeDetail.workspace.name,
+        folder: activeDetail.workspace.root_dir ?? activeDetail.workspace.scratch_root ?? null,
+        created_at: activeDetail.workspace.created_at,
+      };
+      setActiveWorkspaceV2Id(mapped.workspace_id);
       setPaletteWorkspaces((prev) => [
-        created,
-        ...prev.filter((w) => w.workspace_id !== created.workspace_id),
+        mapped,
+        ...prev.filter((w) => w.workspace_id !== mapped.workspace_id),
       ]);
-      if (agent.sessionsCreate) {
-        const sess = await agent.sessionsCreate(null, created.workspace_id);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("agent:workspace-sync"));
+      }
+      if (agent?.sessionsCreate) {
+        const sess = await agent.sessionsCreate(null, mapped.workspace_id);
         notifySessionsChanged();
         await refreshPaletteSessions();
         handleOpenSessionFromNav(sess.session_id);
@@ -14636,7 +14692,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         text: translate("shell.sessions.workspaceCreateFailed"),
       });
     }
-  }, [handleOpenSessionFromNav, navigate, paletteWorkspaces, refreshPaletteSessions, translate]);
+  }, [
+    handleOpenSessionFromNav,
+    navigate,
+    paletteWorkspaces,
+    refreshPaletteSessions,
+    sarDownloadPolicy?.default_output_root,
+    storageRootPath,
+    translate,
+  ]);
 
   return (
     <div

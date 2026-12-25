@@ -207,8 +207,8 @@ test("GeoComputeCard renders health metrics, 0.0 != NoData badge, warnings, and 
   );
 
   await waitFor(() => {
-    assert.equal(badRender.queryByTestId("geo-compute-quicklook-img"), null);
-    assert.match(badRender.getByTestId("geo-compute-card").textContent ?? "", /Invalid quicklook|无效的离线 PNG|無効なオフライン PNG/);
+    assert.ok(badRender.queryByTestId("geo-compute-quicklook-img") === null);
+    assert.match(badRender.getByTestId("geo-compute-card").textContent ?? "", /Invalid offline PNG|无效的离线 PNG|無効なオフライン PNG/);
   });
 });
 

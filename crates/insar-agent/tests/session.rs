@@ -19701,6 +19701,112 @@ fn geo_compute_propose_plan_approve_and_record_extension_execution() {
 }
 
 #[test]
+fn geo_compute_plan_approve_emits_tool_round_with_geo_compute_output() {
+    let f = fixture("geo-compute-tool-round", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "geo_compute".into(),
+        description: "controlled local python compute".into(),
+        parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "run_id": "gc-run-plan-42",
+        "workspace_id": "ws-default",
+        "target_id": "local",
+        "status": "succeeded",
+        "exit_code": 0,
+        "duration_ms": 128,
+        "script": {
+            "rel_path": "scripts/ndvi.py",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "env_fingerprint": {
+            "kind": "conda",
+            "name": "eostage-geo",
+            "python_version": "3.11.9"
+        },
+        "logs": {
+            "stdout": "ndvi done\n",
+            "stderr": "",
+            "truncated": false,
+            "complete": true
+        },
+        "artifacts": [{
+            "rel_path": "outputs/ndvi.tif",
+            "kind": "geotiff",
+            "size_bytes": 4096,
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }],
+        "lineage_entry_id": "lin-plan-42"
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "gc-plan-card",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "geo_compute",
+                    "label_zh": "执行NDVI计算脚本",
+                    "input": {
+                        "workspace_id": "ws-default",
+                        "script_rel_path": "scripts/ndvi.py",
+                        "script_content": "print('ndvi done')\n"
+                    }
+                }]
+            }),
+        ),
+        text_turn(json!({"text": "已完成计算并生成成果。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "请执行 NDVI 计算", SendContext::default())
+        .unwrap();
+    let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+    f.host
+        .plan_approve(&plan_id, card["snapshot"].clone(), None)
+        .unwrap();
+    let _ = events_of(&f, "conclusion", 1);
+
+    let batch = f.host.stream_poll(&f.session, 0).unwrap();
+    let geo_round = batch
+        .events
+        .iter()
+        .find(|ev| {
+            ev.kind == "tool_round"
+                && ev.payload.get("tool_id").and_then(Value::as_str) == Some("geo_compute")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected tool_round event for geo_compute after plan_approve, got: {:?}",
+                batch.events
+            )
+        });
+    assert_eq!(geo_round.payload["status"], json!("done"));
+    assert_eq!(geo_round.payload["is_error"], json!(false));
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["run_id"],
+        json!("gc-run-plan-42")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["workspace_id"],
+        json!("ws-default")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["lineage_entry_id"],
+        json!("lin-plan-42")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["artifacts"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
 fn stream_poll_never_emits_soft_stall_error_or_cancels_parked_plan() {
     let f = fixture("watchdog-parked", vec![]);
     *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {

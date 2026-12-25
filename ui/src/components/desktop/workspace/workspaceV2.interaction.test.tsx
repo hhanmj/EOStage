@@ -83,7 +83,7 @@ test("WorkspaceMountManager defers alias error until blur, allows numeric-start 
 
   // Typing reserved alias should not flash error until onBlur or submit
   fireEvent.change(aliasInput, { target: { value: "scratch" } });
-  assert.equal(queryByTestId("workspace-v2-alias-error"), null);
+  assert.ok(queryByTestId("workspace-v2-alias-error") === null);
   fireEvent.blur(aliasInput);
   assert.ok(getByTestId("workspace-v2-alias-error"));
 
@@ -132,6 +132,19 @@ test("WorkspaceMountManager defers alias error until blur, allows numeric-start 
   fireEvent.click(getByTestId("workspace-v2-save-aoi-btn"));
   await waitFor(() => {
     assert.equal(latestDetail.spatial_context?.aoi_name, "Minjiang Upper Basin");
+  });
+
+  // Edit conda_env via dropdown and save
+  fireEvent.click(getByTestId("workspace-v2-env-trigger"));
+  const envMenu = getByTestId("workspace-v2-env-menu");
+  const condaOption = Array.from(envMenu.querySelectorAll("button")).find((b) =>
+    b.textContent?.includes("eostage-geo"),
+  );
+  assert.ok(condaOption, "expected eostage-geo env option in dropdown");
+  fireEvent.click(condaOption!);
+  fireEvent.click(getByTestId("workspace-v2-save-env-btn"));
+  await waitFor(() => {
+    assert.ok(getByTestId("workspace-v2-env-trigger").textContent?.includes("eostage-geo"));
   });
 
   // Archive workspace

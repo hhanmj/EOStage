@@ -18086,6 +18086,27 @@ where
                                 "export_card": export_card_payload(Some(progress_summary)),
                             }),
                         );
+                    } else if let Some(geo_out) = geo_compute_card_payload(tool_id, Some(&summary))
+                    {
+                        let geo_is_error = matches!(
+                            geo_out.get("status").and_then(Value::as_str),
+                            Some("failed" | "timed_out" | "cancelled")
+                        );
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "tool_round",
+                            json!({
+                                "run_id": run_id,
+                                "call_id": format!("{plan_id}-{index}"),
+                                "tool_id": tool_id,
+                                "status": if geo_is_error { "error" } else { "done" },
+                                "is_error": geo_is_error,
+                                "summary_zh": summary_zh(tool_id, &summary),
+                                "geo_compute_output": geo_out,
+                            }),
+                        );
                     }
                     if tool_id == "working_aoi_set"
                         && !self.is_run_stale(&session_id, session_epoch, &truncated)

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronDown,
   FolderLock,
   FolderOpen,
   HardDrive,
@@ -10,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -20,6 +22,7 @@ import {
   workspaceV2Archive,
   workspaceV2Delete,
   workspaceV2GetDetail,
+  workspaceV2ListPythonEnvs,
   workspaceV2MountRemove,
   workspaceV2MountUpsert,
   workspaceV2PickDirectory,
@@ -27,7 +30,10 @@ import {
   workspaceV2SyncManifest,
   workspaceV2Update,
 } from "../../../lib/workspaceComputeBridge.ts";
-import type { WorkspaceDetailView } from "../../../shell/api/workspaceComputeTypes.ts";
+import type {
+  PythonEnvView,
+  WorkspaceDetailView,
+} from "../../../shell/api/workspaceComputeTypes.ts";
 
 export interface WorkspaceMountManagerProps {
   open: boolean;
@@ -50,6 +56,9 @@ export function WorkspaceMountManager({
   const [mediaHint, setMediaHint] = useState("");
   const [editName, setEditName] = useState("");
   const [editAoiName, setEditAoiName] = useState("");
+  const [envs, setEnvs] = useState<PythonEnvView[]>([]);
+  const [selectedEnv, setSelectedEnv] = useState<string>("");
+  const [envMenuOpen, setEnvMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -59,10 +68,29 @@ export function WorkspaceMountManager({
     if (!open || !detail) return;
     setEditName(detail.workspace.name);
     setEditAoiName(detail.spatial_context?.aoi_name ?? "");
+    setEnvs(detail.detected_python_envs ?? []);
+    setSelectedEnv("");
+    setEnvMenuOpen(false);
     setConfirmDelete(false);
     setAliasTouched(false);
     setError(null);
-  }, [open, detail?.workspace.workspace_id, detail?.workspace.name, detail?.spatial_context?.aoi_name]);
+    let active = true;
+    void workspaceV2ListPythonEnvs(detail.workspace.workspace_id)
+      .then((list) => {
+        if (active && list.length > 0) setEnvs(list);
+      })
+      .catch(() => {
+        // retain detected_python_envs from detail
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    open,
+    detail?.workspace.workspace_id,
+    detail?.workspace.name,
+    detail?.spatial_context?.aoi_name,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -216,6 +244,28 @@ export function WorkspaceMountManager({
     }
   };
 
+  const handleSaveCondaEnv = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await workspaceV2Update({
+        workspace_id: detail.workspace.workspace_id,
+        conda_env: selectedEnv,
+      });
+      onUpdated(updated);
+    } catch (err) {
+      setError(
+        t("agent.workspaceV2.updateError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveSpatial = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = editAoiName.trim();
@@ -280,6 +330,12 @@ export function WorkspaceMountManager({
   };
 
   const rootDisplay = detail.workspace.root_dir || detail.workspace.scratch_root;
+  const matchedEnv = selectedEnv ? envs.find((item) => item.name === selectedEnv) : null;
+  const selectedEnvLabel = selectedEnv
+    ? matchedEnv
+      ? `${matchedEnv.kind} · ${selectedEnv} (Python ${matchedEnv.python_version})`
+      : selectedEnv
+    : t("agent.workspaceV2.pythonEnvDefault");
 
   return (
     <div
@@ -549,6 +605,77 @@ export function WorkspaceMountManager({
                 type="submit"
                 disabled={busy || !editName.trim() || editName.trim() === detail.workspace.name}
                 data-testid="workspace-v2-save-name-btn"
+                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+              >
+                <Save className="h-3 w-3" />
+                {t("agent.workspaceV2.saveWorkspaceBtn")}
+              </button>
+            </form>
+
+            <form onSubmit={handleSaveCondaEnv} className="flex items-center gap-2">
+              <div className="relative min-w-0 flex-1">
+                <button
+                  type="button"
+                  onClick={() => setEnvMenuOpen((v) => !v)}
+                  aria-expanded={envMenuOpen}
+                  aria-label={t("agent.workspaceV2.pythonEnvLabel")}
+                  data-testid="workspace-v2-env-trigger"
+                  className="flex w-full items-center justify-between rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-left text-xs text-sp-text transition-colors hover:bg-sp-hover"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    <Terminal className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                    <span className="truncate">{selectedEnvLabel}</span>
+                  </span>
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                </button>
+                {envMenuOpen && (
+                  <div
+                    className="absolute left-0 right-0 z-10 mt-1 max-h-40 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-surface p-1 shadow-sp-overlay"
+                    data-testid="workspace-v2-env-menu"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedEnv("");
+                        setEnvMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-sp-hover ${
+                        selectedEnv === ""
+                          ? "bg-sp-hover font-medium text-sp-accent"
+                          : "text-sp-text"
+                      }`}
+                    >
+                      <span>{t("agent.workspaceV2.pythonEnvDefault")}</span>
+                    </button>
+                    {envs.map((env) => (
+                      <button
+                        key={`${env.kind}:${env.name}`}
+                        type="button"
+                        onClick={() => {
+                          setSelectedEnv(env.name);
+                          setEnvMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-sp-hover ${
+                          selectedEnv === env.name
+                            ? "bg-sp-hover font-medium text-sp-accent"
+                            : "text-sp-text"
+                        }`}
+                      >
+                        <span className="truncate">
+                          {env.kind} · {env.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-xs text-sp-text-muted">
+                          Python {env.python_version}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                data-testid="workspace-v2-save-env-btn"
                 className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
               >
                 <Save className="h-3 w-3" />

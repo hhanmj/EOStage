@@ -194,6 +194,7 @@ export function AgentContextHud({
     const reqId = ++constraintsReqSeqRef.current;
     setPinnedConstraints([]);
     setConstraintsError(null);
+    setConstraintsBusy(false);
     if (!sessionId) return;
     void agentSessionPinnedConstraintsList(sessionId)
       .then((list) => {

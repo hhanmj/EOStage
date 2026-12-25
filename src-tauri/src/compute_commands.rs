@@ -2,9 +2,10 @@
 //! `geo_compute` run manifests, hash-chained `lineage.jsonl`, quicklook PNG
 //! thumbnails, and standalone zero-EOStage-dependency Python reproduction scripts.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use insar_agent::geo_compute::{verify_lineage_chain, LineageEntry};
@@ -941,12 +942,9 @@ pub async fn compute_save_repro_script(
     let bytes = repro.python_script.into_bytes();
     let bytes_written = bytes.len() as u64;
     let dest_display = destination.to_string_lossy().into_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        fs::write(&destination, &bytes)
-            .map_err(|err| compute_err("COMPUTE_SAVE_FAILED", err.to_string()))
-    })
-    .await
-    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    tauri::async_runtime::spawn_blocking(move || write_file_atomic(&destination, &bytes))
+        .await
+        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
 
     Ok(ReproScriptSaveResult {
         ok: true,
@@ -954,6 +952,42 @@ pub async fn compute_save_repro_script(
         destination: Some(dest_display),
         bytes_written,
     })
+}
+
+static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_file_atomic(destination: &Path, bytes: &[u8]) -> Result<(), ShellError> {
+    let parent = destination.parent().ok_or_else(|| {
+        compute_err(
+            "COMPUTE_SAVE_INVALID_DESTINATION",
+            "destination path has no parent directory",
+        )
+    })?;
+    let file_name = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repro.py");
+    let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write as _;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, destination)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(compute_err("COMPUTE_SAVE_FAILED", err.to_string()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1269,6 +1303,30 @@ mod tests {
         let corrupt =
             export_repro_script_core("ws-flat", &root, &scratch, "run-flat-1").unwrap_err();
         assert_eq!(corrupt.code, "COMPUTE_LINEAGE_CORRUPT");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_atomic_writes_overwrites_and_cleans_up_tmp() {
+        let root = temp_ws("atomic-save");
+        let dest = root.join("repro_run.py");
+
+        write_file_atomic(&dest, b"# first\n").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"# first\n");
+
+        write_file_atomic(&dest, b"# second\n").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"# second\n");
+
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no .tmp file should remain: {leftovers:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
