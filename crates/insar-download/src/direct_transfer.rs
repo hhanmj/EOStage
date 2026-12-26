@@ -553,6 +553,7 @@ impl DirectTransferFacade {
             let mut window_bytes = 0u64;
             let mut pending_delta = 0u64;
             let mut prev_bytes = 0u64;
+            let mut last_total_bytes: Option<u64> = None;
             let mut ema_bps = 0.0_f64;
             let mut reported_once = false;
             let engine_ref = engine.as_ref();
@@ -567,6 +568,7 @@ impl DirectTransferFacade {
                         bytes_completed,
                     } => {
                         prev_bytes = bytes_completed;
+                        last_total_bytes = None;
                         pending_delta = 0;
                         window_bytes = 0;
                         window_started = Instant::now();
@@ -584,6 +586,9 @@ impl DirectTransferFacade {
                     TransferUpdate::Progress(p) => {
                         let delta = p.bytes_completed.saturating_sub(prev_bytes);
                         prev_bytes = p.bytes_completed;
+                        if p.total_bytes.is_some() {
+                            last_total_bytes = p.total_bytes;
+                        }
                         window_bytes = window_bytes.saturating_add(delta);
                         pending_delta = pending_delta.saturating_add(delta);
                         if !reported_once || last_report.elapsed() >= Duration::from_millis(200) {
@@ -597,7 +602,10 @@ impl DirectTransferFacade {
                             progress(DirectTransferProgress {
                                 bytes_completed: p.bytes_completed,
                                 delta_bytes: pending_delta,
-                                total_bytes: p.total_bytes.or(req.expected_size),
+                                total_bytes: p
+                                    .total_bytes
+                                    .or(last_total_bytes)
+                                    .or(req.expected_size),
                                 bytes_per_second: ema_bps,
                                 attempt: p.attempt,
                                 disk_staging_mode: engine_ref.last_disk_staging_mode(),
@@ -623,7 +631,7 @@ impl DirectTransferFacade {
                         progress(DirectTransferProgress {
                             bytes_completed,
                             delta_bytes: pending_delta,
-                            total_bytes: req.expected_size,
+                            total_bytes: last_total_bytes.or(req.expected_size),
                             bytes_per_second: 0.0,
                             attempt,
                             disk_staging_mode: engine_ref.last_disk_staging_mode(),
@@ -635,11 +643,16 @@ impl DirectTransferFacade {
                     TransferUpdate::BodyStopped { .. } | TransferUpdate::StallReconnect { .. } => {}
                 },
             );
-            if pending_delta > 0 && matches!(res.outcome, DownloadOutcome::Completed) {
+            if pending_delta > 0 {
+                let flushed_total_bytes = if matches!(res.outcome, DownloadOutcome::Completed) {
+                    req.expected_size.or(last_total_bytes).or(Some(prev_bytes))
+                } else {
+                    req.expected_size.or(last_total_bytes)
+                };
                 progress(DirectTransferProgress {
                     bytes_completed: prev_bytes,
                     delta_bytes: pending_delta,
-                    total_bytes: req.expected_size.or(Some(prev_bytes)),
+                    total_bytes: flushed_total_bytes,
                     bytes_per_second: ema_bps,
                     attempt: res.attempt_count.max(1),
                     disk_staging_mode: engine_ref.last_disk_staging_mode(),
@@ -980,8 +993,22 @@ fn deterministic_staging_path(dest: &Path, task_id: &str, item_id: &str) -> Path
     parent.join(format!(".{stem}.{tag}.eostage-stage"))
 }
 
-/// Removes a staging/destination target together with its `.part`, `.part.meta.json`,
-/// and any non-sparse `.part.seg-*` fragment files.
+fn sha256_sidecar_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".sha256");
+    PathBuf::from(os)
+}
+
+fn cleanup_sha256_sidecar(path: &Path) {
+    let sidecar = sha256_sidecar_path(path);
+    let _ = fs::remove_file(&sidecar);
+    let mut tmp_os = sidecar.into_os_string();
+    tmp_os.push(".tmp");
+    let _ = fs::remove_file(PathBuf::from(tmp_os));
+}
+
+/// Removes a staging/destination target together with its `.sha256` sidecar,
+/// `.part`, `.part.meta.json`, and any non-sparse `.part.seg-*` fragment files.
 pub fn cleanup_staging_artifacts(staging: &Path) {
     cleanup_staging_and_part(staging);
 }
@@ -996,6 +1023,7 @@ pub fn cleanup_part_artifacts(destination: &Path) {
 
 fn cleanup_staging_and_part(staging: &Path) {
     let _ = fs::remove_file(staging);
+    cleanup_sha256_sidecar(staging);
     cleanup_part_artifacts(staging);
 }
 
@@ -1009,6 +1037,7 @@ fn atomic_promote_verified(staging: &Path, dest: &Path) -> Result<(), DirectTran
             if dest.exists() {
                 let _ = fs::remove_file(dest);
                 if fs::rename(staging, dest).is_ok() {
+                    cleanup_sha256_sidecar(staging);
                     return Ok(());
                 }
             }
@@ -1023,6 +1052,7 @@ fn atomic_promote_verified(staging: &Path, dest: &Path) -> Result<(), DirectTran
             bytes_written: 0,
         });
     }
+    cleanup_sha256_sidecar(staging);
     #[cfg(unix)]
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(dir) = fs::File::open(parent) {

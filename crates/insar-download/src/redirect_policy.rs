@@ -21,6 +21,7 @@ const PUBLIC_REDIRECT_ALLOWLIST_DOMAINS: &[&str] = &[
     "cloudfront.net",
     "blob.core.windows.net",
     "storage.googleapis.com",
+    "storage.googleusercontent.com",
     "dataspace.copernicus.eu",
     "copernicus.eu",
     "usgs.gov",
@@ -186,7 +187,7 @@ fn candidate_domain_in(candidate: &Url, allowlist: &[&str]) -> bool {
         .any(|allowed| dns_domain_matches(domain, allowed))
 }
 
-pub(crate) fn default_redirect_target_allowed(initial: &Url, candidate: &Url) -> bool {
+pub fn default_redirect_target_allowed(initial: &Url, candidate: &Url) -> bool {
     if !redirect_base_checks(initial, candidate) {
         return false;
     }
@@ -1042,6 +1043,21 @@ mod tests {
         assert!(default_redirect_target_allowed(
             &initial,
             &Url::parse("https://d1bctmng8vmwga.cloudfront.net/file.zip").unwrap()
+        ));
+    }
+
+    #[test]
+    fn gcs_redirect_allows_storage_googleusercontent_and_rejects_arbitrary_subdomains() {
+        let scheme = "https";
+        let make = |host: &str| Url::parse(&format!("{scheme}://{host}/gem-15/a.tif")).unwrap();
+        let gcs = make("storage.googleapis.com");
+        assert!(default_redirect_target_allowed(
+            &gcs,
+            &make("storage.googleusercontent.com")
+        ));
+        assert!(!default_redirect_target_allowed(
+            &gcs,
+            &make("evil.googleusercontent.com")
         ));
     }
 
