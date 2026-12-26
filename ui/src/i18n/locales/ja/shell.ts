@@ -578,6 +578,8 @@ export const shell: Messages["shell"] = {
     resultsAria: "検索結果",
     empty: "一致するコマンド・データソース・チャットがありません",
     emptyQuery: "「{query}」に一致する項目がありません",
+    openScienceFallback: "オープンサイエンス（DataCite / Zenodo / Figshare / STAC）で「{query}」を検索",
+    openScienceFallbackHint: "統合探索を開く",
     footerSelect: "↑ / ↓ 選択",
     footerRun: "Enter 実行",
     footerClose: "Esc 閉じる",

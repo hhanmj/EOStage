@@ -576,6 +576,8 @@ export const shell = {
     resultsAria: "搜索结果",
     empty: "未找到匹配的命令、数据源或会话",
     emptyQuery: "未找到匹配「{query}」的命令、数据源或会话",
+    openScienceFallback: "在开放科研库（DataCite / Zenodo / Figshare / STAC）中检索「{query}」",
+    openScienceFallbackHint: "前往开放科研联合发现",
     footerSelect: "↑ / ↓ 选择",
     footerRun: "Enter 执行",
     footerClose: "Esc 关闭",

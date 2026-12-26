@@ -27,7 +27,8 @@ export type CatalogCategoryKey =
   | "auxiliary-orbit"
   | "auxiliary-atmospheric"
   | "auxiliary-geodesy"
-  | "gee-catalog";
+  | "gee-catalog"
+  | "open-science";
 
 export type CatalogBandTag = "all" | "C" | "L" | "S" | "X" | "optical";
 export type CatalogAccountTag = "all" | "free" | "account_required";
@@ -595,6 +596,7 @@ export function computeCategoryCounts(
     "auxiliary-atmospheric": 0,
     "auxiliary-geodesy": 0,
     "gee-catalog": 0,
+    "open-science": 0,
   };
 
   const registeredIds = new Set(items.map((i) => i.resourceId));

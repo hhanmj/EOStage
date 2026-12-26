@@ -578,6 +578,8 @@ export const shell: Messages["shell"] = {
     resultsAria: "Search results",
     empty: "No matching commands, sources, or chats found",
     emptyQuery: "No matches for “{query}”",
+    openScienceFallback: "Search “{query}” in Open Science (DataCite / Zenodo / Figshare / STAC)",
+    openScienceFallbackHint: "Open federated discovery",
     footerSelect: "↑ / ↓ Select",
     footerRun: "Enter Run",
     footerClose: "Esc Close",

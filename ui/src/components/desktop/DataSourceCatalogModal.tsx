@@ -16,10 +16,15 @@ import {
   Layers,
   Activity,
   ChevronRight,
+  ChevronDown,
   Globe,
   KeyRound,
   AlertCircle,
   ExternalLink,
+  Pin,
+  Columns2,
+  SlidersHorizontal,
+  BookOpen,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { isTopModalOverlay, ModalOverlay } from "@/components/ui/ModalOverlay";
@@ -35,6 +40,7 @@ import {
   type Bbox,
   type CredentialStatus,
 } from "@/lib/bridge";
+import type { OpenScienceInvoker } from "@/lib/openScienceBridge";
 import type { SourceDescriptor } from "@/shell/api/types";
 import { getAccountStatuses, isAccountStatusesWired } from "@/shell/api";
 import { SubsetCornerBadge, SubsetScissorsIcon } from "./SubsetScissorsIcon";
@@ -56,6 +62,24 @@ import {
   type CatalogItem,
 } from "@/lib/dataSourceCatalogLogic";
 import {
+  DEFAULT_SCIENTIFIC_FACET_FILTERS,
+  MAX_COMPARE_SOURCES,
+  POPULAR_CATALOG_CHIPS,
+  countActiveScientificFacets,
+  filterByScientificFacets,
+  formatVerticalDatumBadge,
+  getPinnedSourceIds,
+  getSourceScientificProfile,
+  sortCatalogItemsWithPinned,
+  toggleCompareCandidateId,
+  togglePinnedSourceId,
+  type CatalogLicenseTier,
+  type CatalogSensorFamily,
+  type ScientificFacetFilters,
+  type SpatialResolutionTier,
+  type VerticalDatumKind,
+} from "@/lib/dataSourceCatalogFacets";
+import {
   GEE_CATALOG_THEMES,
   filterGeePublicCatalog,
   type GeeCatalogTheme,
@@ -65,6 +89,8 @@ import {
   localizeGeeDatasetEntry,
   localizeGeeThemeLabel,
 } from "@/lib/dataSourceCatalogTranslations";
+import { OpenScienceDiscoveryPanel } from "./OpenScienceDiscoveryPanel";
+import { DatasetComparisonDrawer } from "./DatasetComparisonDrawer";
 
 function mapCredentialStatusToAccountStates(status: CredentialStatus): Record<string, string> {
   const mapLoginPair = (raw: string | undefined): string => {
@@ -110,6 +136,7 @@ const VALID_CATALOG_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
   "auxiliary-atmospheric",
   "auxiliary-geodesy",
   "gee-catalog",
+  "open-science",
 ]);
 const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S"]);
 const RADAR_BAND_FILTER_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
@@ -143,7 +170,8 @@ function loadLastCatalogModalState(): PersistedCatalogModalState | null {
     if (!parsed || typeof parsed !== "object") return null;
     const activeCategory =
       typeof parsed.activeCategory === "string" &&
-      VALID_CATALOG_CATEGORIES.has(parsed.activeCategory as CatalogCategoryKey)
+      VALID_CATALOG_CATEGORIES.has(parsed.activeCategory as CatalogCategoryKey) &&
+      parsed.activeCategory !== "open-science"
         ? (parsed.activeCategory as CatalogCategoryKey)
         : null;
     if (!activeCategory) return null;
@@ -199,6 +227,12 @@ export interface DataSourceCatalogModalProps {
   lockedToGee?: boolean;
   /** Auto-close the modal when window location hash changes across routes (default true). */
   closeOnHashChange?: boolean;
+  /** Optional initial category override when opened (e.g. "open-science" from Command Palette fallback). */
+  initialCategory?: CatalogCategoryKey;
+  /** Optional initial query to pre-populate catalog search or Open Science discovery. */
+  initialQuery?: string;
+  /** Optional custom Open Science IPC invoker (used by tests or non-Tauri harnesses). */
+  openScienceInvoker?: OpenScienceInvoker;
 }
 
 export function DataSourceCatalogModal({
@@ -212,6 +246,9 @@ export function DataSourceCatalogModal({
   accountStatuses: externalAccountStatuses,
   lockedToGee = false,
   closeOnHashChange = true,
+  initialCategory,
+  initialQuery,
+  openScienceInvoker,
 }: DataSourceCatalogModalProps) {
   const { t, locale } = useI18n();
 
@@ -219,8 +256,17 @@ export function DataSourceCatalogModal({
   const [activeCategory, setActiveCategory] = useState<CatalogCategoryKey>("primary-sar");
   const [bandFilter, setBandFilter] = useState<CatalogBandTag>("all");
   const [accountFilter, setAccountFilter] = useState<CatalogAccountTag>("all");
+  const [scientificFacets, setScientificFacets] = useState<ScientificFacetFilters>(
+    DEFAULT_SCIENTIFIC_FACET_FILTERS
+  );
+  const [facetsExpanded, setFacetsExpanded] = useState(false);
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [isCompareOpen, setIsCompareOpen] = useState(false);
+  const [openScienceSeedQuery, setOpenScienceSeedQuery] = useState("");
   const [highlightedId, setHighlightedId] = useState<string>(activeResourceId);
 
+  const modalRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const geeAssetInputRef = useRef<HTMLInputElement | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
@@ -246,6 +292,7 @@ export function DataSourceCatalogModal({
   useEffect(() => {
     if (!isOpen) {
       setHydratedForOpen(false);
+      setIsCompareOpen(false);
       if (scrollSaveTimerRef.current !== null) {
         window.clearTimeout(scrollSaveTimerRef.current);
         scrollSaveTimerRef.current = null;
@@ -255,6 +302,9 @@ export function DataSourceCatalogModal({
 
     const opts = getWorkbenchToolOptions();
     setRecentIds(getRecentSourceIds());
+    setPinnedIds(getPinnedSourceIds());
+    setScientificFacets(DEFAULT_SCIENTIFIC_FACET_FILTERS);
+    setIsCompareOpen(false);
     const normalizedActiveId =
       activeResourceId === "science.sentinel-2.l1c.v1"
         ? "science.sentinel-2.l2a.v1"
@@ -267,43 +317,69 @@ export function DataSourceCatalogModal({
         : normalizedActiveId;
 
     const saved = lockedToGee ? null : loadLastCatalogModalState();
+    const seededQuery = initialQuery?.trim() ?? "";
+    let effectiveCategory: CatalogCategoryKey = "primary-sar";
+
     if (lockedToGee) {
+      effectiveCategory = "gee-catalog";
       setActiveCategory("gee-catalog");
       setGeeTheme("all");
       setBandFilter("all");
       setAccountFilter("all");
       setHighlightedId(effectiveInitialHighlight);
       lastScrollTopRef.current = 0;
+      setSearchQuery(seededQuery);
+      setOpenScienceSeedQuery("");
+    } else if (initialCategory && VALID_CATALOG_CATEGORIES.has(initialCategory)) {
+      effectiveCategory = initialCategory;
+      setActiveCategory(initialCategory);
+      setGeeTheme("all");
+      setBandFilter("all");
+      setAccountFilter("all");
+      setHighlightedId(effectiveInitialHighlight);
+      lastScrollTopRef.current = 0;
+      if (initialCategory === "open-science") {
+        setSearchQuery("");
+        setOpenScienceSeedQuery(seededQuery);
+      } else {
+        setSearchQuery(seededQuery);
+        setOpenScienceSeedQuery("");
+      }
     } else if (saved) {
+      effectiveCategory = saved.activeCategory;
       setActiveCategory(saved.activeCategory);
       setGeeTheme(saved.geeTheme);
       setBandFilter(saved.bandFilter);
       setAccountFilter(saved.accountFilter);
       setHighlightedId(saved.highlightedId || effectiveInitialHighlight);
       lastScrollTopRef.current = saved.scrollTop;
+      setSearchQuery(seededQuery);
+      setOpenScienceSeedQuery("");
     } else {
       const matchedMeta = CATALOG_METADATA_REGISTRY[effectiveInitialHighlight];
       if (matchedMeta?.category) {
-        setActiveCategory(matchedMeta.category);
+        effectiveCategory = matchedMeta.category;
       } else if (effectiveInitialHighlight.startsWith("science.gee.")) {
-        setActiveCategory("gee-catalog");
+        effectiveCategory = "gee-catalog";
       } else {
-        setActiveCategory("primary-sar");
+        effectiveCategory = "primary-sar";
       }
+      setActiveCategory(effectiveCategory);
       setGeeTheme("all");
       setBandFilter("all");
       setAccountFilter("all");
       setHighlightedId(effectiveInitialHighlight);
       lastScrollTopRef.current = 0;
+      setSearchQuery(seededQuery);
+      setOpenScienceSeedQuery("");
     }
 
-    setSearchQuery("");
     setCustomGeeAssetId(
       opts.geeAssetId && opts.geeAssetId !== "ALL" ? opts.geeAssetId : ""
     );
     setHydratedForOpen(true);
 
-    const restoreTop = saved?.scrollTop ?? 0;
+    const restoreTop = effectiveCategory === "open-science" ? 0 : (saved?.scrollTop ?? 0);
     if (restoreTop > 0 && typeof window.requestAnimationFrame === "function") {
       window.requestAnimationFrame(() => {
         if (listContainerRef.current) {
@@ -312,13 +388,20 @@ export function DataSourceCatalogModal({
       });
     }
     const focusTimer = window.setTimeout(() => {
-      searchInputRef.current?.focus();
+      if (effectiveCategory === "open-science") {
+        const openScienceInput = modalRootRef.current?.querySelector<HTMLInputElement>(
+          '[data-testid="open-science-query-input"]'
+        );
+        openScienceInput?.focus();
+      } else {
+        searchInputRef.current?.focus();
+      }
     }, 50);
     return () => window.clearTimeout(focusTimer);
-  }, [isOpen, activeResourceId, lockedToGee]);
+  }, [isOpen, activeResourceId, lockedToGee, initialCategory, initialQuery]);
 
   useEffect(() => {
-    if (!isOpen || lockedToGee || !hydratedForOpen) return;
+    if (!isOpen || lockedToGee || !hydratedForOpen || activeCategory === "open-science") return;
     saveLastCatalogModalState({
       activeCategory,
       highlightedId: highlightedId || null,
@@ -439,40 +522,84 @@ export function DataSourceCatalogModal({
     [allItems, recentIds]
   );
 
-  const isCrossCategorySearch = !lockedToGee && searchQuery.trim().length > 0;
+  const isOpenScienceMode = !lockedToGee && activeCategory === "open-science";
+  const activeScientificFacetCount = useMemo(
+    () => countActiveScientificFacets(scientificFacets),
+    [scientificFacets]
+  );
+  const allItemIdSet = useMemo(
+    () => new Set(allItems.map((i) => i.resourceId)),
+    [allItems]
+  );
+  const visiblePinnedIds = useMemo(
+    () => pinnedIds.filter((id) => allItemIdSet.has(id)),
+    [pinnedIds, allItemIdSet]
+  );
+  const visiblePinnedIdSet = useMemo(() => new Set(visiblePinnedIds), [visiblePinnedIds]);
+  const isCrossCategorySearch =
+    !lockedToGee && !isOpenScienceMode && searchQuery.trim().length > 0;
+  const showRadarBandFilter =
+    !lockedToGee &&
+    !isOpenScienceMode &&
+    (RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) || searchQuery.trim().length > 0) &&
+    (scientificFacets.sensorFamily === "all" || scientificFacets.sensorFamily === "sar") &&
+    scientificFacets.verticalDatum === "all";
 
   useEffect(() => {
-    if (
-      !RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) &&
-      !isCrossCategorySearch &&
-      bandFilter !== "all"
-    ) {
+    if (!showRadarBandFilter && bandFilter !== "all") {
       setBandFilter("all");
     }
-  }, [activeCategory, isCrossCategorySearch, bandFilter]);
+  }, [showRadarBandFilter, bandFilter]);
 
-  // 4. 过滤当前条目列表
-  const filteredItems = useMemo(
-    () =>
-      filterCatalogItems(allItems, {
-        category: lockedToGee ? "gee-catalog" : activeCategory,
-        ignoreCategory: isCrossCategorySearch,
-        query: searchQuery,
-        band: lockedToGee ? "all" : bandFilter,
-        account: lockedToGee ? "all" : accountFilter,
-        recentIds,
-      }),
-    [
-      allItems,
-      lockedToGee,
-      activeCategory,
-      isCrossCategorySearch,
-      searchQuery,
-      bandFilter,
-      accountFilter,
+  useEffect(() => {
+    if (visiblePinnedIds.length === 0 && scientificFacets.pinnedOnly) {
+      setScientificFacets((prev) => ({ ...prev, pinnedOnly: false }));
+    }
+  }, [visiblePinnedIds.length, scientificFacets.pinnedOnly]);
+
+  // 4. 过滤当前条目列表（含科学属性筛选与已固定置顶）
+  const filteredItems = useMemo(() => {
+    if (isOpenScienceMode) return [];
+    const base = filterCatalogItems(allItems, {
+      category: lockedToGee ? "gee-catalog" : activeCategory,
+      ignoreCategory: isCrossCategorySearch,
+      query: searchQuery,
+      band: lockedToGee ? "all" : bandFilter,
+      account: lockedToGee ? "all" : accountFilter,
       recentIds,
-    ]
-  );
+    });
+    const faceted = lockedToGee
+      ? base
+      : filterByScientificFacets(base, scientificFacets, visiblePinnedIdSet);
+    return lockedToGee ? faceted : sortCatalogItemsWithPinned(faceted, visiblePinnedIds);
+  }, [
+    allItems,
+    isOpenScienceMode,
+    lockedToGee,
+    activeCategory,
+    isCrossCategorySearch,
+    searchQuery,
+    bandFilter,
+    accountFilter,
+    recentIds,
+    scientificFacets,
+    visiblePinnedIdSet,
+    visiblePinnedIds,
+  ]);
+
+  const comparedItems = useMemo(() => {
+    if (compareIds.length === 0) return [];
+    const byId = new Map(allItems.map((i) => [i.resourceId, i]));
+    return compareIds
+      .map((id) => byId.get(id))
+      .filter((item): item is CatalogItem => Boolean(item));
+  }, [allItems, compareIds]);
+
+  useEffect(() => {
+    if (isCompareOpen && comparedItems.length < 2) {
+      setIsCompareOpen(false);
+    }
+  }, [isCompareOpen, comparedItems.length]);
 
   const categoryShortLabel = (cat: CatalogCategoryKey): string => {
     switch (cat) {
@@ -492,6 +619,8 @@ export function DataSourceCatalogModal({
         return t("panels.catalogModal.geodesyAndEvents");
       case "gee-catalog":
         return "GEE";
+      case "open-science":
+        return t("panels.catalogModal.openScienceNav");
       default:
         return t("panels.catalogModal.primaryAll");
     }
@@ -550,6 +679,30 @@ export function DataSourceCatalogModal({
     onClose();
   };
 
+  const handleTogglePin = (resourceId: string) => {
+    const next = togglePinnedSourceId(resourceId);
+    setPinnedIds(next);
+    if (next.length === 0 && scientificFacets.pinnedOnly) {
+      setScientificFacets((prev) => ({ ...prev, pinnedOnly: false }));
+    }
+  };
+
+  const handleToggleCompare = (resourceId: string) => {
+    setCompareIds((prev) => toggleCompareCandidateId(prev, resourceId));
+  };
+
+  const handleJumpPopularChip = (resourceId: string) => {
+    const target = allItems.find((i) => i.resourceId === resourceId);
+    if (!target) return;
+    setSearchQuery("");
+    setBandFilter("all");
+    setAccountFilter("all");
+    setScientificFacets(DEFAULT_SCIENTIFIC_FACET_FILTERS);
+    setActiveCategory(target.category);
+    setHighlightedId(target.resourceId);
+    setIsCompareOpen(false);
+  };
+
   const handleUseCustomGeeAsset = (assetId: string) => {
     const trimmed = assetId.trim();
     if (!trimmed) return;
@@ -605,6 +758,15 @@ export function DataSourceCatalogModal({
         !isTopModalOverlay(overlayIdRef.current!)
       ) return;
 
+      if (e.key === "Escape" && isCompareOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsCompareOpen(false);
+        return;
+      }
+
+      if (isOpenScienceMode || isCompareOpen) return;
+
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         const currentIdx = filteredItems.findIndex((i) => i.resourceId === highlightedId);
@@ -629,7 +791,7 @@ export function DataSourceCatalogModal({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, filteredItems, highlightedId, currentItem]);
+  }, [isOpen, isCompareOpen, isOpenScienceMode, filteredItems, highlightedId, currentItem]);
 
   if (!isOpen) return null;
 
@@ -703,7 +865,14 @@ export function DataSourceCatalogModal({
     if (nextBandFilter !== bandFilter) {
       setBandFilter(nextBandFilter);
     }
+    setIsCompareOpen(false);
     setActiveCategory(cat);
+    if (cat === "open-science") {
+      if (searchQuery.trim()) {
+        setOpenScienceSeedQuery(searchQuery.trim());
+      }
+      return;
+    }
     const nextFiltered = filterCatalogItems(allItems, {
       category: cat,
       query: searchQuery,
@@ -731,7 +900,7 @@ export function DataSourceCatalogModal({
 
   const navItemClass = (cat: CatalogCategoryKey) =>
     cn(
-      "h-8 px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-xs cursor-pointer select-none transition-colors duration-fast focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+      "h-8 px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-xs cursor-pointer select-none transition-colors duration-fast outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
       activeCategory === cat
         ? "bg-sp-selected text-sp-text font-semibold shadow-xs"
         : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
@@ -739,11 +908,13 @@ export function DataSourceCatalogModal({
 
   const chipClass = (active: boolean) =>
     cn(
-      "h-6 px-2 text-xs rounded-full cursor-pointer select-none border transition-colors duration-fast flex items-center focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+      "h-6 px-2 text-xs rounded-full cursor-pointer select-none border transition-colors duration-fast flex items-center outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
       active
         ? "bg-sp-selected border-sp-text text-sp-text font-medium"
         : "bg-sp-surface border-sp-line text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
     );
+
+  const currentItemProfile = currentItem ? getSourceScientificProfile(currentItem) : null;
 
   return (
     <ModalOverlay
@@ -753,12 +924,13 @@ export function DataSourceCatalogModal({
       aria-modal={true}
       aria-label={t("panels.catalogModal.title")}
       closeOnBackdropClick={true}
-      closeOnEscape={true}
+      closeOnEscape={!isCompareOpen}
       onClose={onClose}
       transparentBackdrop={true}
     >
       <div
-        className="w-[min(94vw,920px)] h-[min(88vh,640px)] bg-sp-surface rounded-[14px] border border-sp-line shadow-[0_20px_60px_-15px_rgba(0,0,0,0.28)] ring-1 ring-black/10 dark:ring-white/10 flex flex-col overflow-hidden sp-modal-panel-enter"
+        ref={modalRootRef}
+        className="w-[min(94vw,960px)] h-[min(88vh,660px)] bg-sp-surface rounded-[14px] border border-sp-line shadow-[0_20px_60px_-15px_rgba(0,0,0,0.28)] ring-1 ring-black/10 dark:ring-white/10 flex flex-col overflow-hidden sp-modal-panel-enter"
         data-testid="data-source-catalog-modal"
       >
         {/* 顶部搜索框与关闭按钮 */}
@@ -770,12 +942,21 @@ export function DataSourceCatalogModal({
             className="flex-1 bg-transparent text-xs text-sp-text placeholder:text-sp-text-muted outline-none h-full"
             placeholder={t("panels.catalogModal.searchPlaceholder")}
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setSearchQuery(val);
+              if (isCompareOpen && val.trim()) {
+                setIsCompareOpen(false);
+              }
+              if (isOpenScienceMode && val.trim()) {
+                setActiveCategory("primary-all");
+              }
+            }}
           />
           {searchQuery && (
             <button
               type="button"
-              className="p-1 text-sp-text-muted hover:text-sp-text rounded-full hover:bg-sp-hover"
+              className="p-1 text-sp-text-muted hover:text-sp-text rounded-full hover:bg-sp-hover outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
               onClick={() => setSearchQuery("")}
               title={t("panels.catalogModal.close")}
             >
@@ -787,7 +968,7 @@ export function DataSourceCatalogModal({
           </span>
           <button
             type="button"
-            className="p-1 text-sp-text-muted hover:text-sp-text rounded-sp-sm hover:bg-sp-hover cursor-pointer"
+            className="p-1 text-sp-text-muted hover:text-sp-text rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
             onClick={onClose}
             aria-label={t("panels.catalogModal.close")}
           >
@@ -797,10 +978,10 @@ export function DataSourceCatalogModal({
 
         {/* 主体三栏布局 */}
         <div className="flex flex-1 min-h-0 divide-x divide-sp-line">
-          {/* 左栏：分类导航与快捷筛选（lockedToGee 时仅保留 GEE 目录） */}
+          {/* 左栏：纯分类导航（lockedToGee 时仅保留 GEE 目录） */}
           <div
             data-testid="catalog-sidebar-nav"
-            className="w-[196px] shrink-0 p-2 bg-sp-surface-muted flex flex-col gap-1 overflow-y-auto"
+            className="w-[208px] shrink-0 p-2 bg-sp-surface-muted flex flex-col gap-1 overflow-y-auto"
           >
             {!lockedToGee && (
               <>
@@ -964,7 +1145,7 @@ export function DataSourceCatalogModal({
               </>
             )}
 
-            {/* 云端数据目录分组 */}
+            {/* 云端与开放科研数据目录分组 */}
             <div className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none">
               {t("panels.catalogModal.cloudCatalog")}
             </div>
@@ -985,72 +1166,310 @@ export function DataSourceCatalogModal({
               </span>
             </div>
 
+            {!lockedToGee && (
+              <div
+                role="button"
+                tabIndex={0}
+                data-testid="catalog-nav-open-science"
+                className={navItemClass("open-science")}
+                onClick={() => handleCategorySelect("open-science")}
+                onKeyDown={(e) => handleNavKeyDown(e, "open-science")}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <BookOpen className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                  <span className="truncate">{t("panels.catalogModal.openScienceNav")}</span>
+                </span>
+                <span className="text-xs text-sp-text-muted font-normal shrink-0">
+                  {t("panels.catalogModal.openScienceNavBadge")}
+                </span>
+              </div>
+            )}
+
             {lockedToGee && (
               <div className="mx-1 mt-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2 text-xs leading-relaxed text-sp-text-muted">
                 {t("panels.catalogModal.geeLockedHint")}
               </div>
             )}
 
-            {!lockedToGee && (
-              <>
-            {/* 波段筛选标签（仅在雷达/全部主数据/最近使用或跨分类搜索下显示，避免非雷达分类下出现死芯片） */}
-            {(RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) || isCrossCategorySearch) && (
-              <>
-                <div
-                  data-testid="catalog-band-filter-heading"
-                  className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none"
-                >
-                  {t("panels.catalogModal.band")}
-                </div>
-                <div
-                  data-testid="catalog-band-filter-group"
-                  className="flex flex-wrap gap-1 px-1"
-                >
-                  {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
-                    <button
-                      key={b}
-                      type="button"
-                      data-testid={`catalog-band-chip-${b}`}
-                      className={chipClass(bandFilter === b)}
-                      onClick={() => setBandFilter(b)}
-                    >
-                      {b === "all" ? allChipLabel : b}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            {/* 账号筛选标签 */}
-            <div className="text-xs font-semibold text-sp-text-muted px-2 pt-2 pb-1 select-none">
-              {t("panels.catalogModal.account")}
-            </div>
-            <div className="flex flex-wrap gap-1 px-1">
-              {(["all", "free", "account_required"] as CatalogAccountTag[]).map((a) => (
-                <button
-                  key={a}
-                  type="button"
-                  className={chipClass(accountFilter === a)}
-                  onClick={() => setAccountFilter(a)}
-                >
-                  {a === "all"
-                    ? allChipLabel
-                    : a === "free"
-                    ? t("panels.catalogModal.free")
-                    : t("panels.catalogModal.accountRequired")}
-                </button>
-              ))}
-            </div>
-              </>
-            )}
           </div>
 
+          {isOpenScienceMode ? (
+            <OpenScienceDiscoveryPanel
+              initialQuery={openScienceSeedQuery}
+              workingBbox={workingBbox}
+              invoker={openScienceInvoker}
+            />
+          ) : isCompareOpen && comparedItems.length >= 2 ? (
+            <DatasetComparisonDrawer
+              items={comparedItems}
+              onClose={() => setIsCompareOpen(false)}
+              onRemoveItem={handleToggleCompare}
+              onSelectSource={(item) => handleConfirmSelect(item)}
+            />
+          ) : (
+            <>
           {/* 中栏：数据源列表与分组 */}
+          <div className="flex-1 min-w-0 flex flex-col bg-sp-surface overflow-hidden">
+            {/* 常用快捷筹码与已固定筛选条 */}
+            {!lockedToGee && (
+              <div
+                data-testid="catalog-popular-chips-bar"
+                className="shrink-0 px-2.5 py-1.5 border-b border-sp-line bg-sp-surface-muted/40 flex items-center gap-1.5 overflow-x-auto"
+              >
+                {visiblePinnedIds.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="catalog-pinned-filter-chip"
+                    aria-pressed={Boolean(scientificFacets.pinnedOnly)}
+                    onClick={() =>
+                      setScientificFacets((prev) => ({
+                        ...prev,
+                        pinnedOnly: !prev.pinnedOnly,
+                      }))
+                    }
+                    className={cn(chipClass(Boolean(scientificFacets.pinnedOnly)), "shrink-0 gap-1")}
+                  >
+                    <Pin className="h-3 w-3 shrink-0" />
+                    <span>
+                      {t("panels.catalogModal.pinnedChip", { count: visiblePinnedIds.length })}
+                    </span>
+                  </button>
+                )}
+                <span className="text-xs text-sp-text-muted shrink-0 select-none">
+                  {t("panels.catalogModal.popularLabel")}
+                </span>
+                {POPULAR_CATALOG_CHIPS.map((chip) => {
+                  const exists = allItems.some((i) => i.resourceId === chip.resourceId);
+                  if (!exists) return null;
+                  const active = highlightedId === chip.resourceId;
+                  return (
+                    <button
+                      key={chip.resourceId}
+                      type="button"
+                      data-testid={`catalog-popular-chip-${chip.resourceId}`}
+                      onClick={() => handleJumpPopularChip(chip.resourceId)}
+                      className={cn(chipClass(active), "shrink-0 whitespace-nowrap")}
+                    >
+                      {chip.label[locale]}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* 内联横向筛选栏（波段 / 账号 / 可折叠科学属性筛选） */}
+            {!lockedToGee && (
+              <>
+                <div
+                  data-testid="catalog-inline-filter-bar"
+                  className="shrink-0 px-2.5 py-1.5 border-b border-sp-line bg-sp-surface-muted/25 flex flex-wrap items-center gap-x-3 gap-y-1.5"
+                >
+                  {showRadarBandFilter && (
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        data-testid="catalog-band-filter-heading"
+                        className="text-xs font-medium text-sp-text-muted shrink-0 select-none"
+                      >
+                        {t("panels.catalogModal.band")}
+                      </span>
+                      <div
+                        data-testid="catalog-band-filter-group"
+                        className="flex items-center gap-1"
+                      >
+                        {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
+                          <button
+                            key={b}
+                            type="button"
+                            data-testid={`catalog-band-chip-${b}`}
+                            className={chipClass(bandFilter === b)}
+                            onClick={() => setBandFilter(b)}
+                          >
+                            {b === "all" ? allChipLabel : b}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-sp-text-muted shrink-0 select-none">
+                      {t("panels.catalogModal.account")}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {(["all", "free", "account_required"] as CatalogAccountTag[]).map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          className={chipClass(accountFilter === a)}
+                          onClick={() => setAccountFilter(a)}
+                        >
+                          {a === "all"
+                            ? allChipLabel
+                            : a === "free"
+                              ? t("panels.catalogModal.free")
+                              : t("panels.catalogModal.accountRequired")}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="catalog-scientific-facets-toggle"
+                    aria-expanded={facetsExpanded}
+                    onClick={() => setFacetsExpanded((v) => !v)}
+                    className={cn(
+                      "ml-auto h-6 px-2 rounded-full border inline-flex items-center gap-1 text-xs font-medium shrink-0 cursor-pointer select-none transition-colors duration-fast outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                      facetsExpanded || activeScientificFacetCount > 0
+                        ? "bg-sp-selected border-sp-text text-sp-text"
+                        : "bg-sp-surface border-sp-line text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                    )}
+                  >
+                    <SlidersHorizontal className="h-3 w-3 shrink-0 text-sp-text-muted" />
+                    <span>{t("panels.catalogModal.scientificFacetsToggle")}</span>
+                    {activeScientificFacetCount > 0 && (
+                      <span
+                        data-testid="catalog-scientific-facets-count"
+                        className="px-1.5 py-0 rounded-full bg-sp-surface border border-sp-line text-xs text-sp-text tabular-nums leading-tight"
+                      >
+                        {activeScientificFacetCount}
+                      </span>
+                    )}
+                    {facetsExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
+                    )}
+                  </button>
+                </div>
+
+                {facetsExpanded && (
+                  <div
+                    data-testid="catalog-scientific-facets-panel"
+                    className="shrink-0 px-2.5 py-2 border-b border-sp-line bg-sp-surface-muted/40 flex flex-col gap-1.5"
+                  >
+                    {/* 高程基准 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetVerticalDatum")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(["all", "egm2008", "egm96", "wgs84_ellipsoid"] as VerticalDatumKind[]).map(
+                          (d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              data-testid={`catalog-facet-datum-${d}`}
+                              className={chipClass(scientificFacets.verticalDatum === d)}
+                              onClick={() =>
+                                setScientificFacets((prev) => ({ ...prev, verticalDatum: d }))
+                              }
+                            >
+                              {d === "all" ? allChipLabel : formatVerticalDatumBadge(d, locale)}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 空间分辨率 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetResolution")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(
+                          [
+                            { id: "all", label: allChipLabel },
+                            { id: "sub_10m", label: t("panels.catalogModal.facetResSub10m") },
+                            { id: "10m_30m", label: t("panels.catalogModal.facetRes10to30m") },
+                            { id: "30m_250m", label: t("panels.catalogModal.facetRes30to250m") },
+                            { id: "coarse_or_vector", label: t("panels.catalogModal.facetResCoarseVector") },
+                          ] as Array<{ id: SpatialResolutionTier; label: string }>
+                        ).map((r) => (
+                          <button
+                            key={r.id}
+                            type="button"
+                            data-testid={`catalog-facet-res-${r.id}`}
+                            className={chipClass(scientificFacets.resolutionTier === r.id)}
+                            onClick={() =>
+                              setScientificFacets((prev) => ({ ...prev, resolutionTier: r.id }))
+                            }
+                          >
+                            {r.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 开放许可 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetLicense")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(
+                          [
+                            { id: "all", label: allChipLabel },
+                            { id: "open_free", label: t("panels.catalogModal.facetLicenseOpenFree") },
+                            { id: "open_account", label: t("panels.catalogModal.facetLicenseOpenAccount") },
+                          ] as Array<{ id: CatalogLicenseTier; label: string }>
+                        ).map((l) => (
+                          <button
+                            key={l.id}
+                            type="button"
+                            data-testid={`catalog-facet-license-${l.id}`}
+                            className={chipClass(scientificFacets.licenseTier === l.id)}
+                            onClick={() =>
+                              setScientificFacets((prev) => ({ ...prev, licenseTier: l.id }))
+                            }
+                          >
+                            {l.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 传感器家族 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetSensorFamily")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(
+                          [
+                            { id: "all", label: allChipLabel },
+                            { id: "sar", label: t("panels.catalogModal.facetSensorSar") },
+                            { id: "optical", label: t("panels.catalogModal.facetSensorOptical") },
+                            { id: "dem_altimetry", label: t("panels.catalogModal.facetSensorDemAltimetry") },
+                            { id: "atmospheric_climate", label: t("panels.catalogModal.facetSensorAtmoClimate") },
+                            { id: "geodesy_vector", label: t("panels.catalogModal.facetSensorGeodesyVector") },
+                          ] as Array<{ id: CatalogSensorFamily; label: string }>
+                        ).map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            data-testid={`catalog-facet-sensor-${s.id}`}
+                            className={chipClass(scientificFacets.sensorFamily === s.id)}
+                            onClick={() =>
+                              setScientificFacets((prev) => ({ ...prev, sensorFamily: s.id }))
+                            }
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
           <div
             ref={listContainerRef}
             data-testid="catalog-list-scroll-container"
             onScroll={(e) => {
-              if (!isOpen || lockedToGee || !hydratedForOpen) return;
+              if (!isOpen || lockedToGee || !hydratedForOpen || activeCategory === "open-science") return;
               lastScrollTopRef.current = e.currentTarget.scrollTop;
               if (scrollSaveTimerRef.current !== null) {
                 window.clearTimeout(scrollSaveTimerRef.current);
@@ -1067,7 +1486,7 @@ export function DataSourceCatalogModal({
                 });
               }, 120);
             }}
-            className="flex-1 min-w-0 p-2 overflow-y-auto flex flex-col gap-1 bg-sp-surface"
+            className="flex-1 min-h-0 p-2 overflow-y-auto flex flex-col gap-1 bg-sp-surface"
           >
             {activeCategory === "gee-catalog" && (
               <div className="flex flex-col gap-2 mb-1.5 shrink-0">
@@ -1125,7 +1544,7 @@ export function DataSourceCatalogModal({
                             data-testid={`gee-public-entry-${entry.assetId.replace(/[^a-zA-Z0-9_-]/g, "_")}`}
                             onClick={() => handleSelectGeePublicEntry(entry)}
                             className={cn(
-                              "w-full px-2.5 py-1.5 rounded-[8px] border flex items-center justify-between gap-2 text-left transition-colors cursor-pointer",
+                              "w-full px-2.5 py-1.5 rounded-[8px] border flex items-center justify-between gap-2 text-left transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                               isPicked
                                 ? "border-sp-text bg-sp-selected"
                                 : "border-sp-line bg-sp-surface hover:bg-sp-hover"
@@ -1186,14 +1605,14 @@ export function DataSourceCatalogModal({
                           }
                         }
                       }}
-                      className="flex-1 h-8 rounded px-2 font-mono text-xs bg-sp-surface border border-sp-line text-sp-text placeholder:text-sp-text-muted outline-none focus:border-sp-text"
+                      className="flex-1 h-8 rounded px-2 font-mono text-xs bg-sp-surface border border-sp-line text-sp-text placeholder:text-sp-text-muted outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                     />
                     <button
                       type="button"
                       data-testid="gee-custom-asset-id-submit-btn"
                       disabled={!customGeeAssetId.trim()}
                       onClick={() => handleUseCustomGeeAsset(customGeeAssetId.trim())}
-                      className="h-8 px-3 rounded bg-sp-accent-fill text-sp-accent-ink text-xs font-medium hover:opacity-90 disabled:opacity-40 cursor-pointer shrink-0"
+                      className="h-8 px-3 rounded bg-sp-accent-fill text-sp-accent-ink text-xs font-medium hover:opacity-90 disabled:opacity-40 cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                     >
                       {t("panels.catalogModal.loadBtn")}
                     </button>
@@ -1211,8 +1630,11 @@ export function DataSourceCatalogModal({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setSearchQuery("")}
-                  className="text-xs text-sp-text-muted hover:text-sp-text underline shrink-0 cursor-pointer"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setScientificFacets(DEFAULT_SCIENTIFIC_FACET_FILTERS);
+                  }}
+                  className="text-xs text-sp-text-muted hover:text-sp-text underline shrink-0 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded"
                 >
                   {t("panels.catalogModal.clearBtn")}
                 </button>
@@ -1226,6 +1648,8 @@ export function DataSourceCatalogModal({
                 {(searchQuery.trim().length > 0 ||
                   bandFilter !== "all" ||
                   accountFilter !== "all" ||
+                  activeScientificFacetCount > 0 ||
+                  Boolean(scientificFacets.pinnedOnly) ||
                   (!lockedToGee && activeCategory !== "primary-all")) && (
                   <button
                     type="button"
@@ -1234,11 +1658,12 @@ export function DataSourceCatalogModal({
                       setSearchQuery("");
                       setBandFilter("all");
                       setAccountFilter("all");
+                      setScientificFacets(DEFAULT_SCIENTIFIC_FACET_FILTERS);
                       if (!lockedToGee) {
                         setActiveCategory("primary-all");
                       }
                     }}
-                    className="h-7 px-3 rounded-[8px] border border-sp-line bg-sp-surface-muted text-xs text-sp-text hover:bg-sp-hover cursor-pointer"
+                    className="h-7 px-3 rounded-[8px] border border-sp-line bg-sp-surface-muted text-xs text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                   >
                     {lockedToGee
                       ? t("panels.catalogModal.resetSearchFilter")
@@ -1261,6 +1686,10 @@ export function DataSourceCatalogModal({
                   activeGeePresetId !== null
                     ? item.resourceId === activeGeePresetId
                     : item.resourceId === normalizedCurrentResourceId;
+                const itemProfile = getSourceScientificProfile(item);
+                const isPinned = visiblePinnedIdSet.has(item.resourceId);
+                const isCompared = compareIds.includes(item.resourceId);
+                const compareMaxed = !isCompared && compareIds.length >= MAX_COMPARE_SOURCES;
 
                 return (
                   <div
@@ -1270,7 +1699,7 @@ export function DataSourceCatalogModal({
                     aria-disabled={item.disabled || undefined}
                     data-resource-id={item.resourceId}
                     className={cn(
-                      "relative p-2.5 rounded-[10px] flex items-center justify-between gap-3 cursor-pointer select-none transition-colors duration-fast border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                      "relative p-2.5 rounded-[10px] flex items-center justify-between gap-2.5 cursor-pointer select-none transition-colors duration-fast border outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                       isSelected
                         ? "bg-sp-selected border-sp-line shadow-xs"
                         : "border-transparent hover:bg-sp-hover",
@@ -1283,6 +1712,7 @@ export function DataSourceCatalogModal({
                       if (!item.disabled) handleConfirmSelect(item);
                     }}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === " ") {
                         e.preventDefault();
                         setHighlightedId(item.resourceId);
@@ -1307,6 +1737,14 @@ export function DataSourceCatalogModal({
                             />
                           )}
                         </span>
+                        {itemProfile.verticalDatum && (
+                          <span
+                            data-testid={`catalog-datum-badge-${item.resourceId}`}
+                            className="text-xs px-1.5 py-0 rounded border border-sp-line bg-sp-surface-muted text-sp-text-secondary font-medium shrink-0"
+                          >
+                            {formatVerticalDatumBadge(itemProfile.verticalDatum, locale)}
+                          </span>
+                        )}
                         {isCrossCategorySearch && item.category !== activeCategory && (
                           <span className="text-xs px-1.5 py-0.5 rounded-full bg-sp-surface-muted text-sp-text-muted border border-sp-line shrink-0">
                             {categoryShortLabel(item.category)}
@@ -1326,13 +1764,87 @@ export function DataSourceCatalogModal({
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       {renderStatusBadge(item)}
+                      {!lockedToGee && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`catalog-pin-btn-${item.resourceId}`}
+                            aria-pressed={isPinned}
+                            aria-label={
+                              isPinned
+                                ? t("panels.catalogModal.unpinSource")
+                                : t("panels.catalogModal.pinSource")
+                            }
+                            title={
+                              isPinned
+                                ? t("panels.catalogModal.unpinSource")
+                                : t("panels.catalogModal.pinSource")
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleTogglePin(item.resourceId);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.stopPropagation();
+                              }
+                            }}
+                            className={cn(
+                              "h-6 w-6 rounded-[6px] inline-flex items-center justify-center border transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                              isPinned
+                                ? "border-sp-text bg-sp-selected text-sp-text"
+                                : "border-transparent text-sp-text-muted hover:text-sp-text hover:bg-sp-surface-muted"
+                            )}
+                          >
+                            <Pin className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`catalog-compare-btn-${item.resourceId}`}
+                            aria-pressed={isCompared}
+                            disabled={compareMaxed}
+                            aria-label={
+                              isCompared
+                                ? t("panels.catalogModal.compareToggleRemove")
+                                : compareMaxed
+                                  ? t("panels.catalogModal.compareToggleMax")
+                                  : t("panels.catalogModal.compareToggleAdd")
+                            }
+                            title={
+                              isCompared
+                                ? t("panels.catalogModal.compareToggleRemove")
+                                : compareMaxed
+                                  ? t("panels.catalogModal.compareToggleMax")
+                                  : t("panels.catalogModal.compareToggleAdd")
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleCompare(item.resourceId);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.stopPropagation();
+                              }
+                            }}
+                            className={cn(
+                              "h-6 w-6 rounded-[6px] inline-flex items-center justify-center border transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                              isCompared
+                                ? "border-sp-text bg-sp-selected text-sp-text"
+                                : "border-transparent text-sp-text-muted hover:text-sp-text hover:bg-sp-surface-muted"
+                            )}
+                          >
+                            <Columns2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
                 );
               })
             )}
+          </div>
           </div>
 
           {/* 右栏：条目详情与置底确认按钮 */}
@@ -1392,6 +1904,29 @@ export function DataSourceCatalogModal({
                         </span>
                       </div>
                     )}
+                    {currentItemProfile && (
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-sp-text-muted shrink-0">
+                          {t("panels.catalogModal.metaResolution")}
+                        </span>
+                        <span className="text-sp-text font-medium text-right">
+                          {currentItemProfile.resolutionLabel[locale]}
+                        </span>
+                      </div>
+                    )}
+                    {currentItemProfile?.verticalDatum && (
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-sp-text-muted shrink-0">
+                          {t("panels.catalogModal.metaVerticalDatum")}
+                        </span>
+                        <span
+                          data-testid="detail-vertical-datum-value"
+                          className="text-sp-text font-medium text-right"
+                        >
+                          {formatVerticalDatumBadge(currentItemProfile.verticalDatum, locale)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex items-start justify-between gap-2">
                       <span className="text-sp-text-muted shrink-0">
                         {t("panels.catalogModal.metaAccount")}
@@ -1400,6 +1935,16 @@ export function DataSourceCatalogModal({
                         {currentItem.accountText}
                       </span>
                     </div>
+                    {currentItemProfile && (
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-sp-text-muted shrink-0">
+                          {t("panels.catalogModal.metaLicense")}
+                        </span>
+                        <span className="text-sp-text font-medium text-right">
+                          {currentItemProfile.licenseLabel[locale]}
+                        </span>
+                      </div>
+                    )}
                     {currentItem.geeAssetId && (
                       <div className="flex items-start justify-between gap-2">
                         <span className="text-sp-text-muted shrink-0">
@@ -1444,7 +1989,7 @@ export function DataSourceCatalogModal({
                               isGeeSource ? "gee" : configuredAccountIds[0]
                             )
                           }
-                          className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
+                          className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                         >
                           <KeyRound className="h-3 w-3" />
                           <span>
@@ -1460,7 +2005,7 @@ export function DataSourceCatalogModal({
                           onClick={() => {
                             void openExternalUrl(portalUrl).catch(() => {});
                           }}
-                          className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
+                          className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                         >
                           <ExternalLink className="h-3 w-3" />
                           <span>
@@ -1496,7 +2041,7 @@ export function DataSourceCatalogModal({
                             currentItem.requiredAccountIds?.[0] || "earthdata"
                           )
                         }
-                        className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
+                        className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                       >
                         <KeyRound className="h-3 w-3" />
                         <span>{t("panels.catalogModal.gotoDataAccountsBtn")}</span>
@@ -1567,7 +2112,7 @@ export function DataSourceCatalogModal({
                     type="button"
                     data-testid="catalog-confirm-use-btn"
                     disabled={currentItem.disabled}
-                    className="eo-tactile-primary w-full h-9 rounded-[8px] bg-sp-accent-fill text-sp-accent-ink text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-1"
+                    className="eo-tactile-primary w-full h-9 rounded-[8px] bg-sp-accent-fill text-sp-accent-ink text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                     onClick={() => handleConfirmSelect(currentItem)}
                   >
                     <span>{t("panels.catalogModal.useThisSource")}</span>
@@ -1577,7 +2122,68 @@ export function DataSourceCatalogModal({
               </>
             ) : null}
           </div>
+            </>
+          )}
         </div>
+
+        {/* 底部多数据源对比栏 */}
+        {!lockedToGee && !isOpenScienceMode && !isCompareOpen && comparedItems.length > 0 && (
+          <div
+            data-testid="catalog-comparison-bar"
+            className="shrink-0 h-11 px-3 border-t border-sp-line bg-sp-surface-muted flex items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
+              <span className="font-medium text-sp-text shrink-0 tabular-nums">
+                {t("panels.catalogModal.compareBarTitle", { count: comparedItems.length })}
+              </span>
+              <div className="flex items-center gap-1 min-w-0">
+                {comparedItems.map((item) => (
+                  <span
+                    key={item.resourceId}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-sp-line bg-sp-surface text-xs text-sp-text-secondary shrink-0"
+                  >
+                    <span className="truncate max-w-[120px]">{item.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleCompare(item.resourceId)}
+                      aria-label={t("panels.catalogModal.compareToggleRemove")}
+                      className="text-sp-text-muted hover:text-sp-text cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="catalog-clear-comparison-btn"
+                onClick={() => setCompareIds([])}
+                className="h-7 px-2 rounded-[6px] text-xs text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+              >
+                {t("panels.catalogModal.compareBarClear")}
+              </button>
+              <button
+                type="button"
+                data-testid="catalog-open-comparison-btn"
+                disabled={comparedItems.length < 2}
+                title={
+                  comparedItems.length < 2
+                    ? t("panels.catalogModal.compareBarMinHint")
+                    : undefined
+                }
+                onClick={() => setIsCompareOpen(true)}
+                className="h-7 px-3 rounded-[6px] bg-sp-accent-fill text-sp-accent-ink text-xs font-medium hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+              >
+                <Columns2 className="h-3.5 w-3.5" />
+                <span>
+                  {t("panels.catalogModal.compareBarAction", { count: comparedItems.length })}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </ModalOverlay>
   );
