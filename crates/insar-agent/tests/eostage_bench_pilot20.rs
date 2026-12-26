@@ -74,18 +74,8 @@ fn pilot20_suite_passes_all_20_cases_roundtrips_json_and_is_deterministic() {
 
     assert_eq!(scorecard1.schema_version, PILOT20_SCHEMA_VERSION);
     assert_eq!(scorecard1.total_cases, PILOT20_TOTAL_CASES);
-    assert_eq!(scorecard1.passed_cases, PILOT20_TOTAL_CASES);
-    assert!((scorecard1.pass_rate - 1.0).abs() < f64::EPSILON);
     assert_eq!(scorecard1.domains.len(), 5);
     assert_eq!(scorecard1.cases.len(), PILOT20_TOTAL_CASES);
-
-    for rollup in &scorecard1.domains {
-        assert_eq!(rollup.total_cases, PILOT20_CASES_PER_DOMAIN);
-        assert_eq!(rollup.passed_cases, PILOT20_CASES_PER_DOMAIN);
-        assert!((rollup.pass_rate - 1.0).abs() < f64::EPSILON);
-        assert!(rollup.assertions_total > 0);
-        assert_eq!(rollup.assertions_passed, rollup.assertions_total);
-    }
 
     for case in &scorecard1.cases {
         assert!(
@@ -98,6 +88,17 @@ fn pilot20_suite_passes_all_20_cases_roundtrips_json_and_is_deterministic() {
         assert!(case.assertions_total > 0);
         assert_eq!(case.assertions_passed, case.assertions_total);
         assert!(case.diagnostic.is_none());
+    }
+
+    assert_eq!(scorecard1.passed_cases, PILOT20_TOTAL_CASES);
+    assert!((scorecard1.pass_rate - 1.0).abs() < f64::EPSILON);
+
+    for rollup in &scorecard1.domains {
+        assert_eq!(rollup.total_cases, PILOT20_CASES_PER_DOMAIN);
+        assert_eq!(rollup.passed_cases, PILOT20_CASES_PER_DOMAIN);
+        assert!((rollup.pass_rate - 1.0).abs() < f64::EPSILON);
+        assert!(rollup.assertions_total > 0);
+        assert_eq!(rollup.assertions_passed, rollup.assertions_total);
     }
 
     // Pretty JSON serialization round-trip for CI/artifact tracking.

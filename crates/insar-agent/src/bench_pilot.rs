@@ -439,7 +439,10 @@ fn run_case(case_id: &str, case_dir: &Path, acc: &mut CheckAccumulator) {
 
 fn case_d1_01_epsg4326_metric_mismatch(acc: &mut CheckAccumulator) {
     let rec = recommend_metric_crs(114.3, 30.6, None);
-    acc.check(rec.epsg == 32_650, "UTM recommendation should be EPSG:32650");
+    acc.check(
+        rec.epsg == 32_650,
+        "UTM recommendation should be EPSG:32650",
+    );
     acc.check(rec.code == "EPSG:32650", "CRS code string should match");
     acc.check(rec.kind == "utm", "CRS kind should be utm");
 
@@ -864,7 +867,8 @@ fn case_d2_03_constant_array_vs_mask_opt_in(acc: &mut CheckAccumulator) {
 
     let custom_mask = make_const_artifact("scratch/outputs/region_id.tif", 1.0, "uint8");
     let custom_default = postflight_geo_compute(std::slice::from_ref(&custom_mask));
-    let custom_opt_in = postflight_geo_compute_with_options(std::slice::from_ref(&custom_mask), true);
+    let custom_opt_in =
+        postflight_geo_compute_with_options(std::slice::from_ref(&custom_mask), true);
     acc.check(
         custom_default.has_blocking(),
         "non-canonical constant raster must block when allow_constant_mask=false",
@@ -978,7 +982,8 @@ fn case_d2_04_zero_valid_elevation_vs_nodata(acc: &mut CheckAccumulator) {
 
 fn case_d3_01_spill_and_blob_externalization(case_dir: &Path, acc: &mut CheckAccumulator) {
     let spiller = ArtifactSpiller::with_default_policy(case_dir.to_path_buf());
-    let big_text = "insar_coherence_row=0.8421\n".repeat(1_200);
+    // 27 bytes * 1,500 = 40,500 bytes (> DEFAULT_INLINE_MAX_BYTES = 32,768).
+    let big_text = "insar_coherence_row=0.8421\n".repeat(1_500);
     match spiller.spill_text_if_needed("bench-run-01", 1, &big_text) {
         Ok(SpillOutcome::Spilled {
             handle,
@@ -1008,7 +1013,10 @@ fn case_d3_01_spill_and_blob_externalization(case_dir: &Path, acc: &mut CheckAcc
             }
         }
         Ok(SpillOutcome::Inline(_)) => {
-            acc.check(false, "oversized tool output should spill rather than inline");
+            acc.check(
+                false,
+                "oversized tool output should spill rather than inline",
+            );
         }
         Err(err) => acc.check(false, format!("spill_text_if_needed failed: {err}")),
     }
@@ -1181,10 +1189,17 @@ fn case_d3_03_stage1_pruning_integrity(case_dir: &Path, acc: &mut CheckAccumulat
         "pruned message keeps handle while exempt, error, and recent outputs stay intact",
     );
 
-    let snapshot_after_first = msgs.clone();
+    let snapshot_after_first: Vec<(String, String)> = msgs
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
     let rep2 = prune_tool_outputs(&mut msgs, Some(&spiller), "prune-run-01", &policy);
+    let after_second: Vec<(String, String)> = msgs
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
     acc.check(
-        !rep2.applied && rep2.pruned_count == 0 && msgs == snapshot_after_first,
+        !rep2.applied && rep2.pruned_count == 0 && after_second == snapshot_after_first,
         "Stage-1 pruning must be strictly idempotent on repeated passes",
     );
 }
@@ -1236,7 +1251,11 @@ fn case_d3_04_four_protocol_wire_safety(acc: &mut CheckAccumulator) {
         Protocol::GoogleGemini,
     ];
     for proto in protocols {
-        let route = ModelRoute::new(proto, "https://api.example.invalid/v1", "eostage-test-model");
+        let route = ModelRoute::new(
+            proto,
+            "https://api.example.invalid/v1",
+            "eostage-test-model",
+        );
         match route.and_then(|r| r.request(&sent, &[])) {
             Ok((_url, body)) => {
                 let safe_ok = run::safe_value(&body).ok().as_ref() == Some(&body);
@@ -1255,7 +1274,7 @@ fn case_d3_04_four_protocol_wire_safety(acc: &mut CheckAccumulator) {
             }
             Err(err) => acc.check(
                 false,
-                format!("protocol {proto:?} route build failed: {err}"),
+                format!("protocol {proto:?} route build failed: {err:?}"),
             ),
         }
     }
@@ -1381,7 +1400,10 @@ fn case_d4_02_non_destructive_fork_dag(case_dir: &Path, acc: &mut CheckAccumulat
         lineage_head_sha256: None,
         branch_summary: None,
     });
-    acc.check(cp1.is_ok() && cp2.is_ok(), "main branch checkpoints succeed");
+    acc.check(
+        cp1.is_ok() && cp2.is_ok(),
+        "main branch checkpoints succeed",
+    );
 
     let fork_res = store.rewind(RewindRequest {
         session_id: "sess-d4-02".to_owned(),
@@ -1418,11 +1440,15 @@ fn case_d4_02_non_destructive_fork_dag(case_dir: &Path, acc: &mut CheckAccumulat
     });
     acc.check(cp_fork.is_ok(), "fork checkpoint capture must succeed");
 
-    let ancestors = store.ancestors("sess-d4-02", "cp-fork-1").unwrap_or_default();
+    let ancestors = store
+        .ancestors("sess-d4-02", "cp-fork-1")
+        .unwrap_or_default();
     let children = store.children("sess-d4-02", "cp-root").unwrap_or_default();
     let branches = store.list_branches("sess-d4-02").unwrap_or_default();
     acc.check(
-        ancestors.len() == 2 && ancestors[0].checkpoint_id == "cp-fork-1" && ancestors[1].checkpoint_id == "cp-root",
+        ancestors.len() == 2
+            && ancestors[0].checkpoint_id == "cp-fork-1"
+            && ancestors[1].checkpoint_id == "cp-root",
         "ancestors(cp-fork-1) must walk [cp-fork-1, cp-root]",
     );
     acc.check(
@@ -1811,7 +1837,10 @@ fn case_d5_03_readonly_verify_and_taint_gate(acc: &mut CheckAccumulator) {
         "readonly_verify": true,
         "target": "remote"
     });
-    for (label, payload) in [("inline script_content", bad_inline), ("remote target", bad_remote)] {
+    for (label, payload) in [
+        ("inline script_content", bad_inline),
+        ("remote target", bad_remote),
+    ] {
         let dec = SubagentToolPolicy::authorize_tool_call(
             SubagentRole::Verifier,
             1,
