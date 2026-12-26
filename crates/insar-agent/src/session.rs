@@ -1742,7 +1742,7 @@ propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input �
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
 面对长周期或跨阶段复合目标（2–6 个阶段目标）时，应使用 goal_manifest（先 define 初始化，再到 bind 严格区分状态：找到候选数据标 candidates_ready 并绑 batch_id、已建任务未验证落盘标 task_created 并绑 task_id、确认任务完成/文件落盘标 delivered 并绑 task_id，最后 check 核对）；零散单次只读查询或简单单步问答不要创建 goal_manifest；仅 task_created 不代表已交付，未完成项必须如实逐项说明。\
-当用户要求查看本地目录内容（审计、去重、盘点下载景）时，直接调用 scan_local_directory（只读目录审计）；当用户要求把整理好的表格、报告、矢量成果落成文件时，使用 propose_plan 提交 export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）步骤，经写权限确认后再执行；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
+当用户要求查看本地目录内容（审计、去重、盘点下载景）时，直接调用 scan_local_directory（只读目录审计）；当用户要求把整理好的表格、报告、矢量成果落成文件时，使用 propose_plan 提交 export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）步骤，经写权限确认后再执行；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；导出当前工作区 AOI 边界时直接传 use_working_aoi: true（不要手工抄写坐标顶点，主机无损全精度导出）；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -1949,6 +1949,8 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
                     "description": "文件名（不含扩展名），例如 footprints；扩展名按 format 自动补齐"},
                 "format": {"type": "string", "enum": ["geojson", "kml", "kmz", "shp"],
                     "description": "矢量格式：geojson（RFC 7946）、kml（OGC 2.2）、kmz（zip 包内 doc.kml）或 shp（Shapefile 组合）"},
+                "use_working_aoi": {"type": "boolean",
+                    "description": "可选；为 true 时直接无损读取当前会话/工作区绑定的完整精度 working_aoi 多边形并导出（零顶点截断）；与 features、batch_id 互斥"},
                 "features": {"anyOf": [
                     {"type": "object", "description": "GeoJSON FeatureCollection"},
                     {"type": "array", "items": {"type": "object"}, "description": "要素数组"},
@@ -1957,7 +1959,7 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
                 "output_dir": {"type": "string", "maxLength": 1024,
                     "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
                 "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
-                    "description": "可选；直接读取本会话冻结批次中带真实足迹的景并导出（零手工复制）；给出时不得同时给 features"},
+                    "description": "可选；直接读取本会话冻结批次中带真实范围的景并导出（零手工复制）；给出时不得同时给 features 或 use_working_aoi"},
                 "selected_only": {"type": "boolean",
                     "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
             }),
@@ -3913,12 +3915,16 @@ fn card_snapshot(
                 },
                 "estimated_bytes": Value::Null,
                 "output_dir": input.get("output_dir"),
-                "result_count": input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
-                    input.get("rows").and_then(Value::as_array).map(|rows| json!(rows.len()))
-                        .or_else(|| input.get("features").map(|features| {
-                            features.as_array().map(|items| json!(items.len())).unwrap_or(Value::Null)
-                        })).unwrap_or(Value::Null)
-                }),
+                "result_count": if input.get("use_working_aoi") == Some(&json!(true)) {
+                    json!(1)
+                } else {
+                    input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
+                        input.get("rows").and_then(Value::as_array).map(|rows| json!(rows.len()))
+                            .or_else(|| input.get("features").map(|features| {
+                                features.as_array().map(|items| json!(items.len())).unwrap_or(Value::Null)
+                            })).unwrap_or(Value::Null)
+                    })
+                },
                 "already_queued_count": Value::Null,
                 "orbit_directions": [],
                 "selected_items_preview": [],
@@ -16438,6 +16444,22 @@ where
                 if let Some(problem) = host::input_problem(tool_id, &validation_input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
+                if tool_id == "export_spatial_vector"
+                    && validation_input.get("use_working_aoi") == Some(&json!(true))
+                {
+                    let bound_aoi = match staged_working_aoi.as_ref() {
+                        Some(staged) => Some(staged.clone()),
+                        None => self.session_working_aoi_if_initialized(session_id),
+                    };
+                    let has_geom = bound_aoi
+                        .as_ref()
+                        .is_some_and(|aoi| aoi::geometry(aoi).is_some());
+                    if !has_geom {
+                        return Err(refuse("aoi_unavailable").detail(
+                            "no working_aoi is currently bound; set a working AOI first (working_aoi_set) or select one on the map before exporting",
+                        ));
+                    }
+                }
             }
             let default_label = if tool_id == "working_aoi_set" {
                 if input.get("clear") == Some(&json!(true)) {
@@ -18018,6 +18040,13 @@ where
                         } else {
                             Ok(None)
                         };
+                        let working_aoi_for_export = if tool_id == "export_spatial_vector"
+                            && input.get("use_working_aoi") == Some(&json!(true))
+                        {
+                            self.session_working_aoi_if_initialized(&session_id)
+                        } else {
+                            None
+                        };
                         match batch_items {
                             Ok(batch_items) => {
                                 let Parked { state, .. } = &mut parked;
@@ -18033,6 +18062,7 @@ where
                                     &at,
                                     &executor::SubmitContext {
                                         batch_items: batch_items.as_deref(),
+                                        working_aoi: working_aoi_for_export.as_ref(),
                                     },
                                     |kind, payload| {
                                         Self::with_shared_writer(writer, state_force_sealed, |w| {

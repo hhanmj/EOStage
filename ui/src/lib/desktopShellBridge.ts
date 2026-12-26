@@ -2278,6 +2278,9 @@ export type DesktopApplicationBridge = {
   saveLocalFileAs?(
     path: string,
   ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  exportWorkbenchVector?(
+    request: Record<string, unknown>,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   copyLocalFilePath?(
     path: string,
   ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;

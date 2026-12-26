@@ -778,6 +778,18 @@ impl UnifiedApplication for DesktopGeeAgentService {
         let request: insar_agent::local_files::ExportVectorInput =
             serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
         let root = self.inner.application_default_output_root().ok().flatten();
+        if request.use_working_aoi == Some(true) {
+            let working_aoi = self.inner.application_working_aoi()?;
+            return insar_agent::local_files::export_spatial_vector_from_working_aoi(
+                &request.filename,
+                &request.format,
+                request.output_dir.as_deref(),
+                &working_aoi,
+                root.as_deref(),
+            )
+            .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from);
+        }
         insar_agent::local_files::export_spatial_vector(&request, root.as_deref())
             .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
             .map_err(ErrorClass::from)

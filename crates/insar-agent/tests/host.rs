@@ -878,3 +878,85 @@ fn service_readiness_keeps_the_closed_agent_category_projection() {
     assert!(observed.summary.get("credential_presence").is_none());
     assert!(observed.summary.get("upstream_status").is_none());
 }
+
+#[test]
+fn spatial_vector_input_handles_use_working_aoi_and_mutual_exclusion() {
+    let working = json!({"use_working_aoi": true, "filename": "honghe_aoi", "format": "geojson"});
+    assert_eq!(
+        insar_agent::host::input_problem("export_spatial_vector", &working),
+        None
+    );
+
+    let with_features = json!({
+        "use_working_aoi": true,
+        "filename": "honghe_aoi",
+        "format": "geojson",
+        "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [103.0, 23.0]}, "properties": {}}]
+    });
+    assert!(insar_agent::host::input_problem("export_spatial_vector", &with_features)
+        .as_deref()
+        .is_some_and(|msg| msg.contains("use_working_aoi") && msg.contains("features")));
+
+    let with_batch = json!({
+        "use_working_aoi": true,
+        "filename": "honghe_aoi",
+        "format": "geojson",
+        "batch_id": "batch-1"
+    });
+    assert!(insar_agent::host::input_problem("export_spatial_vector", &with_batch)
+        .as_deref()
+        .is_some_and(|msg| msg.contains("use_working_aoi") && msg.contains("batch_id")));
+
+    let dir = std::env::temp_dir().join(format!(
+        "eostage-host-working-aoi-export-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_str = dir.to_string_lossy().to_string();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut port = HostPort::new(FakeService(Arc::clone(&calls)));
+    let input = json!({
+        "use_working_aoi": true,
+        "filename": "honghe_host",
+        "format": "geojson",
+        "output_dir": dir_str,
+        "event_id": "evt-1"
+    });
+
+    // Missing working_aoi in SubmitContext -> rejected cleanly
+    assert_eq!(
+        port.submit_with_context(
+            "application_export_spatial_vector",
+            &input,
+            &insar_agent::executor::SubmitContext::default(),
+        )
+        .err(),
+        Some(ErrorClass::InvalidParameters)
+    );
+
+    // Bound working_aoi in SubmitContext -> exported cleanly
+    let aoi = json!({
+        "state": "active",
+        "display_name": "红河州",
+        "geojson": {
+            "type": "Polygon",
+            "coordinates": [[[102.0, 22.5], [104.0, 22.5], [104.0, 24.5], [102.0, 24.5], [102.0, 22.5]]]
+        }
+    });
+    let outcome = port
+        .submit_with_context(
+            "application_export_spatial_vector",
+            &input,
+            &insar_agent::executor::SubmitContext {
+                batch_items: None,
+                working_aoi: Some(&aoi),
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.summary["ok"], json!(true));
+    assert_eq!(outcome.summary["export"]["feature_count"], json!(1));
+    assert_eq!(outcome.summary["export"]["format"], json!("geojson"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

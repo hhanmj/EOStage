@@ -719,6 +719,7 @@ type ApplicationCommand =
   | "application_preview_file_artifact"
   | "application_open_local_file_with"
   | "application_save_local_file_as"
+  | "application_export_workbench_vector"
   | "application_copy_local_file_path"
   | "application_copy_local_files_to_clipboard"
   | "application_open_local_dir_in_terminal"
@@ -3931,6 +3932,19 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const exportWorkbenchVector = async (request: Record<string, unknown>) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_export_workbench_vector", { request }),
+      );
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? (record as DesktopNativeJsonResult)
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
   const copyLocalFilePath = async (path: string) => {
     try {
       const record = asRecord(
@@ -5193,6 +5207,7 @@ export function createTauriDesktopShellBridge(
       previewFileArtifact,
       openLocalFileWith,
       saveLocalFileAs,
+      exportWorkbenchVector,
       copyLocalFilePath,
       copyLocalFilesToClipboard,
       openLocalDirInTerminal,

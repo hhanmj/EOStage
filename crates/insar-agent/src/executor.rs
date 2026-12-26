@@ -114,11 +114,13 @@ pub struct ReadContext {
     pub message_file: Option<PathBuf>,
 }
 
-/// Host-only inputs for an already-authorized write. Batch rows are loaded by
-/// the session after its ownership check; they never come from model input.
+/// Host-only inputs for an already-authorized write. Batch rows and full-precision
+/// working AOI geometries are loaded by the session after its ownership check;
+/// they never come from model input.
 #[derive(Default)]
 pub struct SubmitContext<'a> {
     pub batch_items: Option<&'a [Value]>,
+    pub working_aoi: Option<&'a Value>,
 }
 
 /// Desktop host composes this adapter from its one ApplicationService instance;

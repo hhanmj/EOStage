@@ -60,15 +60,19 @@ import {
 import {
   advanceWorkingAoiMutationEpoch,
   captureWorkingAoiMutationEpoch,
+  exportWorkbenchVector,
   isCancelledWorkingAoiResult,
   isTauriDesktopHost,
   openExternalUrl,
   previewAoiFile,
+  revealLocalFile,
   setWorkingAoi,
   type AoiPreviewOk,
   type Bbox,
+  type ExportWorkbenchVectorResult,
   type Json,
   type SceneRow,
+  type SpatialVectorExportFormat,
 } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "@/components/desktop/VectorFeaturePickerModal";
 import {
@@ -231,7 +235,10 @@ import {
   MAP_DESC_COLOR,
   MAP_GENERAL_FOOTPRINT_COLOR,
 } from "@/lib/sceneFootprintColor";
-import { GisLayerManagerPanel } from "@/components/map/GisLayerManagerPanel";
+import {
+  deriveVectorExportFilenameStem,
+  GisLayerManagerPanel,
+} from "@/components/map/GisLayerManagerPanel";
 import {
   RasterColorbarLegendCard,
   type RasterColorbarLegendEntry,
@@ -3373,6 +3380,28 @@ function WorkbenchMapComponent({
         (effectiveGeodataOverlay.previewDataUrl && isValidBbox(renderedGeodataOverlayBbox))),
   );
 
+  const handleExportGisLayerVector = useCallback(
+    async (
+      layer: { title: string },
+      format: SpatialVectorExportFormat,
+      features: Record<string, unknown>[],
+    ): Promise<ExportWorkbenchVectorResult> => {
+      if (!isTauriDesktopHost()) {
+        return { ok: false, error: t("panels.map.layerManagerExportDesktopOnly") };
+      }
+      return exportWorkbenchVector({
+        format,
+        filename: deriveVectorExportFilenameStem(layer.title),
+        features,
+      });
+    },
+    [t],
+  );
+
+  const handleRevealExportedFile = useCallback((path: string) => {
+    void revealLocalFile(path);
+  }, []);
+
   const derivedMapLayerInputs = useMemo<DerivedMapLayerInput[]>(() => {
     const inputs: DerivedMapLayerInput[] = [];
     if (isValidBbox(aoiBbox)) {
@@ -3393,7 +3422,7 @@ function WorkbenchMapComponent({
         status: "ready",
         capabilities: { flat: true, globe: true },
         legend: { items: [{ label: translateNow("panels.map.customAoi"), color: "#facc15" }] },
-        source: { bbox: aoiBbox },
+        source: { bbox: aoiBbox, geojson: aoiGeometry ?? null },
       });
     }
     if (scenes.length > 0) {
@@ -3483,6 +3512,7 @@ function WorkbenchMapComponent({
             } as Bbox,
             imageUrl: geeLayer.previewDataUrl,
             tileUrlTemplate: geeLayer.tileUrlTemplate,
+            geojson: isVector ? (geeLayer.vectorGeoJson ?? null) : null,
             geeLayerId: geeLayer.id,
         },
       });
@@ -3655,7 +3685,7 @@ function WorkbenchMapComponent({
     return inputs;
   }, [
     mapWorkspaceId,
-    aoiBbox, aoiName, aoiKind, scenes, sceneBbox, orbitLabels, pinnedPreviews,
+    aoiBbox, aoiGeometry, aoiName, aoiKind, scenes, sceneBbox, orbitLabels, pinnedPreviews,
     geeLayerSnap.layers, extraFootprintLayers, hasGeodataOverlayAvailable,
     effectiveGeodataOverlay, geodataOverlayVisible, activeLocalPmTiles, localPmTilesVisible,
     effectiveLayerKey, effectiveAnnotations, hasTiandituToken, terrainEnabled, t,
@@ -6299,6 +6329,8 @@ function WorkbenchMapComponent({
             onClearLocalPmTiles={() => updateActiveLocalPmTiles(null)}
             onClearPinnedPreviews={onClearPinnedPreviews}
             onRemovePinnedPreview={onRemovePinnedPreview}
+            onExportVectorLayer={handleExportGisLayerVector}
+            onRevealExportedFile={handleRevealExportedFile}
           />
         </div>
       )}

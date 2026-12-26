@@ -1985,6 +1985,10 @@ pub struct ExportVectorInput {
     pub batch_id: Option<String>,
     #[serde(default)]
     pub selected_only: Option<bool>,
+    /// Export the current session/workspace full-precision working AOI directly
+    /// (lossless, zero LLM vertex copying). Mutually exclusive with `features` and `batch_id`.
+    #[serde(default)]
+    pub use_working_aoi: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2956,11 +2960,30 @@ pub fn export_spatial_vector(
             "unsupported vector format; supported formats are geojson, kml, kmz and shp".into(),
         ));
     }
-    check_batch_exclusive(
-        input.batch_id.as_deref(),
-        input.features.is_object() || input.features.is_array(),
-        "features",
-    )?;
+    let has_features = input.features.is_object() || input.features.is_array();
+    let has_batch = input
+        .batch_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+    if input.use_working_aoi == Some(true) {
+        if has_batch {
+            return Err(LocalFileError::Invalid(
+                "use_working_aoi",
+                "use_working_aoi and batch_id cannot be given together; use use_working_aoi alone, batch_id alone, or features alone".into(),
+            ));
+        }
+        if has_features {
+            return Err(LocalFileError::Invalid(
+                "use_working_aoi",
+                "use_working_aoi and features cannot be given together; use use_working_aoi alone, batch_id alone, or features alone".into(),
+            ));
+        }
+        return Err(LocalFileError::Invalid(
+            "use_working_aoi",
+            "the host must resolve the bound working_aoi before export; call through the session tool path".into(),
+        ));
+    }
+    check_batch_exclusive(input.batch_id.as_deref(), has_features, "features")?;
     if let Some(batch_id) = input.batch_id.as_deref() {
         if batch_id.trim().is_empty() {
             return Err(LocalFileError::Invalid(
@@ -3391,6 +3414,118 @@ pub fn export_spatial_vector_from_batch(
             skipped_without_geometry_count: skipped,
         },
     ))
+}
+
+/// Convert a bound session/workspace `working_aoi` JSON payload into a single
+/// lossless GeoJSON `Feature`, preserving every vertex of the underlying
+/// geometry plus available AOI metadata properties (`name`, `label`,
+/// `area_km2`, `source`, `bbox`).
+pub fn working_aoi_to_feature(working_aoi: &Value) -> Result<Value, LocalFileError> {
+    if working_aoi.is_null()
+        || working_aoi.get("state").and_then(Value::as_str) == Some("none")
+    {
+        return Err(LocalFileError::Invalid(
+            "use_working_aoi",
+            "no working_aoi is currently bound; set a working AOI first before exporting".into(),
+        ));
+    }
+    let Some(geometry) = crate::aoi::geometry(working_aoi) else {
+        return Err(LocalFileError::Invalid(
+            "use_working_aoi",
+            "no working_aoi geometry is currently bound; set a working AOI first before exporting"
+                .into(),
+        ));
+    };
+    let mut props = working_aoi
+        .get("properties")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if !props.contains_key("name") {
+        if let Some(name) = crate::aoi::name(working_aoi) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                props.insert("name".into(), Value::String(trimmed.to_owned()));
+            }
+        }
+    }
+    if !props.contains_key("label") {
+        let label = working_aoi
+            .get("label")
+            .and_then(Value::as_str)
+            .or_else(|| working_aoi.get("display_name").and_then(Value::as_str))
+            .or_else(|| props.get("name").and_then(Value::as_str));
+        if let Some(label) = label.map(str::trim).filter(|value| !value.is_empty()) {
+            props.insert("label".into(), Value::String(label.to_owned()));
+        }
+    }
+    if !props.contains_key("area_km2") {
+        let area = working_aoi
+            .get("area_km2")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| json!((v * 10.0).round() / 10.0))
+            .unwrap_or_else(|| crate::aoi::area_km2(Some(geometry)));
+        if !area.is_null() {
+            props.insert("area_km2".into(), area);
+        }
+    }
+    if !props.contains_key("source") {
+        let source = working_aoi
+            .get("source")
+            .and_then(Value::as_str)
+            .or_else(|| working_aoi.get("admin_code").and_then(Value::as_str));
+        if let Some(source) = source.map(str::trim).filter(|value| !value.is_empty()) {
+            props.insert("source".into(), Value::String(source.to_owned()));
+        }
+    }
+    if !props.contains_key("bbox") {
+        let bbox = working_aoi
+            .get("bbox")
+            .and_then(Value::as_array)
+            .filter(|arr| arr.len() == 4 && arr.iter().all(|v| v.as_f64().is_some()))
+            .map(|arr| Value::Array(arr.clone()))
+            .unwrap_or_else(|| crate::aoi::bbox(Some(geometry)));
+        if !bbox.is_null() {
+            props.insert("bbox".into(), bbox);
+        }
+    }
+    Ok(json!({
+        "type": "Feature",
+        "geometry": Value::Object(geometry.clone()),
+        "properties": Value::Object(props),
+    }))
+}
+
+/// Export the current session/workspace `working_aoi` straight to GeoJSON, KML,
+/// KMZ, or Shapefile without any vertex simplification or LLM copying.
+pub fn export_spatial_vector_from_working_aoi(
+    filename: &str,
+    format: &str,
+    output_dir: Option<&str>,
+    working_aoi: &Value,
+    default_root: Option<&str>,
+) -> Result<(PathBuf, VectorExport), LocalFileError> {
+    if !VECTOR_FORMATS.contains(&format) {
+        return Err(LocalFileError::Invalid(
+            "format",
+            "unsupported vector format; supported formats are geojson, kml, kmz and shp".into(),
+        ));
+    }
+    let feature = working_aoi_to_feature(working_aoi)?;
+    let request = ExportVectorInput {
+        filename: filename.to_owned(),
+        format: format.to_owned(),
+        features: json!({
+            "type": "FeatureCollection",
+            "features": [feature],
+        }),
+        output_dir: output_dir.map(str::to_owned),
+        batch_id: None,
+        selected_only: None,
+        use_working_aoi: None,
+    };
+    export_spatial_vector(&request, default_root)
 }
 
 #[cfg(test)]
@@ -5382,5 +5517,174 @@ mod tests {
             assert!(write_atomic_in_place(&link_path, b"evil", &policy).is_err());
             assert!(!mount.join("target.py").exists());
         }
+    }
+
+    fn build_dense_working_aoi(vertex_count: usize) -> Value {
+        let mut ring = Vec::with_capacity(vertex_count + 1);
+        let center_lon = 103.3748_f64;
+        let center_lat = 23.3642_f64;
+        for i in 0..vertex_count {
+            let theta = 2.0 * std::f64::consts::PI * (i as f64) / (vertex_count as f64);
+            let r = 0.45 + 0.08 * (7.0 * theta).sin();
+            let lon = center_lon + r * theta.cos();
+            let lat = center_lat + r * 0.72 * theta.sin();
+            ring.push(json!([lon, lat]));
+        }
+        ring.push(ring[0].clone());
+        json!({
+            "state": "active",
+            "display_name": "红河哈尼族彝族自治州",
+            "label": "红河州行政边界",
+            "source": "datav:532500",
+            "area_km2": 32931.0,
+            "bbox": [101.78, 22.43, 104.26, 24.57],
+            "geojson": {
+                "type": "Polygon",
+                "coordinates": [ring],
+            }
+        })
+    }
+
+    #[test]
+    fn working_aoi_export_preserves_2400_vertex_polygon_losslessly_across_all_formats() {
+        let dir = unique_dir("working-aoi-2400");
+        let dir_str = dir.to_string_lossy().to_string();
+        let vertex_count = 2400usize;
+        let expected_ring_positions = vertex_count + 1;
+        let working_aoi = build_dense_working_aoi(vertex_count);
+
+        // 1. GeoJSON
+        let (geojson_path, geojson_meta) = export_spatial_vector_from_working_aoi(
+            "honghe_aoi",
+            "geojson",
+            Some(&dir_str),
+            &working_aoi,
+            None,
+        )
+        .unwrap();
+        assert_eq!(geojson_meta.format, "geojson");
+        assert_eq!(geojson_meta.feature_count, 1);
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&geojson_path).unwrap()).unwrap();
+        let feature = &parsed["features"][0];
+        let ring = feature["geometry"]["coordinates"][0].as_array().unwrap();
+        assert_eq!(ring.len(), expected_ring_positions);
+        assert_eq!(feature["properties"]["name"], "红河哈尼族彝族自治州");
+        assert_eq!(feature["properties"]["label"], "红河州行政边界");
+        assert_eq!(feature["properties"]["source"], "datav:532500");
+        assert_eq!(feature["properties"]["area_km2"], 32931.0);
+        assert!(feature["properties"]["bbox"].is_array());
+
+        // 2. KML
+        let (kml_path, kml_meta) = export_spatial_vector_from_working_aoi(
+            "honghe_aoi",
+            "kml",
+            Some(&dir_str),
+            &working_aoi,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kml_meta.format, "kml");
+        assert_eq!(kml_meta.feature_count, 1);
+        let kml_text = fs::read_to_string(&kml_path).unwrap();
+        let coord_start = kml_text.find("<coordinates>").unwrap() + "<coordinates>".len();
+        let coord_end = kml_text[coord_start..].find("</coordinates>").unwrap() + coord_start;
+        let kml_tuples: Vec<&str> = kml_text[coord_start..coord_end].split_whitespace().collect();
+        assert_eq!(kml_tuples.len(), expected_ring_positions);
+        assert!(kml_text.contains("红河哈尼族彝族自治州"));
+
+        // 3. KMZ
+        let (kmz_path, kmz_meta) = export_spatial_vector_from_working_aoi(
+            "honghe_aoi",
+            "kmz",
+            Some(&dir_str),
+            &working_aoi,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kmz_meta.format, "kmz");
+        assert_eq!(kmz_meta.feature_count, 1);
+        let kmz_file = fs::File::open(&kmz_path).unwrap();
+        let mut archive = zip::ZipArchive::new(kmz_file).unwrap();
+        let mut doc_kml = String::new();
+        archive.by_name("doc.kml").unwrap().read_to_string(&mut doc_kml).unwrap();
+        let kmz_start = doc_kml.find("<coordinates>").unwrap() + "<coordinates>".len();
+        let kmz_end = doc_kml[kmz_start..].find("</coordinates>").unwrap() + kmz_start;
+        let kmz_tuples: Vec<&str> = doc_kml[kmz_start..kmz_end].split_whitespace().collect();
+        assert_eq!(kmz_tuples.len(), expected_ring_positions);
+
+        // 4. Shapefile (.shp + .shx + .dbf + .prj + .cpg)
+        let (shp_path, shp_meta) = export_spatial_vector_from_working_aoi(
+            "honghe_aoi",
+            "shp",
+            Some(&dir_str),
+            &working_aoi,
+            None,
+        )
+        .unwrap();
+        assert_eq!(shp_meta.format, "shp");
+        assert_eq!(shp_meta.feature_count, 1);
+        assert!(shp_meta.companion_files.len() >= 3);
+        let shp_bytes = fs::read(&shp_path).unwrap();
+        // Shapefile header is 100 bytes; first record header is 8 bytes;
+        // shape_type (4) + bbox (32) + num_parts (4) + num_points (4).
+        let num_parts = i32::from_le_bytes(shp_bytes[144..148].try_into().unwrap());
+        let num_points = i32::from_le_bytes(shp_bytes[148..152].try_into().unwrap());
+        assert_eq!(num_parts, 1);
+        assert_eq!(num_points as usize, expected_ring_positions);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_spatial_vector_rejects_use_working_aoi_conflicts_and_missing_aoi() {
+        let dir = unique_dir("working-aoi-errors");
+        let dir_str = dir.to_string_lossy().to_string();
+
+        // use_working_aoi + features -> rejected
+        let with_features = ExportVectorInput {
+            filename: "aoi".into(),
+            format: "geojson".into(),
+            features: json!([{"type": "Feature", "geometry": {"type": "Point", "coordinates": [103.0, 23.0]}, "properties": {}}]),
+            output_dir: Some(dir_str.clone()),
+            batch_id: None,
+            selected_only: None,
+            use_working_aoi: Some(true),
+        };
+        assert!(matches!(
+            export_spatial_vector(&with_features, None),
+            Err(LocalFileError::Invalid("use_working_aoi", _))
+        ));
+
+        // use_working_aoi + batch_id -> rejected
+        let with_batch = ExportVectorInput {
+            filename: "aoi".into(),
+            format: "geojson".into(),
+            features: Value::Null,
+            output_dir: Some(dir_str.clone()),
+            batch_id: Some("batch-1".into()),
+            selected_only: None,
+            use_working_aoi: Some(true),
+        };
+        assert!(matches!(
+            export_spatial_vector(&with_batch, None),
+            Err(LocalFileError::Invalid("use_working_aoi", _))
+        ));
+
+        // No bound working_aoi -> clear error
+        assert!(matches!(
+            working_aoi_to_feature(&Value::Null),
+            Err(LocalFileError::Invalid("use_working_aoi", _))
+        ));
+        assert!(matches!(
+            working_aoi_to_feature(&json!({"state": "none"})),
+            Err(LocalFileError::Invalid("use_working_aoi", _))
+        ));
+        assert!(matches!(
+            export_spatial_vector_from_working_aoi("aoi", "geojson", Some(&dir_str), &json!({"state": "none"}), None),
+            Err(LocalFileError::Invalid("use_working_aoi", _))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
