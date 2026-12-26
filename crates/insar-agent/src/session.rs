@@ -2773,6 +2773,61 @@ fn export_card_payload(summary: Option<&Value>) -> Option<Value> {
     }))
 }
 
+/// Bounded structured `geo_compute` card payload attached to `tool_round` events
+/// when `tool_id == "geo_compute"` finishes, so the desktop UI renders `<GeoComputeCard>`
+/// directly from live stream events.
+fn geo_compute_card_payload(tool_id: &str, summary: Option<&Value>) -> Option<Value> {
+    if tool_id != "geo_compute" {
+        return None;
+    }
+    let summary = summary?;
+    let run_id = summary.get("run_id").and_then(Value::as_str)?;
+    let workspace_id = summary.get("workspace_id").and_then(Value::as_str)?;
+    let status = summary.get("status").and_then(Value::as_str)?;
+    let script = summary.get("script")?.as_object()?;
+    let artifacts = summary.get("artifacts")?.as_array()?;
+    let bound_log = |raw: &str| -> String {
+        const MAX_LOG_CHARS: usize = 16_384;
+        if raw.chars().count() <= MAX_LOG_CHARS {
+            raw.to_owned()
+        } else {
+            let mut out: String = raw.chars().take(MAX_LOG_CHARS).collect();
+            out.push_str("\n...[truncated]");
+            out
+        }
+    };
+    let logs = summary.get("logs").and_then(Value::as_object).map(|l| {
+        json!({
+            "stdout": l.get("stdout").and_then(Value::as_str).map(bound_log).unwrap_or_default(),
+            "stderr": l.get("stderr").and_then(Value::as_str).map(bound_log).unwrap_or_default(),
+            "truncated": l.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+            "complete": l.get("complete").and_then(Value::as_bool).unwrap_or(true),
+            "full_log_rel_path": l.get("full_log_rel_path").cloned().unwrap_or(Value::Null),
+        })
+    }).unwrap_or_else(|| {
+        json!({
+            "stdout": "",
+            "stderr": "",
+            "truncated": false,
+            "complete": true,
+            "full_log_rel_path": Value::Null,
+        })
+    });
+    Some(json!({
+        "run_id": run_id,
+        "workspace_id": workspace_id,
+        "target_id": summary.get("target_id").and_then(Value::as_str).unwrap_or("local"),
+        "status": status,
+        "exit_code": summary.get("exit_code").and_then(Value::as_i64).unwrap_or(0),
+        "duration_ms": summary.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+        "script": Value::Object(script.clone()),
+        "env_fingerprint": summary.get("env_fingerprint").cloned().unwrap_or(Value::Null),
+        "logs": logs,
+        "artifacts": Value::Array(artifacts.clone()),
+        "lineage_entry_id": summary.get("lineage_entry_id").and_then(Value::as_str).unwrap_or(""),
+    }))
+}
+
 /// MCP Apps (`ui://`) card metadata emitted by `mcp__*` tool calls so the UI
 /// can mount the sandboxed card inline or in the `aux_pane`.
 fn ui_card_payload(summary: Option<&Value>) -> Option<Value> {
@@ -8630,6 +8685,11 @@ where
                         }
                     }
                 }
+                if let Some(geo_out) = geo_compute_card_payload(&call.name, summary) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("geo_compute_output".into(), geo_out);
+                    }
+                }
             }
             let _ = self.host.append_event_for_run(
                 &self.session_id,
@@ -10865,6 +10925,33 @@ where
         self.session_create_in(title, None)
     }
 
+    /// Validates that `workspace_id` refers to either a legacy v1 workspace
+    /// (`agent/workspaces.json`) or a non-archived SQLite v47 Workspace V2 record.
+    fn validate_session_workspace(&self, workspace_id: &str) -> Result<(), HostError> {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() || trimmed != workspace_id {
+            return Err(HostError::Invalid);
+        }
+        if self.workspace(workspace_id).is_ok() {
+            return Ok(());
+        }
+        let exists_v2 = self
+            .service
+            .with_store(|store| {
+                store
+                    .get_workspace(workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| !w.archived)
+            })
+            .unwrap_or(false);
+        if exists_v2 {
+            Ok(())
+        } else {
+            Err(HostError::NotFound)
+        }
+    }
+
     /// Creates a session, filed under `workspace_id` when one is given.
     pub fn session_create_in(
         &self,
@@ -10876,7 +10963,7 @@ where
             .and_then(session_title)
             .unwrap_or_else(|| "新会话".to_owned());
         if let Some(id) = workspace_id.as_deref() {
-            self.workspace(id)?;
+            self.validate_session_workspace(id)?;
         }
         let _files = lock(&self.files);
         let session_id = self.new_id("session");
@@ -10956,7 +11043,7 @@ where
         workspace_id: Option<&str>,
     ) -> Result<SessionSummary, HostError> {
         if let Some(id) = workspace_id {
-            self.workspace(id)?;
+            self.validate_session_workspace(id)?;
         }
         self.update_session(session_id, |summary| {
             summary.workspace_id = workspace_id.map(str::to_owned);
@@ -18056,6 +18143,29 @@ where
                                 "summary_zh": summary_zh(tool_id, &summary),
                                 "export_card": export_card_payload(Some(progress_summary)),
                                 "ui_card": step_ui_card,
+                            }),
+                        );
+                    } else if let Some(geo_out) = geo_compute_card_payload(tool_id, Some(&summary))
+                    {
+                        let (geo_round_status, geo_is_error) =
+                            match geo_out.get("status").and_then(Value::as_str) {
+                                Some("cancelled") => ("cancelled", true),
+                                Some("failed" | "timed_out") => ("failed", true),
+                                _ => ("done", false),
+                            };
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "tool_round",
+                            json!({
+                                "run_id": run_id,
+                                "call_id": format!("{plan_id}-{index}"),
+                                "tool_id": tool_id,
+                                "status": geo_round_status,
+                                "is_error": geo_is_error,
+                                "summary_zh": summary_zh(tool_id, &summary),
+                                "geo_compute_output": geo_out,
                             }),
                         );
                     }

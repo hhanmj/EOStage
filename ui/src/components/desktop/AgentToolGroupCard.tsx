@@ -7,6 +7,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { GeoComputeCard, parseGeoComputeOutput } from "./compute/GeoComputeCard";
 import { Bot, ChevronRight, ExternalLink, FileText, LockKeyhole, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -192,6 +193,7 @@ export interface AgentToolGroupCardProps {
   onOpenWorkStepsSettings?: () => void;
   onLocateOnMap?: (round: AgentToolRoundPayload) => void;
   onViewOnMap?: (round: AgentToolRoundPayload) => void;
+  onOpenLineage?: (workspaceId: string, runId: string) => void;
 }
 
 export function AgentToolGroupCard({
@@ -207,6 +209,7 @@ export function AgentToolGroupCard({
   hasSubsequentUserInput = false,
   onLocateOnMap,
   onViewOnMap: _onViewOnMap,
+  onOpenLineage,
 }: AgentToolGroupCardProps) {
   const { t, locale } = useI18n();
   const [workStepsPrefs, setWorkStepsPrefsState] = useState(() => getWorkStepsPrefs());
@@ -345,6 +348,22 @@ export function AgentToolGroupCard({
           row.status === "failed" ||
           rawRound.result_count === 0)
     );
+
+  const collapsedGeoComputeOutputs = !isExpanded
+    ? rawRounds
+        .map((rawRound) => {
+          const rawRec = rawRound as Record<string, unknown> | undefined;
+          return (
+            parseGeoComputeOutput(rawRec?.geo_compute_output) ??
+            parseGeoComputeOutput(rawRec?.output) ??
+            parseGeoComputeOutput(rawRec?.result) ??
+            parseGeoComputeOutput(rawRec?.output_summary)
+          );
+        })
+        .filter(
+          (out): out is NonNullable<ReturnType<typeof parseGeoComputeOutput>> => Boolean(out)
+        )
+    : [];
 
   return (
     <div
@@ -537,7 +556,6 @@ export function AgentToolGroupCard({
                   : null;
                 const rowStatusLabel = t(resolveAgentStatusPresentation(row.status).labelKey);
                 const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
-                const displayBrief = row.summaryZh || resolveToolDefaultBrief(toolId, locale);
                 const rawRec = rawRound as Record<string, unknown> | undefined;
                 const exportCard =
                   rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
@@ -563,6 +581,14 @@ export function AgentToolGroupCard({
                   (typeof rawRec?.output_summary === "string" && rawRec.output_summary.trim()
                     ? rawRec.output_summary.trim()
                     : null);
+                const geoComputeOutput =
+                  parseGeoComputeOutput(rawRec?.geo_compute_output) ??
+                  parseGeoComputeOutput(rawRec?.output) ??
+                  parseGeoComputeOutput(rawRec?.result) ??
+                  parseGeoComputeOutput(outputSummary);
+                const geoComputeScriptPath = geoComputeOutput?.script?.rel_path?.trim() || null;
+                const displayBrief =
+                  row.summaryZh || geoComputeScriptPath || resolveToolDefaultBrief(toolId, locale);
                 const rawRoundWithSources = rawRound as StreamToolRoundPayload | undefined;
                 const rowWebSources = Array.isArray(rawRoundWithSources?.web_sources)
                   ? rawRoundWithSources.web_sources
@@ -570,6 +596,7 @@ export function AgentToolGroupCard({
                 const hasExpandableDetail = Boolean(
                   inputSummary ||
                     outputSummary ||
+                    geoComputeOutput ||
                     rowWebSources.length > 0 ||
                     (row.summaryZh && row.summaryZh.trim().length > 0) ||
                     (displayBrief && displayBrief.trim().length > 0)
@@ -783,9 +810,10 @@ export function AgentToolGroupCard({
 
                       <CollapsiblePanel
                         open={Boolean(
-                          isRowDetailOpen &&
+                          (isRowDetailOpen || Boolean(geoComputeOutput)) &&
                             (inputSummary ||
                               outputSummary ||
+                              geoComputeOutput ||
                               displayBrief ||
                               row.summaryZh ||
                               rowWebSources.length > 0)
@@ -796,25 +824,34 @@ export function AgentToolGroupCard({
                           data-testid="agent-tool-row-detail-drawer"
                           className="mt-1 mb-1.5 rounded-md border border-black/[0.08] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.03] px-2.5 py-2 space-y-1 text-[12px] leading-relaxed text-zinc-600 dark:text-zinc-300 break-words whitespace-normal select-text"
                         >
-                          {inputSummary && (
-                            <div>
-                              <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
-                                {t("agent.toolSteps.inputParamsLabel")}
-                              </span>
-                              <code className="font-mono break-all text-zinc-800 dark:text-zinc-200">
-                                {inputSummary}
-                              </code>
-                            </div>
-                          )}
-                          {(outputSummary || displayBrief) && (
-                            <div>
-                              <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
-                                {t("agent.toolSteps.outputResultLabel")}
-                              </span>
-                              <span className="text-zinc-800 dark:text-zinc-200">
-                                {outputSummary || displayBrief}
-                              </span>
-                            </div>
+                          {geoComputeOutput ? (
+                            <GeoComputeCard
+                              output={geoComputeOutput}
+                              onOpenLineage={onOpenLineage}
+                            />
+                          ) : (
+                            <>
+                              {inputSummary && (
+                                <div>
+                                  <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
+                                    {t("agent.toolSteps.inputParamsLabel")}
+                                  </span>
+                                  <code className="font-mono break-all text-zinc-800 dark:text-zinc-200">
+                                    {inputSummary}
+                                  </code>
+                                </div>
+                              )}
+                              {(outputSummary || displayBrief) && (
+                                <div>
+                                  <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
+                                    {t("agent.toolSteps.outputResultLabel")}
+                                  </span>
+                                  <span className="text-zinc-800 dark:text-zinc-200">
+                                    {outputSummary || displayBrief}
+                                  </span>
+                                </div>
+                              )}
+                            </>
                           )}
                           {rowWebSources.length > 0 && (
                             <div className="flex flex-wrap gap-1 pt-1">
@@ -938,6 +975,17 @@ export function AgentToolGroupCard({
           </div>
         </div>
       </CollapsiblePanel>
+      {collapsedGeoComputeOutputs.length > 0 && (
+        <div className="mt-1 space-y-2">
+          {collapsedGeoComputeOutputs.map((out) => (
+            <GeoComputeCard
+              key={`${out.workspace_id}:${out.run_id}`}
+              output={out}
+              onOpenLineage={onOpenLineage}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

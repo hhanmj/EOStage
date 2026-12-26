@@ -51,6 +51,7 @@ export interface AgentVerifiedWebSource {
 
 export type StreamToolRoundPayload = AgentToolRoundPayload & {
   web_sources?: AgentVerifiedWebSource[];
+  geo_compute_output?: Record<string, unknown>;
 };
 
 function parseVerifiedWebSources(raw: unknown): AgentVerifiedWebSource[] | undefined {
@@ -243,6 +244,16 @@ export type StreamGoalManifestItem = {
   items: StreamGoalManifestStep[];
 };
 
+export type StreamSteerAppliedItem = {
+  kind: "steer_applied";
+  seq: number;
+  run_id: string;
+  steer_id: string;
+  channel: "steer" | "aside" | "follow_up";
+  text: string;
+  optimistic_id?: string | null;
+};
+
 export type StreamItem =
   | StreamMessageItem
   | StreamToolGroupItem
@@ -256,7 +267,8 @@ export type StreamItem =
   | StreamQuestionCardItem
   | StreamWorkspaceSyncItem
   | StreamGeeArtifactItem
-  | StreamGoalManifestItem;
+  | StreamGoalManifestItem
+  | StreamSteerAppliedItem;
 
 /**
  * 格式化字节大小（1024 进制）
@@ -367,7 +379,7 @@ export function classifyStreamEvents(
 
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
-    const kind = event.kind as AgentStreamEventKind | "gee_artifact" | "goal_manifest";
+    const kind = event.kind as AgentStreamEventKind | "gee_artifact" | "goal_manifest" | "steer_applied";
     const seq = typeof event.seq === "number" ? event.seq : 0;
     const payload = (event.payload || {}) as Record<string, any>;
 
@@ -494,6 +506,10 @@ export function classifyStreamEvents(
               }
             : null;
         const web_sources = parseVerifiedWebSources(payload.web_sources);
+        const geo_compute_output =
+          payload.geo_compute_output && typeof payload.geo_compute_output === "object"
+            ? (payload.geo_compute_output as Record<string, unknown>)
+            : undefined;
 
         const roundPayload: StreamToolRoundPayload = {
           run_id: runId,
@@ -514,6 +530,7 @@ export function classifyStreamEvents(
           ...(export_card ? { export_card } : {}),
           ...(ui_card ? { ui_card } : {}),
           ...(web_sources ? { web_sources } : {}),
+          ...(geo_compute_output ? { geo_compute_output } : {}),
         };
 
         const recomputeGroupStatus = recomputeToolGroupStatus;
@@ -567,7 +584,16 @@ export function classifyStreamEvents(
                 ? { preview_display_name: prevRound.preview_display_name }
                 : {}),
               ...(roundPayload.export_card ? { export_card: roundPayload.export_card } : {}),
-              ...(roundPayload.ui_card ? { ui_card: roundPayload.ui_card } : {}),
+              ...(roundPayload.geo_compute_output
+                ? { geo_compute_output: roundPayload.geo_compute_output }
+                : prevRound.geo_compute_output
+                  ? { geo_compute_output: prevRound.geo_compute_output }
+                  : {}),
+              ...(roundPayload.ui_card
+                ? { ui_card: roundPayload.ui_card }
+                : prevRound.ui_card
+                  ? { ui_card: prevRound.ui_card }
+                  : {}),
             };
           }
           recomputeGroupStatus(existingGroupForCall);
@@ -950,6 +976,27 @@ export function classifyStreamEvents(
         break;
       }
 
+      case "steer_applied": {
+        const steerText = typeof payload.text === "string" ? payload.text.trim() : "";
+        const steerId = typeof payload.steer_id === "string" ? payload.steer_id : `steer-${seq}`;
+        const rawCh = String(payload.channel || "steer");
+        const channel: "steer" | "aside" | "follow_up" =
+          rawCh === "aside" || rawCh === "follow_up" ? rawCh : "steer";
+        if (steerText) {
+          items.push({
+            kind: "steer_applied",
+            seq,
+            run_id: String(payload.run_id || ""),
+            steer_id: steerId,
+            channel,
+            text: steerText,
+            optimistic_id:
+              typeof payload.optimistic_id === "string" ? payload.optimistic_id : null,
+          });
+        }
+        break;
+      }
+
       case "goal_manifest": {
         const gmRunId = String(payload.run_id || "");
         const gmItems: StreamGoalManifestStep[] = Array.isArray(payload.items)
@@ -1230,4 +1277,57 @@ export function channelReadinessFromViews(views: AgentChannelView[]): ChannelRea
       ? t("agent.channels.defaultMissingKey")
       : t("agent.channels.unconfigured"),
   };
+}
+
+import type { CompactionStatusEvent } from "./workspaceComputeTypes.ts";
+
+/**
+ * Extracts the latest `compaction_status` event emitted by the backend
+ * Pinned-Context Compaction engine from a session event stream.
+ */
+export function extractLatestCompactionStatus(
+  events: readonly AgentStreamEvent[],
+): CompactionStatusEvent | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    const kind = String((ev as { kind?: unknown }).kind ?? "");
+    if (kind !== "compaction_status") continue;
+    const payload = (ev.payload ?? {}) as Record<string, unknown>;
+    const phase = payload.phase;
+    if (phase !== "started" && phase !== "completed" && phase !== "failed") continue;
+    return {
+      phase,
+      before_tokens: Number(payload.before_tokens ?? 0),
+      after_tokens: Number(payload.after_tokens ?? 0),
+      compacted_turns: Number(payload.compacted_turns ?? 0),
+      preserved_aoi: Boolean(payload.preserved_aoi),
+      preserved_constraints_count: Number(payload.preserved_constraints_count ?? 0),
+      preserved_mounts_count: Number(payload.preserved_mounts_count ?? 0),
+      error_code: typeof payload.error_code === "string" ? payload.error_code : null,
+    };
+  }
+  return null;
+}
+
+/**
+ * Collects all `steer_id` and `optimistic_id` values confirmed by `steer_applied`
+ * or `steer_follow_up_ready` stream events so the UI reconciles queued steer pills
+ * without duplicate bubbles.
+ */
+export function extractAppliedSteerIds(
+  events: readonly AgentStreamEvent[],
+): Set<string> {
+  const applied = new Set<string>();
+  for (const ev of events) {
+    const kind = String((ev as { kind?: unknown }).kind ?? "");
+    if (kind !== "steer_applied" && kind !== "steer_follow_up_ready") continue;
+    const payload = (ev.payload ?? {}) as Record<string, unknown>;
+    if (typeof payload.steer_id === "string" && payload.steer_id) {
+      applied.add(payload.steer_id);
+    }
+    if (typeof payload.optimistic_id === "string" && payload.optimistic_id) {
+      applied.add(payload.optimistic_id);
+    }
+  }
+  return applied;
 }

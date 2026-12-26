@@ -19701,6 +19701,112 @@ fn geo_compute_propose_plan_approve_and_record_extension_execution() {
 }
 
 #[test]
+fn geo_compute_plan_approve_emits_tool_round_with_geo_compute_output() {
+    let f = fixture("geo-compute-tool-round", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "geo_compute".into(),
+        description: "controlled local python compute".into(),
+        parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "run_id": "gc-run-plan-42",
+        "workspace_id": "ws-default",
+        "target_id": "local",
+        "status": "succeeded",
+        "exit_code": 0,
+        "duration_ms": 128,
+        "script": {
+            "rel_path": "scripts/ndvi.py",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "env_fingerprint": {
+            "kind": "conda",
+            "name": "eostage-geo",
+            "python_version": "3.11.9"
+        },
+        "logs": {
+            "stdout": "ndvi done\n",
+            "stderr": "",
+            "truncated": false,
+            "complete": true
+        },
+        "artifacts": [{
+            "rel_path": "outputs/ndvi.tif",
+            "kind": "geotiff",
+            "size_bytes": 4096,
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }],
+        "lineage_entry_id": "lin-plan-42"
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "gc-plan-card",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "geo_compute",
+                    "label_zh": "执行NDVI计算脚本",
+                    "input": {
+                        "workspace_id": "ws-default",
+                        "script_rel_path": "scripts/ndvi.py",
+                        "script_content": "print('ndvi done')\n"
+                    }
+                }]
+            }),
+        ),
+        text_turn(json!({"text": "已完成计算并生成成果。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "请执行 NDVI 计算", SendContext::default())
+        .unwrap();
+    let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+    f.host
+        .plan_approve(&plan_id, card["snapshot"].clone(), None)
+        .unwrap();
+    let _ = events_of(&f, "conclusion", 1);
+
+    let batch = f.host.stream_poll(&f.session, 0).unwrap();
+    let geo_round = batch
+        .events
+        .iter()
+        .find(|ev| {
+            ev.kind == "tool_round"
+                && ev.payload.get("tool_id").and_then(Value::as_str) == Some("geo_compute")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected tool_round event for geo_compute after plan_approve, got: {:?}",
+                batch.events
+            )
+        });
+    assert_eq!(geo_round.payload["status"], json!("done"));
+    assert_eq!(geo_round.payload["is_error"], json!(false));
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["run_id"],
+        json!("gc-run-plan-42")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["workspace_id"],
+        json!("ws-default")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["lineage_entry_id"],
+        json!("lin-plan-42")
+    );
+    assert_eq!(
+        geo_round.payload["geo_compute_output"]["artifacts"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
 fn stream_poll_never_emits_soft_stall_error_or_cancels_parked_plan() {
     let f = fixture("watchdog-parked", vec![]);
     *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
@@ -20149,4 +20255,179 @@ fn p1e1_clip_oversized_in_place_honors_budget_tokens() {
         replayed_chars < 10_000,
         "expected ClipOversizedInPlace to honor budget_tokens and clip below 10k chars, got {replayed_chars}"
     );
+}
+
+#[test]
+fn session_create_in_and_move_accept_sqlite_v47_workspace_v2_ids() {
+    let f = fixture("workspace-v2-session-filing", vec![]);
+    let ws_id = "ws-v2-1760000000-1".to_owned();
+    let archived_ws_id = "ws-v2-archived-1".to_owned();
+    let ws_root = f.root.join("v2-root");
+    let ws_scratch = ws_root.join(".eostage").join("scratch");
+    std::fs::create_dir_all(&ws_scratch).unwrap();
+    {
+        let mut store = f.fake.store.lock().unwrap();
+        store
+            .create_workspace(&insar_agent::CreateWorkspaceRequest {
+                workspace_id: ws_id.clone(),
+                name: "Sichuan Basin V2".into(),
+                slug: "sichuan-basin-v2".into(),
+                root_dir: Some(ws_root.to_string_lossy().into_owned()),
+                scratch_root: ws_scratch.to_string_lossy().into_owned(),
+                default_target_id: None,
+                timestamp: "2026-12-25T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .create_workspace(&insar_agent::CreateWorkspaceRequest {
+                workspace_id: archived_ws_id.clone(),
+                name: "Archived V2".into(),
+                slug: "archived-v2".into(),
+                root_dir: Some(ws_root.to_string_lossy().into_owned()),
+                scratch_root: ws_scratch.to_string_lossy().into_owned(),
+                default_target_id: None,
+                timestamp: "2026-12-25T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .archive_workspace(&archived_ws_id, true, "2026-12-25T00:00:01Z")
+            .unwrap();
+    }
+
+    // Seeded SQLite v47 default workspace is accepted
+    let in_default = f
+        .host
+        .session_create_in(
+            Some("默认工作区会话".into()),
+            Some(insar_agent::DEFAULT_WORKSPACE_ID.into()),
+        )
+        .unwrap();
+    assert_eq!(
+        in_default.workspace_id.as_deref(),
+        Some(insar_agent::DEFAULT_WORKSPACE_ID)
+    );
+
+    // Custom SQLite v47 workspace is accepted for both create and move
+    let in_v2 = f
+        .host
+        .session_create_in(Some("V2工作区会话".into()), Some(ws_id.clone()))
+        .unwrap();
+    assert_eq!(in_v2.workspace_id.as_deref(), Some(ws_id.as_str()));
+
+    let moved = f.host.session_move(&f.session, Some(&ws_id)).unwrap();
+    assert_eq!(moved.workspace_id.as_deref(), Some(ws_id.as_str()));
+
+    // Archived, non-existent, and malformed IDs are rejected cleanly
+    assert!(matches!(
+        f.host
+            .session_create_in(Some("归档".into()), Some(archived_ws_id.clone())),
+        Err(HostError::NotFound)
+    ));
+    assert!(matches!(
+        f.host.session_move(&f.session, Some(&archived_ws_id)),
+        Err(HostError::NotFound)
+    ));
+    assert!(matches!(
+        f.host
+            .session_create_in(Some("不存在".into()), Some("ws-nonexistent".into())),
+        Err(HostError::NotFound)
+    ));
+    assert!(matches!(
+        f.host.session_move(&f.session, Some("  ")),
+        Err(HostError::Invalid)
+    ));
+    assert!(matches!(
+        f.host.session_create_in(
+            Some("空白".into()),
+            Some(format!(" {} ", insar_agent::DEFAULT_WORKSPACE_ID)),
+        ),
+        Err(HostError::Invalid)
+    ));
+}
+
+#[test]
+fn geo_compute_plan_approve_maps_failed_timed_out_and_cancelled_tool_round_statuses() {
+    for (geo_status, expected_round_status) in [
+        ("failed", "failed"),
+        ("timed_out", "failed"),
+        ("cancelled", "cancelled"),
+    ] {
+        let f = fixture(&format!("geo-compute-status-{geo_status}"), vec![]);
+        *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+            name: "geo_compute".into(),
+            description: "controlled local python compute".into(),
+            parameters: insar_agent::geo_compute::geo_compute_tool_schema(),
+        }];
+        *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+            "run_id": format!("gc-run-{geo_status}"),
+            "workspace_id": "ws-default",
+            "target_id": "local",
+            "status": geo_status,
+            "exit_code": 1,
+            "duration_ms": 42,
+            "script": {
+                "rel_path": "scripts/ndvi.py",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "env_fingerprint": {
+                "kind": "conda",
+                "name": "eostage-geo",
+                "python_version": "3.11.9"
+            },
+            "logs": {
+                "stdout": "",
+                "stderr": format!("simulated {geo_status}\n"),
+                "truncated": false,
+                "complete": true
+            },
+            "artifacts": []
+        }));
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                &format!("gc-card-{geo_status}"),
+                "propose_plan",
+                json!({
+                    "steps": [{
+                        "tool_id": "geo_compute",
+                        "label_zh": "执行计算脚本",
+                        "input": {
+                            "workspace_id": "ws-default",
+                            "script_rel_path": "scripts/ndvi.py",
+                            "script_content": "raise SystemExit(1)\n"
+                        }
+                    }]
+                }),
+            ),
+            text_turn(json!({"text": "计算未成功。", "claims": []})),
+        ]);
+        f.host
+            .send(&f.session, "请执行计算", SendContext::default())
+            .unwrap();
+        let card = events_of(&f, "confirm_card", 1).pop().unwrap();
+        let plan_id = card["plan_id"].as_str().unwrap().to_owned();
+        f.host
+            .plan_approve(&plan_id, card["snapshot"].clone(), None)
+            .unwrap();
+        let _ = events_of(&f, "conclusion", 1);
+
+        let batch = f.host.stream_poll(&f.session, 0).unwrap();
+        let geo_round = batch
+            .events
+            .iter()
+            .find(|ev| {
+                ev.kind == "tool_round"
+                    && ev.payload.get("tool_id").and_then(Value::as_str) == Some("geo_compute")
+            })
+            .unwrap_or_else(|| panic!("expected tool_round event for geo_compute ({geo_status})"));
+        assert_eq!(
+            geo_round.payload["status"],
+            json!(expected_round_status),
+            "geo_status={geo_status}"
+        );
+        assert_eq!(geo_round.payload["is_error"], json!(true));
+        assert_eq!(
+            geo_round.payload["geo_compute_output"]["status"],
+            json!(geo_status)
+        );
+    }
 }

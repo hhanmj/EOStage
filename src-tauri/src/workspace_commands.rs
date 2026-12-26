@@ -70,6 +70,8 @@ pub struct WorkspaceDetailView {
     pub mounts: Vec<WorkspaceDataMountView>,
     pub spatial_context: Option<WorkspaceSpatialContext>,
     pub detected_python_envs: Vec<PythonEnvView>,
+    #[serde(default)]
+    pub conda_env: Option<String>,
     pub manifest_path: Option<String>,
     pub manifest_synced: bool,
     pub active: bool,
@@ -955,6 +957,7 @@ fn check_manifest_in_sync(ws: &WorkspaceRecord) -> bool {
 fn build_spatial_context_from_payload(
     workspace_id: &str,
     payload: &WorkspaceSpatialUpdatePayload,
+    existing: Option<&WorkspaceSpatialContext>,
     updated_at: &str,
 ) -> Result<WorkspaceSpatialContext, ShellError> {
     let aoi_bbox_json = match payload.bbox_wgs84 {
@@ -976,15 +979,18 @@ fn build_spatial_context_from_payload(
                 .to_string(),
             )
         }
-        None => None,
+        None => existing.and_then(|e| e.aoi_bbox_json.clone()),
     };
     let time_range_json = match payload.time_range {
         Some((ref start, ref end)) => {
             Some(json!({ "start": start.trim(), "end": end.trim() }).to_string())
         }
-        None => None,
+        None => existing.and_then(|e| e.time_range_json.clone()),
     };
-    let mut extra = serde_json::Map::new();
+    let mut extra = existing
+        .and_then(|e| serde_json::from_str::<Value>(&e.extra_context_json).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
     if let Some(ref crs) = payload.preferred_crs {
         let trimmed = crs.trim();
         if !trimmed.is_empty() {
@@ -999,16 +1005,35 @@ fn build_spatial_context_from_payload(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_BASEMAP_ID)
-        .to_owned();
+        .map(str::to_owned)
+        .or_else(|| {
+            existing
+                .map(|e| e.active_basemap.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_BASEMAP_ID.to_owned());
+    let trimmed_name = payload.aoi_name.trim();
+    let aoi_name = if !trimmed_name.is_empty() {
+        trimmed_name.to_owned()
+    } else {
+        existing.map(|e| e.aoi_name.clone()).unwrap_or_default()
+    };
+    let aoi_geometry_json = payload
+        .aoi_geometry_json
+        .clone()
+        .or_else(|| existing.and_then(|e| e.aoi_geometry_json.clone()));
+    let viewport_json = payload
+        .viewport_json
+        .clone()
+        .or_else(|| existing.and_then(|e| e.viewport_json.clone()));
     Ok(WorkspaceSpatialContext {
         workspace_id: workspace_id.to_owned(),
-        aoi_name: payload.aoi_name.trim().to_owned(),
+        aoi_name,
         aoi_bbox_json,
-        aoi_geometry_json: payload.aoi_geometry_json.clone(),
+        aoi_geometry_json,
         time_range_json,
         active_basemap,
-        viewport_json: payload.viewport_json.clone(),
+        viewport_json,
         extra_context_json: Value::Object(extra).to_string(),
         updated_at: updated_at.to_owned(),
     })
@@ -1115,6 +1140,18 @@ fn build_detail_view(
         .get_workspace_spatial_context(workspace_id)
         .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
     let manifest_synced = check_manifest_in_sync(&ws);
+    let conda_env = ws
+        .root_dir
+        .as_deref()
+        .and_then(|root_dir| {
+            let root_path = Path::new(root_dir);
+            validate_manifest_path_confinement(root_path).ok()?;
+            read_workspace_manifest(root_path).ok().flatten()
+        })
+        .and_then(|(manifest, _)| manifest.compute_local)
+        .and_then(|local| local.conda_env)
+        .map(|env| env.trim().to_owned())
+        .filter(|env| !env.is_empty());
     let manifest_path = ws.root_dir.as_deref().map(|r| {
         Path::new(r)
             .join(WORKSPACE_MANIFEST_REL_PATH)
@@ -1143,6 +1180,7 @@ fn build_detail_view(
         mounts,
         spatial_context,
         detected_python_envs,
+        conda_env,
         manifest_path,
         manifest_synced,
         active,
@@ -1306,7 +1344,8 @@ pub fn create_workspace_core(
                     active_basemap: None,
                     viewport_json: None,
                 };
-                if let Ok(ctx) = build_spatial_context_from_payload(&workspace_id, &imported, &now)
+                if let Ok(ctx) =
+                    build_spatial_context_from_payload(&workspace_id, &imported, None, &now)
                 {
                     let _ = store.save_workspace_spatial_context(&ctx);
                 }
@@ -1332,7 +1371,7 @@ pub fn create_workspace_core(
 
     // Apply caller-supplied initial spatial context.
     if let Some(ref spatial_payload) = payload.initial_spatial {
-        let ctx = build_spatial_context_from_payload(&workspace_id, spatial_payload, &now)?;
+        let ctx = build_spatial_context_from_payload(&workspace_id, spatial_payload, None, &now)?;
         store
             .save_workspace_spatial_context(&ctx)
             .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
@@ -1581,7 +1620,10 @@ pub fn save_spatial_context_core(
     spatial: &WorkspaceSpatialUpdatePayload,
 ) -> Result<WorkspaceSpatialContext, ShellError> {
     let now = now_iso();
-    let ctx = build_spatial_context_from_payload(workspace_id, spatial, &now)?;
+    let existing = store
+        .get_workspace_spatial_context(workspace_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+    let ctx = build_spatial_context_from_payload(workspace_id, spatial, existing.as_ref(), &now)?;
     let root_dir = store
         .get_workspace(workspace_id)
         .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?
@@ -2528,7 +2570,40 @@ mod tests {
                 .and_then(|c| c.conda_env.as_deref()),
             Some("insar-py311")
         );
+        assert_eq!(conda_detail.conda_env.as_deref(), Some("insar-py311"));
         assert!(conda_detail.manifest_synced);
+        let fetched_conda = build_detail_view(
+            &mut store,
+            Some(&store_dir),
+            &conda_detail.workspace.workspace_id,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fetched_conda.conda_env.as_deref(), Some("insar-py311"));
+        let updated_conda = update_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceUpdatePayload {
+                workspace_id: conda_detail.workspace.workspace_id.clone(),
+                name: None,
+                default_target_id: None,
+                conda_env: Some("geo-py312".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated_conda.conda_env.as_deref(), Some("geo-py312"));
+        let cleared_conda = update_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceUpdatePayload {
+                workspace_id: conda_detail.workspace.workspace_id.clone(),
+                name: None,
+                default_target_id: None,
+                conda_env: Some("".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_conda.conda_env, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2952,6 +3027,80 @@ access = "read_only_mount"
         .unwrap_err();
         assert_eq!(spatial_err.code, "WORKSPACE_SYMLINK_REJECTED");
         assert!(!outside.join("workspace.toml").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_spatial_context_rename_preserves_existing_fields_and_extra_context() {
+        let tmp = temp_dir("spatial-rename-preserve");
+        let store_dir = tmp.join("store");
+        let ws_root = tmp.join("ws");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&ws_root).unwrap();
+        let mut store = open_temp_store(&store_dir);
+
+        let created = create_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceCreatePayload {
+                name: "Spatial Preserve Study".into(),
+                root_dir: ws_root.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let ws_id = created.workspace.workspace_id.clone();
+
+        let seed_ctx = WorkspaceSpatialContext {
+            workspace_id: ws_id.clone(),
+            aoi_name: "Original AOI".into(),
+            aoi_bbox_json: Some(
+                json!({"west": 102.5, "south": 30.1, "east": 104.2, "north": 31.8, "crs": "EPSG:4326"})
+                    .to_string(),
+            ),
+            aoi_geometry_json: Some(
+                json!({"type": "Polygon", "coordinates": [[[102.5, 30.1], [104.2, 30.1], [104.2, 31.8], [102.5, 31.8], [102.5, 30.1]]]})
+                    .to_string(),
+            ),
+            time_range_json: Some(
+                json!({"start": "2025-01-01", "end": "2026-01-01"}).to_string(),
+            ),
+            active_basemap: "esri_world_imagery".into(),
+            viewport_json: Some(json!({"center": [103.35, 30.95], "zoom": 9.5}).to_string()),
+            extra_context_json: json!({"preferred_crs": "EPSG:32648", "track": 128}).to_string(),
+            updated_at: "2026-04-01T00:00:00Z".into(),
+        };
+        store.save_workspace_spatial_context(&seed_ctx).unwrap();
+
+        let saved = save_spatial_context_core(
+            &mut store,
+            &ws_id,
+            &WorkspaceSpatialUpdatePayload {
+                aoi_name: "Renamed AOI".into(),
+                bbox_wgs84: None,
+                aoi_geometry_json: None,
+                preferred_crs: None,
+                time_range: None,
+                active_basemap: None,
+                viewport_json: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(saved.aoi_name, "Renamed AOI");
+        assert_eq!(saved.aoi_bbox_json, seed_ctx.aoi_bbox_json);
+        assert_eq!(saved.aoi_geometry_json, seed_ctx.aoi_geometry_json);
+        assert_eq!(saved.time_range_json, seed_ctx.time_range_json);
+        assert_eq!(saved.active_basemap, "esri_world_imagery");
+        assert_eq!(saved.viewport_json, seed_ctx.viewport_json);
+        let extra: Value = serde_json::from_str(&saved.extra_context_json).unwrap();
+        assert_eq!(extra["preferred_crs"], "EPSG:32648");
+        assert_eq!(extra["track"], 128);
 
         let _ = fs::remove_dir_all(&tmp);
     }

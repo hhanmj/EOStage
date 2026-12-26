@@ -1186,6 +1186,7 @@ fn p1e1_workspace_and_compute_commands_are_registered_and_guarded() {
         "compute_verify_lineage_chain",
         "compute_read_quicklook_data_url",
         "compute_export_repro_script",
+        "compute_save_repro_script",
     ] {
         assert!(
             shell.contains(&format!("compute_commands::{command},")),

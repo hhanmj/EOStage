@@ -186,11 +186,22 @@ export function projectToolGroup(
       r.result_count >= 0
         ? t("agent.conversation.returned", { count: r.result_count })
         : null;
+    const raw = r as Record<string, unknown>;
+    const geoOut =
+      raw.geo_compute_output && typeof raw.geo_compute_output === "object"
+        ? (raw.geo_compute_output as { script?: { rel_path?: unknown } })
+        : null;
+    const geoScriptRelPath =
+      r.tool_id === "geo_compute" &&
+      geoOut?.script &&
+      typeof geoOut.script.rel_path === "string" &&
+      geoOut.script.rel_path.trim().length > 0
+        ? geoOut.script.rel_path.trim()
+        : null;
     const summaryZh =
       typeof r.summary_zh === "string" && r.summary_zh.trim().length > 0
         ? r.summary_zh
-        : null;
-    const raw = r as Record<string, unknown>;
+        : geoScriptRelPath;
     const targetLabel =
       typeof raw.target_label === "string" && raw.target_label.trim().length > 0
         ? raw.target_label.trim()

@@ -293,6 +293,10 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.gisLocalProcess");
     case "gis_external_execute":
       return t("agent.tools.gisExternalExecute");
+    case "geo_compute":
+      return t("agent.tools.geoCompute");
+    case "geo_inspect":
+      return t("agent.tools.geoInspect");
     case "geo_vector_prepare":
       return t("agent.tools.geoVectorPrepare");
     case "geo_vector_inspect_tile":
@@ -317,8 +321,6 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.toolsetActivate");
     case "open_geodata_query":
       return t("agent.tools.openGeodataQuery");
-    case "geo_compute":
-      return t("agent.tools.geoCompute");
     case "invoke_subagent":
     case "spawn_agent":
     case "delegate_task":

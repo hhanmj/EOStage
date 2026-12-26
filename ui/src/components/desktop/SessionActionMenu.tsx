@@ -1,11 +1,39 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronRight, MoreHorizontal } from "lucide-react";
+import {
+  Archive,
+  ChevronRight,
+  FolderOpen,
+  MoreHorizontal,
+  Pin,
+  PinOff,
+  Settings,
+  X,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { MenuNode } from "../../shell/api/sessionOrganize.ts";
+import type { MenuNode, MenuNodeIcon } from "../../shell/api/sessionOrganize.ts";
 
 const MENU_GAP = 4;
 const VIEWPORT_PAD = 8;
+
+function renderMenuIcon(icon?: MenuNodeIcon) {
+  switch (icon) {
+    case "pin":
+      return <Pin className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />;
+    case "pin-off":
+      return <PinOff className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />;
+    case "settings":
+      return <Settings className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />;
+    case "folder-open":
+      return <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />;
+    case "archive":
+      return <Archive className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />;
+    case "x":
+      return <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+    default:
+      return null;
+  }
+}
 
 function placeMenu(
   anchor: DOMRect,
@@ -55,16 +83,16 @@ function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack,
     const el = ref.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    setPos(placeMenu(anchor, { width: rect.width || 184, height: rect.height || items.length * 34 }, mode));
+    setPos(placeMenu(anchor, { width: rect.width || 200, height: rect.height || items.length * 34 }, mode));
   }, [anchor, mode, items.length, ref]);
 
   useEffect(() => {
-    const first = ref.current?.querySelector<HTMLElement>('[role="menuitem"]');
+    const first = ref.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])');
     first?.focus();
   }, [ref]);
 
   const menuItems = () =>
-    Array.from(ref.current?.querySelectorAll<HTMLElement>(':scope > [role="menuitem"]') ?? []);
+    Array.from(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])') ?? []);
 
   const openSub = (id: string, target: HTMLElement) => {
     setSubmenu({ id, rect: target.getBoundingClientRect(), trigger: target });
@@ -75,10 +103,10 @@ function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack,
     const idx = list.indexOf(document.activeElement as HTMLElement);
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      list[(idx + 1 + list.length) % list.length]?.focus();
+      if (list.length > 0) list[(idx + 1 + list.length) % list.length]?.focus();
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      list[(idx - 1 + list.length) % list.length]?.focus();
+      if (list.length > 0) list[(idx - 1 + list.length) % list.length]?.focus();
     } else if (e.key === "Home") {
       e.preventDefault();
       list[0]?.focus();
@@ -96,6 +124,26 @@ function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack,
     } else if (e.key === "Tab") {
       e.preventDefault();
       onDismiss();
+    } else if (
+      !e.nativeEvent.isComposing &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      e.key.length === 1
+    ) {
+      const upper = e.key.toUpperCase();
+      const matched = items.find(
+        (item) =>
+          !item.disabled &&
+          item.action !== undefined &&
+          item.shortcut &&
+          item.shortcut.toUpperCase() === upper
+      );
+      if (matched && matched.action !== undefined) {
+        e.preventDefault();
+        e.stopPropagation();
+        onSelect(matched.action);
+      }
     }
   };
 
@@ -110,51 +158,71 @@ function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack,
         onKeyDown={handleKeyDown}
         style={{ left: pos.left, top: pos.top }}
         className={cn(
-          "fixed z-[1200] min-w-[176px] max-w-[280px] rounded-card bg-sp-surface p-1.5 shadow-overlay border border-sp-line dark:bg-sp-card",
+          "fixed z-[1200] min-w-[200px] max-w-[280px] rounded-sp-modal bg-sp-surface p-1.5 shadow-overlay border border-sp-line dark:bg-sp-card",
           className,
         )}
       >
         {items.map((item) => {
           const hasSub = Boolean(item.items && item.items.length > 0);
           return (
-            <button
-              key={item.id}
-              type="button"
-              role="menuitem"
-              tabIndex={-1}
-              aria-haspopup={hasSub ? "menu" : undefined}
-              aria-expanded={hasSub ? submenu?.id === item.id : undefined}
-              onClick={(e) => {
-                if (hasSub) {
-                  openSub(item.id, e.currentTarget);
-                } else if (item.action !== undefined) {
-                  onSelect(item.action);
-                }
-              }}
-              onMouseEnter={(e) => {
-                if (hasSub) openSub(item.id, e.currentTarget);
-                else if (submenu) setSubmenu(null);
-              }}
-              onKeyDown={(e) => {
-                if (hasSub && (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ")) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  openSub(item.id, e.currentTarget);
-                }
-              }}
-              className={cn(
-                "flex h-8 w-full items-center gap-2 rounded-sp-sm px-2.5 text-left text-xs outline-none transition-colors duration-fast ease-sp cursor-pointer focus-visible:ring-1 focus-visible:ring-sp-accent",
-                item.danger
-                  ? "text-sp-danger-text hover:bg-sp-danger-bg focus-visible:bg-sp-danger-bg"
-                  : "text-sp-text hover:bg-sp-hover focus-visible:bg-sp-hover",
-                hasSub && submenu?.id === item.id && "bg-sp-hover"
+            <React.Fragment key={item.id}>
+              {item.dividerBefore && (
+                <div role="separator" className="my-1 border-t border-sp-line" />
               )}
-            >
-              <span className="min-w-0 flex-1 truncate" title={item.label}>
-                {item.label}
-              </span>
-              {hasSub && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />}
-            </button>
+              <button
+                type="button"
+                role="menuitem"
+                tabIndex={-1}
+                disabled={item.disabled}
+                aria-disabled={item.disabled || undefined}
+                aria-haspopup={hasSub ? "menu" : undefined}
+                aria-expanded={hasSub ? submenu?.id === item.id : undefined}
+                onClick={(e) => {
+                  if (item.disabled) return;
+                  if (hasSub) {
+                    openSub(item.id, e.currentTarget);
+                  } else if (item.action !== undefined) {
+                    onSelect(item.action);
+                  }
+                }}
+                onMouseEnter={(e) => {
+                  if (item.disabled) return;
+                  if (hasSub) openSub(item.id, e.currentTarget);
+                  else if (submenu) setSubmenu(null);
+                }}
+                onKeyDown={(e) => {
+                  if (item.disabled) return;
+                  if (hasSub && (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openSub(item.id, e.currentTarget);
+                  }
+                }}
+                className={cn(
+                  "flex h-8 w-full items-center gap-2 rounded-sp-sm px-2.5 text-left text-xs outline-none transition-colors duration-fast ease-sp focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                  item.disabled
+                    ? "cursor-not-allowed opacity-40 text-sp-text-muted"
+                    : item.danger
+                      ? "cursor-pointer text-sp-danger-text hover:bg-sp-danger-bg focus-visible:bg-sp-danger-bg"
+                      : "cursor-pointer text-sp-text hover:bg-sp-hover focus-visible:bg-sp-hover",
+                  hasSub && submenu?.id === item.id && "bg-sp-hover"
+                )}
+              >
+                {renderMenuIcon(item.icon)}
+                <span className="min-w-0 flex-1 truncate" title={item.label}>
+                  {item.label}
+                </span>
+                {item.shortcut && (
+                  <span
+                    aria-hidden="true"
+                    className="ml-auto shrink-0 pl-4 font-mono text-xs text-sp-text-muted"
+                  >
+                    {item.shortcut}
+                  </span>
+                )}
+                {hasSub && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" aria-hidden="true" />}
+              </button>
+            </React.Fragment>
           );
         })}
       </div>
@@ -267,7 +335,7 @@ export function SessionActionMenu<A>({
           }
         }}
         className={cn(
-          "flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-muted outline-none transition-[opacity,background-color,color] duration-fast ease-sp hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer disabled:cursor-not-allowed disabled:opacity-40",
+          "flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-muted outline-none transition-[opacity,background-color,color] duration-fast ease-sp hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer disabled:cursor-not-allowed disabled:opacity-40",
           !open && !disabled && revealClassName,
           open && "bg-sp-hover text-sp-text opacity-100",
           className
@@ -349,7 +417,7 @@ export function InlineRenameInput({ initial, label, onCommit, onCancel, classNam
       }}
       onBlur={() => finish(true)}
       className={cn(
-        "h-7 min-w-0 flex-1 rounded-sp-sm bg-sp-surface px-2 text-xs text-sp-text outline-none ring-1.5 ring-sp-accent dark:bg-sp-card transition-shadow duration-fast ease-sp",
+        "h-7 min-w-0 flex-1 rounded-sp-sm bg-sp-surface px-2 text-xs text-sp-text outline-none ring-1 ring-sp-text-secondary dark:bg-sp-card transition-shadow duration-fast ease-sp",
         className
       )}
     />

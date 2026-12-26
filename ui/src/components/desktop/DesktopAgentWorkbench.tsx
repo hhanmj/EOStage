@@ -15,6 +15,25 @@ import {
   type SessionLedgerMeta,
 } from "./agent/threadStateLedger";
 import { buildSessionTaskCardLedger } from "./agent/taskCardLedger";
+import { GeoComputeLineagePanel } from "./compute/GeoComputeLineagePanel";
+import { GeoLineageDrawer } from "./compute/GeoLineageDrawer";
+import {
+  agentRunSteer,
+  agentRunSteerClear,
+  agentRunSteerList,
+  agentRunSteerWithdraw,
+  workspaceV2GetDetail,
+  workspaceV2List,
+} from "@/lib/workspaceComputeBridge";
+import {
+  extractAppliedSteerIds,
+  extractLatestCompactionStatus,
+} from "@/shell/api/agentStreamLogic";
+import type {
+  SteerChannel,
+  SteerItem,
+  WorkspaceDetailView,
+} from "@/shell/api/workspaceComputeTypes";
 
 /**
  * DesktopAgentWorkbench.tsx
@@ -3657,6 +3676,140 @@ function saveStoredSessionDraft(key: string, value: string): void {
     >
   >([]);
   const [isSteering, setIsSteering] = useState(false);
+  const [activeWorkspaceV2, setActiveWorkspaceV2] = useState<WorkspaceDetailView | null>(null);
+  const workspaceSyncReqSeqRef = useRef(0);
+  useEffect(() => {
+    let alive = true;
+    const syncActiveWorkspace = async () => {
+      const reqSeq = ++workspaceSyncReqSeqRef.current;
+      try {
+        const list = await workspaceV2List(false);
+        if (!alive || reqSeq !== workspaceSyncReqSeqRef.current) return;
+        const active = list.find((item) => item.active) ?? list[0] ?? null;
+        if (!active) {
+          setActiveWorkspaceV2(null);
+          return;
+        }
+        const detail = await workspaceV2GetDetail(active.workspace.workspace_id);
+        if (!alive || reqSeq !== workspaceSyncReqSeqRef.current) return;
+        setActiveWorkspaceV2(detail);
+      } catch {
+        // Keep prior active workspace snapshot on transient bridge errors.
+      }
+    };
+    void syncActiveWorkspace();
+    const onSync = () => {
+      void syncActiveWorkspace();
+    };
+    const unsubHost = subscribeDesktopHostEvent("agent:workspace-sync", onSync);
+    window.addEventListener("agent:workspace-sync", onSync);
+    return () => {
+      alive = false;
+      unsubHost();
+      window.removeEventListener("agent:workspace-sync", onSync);
+    };
+  }, []);
+  const [lineageDrawerState, setLineageDrawerState] = useState<{
+    open: boolean;
+    workspaceId: string | null;
+    runId: string | null;
+  }>({ open: false, workspaceId: null, runId: null });
+  const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+  useEffect(() => {
+    setLineageDrawerState((prev) => {
+      if (!prev.open && prev.workspaceId === null && prev.runId === null) {
+        return prev;
+      }
+      if (activeWorkspaceV2Id === null || prev.workspaceId !== activeWorkspaceV2Id) {
+        return { open: false, workspaceId: null, runId: null };
+      }
+      return prev;
+    });
+  }, [activeWorkspaceV2Id]);
+  const [steerQueueItems, setSteerQueueItems] = useState<SteerItem[]>([]);
+  const steerQueueItemsRef = useRef<SteerItem[]>([]);
+  steerQueueItemsRef.current = steerQueueItems;
+  const steerReqSeqRef = useRef(0);
+  const appliedSteerIds = useMemo(() => extractAppliedSteerIds(events), [events]);
+  const visibleSteerQueue = useMemo(
+    () =>
+      steerQueueItems.filter(
+        (item) =>
+          !appliedSteerIds.has(item.steer_id) &&
+          (!item.optimistic_id || !appliedSteerIds.has(item.optimistic_id))
+      ),
+    [steerQueueItems, appliedSteerIds]
+  );
+  const latestCompactionStatus = useMemo(
+    () => extractLatestCompactionStatus(events),
+    [events]
+  );
+  useEffect(() => {
+    const reqId = ++steerReqSeqRef.current;
+    setSteerQueueItems([]);
+    if (!activeSessionId || !activeRunId) return;
+    void agentRunSteerList(activeSessionId, activeRunId)
+      .then((items) => {
+        if (reqId !== steerReqSeqRef.current) return;
+        if (activeSessionIdRef.current !== activeSessionId) return;
+        setSteerQueueItems(items);
+      })
+      .catch(() => {
+        // ignore if run already finished
+      });
+  }, [activeSessionId, activeRunId]);
+  const handleEnqueueSteer = useCallback(
+    async (channel: SteerChannel, text: string) => {
+      const sid = activeSessionIdRef.current;
+      const rid = activeRunId;
+      if (!sid || !rid) return;
+      const reqId = steerReqSeqRef.current;
+      const optimisticId = `opt-${Date.now()}`;
+      try {
+        const item = await agentRunSteer(sid, rid, channel, text, optimisticId);
+        if (reqId !== steerReqSeqRef.current || activeSessionIdRef.current !== sid) return;
+        setSteerQueueItems((prev) =>
+          prev.some((existing) => existing.steer_id === item.steer_id) ? prev : [...prev, item]
+        );
+      } catch (err) {
+        setActionError(
+          t("agent.steerQueue.enqueueError", {
+            error: String(err),
+          })
+        );
+      }
+    },
+    [activeRunId, t]
+  );
+  const handleWithdrawSteer = useCallback(
+    async (steerId: string) => {
+      const sid = activeSessionIdRef.current;
+      const rid = activeRunId;
+      if (!sid || !rid) return;
+      const reqId = steerReqSeqRef.current;
+      try {
+        await agentRunSteerWithdraw(sid, rid, steerId);
+        if (reqId !== steerReqSeqRef.current || activeSessionIdRef.current !== sid) return;
+        setSteerQueueItems((prev) => prev.filter((item) => item.steer_id !== steerId));
+      } catch {
+        // ignore if already consumed
+      }
+    },
+    [activeRunId]
+  );
+  const handleClearSteerQueue = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    const rid = activeRunId;
+    if (!sid || !rid) return;
+    const reqId = steerReqSeqRef.current;
+    try {
+      await agentRunSteerClear(sid, rid);
+      if (reqId !== steerReqSeqRef.current || activeSessionIdRef.current !== sid) return;
+      setSteerQueueItems([]);
+    } catch {
+      // ignore if already cleared
+    }
+  }, [activeRunId]);
   const regenInFlightRef = useRef(false);
   const [regenInFlight, setRegenInFlight] = useState(false);
   const pendingSteerPayloadRef = useRef<{
@@ -4588,16 +4741,54 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 return next;
               });
             }
-            setActiveRunId(null);
             liveDeltaStore.setImmediate(null);
             runThinkingStartedAtCache.delete(activeRunId);
             invalidateSubscriptionQuotaCache(resolvedChId);
-            const updatedRuns = await bridge.agent!.runsList(activeSessionId);
+            const hasPendingFollowUp =
+              page.events.some((e) => String((e as { kind?: unknown }).kind) === "steer_follow_up_ready") ||
+              steerQueueItemsRef.current.some((item) => item.channel === "follow_up");
+            let updatedRuns = await bridge.agent!.runsList(activeSessionId);
+            let chainedRun = updatedRuns.find(
+              (r) => r.status === "running" && r.run_id !== activeRunId
+            );
+            if (!chainedRun && hasPendingFollowUp && terminalEvent.kind === "conclusion") {
+              for (const delayMs of [150, 300]) {
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+                if (
+                  pollEpoch !== streamEpochRef.current ||
+                  !sessionGuard.stillCurrent(token)
+                ) {
+                  break;
+                }
+                updatedRuns = await bridge.agent!.runsList(activeSessionId);
+                chainedRun = updatedRuns.find(
+                  (r) => r.status === "running" && r.run_id !== activeRunId
+                );
+                if (chainedRun) break;
+              }
+            }
             if (
               pollEpoch === streamEpochRef.current &&
               sessionGuard.stillCurrent(token)
             ) {
               setRuns(updatedRuns);
+              if (chainedRun) {
+                setActiveRunId(chainedRun.run_id);
+                const nextReqId = ++steerReqSeqRef.current;
+                void agentRunSteerList(activeSessionId, chainedRun.run_id)
+                  .then((remaining) => {
+                    if (
+                      nextReqId !== steerReqSeqRef.current ||
+                      activeSessionIdRef.current !== activeSessionId
+                    ) {
+                      return;
+                    }
+                    setSteerQueueItems(remaining);
+                  })
+                  .catch(() => {});
+              } else {
+                setActiveRunId(null);
+              }
             }
           }
         } else if (checkRunsWhenIdle) {
@@ -7898,11 +8089,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
           )}
 
           {panelTab === "files" && (
-            <ArtifactFilesPanel
-              files={sessionExportedFiles}
-              selectedPath={filesPanelSelectedPath}
-              onSelectPath={setFilesPanelSelectedPath}
-            />
+            <div className="flex h-full min-h-0 flex-col">
+              <div className="min-h-0 flex-1 overflow-auto">
+                <ArtifactFilesPanel
+                  files={sessionExportedFiles}
+                  selectedPath={filesPanelSelectedPath}
+                  onSelectPath={setFilesPanelSelectedPath}
+                />
+              </div>
+              <GeoComputeLineagePanel
+                workspaceId={activeWorkspaceV2?.workspace.workspace_id ?? null}
+                onOpenLineageDrawer={(wsId, runId) =>
+                  setLineageDrawerState({ open: true, workspaceId: wsId, runId: runId ?? null })
+                }
+              />
+            </div>
           )}
 
           {auxPaneTabs.length > 0 && (
@@ -7977,6 +8178,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             </div>
           </div>
         )}
+
 
         {/* 主体分栏：对话区与右侧面板 (.agent-split) */}
         <div
@@ -8661,6 +8863,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   void handleLocateToolRoundOnMap(round, focusTarget)
                                 }
                                 onViewOnMap={() => void handleFocusScenesOnMap(focusTarget)}
+                                onOpenLineage={(wsId, runId) =>
+                                  setLineageDrawerState({ open: true, workspaceId: wsId, runId })
+                                }
                               />
 
                               {mcpUiCards.length > 0 && (
@@ -9165,6 +9370,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           );
                         }
 
+                        case "steer_applied": {
+                          const chLabel =
+                            item.channel === "aside"
+                              ? t("agent.steerQueue.channelAside")
+                              : item.channel === "follow_up"
+                                ? t("agent.steerQueue.channelFollowUp")
+                                : t("agent.steerQueue.channelSteer");
+                          return (
+                            <div
+                              key={idx}
+                              id={`eo-stream-item-${idx}`}
+                              data-testid="eo-steer-applied-item"
+                              className="flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-card/70 px-3 py-1.5 text-xs text-sp-text-secondary"
+                            >
+                              <span className="shrink-0 rounded-full bg-sp-hover px-2 py-0.5 font-medium text-sp-accent">
+                                {t("agent.steerQueue.appliedTimelineLabel", { channel: chLabel })}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate text-sp-text select-text">
+                                {item.text}
+                              </span>
+                            </div>
+                          );
+                        }
+
                         case "workspace_sync":
                         case "goal_manifest": {
                           return null;
@@ -9470,6 +9699,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         onSteerQueued={handleSteerQueued}
                         onEditQueued={handleEditQueued}
                         onRemoveQueued={handleRemoveQueued}
+                        isRunning={Boolean(activeRunId)}
+                        steerQueue={visibleSteerQueue}
+                        onEnqueueSteer={handleEnqueueSteer}
+                        onWithdrawSteer={handleWithdrawSteer}
+                        onClearSteerQueue={handleClearSteerQueue}
                         workbenchHandoff={
                           pendingWorkbenchHandoff && workbenchHandoffLabel
                             ? {
@@ -9521,6 +9755,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
                     contextRuns={calibratedContextRuns}
                     contextEvents={events}
+                    compactionStatus={latestCompactionStatus}
                     permissionView={displayedPermissionViewValue}
                     permissionStatus={permissionStatus}
                     permissionPending={pendingSessionMode !== null}
@@ -9646,6 +9881,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
         images={messageLightbox?.images ?? []}
         initialIndex={messageLightbox?.initialIndex ?? 0}
         onClose={() => setMessageLightbox(null)}
+      />
+
+      <GeoLineageDrawer
+        open={lineageDrawerState.open}
+        workspaceId={lineageDrawerState.workspaceId ?? activeWorkspaceV2?.workspace.workspace_id ?? null}
+        initialRunId={lineageDrawerState.runId}
+        onClose={() => setLineageDrawerState({ open: false, workspaceId: null, runId: null })}
       />
     </div>
   );
