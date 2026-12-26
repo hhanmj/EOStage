@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  ArchiveRestore,
   CheckCircle2,
   ChevronDown,
   FolderLock,
@@ -16,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
+import { revealLocalDirectory } from "../../../lib/bridge.ts";
 import {
   buildSpatialRenamePayload,
   formatPythonEnvIdentity,
@@ -38,12 +40,23 @@ import type {
   WorkspaceDetailView,
 } from "../../../shell/api/workspaceComputeTypes.ts";
 
+function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return true;
+  const platform =
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    "";
+  return /mac/i.test(platform);
+}
+
 export interface WorkspaceMountManagerProps {
   open: boolean;
   detail: WorkspaceDetailView | null;
   onClose: () => void;
   onUpdated: (detail: WorkspaceDetailView) => void;
   onRemovedOrArchived?: () => void;
+  onRenameOverride?: (workspaceId: string, nextName: string) => Promise<boolean>;
 }
 
 export function WorkspaceMountManager({
@@ -52,6 +65,7 @@ export function WorkspaceMountManager({
   onClose,
   onUpdated,
   onRemovedOrArchived,
+  onRenameOverride,
 }: WorkspaceMountManagerProps) {
   const [alias, setAlias] = useState("");
   const [aliasTouched, setAliasTouched] = useState(false);
@@ -128,6 +142,20 @@ export function WorkspaceMountManager({
     uriOrPath.trim().length > 0 &&
     validateMountAlias(alias) === null &&
     !busy;
+
+  const handleOpenSourceFolder = async () => {
+    const target = detail.workspace.root_dir || detail.workspace.scratch_root;
+    if (!target) return;
+    setError(null);
+    try {
+      const res = await revealLocalDirectory(target);
+      if (res && res.ok === false && res.error) {
+        setError(res.error);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handlePickMountPath = async () => {
     try {
@@ -232,11 +260,21 @@ export function WorkspaceMountManager({
     setBusy(true);
     setError(null);
     try {
-      const updated = await workspaceV2Update({
-        workspace_id: detail.workspace.workspace_id,
-        name: trimmed,
-      });
-      onUpdated(updated);
+      if (onRenameOverride) {
+        const ok = await onRenameOverride(detail.workspace.workspace_id, trimmed);
+        if (ok) {
+          onUpdated({
+            ...detail,
+            workspace: { ...detail.workspace, name: trimmed },
+          });
+        }
+      } else {
+        const updated = await workspaceV2Update({
+          workspace_id: detail.workspace.workspace_id,
+          name: trimmed,
+        });
+        onUpdated(updated);
+      }
     } catch (err) {
       setError(
         t("agent.workspaceV2.updateError", {
@@ -294,13 +332,19 @@ export function WorkspaceMountManager({
     }
   };
 
-  const handleArchiveWorkspace = async () => {
+  const handleToggleArchiveWorkspace = async () => {
     if (busy || detail.workspace.is_default) return;
+    const nextArchived = !detail.workspace.archived;
     setBusy(true);
     setError(null);
     try {
-      await workspaceV2Archive(detail.workspace.workspace_id, true);
-      onRemovedOrArchived?.();
+      await workspaceV2Archive(detail.workspace.workspace_id, nextArchived);
+      if (nextArchived) {
+        onRemovedOrArchived?.();
+      } else {
+        const refreshed = await workspaceV2GetDetail(detail.workspace.workspace_id);
+        onUpdated(refreshed);
+      }
     } catch (err) {
       setError(
         t("agent.workspaceV2.archiveError", {
@@ -335,6 +379,9 @@ export function WorkspaceMountManager({
   };
 
   const rootDisplay = detail.workspace.root_dir || detail.workspace.scratch_root;
+  const openFolderLabel = isMacPlatform()
+    ? t("agent.workspaceV2.openInFinder")
+    : t("agent.workspaceV2.openInExplorer");
   const matchedEnv = selectedEnv ? envs.find((item) => item.name === selectedEnv) : null;
   const selectedEnvLabel = selectedEnv
     ? matchedEnv
@@ -344,44 +391,74 @@ export function WorkspaceMountManager({
 
   return (
     <div
-      className="fixed inset-0 z-[1200] flex items-center justify-center bg-sp-canvas/70 p-4"
+      className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px] dark:bg-black/65"
       role="dialog"
       aria-modal="true"
-      aria-label={t("agent.workspaceV2.mountsTitle")}
+      aria-label={t("agent.workspaceV2.projectSettingsTitle")}
       data-testid="workspace-v2-mount-manager"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-sp-modal border border-sp-line bg-sp-surface shadow-sp-modal">
+      <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-sp-modal border border-sp-line bg-sp-surface shadow-sp-modal dark:bg-sp-card">
         <div className="flex items-center justify-between border-b border-sp-line px-5 py-4">
           <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold text-sp-text">
-              {detail.workspace.name}
+            <h2 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-sp-text">
+              {t("agent.workspaceV2.projectSettingsTitle")}
             </h2>
-            <p className="mt-0.5 text-xs text-sp-text-muted">
-              {t("agent.workspaceV2.mountsTitle")}
+            <p className="mt-0.5 truncate text-xs text-sp-text-muted">
+              {detail.workspace.name}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label={t("agent.workspaceV2.close")}
-            className="rounded-sp-sm p-1.5 text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text"
+            className="rounded-sp-sm p-1.5 text-sp-text-muted outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {/* Zone W Writable Root + workspace.toml Sync */}
-          <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5">
+          {/* 项目名称 */}
+          <section className="space-y-2 rounded-sp-card border border-sp-line bg-sp-card p-3.5 dark:bg-sp-surface/60">
+            <label
+              htmlFor="ws-v2-edit-name"
+              className="block text-xs font-semibold text-sp-text"
+            >
+              {t("agent.workspaceV2.nameLabel")}
+            </label>
+            <form onSubmit={handleSaveName} className="flex items-center gap-2">
+              <input
+                id="ws-v2-edit-name"
+                type="text"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                aria-label={t("agent.workspaceV2.nameLabel")}
+                data-testid="workspace-v2-edit-name-input"
+                className="min-w-0 flex-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs text-sp-text outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary dark:bg-sp-card"
+              />
+              <button
+                type="submit"
+                disabled={busy || !editName.trim() || editName.trim() === detail.workspace.name}
+                data-testid="workspace-v2-save-name-btn"
+                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
+              >
+                <Save className="h-3 w-3" />
+                {t("agent.workspaceV2.saveWorkspaceBtn")}
+              </button>
+            </form>
+          </section>
+
+          {/* 源文件夹（可写 Zone-W）+ workspace.toml 同步 */}
+          <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5 dark:bg-sp-surface/60">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sp-text">
-                <HardDrive className="h-3.5 w-3.5 text-sp-accent" />
+                <HardDrive className="h-3.5 w-3.5 text-sp-text-secondary" />
                 {t("agent.workspaceV2.zoneWLabel")}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <span
                   className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${
                     detail.manifest_synced
@@ -401,9 +478,18 @@ export function WorkspaceMountManager({
                 </span>
                 <button
                   type="button"
+                  onClick={() => void handleOpenSourceFolder()}
+                  data-testid="workspace-v2-open-folder-btn"
+                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer dark:bg-sp-card"
+                >
+                  <FolderOpen className="h-3 w-3" />
+                  {openFolderLabel}
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handleSyncManifest()}
                   disabled={syncing}
-                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
                 >
                   <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
                   {syncing
@@ -428,7 +514,7 @@ export function WorkspaceMountManager({
             )}
           </section>
 
-          {/* Zone R Read-Only Mounts */}
+          {/* 只读挂载外部原始数据目录（Zone-R） */}
           <section className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sp-text">
@@ -451,15 +537,18 @@ export function WorkspaceMountManager({
                   return (
                     <li
                       key={item.mount.mount_id}
-                      className="flex items-start justify-between gap-3 rounded-sp-card border border-sp-line bg-sp-card px-3.5 py-2.5"
+                      className="flex items-start justify-between gap-3 rounded-sp-card border border-sp-line bg-sp-card px-3.5 py-2.5 dark:bg-sp-surface/60"
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono text-xs font-semibold text-sp-text">
                             {item.mount.alias}
                           </span>
+                          <span className="rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-secondary dark:bg-sp-card">
+                            {t("agent.workspaceV2.readOnlyMountBadge")}
+                          </span>
                           {item.mount.media_hint && (
-                            <span className="rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-secondary">
+                            <span className="rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-secondary dark:bg-sp-card">
                               {item.mount.media_hint}
                             </span>
                           )}
@@ -488,7 +577,7 @@ export function WorkspaceMountManager({
                         disabled={busy}
                         aria-label={t("agent.workspaceV2.mountRemoveBtn")}
                         title={t("agent.workspaceV2.mountRemoveBtn")}
-                        className="rounded-sp-sm p-1.5 text-sp-text-muted transition-colors hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50"
+                        className="rounded-sp-sm p-1.5 text-sp-text-muted outline-none transition-colors hover:bg-sp-danger-bg hover:text-sp-danger-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -499,10 +588,10 @@ export function WorkspaceMountManager({
             )}
           </section>
 
-          {/* Add Read-Only Mount Form */}
+          {/* 添加只读数据挂载表单 */}
           <form
             onSubmit={handleAddMount}
-            className="space-y-3 rounded-sp-card border border-sp-line bg-sp-card p-3.5"
+            className="space-y-3 rounded-sp-card border border-sp-line bg-sp-card p-3.5 dark:bg-sp-surface/60"
           >
             <div className="text-xs font-semibold text-sp-text">
               {t("agent.workspaceV2.addMountTitle")}
@@ -522,7 +611,7 @@ export function WorkspaceMountManager({
                   onChange={(e) => setAlias(e.target.value)}
                   onBlur={() => setAliasTouched(true)}
                   placeholder={t("agent.workspaceV2.mountAliasPlaceholder")}
-                  className="w-full rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 font-mono text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                  className="w-full rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 font-mono text-xs text-sp-text placeholder:text-sp-text-muted outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary dark:bg-sp-card"
                 />
               </div>
               <div>
@@ -538,7 +627,7 @@ export function WorkspaceMountManager({
                   value={mediaHint}
                   onChange={(e) => setMediaHint(e.target.value)}
                   placeholder={t("agent.workspaceV2.mountMediaHintPlaceholder")}
-                  className="w-full rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                  className="w-full rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs text-sp-text placeholder:text-sp-text-muted outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary dark:bg-sp-card"
                 />
               </div>
             </div>
@@ -566,14 +655,14 @@ export function WorkspaceMountManager({
                   value={uriOrPath}
                   onChange={(e) => setUriOrPath(e.target.value)}
                   placeholder={t("agent.workspaceV2.mountPathPlaceholder")}
-                  className="min-w-0 flex-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 font-mono text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                  className="min-w-0 flex-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 font-mono text-xs text-sp-text placeholder:text-sp-text-muted outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary dark:bg-sp-card"
                 />
                 <button
                   type="button"
                   onClick={() => void handlePickMountPath()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer dark:bg-sp-card"
                 >
-                  <FolderOpen className="h-3.5 w-3.5 text-sp-accent" />
+                  <FolderOpen className="h-3.5 w-3.5 text-sp-text-secondary" />
                   {t("agent.workspaceV2.browseFolder")}
                 </button>
               </div>
@@ -583,7 +672,7 @@ export function WorkspaceMountManager({
               <button
                 type="submit"
                 disabled={!canAdd}
-                className="inline-flex items-center gap-1.5 rounded-sp-md bg-sp-accent-fill px-3 py-1.5 text-xs font-medium text-sp-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white outline-none transition-opacity hover:opacity-90 focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer dark:bg-white dark:text-zinc-900"
               >
                 <Plus className="h-3.5 w-3.5" />
                 {t("agent.workspaceV2.mountAddBtn")}
@@ -591,31 +680,11 @@ export function WorkspaceMountManager({
             </div>
           </form>
 
-          {/* Workspace Metadata, Spatial Context & Lifecycle */}
-          <section className="space-y-3 rounded-sp-card border border-sp-line bg-sp-card p-3.5">
+          {/* 计算环境、研究范围与生命周期 */}
+          <section className="space-y-3 rounded-sp-card border border-sp-line bg-sp-card p-3.5 dark:bg-sp-surface/60">
             <div className="text-xs font-semibold text-sp-text">
               {t("agent.workspaceV2.editWorkspaceHeading")}
             </div>
-
-            <form onSubmit={handleSaveName} className="flex items-center gap-2">
-              <input
-                type="text"
-                value={editName}
-                onChange={(e) => setEditName(e.target.value)}
-                aria-label={t("agent.workspaceV2.nameLabel")}
-                data-testid="workspace-v2-edit-name-input"
-                className="min-w-0 flex-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs text-sp-text focus:border-sp-accent focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={busy || !editName.trim() || editName.trim() === detail.workspace.name}
-                data-testid="workspace-v2-save-name-btn"
-                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
-              >
-                <Save className="h-3 w-3" />
-                {t("agent.workspaceV2.saveWorkspaceBtn")}
-              </button>
-            </form>
 
             <form onSubmit={handleSaveCondaEnv} className="flex items-center gap-2">
               <div className="relative min-w-0 flex-1">
@@ -625,7 +694,7 @@ export function WorkspaceMountManager({
                   aria-expanded={envMenuOpen}
                   aria-label={t("agent.workspaceV2.pythonEnvLabel")}
                   data-testid="workspace-v2-env-trigger"
-                  className="flex w-full items-center justify-between rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-left text-xs text-sp-text transition-colors hover:bg-sp-hover"
+                  className="flex w-full items-center justify-between rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-left text-xs text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer dark:bg-sp-card"
                 >
                   <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
                     <Terminal className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
@@ -635,7 +704,7 @@ export function WorkspaceMountManager({
                 </button>
                 {envMenuOpen && (
                   <div
-                    className="absolute left-0 right-0 z-10 mt-1 max-h-40 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-surface p-1 shadow-sp-overlay"
+                    className="absolute left-0 right-0 z-10 mt-1 max-h-40 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-surface p-1 shadow-sp-overlay dark:bg-sp-card"
                     data-testid="workspace-v2-env-menu"
                   >
                     <button
@@ -644,10 +713,10 @@ export function WorkspaceMountManager({
                         setSelectedEnv("");
                         setEnvMenuOpen(false);
                       }}
-                      className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-sp-hover ${
+                      className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer ${
                         selectedEnv === ""
-                          ? "bg-sp-hover font-medium text-sp-accent"
-                          : "text-sp-text"
+                          ? "bg-sp-hover font-medium text-sp-text"
+                          : "text-sp-text-secondary"
                       }`}
                     >
                       <span>{t("agent.workspaceV2.pythonEnvDefault")}</span>
@@ -662,10 +731,10 @@ export function WorkspaceMountManager({
                             setSelectedEnv(env.name);
                             setEnvMenuOpen(false);
                           }}
-                          className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-sp-hover ${
+                          className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer ${
                             selectedEnv === env.name
-                              ? "bg-sp-hover font-medium text-sp-accent"
-                              : "text-sp-text"
+                              ? "bg-sp-hover font-medium text-sp-text"
+                              : "text-sp-text-secondary"
                           }`}
                         >
                           <span className="truncate">{formatPythonEnvIdentity(env)}</span>
@@ -684,7 +753,7 @@ export function WorkspaceMountManager({
                 type="submit"
                 disabled={busy}
                 data-testid="workspace-v2-save-env-btn"
-                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
               >
                 <Save className="h-3 w-3" />
                 {t("agent.workspaceV2.savePythonEnvBtn")}
@@ -701,14 +770,14 @@ export function WorkspaceMountManager({
                   placeholder={t("agent.workspaceV2.aoiPlaceholder")}
                   aria-label={t("agent.workspaceV2.spatialHeading")}
                   data-testid="workspace-v2-edit-aoi-input"
-                  className="w-full rounded-sp-md border border-sp-line bg-sp-surface py-1.5 pl-8 pr-2.5 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                  className="w-full rounded-sp-md border border-sp-line bg-sp-surface py-1.5 pl-8 pr-2.5 text-xs text-sp-text placeholder:text-sp-text-muted outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary dark:bg-sp-card"
                 />
               </div>
               <button
                 type="submit"
                 disabled={busy || !editAoiName.trim()}
                 data-testid="workspace-v2-save-aoi-btn"
-                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
               >
                 <Save className="h-3 w-3" />
                 {t("agent.workspaceV2.saveSpatialBtn")}
@@ -719,20 +788,30 @@ export function WorkspaceMountManager({
               <div className="flex flex-wrap items-center justify-end gap-2 border-t border-sp-line pt-2.5">
                 <button
                   type="button"
-                  onClick={() => void handleArchiveWorkspace()}
+                  onClick={() => void handleToggleArchiveWorkspace()}
                   disabled={busy}
-                  data-testid="workspace-v2-archive-btn"
-                  className="inline-flex items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text-secondary transition-colors hover:bg-sp-hover hover:text-sp-text disabled:opacity-50"
+                  data-testid={
+                    detail.workspace.archived
+                      ? "workspace-v2-restore-btn"
+                      : "workspace-v2-archive-btn"
+                  }
+                  className="inline-flex items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text-secondary outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
                 >
-                  <Archive className="h-3.5 w-3.5" />
-                  {t("agent.workspaceV2.archiveWorkspaceBtn")}
+                  {detail.workspace.archived ? (
+                    <ArchiveRestore className="h-3.5 w-3.5" />
+                  ) : (
+                    <Archive className="h-3.5 w-3.5" />
+                  )}
+                  {detail.workspace.archived
+                    ? t("agent.workspaceV2.restoreWorkspaceBtn")
+                    : t("agent.workspaceV2.archiveWorkspaceBtn")}
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDeleteWorkspace()}
                   disabled={busy}
                   data-testid="workspace-v2-delete-btn"
-                  className="inline-flex items-center gap-1 rounded-sp-md border border-sp-danger-text/30 bg-sp-danger-bg px-2.5 py-1.5 text-xs font-medium text-sp-danger-text transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded-sp-md border border-sp-danger-text/30 bg-sp-danger-bg px-2.5 py-1.5 text-xs font-medium text-sp-danger-text outline-none transition-opacity hover:opacity-90 focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   {confirmDelete

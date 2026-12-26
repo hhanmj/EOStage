@@ -52,13 +52,20 @@ export type SessionMenuAction =
   | { kind: "delete" };
 
 export type WorkspaceMenuAction =
-  | { kind: "rename" }
   | { kind: "pin" }
   | { kind: "unpin" }
-  | { kind: "set-folder" }
-  | { kind: "unbind-folder" }
-  | { kind: "manage-all" }
+  | { kind: "settings" }
+  | { kind: "open-folder" }
+  | { kind: "archive-chats" }
   | { kind: "delete" };
+
+export type MenuNodeIcon =
+  | "pin"
+  | "pin-off"
+  | "settings"
+  | "folder-open"
+  | "archive"
+  | "x";
 
 export interface MenuNode<A> {
   id: string;
@@ -66,6 +73,10 @@ export interface MenuNode<A> {
   action?: A;
   items?: MenuNode<A>[];
   danger?: boolean;
+  icon?: MenuNodeIcon;
+  shortcut?: string;
+  dividerBefore?: boolean;
+  disabled?: boolean;
 }
 
 export interface WorkspaceGroup {
@@ -225,35 +236,80 @@ export function buildSessionMenu(
   return items;
 }
 
-/** 工作区标题「⋯」菜单模型。 */
+function isMacLikePlatform(platformOverride?: "mac" | "windows" | "other"): boolean {
+  if (platformOverride) return platformOverride === "mac";
+  if (typeof navigator === "undefined") return true;
+  const platform =
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    "";
+  return /mac/i.test(platform);
+}
+
+/** 左侧栏项目行「⋯」上下文菜单模型（置顶、本地项目设置、打开文件夹、归档对话、移除项目）。 */
 export function buildWorkspaceMenu(
   workspace: AgentWorkspace,
-  options?: { pinned?: boolean; includeManageAll?: boolean }
+  options?: {
+    pinned?: boolean;
+    platform?: "mac" | "windows" | "other";
+    hasUnarchivedChats?: boolean;
+  }
 ): MenuNode<WorkspaceMenuAction>[] {
-  const bound = typeof workspace.folder === "string" && workspace.folder.length > 0;
-  const items: MenuNode<WorkspaceMenuAction>[] = [
-    { id: "rename", label: t("shell.sessions.rename"), action: { kind: "rename" } },
+  const bound = typeof workspace.folder === "string" && workspace.folder.trim().length > 0;
+  const isPinnedProject = Boolean(options?.pinned);
+  const openFolderLabel = isMacLikePlatform(options?.platform)
+    ? t("shell.sessions.openInFinder")
+    : t("shell.sessions.openInExplorer");
+
+  return [
+    isPinnedProject
+      ? {
+          id: "unpin",
+          label: t("shell.sessions.unpinProject"),
+          action: { kind: "unpin" },
+          icon: "pin-off",
+          shortcut: "P",
+        }
+      : {
+          id: "pin",
+          label: t("shell.sessions.pinProject"),
+          action: { kind: "pin" },
+          icon: "pin",
+          shortcut: "P",
+        },
+    {
+      id: "settings",
+      label: t("shell.sessions.projectSettings"),
+      action: { kind: "settings" },
+      icon: "settings",
+      shortcut: "E",
+    },
+    {
+      id: "open-folder",
+      label: openFolderLabel,
+      action: { kind: "open-folder" },
+      icon: "folder-open",
+      shortcut: "O",
+      disabled: !bound,
+    },
+    {
+      id: "archive-chats",
+      label: t("shell.sessions.archiveProjectChats"),
+      action: { kind: "archive-chats" },
+      icon: "archive",
+      shortcut: "A",
+      disabled: options?.hasUnarchivedChats === false,
+    },
+    {
+      id: "delete",
+      label: t("shell.sessions.removeProject"),
+      action: { kind: "delete" },
+      icon: "x",
+      dividerBefore: true,
+      danger: true,
+    },
   ];
-  if (options && typeof options.pinned === "boolean") {
-    items.push(
-      options.pinned
-        ? { id: "unpin", label: "取消置顶", action: { kind: "unpin" } }
-        : { id: "pin", label: "置顶项目", action: { kind: "pin" } }
-    );
-  }
-  items.push({
-    id: "set-folder",
-    label: bound ? t("shell.sessions.changeFolder") : t("shell.sessions.setFolder"),
-    action: { kind: "set-folder" },
-  });
-  if (bound) {
-    items.push({ id: "unbind-folder", label: t("shell.sessions.unbindFolder"), action: { kind: "unbind-folder" } });
-  }
-  items.push({ id: "delete", label: t("shell.sessions.deleteWorkspace"), action: { kind: "delete" }, danger: true });
-  if (options?.includeManageAll) {
-    items.push({ id: "manage-all", label: "管理全部对话…", action: { kind: "manage-all" } });
-  }
-  return items;
 }
 
 /** 菜单可聚焦项（含子菜单项）按出现顺序展开，供键盘导航使用。 */

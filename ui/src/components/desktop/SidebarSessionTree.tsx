@@ -8,13 +8,13 @@ import {
   Clock,
   Folder,
   FolderOpen,
-  FolderPlus,
   ListFilter,
   MoreHorizontal,
   Pin,
   Plus,
   Search,
   SlidersHorizontal,
+  SquarePen,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -27,15 +27,22 @@ import {
   buildSessionMenu,
   buildSessionTree,
   buildWorkspaceMenu,
-  defaultWorkspaceName,
   isPinned,
   normalizeRenameInput,
   sidebarSessions,
   type SessionMenuAction,
   type WorkspaceMenuAction,
 } from "../../shell/api/sessionOrganize.ts";
+import { revealLocalDirectory } from "@/lib/bridge";
+import {
+  workspaceV2GetDetail,
+  workspaceV2SelectActive,
+} from "../../lib/workspaceComputeBridge";
+import type { WorkspaceDetailView } from "../../shell/api/workspaceComputeTypes";
 import { InlineRenameInput, OrganizeNoteBar, SessionActionMenu } from "./SessionActionMenu";
 import { useSessionOrganizer } from "./useSessionOrganizer";
+import { WorkspaceCreateModal } from "./workspace/WorkspaceCreateModal";
+import { WorkspaceMountManager } from "./workspace/WorkspaceMountManager";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { SessionRowSkeletons } from "@/components/ui/Skeleton";
 import { OptimisticInlineStatus } from "@/components/ui/OptimisticInlineStatus";
@@ -197,6 +204,8 @@ export function SidebarSessionTree({
   const [collapsed, setCollapsed] = useState<Set<string>>(readCollapsed);
   const [pinnedWorkspaces, setPinnedWorkspaces] = useState<Set<string>>(readPinnedWorkspaces);
   const [confirmDelete, setConfirmDelete] = useState<AgentWorkspace | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [settingsModal, setSettingsModal] = useState<{ detail: WorkspaceDetailView; isLegacyOnly: boolean } | null>(null);
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const [recentCollapsed, setRecentCollapsed] = useState(false);
   const [showSearchInput, setShowSearchInput] = useState(false);
@@ -357,25 +366,57 @@ export function SidebarSessionTree({
     });
   }, []);
 
+  const handleOpenProjectSettings = useCallback(async (workspace: AgentWorkspace) => {
+    try {
+      const detail = await workspaceV2GetDetail(workspace.workspace_id);
+      setSettingsModal({ detail, isLegacyOnly: false });
+    } catch {
+      setSettingsModal({
+        isLegacyOnly: true,
+        detail: {
+          workspace: {
+            workspace_id: workspace.workspace_id,
+            name: workspace.name,
+            slug: workspace.workspace_id,
+            root_dir: workspace.folder ?? null,
+            scratch_root: workspace.folder ?? "",
+            default_target_id: "local",
+            manifest_sha256: null,
+            is_default: false,
+            archived: false,
+            created_at: workspace.created_at,
+            updated_at: workspace.created_at,
+          },
+          mounts: [],
+          spatial_context: null,
+          detected_python_envs: [],
+          conda_env: null,
+          manifest_path: null,
+          manifest_synced: true,
+          active: false,
+        },
+      });
+    }
+  }, []);
+
   const handleWorkspaceAction = (workspace: AgentWorkspace, action: WorkspaceMenuAction) => {
     switch (action.kind) {
-      case "rename":
-        setRenamingWorkspace(workspace.workspace_id);
-        break;
       case "pin":
         toggleWorkspacePinned(workspace.workspace_id, true);
         break;
       case "unpin":
         toggleWorkspacePinned(workspace.workspace_id, false);
         break;
-      case "set-folder":
-        void organizer.pickWorkspaceFolder(workspace.workspace_id);
+      case "settings":
+        void handleOpenProjectSettings(workspace);
         break;
-      case "unbind-folder":
-        void organizer.unbindWorkspaceFolder(workspace.workspace_id);
+      case "open-folder":
+        if (workspace.folder && workspace.folder.trim().length > 0) {
+          void revealLocalDirectory(workspace.folder);
+        }
         break;
-      case "manage-all":
-        onNavigate("history");
+      case "archive-chats":
+        void organizer.archiveWorkspaceSessions(workspace.workspace_id);
         break;
       case "delete":
         setConfirmDelete(workspace);
@@ -383,9 +424,8 @@ export function SidebarSessionTree({
     }
   };
 
-  const handleCreateWorkspace = async () => {
-    const created = await organizer.createWorkspace(defaultWorkspaceName(workspaces));
-    if (created) setRenamingWorkspace(created.workspace_id);
+  const handleCreateWorkspace = () => {
+    setCreateModalOpen(true);
   };
 
   const handleNewSessionIn = async (workspaceId: string) => {
@@ -739,10 +779,11 @@ export function SidebarSessionTree({
 
               <button
                 type="button"
-                onClick={() => void handleCreateWorkspace()}
-                title={t("shell.sessions.newWorkspace")}
-                aria-label={t("shell.sessions.newWorkspace")}
-                className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:hover:bg-white/[0.07] dark:hover:text-white"
+                data-testid="sidebar-create-project-btn"
+                onClick={handleCreateWorkspace}
+                title={t("shell.sessions.newProject")}
+                aria-label={t("shell.sessions.newProject")}
+                className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] outline-none transition-colors hover:bg-black/[0.06] hover:text-[#18181b] focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer dark:hover:bg-white/[0.07] dark:hover:text-white"
               >
                 <Plus className="h-[14px] w-[14px] stroke-[1.75]" />
               </button>
@@ -810,9 +851,20 @@ export function SidebarSessionTree({
                           <button
                             type="button"
                             aria-expanded={!isCollapsed}
-                            onClick={() => toggleCollapsed(workspace.workspace_id)}
+                            onClick={() => {
+                              toggleCollapsed(workspace.workspace_id);
+                              void workspaceV2SelectActive(workspace.workspace_id)
+                                .then(() => {
+                                  if (typeof window !== "undefined") {
+                                    window.dispatchEvent(new Event("agent:workspace-sync"));
+                                  }
+                                })
+                                .catch(() => {
+                                  // Legacy-only workspace may not exist in Workspace V2 store
+                                });
+                            }}
                             title={workspace.folder ? `${workspace.name}\n${workspace.folder}` : workspace.name}
-                            className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-[9px] pl-2.5 pr-14 text-left text-[12.5px] outline-none cursor-pointer overflow-hidden whitespace-nowrap"
+                            className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-[9px] pl-2.5 pr-14 text-left text-[12.5px] outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer overflow-hidden whitespace-nowrap"
                           >
                             <FolderIcon className="h-3.5 w-3.5 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" aria-hidden="true" />
                             <span className="min-w-0 flex-1 truncate font-medium text-[#18181b] dark:text-[#f4f4f5]">
@@ -823,7 +875,7 @@ export function SidebarSessionTree({
                             <SessionActionMenu
                               items={buildWorkspaceMenu(workspace, {
                                 pinned: isWsPinned,
-                                includeManageAll: true,
+                                hasUnarchivedChats: sessions.length > 0,
                               })}
                               label={t("shell.sessions.workspaceActions")}
                               onSelect={(action) => handleWorkspaceAction(workspace, action)}
@@ -833,9 +885,9 @@ export function SidebarSessionTree({
                               aria-label={t("shell.sessions.newChatInWorkspace", { name: workspace.name })}
                               title={t("shell.sessions.newChat")}
                               onClick={() => void handleNewSessionIn(workspace.workspace_id)}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[#71717a] opacity-0 transition-opacity hover:bg-[#e4e4e7] hover:text-[#18181b] group-hover:opacity-100 cursor-pointer dark:hover:bg-[#27272a] dark:hover:text-white"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm text-[#71717a] opacity-0 outline-none transition-opacity hover:bg-[#e4e4e7] hover:text-[#18181b] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer dark:hover:bg-[#27272a] dark:hover:text-white"
                             >
-                              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                              <SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
                           </div>
                         </div>
@@ -1101,6 +1153,49 @@ export function SidebarSessionTree({
           </div>,
           document.body
         )}
+
+      <WorkspaceCreateModal
+        open={createModalOpen}
+        onClose={() => setCreateModalOpen(false)}
+        onCreated={(detail) => {
+          setCollapsed((prev) => {
+            if (!prev.has(detail.workspace.workspace_id)) return prev;
+            const next = new Set(prev);
+            next.delete(detail.workspace.workspace_id);
+            writeCollapsed(next);
+            return next;
+          });
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("agent:workspace-sync"));
+          }
+          void organizer.reload();
+        }}
+      />
+
+      <WorkspaceMountManager
+        open={settingsModal !== null}
+        detail={settingsModal?.detail ?? null}
+        onClose={() => setSettingsModal(null)}
+        onRenameOverride={
+          settingsModal?.isLegacyOnly
+            ? (wsId, nextName) => organizer.renameWorkspace(wsId, nextName)
+            : undefined
+        }
+        onUpdated={(updated) => {
+          setSettingsModal((prev) => (prev ? { ...prev, detail: updated } : null));
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("agent:workspace-sync"));
+          }
+          void organizer.reload();
+        }}
+        onRemovedOrArchived={() => {
+          setSettingsModal(null);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("agent:workspace-sync"));
+          }
+          void organizer.reload();
+        }}
+      />
 
       {confirmDelete && (
         <WorkspaceDeleteDialog

@@ -140,6 +140,7 @@ export interface SessionOrganizer {
   renameWorkspace: (workspaceId: string, name: string) => Promise<boolean>;
   pickWorkspaceFolder: (workspaceId: string) => Promise<boolean>;
   unbindWorkspaceFolder: (workspaceId: string) => Promise<boolean>;
+  archiveWorkspaceSessions: (workspaceId: string) => Promise<number>;
   deleteWorkspace: (workspaceId: string) => Promise<boolean>;
 }
 
@@ -599,6 +600,44 @@ export function useSessionOrganizer({
     [changed, markMutationSaved, replaceWorkspace, run, showNote]
   );
 
+  const archiveWorkspaceSessions = useCallback(
+    async (workspaceId: string): Promise<number> => {
+      const agent = shellBridge()?.agent;
+      if (!agent) return 0;
+      const targets = sessionsRef.current.filter(
+        (s) => s.workspace_id === workspaceId && !(typeof s.archived_at === "string" && s.archived_at.length > 0)
+      );
+      if (targets.length === 0) return 0;
+      let archivedCount = 0;
+      const updatedList: AgentSessionSummary[] = [];
+      for (const target of targets) {
+        try {
+          const updated = await agent.sessionsSetArchived(target.session_id, true);
+          updatedList.push(updated);
+          archivedCount += 1;
+        } catch {
+          // Continue archiving remaining chats in the project
+        }
+      }
+      if (!mounted.current) return archivedCount;
+      if (updatedList.length > 0) {
+        setSessions((prev) => {
+          let next = prev;
+          for (const item of updatedList) {
+            next = replaceSession(next, item);
+          }
+          return next;
+        });
+        changed();
+        markMutationSaved();
+      } else {
+        showNote("error", SESSION_ORGANIZE_ERRORS.archive);
+      }
+      return archivedCount;
+    },
+    [changed, markMutationSaved, showNote]
+  );
+
   const deleteWorkspace = useCallback(
     async (workspaceId: string) => {
       const isLegacyOnly =
@@ -677,6 +716,7 @@ export function useSessionOrganizer({
     renameWorkspace,
     pickWorkspaceFolder,
     unbindWorkspaceFolder,
+    archiveWorkspaceSessions,
     deleteWorkspace,
   };
 }

@@ -411,6 +411,7 @@ test("geo_compute resolves localized display names, accurate subtitle, clean sys
   // GeoLineageDrawer sits above the z-[1001] map expand handle (z-[1200]) and deduplicates system env
   const systemEntry: LineageEntry = {
     ...SAMPLE_ENTRY,
+    inputs: [{ alias: "raw_sar", uri: "/data/raw_sar", access: "read_only_mount" }],
     env_fingerprint: { kind: "system", name: "system", python_version: "3.11.9" },
   };
   registerTestDesktopShellBridge({
@@ -450,6 +451,13 @@ test("geo_compute resolves localized display names, accurate subtitle, clean sys
       "system (Python 3.11.9)",
     );
   });
+  const accessBadge = drawerRender.getByTestId("geo-lineage-input-access-badge");
+  assert.equal(accessBadge.textContent?.trim(), "只读挂载");
+  assert.ok(!(drawerOverlay.textContent ?? "").includes("[read_only_mount]"));
+  const runPill = drawerRender.getByRole("button", { name: "run-geo-01" });
+  assert.ok(runPill.className.includes("outline-none"));
+  assert.ok(runPill.className.includes("focus-visible:ring-1"));
+  assert.ok(runPill.className.includes("focus-visible:ring-sp-text-secondary"));
 });
 
 test("GeoLineageDrawer uses independent operation generations and never strands busy flags on run switch or reopen", async () => {

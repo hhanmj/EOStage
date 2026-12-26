@@ -371,7 +371,7 @@ export function GeoLineageDrawer({
                       key={entry.run_id}
                       type="button"
                       onClick={() => void handleSelectRun(entry.run_id)}
-                      className={`rounded-sp-sm border px-2.5 py-1 font-mono text-xs transition-colors ${
+                      className={`rounded-sp-sm border px-2.5 py-1 font-mono text-xs outline-none transition-colors focus-visible:ring-1 focus-visible:ring-sp-text-secondary ${
                         selectedRunId === entry.run_id
                           ? "border-sp-accent bg-sp-hover font-medium text-sp-accent"
                           : "border-sp-line bg-sp-card text-sp-text-secondary hover:bg-sp-hover"
@@ -414,16 +414,32 @@ export function GeoLineageDrawer({
                       <div className="text-xs font-semibold text-sp-text">
                         {t("agent.geoCompute.inputsHeading")}
                       </div>
-                      <ul className="mt-2 space-y-1 font-mono text-xs text-sp-text-secondary">
-                        {activeEntry.inputs.map((inp) => (
-                          <li
-                            key={`${inp.alias}:${inp.uri}`}
-                            title={inp.uri}
-                            className="truncate"
-                          >
-                            [{inp.access}] {inp.alias}: {middleTruncatePath(inp.uri)}
-                          </li>
-                        ))}
+                      <ul className="mt-2 space-y-1.5 text-xs text-sp-text-secondary">
+                        {activeEntry.inputs.map((inp) => {
+                          const accessLabel =
+                            inp.access === "read_only_mount" || inp.access === "R"
+                              ? t("agent.geoCompute.accessReadOnlyMount")
+                              : inp.access === "scratch_root" || inp.access === "W"
+                                ? t("agent.geoCompute.accessWritableRoot")
+                                : inp.access;
+                          return (
+                            <li
+                              key={`${inp.alias}:${inp.uri}`}
+                              title={inp.uri}
+                              className="flex min-w-0 items-center gap-2"
+                            >
+                              <span
+                                data-testid="geo-lineage-input-access-badge"
+                                className="inline-flex shrink-0 items-center rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text-secondary"
+                              >
+                                {accessLabel}
+                              </span>
+                              <span className="min-w-0 truncate font-mono">
+                                {inp.alias}: {middleTruncatePath(inp.uri)}
+                              </span>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </section>
                   )}

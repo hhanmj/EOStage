@@ -236,6 +236,17 @@ function fakeBackend(initial: AgentSessionSummary[], initialWorkspaces: AgentWor
       calls.push(`ws-create:${rec.name}`);
       return toDetail(rec);
     },
+    workspaceV2SelectActive: async (id: string): Promise<WorkspaceDetailView> => {
+      const ws = v2Workspaces.find((w) => w.workspace_id === id);
+      if (!ws) throw new Error(`workspace not found: ${id}`);
+      calls.push(`ws-select:${id}`);
+      return toDetail(ws);
+    },
+    workspaceV2GetDetail: async (id: string): Promise<WorkspaceDetailView> => {
+      const ws = v2Workspaces.find((w) => w.workspace_id === id);
+      if (!ws) throw new Error(`workspace not found: ${id}`);
+      return toDetail(ws);
+    },
     workspaceV2Update: async (payload: WorkspaceUpdatePayload): Promise<WorkspaceDetailView> => {
       const ws = v2Workspaces.find((w) => w.workspace_id === payload.workspace_id);
       if (!ws) throw new Error(`workspace not found: ${payload.workspace_id}`);
@@ -440,14 +451,19 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
     const { view } = renderSidebar();
     await waitFor(() => assert.equal(unfiledTitles(view.container).length, 3));
 
-    fireEvent.click(view.getByRole("button", { name: "新建工作区" }));
-    const nameInput = await view.findByRole("textbox", { name: "工作区名称" });
+    fireEvent.click(view.getByTestId("sidebar-create-project-btn"));
+    const createModal = await view.findByTestId("workspace-v2-create-modal");
+    const nameInput = within(createModal).getByLabelText("项目名称");
     fireEvent.change(nameInput, { target: { value: "川西滑坡" } });
-    fireEvent.keyDown(nameInput, { key: "Enter" });
+    fireEvent.click(within(createModal).getByTestId("workspace-v2-pick-source-folder-btn"));
+    await waitFor(() => {
+      assert.ok(within(createModal).getByTestId("workspace-v2-selected-source-folder"));
+    });
+    fireEvent.click(within(createModal).getByTestId("workspace-v2-create-submit-btn"));
     await waitFor(() => assert.ok(view.getByText("川西滑坡"), "expectation at line 264"));
     assert.ok(view.getByText("未归入工作区"), "expectation at line 265");
     const wsId = backend.workspaces()[0].workspace_id;
-    assert.ok(backend.calls.some((c) => c.startsWith(`ws-update:${wsId}:`) && c.includes("川西滑坡")), "expectation at line 267");
+    assert.ok(backend.calls.includes("ws-create:川西滑坡"), "expectation at line 267");
 
     await openMenuAndPick(
       within(row(view.container, "s-mid")).getByRole("button", { name: "会话操作" }),
@@ -478,9 +494,11 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
     const wsTrigger = within(group).getByRole("button", { name: "工作区操作" });
     fireEvent.click(wsTrigger);
     const menu = await waitFor(() => document.querySelector('[role="menu"]') as HTMLElement);
-    assert.ok(within(menu).getByRole("menuitem", { name: "更换文件夹" }), "expectation at line 298");
-    assert.ok(within(menu).getByRole("menuitem", { name: "解除文件夹" }), "expectation at line 299");
-    fireEvent.click(within(menu).getByRole("menuitem", { name: "删除工作区" }));
+    assert.ok(within(menu).getByRole("menuitem", { name: /置顶项目/ }), "menu shows pin project");
+    assert.ok(within(menu).getByRole("menuitem", { name: /本地项目设置/ }), "menu shows local project settings");
+    assert.ok(within(menu).getByRole("menuitem", { name: /在访达中打开|在资源管理器中打开/ }), "menu shows open folder");
+    assert.ok(within(menu).getByRole("menuitem", { name: /归档对话/ }), "menu shows archive chats");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /移除项目/ }));
 
     const dialog = await view.findByRole("alertdialog", { name: "删除这个工作区？" });
     assert.ok(within(dialog).getByText(/会话会回到未归入工作区/), "expectation at line 303");
@@ -812,7 +830,7 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
     });
 
     const delGroup = view.container.querySelector('[data-workspace="ws-del"]') as HTMLElement;
-    await openMenuAndPick(within(delGroup).getByRole("button", { name: "工作区操作" }), "删除工作区");
+    await openMenuAndPick(within(delGroup).getByRole("button", { name: "工作区操作" }), "移除项目");
     const dialog = await view.findByRole("alertdialog", { name: "删除这个工作区？" });
     fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
 
@@ -981,17 +999,20 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
     });
     assert.deepEqual(unfiledTitles(view.container), ["零散查询"]);
 
-    // 2. 重命名 legacy 工作区走 agent.workspacesUpdate，不报错也不误调 V2
+    // 2. 通过「本地项目设置」重命名 legacy 工作区走 agent.workspacesUpdate，不报错也不误调 V2
     const legacyGroup = view.container.querySelector('[data-workspace="ws-legacy-1"]') as HTMLElement;
-    await openMenuAndPick(within(legacyGroup).getByRole("button", { name: "工作区操作" }), "重命名");
-    const renameInput = await waitFor(() => legacyGroup.querySelector("input") as HTMLInputElement);
-    fireEvent.change(renameInput, { target: { value: "旧版龙门山项目-已保留" } });
-    fireEvent.keyDown(renameInput, { key: "Enter" });
+    await openMenuAndPick(within(legacyGroup).getByRole("button", { name: "工作区操作" }), "本地项目设置");
+    const settingsDialog = await view.findByTestId("workspace-v2-mount-manager");
+    fireEvent.change(within(settingsDialog).getByTestId("workspace-v2-edit-name-input"), {
+      target: { value: "旧版龙门山项目-已保留" },
+    });
+    fireEvent.click(within(settingsDialog).getByTestId("workspace-v2-save-name-btn"));
     await waitFor(() => assert.ok(legacyGroup.textContent?.includes("旧版龙门山项目-已保留")));
     assert.ok(calls.some((c) => c.startsWith("legacy-update:ws-legacy-1:")));
+    fireEvent.keyDown(document, { key: "Escape" });
 
     // 3. 删除 legacy 工作区走 agent.workspacesDelete 并解绑其会话
-    await openMenuAndPick(within(legacyGroup).getByRole("button", { name: "工作区操作" }), "删除工作区");
+    await openMenuAndPick(within(legacyGroup).getByRole("button", { name: "工作区操作" }), "移除项目");
     const dialog = await view.findByRole("alertdialog", { name: "删除这个工作区？" });
     fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
     await waitFor(() => {

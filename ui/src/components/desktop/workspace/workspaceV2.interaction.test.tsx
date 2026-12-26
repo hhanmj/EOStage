@@ -26,10 +26,98 @@ test.afterEach(() => {
   setCurrentLocale("zh-CN");
 });
 
-test("WorkspaceCreateModal previews slug, closes on Escape, and creates & switches workspace", async () => {
+test("WorkspaceCreateModal follows minimalist Reference #1 layout, keeps optional mounts collapsed, and creates project", async () => {
   let createdName = "";
+  let createdMountsCount = 0;
   let closedCount = 0;
-  const { getByLabelText, getByTestId, getByRole } = render(
+
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      workspaceV2PickDirectory: async () => "/tmp/sichuan-2026",
+      workspaceV2Create: async (payload) => {
+        const now = "2026-04-01T00:00:00Z";
+        return {
+          workspace: {
+            workspace_id: "ws-sichuan",
+            name: payload.name,
+            slug: "sichuan-basin-2026",
+            root_dir: payload.root_dir,
+            scratch_root: `${payload.root_dir}/.eostage/scratch`,
+            default_target_id: "local",
+            manifest_sha256: "abc",
+            is_default: false,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+          },
+          mounts: (payload.initial_mounts ?? []).map((m, i) => ({
+            mount: {
+              mount_id: `mnt-${i}`,
+              workspace_id: "ws-sichuan",
+              alias: m.alias,
+              uri: m.uri_or_path,
+              access_mode: "read_only_mount",
+              media_hint: null,
+              note: "",
+              created_at: now,
+              updated_at: now,
+            },
+            resolved_local_path: m.uri_or_path,
+            exists_on_disk: true,
+            zone: "R",
+          })),
+          spatial_context: null,
+          detected_python_envs: [],
+          conda_env: null,
+          manifest_path: `${payload.root_dir}/.eostage/workspace.toml`,
+          manifest_synced: true,
+          active: false,
+        };
+      },
+      workspaceV2SelectActive: async (wsId) => ({
+        workspace: {
+          workspace_id: wsId,
+          name: "Sichuan Basin 2026",
+          slug: "sichuan-basin-2026",
+          root_dir: "/tmp/sichuan-2026",
+          scratch_root: "/tmp/sichuan-2026/.eostage/scratch",
+          default_target_id: "local",
+          manifest_sha256: "abc",
+          is_default: false,
+          archived: false,
+          created_at: "2026-04-01T00:00:00Z",
+          updated_at: "2026-04-01T00:00:00Z",
+        },
+        mounts: [
+          {
+            mount: {
+              mount_id: "mnt-0",
+              workspace_id: wsId,
+              alias: "sentinel_ro",
+              uri: "/tmp/raw-sentinel",
+              access_mode: "read_only_mount",
+              media_hint: null,
+              note: "",
+              created_at: "2026-04-01T00:00:00Z",
+              updated_at: "2026-04-01T00:00:00Z",
+            },
+            resolved_local_path: "/tmp/raw-sentinel",
+            exists_on_disk: true,
+            zone: "R",
+          },
+        ],
+        spatial_context: null,
+        detected_python_envs: [],
+        conda_env: null,
+        manifest_path: "/tmp/sichuan-2026/.eostage/workspace.toml",
+        manifest_synced: true,
+        active: true,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  const { getByLabelText, getByTestId, queryByTestId } = render(
     <I18nProvider>
       <WorkspaceCreateModal
         open={true}
@@ -38,26 +126,45 @@ test("WorkspaceCreateModal previews slug, closes on Escape, and creates & switch
         }}
         onCreated={(detail) => {
           createdName = detail.workspace.name;
+          createdMountsCount = detail.mounts.length;
         }}
       />
     </I18nProvider>,
   );
 
+  // Optional read-only mounts disclosure is collapsed by default
+  assert.equal(queryByTestId("workspace-v2-optional-mounts-panel"), null);
+
   fireEvent.keyDown(document, { key: "Escape" });
   assert.equal(closedCount, 1);
 
-  const nameInput = getByLabelText(/Workspace Name|工作区名称|ワークスペース名/i);
-  const rootInput = getByLabelText(/Local Root|本地根目录|ローカルルート/i);
+  const nameInput = getByLabelText(/Project Name|项目名称|プロジェクト名/i);
   fireEvent.change(nameInput, { target: { value: "Sichuan Basin 2026" } });
-  fireEvent.change(rootInput, { target: { value: "/tmp/sichuan-2026" } });
-
   assert.match(getByTestId("workspace-v2-slug-preview").textContent ?? "", /sichuan-basin-2026/);
 
-  const submitBtn = getByRole("button", { name: /Create & Switch|创建并切换|作成して切替/i });
-  fireEvent.click(submitBtn);
+  // Pick local source folder via hairline box button
+  fireEvent.click(getByTestId("workspace-v2-pick-source-folder-btn"));
+  await waitFor(() => {
+    assert.match(getByTestId("workspace-v2-selected-source-folder").textContent ?? "", /sichuan-2026/);
+  });
+
+  // Expand optional read-only mounts and stage a mount
+  fireEvent.click(getByTestId("workspace-v2-optional-mounts-toggle"));
+  assert.ok(getByTestId("workspace-v2-optional-mounts-panel"));
+  fireEvent.change(getByLabelText(/Mount Alias|挂载别名|マウント別名/i), {
+    target: { value: "sentinel_ro" },
+  });
+  fireEvent.change(getByLabelText(/Directory Path|目录路径|ディレクトリパス/i), {
+    target: { value: "/tmp/raw-sentinel" },
+  });
+  fireEvent.click(getByTestId("workspace-v2-add-pending-mount-btn"));
+  assert.ok(getByTestId("workspace-v2-pending-mounts-list").textContent?.includes("sentinel_ro"));
+
+  fireEvent.click(getByTestId("workspace-v2-create-submit-btn"));
 
   await waitFor(() => {
     assert.equal(createdName, "Sichuan Basin 2026");
+    assert.equal(createdMountsCount, 1);
   });
 });
 
@@ -122,6 +229,8 @@ test("WorkspaceMountManager defers alias error until blur, allows numeric-start 
   );
 
   assert.ok(getByTestId("workspace-v2-ro-mounts-list").textContent?.includes("2026_dem_ro"));
+  assert.ok(getByTestId("workspace-v2-ro-mounts-list").textContent?.includes("只读挂载"));
+  assert.ok(!(getByTestId("workspace-v2-ro-mounts-list").textContent ?? "").includes("[read_only_mount]"));
   assert.ok(getByTestId("workspace-v2-manifest-badge"));
 
   // Rename workspace & save AOI name

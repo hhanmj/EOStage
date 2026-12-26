@@ -15,7 +15,6 @@ import {
   type SessionLedgerMeta,
 } from "./agent/threadStateLedger";
 import { buildSessionTaskCardLedger } from "./agent/taskCardLedger";
-import { WorkspaceV2Bar } from "./workspace/WorkspaceV2Bar";
 import { GeoComputeLineagePanel } from "./compute/GeoComputeLineagePanel";
 import { GeoLineageDrawer } from "./compute/GeoLineageDrawer";
 import {
@@ -23,6 +22,8 @@ import {
   agentRunSteerClear,
   agentRunSteerList,
   agentRunSteerWithdraw,
+  workspaceV2GetDetail,
+  workspaceV2List,
 } from "@/lib/workspaceComputeBridge";
 import {
   extractAppliedSteerIds,
@@ -3676,6 +3677,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
   >([]);
   const [isSteering, setIsSteering] = useState(false);
   const [activeWorkspaceV2, setActiveWorkspaceV2] = useState<WorkspaceDetailView | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const syncActiveWorkspace = async () => {
+      try {
+        const list = await workspaceV2List(false);
+        if (!alive) return;
+        const active = list.find((item) => item.active) ?? list[0] ?? null;
+        if (!active) {
+          setActiveWorkspaceV2(null);
+          return;
+        }
+        const detail = await workspaceV2GetDetail(active.workspace.workspace_id);
+        if (alive) setActiveWorkspaceV2(detail);
+      } catch {
+        // Keep prior active workspace snapshot on transient bridge errors.
+      }
+    };
+    void syncActiveWorkspace();
+    const onSync = () => {
+      void syncActiveWorkspace();
+    };
+    const unsubHost = subscribeDesktopHostEvent("agent:workspace-sync", onSync);
+    window.addEventListener("agent:workspace-sync", onSync);
+    return () => {
+      alive = false;
+      unsubHost();
+      window.removeEventListener("agent:workspace-sync", onSync);
+    };
+  }, []);
   const [lineageDrawerState, setLineageDrawerState] = useState<{
     open: boolean;
     workspaceId: string | null;
@@ -8134,9 +8164,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
           </div>
         )}
 
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-3 py-1.5">
-          <WorkspaceV2Bar onActiveWorkspaceChange={setActiveWorkspaceV2} />
-        </div>
 
         {/* 主体分栏：对话区与右侧面板 (.agent-split) */}
         <div
