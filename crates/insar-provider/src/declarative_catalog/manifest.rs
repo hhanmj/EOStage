@@ -310,9 +310,9 @@ pub fn is_valid_plugin_id(id: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
-    bytes[1..].iter().all(|&b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-    })
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub fn is_valid_env_var_name(name: &str) -> bool {
@@ -396,7 +396,9 @@ fn is_valid_header_token(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn validate_static_headers(headers: &BTreeMap<String, String>) -> Result<(), DeclarativeCatalogError> {
+fn validate_static_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<(), DeclarativeCatalogError> {
     const FORBIDDEN_STATIC_HEADERS: &[&str] = &[
         "authorization",
         "proxy-authorization",

@@ -156,6 +156,7 @@ fn make_temp_test_dir(tag: &str) -> PathBuf {
 /// Generates a 500-vertex concave L-shaped AOI polygon covering:
 /// - bottom arm: lon in [0.0, 10.0], lat in [0.0, 2.0]
 /// - left arm:   lon in [0.0, 2.0],  lat in [0.0, 10.0]
+///
 /// Upper-right corner [2.0..10.0, 2.0..10.0] is INSIDE the bbox [0,0,10,10]
 /// but OUTSIDE the concave L-polygon.
 fn build_500_vertex_l_polygon() -> AoiPolygon {
@@ -475,13 +476,9 @@ fn http_json_template_get_encodes_parameters_safely_and_extracts_next_cursor() {
         },
     );
 
-    let aoi = AoiPolygon::from_exterior(vec![
-        [10.0, 20.0],
-        [11.0, 20.0],
-        [11.0, 21.0],
-        [10.0, 21.0],
-    ])
-    .expect("valid AOI");
+    let aoi =
+        AoiPolygon::from_exterior(vec![[10.0, 20.0], [11.0, 20.0], [11.0, 21.0], [10.0, 21.0]])
+            .expect("valid AOI");
 
     let result = engine
         .search(&DeclarativeCatalogQuery {

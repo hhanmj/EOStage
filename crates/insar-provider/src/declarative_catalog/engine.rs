@@ -247,8 +247,10 @@ impl DeclarativeCatalogEngine {
             .unwrap_or(manifest.query_policy.max_limit)
             .clamp(1, manifest.query_policy.max_limit);
 
-        let client =
-            security::build_hardened_client(&self.security, manifest.endpoint.allowed_hosts.clone())?;
+        let client = security::build_hardened_client(
+            &self.security,
+            manifest.endpoint.allowed_hosts.clone(),
+        )?;
 
         let mut items = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -611,13 +613,12 @@ fn apply_auth(
                     "required authentication environment variable '{env_var}' is not set"
                 ))
             })?;
-            let header_val = HeaderValue::from_str(&format!("Bearer {}", secret.trim())).map_err(
-                |_| {
+            let header_val =
+                HeaderValue::from_str(&format!("Bearer {}", secret.trim())).map_err(|_| {
                     DeclarativeCatalogError::SecurityViolation(format!(
                         "environment variable '{env_var}' contains invalid HTTP header characters"
                     ))
-                },
-            )?;
+                })?;
             headers.push((reqwest::header::AUTHORIZATION, header_val));
             Ok(())
         }

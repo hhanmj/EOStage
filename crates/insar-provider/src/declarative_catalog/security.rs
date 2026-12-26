@@ -42,7 +42,9 @@ impl Default for SecurityConfig {
 
 pub fn is_loopback_host(host: Option<Host<&str>>) -> bool {
     match host {
-        Some(Host::Domain(domain)) => domain.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Some(Host::Domain(domain)) => domain
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => {
             ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
@@ -162,7 +164,7 @@ pub fn validate_url(
         DeclarativeCatalogError::SecurityViolation("URL is missing host".to_owned())
     })?;
 
-    let is_loopback = is_loopback_host(Some(host));
+    let is_loopback = is_loopback_host(parsed.host());
 
     if allow_loopback_http && is_loopback {
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -199,11 +201,13 @@ pub fn validate_url(
             check_host_allowlist(&parsed, allowed_hosts)?;
             if check_dns {
                 let port = parsed.port_or_known_default().unwrap_or(443);
-                let addrs = (domain_lc.as_str(), port).to_socket_addrs().map_err(|err| {
-                    DeclarativeCatalogError::SecurityViolation(format!(
-                        "DNS resolution failed for '{domain_lc}': {err}"
-                    ))
-                })?;
+                let addrs = (domain_lc.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|err| {
+                        DeclarativeCatalogError::SecurityViolation(format!(
+                            "DNS resolution failed for '{domain_lc}': {err}"
+                        ))
+                    })?;
                 let mut resolved_any = false;
                 for addr in addrs {
                     resolved_any = true;
@@ -322,7 +326,9 @@ pub fn read_bounded_bytes(
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buffer)
         .map_err(|err| {
-            DeclarativeCatalogError::DecodeError(format!("failed to read HTTP response body: {err}"))
+            DeclarativeCatalogError::DecodeError(format!(
+                "failed to read HTTP response body: {err}"
+            ))
         })?;
     if buffer.len() > max_bytes {
         return Err(DeclarativeCatalogError::ResponseTooLarge {

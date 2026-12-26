@@ -230,8 +230,8 @@ const BUILTIN_MANIFEST_JSONS: &[&str] = &[
 ];
 
 /// Parses and validates all embedded built-in declarative catalog manifests.
-pub fn builtin_catalog_manifests() -> Result<Vec<DeclarativeCatalogManifest>, DeclarativeCatalogError>
-{
+pub fn builtin_catalog_manifests(
+) -> Result<Vec<DeclarativeCatalogManifest>, DeclarativeCatalogError> {
     let mut manifests = Vec::with_capacity(BUILTIN_MANIFEST_JSONS.len());
     for raw in BUILTIN_MANIFEST_JSONS {
         let manifest: DeclarativeCatalogManifest = serde_json::from_str(raw).map_err(|err| {

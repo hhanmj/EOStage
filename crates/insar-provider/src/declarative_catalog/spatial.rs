@@ -326,11 +326,7 @@ fn parse_geojson_geometry(val: &Value) -> Option<ItemGeometry> {
     match geom_type {
         "Point" => Some(ItemGeometry::Points(vec![parse_coord(coords)?])),
         "MultiPoint" => {
-            let pts: Vec<[f64; 2]> = coords
-                .as_array()?
-                .iter()
-                .filter_map(parse_coord)
-                .collect();
+            let pts: Vec<[f64; 2]> = coords.as_array()?.iter().filter_map(parse_coord).collect();
             if pts.is_empty() {
                 None
             } else {
@@ -338,11 +334,7 @@ fn parse_geojson_geometry(val: &Value) -> Option<ItemGeometry> {
             }
         }
         "LineString" => {
-            let line: Vec<[f64; 2]> = coords
-                .as_array()?
-                .iter()
-                .filter_map(parse_coord)
-                .collect();
+            let line: Vec<[f64; 2]> = coords.as_array()?.iter().filter_map(parse_coord).collect();
             if line.len() >= 2 {
                 Some(ItemGeometry::Lines(vec![line]))
             } else {
