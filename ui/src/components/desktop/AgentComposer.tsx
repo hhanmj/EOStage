@@ -1593,7 +1593,10 @@ export function AgentComposer({
             </div>
 
             {/* Right: Pulse HUD (minimal circle or pro inline pills) + Model Picker + Single Circular Send Button */}
-            <div className="flex flex-nowrap items-center justify-end gap-1.5 ml-auto min-w-0 flex-1">
+            <div
+              data-testid="agent-composer-right-cluster"
+              className="flex flex-wrap items-center justify-end gap-1.5 ml-auto max-w-full"
+            >
               <AgentContextHud
                 sessionId={sessionId}
                 runs={contextRuns}
