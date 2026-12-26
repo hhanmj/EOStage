@@ -99,3 +99,22 @@ export async function resolveOpenScienceFiles(
   const run = invoker ?? ((cmd, args) => tauriInvoke(cmd, args));
   return run<OpenScienceFilesResponse>("open_science_resolve_files", { request });
 }
+
+export const resolveOpenScienceRepoFiles = resolveOpenScienceFiles;
+
+export async function listStacIndexCatalogs(
+  query?: string,
+  pageSize = 25,
+  invoker?: OpenScienceInvoker,
+): Promise<OpenScienceSearchResponse> {
+  const trimmed = query?.trim() ?? "";
+  return searchOpenScienceDatasets(
+    {
+      query: trimmed || "https",
+      sources: ["stac_index"],
+      page: 1,
+      page_size: pageSize,
+    },
+    invoker,
+  );
+}

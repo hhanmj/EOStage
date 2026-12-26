@@ -1,0 +1,611 @@
+/**
+ * OpenScienceDiscoveryPanel.tsx
+ * Federated Open Science discovery panel (DataCite / Zenodo / Figshare / STAC Index)
+ * rendered inside DataSourceCatalogModal's "Open Science" tab.
+ */
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Search,
+  ExternalLink,
+  Copy,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  FileText,
+  Globe,
+  AlertCircle,
+  RefreshCw,
+  MapPin,
+} from "lucide-react";
+import { cn } from "@/lib/utils";
+import { useI18n } from "@/i18n";
+import { openExternalUrl, type Bbox } from "@/lib/bridge";
+import {
+  listStacIndexCatalogs,
+  resolveOpenScienceRepoFiles,
+  searchOpenScienceDatasets,
+  type OpenScienceBbox,
+  type OpenScienceDatasetHit,
+  type OpenScienceFileAsset,
+  type OpenScienceInvoker,
+  type OpenScienceSearchResponse,
+  type OpenScienceSource,
+} from "@/lib/openScienceBridge";
+
+const ALL_OPEN_SCIENCE_SOURCES: readonly OpenScienceSource[] = [
+  "datacite",
+  "zenodo",
+  "figshare",
+  "stac_index",
+];
+
+const SOURCE_LABELS: Record<OpenScienceSource, string> = {
+  datacite: "DataCite",
+  zenodo: "Zenodo",
+  figshare: "Figshare",
+  stac_index: "STAC Index",
+};
+
+function formatByteSize(bytes: number | null | undefined): string | null {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB`;
+}
+
+function toOpenScienceBbox(bbox?: Bbox | null): OpenScienceBbox | undefined {
+  if (!bbox) return undefined;
+  const { west, south, east, north } = bbox;
+  if (
+    !Number.isFinite(west) ||
+    !Number.isFinite(south) ||
+    !Number.isFinite(east) ||
+    !Number.isFinite(north)
+  ) {
+    return undefined;
+  }
+  return [west, south, east, north];
+}
+
+export interface OpenScienceDiscoveryPanelProps {
+  initialQuery?: string;
+  workingBbox?: Bbox | null;
+  invoker?: OpenScienceInvoker;
+}
+
+export function OpenScienceDiscoveryPanel({
+  initialQuery = "",
+  workingBbox,
+  invoker,
+}: OpenScienceDiscoveryPanelProps) {
+  const { t } = useI18n();
+
+  const [query, setQuery] = useState(initialQuery);
+  const [selectedSources, setSelectedSources] = useState<OpenScienceSource[]>([
+    ...ALL_OPEN_SCIENCE_SOURCES,
+  ]);
+  const [useAoiBbox, setUseAoiBbox] = useState(false);
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [response, setResponse] = useState<OpenScienceSearchResponse | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
+
+  const [expandedHitIds, setExpandedHitIds] = useState<Record<string, boolean>>({});
+  const [loadingFilesIds, setLoadingFilesIds] = useState<Record<string, boolean>>({});
+  const [resolvedFilesById, setResolvedFilesById] = useState<
+    Record<string, OpenScienceFileAsset[]>
+  >({});
+  const [filesErrorById, setFilesErrorById] = useState<Record<string, string>>({});
+  const [copiedDoiId, setCopiedDoiId] = useState<string | null>(null);
+
+  const lastAutoQueryRef = useRef<string>("");
+  const validBbox = toOpenScienceBbox(workingBbox);
+
+  const runSearch = useCallback(
+    async (overrideQuery?: string, overrideSources?: OpenScienceSource[]) => {
+      const q = (overrideQuery ?? query).trim();
+      const srcs = overrideSources ?? selectedSources;
+      const bboxParam = useAoiBbox ? validBbox : undefined;
+      if (!q && !bboxParam) return;
+      if (srcs.length === 0) return;
+
+      setLoading(true);
+      setError(null);
+      setHasSearched(true);
+      try {
+        const res = await searchOpenScienceDatasets(
+          {
+            query: q,
+            sources: srcs,
+            bbox: bboxParam,
+            page: 1,
+            page_size: 20,
+          },
+          invoker
+        );
+        setResponse(res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(msg);
+        setResponse(null);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [invoker, query, selectedSources, useAoiBbox, validBbox]
+  );
+
+  const handleBrowseStacIndex = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    setHasSearched(true);
+    try {
+      const res = await listStacIndexCatalogs(query.trim() || undefined, 25, invoker);
+      setResponse(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      setResponse(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [invoker, query]);
+
+  useEffect(() => {
+    const trimmed = initialQuery.trim();
+    if (trimmed && trimmed !== lastAutoQueryRef.current) {
+      lastAutoQueryRef.current = trimmed;
+      setQuery(trimmed);
+      void runSearch(trimmed, selectedSources);
+    }
+  }, [initialQuery, runSearch, selectedSources]);
+
+  const toggleSource = (src: OpenScienceSource) => {
+    setSelectedSources((prev) => {
+      if (prev.includes(src)) {
+        if (prev.length === 1) return prev; // keep at least 1 active
+        return prev.filter((s) => s !== src);
+      }
+      return [...prev, src];
+    });
+  };
+
+  const handleToggleFiles = async (hit: OpenScienceDatasetHit) => {
+    const currentlyExpanded = Boolean(expandedHitIds[hit.id]);
+    if (currentlyExpanded) {
+      setExpandedHitIds((prev) => ({ ...prev, [hit.id]: false }));
+      return;
+    }
+
+    setExpandedHitIds((prev) => ({ ...prev, [hit.id]: true }));
+    if (hit.files_loaded || resolvedFilesById[hit.id]) {
+      return;
+    }
+
+    const doiOrId = (hit.doi || hit.id).trim();
+    if (!doiOrId) return;
+
+    setLoadingFilesIds((prev) => ({ ...prev, [hit.id]: true }));
+    setFilesErrorById((prev) => {
+      const next = { ...prev };
+      delete next[hit.id];
+      return next;
+    });
+
+    try {
+      const res = await resolveOpenScienceRepoFiles(
+        { doi_or_id: doiOrId, source: hit.source },
+        invoker
+      );
+      setResolvedFilesById((prev) => ({ ...prev, [hit.id]: res.files ?? [] }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFilesErrorById((prev) => ({ ...prev, [hit.id]: msg }));
+    } finally {
+      setLoadingFilesIds((prev) => ({ ...prev, [hit.id]: false }));
+    }
+  };
+
+  const handleCopyDoi = (hit: OpenScienceDatasetHit) => {
+    if (!hit.doi) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(hit.doi).catch(() => {});
+    }
+    setCopiedDoiId(hit.id);
+    window.setTimeout(() => {
+      setCopiedDoiId((prev) => (prev === hit.id ? null : prev));
+    }, 1500);
+  };
+
+  const canSubmit = (query.trim().length > 0 || (useAoiBbox && Boolean(validBbox))) && !loading;
+
+  return (
+    <div
+      data-testid="open-science-discovery-panel"
+      className="flex-1 min-w-0 flex flex-col bg-sp-surface overflow-hidden"
+    >
+      {/* Header + Search Controls */}
+      <div className="shrink-0 border-b border-sp-line bg-sp-surface-muted/60 p-3 flex flex-col gap-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-sp-text m-0 leading-snug">
+              {t("panels.catalogModal.openScienceTitle")}
+            </h3>
+            <p className="text-xs text-sp-text-muted m-0 mt-0.5">
+              {t("panels.catalogModal.openScienceSubtitle")}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="open-science-browse-stac-btn"
+            disabled={loading}
+            onClick={() => void handleBrowseStacIndex()}
+            className="h-7 px-2.5 rounded-[8px] border border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text disabled:opacity-50 cursor-pointer shrink-0 inline-flex items-center gap-1.5 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+          >
+            <Globe className="h-3.5 w-3.5" />
+            <span>{t("panels.catalogModal.openScienceBrowseStacBtn")}</span>
+          </button>
+        </div>
+
+        {/* Query Form */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runSearch();
+          }}
+          className="flex items-center gap-2"
+        >
+          <div className="relative flex-1 min-w-0">
+            <Search className="h-3.5 w-3.5 text-sp-text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              data-testid="open-science-query-input"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.stopPropagation();
+                }
+              }}
+              placeholder={t("panels.catalogModal.openScienceSearchPlaceholder")}
+              className="w-full h-8 pl-8 pr-2.5 rounded-[8px] border border-sp-line bg-sp-surface text-xs text-sp-text placeholder:text-sp-text-muted outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+            />
+          </div>
+          <button
+            type="submit"
+            data-testid="open-science-search-submit-btn"
+            disabled={!canSubmit}
+            className="h-8 px-3.5 rounded-[8px] bg-sp-accent-fill text-sp-accent-ink text-xs font-medium hover:opacity-90 disabled:opacity-40 cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+          >
+            {loading
+              ? t("panels.catalogModal.openScienceSearchingBtn")
+              : t("panels.catalogModal.openScienceSearchBtn")}
+          </button>
+        </form>
+
+        {/* Source Chips + AOI Bbox Toggle */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {ALL_OPEN_SCIENCE_SOURCES.map((src) => {
+              const active = selectedSources.includes(src);
+              return (
+                <button
+                  key={src}
+                  type="button"
+                  data-testid={`open-science-source-chip-${src}`}
+                  aria-pressed={active}
+                  onClick={() => toggleSource(src)}
+                  className={cn(
+                    "h-6 px-2.5 text-xs rounded-full border transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    active
+                      ? "bg-sp-selected border-sp-text text-sp-text font-medium"
+                      : "bg-sp-surface border-sp-line text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                  )}
+                >
+                  {SOURCE_LABELS[src]}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            data-testid="open-science-bbox-toggle"
+            disabled={!validBbox}
+            aria-pressed={useAoiBbox && Boolean(validBbox)}
+            onClick={() => setUseAoiBbox((v) => !v)}
+            className={cn(
+              "h-6 px-2.5 text-xs rounded-full border inline-flex items-center gap-1 transition-colors outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+              !validBbox
+                ? "bg-sp-surface border-sp-line text-sp-text-muted opacity-55 cursor-not-allowed"
+                : useAoiBbox
+                  ? "bg-sp-selected border-sp-text text-sp-text font-medium cursor-pointer"
+                  : "bg-sp-surface border-sp-line text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+            )}
+          >
+            <MapPin className="h-3 w-3 shrink-0" />
+            <span>
+              {validBbox
+                ? t("panels.catalogModal.openScienceUseAoiBbox")
+                : t("panels.catalogModal.openScienceNoAoiHint")}
+            </span>
+          </button>
+        </div>
+
+        {/* Per-source status strip */}
+        {response && response.per_source_status.length > 0 && (
+          <div
+            data-testid="open-science-source-status-strip"
+            className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-sp-line/70 text-xs text-sp-text-muted"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {response.per_source_status.map((st) => (
+                <span
+                  key={st.source}
+                  className={cn(
+                    "px-2 py-0.5 rounded-full border text-xs",
+                    st.ok
+                      ? "border-sp-line bg-sp-surface text-sp-text-secondary"
+                      : "border-sp-line bg-sp-warning-bg text-sp-warning-text"
+                  )}
+                  title={st.error ?? undefined}
+                >
+                  {st.ok
+                    ? t("panels.catalogModal.openScienceSourceOk", {
+                        name: SOURCE_LABELS[st.source],
+                        count: st.hit_count,
+                      })
+                    : t("panels.catalogModal.openScienceSourceFailed", {
+                        name: SOURCE_LABELS[st.source],
+                      })}
+                </span>
+              ))}
+            </div>
+            <span className="tabular-nums font-medium text-sp-text-secondary">
+              {t("panels.catalogModal.openScienceHitsCount", { count: response.hits.length })}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Results Area */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col gap-2">
+        {error ? (
+          <div
+            data-testid="open-science-error-state"
+            className="m-auto max-w-md rounded-[12px] border border-sp-line bg-sp-surface-muted p-4 flex flex-col items-center text-center gap-2"
+          >
+            <AlertCircle className="h-5 w-5 text-sp-warning-text" />
+            <div className="text-xs font-semibold text-sp-text">
+              {t("panels.catalogModal.openScienceErrorTitle")}
+            </div>
+            <p className="text-xs text-sp-text-secondary m-0 break-words">{error}</p>
+            <button
+              type="button"
+              data-testid="open-science-retry-btn"
+              onClick={() => void runSearch()}
+              className="mt-1 h-7 px-3 rounded-[8px] border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer inline-flex items-center gap-1.5 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>{t("panels.catalogModal.openScienceRetryBtn")}</span>
+            </button>
+          </div>
+        ) : !hasSearched ? (
+          <div
+            data-testid="open-science-prompt-state"
+            className="m-auto max-w-md px-4 py-8 flex flex-col items-center text-center gap-2"
+          >
+            <Globe className="h-6 w-6 text-sp-text-muted" />
+            <div className="text-xs font-semibold text-sp-text">
+              {t("panels.catalogModal.openSciencePromptTitle")}
+            </div>
+            <p className="text-xs text-sp-text-muted m-0 leading-relaxed">
+              {t("panels.catalogModal.openSciencePromptDesc")}
+            </p>
+          </div>
+        ) : loading ? (
+          <div className="m-auto text-xs text-sp-text-muted py-10">
+            {t("panels.catalogModal.openScienceSearchingBtn")}
+          </div>
+        ) : !response || response.hits.length === 0 ? (
+          <div
+            data-testid="open-science-empty-state"
+            className="m-auto max-w-md px-4 py-8 flex flex-col items-center text-center gap-2"
+          >
+            <div className="text-xs font-semibold text-sp-text">
+              {t("panels.catalogModal.openScienceEmptyTitle")}
+            </div>
+            <p className="text-xs text-sp-text-muted m-0 leading-relaxed">
+              {t("panels.catalogModal.openScienceEmptyDesc")}
+            </p>
+          </div>
+        ) : (
+          response.hits.map((hit) => {
+            const isExpanded = Boolean(expandedHitIds[hit.id]);
+            const isLoadingFiles = Boolean(loadingFilesIds[hit.id]);
+            const filesList = hit.files_loaded
+              ? hit.files
+              : (resolvedFilesById[hit.id] ?? []);
+            const filesError = filesErrorById[hit.id];
+            const sizeLabel = formatByteSize(hit.total_size_bytes);
+            const canResolveFiles =
+              hit.source === "zenodo" ||
+              hit.source === "figshare" ||
+              hit.source === "datacite" ||
+              (hit.file_count ?? 0) > 0;
+
+            return (
+              <div
+                key={`${hit.source}-${hit.id}`}
+                data-testid={`open-science-hit-${hit.id}`}
+                className="rounded-[10px] border border-sp-line bg-sp-surface p-3 flex flex-col gap-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                      <span className="px-2 py-0.5 rounded-full border border-sp-line bg-sp-surface-muted text-xs font-medium text-sp-text-secondary">
+                        {SOURCE_LABELS[hit.source]}
+                      </span>
+                      {hit.publication_year && (
+                        <span className="text-xs text-sp-text-muted tabular-nums">
+                          {hit.publication_year}
+                        </span>
+                      )}
+                      {hit.publisher && (
+                        <span className="text-xs text-sp-text-muted truncate max-w-[200px]">
+                          · {hit.publisher}
+                        </span>
+                      )}
+                      {hit.license && (
+                        <span className="px-1.5 py-0.5 rounded border border-sp-line bg-sp-surface text-xs text-sp-text-secondary">
+                          {hit.license}
+                        </span>
+                      )}
+                      {hit.vertical_datum && (
+                        <span className="px-1.5 py-0.5 rounded border border-sp-line bg-sp-surface-muted text-xs font-medium text-sp-text">
+                          {hit.vertical_datum}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-semibold text-sp-text leading-snug break-words">
+                      {hit.title}
+                    </div>
+                  </div>
+
+                  {hit.landing_url && (
+                    <button
+                      type="button"
+                      data-testid={`open-science-landing-${hit.id}`}
+                      onClick={() => {
+                        void openExternalUrl(hit.landing_url!).catch(() => {});
+                      }}
+                      className="h-7 px-2 rounded-[6px] border border-sp-line bg-sp-surface-muted text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer shrink-0 inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>{t("panels.catalogModal.openScienceOpenLanding")}</span>
+                    </button>
+                  )}
+                </div>
+
+                {hit.description && (
+                  <p className="text-xs text-sp-text-secondary m-0 line-clamp-2 leading-relaxed">
+                    {hit.description}
+                  </p>
+                )}
+
+                {/* Metadata + Actions Row */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-sp-line/60 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {hit.doi && (
+                      <button
+                        type="button"
+                        data-testid={`open-science-copy-doi-${hit.id}`}
+                        onClick={() => handleCopyDoi(hit)}
+                        className="inline-flex items-center gap-1 font-mono text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded px-1"
+                        title={t("panels.catalogModal.openScienceCopyDoi")}
+                      >
+                        <span className="truncate max-w-[220px]">DOI: {hit.doi}</span>
+                        {copiedDoiId === hit.id ? (
+                          <Check className="h-3 w-3 text-sp-success-text shrink-0" />
+                        ) : (
+                          <Copy className="h-3 w-3 shrink-0" />
+                        )}
+                      </button>
+                    )}
+                    {typeof hit.file_count === "number" && (
+                      <span className="text-xs text-sp-text-muted tabular-nums">
+                        {t("panels.catalogModal.openScienceFileCount", { count: hit.file_count })}
+                        {sizeLabel ? ` · ${sizeLabel}` : ""}
+                      </span>
+                    )}
+                  </div>
+
+                  {canResolveFiles && (
+                    <button
+                      type="button"
+                      data-testid={`open-science-files-toggle-${hit.id}`}
+                      onClick={() => void handleToggleFiles(hit)}
+                      className="h-6 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                    >
+                      <FileText className="h-3 w-3" />
+                      <span>
+                        {isExpanded
+                          ? t("panels.catalogModal.openScienceHideFiles")
+                          : t("panels.catalogModal.openScienceExpandFiles")}
+                      </span>
+                      {isExpanded ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {/* Lazy File Manifest */}
+                {isExpanded && (
+                  <div
+                    data-testid={`open-science-files-list-${hit.id}`}
+                    className="rounded-[8px] border border-sp-line bg-sp-surface-muted p-2 flex flex-col gap-1 text-xs"
+                  >
+                    {isLoadingFiles ? (
+                      <div className="text-xs text-sp-text-muted py-1">
+                        {t("panels.catalogModal.openScienceLoadingFiles")}
+                      </div>
+                    ) : filesError ? (
+                      <div className="text-xs text-sp-warning-text py-1 break-words">
+                        {filesError}
+                      </div>
+                    ) : filesList.length === 0 ? (
+                      <div className="text-xs text-sp-text-muted py-1">
+                        {t("panels.catalogModal.openScienceNoFiles")}
+                      </div>
+                    ) : (
+                      filesList.map((file) => {
+                        const fSize = formatByteSize(file.size_bytes);
+                        return (
+                          <div
+                            key={`${file.name}-${file.download_url}`}
+                            className="flex items-center justify-between gap-2 py-1 px-1.5 rounded hover:bg-sp-hover"
+                          >
+                            <span className="font-mono text-xs text-sp-text truncate flex-1">
+                              {file.name}
+                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {fSize && (
+                                <span className="text-xs text-sp-text-muted tabular-nums">
+                                  {fSize}
+                                </span>
+                              )}
+                              {file.download_url && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void openExternalUrl(file.download_url).catch(() => {});
+                                  }}
+                                  className="text-xs text-sp-text-secondary hover:text-sp-text underline cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}

@@ -26,6 +26,7 @@ import {
   Folder,
   FolderPlus,
   MapPin,
+  BookOpen,
 } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { modShortcut } from "@/lib/platformShortcuts";
@@ -59,6 +60,7 @@ import {
   getRecentSourceIds,
   type CatalogItem,
 } from "@/lib/dataSourceCatalogLogic";
+import { matchesRemoteSensingQuery } from "@/lib/remoteSensingSynonyms";
 import {
   getAllSkills,
   loadDisabledSkillIds,
@@ -100,6 +102,8 @@ export interface GlobalCommandPaletteProps {
   onOpenTask?: (taskId: string) => void;
   onOpenLocalPath?: (path: string) => void;
   onOpenAoiSearch?: () => void;
+  /** Triggered when local search has 0 matches and the user invokes Open Science federated fallback. */
+  onSearchOpenScience?: (query: string) => void;
   workspaces?: AgentWorkspace[];
   activeWorkspaceId?: string | null;
   onSelectWorkspace?: (workspaceId: string) => void;
@@ -253,6 +257,7 @@ export function GlobalCommandPalette({
   onOpenTask,
   onOpenLocalPath,
   onOpenAoiSearch,
+  onSearchOpenScience,
   workspaces = [],
   activeWorkspaceId = null,
   onSelectWorkspace,
@@ -735,12 +740,13 @@ export function GlobalCommandPalette({
   ]);
 
   const tabCounts = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     const matchesQuery = (item: PaletteCommandItem) =>
       !q ||
-      item.title.toLowerCase().includes(q) ||
-      item.subtitle.toLowerCase().includes(q) ||
-      item.keywords.toLowerCase().includes(q);
+      matchesRemoteSensingQuery(
+        `${item.title} ${item.subtitle} ${item.keywords}`,
+        q,
+      );
     const counts: Record<CommandPaletteTabKey, number> = {
       all: 0,
       workspaces: 0,
@@ -758,14 +764,13 @@ export function GlobalCommandPalette({
   }, [allCommands, query]);
 
   const filteredCommands = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     return allCommands.filter((item) => {
       if (activeTab !== "all" && item.group !== activeTab) return false;
       if (!q) return true;
-      return (
-        item.title.toLowerCase().includes(q) ||
-        item.subtitle.toLowerCase().includes(q) ||
-        item.keywords.toLowerCase().includes(q)
+      return matchesRemoteSensingQuery(
+        `${item.title} ${item.subtitle} ${item.keywords}`,
+        q,
       );
     });
   }, [activeTab, allCommands, query]);
@@ -836,9 +841,16 @@ export function GlobalCommandPalette({
     }
     if (e.key === "Enter") {
       const target = filteredCommands[activeIndex];
-      if (!target || target.disabled) return;
-      e.preventDefault();
-      closeAndRun(target.onSelect);
+      if (target && !target.disabled) {
+        e.preventDefault();
+        closeAndRun(target.onSelect);
+        return;
+      }
+      if (filteredCommands.length === 0 && query.trim() && onSearchOpenScience) {
+        e.preventDefault();
+        const trimmed = query.trim();
+        closeAndRun(() => onSearchOpenScience(trimmed));
+      }
     }
   };
 
@@ -1215,7 +1227,7 @@ export function GlobalCommandPalette({
             className="pointer-events-none absolute top-0 left-0 rounded-[10px] bg-sp-hover ring-1 ring-sp-line opacity-0"
           />
           {filteredCommands.length === 0 ? (
-            <div className="flex h-full items-center justify-center px-6">
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6">
               <EmptyState
                 kind="no-results"
                 size="menu"
@@ -1226,6 +1238,28 @@ export function GlobalCommandPalette({
                     : t("shell.commandPalette.empty")
                 }
               />
+              {query.trim() && onSearchOpenScience && (
+                <button
+                  type="button"
+                  data-testid="command-palette-open-science-fallback"
+                  onClick={() => {
+                    const trimmed = query.trim();
+                    closeAndRun(() => onSearchOpenScience(trimmed));
+                  }}
+                  className="inline-flex max-w-full items-center gap-2 rounded-[10px] border border-sp-line bg-sp-surface-muted px-3.5 py-2 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                >
+                  <BookOpen className="h-4 w-4 shrink-0 text-sp-text-secondary" strokeWidth={1.75} />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-sp-text truncate">
+                      {t("shell.commandPalette.openScienceFallback", { query: query.trim() })}
+                    </div>
+                    <div className="text-xs text-sp-text-muted mt-0.5">
+                      {t("shell.commandPalette.openScienceFallbackHint")}
+                    </div>
+                  </div>
+                  <CornerDownLeft className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" strokeWidth={1.75} />
+                </button>
+              )}
             </div>
           ) : (
             filteredCommands.map((item, idx) => {

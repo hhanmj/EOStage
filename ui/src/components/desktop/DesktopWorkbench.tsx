@@ -13868,6 +13868,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [useAgentTopbarAoi, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
 
   const [dataCatalogOpen, setDataCatalogOpen] = useState(false);
+  const [dataCatalogInitialCategory, setDataCatalogInitialCategory] = useState<"open-science" | undefined>(undefined);
+  const [dataCatalogInitialQuery, setDataCatalogInitialQuery] = useState<string>("");
   const [dataCatalogGeeOnly, setDataCatalogGeeOnly] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [guidedTourOpen, setGuidedTourOpen] = useState(false);
@@ -15553,9 +15555,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   isOpen={dataCatalogOpen}
                   lockedToGee={dataCatalogGeeOnly}
                   closeOnHashChange={!guidedTourOpen}
+                  initialCategory={dataCatalogInitialCategory}
+                  initialQuery={dataCatalogInitialQuery}
                   onClose={() => {
                     setDataCatalogOpen(false);
                     setDataCatalogGeeOnly(false);
+                    setDataCatalogInitialCategory(undefined);
+                    setDataCatalogInitialQuery("");
                   }}
                   availableSources={availableSources}
                   activeResourceId={activeResourceId}
@@ -15568,6 +15574,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   workingBbox={workingAoi}
                   onOpenAccountSettings={() => {
                     setDataCatalogOpen(false);
+                    setDataCatalogInitialCategory(undefined);
+                    setDataCatalogInitialQuery("");
                     setSettingsCategory("auth");
                     navigate("settings");
                   }}
@@ -15579,6 +15587,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           <GlobalCommandPalette
             open={commandPaletteOpen}
             onOpenChange={setCommandPaletteOpen}
+            onSearchOpenScience={(q) => {
+              setDataCatalogGeeOnly(false);
+              setDataCatalogInitialCategory("open-science");
+              setDataCatalogInitialQuery(q);
+              setDataCatalogOpen(true);
+            }}
             enableGlobalShortcut
             onNavigate={(nextRoute) => navigate(nextRoute)}
             onOpenScientificMode={(mode, presetTool) => {
