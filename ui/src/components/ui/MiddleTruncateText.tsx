@@ -1,11 +1,12 @@
 import React from "react";
 import { cn } from "@/lib/utils";
+import { splitFilenameMiddle } from "@/lib/filenameTruncate";
 
 /**
  * Splits a long filename or identifier into `[head, tail]` so CSS `truncate`
  * on `head` produces true middle-ellipsis while preserving the full string in DOM
  * (for screen readers, copy-paste, and exact text assertions) and keeping the
- * extension / version / hash suffix pinned on the right.
+ * extension / version / hash suffix pinned on the right without stray spaces after `…`.
  */
 export function splitMiddleEllipsis(
   value: string,
@@ -17,15 +18,31 @@ export function splitMiddleEllipsis(
     return [value, ""];
   }
   const dotIdx = chars.lastIndexOf(".");
-  const hasShortExt = dotIdx > 0 && chars.length - dotIdx <= 8;
-  const keepTail = hasShortExt
-    ? Math.max(suffixLength, chars.length - dotIdx + 6)
-    : suffixLength;
-  const clampedTail = Math.min(keepTail, Math.floor(chars.length * 0.45));
+  const hasExt = dotIdx > 0 && chars.length - dotIdx >= 2 && chars.length - dotIdx <= 12;
+  if (hasExt) {
+    const extLen = chars.length - dotIdx;
+    const extraStem = Math.max(4, suffixLength - extLen);
+    const [rawHead, rawTail] = splitFilenameMiddle(value, extraStem);
+    if (rawTail) {
+      const trimmedTail = rawTail.replace(/^\s+/, "");
+      if (trimmedTail && trimmedTail.length < rawTail.length) {
+        const shift = rawTail.length - trimmedTail.length;
+        return [value.slice(0, rawHead.length + shift), trimmedTail];
+      }
+      return [rawHead, rawTail];
+    }
+  }
+  const clampedTail = Math.min(suffixLength, Math.floor(chars.length * 0.45));
   if (clampedTail <= 0 || clampedTail >= chars.length) {
     return [value, ""];
   }
-  const splitAt = chars.length - clampedTail;
+  let splitAt = chars.length - clampedTail;
+  while (splitAt < chars.length - 1 && /\s/.test(chars[splitAt]!)) {
+    splitAt += 1;
+  }
+  if (splitAt >= chars.length) {
+    return [value, ""];
+  }
   return [chars.slice(0, splitAt).join(""), chars.slice(splitAt).join("")];
 }
 
@@ -57,7 +74,7 @@ export function MiddleTruncateText({
       title={title ?? text}
     >
       <span className="min-w-0 truncate">{head}</span>
-      <span className="shrink-0 whitespace-pre">{tail}</span>
+      <span className="shrink-0 whitespace-nowrap">{tail}</span>
     </span>
   );
 }

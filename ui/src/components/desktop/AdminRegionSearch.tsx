@@ -104,9 +104,7 @@ export function AdminRegionSearch({
   services?: BoundaryServices;
 }) {
   const { t } = useI18n();
-  const displayValue = workingAoi
-    ? `${aoiLabel}${areaText ? ` · ${areaText}` : ""}`
-    : "";
+  const displayValue = workingAoi ? aoiLabel : "";
   const [draft, setDraft] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<AdminBoundary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -806,14 +804,19 @@ export function AdminRegionSearch({
           <Bookmark className="h-3.5 w-3.5" />
         </button>
       </div>
-      {draft === null && (hasInlineUndo || (workingAoi && areaText)) && (
+      {(hasInlineUndo || (workingAoi && areaText)) && (
         <div
           data-testid="aoi-meta-row"
-          className="mt-1 flex items-center justify-between gap-2 px-0.5 text-xs leading-tight text-sp-text-muted"
+          className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 px-0.5 text-xs leading-tight text-sp-text-muted"
         >
-          <span className="truncate tabular-nums">
-            {workingAoi && areaText ? areaText : ""}
-          </span>
+          {workingAoi && areaText ? (
+            <span
+              data-testid="aoi-area-badge"
+              className="inline-flex items-center rounded-sp-sm bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary ring-1 ring-sp-line/70 whitespace-nowrap shrink-0 tabular-nums"
+            >
+              {areaText}
+            </span>
+          ) : <span />}
           {hasInlineUndo && (
             <button
               type="button"
@@ -821,7 +824,7 @@ export function AdminRegionSearch({
               title={`${t("mapWorkbench.admin.replaced")} · ${t("mapWorkbench.admin.undo")}`}
               aria-label={t("mapWorkbench.admin.undo")}
               onClick={() => void restore()}
-              className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-accent cursor-pointer transition-colors"
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-accent cursor-pointer transition-colors outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
             >
               <RotateCcw className="h-3 w-3" />
               <span>{t("mapWorkbench.admin.undo")}</span>

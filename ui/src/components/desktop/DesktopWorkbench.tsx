@@ -7220,15 +7220,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       hint: authHint,
                     });
               if (isPostActivateCtx()) {
-                setInlineToolResult({ ok: true, message: summaryMsg });
-                if (retireOutcome.ok) {
-                  if (
-                    (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
-                    isSourceSearchOnly(effectiveResourceId)
-                  ) {
+                const showRightNotice =
+                  retireOutcome.ok &&
+                  !(effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) &&
+                  !isSourceSearchOnly(effectiveResourceId);
+                if (showRightNotice) {
+                  setInlineToolResult(null);
+                  setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
+                } else {
+                  setInlineToolResult({ ok: true, message: summaryMsg });
+                  if (retireOutcome.ok) {
                     setTaskOutcomeNotice(null);
-                  } else {
-                    setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
                   }
                 }
               }

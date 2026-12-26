@@ -117,10 +117,10 @@ test.afterEach(() => {
   document.documentElement.lang = "zh-CN";
 });
 
-test("English map workbench labels cover search, column strips, result rows, and condition tags", () => {
+test("English map workbench labels cover search, column strips, and result rows", () => {
   const view = renderIn("en");
   assert.ok(view.getByRole("button", { name: "Search", exact: true }));
-  assert.ok(view.getByRole("button", { name: "Remove Orbit direction" }));
+  assert.equal(view.queryByLabelText("Current conditions"), null);
   assert.ok(view.getByRole("button", { name: /^Date/ }));
   assert.ok(view.getByRole("button", { name: "Size" }));
   assert.ok(view.getByRole("button", { name: "Select", exact: true }));
@@ -132,10 +132,10 @@ test("English map workbench labels cover search, column strips, result rows, and
   assert.equal(document.documentElement.lang, "en");
 });
 
-test("Japanese map workbench labels cover search, column strips, result rows, and condition tags", () => {
+test("Japanese map workbench labels cover search, column strips, and result rows", () => {
   const view = renderIn("ja");
   assert.ok((view.getByTestId("btn-start-search").textContent || "").includes("検索"));
-  assert.ok(view.getByRole("button", { name: "軌道方向を削除" }));
+  assert.equal(view.queryByLabelText("今回の条件"), null);
   assert.ok(view.getByRole("button", { name: /^日付/ }));
   assert.ok(view.getByRole("button", { name: "サイズ" }));
   assert.ok(view.getByRole("button", { name: "選択", exact: true }));
@@ -220,12 +220,11 @@ test("Switching locale live from zh-CN to ja updates mounted ManualWorkbench mem
   assert.ok((view.getByTestId("btn-start-search").textContent || "").includes("検索"));
   assert.equal(bodyText.includes("キャッシュ"), false);
   assert.equal(bodyText.includes("已缓存"), false);
-  assert.ok(bodyText.includes("今回の条件"));
+  assert.equal(bodyText.includes("今回の条件"), false);
   assert.ok(bodyText.includes("0 件選択済み"));
-  assert.ok(bodyText.includes("並べ替え"));
-  assert.ok(bodyText.includes("タスク状態"));
-  assert.ok(bodyText.includes("AOI 切り抜き"));
-  assert.ok(bodyText.includes("完全版を取得"));
+  // 0-scene empty state hides disabled batch action toolbar and sort header
+  assert.equal(view.queryByTestId("btn-nisar-subset-download"), null);
+  assert.equal(view.queryByTestId("results-footer-bar"), null);
   assert.ok(bodyText.includes("条件に一致する画像が見つかりませんでした"));
   assert.ok(bodyText.includes("条件をリセット"));
   assert.ok(bodyText.includes("NISAR Sバンド SAR"));
@@ -360,8 +359,6 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
   assert.ok(attrValues.includes("空間範囲をクリア"));
   assert.ok(attrValues.includes("制限なし"));
   assert.equal(attrValues.includes("空欄の場合は制限なし"), false);
-  assert.ok(attrValues.includes("最大雲量を削除"));
-  assert.ok(attrValues.includes("プラットフォームを削除"));
   assert.equal(attrValues.includes("最大云量を削除"), false);
   assert.equal(attrValues.includes("平台を削除"), false);
 

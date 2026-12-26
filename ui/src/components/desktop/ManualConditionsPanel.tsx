@@ -5,7 +5,7 @@ import {
   ChevronRight,
   Upload,
   Search,
-  PanelLeft,
+  PanelLeftClose,
   PanelLeftOpen,
   Orbit,
   Loader2,
@@ -2389,9 +2389,9 @@ export function ManualConditionsPanel({
             disabled={expandedColumnCount === 1}
             aria-label={t("mapWorkbench.conditions.collapseSearch")}
             title={expandedColumnCount === 1 ? t("mapWorkbench.conditions.keepOneColumn") : t("mapWorkbench.conditions.collapseSearch")}
-            className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
+            className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
           >
-            <PanelLeft className="h-[14px] w-[14px] stroke-[1.75]" />
+            <PanelLeftClose className="h-[14px] w-[14px] stroke-[1.75]" />
           </button>
         </div>
       </div>
@@ -2425,11 +2425,12 @@ export function ManualConditionsPanel({
         />
       </div>
 
-      {/* 条件组主体，每组保持自然高度 shrink-0，父级滚动 */}
+      {/* 条件组主体，每组保持自然高度 shrink-0，父级滚动 + 底部柔焦渐隐 */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
       <div
         ref={conditionsScrollRef}
         data-conditions-scroll="true"
-        className="flex-1 overflow-y-auto sp-scroll-gutter px-2.5 pt-2 pb-6 flex flex-col gap-2 min-h-0"
+        className="flex-1 overflow-y-auto sp-scroll-gutter px-2.5 pt-2 pb-8 flex flex-col gap-2 min-h-0"
       >
         {/* ================= 模式 1: 影像检索 (SAR / 光学) ================= */}
         {scientificMode === "sar" && (
@@ -2633,9 +2634,9 @@ export function ManualConditionsPanel({
                                     onPlatformsChange?.(togglePlatformSelection(platforms, profile.platforms, plat));
                                   }}
                                   className={cn(
-                                    "h-[26px] px-2 rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border whitespace-nowrap",
+                                    "h-[26px] px-2 rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border whitespace-nowrap outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                                     isSelected
-                                      ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
+                                      ? "border-sp-text/30 bg-sp-selected text-sp-text font-medium"
                                       : "border-sp-line text-sp-text-secondary bg-sp-card hover:text-sp-text hover:bg-sp-hover"
                                   )}
                                 >
@@ -2728,9 +2729,9 @@ export function ManualConditionsPanel({
                                       onProductTypeChange(opt.value);
                                     }}
                                     className={cn(
-                                      "h-[26px] px-1.5 rounded-sp-sm border text-xs font-mono transition-colors cursor-pointer select-none inline-flex items-center justify-center whitespace-nowrap",
+                                      "h-[26px] px-1.5 rounded-sp-sm border text-xs font-mono transition-colors cursor-pointer select-none inline-flex items-center justify-center whitespace-nowrap outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                                       isSelected
-                                        ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
+                                        ? "border-sp-text/30 bg-sp-selected text-sp-text font-medium"
                                         : isNisarSBand && !opt.sBandActive
                                           ? "border-sp-line bg-sp-surface-muted/70 text-sp-text-muted hover:text-sp-text hover:bg-sp-hover"
                                           : "border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
@@ -2879,10 +2880,10 @@ export function ManualConditionsPanel({
                                         });
                                       }}
                                       className={cn(
-                                        "h-[26px] rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border min-w-0",
+                                        "h-[26px] rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border min-w-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                                         isPlatformFacet ? "px-0.5 tracking-[-0.02em] w-full truncate whitespace-nowrap" : "px-2.5",
                                         isSelected
-                                          ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
+                                          ? "border-sp-text/30 bg-sp-selected text-sp-text font-medium"
                                           : "border-sp-line text-sp-text-secondary bg-sp-card hover:text-sp-text hover:bg-sp-hover"
                                       )}
                                     >
@@ -4875,8 +4876,8 @@ export function ManualConditionsPanel({
                               }
                               options={[
                                 { value: "ALL", label: T.bhoonidhiAll },
-                                { value: "ASCENDING", label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending" },
-                                { value: "DESCENDING", label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending" },
+                                { value: "ASCENDING", label: t("mapWorkbench.row.ascending") },
+                                { value: "DESCENDING", label: t("mapWorkbench.row.descending") },
                               ]}
                               aria-label={T.bhoonidhiOrbitLabel}
                             />
@@ -5040,8 +5041,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.operaRtcAll, val: "all" },
-                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
-                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
+                                  { label: t("mapWorkbench.row.ascending"), val: "ascending" },
+                                  { label: t("mapWorkbench.row.descending"), val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -5096,8 +5097,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.mpcS1RtcAll, val: "all" },
-                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
-                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
+                                  { label: t("mapWorkbench.row.ascending"), val: "ascending" },
+                                  { label: t("mapWorkbench.row.descending"), val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -5554,8 +5555,8 @@ export function ManualConditionsPanel({
                       <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                         {[
                           { label: t("mapWorkbench.conditions.all"), val: "all" },
-                          { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
-                          { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
+                          { label: t("mapWorkbench.row.ascending"), val: "ascending" },
+                          { label: t("mapWorkbench.row.descending"), val: "descending" },
                         ].map((item) => (
                           <button
                             key={item.val}
@@ -6565,6 +6566,12 @@ export function ManualConditionsPanel({
             onSyncGeeResults={onSyncGeeResults}
           />
         )}
+      </div>
+      <div
+        aria-hidden="true"
+        data-testid="conditions-bottom-fade"
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-sp-canvas via-sp-canvas/75 to-transparent z-[1]"
+      />
       </div>
 
       {/* 底部检索按钮与内联结果摘要（EOStage Concentric Shell 检索动作栏） */}

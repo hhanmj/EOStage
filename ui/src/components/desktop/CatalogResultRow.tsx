@@ -79,6 +79,8 @@ export interface CatalogResultRowProps {
   onToggleCheckScene?: (id: string) => void;
   onRowAction?: (id: string, action: RowAction) => void;
   companionStatusText?: string;
+  companionStatusTitle?: string;
+  companionStatusTone?: "ready" | "pending" | "neutral";
   canOpticalAoiClip?: boolean;
   onOpticalAoiClip?: (id: string) => void;
   onPreviewScene?: (scene: SceneRow) => void;
@@ -129,6 +131,8 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
   onToggleCheckScene,
   onRowAction,
   companionStatusText,
+  companionStatusTitle,
+  companionStatusTone = "neutral",
   canOpticalAoiClip = false,
   onOpticalAoiClip,
   onPreviewScene,
@@ -688,10 +692,18 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
             </div>
           </div>
 
-          {/* Line 3: companion status badge */}
+          {/* Line 3: single-scene companion status label (no duplicate blue dot) */}
           {companionStatusText && (
-            <div data-testid="row-companion-badge" className="flex items-center gap-1.5 text-xs text-sp-accent mt-0.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-sp-accent shrink-0" />
+            <div
+              data-testid="row-companion-badge"
+              title={companionStatusTitle}
+              className={cn(
+                "flex items-center gap-1 text-xs mt-0.5 leading-4",
+                companionStatusTone === "pending"
+                  ? "text-sp-warning-text"
+                  : "text-sp-text-secondary"
+              )}
+            >
               <span className="font-medium">{companionStatusText}</span>
             </div>
           )}
@@ -803,10 +815,14 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
             return (
               <div className="flex flex-wrap items-center gap-x-1.5 text-xs leading-5 text-sp-text-muted">
                 {line2Items.map((item, idx) => (
-                  <React.Fragment key={idx}>
-                    {idx > 0 && <span>·</span>}
+                  <span key={idx} className="inline-flex items-center gap-x-1.5">
+                    {idx > 0 && (
+                      <span aria-hidden="true" className="select-none text-sp-text-muted/60">
+                        ·
+                      </span>
+                    )}
                     {item}
-                  </React.Fragment>
+                  </span>
                 ))}
               </div>
             );

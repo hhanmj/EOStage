@@ -12,8 +12,7 @@ import {
   X,
   Map as MapIcon,
   Trash2,
-  PanelRight,
-  PanelLeftOpen,
+  PanelRightClose,
   Eye,
   EyeOff,
   Scissors,
@@ -2050,9 +2049,9 @@ export function ManualWorkbench({
               disabled={expandedColumnCount === 1}
               aria-label={t("mapWorkbench.results.collapse")}
               title={expandedColumnCount === 1 ? t("mapWorkbench.conditions.keepOneColumn") : t("mapWorkbench.results.collapse")}
-              className="w-7 h-7 rounded-sp-sm flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
+              className="w-7 h-7 rounded-sp-sm flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
             >
-              <PanelRight className="h-[14px] w-[14px] stroke-[1.75]" />
+              <PanelRightClose className="h-[14px] w-[14px] stroke-[1.75]" />
             </button>
             {showMapButton(panelMode) && (
               <button
@@ -2078,7 +2077,7 @@ export function ManualWorkbench({
           </div>
           </div>
 
-          {( (isNisarSource && onOpenNisarSubsetWorkspace) ||
+          {scenes.length > 0 && ( (isNisarSource && onOpenNisarSubsetWorkspace) ||
             ((activeSourceFamily === "optical" || scientificMode === "optical") &&
               canBatchOpticalAoiClip &&
               onOpenBatchOpticalAoiClip) ||
@@ -2097,7 +2096,7 @@ export function ManualWorkbench({
                       ? L.sar.subsetTooltipReady
                       : L.sar.subsetTooltipEmpty)
                 }
-                className="h-8 justify-center px-2.5 xl:min-w-[116px] xl:px-3 rounded-sp-sm border border-sp-text bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                className="h-8 justify-center px-2.5 xl:min-w-[116px] xl:px-3 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
               >
                 {showNisarSubsetSpinner ? (
                   <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-sp-text-secondary" />
@@ -2226,45 +2225,9 @@ export function ManualWorkbench({
           </div>
         )}
 
-        {conditionTags.length > 0 && (
-          <div className="shrink-0 px-3 py-2 bg-sp-surface-muted" aria-label={t("mapWorkbench.results.currentConditions")}>
-            <div className="flex flex-wrap items-center gap-1.5 py-0.5">
-              <span className="shrink-0 text-xs text-sp-text-secondary">{t("mapWorkbench.results.currentConditions")}</span>
-              {conditionTags.map((item) => (
-                <span
-                  key={item.id}
-                  data-condition-id={item.id}
-                  data-condition-value={item.rawValue ?? item.text}
-                  className="inline-flex h-6 shrink-0 items-center rounded-sp-sm bg-sp-selected text-xs text-sp-text-secondary"
-                >
-                  <button
-                    type="button"
-                    onClick={() => focusCondition(item.group, item.id)}
-                    title={`${item.label}：${item.text}`}
-                    className="h-full max-w-[200px] truncate rounded-l-sp-sm px-2 hover:text-sp-text focus-visible:outline-1 focus-visible:outline-sp-accent"
-                  >
-                    {item.text}
-                  </button>
-                  {item.removable && (
-                    <button
-                      type="button"
-                      aria-label={t("mapWorkbench.results.removeCondition", { label: item.label })}
-                      title={t("mapWorkbench.results.removeCondition", { label: item.label })}
-                      onClick={() => removeCondition(item.id)}
-                      className="flex h-full w-6 items-center justify-center rounded-r-sp-sm text-sp-text-muted hover:text-sp-text focus-visible:outline-1 focus-visible:outline-sp-accent"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  )}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
         {/* 排序表头 (.sorthead) */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" &&
-          !((scientificMode === "dem" || activeSourceFamily === "dem") && scenes.length === 0) && (
+          scenes.length > 0 && (
         <div className="min-h-9 py-1 shrink-0 flex flex-wrap items-center gap-1 px-2.5 xl:px-3 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary">
           {/* 三态全选复选框 */}
           <button
@@ -2304,68 +2267,83 @@ export function ManualWorkbench({
           {/* #22 B slice 5 (Owner 11-03, option A): arrived rows can be
               checked one by one; select-all over every match waits for the
               batch to finish loading. */}
-          {sortedScenes.length > 0 && (
-            <button
-              type="button"
-              data-testid="select-current-page"
-              disabled={pageSelectable.length === 0}
-              aria-pressed={pageCheckState === "all"}
-              title={t("mapWorkbench.results.selectCurrentPageTitle")}
-              onClick={() => {
-                if (onToggleSelectCurrentPage) {
-                  onToggleSelectCurrentPage(pageSelectable);
-                } else {
-                  const shouldSelect = pageCheckState !== "all";
-                  for (const id of pageSelectable) {
-                    const checked = isRowCheckedInScope(id, rowStates?.get(id), checkedSceneIds, allMatchState);
-                    if (shouldSelect !== checked) {
-                      onToggleCheckScene(id);
-                    }
-                  }
-                }
-              }}
-              className={cn(
-                "h-6 px-1.5 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp shrink-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50",
-                pageCheckState === "all"
-                  ? "bg-sp-selected text-sp-text font-medium ring-1 ring-sp-line"
-                  : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface",
-              )}
-            >
-              {pageCheckState === "all"
-                ? t("mapWorkbench.results.unselectCurrentPage")
-                : t("mapWorkbench.results.selectCurrentPage")}
-            </button>
-          )}
-          {!selectAllMatchingAvailable(batchDelivery) && counts.headline >= 250 && (
-            <span title={t("mapWorkbench.results.selectAllMatchingWaiting")} className="shrink-0">
-              <button
-                type="button"
-                disabled
-                aria-description={t("mapWorkbench.results.selectAllMatchingWaiting")}
-                className="h-6 px-1.5 rounded-sp-sm text-xs whitespace-nowrap text-sp-text-muted disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {t("mapWorkbench.results.selectAllMatching")}
-              </button>
-            </span>
-          )}
-
-          {activeQuickFilter === "all" && selectAllMatchingAvailable(batchDelivery) && !possiblyIncomplete && (counts.headline >= 250 || Boolean(allMatchingSelected)) && !counts.overCeiling && onToggleSelectAllMatching && (
-            <button
-              type="button"
-              data-testid="select-all-matching"
-              aria-pressed={Boolean(allMatchingSelected)}
-              title={t("mapWorkbench.results.selectAllMatching")}
-              onClick={onToggleSelectAllMatching}
-              className={cn(
-                "h-6 px-1.5 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp shrink-0 cursor-pointer",
-                allMatchingSelected
-                  ? "bg-sp-accent-strong text-sp-accent-ink font-semibold shadow-card"
-                  : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface ring-1 ring-sp-line",
-              )}
-            >
-              {t("mapWorkbench.results.selectAllMatching")}
-            </button>
-          )}
+          {(() => {
+            const showSelectAllMatching = Boolean(
+              activeQuickFilter === "all" &&
+              selectAllMatchingAvailable(batchDelivery) &&
+              !possiblyIncomplete &&
+              (counts.headline >= 250 || Boolean(allMatchingSelected)) &&
+              !counts.overCeiling &&
+              onToggleSelectAllMatching
+            );
+            const allResultsLoaded = !hasMoreResults && scenes.length >= counts.headline;
+            const showSelectCurrentPage = sortedScenes.length > 0 && !(showSelectAllMatching && allResultsLoaded);
+            return (
+              <>
+                {showSelectCurrentPage && (
+                  <button
+                    type="button"
+                    data-testid="select-current-page"
+                    disabled={pageSelectable.length === 0}
+                    aria-pressed={pageCheckState === "all"}
+                    title={t("mapWorkbench.results.selectCurrentPageTitle")}
+                    onClick={() => {
+                      if (onToggleSelectCurrentPage) {
+                        onToggleSelectCurrentPage(pageSelectable);
+                      } else {
+                        const shouldSelect = pageCheckState !== "all";
+                        for (const id of pageSelectable) {
+                          const checked = isRowCheckedInScope(id, rowStates?.get(id), checkedSceneIds, allMatchState);
+                          if (shouldSelect !== checked) {
+                            onToggleCheckScene(id);
+                          }
+                        }
+                      }
+                    }}
+                    className={cn(
+                      "h-6 px-1.5 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp shrink-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                      pageCheckState === "all"
+                        ? "bg-sp-selected text-sp-text font-medium ring-1 ring-sp-line"
+                        : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface",
+                    )}
+                  >
+                    {pageCheckState === "all"
+                      ? t("mapWorkbench.results.unselectCurrentPage")
+                      : t("mapWorkbench.results.selectCurrentPage")}
+                  </button>
+                )}
+                {!selectAllMatchingAvailable(batchDelivery) && counts.headline >= 250 && (
+                  <span title={t("mapWorkbench.results.selectAllMatchingWaiting")} className="shrink-0">
+                    <button
+                      type="button"
+                      disabled
+                      aria-description={t("mapWorkbench.results.selectAllMatchingWaiting")}
+                      className="h-6 px-1.5 rounded-sp-sm text-xs whitespace-nowrap text-sp-text-muted disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {t("mapWorkbench.results.selectAllMatching")}
+                    </button>
+                  </span>
+                )}
+                {showSelectAllMatching && (
+                  <button
+                    type="button"
+                    data-testid="select-all-matching"
+                    aria-pressed={Boolean(allMatchingSelected)}
+                    title={t("mapWorkbench.results.selectAllMatching")}
+                    onClick={onToggleSelectAllMatching}
+                    className={cn(
+                      "h-6 px-1.5 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp shrink-0 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                      allMatchingSelected
+                        ? "bg-sp-selected text-sp-text font-semibold ring-1 ring-sp-text/25"
+                        : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface ring-1 ring-sp-line",
+                    )}
+                  >
+                    {t("mapWorkbench.results.selectAllMatching")}
+                  </button>
+                )}
+              </>
+            );
+          })()}
 
           <SceneSortButtons
             availableSortKeys={availableSortKeys}
@@ -2387,7 +2365,7 @@ export function ManualWorkbench({
 
         {/* Row 2: 左侧数据源自适应快速筛选 + 右侧常驻固定分组坞（平铺 / 同幅 / 同轨 + 折叠按钮，零位移） */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" &&
-          !((scientificMode === "dem" || activeSourceFamily === "dem") && scenes.length === 0) &&
+          scenes.length > 0 &&
           (quickFilters.length > 0 || supportsStackGrouping) && (
           <div
             data-testid="result-quick-filter-bar"
@@ -2403,9 +2381,9 @@ export function ManualWorkbench({
                   aria-pressed={activeQuickFilter === "all"}
                   onClick={() => setResultQuickFilter("all")}
                   className={cn(
-                    "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border",
+                    "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                     activeQuickFilter === "all"
-                      ? "bg-sp-selected text-sp-text font-semibold border-sp-text/40"
+                      ? "bg-sp-selected text-sp-text font-medium border-sp-text/25"
                       : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
                   )}
                 >
@@ -2427,9 +2405,9 @@ export function ManualWorkbench({
                       aria-pressed={selected}
                       onClick={() => setResultQuickFilter((prev) => (prev === f.id ? "all" : f.id))}
                       className={cn(
-                        "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border",
+                        "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                         selected
-                          ? "bg-sp-selected text-sp-text font-semibold border-sp-text/40"
+                          ? "bg-sp-selected text-sp-text font-medium border-sp-text/25"
                           : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
                       )}
                     >
@@ -2899,34 +2877,45 @@ export function ManualWorkbench({
                           ? undefined
                           : togglePinPreviewScene
                       }
-                      companionStatusText={
-                        (() => {
-                          const sceneSupportsOrbit =
-                            isSentinel1 &&
-                            companionState.preciseOrbit &&
-                            !isNisarRslcProduct(scene.sar_product) &&
-                            !isNisarSceneRow(scene) &&
-                            isSentinel1OrbitScene(scene);
-                          if (
-                            !isSarCompanion ||
-                            scene.scene_id.startsWith("gee-") ||
-                            !(sceneSupportsOrbit || companionState.dem || companionState.gacos)
-                          ) {
-                            return undefined;
-                          }
-                          return [
-                            sceneSupportsOrbit
-                              ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
-                                ? t("panels.companionDownload.orbitMatched", { count: 1 })
-                                : t("panels.companionDownload.orbitPending", { count: 1 })
-                              : null,
-                            companionState.dem ? "30m DEM" : null,
-                            companionState.gacos ? L.gacos.syncSubmitLabel : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ");
-                        })()
-                      }
+                      {...(() => {
+                        const sceneSupportsOrbit =
+                          isSentinel1 &&
+                          companionState.preciseOrbit &&
+                          !isNisarRslcProduct(scene.sar_product) &&
+                          !isNisarSceneRow(scene) &&
+                          isSentinel1OrbitScene(scene);
+                        if (
+                          !isSarCompanion ||
+                          scene.scene_id.startsWith("gee-") ||
+                          !(sceneSupportsOrbit || companionState.dem || companionState.gacos)
+                        ) {
+                          return {};
+                        }
+                        const orbitMatched =
+                          sceneSupportsOrbit && calculateOrbitMatch([scene], activeResourceId).matchedCount > 0;
+                        const orbitPending = sceneSupportsOrbit && !orbitMatched;
+                        const text = [
+                          sceneSupportsOrbit
+                            ? orbitMatched
+                              ? t("panels.companionDownload.orbitMatchedCompact")
+                              : t("panels.companionDownload.orbitPendingCompact")
+                            : null,
+                          companionState.dem ? "30 m DEM" : null,
+                          companionState.gacos ? L.gacos.syncSubmitLabel : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        return {
+                          companionStatusText: text || undefined,
+                          companionStatusTitle: orbitPending
+                            ? t("panels.companionDownload.orbitPendingTooltip")
+                            : undefined,
+                          companionStatusTone: (orbitPending ? "pending" : orbitMatched ? "ready" : "neutral") as
+                            | "pending"
+                            | "ready"
+                            | "neutral",
+                        };
+                      })()}
                     />
                   );
                 }}
@@ -2978,12 +2967,13 @@ export function ManualWorkbench({
                   )}
                 </div>
               )}
+              <div className="h-12 shrink-0" aria-hidden="true" data-testid="results-scroll-bottom-spacer" />
             </div>
           </div>
         )}
 
         {/* 结果栏底部操作条 (改版第 7 步) */}
-        {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
+        {activeResourceId !== "atmospheric.gacos.ztd.v1" && scenes.length > 0 && (
         <div
           data-testid="results-footer-bar"
           className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 border-t border-sp-line bg-sp-card"
@@ -3015,7 +3005,7 @@ export function ManualWorkbench({
                   )}
                   {isSarCompanion && companionState.dem && (
                     <span className="text-sp-text font-medium before:content-['·_']">
-                      30m DEM
+                      30 m DEM
                     </span>
                   )}
                   {isSarCompanion && companionState.gacos && (
@@ -3038,10 +3028,10 @@ export function ManualWorkbench({
                 data-testid="btn-companion-download"
                 onClick={() => setCompanionPopoverOpen((prev) => !prev)}
                 className={cn(
-                  "eo-tactile-secondary h-8 px-2.5 rounded-sp-sm border border-sp-line text-xs font-medium inline-flex items-center gap-1 cursor-pointer",
+                  "eo-tactile-secondary h-8 px-2.5 rounded-sp-sm border text-xs font-medium inline-flex items-center gap-1 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                   companionPopoverOpen || (companionState.preciseOrbit && isSentinel1) || companionState.dem || companionState.gacos
-                    ? "bg-sp-selected text-sp-text border-sp-text"
-                    : "bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                    ? "bg-sp-selected text-sp-text border-sp-text/25"
+                    : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
                 )}
               >
                 <span>{companionButtonLabel}</span>

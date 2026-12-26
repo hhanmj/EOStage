@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ImageOff, Waypoints } from "lucide-react";
+import { ImageOff, Radar, Waypoints } from "lucide-react";
 import type { SceneRow } from "@/lib/bridge";
+import { classifySceneCategory } from "@/lib/catalogProductInfo";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import {
@@ -293,6 +294,10 @@ export function ThumbnailSlot({
   }
 
   const reason = placeholderReason(scene);
+  const isSarNoQuicklook =
+    !isSwotVectorNoBrowse &&
+    Boolean(scene) &&
+    classifySceneCategory(scene as SceneRow) === "sar";
   const placeholderTitle = isSwotVectorNoBrowse
     ? t("mapWorkbench.thumbnail.swotVectorNoPreview")
     : opticalPlan?.kind === "unavailable"
@@ -303,9 +308,16 @@ export function ThumbnailSlot({
 
   return (
     <div
-      data-testid={isSwotVectorNoBrowse ? "thumbnail-swot-vector-placeholder" : undefined}
+      data-testid={
+        isSwotVectorNoBrowse
+          ? "thumbnail-swot-vector-placeholder"
+          : isSarNoQuicklook
+            ? "thumbnail-sar-placeholder"
+            : undefined
+      }
       className={cn(
-        "w-12 h-12 rounded-sp-sm ring-1 ring-sp-line bg-sp-card flex items-center justify-center text-xs font-semibold text-sp-text-muted select-none shrink-0",
+        "w-12 h-12 rounded-sp-sm ring-1 ring-sp-line flex items-center justify-center text-xs font-semibold text-sp-text-muted select-none shrink-0",
+        isSarNoQuicklook ? "bg-sp-surface-muted/70" : "bg-sp-card",
         className
       )}
       title={placeholderTitle}
@@ -313,6 +325,8 @@ export function ThumbnailSlot({
     >
       {isSwotVectorNoBrowse ? (
         <Waypoints className="h-4 w-4 text-sp-accent/80" aria-hidden="true" />
+      ) : isSarNoQuicklook ? (
+        <Radar className="h-4 w-4 text-sp-text-muted/75" aria-hidden="true" />
       ) : (
         <ImageOff className="h-4 w-4 text-sp-text-muted/70" aria-hidden="true" />
       )}
