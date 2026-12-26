@@ -1143,3 +1143,122 @@ test("R1 P1-5: formatPropertyValue, VectorFeatureInspectorPopover, and RasterCol
   assert.equal(card.textContent?.includes("Bad"), false);
   assert.ok(card.textContent?.includes("Huge Range"));
 });
+
+test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-height above colorbar legend", () => {
+  const ws = "manual";
+  resetMapLayerStoreForTest();
+
+  syncDerivedMapLayers(ws, [
+    {
+      id: "gee:ndvi-2026",
+      title: "Sentinel-2 NDVI 均值合成 (2026-09~12)",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      reorderable: true,
+      removable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: -0.2, max: 0.85, unit: "NDVI", palette: ["#8c510a", "#1b6b4a"] } },
+      source: {
+        geeLayerId: "ndvi-2026",
+        bbox: BBOX,
+      },
+    },
+    {
+      id: "gee:dem-median",
+      title: "Copernicus DEM GLO-30 (median)",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+      reorderable: true,
+      removable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: 0, max: 4000, unit: "m", palette: ["#1e293b", "#f8fafc"] } },
+      source: {
+        geeLayerId: "dem-median",
+        bbox: BBOX,
+      },
+    },
+  ]);
+
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId={ws}
+      hasColorbarLegend={true}
+      probeModeActive={false}
+      onToggleProbeMode={() => {}}
+      onSetLayerAsAoi={() => {}}
+      footerSummary={{ basemapLabel: "ArcGIS 卫星", labelsLabel: "影像注记" }}
+      footer={<div>Basemap controls</div>}
+    />,
+  );
+
+  // F-1 Header: title and count pill never truncate; probe & clear buttons stay compact nowrap
+  const headerTitle = view.getByTestId("gis-layer-manager-title");
+  assert.ok(headerTitle.className.includes("shrink-0"));
+  assert.ok(headerTitle.className.includes("whitespace-nowrap"));
+  assert.equal(headerTitle.className.includes("truncate"), false);
+
+  const headerCount = view.getByTestId("gis-layer-manager-count");
+  assert.ok(headerCount.className.includes("shrink-0"));
+  assert.ok(headerCount.className.includes("whitespace-nowrap"));
+  assert.equal(headerCount.textContent?.trim(), "2/2");
+
+  const probeBtn = view.getByTestId("gis-layer-probe-toggle");
+  assert.ok(probeBtn.className.includes("shrink-0"));
+  assert.ok(probeBtn.className.includes("whitespace-nowrap"));
+
+  // F-1 Layer rows: 2-row layout keeps line 1 unobstructed for full readable title,
+  // while origin badge + compact action buttons sit on the secondary meta sub-row.
+  const primaryRow = view.getByTestId("gis-layer-row-primary-gee:ndvi-2026");
+  const metaRow = view.getByTestId("gis-layer-row-meta-gee:ndvi-2026");
+  const titleEl = view.getByTestId("gis-layer-title-gee:ndvi-2026");
+  const badgeEl = view.getByTestId("gis-layer-origin-badge-gee:ndvi-2026");
+  const zoomBtn = view.getByTestId("gis-layer-zoom-gee:ndvi-2026");
+  const setAoiBtn = view.getByTestId("gis-layer-set-aoi-gee:ndvi-2026");
+
+  assert.ok(primaryRow.contains(titleEl));
+  assert.equal(primaryRow.contains(badgeEl), false, "origin badge must not crush line-1 title");
+  assert.equal(primaryRow.contains(zoomBtn), false, "action icons must not crush line-1 title");
+  assert.ok(metaRow.contains(badgeEl));
+  assert.ok(metaRow.contains(zoomBtn));
+  assert.ok(metaRow.contains(setAoiBtn));
+
+  // Non-extension GEE layer titles render as a single clean span without middle-split tail clipping
+  assert.equal(titleEl.querySelectorAll("span").length, 1);
+  assert.equal(titleEl.textContent, "Sentinel-2 NDVI 均值合成 (2026-09~12)");
+  const demTitleEl = view.getByTestId("gis-layer-title-gee:dem-median");
+  assert.equal(demTitleEl.querySelectorAll("span").length, 1);
+  assert.equal(demTitleEl.textContent, "Copernicus DEM GLO-30 (median)");
+
+  // F-2 Bounded max-height when colorbar legend is mounted, scrollable body, shrink-0 footer
+  const root = view.getByTestId("gis-layer-manager");
+  assert.ok(root.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
+  const listBody = view.getByRole("list");
+  assert.ok(listBody.className.includes("overflow-y-auto"));
+  const footer = view.getByTestId("gis-basemap-tiles-section");
+  assert.ok(footer.className.includes("shrink-0"));
+
+  // Default (no colorbar legend) still enforces bounded vertical cap
+  view.rerender(
+    <GisLayerManagerPanel
+      workspaceId={ws}
+      hasColorbarLegend={false}
+      footerSummary={{ basemapLabel: "ArcGIS 卫星", labelsLabel: "影像注记" }}
+      footer={<div>Basemap controls</div>}
+    />,
+  );
+  assert.ok(view.getByTestId("gis-layer-manager").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
+});

@@ -4578,9 +4578,9 @@ function WorkbenchMapComponent({
   const declutterLayersWidthClass =
     hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight
       ? isNarrowMap
-        ? "w-[min(290px,calc(100%-12rem))]"
-        : "w-[min(290px,calc(100%-14rem))]"
-      : "w-[min(290px,calc(100%-4.25rem))]";
+        ? "w-[min(348px,calc(100%-12rem))]"
+        : "w-[min(348px,calc(100%-14rem))]"
+      : "w-[min(348px,calc(100%-4.25rem))]";
   const baselineHorizontalTopPx = shiftedTopOverlay ? 96 : 56;
   const rawWrappedDockTopPx =
     declutter &&
@@ -6038,18 +6038,37 @@ function WorkbenchMapComponent({
           ref={layerPanelRef}
           data-testid="map-layers-popover"
           className={cn(
-            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-64px)] flex-col",
+            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-w-[calc(100vw-4rem)] flex-col",
             chrome === "panel" && !declutter
               ? isShortHeight
-                ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-7rem)] origin-top-right"
-                : "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-11.75rem)] origin-top-right"
+                ? "right-16 top-14 w-[min(348px,calc(100%-4.75rem))] max-h-[calc(100%-7rem)] origin-top-right"
+                : "right-3 top-[8.25rem] w-[min(348px,calc(100%-1.5rem))] max-h-[calc(100%-11.75rem)] origin-top-right"
               : declutter
-                ? cn("left-14 origin-top-left", declutterLayersWidthClass, declutterPopoverTopClass, declutterPopoverMaxHClass)
-                : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-7.75rem)] origin-top-left",
+                ? cn(
+                    "left-14 origin-top-left",
+                    declutterLayersWidthClass,
+                    declutterPopoverTopClass,
+                    rasterLegendEntries.length > 0
+                      ? "max-h-[min(56vh,calc(100%-13.5rem))]"
+                      : declutterPopoverMaxHClass,
+                  )
+                : cn(
+                    "left-16 top-[4.25rem] w-[min(348px,calc(100%-4.75rem))] origin-top-left",
+                    rasterLegendEntries.length > 0
+                      ? "max-h-[min(56vh,calc(100%-13.5rem))]"
+                      : "max-h-[min(58vh,calc(100%-12.5rem))]",
+                  ),
           )}
           style={
             wrappedDockTopPx !== null
-              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `calc(100% - ${wrappedDockTopPx + 56}px)` }
+              ? {
+                  zIndex: 790,
+                  top: `${wrappedDockTopPx}px`,
+                  maxHeight:
+                    rasterLegendEntries.length > 0
+                      ? `min(56vh, calc(100% - ${Math.max(wrappedDockTopPx + 56, 216)}px))`
+                      : `calc(100% - ${wrappedDockTopPx + 56}px)`,
+                }
               : { zIndex: 790 }
           }
           onPointerDown={(event) => event.stopPropagation()}
@@ -6065,6 +6084,7 @@ function WorkbenchMapComponent({
           <GisLayerManagerPanel
             workspaceId={mapWorkspaceId}
             swipeSupported={true}
+            hasColorbarLegend={rasterLegendEntries.length > 0}
             canEditAoi={canEditAoi && !drawDisabled}
             editingVertices={editingVertices}
             onToggleEditVertices={handleToggleEditVertices}
