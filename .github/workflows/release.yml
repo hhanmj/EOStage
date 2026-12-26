@@ -324,7 +324,10 @@ jobs:
 
           DMG_NAME="EOStage_${VERSION}_aarch64.dmg"
           DMG_PATH="dist-macos/${DMG_NAME}"
-          hdiutil create -volname "EOStage" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          STAGE_KB="$(du -sk "$STAGE_DIR" | awk '{print $1}')"
+          DMG_SIZE_MB="$(( (STAGE_KB / 1024) + 64 ))"
+          echo "Creating macOS DMG (${DMG_SIZE_MB} MiB allocated for ${STAGE_KB} KiB staged bundle)"
+          hdiutil create -volname "EOStage" -size "${DMG_SIZE_MB}m" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
 
           hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
           MOUNTED_APP="${MOUNT_DIR}/EOStage.app"
