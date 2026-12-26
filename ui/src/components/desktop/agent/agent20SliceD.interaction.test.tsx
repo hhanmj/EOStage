@@ -721,12 +721,15 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
 
       const view = render(<DesktopAgentWorkbench openSessionId="sess-unified" />);
 
-      // 阶段 A：运行中自动展开在统一的「工作中 · X.X 秒」波浪标题下，思考块与单色工具行平铺共处，无「执行过程 N 步」二级折叠头
+      // 阶段 A：运行中顶栏展示「已工作 X 秒」，思考块与单色工具行沿 1px 导轨平铺共处，底部展示平静「思考中」状态行
       const liveHeader = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      const liveElapsed = view.getByTestId("agent-turn-elapsed-header");
       assert.strictEqual(liveHeader.getAttribute("data-turn-active"), "true");
       assert.strictEqual(liveHeader.getAttribute("aria-expanded"), "true");
-      assert.ok(liveHeader.querySelectorAll(".sp-ai-char-wave").length >= 3);
-      assert.ok((liveHeader.textContent || "").includes("工作中"));
+      assert.ok((liveElapsed.textContent || "").includes("已工作"));
+      assert.ok(!(view.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
+      assert.strictEqual(view.getByTestId("agent-turn-live-status-indicator").textContent, "思考中");
+      assert.strictEqual(view.queryByTestId("agent-turn-live-status-toggle"), null);
       assert.ok(view.getByTestId("agent-thinking-card"));
       assert.strictEqual(view.getAllByTestId("eo-chat-event-item").length, 2);
       assert.strictEqual(
@@ -735,13 +738,13 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
         "统一时间线内绝不出现冗余的二级「执行过程 N 步」折叠按钮"
       );
 
-      // 验证折叠/展开切换时 UnifiedTurnProcessHeader 保持同一 DOM 节点不卸载重挂（彻底杜绝波浪重播闪烁），且运行中思考卡片真正折叠收起
+      // 验证折叠/展开切换时 UnifiedTurnProcessHeader 保持同一 DOM 节点不卸载重挂，且运行中思考卡片真正折叠收起
       const liveHeaderNodeBefore = liveHeader;
       fireEvent.click(liveHeader);
       assert.strictEqual(
         view.getByTestId("agent-turn-process-toggle"),
         liveHeaderNodeBefore,
-        "展开/收起切换时顶部思考开关必须复用同一 DOM 节点，防止 CSS 波浪重置闪烁"
+        "展开/收起切换时顶部开关必须复用同一 DOM 节点"
       );
       assert.strictEqual(
         view.queryByTestId("agent-thinking-card"),
@@ -754,7 +757,7 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
         "运行中再次点击展开开关后应恢复显示思考与工具步骤"
       );
 
-      // 阶段 B：轮次完成后，思考链与全部工具执行步骤一并自动收纳为单行「已工作 X.X 秒 · 2 个步骤」
+      // 阶段 B：轮次完成后，顶栏冻结为「已工作 X 秒」（无步骤计数），底部「思考中」状态行自动隐藏
       currentStatus = "completed";
       view.unmount();
       const settledView = render(<DesktopAgentWorkbench openSessionId="sess-unified" />);
@@ -762,9 +765,12 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       const settledHeader = await waitFor(() =>
         settledView.getByTestId("agent-turn-process-toggle")
       );
+      const settledElapsed = settledView.getByTestId("agent-turn-elapsed-header");
       assert.strictEqual(settledHeader.getAttribute("data-turn-active"), "false");
       assert.strictEqual(settledHeader.getAttribute("aria-expanded"), "false");
-      assert.match(settledHeader.textContent || "", /已工作 .* · 2 个步骤/);
+      assert.match(settledElapsed.textContent || "", /已工作 /);
+      assert.ok(!(settledView.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
+      assert.strictEqual(settledView.queryByTestId("agent-turn-live-status-footer"), null);
       assert.strictEqual(settledView.queryByTestId("agent-thinking-card"), null);
       assert.strictEqual(settledView.queryByTestId("agent-tool-group-card"), null);
 
@@ -1355,11 +1361,12 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       );
       void originalInvoke;
 
-      // 1. 验证外层显示完整壁钟工作时长「已工作 10.0 秒 · 1 个步骤」而非 3.2 秒或 3.8 秒
+      // 1. 验证外层显示完整壁钟工作时长「已工作 10 秒」（无步骤计数）而非 3 秒或 4 秒
       const turnToggle = await waitFor(() => w2View.getByTestId("agent-turn-process-toggle"));
+      const turnElapsed = w2View.getByTestId("agent-turn-elapsed-header");
       assert.ok(
-        (turnToggle.textContent || "").includes("已工作 10.0 秒"),
-        `总工作时长应为壁钟 10.0 秒，实际：${turnToggle.textContent}`
+        (turnElapsed.textContent || "").includes("已工作 10 秒"),
+        `总工作时长应为壁钟 10 秒，实际：${turnElapsed.textContent}`
       );
 
       // 2. 展开轮次时间线后，内部思考块默认为收起且可独立展开/收起，并可点「定位地图」

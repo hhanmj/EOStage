@@ -576,7 +576,7 @@ export const settings: Messages["settings"] = {
     statusTlsError: "TLS エラー",
     statusProxyRejected: "プロキシ拒否",
     tiandituTitle: "天地図キー（Tianditu Token）",
-    tiandituDescription: "天地図の地形・注記プレビューおよび一括タイルダウンロードに使用します（個人開発者キーは1日約 10,000 リクエストまで無料）。",
+    tiandituDescription: "天地図の地形・注記プレビューおよび一括タイルダウンロードに使用します（個人開発者キーは1日約 10,000 リクエストまで無料）",
     tiandituFieldLabel: "個人天地図 Token",
     tiandituPlaceholder: "個人の Tianditu tk キーを入力（空欄時はプレビューのみ共有キーを使用）",
     tiandituSaveBtn: "Token を保存",

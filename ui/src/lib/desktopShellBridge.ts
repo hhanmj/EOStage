@@ -1996,6 +1996,21 @@ export type DesktopApplicationBridge = {
   saveCustomConnector?(connector: any): Promise<any>;
   deleteCustomConnector?(connectorId: string): Promise<any>;
   probeCustomConnectorTools?(connectorId: string): Promise<any>;
+  mcpListResources?(connectorId: string): Promise<any>;
+  mcpReadUiResource?(
+    connectorId: string,
+    resourceUri: string,
+    sessionId?: string | null
+  ): Promise<any>;
+  mcpAppCallTool?(
+    mountToken: string,
+    connectorId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    sessionId?: string | null
+  ): Promise<any>;
+  mcpAppApproveTool?(approvalId: string, approved: boolean): Promise<any>;
+  mcpAppUnmount?(mountToken: string): Promise<boolean>;
   saveCustomSkill?(skill: any): Promise<any>;
   deleteCustomSkill?(skillId: string): Promise<any>;
   installCustomSkillFromUrl?(url: string, fallbackName?: string | null): Promise<any>;

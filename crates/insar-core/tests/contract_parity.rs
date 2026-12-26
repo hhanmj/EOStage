@@ -1196,6 +1196,7 @@ fn agent_tool_round_host_facts_round_trip_and_default_when_absent() {
     assert_eq!(legacy.input_summary, None);
     assert_eq!(legacy.output_summary, None);
     assert_eq!(legacy.export_card, None);
+    assert_eq!(legacy.ui_card, None);
     let full = serde_json::json!({
         "run_id": "run-1", "call_id": "c1", "tool_id": "search_progress", "status": "done",
         "started_at": "2026-10-25T08:00:00Z", "duration_ms": 12, "result_count": 3,
@@ -1207,7 +1208,8 @@ fn agent_tool_round_host_facts_round_trip_and_default_when_absent() {
         "preview_admin_code": null,
         "preview_provider": null,
         "preview_display_name": null,
-        "export_card": null
+        "export_card": null,
+        "ui_card": null
     });
     let round: insar_core::AgentToolRoundPayload = serde_json::from_value(full.clone()).unwrap();
     assert!(round.validate().is_ok());

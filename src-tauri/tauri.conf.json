@@ -114,8 +114,8 @@
           "https://s3.amazonaws.com"
         ],
         "object-src": ["'none'"],
-        "frame-src": ["'none'"],
-        "child-src": ["'none'"],
+        "frame-src": ["'self'", "http://127.0.0.1:*"],
+        "child-src": ["'self'", "http://127.0.0.1:*"],
         "form-action": ["'none'"],
         "base-uri": ["'self'"],
         "frame-ancestors": ["'none'"]
@@ -150,6 +150,9 @@
   },
   "bundle": {
     "active": false,
+    "category": "Science",
+    "shortDescription": "Earth observation and InSAR desktop workbench",
+    "longDescription": "EOStage is a cross-platform desktop workbench for Earth observation, SAR/InSAR scene discovery, download orchestration, and local geospatial workflows.",
     "icon": [
       "icons/icon.png",
       "icons/128x128@2x.png",
@@ -158,6 +161,21 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libc6 (>= 2.39)",
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0t64 | libgtk-3-0",
+          "xdg-utils"
+        ],
+        "section": "science",
+        "priority": "optional"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
     "macOS": {
       "minimumSystemVersion": "12.0"
     },

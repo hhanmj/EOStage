@@ -382,9 +382,171 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-linux-installer:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      HDF5_PLUGIN_PRELOAD: "::"
+      HDF5_USE_FILE_LOCKING: "FALSE"
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      NO_STRIP: "true"
+
+    steps:
+      - name: Verify Linux x86_64 runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Linux runner architecture: $ARCH"
+          if [ "$ARCH" != "x86_64" ]; then
+            echo "Expected x86_64 Linux runner, got: $ARCH" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri and packaging dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            mold \
+            cmake \
+            pkg-config \
+            file \
+            patchelf \
+            squashfs-tools \
+            libfuse2t64 \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-common \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libglib2.0-dev \
+            libdbus-1-dev \
+            libssl-dev \
+            libxdo-dev
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-x86_64-rust-release"
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD"
+          cache-on-failure: true
+          cache-workspace-crates: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.14.1"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build Linux AppImage and deb packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          . ./scripts/initialize_linux_native_build.sh
+          ./ui/node_modules/.bin/tauri build --bundles deb,appimage -- --locked
+
+      - name: Verify, normalize, and checksum Linux packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 - <<'PY'
+          import json
+          import re
+          import sys
+
+          with open("src-tauri/tauri.conf.json", encoding="utf-8") as fh:
+              version = json.load(fh)["version"].strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?", version):
+              sys.exit(f"Invalid tauri.conf.json version: {version!r}")
+          print(version)
+          PY
+          )"
+
+          APPIMAGE_DIR="target/release/bundle/appimage"
+          DEB_DIR="target/release/bundle/deb"
+          if [ ! -d "$APPIMAGE_DIR" ] || [ ! -d "$DEB_DIR" ]; then
+            echo "Expected Linux bundle directories missing: $APPIMAGE_DIR / $DEB_DIR" >&2
+            ls -la target/release/bundle >&2 || true
+            exit 1
+          fi
+
+          mapfile -t APPIMAGES < <(find "$APPIMAGE_DIR" -maxdepth 1 -type f -name '*.AppImage' | sort)
+          mapfile -t DEBS < <(find "$DEB_DIR" -maxdepth 1 -type f -name '*.deb' | sort)
+          if [ "${#APPIMAGES[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .AppImage in $APPIMAGE_DIR, found ${#APPIMAGES[@]}: ${APPIMAGES[*]}" >&2
+            exit 1
+          fi
+          if [ "${#DEBS[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .deb in $DEB_DIR, found ${#DEBS[@]}: ${DEBS[*]}" >&2
+            exit 1
+          fi
+
+          mkdir -p dist-linux
+          APPIMAGE_NAME="EOStage_${VERSION}_amd64.AppImage"
+          DEB_NAME="EOStage_${VERSION}_amd64.deb"
+          APPIMAGE_PATH="dist-linux/${APPIMAGE_NAME}"
+          DEB_PATH="dist-linux/${DEB_NAME}"
+
+          cp -f "${APPIMAGES[0]}" "$APPIMAGE_PATH"
+          chmod +x "$APPIMAGE_PATH"
+          cp -f "${DEBS[0]}" "$DEB_PATH"
+
+          file "$APPIMAGE_PATH"
+          if ! file "$APPIMAGE_PATH" | grep -q "x86-64"; then
+            echo "Expected x86-64 ELF AppImage at $APPIMAGE_PATH" >&2
+            exit 1
+          fi
+          dpkg-deb --info "$DEB_PATH"
+          DEB_ARCH="$(dpkg-deb -f "$DEB_PATH" Architecture)"
+          if [ "$DEB_ARCH" != "amd64" ]; then
+            echo "Expected amd64 .deb Architecture, got: $DEB_ARCH" >&2
+            exit 1
+          fi
+
+          (
+            cd dist-linux
+            sha256sum "$APPIMAGE_NAME" "$DEB_NAME" > SHA256SUMS-linux.txt
+            sha256sum -c --strict SHA256SUMS-linux.txt
+          )
+
+          {
+            echo "EOSTAGE_LINUX_APPIMAGE=${APPIMAGE_PATH}"
+            echo "EOSTAGE_LINUX_DEB=${DEB_PATH}"
+            echo "EOSTAGE_LINUX_SHA256=dist-linux/SHA256SUMS-linux.txt"
+          } >> "$GITHUB_ENV"
+
+          echo "AppImage: $APPIMAGE_PATH"
+          echo "Debian package: $DEB_PATH"
+          cat dist-linux/SHA256SUMS-linux.txt
+
+      - name: Upload Linux installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-linux-installer
+          path: |
+            ${{ env.EOSTAGE_LINUX_APPIMAGE }}
+            ${{ env.EOSTAGE_LINUX_DEB }}
+            ${{ env.EOSTAGE_LINUX_SHA256 }}
+          if-no-files-found: error
+          retention-days: 7
+
   assemble-and-draft-release:
     runs-on: ubuntu-latest
-    needs: [verify-release-readiness, build-windows-installer, build-macos-installer]
+    needs: [verify-release-readiness, build-windows-installer, build-macos-installer, build-linux-installer]
     permissions:
       contents: write
 
@@ -402,6 +564,12 @@ jobs:
         with:
           name: eostage-macos-installer
           path: raw-artifacts/macos
+
+      - name: Download Linux installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: eostage-linux-installer
+          path: raw-artifacts/linux
 
       - name: Flatten, verify, and combine checksums
         env:
@@ -452,21 +620,30 @@ jobs:
           win_name = f"EOStage_{version}_x64-setup.exe"
           mac_name = f"EOStage_{version}_aarch64.dmg"
           mac_tar_name = f"EOStage_{version}_aarch64.app.tar.gz"
+          linux_appimage_name = f"EOStage_{version}_amd64.AppImage"
+          linux_deb_name = f"EOStage_{version}_amd64.deb"
 
           win_src = find_single(Path("raw-artifacts/windows"), win_name)
           win_sum_src = find_single(Path("raw-artifacts/windows"), "SHA256SUMS.txt")
           mac_src = find_single(Path("raw-artifacts/macos"), mac_name)
           mac_tar_src = find_single(Path("raw-artifacts/macos"), mac_tar_name)
           mac_sum_src = find_single(Path("raw-artifacts/macos"), "SHA256SUMS-macos.txt")
+          linux_appimage_src = find_single(Path("raw-artifacts/linux"), linux_appimage_name)
+          linux_deb_src = find_single(Path("raw-artifacts/linux"), linux_deb_name)
+          linux_sum_src = find_single(Path("raw-artifacts/linux"), "SHA256SUMS-linux.txt")
 
           bundle_dir = Path("release-bundle")
           bundle_dir.mkdir(parents=True, exist_ok=True)
           win_dst = bundle_dir / win_name
           mac_dst = bundle_dir / mac_name
           mac_tar_dst = bundle_dir / mac_tar_name
+          linux_appimage_dst = bundle_dir / linux_appimage_name
+          linux_deb_dst = bundle_dir / linux_deb_name
           shutil.copy2(win_src, win_dst)
           shutil.copy2(mac_src, mac_dst)
           shutil.copy2(mac_tar_src, mac_tar_dst)
+          shutil.copy2(linux_appimage_src, linux_appimage_dst)
+          shutil.copy2(linux_deb_src, linux_deb_dst)
 
           def verify_checksum_file(src_path: Path, expected_files: list[str], tmp_name: str) -> None:
               raw = src_path.read_bytes()
@@ -498,9 +675,17 @@ jobs:
 
           verify_checksum_file(win_sum_src, [win_name], "SHA256SUMS-windows.txt")
           verify_checksum_file(mac_sum_src, [mac_tar_name, mac_name], "SHA256SUMS-macos.txt")
+          verify_checksum_file(linux_sum_src, [linux_appimage_name, linux_deb_name], "SHA256SUMS-linux.txt")
 
+          all_artifact_names = [
+              mac_tar_name,
+              mac_name,
+              linux_appimage_name,
+              linux_deb_name,
+              win_name,
+          ]
           proc = subprocess.run(
-              ["sha256sum", mac_tar_name, mac_name, win_name],
+              ["sha256sum", *all_artifact_names],
               cwd=bundle_dir,
               check=True,
               capture_output=True,
@@ -508,13 +693,13 @@ jobs:
               encoding="utf-8",
           )
           raw_lines = [line for line in proc.stdout.splitlines() if line.strip()]
-          if len(raw_lines) != 3:
-              sys.exit(f"Expected 3 combined checksum lines, got {len(raw_lines)}")
+          if len(raw_lines) != len(all_artifact_names):
+              sys.exit(f"Expected {len(all_artifact_names)} combined checksum lines, got {len(raw_lines)}")
           for line in raw_lines:
               if not re.fullmatch(r"[0-9a-f]{64}  [^\r\n]+", line):
                   sys.exit(f"Unexpected sha256sum output line: {line!r}")
           lines = sorted(raw_lines, key=lambda line: line.split("  ", 1)[1])
-          expected_names = sorted([mac_tar_name, mac_name, win_name])
+          expected_names = sorted(all_artifact_names)
           for line, expected_name in zip(lines, expected_names):
               if not re.fullmatch(rf"[0-9a-f]{{64}}  {re.escape(expected_name)}", line):
                   sys.exit(f"Unexpected combined checksum line {line!r} for {expected_name!r}")
@@ -533,8 +718,13 @@ jobs:
               digest, fname = line.split("  ", 1)
               sha_by_name[fname] = digest
 
-          if sha_by_name.get(win_name) is None or sha_by_name.get(mac_name) is None:
-              sys.exit("Combined SHA256SUMS.txt is missing expected Windows or macOS entry")
+          if (
+              sha_by_name.get(win_name) is None
+              or sha_by_name.get(mac_name) is None
+              or sha_by_name.get(linux_appimage_name) is None
+              or sha_by_name.get(linux_deb_name) is None
+          ):
+              sys.exit("Combined SHA256SUMS.txt is missing expected platform entry")
 
           # Derive a deterministic UTC timestamp from the checked-out commit.
           commit_ts = subprocess.run(
@@ -567,6 +757,16 @@ jobs:
                       "size": mac_dst.stat().st_size,
                       "sha256": sha_by_name[mac_name],
                   },
+                  "linux_x86_64_appimage": {
+                      "name": linux_appimage_name,
+                      "size": linux_appimage_dst.stat().st_size,
+                      "sha256": sha_by_name[linux_appimage_name],
+                  },
+                  "linux_x86_64_deb": {
+                      "name": linux_deb_name,
+                      "size": linux_deb_dst.stat().st_size,
+                      "sha256": sha_by_name[linux_deb_name],
+                  },
               },
           }
           manifest_bytes = (
@@ -579,6 +779,8 @@ jobs:
           if (
               parsed_manifest["assets"]["windows_x64"]["sha256"] != sha_by_name[win_name]
               or parsed_manifest["assets"]["macos_aarch64"]["sha256"] != sha_by_name[mac_name]
+              or parsed_manifest["assets"]["linux_x86_64_appimage"]["sha256"] != sha_by_name[linux_appimage_name]
+              or parsed_manifest["assets"]["linux_x86_64_deb"]["sha256"] != sha_by_name[linux_deb_name]
           ):
               sys.exit("latest-release.json SHA-256 verification failed against SHA256SUMS.txt")
 
@@ -589,6 +791,8 @@ jobs:
               env_fh.write(f"EOSTAGE_WIN_EXE={win_dst.as_posix()}\n")
               env_fh.write(f"EOSTAGE_MAC_DMG={mac_dst.as_posix()}\n")
               env_fh.write(f"EOSTAGE_MAC_APP_TAR_GZ={mac_tar_dst.as_posix()}\n")
+              env_fh.write(f"EOSTAGE_LINUX_APPIMAGE={linux_appimage_dst.as_posix()}\n")
+              env_fh.write(f"EOSTAGE_LINUX_DEB={linux_deb_dst.as_posix()}\n")
               env_fh.write(f"EOSTAGE_COMBINED_SHA256={combined_path.as_posix()}\n")
               env_fh.write(f"EOSTAGE_LATEST_MANIFEST={manifest_path.as_posix()}\n")
 
@@ -630,6 +834,8 @@ jobs:
             --win-exe "$EOSTAGE_WIN_EXE" \
             --macos-app-tar-gz "$EOSTAGE_MAC_APP_TAR_GZ" \
             --macos-dmg "$EOSTAGE_MAC_DMG" \
+            --linux-appimage "$EOSTAGE_LINUX_APPIMAGE" \
+            --linux-deb "$EOSTAGE_LINUX_DEB" \
             --output "$V1_MANIFEST"
 
           python3 scripts/sign_release_manifest.py sign \
@@ -703,6 +909,8 @@ jobs:
             ${{ env.EOSTAGE_WIN_EXE }}
             ${{ env.EOSTAGE_MAC_DMG }}
             ${{ env.EOSTAGE_MAC_APP_TAR_GZ }}
+            ${{ env.EOSTAGE_LINUX_APPIMAGE }}
+            ${{ env.EOSTAGE_LINUX_DEB }}
             ${{ env.EOSTAGE_COMBINED_SHA256 }}
             ${{ env.EOSTAGE_LATEST_MANIFEST }}
           if-no-files-found: error
@@ -729,6 +937,8 @@ jobs:
           EXPECTED_VERSION: ${{ env.EOSTAGE_VERSION }}
           WIN_EXE: ${{ env.EOSTAGE_WIN_EXE }}
           MAC_DMG: ${{ env.EOSTAGE_MAC_DMG }}
+          LINUX_APPIMAGE: ${{ env.EOSTAGE_LINUX_APPIMAGE }}
+          LINUX_DEB: ${{ env.EOSTAGE_LINUX_DEB }}
           COMBINED_SHA256: ${{ env.EOSTAGE_COMBINED_SHA256 }}
           LATEST_MANIFEST: ${{ env.EOSTAGE_LATEST_MANIFEST }}
         run: |
@@ -842,6 +1052,8 @@ jobs:
             "$WIN_EXE"
             "$MAC_DMG"
             "$EOSTAGE_MAC_APP_TAR_GZ"
+            "$LINUX_APPIMAGE"
+            "$LINUX_DEB"
             "$COMBINED_SHA256"
             "$LATEST_MANIFEST"
             "$EOSTAGE_RELEASE_MANIFEST_V1"

@@ -15,6 +15,15 @@ import {
   resetMapLayerStoreForTest,
   setGroupVisibility,
 } from "../src/lib/mapLayerStore";
+import {
+  ANCHOR_AOI_TOP,
+  ANCHOR_RASTER_TOP,
+  ANCHOR_VECTOR_TOP,
+} from "../src/lib/spatial/mapLayerAnchors";
+import {
+  makeReconcilerBaseLayerId,
+  makeReconcilerSourceId,
+} from "../src/lib/spatial/mapLayerReconciler";
 
 import { transformSync } from "esbuild";
 
@@ -250,8 +259,11 @@ test("external overlays mount in the live 2D MapLibre renderer honoring store or
   assert.equal(globe.sources.get(raster).type, "image");
   assert.equal(globe.sources.get(vector).type, "geojson");
   const order = globe.state.layerOrder;
+  assert.ok(order.indexOf(raster) < order.indexOf(ANCHOR_RASTER_TOP));
+  assert.ok(order.indexOf(raster) < order.indexOf("globe-aoi-fill"));
   assert.ok(order.indexOf(raster) < order.indexOf(vector));
-  assert.ok(order.indexOf(vector) < order.indexOf("globe-aoi-fill"));
+  assert.ok(order.indexOf(vector) < order.indexOf(ANCHOR_VECTOR_TOP));
+  assert.ok(order.indexOf(vector) < order.indexOf(ANCHOR_AOI_TOP));
   cleanup();
 });
 
@@ -303,10 +315,16 @@ test("hiding the GEE overlay group removes GEE layers from the live MapLibre ren
       />
     </div>,
   );
-  const id = "globe-image-gee-preview-manual-gee-ndvi-data:image/png;base64,AA==";
-  await waitFor(() => assert.ok(globe.layers.has(id) && globe.sources.has(id)));
+  const layerId = makeReconcilerBaseLayerId("manual-gee-ndvi");
+  const sourceId = makeReconcilerSourceId("manual-gee-ndvi");
+  await waitFor(() => assert.ok(globe.layers.has(layerId) && globe.sources.has(sourceId)));
+  assert.equal(
+    globe.layers.has("globe-image-gee-preview-manual-gee-ndvi-data:image/png;base64,AA=="),
+    false,
+    "registry-owned GEE raster must not double-mount on the legacy image path",
+  );
   await act(async () => setGroupVisibility("manual", "overlay", false));
-  await waitFor(() => assert.ok(!globe.layers.has(id) && !globe.sources.has(id)));
+  await waitFor(() => assert.ok(!globe.layers.has(layerId) && !globe.sources.has(sourceId)));
   cleanup();
 });
 

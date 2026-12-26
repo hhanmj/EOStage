@@ -1,4 +1,16 @@
 import type { SkySpecification, StyleSpecification } from "maplibre-gl";
+import {
+  ANCHOR_AOI_TOP,
+  ANCHOR_BASEMAP,
+  ANCHOR_CATALOG_FOOTPRINTS,
+  ANCHOR_DECK_TOP,
+  ANCHOR_PLACE_LABELS,
+  ANCHOR_RASTER_BOTTOM,
+  ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
+  ANCHOR_VECTOR_TOP,
+  createAnchorLayerSpec,
+} from "./mapLayerAnchors.ts";
 import { mapProvider, mapTileLayer, type MapProviderKey } from "../mapProviders.ts";
 import {
   placeNameLabelProvider,
@@ -161,6 +173,10 @@ export function buildGlobeMapStyle(opts: {
           "hillshade-highlight-color": "#ffffff",
         },
       },
+      createAnchorLayerSpec(ANCHOR_BASEMAP),
+      createAnchorLayerSpec(ANCHOR_RASTER_BOTTOM),
+      createAnchorLayerSpec(ANCHOR_RASTER_TOP),
+      createAnchorLayerSpec(ANCHOR_SWIPE_CLIP),
       {
         id: GLOBE_PLACE_LABEL_LAYER_IDS.image,
         type: "raster",
@@ -182,6 +198,11 @@ export function buildGlobeMapStyle(opts: {
         layout: { visibility: labelsAllowed && activeLabelMode === "terrain" ? "visible" : "none" },
         paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
       },
+      createAnchorLayerSpec(ANCHOR_PLACE_LABELS),
+      createAnchorLayerSpec(ANCHOR_CATALOG_FOOTPRINTS),
+      createAnchorLayerSpec(ANCHOR_VECTOR_TOP),
+      createAnchorLayerSpec(ANCHOR_DECK_TOP),
+      createAnchorLayerSpec(ANCHOR_AOI_TOP),
     ],
     sky: GLOBE_SKY,
   };

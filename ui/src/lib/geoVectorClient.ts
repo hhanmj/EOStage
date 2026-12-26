@@ -303,6 +303,7 @@ export function pushGeoVectorLayerToMap(
       title: title || `Geo-Vector · ${artifact.job_id}`,
       datasetId: artifact.target_profile || "geo_vector",
       operation: "geo_vector",
+      sourceKind: "geo_compute",
       bbox: [Number(bbox[0]), Number(bbox[1]), Number(bbox[2]), Number(bbox[3])],
       tileUrlTemplate: null,
       previewDataUrl: null,

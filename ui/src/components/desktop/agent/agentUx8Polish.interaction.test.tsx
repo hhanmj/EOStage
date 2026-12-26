@@ -947,10 +947,11 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
           runningToolHint="启动数据检索"
         />
       );
+      const secElapsed = secHeader.getByTestId("agent-turn-elapsed-header");
       const secBtn = secHeader.getByTestId("agent-turn-process-toggle");
-      assert.ok((secBtn.textContent || "").includes("秒"));
-      assert.ok((secBtn.textContent || "").includes("正在执行：启动数据检索"));
-      const digitBoxes = secBtn.querySelectorAll<HTMLElement>("[data-timer-digits]");
+      assert.ok((secElapsed.textContent || "").includes("秒"));
+      assert.ok((secBtn.textContent || "").includes("启动数据检索"));
+      const digitBoxes = secElapsed.querySelectorAll<HTMLElement>("[data-timer-digits]");
       assert.ok(digitBoxes.length >= 1, "计时数字必须包裹在定宽等宽盒中防止秒数跳字抖动");
       assert.ok(digitBoxes[0].className.includes("font-mono"));
       assert.ok(digitBoxes[0].style.width.includes("ch"));
@@ -967,9 +968,10 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
         />
       );
       assert.strictEqual(
-        minHeader.getByTestId("agent-turn-process-toggle").textContent,
-        "已工作 32 分 47 秒 · 4 个步骤"
+        minHeader.getByTestId("agent-turn-elapsed-header").textContent,
+        "已工作 32 分 47 秒"
       );
+      assert.ok(!(minHeader.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
       cleanup();
 
       const hourHeader = render(
@@ -983,9 +985,10 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
         />
       );
       assert.strictEqual(
-        hourHeader.getByTestId("agent-turn-process-toggle").textContent,
-        "已工作 1 小时 02 分 05 秒 · 6 个步骤"
+        hourHeader.getByTestId("agent-turn-elapsed-header").textContent,
+        "已工作 1 小时 02 分 05 秒"
       );
+      assert.ok(!(hourHeader.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
       cleanup();
 
       const inlineHourCard = render(
@@ -996,10 +999,9 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
           embeddedInTurn={true}
         />
       );
-      assert.ok(
-        (inlineHourCard.getByTestId("agent-thinking-card").textContent || "").includes(
-          "思考 · 持续了 1 小时 02 分 05 秒"
-        )
+      assert.strictEqual(
+        inlineHourCard.getByTestId("agent-thinking-toggle").textContent,
+        "思考"
       );
       cleanup();
 
@@ -1084,7 +1086,7 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       assert.strictEqual(durations.length, 2);
       assert.strictEqual(durations[0].textContent, "12 毫秒");
       assert.strictEqual(durations[1].textContent, "2.2 秒");
-      assert.ok(durations[0].className.includes("w-[58px]"));
+      assert.ok(durations[0].className.includes("tabular-nums"));
 
       const targets = toolView.getAllByTestId("agent-tool-target-label");
       assert.strictEqual(targets.length, 2);
@@ -1218,7 +1220,7 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
         composerShell.remove();
       }
 
-      // 2. Solid Glass Status Glyph：按工作类型区分单色几何运行态点阵 (wave / circuit / orbit)
+      // 2. 极简工作详情顶栏与单色几何运行态点阵 (circuit / orbit)
       const thinkView = render(
         <UnifiedTurnProcessHeader
           turnKey="t-glyph"
@@ -1230,9 +1232,10 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
         />
       );
       assert.strictEqual(
-        thinkView.getByTestId("turn-process-quiet-dots").getAttribute("data-glyph-mode"),
-        "wave"
+        thinkView.getByTestId("agent-turn-process-toggle").getAttribute("data-turn-active"),
+        "true"
       );
+      assert.ok((thinkView.getByTestId("agent-turn-elapsed-header").textContent || "").includes("已工作"));
       cleanup();
 
       const toolView = render(
@@ -1509,9 +1512,10 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
           toolStepCount={1}
         />
       );
-      assert.match(timerView.container.textContent || "", /2\.\d 秒/);
+      assert.match(timerView.getByTestId("agent-turn-elapsed-header").textContent || "", /已工作 2 秒/);
       timerView.rerender(
         <UnifiedTurnProcessHeader
+          turnKey="t-monotone"
           isExpanded={false}
           onToggle={() => {}}
           isActive={false}
@@ -1520,9 +1524,9 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
           toolStepCount={1}
         />
       );
-      const settledText = timerView.container.textContent || "";
-      assert.doesNotMatch(settledText, /1\.2 秒/);
-      assert.match(settledText, /2\.\d 秒/);
+      const settledText = timerView.getByTestId("agent-turn-elapsed-header").textContent || "";
+      assert.doesNotMatch(settledText, /已工作 1 秒/);
+      assert.match(settledText, /已工作 [23] 秒/);
       cleanup();
     }
   );

@@ -122,7 +122,7 @@ const PROVIDER_CHANNEL_COVERAGE: Record<string, { count: number; summary: string
   },
   bhoonidhi: {
     count: 5,
-    summary: "NISAR S-Band（8 级）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学",
+    summary: "NISAR S-Band（8 级产品）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学",
   },
   usgs_m2m: {
     count: 1,
@@ -1519,7 +1519,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       case "login_required":
         return <span className={`${className} bg-sp-success-bg text-sp-success-text`}><CheckCircle2 className="h-3 w-3" />{label}</span>;
       case "credentials_missing":
-        return <span className={`${className} bg-sp-warning-bg text-sp-warning-text`}><KeyRound className="h-3 w-3" />{label}</span>;
+        return <span className="inline-flex items-center text-xs font-normal text-sp-text-muted">{label}</span>;
       case "service_unavailable":
         return <span className={`${className} bg-sp-danger-bg text-sp-danger-text`}><AlertCircle className="h-3 w-3" />{label}</span>;
       case "not_required":
@@ -2503,7 +2503,6 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
             <h3 className="text-[13px] font-semibold text-sp-text-secondary">
               {t("accounts.catalog.openSectionTitle")}
             </h3>
-            {renderStateBadge("not_required")}
           </div>
           <div className="eo-settings-card">
             <div className="eo-settings-card-content">

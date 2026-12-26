@@ -717,8 +717,15 @@ test("Round-1 Finding 1: Companion GACOS & DEM inputs stay frozen across mid-fli
   // Reopen download drawer if closed by Escape
   let retryBtn = view.queryByTestId("prep-retry-btn");
   if (!retryBtn) {
-    const downloadsToggle = view.queryAllByRole("button", { name: /下载中心|任务中心|下载队列/ })[0];
-    if (downloadsToggle) fireEvent.click(downloadsToggle);
+    const titlebarTrigger = view.queryByTestId("titlebar-download-trigger");
+    if (titlebarTrigger) {
+      fireEvent.click(titlebarTrigger);
+      const drawerBtn = view.queryByTestId("titlebar-open-download-drawer-btn");
+      if (drawerBtn) fireEvent.click(drawerBtn);
+    } else {
+      const downloadsToggle = view.queryAllByRole("button", { name: /下载中心|任务中心|下载队列/ })[0];
+      if (downloadsToggle) fireEvent.click(downloadsToggle);
+    }
     retryBtn = await view.findByTestId("prep-retry-btn");
   }
   fireEvent.click(retryBtn);

@@ -108,8 +108,8 @@
           "ws://127.0.0.1:5173"
         ],
         "object-src": ["'none'"],
-        "frame-src": ["'none'"],
-        "child-src": ["'none'"],
+        "frame-src": ["'self'", "http://127.0.0.1:*"],
+        "child-src": ["'self'", "http://127.0.0.1:*"],
         "form-action": ["'none'"],
         "base-uri": ["'self'"],
         "frame-ancestors": ["'none'"]

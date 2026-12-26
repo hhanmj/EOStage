@@ -2773,6 +2773,29 @@ fn export_card_payload(summary: Option<&Value>) -> Option<Value> {
     }))
 }
 
+/// MCP Apps (`ui://`) card metadata emitted by `mcp__*` tool calls so the UI
+/// can mount the sandboxed card inline or in the `aux_pane`.
+fn ui_card_payload(summary: Option<&Value>) -> Option<Value> {
+    let summary = summary?;
+    let card = summary.get("ui_card")?.as_object()?;
+    let connector_id = card.get("connector_id").and_then(Value::as_str)?.trim();
+    let resource_uri = card.get("resource_uri").and_then(Value::as_str)?.trim();
+    let tool_name = card.get("tool_name").and_then(Value::as_str)?.trim();
+    if connector_id.is_empty() || !resource_uri.starts_with("ui://") || tool_name.is_empty() {
+        return None;
+    }
+    let display_mode = match card.get("display_mode").and_then(Value::as_str) {
+        Some("aux_pane") => "aux_pane",
+        _ => "inline",
+    };
+    Some(json!({
+        "connector_id": connector_id,
+        "resource_uri": resource_uri,
+        "tool_name": tool_name,
+        "display_mode": display_mode,
+    }))
+}
+
 /// Why a tool call the model made was not carried out (L4 r7 P1-2): a read
 /// tool called directly, or an approved plan step. Like `PlanRefusal`, the
 /// model gets the reason and what to fix, and the run record a `tool_denied`
@@ -8562,6 +8585,7 @@ where
                 "input_summary": input_summary,
                 "output_summary": output_summary,
                 "export_card": export_card_payload(summary),
+                "ui_card": ui_card_payload(summary),
             });
             if ended {
                 if let Some(preview) = summary.and_then(|s| extract_boundary_preview(&call.name, s))
@@ -18004,13 +18028,20 @@ where
                         vec![]
                     };
                     progress(index, tool_id, "done", created);
-                    if is_local_file_tool(tool_id) {
-                        if let Some(path) =
-                            export_card_payload(Some(progress_summary)).and_then(|card| {
-                                card.get("path").and_then(Value::as_str).map(str::to_owned)
-                            })
-                        {
-                            self.note_exported_file(&path);
+                    let step_ui_card = if tool_id.starts_with("mcp__") {
+                        ui_card_payload(Some(progress_summary))
+                    } else {
+                        None
+                    };
+                    if is_local_file_tool(tool_id) || step_ui_card.is_some() {
+                        if is_local_file_tool(tool_id) {
+                            if let Some(path) = export_card_payload(Some(progress_summary))
+                                .and_then(|card| {
+                                    card.get("path").and_then(Value::as_str).map(str::to_owned)
+                                })
+                            {
+                                self.note_exported_file(&path);
+                            }
                         }
                         let _ = self.append_event_for_run(
                             &session_id,
@@ -18024,6 +18055,7 @@ where
                                 "status": "done",
                                 "summary_zh": summary_zh(tool_id, &summary),
                                 "export_card": export_card_payload(Some(progress_summary)),
+                                "ui_card": step_ui_card,
                             }),
                         );
                     }

@@ -295,6 +295,10 @@ export const errors = {
     SCENE_IMPORT_INVALID: "本地场景导入结果无效，请检查文件内容后重试。",
     ORBIT_MATCH_INVALID: "轨道目录匹配结果无效，请检查目录内容后重试。",
     ASF_QUERY_INVALID: "当前 SAR 检索条件无效，请检查当前数据集的筛选条件。",
+    OPEN_SCIENCE_INVALID_REQUEST: "开放科学检索条件或参数无效，请检查关键词、时间范围、空间范围或标识符后重试。",
+    OPEN_SCIENCE_UNSUPPORTED_REPO: "当前 DOI 或数据集链接暂不支持自动解析文件清单（目前支持 Zenodo 与 Figshare）。",
+    OPEN_SCIENCE_BLOCKED_URL: "开放科学数据源或文件链接未通过安全校验，请求已安全停止。",
+    OPEN_SCIENCE_UPSTREAM_ERROR: "开放科学数据源服务暂时不可用或返回了异常响应，请检查网络与代理设置后稍后重试。",
   },
   bridgeText: {
     asfQueryInvalidBurst: "当前 Burst 检索条件无效，请检查时间、AOI 和筛选参数后重试。",
@@ -356,6 +360,12 @@ export const errors = {
     },
     compat_worker: {
       operation_failed: "兼容组件操作失败，请重试；若持续出现，请修复或重新安装 EOStage 组件。",
+    },
+    open_science: {
+      invalid_request: "开放科学检索条件或参数无效，请检查关键词、时间范围、空间范围或标识符后重试。",
+      unsupported_repository: "当前 DOI 或数据集链接暂不支持自动解析文件清单（目前支持 Zenodo 与 Figshare）。",
+      blocked_url: "开放科学数据源或文件链接未通过安全校验，请求已安全停止。",
+      upstream_error: "开放科学数据源服务暂时不可用或返回了异常响应，请检查网络与代理设置后稍后重试。",
     },
   },
 } as const;

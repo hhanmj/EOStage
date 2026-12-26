@@ -33,8 +33,10 @@ pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
 pub mod macos_self_update;
+pub mod mcp_apps;
 pub mod mcp_client;
 mod oauth_login;
+pub mod open_science_commands;
 pub mod pmtiles_writer;
 mod transfer_engine_commands;
 pub mod ui_smoke;
@@ -2168,7 +2170,8 @@ fn run_desktop_with_application_service(
         .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
-        .manage(file_actions::FileThumbnailCache::default());
+        .manage(file_actions::FileThumbnailCache::default())
+        .manage(mcp_apps::McpAppHostState::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
@@ -2534,6 +2537,11 @@ fn run_desktop_with_application_service(
             commands::application_custom_connector_save,
             commands::application_custom_connector_delete,
             commands::application_custom_connector_probe_tools,
+            commands::application_mcp_list_resources,
+            commands::application_mcp_read_ui_resource,
+            commands::application_mcp_app_call_tool,
+            commands::application_mcp_app_approve_tool,
+            commands::application_mcp_app_unmount,
             commands::application_custom_skill_save,
             commands::application_custom_skill_delete,
             commands::application_install_custom_skill_from_url,
@@ -2889,6 +2897,8 @@ fn run_desktop_with_application_service(
             commands::shell_download_and_apply_app_update,
             transfer_engine_commands::transfer_engine_get_prefs,
             transfer_engine_commands::transfer_engine_save_prefs,
+            open_science_commands::open_science_search,
+            open_science_commands::open_science_resolve_files,
             commands::ui_smoke_status,
             commands::ui_smoke_report,
             commands::ui_smoke_phase,

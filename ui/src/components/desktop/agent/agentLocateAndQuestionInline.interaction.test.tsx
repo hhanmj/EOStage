@@ -497,9 +497,10 @@ test("Agent locate-map & inline ask_user_question UX regressions", async (suite)
         "true",
         "post-question work block must be labeled as a continuation of the same turn"
       );
+      const elapsedHeaders = view.getAllByTestId("agent-turn-elapsed-header");
       assert.ok(
-        turnToggles[1].textContent?.includes("继续工作"),
-        `expected continuation label, got: ${turnToggles[1].textContent}`
+        elapsedHeaders[1]?.textContent?.includes("继续工作"),
+        `expected continuation label, got: ${elapsedHeaders[1]?.textContent}`
       );
 
       // Assert strict chronological DOM order:

@@ -68,6 +68,7 @@ import {
   EyeOff,
   LocateFixed,
   ChevronUp,
+  Blocks,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -215,12 +216,23 @@ import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
 import { AgentExportedFileResults } from "./ExportedFileCard";
 import { ArtifactFilesPanel } from "./artifacts/ArtifactFilesPanel";
+import { McpAppFrame } from "./mcp/McpAppFrame";
+import { McpAuxPaneHost } from "./mcp/McpAuxPaneHost";
+import {
+  MCP_APP_MAX_SEND_MESSAGE_CHARS,
+  extractMcpUiCardsFromToolRounds,
+} from "@/lib/mcpAppBridge";
 import { AgentStatusBadge } from "./agent/agentStatusPresentation";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
   AgentThinkingCard,
+  TurnLiveStatusFooter,
   UnifiedTurnProcessHeader,
 } from "./agent/AgentThinkingCard";
+import {
+  extractConciseFileLabel,
+  isFileReadOrInspectTool,
+} from "./agent/agentToolSemantics";
 import { AgentTaskProgressCard } from "./agent/AgentTaskProgressCard";
 import { AgentMessageActionBar } from "./agent/AgentMessageActionBar";
 import { AgentRevertConfirmDialog } from "./agent/AgentRevertConfirmDialog";
@@ -262,6 +274,11 @@ import {
   resolvePanelOpen,
   resolvePanelMode,
   resolvePanelTab,
+  isAuxPanelTab,
+  makeAuxPanelTabId,
+  openAuxPaneTab,
+  touchAuxPaneTab,
+  closeAuxPaneTab,
   PANEL_BUTTON_TRANSITION_MS,
   PANEL_DRAG_TRANSITION_MS,
   PANEL_MIN_WIDTH,
@@ -270,6 +287,8 @@ import {
   resolvePanelDragGesture,
   type PanelTransitionSource,
   type PanelTab,
+  type AuxPanelTabId,
+  type McpAuxPaneDescriptor,
   type PanelOpenIntent,
 } from "@/shell/api/agentPanelLogic";
 import { prefersReducedMotion } from "@/lib/springDropdownMotion";
@@ -694,8 +713,14 @@ interface TurnWorkProcessTreeProps {
   durationMs: number;
   toolStepCount: number;
   runningToolHint: string | null;
+  latestActionSummary?: string | null;
   liveSummaryPreview?: string | null;
+  liveReasoningText?: string | null;
+  liveThinkingStatus?: "idle" | "thinking" | "done";
   liveDeltaStore?: LiveDeltaStore;
+  hasEmbeddedLiveLeaf?: boolean;
+  hasEmbeddedLiveThinking?: boolean;
+  classifiedItems?: readonly StreamItem[];
   isContinuation?: boolean;
   children: React.ReactNode;
 }
@@ -716,6 +741,7 @@ interface ActiveTurnLiveHeaderProps {
   durationMs: number;
   toolStepCount: number;
   runningToolHint: string | null;
+  latestActionSummary?: string | null;
   liveDeltaStore: LiveDeltaStore;
   isContinuation?: boolean;
 }
@@ -758,6 +784,104 @@ const ActiveTurnLiveHeader = React.memo(function ActiveTurnLiveHeader({
   );
 });
 
+const FALSE_LIVE_DELTA_SNAPSHOT = () => false;
+
+function hasClassifiedThinkingStep(
+  classifiedItems: readonly StreamItem[] | undefined,
+  runId: string,
+  stepIndex: number
+): boolean {
+  if (!classifiedItems || classifiedItems.length === 0) return false;
+  return classifiedItems.some(
+    (it) =>
+      it.kind === "thinking" &&
+      it.run_id === runId &&
+      it.step_index === stepIndex
+  );
+}
+
+const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
+  liveDeltaStore,
+  turnRunId,
+  activeSessionId,
+  isActive,
+  isPaused,
+  isCancelling,
+  isExpanded = false,
+  hasEmbeddedLiveLeaf = false,
+  hasEmbeddedLiveThinking = false,
+  classifiedItems,
+}: {
+  liveDeltaStore: LiveDeltaStore;
+  turnRunId?: string | null;
+  activeSessionId?: string | null;
+  isActive: boolean;
+  isPaused?: boolean;
+  isCancelling?: boolean;
+  isExpanded?: boolean;
+  hasEmbeddedLiveLeaf?: boolean;
+  hasEmbeddedLiveThinking?: boolean;
+  classifiedItems?: readonly StreamItem[];
+}) {
+  const effectiveActive = isActive && !isPaused && !isCancelling;
+  const getLiveThinking = useCallback(() => {
+    if (!effectiveActive) return null;
+    const snap = liveDeltaStore.getSnapshot();
+    if (!snap) return null;
+    if (turnRunId && snap.runId !== turnRunId) return null;
+    if (activeSessionId && snap.sessionId && snap.sessionId !== activeSessionId) return null;
+    return snap.thinkingText.trim().length > 0 ? snap.thinkingText : null;
+  }, [effectiveActive, liveDeltaStore, turnRunId, activeSessionId]);
+  const getEmbeddedLiveThinkingVisible = useCallback(() => {
+    if (!effectiveActive || !isExpanded || !hasEmbeddedLiveLeaf) return false;
+    const snap = liveDeltaStore.getSnapshot();
+    if (!snap) return false;
+    if (turnRunId && snap.runId !== turnRunId) return false;
+    if (activeSessionId && snap.sessionId && snap.sessionId !== activeSessionId) return false;
+    if (snap.thinkingStatus !== "thinking") return false;
+    if (hasClassifiedThinkingStep(classifiedItems, snap.runId, snap.stepIndex)) return false;
+    return true;
+  }, [
+    effectiveActive,
+    isExpanded,
+    hasEmbeddedLiveLeaf,
+    liveDeltaStore,
+    turnRunId,
+    activeSessionId,
+    classifiedItems,
+  ]);
+  const liveReasoningText = React.useSyncExternalStore(
+    effectiveActive ? liveDeltaStore.subscribe : NOOP_LIVE_DELTA_SUBSCRIBE,
+    effectiveActive ? getLiveThinking : NULL_LIVE_DELTA_SNAPSHOT,
+    NULL_LIVE_DELTA_SNAPSHOT
+  );
+  const shouldSubscribeEmbeddedLive =
+    effectiveActive && isExpanded && hasEmbeddedLiveLeaf && !hasEmbeddedLiveThinking;
+  const isEmbeddedLiveThinkingVisible = React.useSyncExternalStore(
+    shouldSubscribeEmbeddedLive
+      ? liveDeltaStore.subscribe
+      : NOOP_LIVE_DELTA_SUBSCRIBE,
+    shouldSubscribeEmbeddedLive
+      ? getEmbeddedLiveThinkingVisible
+      : FALSE_LIVE_DELTA_SNAPSHOT,
+    FALSE_LIVE_DELTA_SNAPSHOT
+  );
+  if (
+    (effectiveActive && isExpanded && hasEmbeddedLiveThinking) ||
+    isEmbeddedLiveThinkingVisible
+  ) {
+    return null;
+  }
+  return (
+    <TurnLiveStatusFooter
+      isActive={isActive}
+      isPaused={isPaused}
+      isCancelling={isCancelling}
+      liveReasoningText={liveReasoningText}
+    />
+  );
+});
+
 export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   turnKey,
   turnRunId,
@@ -775,8 +899,14 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   durationMs,
   toolStepCount,
   runningToolHint,
+  latestActionSummary = null,
   liveSummaryPreview = null,
+  liveReasoningText = null,
+  liveThinkingStatus,
   liveDeltaStore,
+  hasEmbeddedLiveLeaf = false,
+  hasEmbeddedLiveThinking = false,
+  classifiedItems,
   isContinuation = false,
   children,
 }: TurnWorkProcessTreeProps) {
@@ -792,7 +922,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
     <div
       data-testid="agent-turn-process-block"
       data-turn-continuation={isContinuation ? "true" : "false"}
-      className="flex flex-col gap-1 w-full"
+      className="flex flex-col gap-0.5 w-full"
     >
       {/* liveDeltaStore 存在时统一使用 ActiveTurnLiveHeader（叶子订阅 liveDeltaStore）；
           不能在 isActive 变化时切换组件类型，否则头部会被卸载重挂载（丢失焦点/状态、测试引用失效） */}
@@ -814,6 +944,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           durationMs={durationMs}
           toolStepCount={toolStepCount}
           runningToolHint={runningToolHint}
+          latestActionSummary={latestActionSummary}
           liveDeltaStore={liveDeltaStore}
           isContinuation={isContinuation}
         />
@@ -833,6 +964,7 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           durationMs={durationMs}
           toolStepCount={toolStepCount}
           runningToolHint={runningToolHint}
+          latestActionSummary={latestActionSummary}
           liveSummaryPreview={liveSummaryPreview}
           isContinuation={isContinuation}
         />
@@ -840,11 +972,36 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
       {isExpanded && (
         <div
           data-testid="agent-turn-process-tree-body"
-          className="ml-[7px] border-l border-sp-line pl-3 flex flex-col gap-1.5 pt-1 w-full"
+          className="ml-[6px] border-l border-black/10 dark:border-white/10 pl-3.5 flex flex-col gap-0.5 py-1 w-full"
         >
           {children}
         </div>
       )}
+      {liveDeltaStore ? (
+        <ActiveTurnLiveFooter
+          liveDeltaStore={liveDeltaStore}
+          turnRunId={turnRunId}
+          activeSessionId={activeSessionId}
+          isActive={isActive}
+          isPaused={isPaused}
+          isCancelling={isCancelling}
+          isExpanded={isExpanded}
+          hasEmbeddedLiveLeaf={hasEmbeddedLiveLeaf}
+          hasEmbeddedLiveThinking={hasEmbeddedLiveThinking}
+          classifiedItems={classifiedItems}
+        />
+      ) : !(
+          isExpanded &&
+          (hasEmbeddedLiveThinking ||
+            (hasEmbeddedLiveLeaf && liveThinkingStatus === "thinking"))
+        ) ? (
+        <TurnLiveStatusFooter
+          isActive={isActive}
+          isPaused={isPaused}
+          isCancelling={isCancelling}
+          liveReasoningText={liveReasoningText}
+        />
+      ) : null}
     </div>
   );
 });
@@ -866,7 +1023,7 @@ interface ActiveEmbeddedLiveDeltaLeafProps {
   stepDetailMode: "concise" | "detailed";
 }
 
-const ActiveEmbeddedLiveDeltaLeaf = React.memo(function ActiveEmbeddedLiveDeltaLeaf({
+export const ActiveEmbeddedLiveDeltaLeaf = React.memo(function ActiveEmbeddedLiveDeltaLeaf({
   liveDeltaStore,
   activeRunId,
   activeSessionId,
@@ -926,12 +1083,7 @@ const ActiveEmbeddedLiveDeltaLeaf = React.memo(function ActiveEmbeddedLiveDeltaL
         ref={innerRef}
         className="flex-1 min-w-0 flex flex-col gap-1.5 select-text"
       >
-        {!classifiedItems.some(
-          (it) =>
-            it.kind === "thinking" &&
-            it.run_id === liveDelta.runId &&
-            it.step_index === liveDelta.stepIndex
-        ) && (
+        {!hasClassifiedThinkingStep(classifiedItems, liveDelta.runId, liveDelta.stepIndex) && (
           <AgentThinkingCard
             status={liveDelta.thinkingStatus}
             thinkingText={liveDelta.thinkingText}
@@ -1370,7 +1522,7 @@ export function DesktopAgentWorkbench({
   onOpenTileDownloadWorkbench,
   forcedSubscene = null,
 }: DesktopAgentWorkbenchProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   // 1. 响应式布局宽度监听与面板状态
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280
@@ -1710,6 +1862,7 @@ export function DesktopAgentWorkbench({
     return "map";
   });
   const [filesPanelSelectedPath, setFilesPanelSelectedPath] = useState<string | null>(null);
+  const [auxPaneTabs, setAuxPaneTabs] = useState<McpAuxPaneDescriptor[]>([]);
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
   const [hydratedBatchTotalCount, setHydratedBatchTotalCount] = useState<number | null>(null);
@@ -1901,6 +2054,43 @@ export function DesktopAgentWorkbench({
       onPanelOpenChange?.(true);
     },
     [onPanelOpenChange]
+  );
+
+  const handleOpenAuxPane = useCallback(
+    (descriptor: {
+      connectorId: string;
+      resourceUri: string;
+      title: string;
+      toolName?: string;
+    }) => {
+      const tabId = makeAuxPanelTabId(descriptor.connectorId, descriptor.resourceUri);
+      setAuxPaneTabs((prev) =>
+        openAuxPaneTab(prev, {
+          id: tabId,
+          connectorId: descriptor.connectorId,
+          resourceUri: descriptor.resourceUri,
+          title: descriptor.title,
+          toolName: descriptor.toolName,
+        })
+      );
+      setPanelTab(tabId);
+      setDragPanelCollapsed(false);
+      setPanelIntent("aux-pane");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+    },
+    [onPanelOpenChange]
+  );
+
+  const handleCloseAuxPane = useCallback(
+    (tabId: AuxPanelTabId) => {
+      const outcome = closeAuxPaneTab(auxPaneTabs, tabId, panelTab);
+      setAuxPaneTabs(outcome.tabs);
+      if (outcome.nextTab !== panelTab) {
+        setPanelTab(outcome.nextTab);
+      }
+    },
+    [auxPaneTabs, panelTab]
   );
 
   const handleDrawRectAction = useCallback(() => {
@@ -2095,6 +2285,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (prevLiveDeltaSessionIdRef.current !== activeSessionId) {
       prevLiveDeltaSessionIdRef.current = activeSessionId;
       liveDeltaStore.setImmediate(null);
+      setAuxPaneTabs([]);
+      setPanelTab((prev) => (isAuxPanelTab(prev) ? "map" : prev));
     }
   }, [activeSessionId, liveDeltaStore]);
   const [agentResultsSortState, setAgentResultsSortState] = useState<SortState | null>(null);
@@ -4890,10 +5082,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
         durationMs: number;
         toolStepCount: number;
         runningToolHint: string | null;
+        latestActionSummary: string | null;
         itemIndices: number[];
         leadingInlineThinking: { text: string; durationMs: number | null } | null;
         trailingInlineThinking: { text: string; durationMs: number | null } | null;
         ownsActiveLiveDelta: boolean;
+        hasLiveClassifiedThinking: boolean;
         activeTurnRunId: string | null;
         isContinuation: boolean;
       }
@@ -5514,10 +5708,41 @@ function saveStoredSessionDraft(key: string, value: string): void {
           durationMs: segDurationMs,
           toolStepCount: segToolStepCount,
           runningToolHint: segIsActive ? segRunningToolHint : null,
+          latestActionSummary: (() => {
+            let latest: string | null = null;
+            for (const sIdx of segIndices) {
+              const sit = classifiedItems[sIdx];
+              if (sit.kind === "tool_group") {
+                for (const round of sit.rounds) {
+                  const rec = round as unknown as { target_label?: unknown };
+                  const target = typeof rec.target_label === "string" ? rec.target_label.trim() : "";
+                  if (isFileReadOrInspectTool(round.tool_id) && target) {
+                    const shortName = extractConciseFileLabel(target) ?? target;
+                    latest = t("agent.toolSteps.readFileSummary", { name: shortName });
+                  } else {
+                    const display = resolveAgentToolDisplayName(round.tool_id);
+                    latest = target ? `${display} · ${target}` : display;
+                  }
+                }
+              } else if (sit.kind === "plan_card") {
+                const activePlanStep = sit.steps.find((st) => st.status === "running") ?? sit.steps[sit.steps.length - 1];
+                if (activePlanStep) {
+                  latest =
+                    (locale === "zh-CN" ? activePlanStep.label_zh : "") ||
+                    resolveAgentToolDisplayName(activePlanStep.tool_id);
+                }
+              }
+            }
+            return latest;
+          })(),
           itemIndices: [...segIndices],
           leadingInlineThinking: isLastSegment ? effectiveLeadingInlineThinking : null,
           trailingInlineThinking: isLastSegment ? effectiveTrailingInlineThinking : null,
           ownsActiveLiveDelta,
+          hasLiveClassifiedThinking: segIndices.some((sIdx) => {
+            const sit = classifiedItems[sIdx];
+            return sit.kind === "thinking" && sit.status === "thinking";
+          }),
           activeTurnRunId: ownsActiveLiveDelta ? activeRunId : null,
           isContinuation: segIsContinuation,
         });
@@ -5585,10 +5810,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     expandedTurns,
     foldedReplies,
     forcedSubscene,
+    locale,
     parkedClockByRun,
     runs,
     standaloneThinkingTextsByRunId,
     stepDetailMode,
+    t,
     turnDurationMsByRun,
     wallClockTurnMsByRun,
   ]);
@@ -6592,6 +6819,45 @@ function saveStoredSessionDraft(key: string, value: string): void {
   classifiedItemsRef.current = classifiedItems;
   const handleEditResendTurnRef = useRef(handleEditResendTurn);
   handleEditResendTurnRef.current = handleEditResendTurn;
+  const handleMcpAppSendMessage = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const clamped = trimmed.slice(0, MCP_APP_MAX_SEND_MESSAGE_CHARS);
+      setInputText((prev) =>
+        (prev.trim().length > 0 ? `${prev}\n${clamped}` : clamped).slice(
+          0,
+          MCP_APP_MAX_SEND_MESSAGE_CHARS,
+        ),
+      );
+      setComposerFocusNonce((n) => n + 1);
+    },
+    [setInputText],
+  );
+
+  // Auto-route MCP App cards with displayMode === "aux_pane" into the right aux pane once per session.
+  const autoOpenedAuxCardsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    autoOpenedAuxCardsRef.current.clear();
+  }, [activeSessionId]);
+  useEffect(() => {
+    for (const item of classifiedItems) {
+      if (item.kind !== "tool_group") continue;
+      const cards = extractMcpUiCardsFromToolRounds(item.rounds);
+      for (const card of cards) {
+        if (card.displayMode !== "aux_pane") continue;
+        const key = `${activeSessionId ?? ""}::${card.connectorId}::${card.resourceUri}`;
+        if (autoOpenedAuxCardsRef.current.has(key)) continue;
+        autoOpenedAuxCardsRef.current.add(key);
+        handleOpenAuxPane({
+          connectorId: card.connectorId,
+          resourceUri: card.resourceUri,
+          title: card.title || card.toolName,
+          toolName: card.toolName,
+        });
+      }
+    }
+  }, [activeSessionId, classifiedItems, handleOpenAuxPane]);
 
   // 重试指定运行（或最后一轮用户提问）
   const handleRetryTurn = useCallback(async (runId?: string) => {
@@ -6999,6 +7265,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
               } else if (nextTab === "map") {
                 setPanelTab("map");
                 setDockMode((prev) => (prev === "full" ? "split" : prev));
+              } else if (isAuxPanelTab(nextTab)) {
+                setAuxPaneTabs((prev) => touchAuxPaneTab(prev, nextTab));
+                setPanelTab(nextTab);
               } else {
                 setPanelTab(nextTab);
               }
@@ -7013,6 +7282,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
             taskTitle={t("agent.workbench.tasksTitle", { count: agentTasks.length })}
             taskLabel={t("agent.workbench.workAndResults", { count: sessionTaskCount })}
             filesLabel={t("agent.filesPanel.tabLabel")}
+            auxTabs={auxPaneTabs}
+            onCloseAuxTab={handleCloseAuxPane}
+            closeAuxTabLabel={t("agent.mcpApps.closeAuxPane")}
           />
 
           {panelMode === "docked" ? (
@@ -7631,6 +7903,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
               selectedPath={filesPanelSelectedPath}
               onSelectPath={setFilesPanelSelectedPath}
             />
+          )}
+
+          {auxPaneTabs.length > 0 && (
+            <div
+              className={cn(
+                "flex-1 min-h-0 flex-col overflow-hidden pt-14",
+                isAuxPanelTab(panelTab) ? "flex" : "hidden"
+              )}
+            >
+              <McpAuxPaneHost
+                tabs={auxPaneTabs}
+                activeTabId={isAuxPanelTab(panelTab) ? panelTab : null}
+                visible={isAuxPanelTab(panelTab)}
+                sessionId={activeSessionId}
+                onCloseTab={handleCloseAuxPane}
+                onSendMessage={handleMcpAppSendMessage}
+              />
+            </div>
           )}
         </div>
       </aside>
@@ -8350,6 +8640,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               )
                             : null;
                           const focusTarget = extractToolGroupFocusTarget(item, events);
+                          const mcpUiCards = extractMcpUiCardsFromToolRounds(item.rounds);
 
                           return (
                             <div
@@ -8371,6 +8662,48 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 }
                                 onViewOnMap={() => void handleFocusScenesOnMap(focusTarget)}
                               />
+
+                              {mcpUiCards.length > 0 && (
+                                <div className="flex flex-col gap-2 w-full">
+                                  {mcpUiCards.map((card) =>
+                                    card.displayMode === "aux_pane" ? (
+                                      <button
+                                        key={`${card.connectorId}::${card.resourceUri}`}
+                                        type="button"
+                                        data-testid="mcp-app-aux-card-chip"
+                                        onClick={() =>
+                                          handleOpenAuxPane({
+                                            connectorId: card.connectorId,
+                                            resourceUri: card.resourceUri,
+                                            title: card.title || card.toolName,
+                                            toolName: card.toolName,
+                                          })
+                                        }
+                                        className="flex items-center justify-between gap-2 rounded-sp-card border border-sp-line bg-sp-card px-3 py-2 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+                                      >
+                                        <span className="truncate font-semibold">
+                                          {card.title || card.toolName}
+                                        </span>
+                                        <span className="shrink-0 text-sp-accent">
+                                          {t("agent.mcpApps.openInAuxPane")}
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <McpAppFrame
+                                        key={`${card.connectorId}::${card.resourceUri}`}
+                                        connectorId={card.connectorId}
+                                        resourceUri={card.resourceUri}
+                                        title={card.title}
+                                        toolName={card.toolName}
+                                        sessionId={activeSessionId}
+                                        mode="inline"
+                                        onOpenInAuxPane={handleOpenAuxPane}
+                                        onSendMessage={handleMcpAppSendMessage}
+                                      />
+                                    )
+                                  )}
+                                </div>
+                              )}
 
                               {!foldMeta && searchCard && (
                                 <div
@@ -8884,7 +9217,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               durationMs={processGroup.durationMs}
                               toolStepCount={processGroup.toolStepCount}
                               runningToolHint={processGroup.runningToolHint}
+                              latestActionSummary={processGroup.latestActionSummary}
                               liveDeltaStore={liveDeltaStore}
+                              hasEmbeddedLiveLeaf={processGroup.ownsActiveLiveDelta}
+                              hasEmbeddedLiveThinking={processGroup.hasLiveClassifiedThinking}
+                              classifiedItems={classifiedItems}
                               isContinuation={processGroup.isContinuation}
                             >
                               {processGroup.leadingInlineThinking && (
@@ -9322,6 +9659,9 @@ interface AdaptivePanelPillNavbarProps {
   taskTitle: string;
   taskLabel: string;
   filesLabel: string;
+  auxTabs?: readonly McpAuxPaneDescriptor[];
+  onCloseAuxTab?: (tabId: AuxPanelTabId) => void;
+  closeAuxTabLabel?: string;
 }
 
 function AdaptivePanelPillNavbar({
@@ -9332,68 +9672,87 @@ function AdaptivePanelPillNavbar({
   taskTitle,
   taskLabel,
   filesLabel,
+  auxTabs = [],
+  onCloseAuxTab,
+  closeAuxTabLabel = "Close",
 }: AdaptivePanelPillNavbarProps) {
   const [hoveredTab, setHoveredTab] = useState<PanelTab | null>(null);
   const [focusedTab, setFocusedTab] = useState<PanelTab | null>(null);
   const navRef = useRef<HTMLDivElement | null>(null);
-  const tabRefs = useRef<Record<PanelTab, HTMLButtonElement | null>>({
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({
     map: null,
     results: null,
     task: null,
     files: null,
   });
-  const labelRefs = useRef<Record<PanelTab, HTMLSpanElement | null>>({
+  const labelRefs = useRef<Record<string, HTMLSpanElement | null>>({
     map: null,
     results: null,
     task: null,
     files: null,
   });
 
-  const [labelWidths, setLabelWidths] = useState<Record<PanelTab, number>>({
+  const [labelWidths, setLabelWidths] = useState<Record<string, number>>({
     map: 28,
     results: 64,
     task: 76,
     files: 36,
   });
 
-  const items = useMemo(
-    () =>
-      [
-        {
-          key: "map" as const,
-          icon: MapIcon,
-          label: mapLabel,
-          title: mapLabel,
-          ariaLabel: mapLabel,
-        },
-        {
-          key: "results" as const,
-          icon: List,
-          label: resultsLabel,
-          title: resultsLabel,
-          ariaLabel: resultsLabel,
-        },
-        {
-          key: "task" as const,
-          icon: ClipboardList,
-          label: taskLabel,
-          title: taskTitle,
-          ariaLabel: taskLabel,
-        },
-        {
-          key: "files" as const,
-          icon: FolderOpen,
-          label: filesLabel,
-          title: filesLabel,
-          ariaLabel: filesLabel,
-        },
-      ] as const,
-    [mapLabel, resultsLabel, taskTitle, taskLabel, filesLabel]
-  );
+  const items = useMemo(() => {
+    const base: Array<{
+      key: PanelTab;
+      icon: typeof MapIcon;
+      label: string;
+      title: string;
+      ariaLabel: string;
+      auxId?: AuxPanelTabId;
+    }> = [
+      {
+        key: "map",
+        icon: MapIcon,
+        label: mapLabel,
+        title: mapLabel,
+        ariaLabel: mapLabel,
+      },
+      {
+        key: "results",
+        icon: List,
+        label: resultsLabel,
+        title: resultsLabel,
+        ariaLabel: resultsLabel,
+      },
+      {
+        key: "task",
+        icon: ClipboardList,
+        label: taskLabel,
+        title: taskTitle,
+        ariaLabel: taskLabel,
+      },
+      {
+        key: "files",
+        icon: FolderOpen,
+        label: filesLabel,
+        title: filesLabel,
+        ariaLabel: filesLabel,
+      },
+    ];
+    for (const aux of auxTabs) {
+      base.push({
+        key: aux.id,
+        icon: Blocks,
+        label: aux.title,
+        title: `${aux.title} (${aux.connectorId})`,
+        ariaLabel: aux.title,
+        auxId: aux.id,
+      });
+    }
+    return base;
+  }, [mapLabel, resultsLabel, taskTitle, taskLabel, filesLabel, auxTabs]);
 
   useEffect(() => {
     const measureLabels = () => {
-      const next: Record<PanelTab, number> = {
+      const next: Record<string, number> = {
         map: 28,
         results: 64,
         task: 76,
@@ -9404,17 +9763,17 @@ function AdaptivePanelPillNavbar({
         if (el && el.scrollWidth > 0) {
           next[item.key] = Math.ceil(el.scrollWidth) + 2;
         } else {
-          next[item.key] = Math.max(24, item.label.length * 11 + 4);
+          next[item.key] = Math.min(140, Math.max(24, item.label.length * 10 + (item.auxId ? 20 : 4)));
         }
       }
-      setLabelWidths((prev) =>
-        prev.map === next.map &&
-        prev.results === next.results &&
-        prev.task === next.task &&
-        prev.files === next.files
-          ? prev
-          : next
-      );
+      setLabelWidths((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(next);
+        if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+          return prev;
+        }
+        return next;
+      });
     };
     measureLabels();
     let rafId: number | null = null;
@@ -9436,14 +9795,14 @@ function AdaptivePanelPillNavbar({
     const BTN_CLOSED_W = 34; // 左右 padding 10px*2 + 图标 14px
     const LABEL_GAP = 6;
     let left = NAV_PAD;
-    let width = BTN_CLOSED_W + LABEL_GAP + labelWidths[panelTab];
+    let width = BTN_CLOSED_W + LABEL_GAP + (labelWidths[panelTab] ?? 64);
     for (const item of items) {
       const expanded =
         item.key === panelTab ||
         hoveredTab === item.key ||
         focusedTab === item.key;
       const itemW = expanded
-        ? BTN_CLOSED_W + LABEL_GAP + labelWidths[item.key]
+        ? BTN_CLOSED_W + LABEL_GAP + (labelWidths[item.key] ?? 64)
         : BTN_CLOSED_W;
       if (item.key === panelTab) {
         width = itemW;
@@ -9477,6 +9836,7 @@ function AdaptivePanelPillNavbar({
         const Icon = item.icon;
         const isActive = panelTab === item.key;
         const isExpanded = isActive || hoveredTab === item.key || focusedTab === item.key;
+        const measuredW = labelWidths[item.key] ?? 64;
         return (
           <button
             key={item.key}
@@ -9504,7 +9864,7 @@ function AdaptivePanelPillNavbar({
               data-testid={`agent-panel-tab-label-wrap-${item.key}`}
               style={
                 {
-                  "--sp-pill-label-w": `${labelWidths[item.key]}px`,
+                  "--sp-pill-label-w": `${measuredW}px`,
                 } as React.CSSProperties
               }
               className={cn(
@@ -9516,9 +9876,25 @@ function AdaptivePanelPillNavbar({
                 ref={(el) => {
                   labelRefs.current[item.key] = el;
                 }}
-                className="sp-adaptive-pill-label whitespace-nowrap"
+                className="sp-adaptive-pill-label inline-flex items-center gap-1 whitespace-nowrap"
               >
-                {item.label}
+                <span className="max-w-[108px] truncate">{item.label}</span>
+                {item.auxId && onCloseAuxTab && (
+                  <span
+                    role="button"
+                    tabIndex={-1}
+                    data-testid={`agent-panel-tab-close-${item.auxId}`}
+                    aria-label={closeAuxTabLabel}
+                    title={closeAuxTabLabel}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onCloseAuxTab(item.auxId!);
+                    }}
+                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-sp-hover"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </span>
+                )}
               </span>
             </span>
           </button>

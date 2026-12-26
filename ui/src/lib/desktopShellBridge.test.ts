@@ -3267,3 +3267,58 @@ test("Tauri raster probe availability uses the named native command", async () =
     args: { request: { source: "fixture" } },
   }]);
 });
+
+test("Tauri MCP App commands route through dependencies.invoke and unavailable origin stubs reject", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async (command, args) => {
+      calls.push({ command, args });
+      if (command === "application_mcp_app_unmount") return true;
+      return { ok: true };
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  }, "tauri://localhost/", false);
+
+  await bridge.application.mcpListResources!("eo-viz");
+  await bridge.application.mcpReadUiResource!("eo-viz", "ui://eo-viz/chart", "sess-1");
+  await bridge.application.mcpAppCallTool!("tok-1", "eo-viz", "inspect", { a: 1 }, "sess-1");
+  await bridge.application.mcpAppApproveTool!("appr-1", true);
+  const unmounted = await bridge.application.mcpAppUnmount!("tok-1");
+  assert.equal(unmounted, true);
+
+  assert.deepEqual(
+    calls.map((c) => c.command),
+    [
+      "application_mcp_list_resources",
+      "application_mcp_read_ui_resource",
+      "application_mcp_app_call_tool",
+      "application_mcp_app_approve_tool",
+      "application_mcp_app_unmount",
+    ],
+  );
+
+  // Unavailable origin must provide safe stubs without invoking Tauri
+  const unavailable = createTauriDesktopShellBridge({
+    invoke: async () => {
+      throw new Error("should not invoke");
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  }, "https://evil.example/", false);
+
+  await assert.rejects(() => unavailable.application.mcpReadUiResource!("eo-viz", "ui://eo-viz/chart"));
+  assert.equal(await unavailable.application.mcpAppUnmount!("tok-1"), false);
+});

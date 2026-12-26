@@ -516,6 +516,14 @@ fn validate_canonical_scheme_body(scheme_lower: &str, rest: &str) -> bool {
             return false;
         }
     }
+    if scheme_lower == "local" {
+        let is_spilled_log =
+            crate::artifact_spill::ParsedHandleUri::parse(&format!("local://{rest}")).is_ok();
+        let is_zone_w_rel = rest.starts_with("scratch/") || rest.starts_with("scripts/");
+        if !is_spilled_log && !is_zone_w_rel {
+            return false;
+        }
+    }
     seg_count > 0 && !contains_secret_token_shape(rest)
 }
 
@@ -570,6 +578,7 @@ fn is_handle_delimiter(c: char) -> bool {
                 | '>'
                 | ','
                 | ';'
+                | '|'
                 | '【'
                 | '】'
                 | '（'
@@ -1420,6 +1429,7 @@ impl VerifierReadonlyComputeRequest {
             input_mounts: self.input_mounts,
             timeout_sec: self.timeout_sec,
             auto_inspect: false,
+            allow_constant_mask: false,
             readonly_verify: true,
             target: self.target.or_else(|| Some("local".to_owned())),
         }
