@@ -147,61 +147,77 @@ pub(crate) fn default_workbench_export_root(configured: Option<&str>) -> Option<
 
 /// Confine workbench vector exports strictly to `authorized_roots`.
 ///
-/// When `requested_output_dir` is omitted or blank, falls back to
-/// [`default_workbench_export_root`]. When provided, verifies the target
-/// directory's nearest existing canonical ancestor resides within an authorized
-/// root so callers cannot write outside the allowed export directories.
+/// Both the omitted (`None`) default root path and an explicit `Some(dir)` path
+/// go through the same validation pipeline: reject `.`/`..` segments and
+/// dangling symlinks, canonicalize the nearest existing ancestor, verify it
+/// lives inside `authorized_roots`, and strip Windows `\\?\` extended prefixes
+/// via [`windows_display_path`].
 pub(crate) fn resolve_workbench_export_directory(
     requested_output_dir: Option<&str>,
     configured_root: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let Some(raw) = requested_output_dir
+    let (requested, err_code) = match requested_output_dir
         .map(str::trim)
         .filter(|dir| !dir.is_empty())
-    else {
-        return default_workbench_export_root(configured_root)
-            .ok_or_else(|| "V3_EXPORT_ROOT_UNAVAILABLE".to_string());
-    };
-    if raw.len() > 1024 || raw.chars().any(char::is_control) || is_unc_or_device_path(raw) {
-        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
-    }
-    let requested = PathBuf::from(raw);
-    if !requested.is_absolute()
-        || requested
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
     {
-        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+        Some(raw) => (PathBuf::from(raw), "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"),
+        None => (
+            default_workbench_export_root(configured_root)
+                .ok_or_else(|| "V3_EXPORT_ROOT_UNAVAILABLE".to_string())?,
+            "V3_EXPORT_ROOT_UNAVAILABLE",
+        ),
+    };
+    let raw = requested.to_string_lossy();
+    if raw.len() > 1024
+        || raw.chars().any(char::is_control)
+        || is_unc_or_device_path(&raw)
+        || raw
+            .split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(err_code.to_string());
+    }
+    if !requested.is_absolute()
+        || requested.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Err(err_code.to_string());
     }
     let roots = authorized_roots(configured_root);
     if roots.is_empty() {
-        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+        return Err(err_code.to_string());
     }
     let mut existing_ancestor: &Path = requested.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing_ancestor.exists() {
+        if std::fs::symlink_metadata(existing_ancestor).is_ok() {
+            return Err(err_code.to_string());
+        }
         let Some(name) = existing_ancestor.file_name() else {
-            return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+            return Err(err_code.to_string());
         };
         tail.push(name.to_os_string());
         let Some(parent) = existing_ancestor.parent() else {
-            return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+            return Err(err_code.to_string());
         };
         existing_ancestor = parent;
     }
-    let canonical_ancestor = canonical(existing_ancestor)
-        .ok_or_else(|| "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string())?;
+    let canonical_ancestor = canonical(existing_ancestor).ok_or_else(|| err_code.to_string())?;
     if !roots
         .iter()
         .any(|root| canonical_ancestor.starts_with(root))
     {
-        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+        return Err(err_code.to_string());
     }
     let mut resolved = canonical_ancestor;
     for segment in tail.into_iter().rev() {
         resolved.push(segment);
     }
-    Ok(resolved)
+    Ok(windows_display_path(&resolved))
 }
 
 /// Maximum number of local files accepted by a single atomic batch action
@@ -1432,16 +1448,17 @@ mod tests {
             assert!(file_name == "Downloads" || file_name == "Documents");
         }
 
-        // 2. Omitted output_dir uses configured_root when present
+        // 2. Omitted output_dir uses canonical configured_root when present
+        let expected_configured = windows_display_path(&canonical(&configured).unwrap());
         let default_dir = resolve_workbench_export_directory(None, Some(&configured_str)).unwrap();
-        assert_eq!(default_dir, configured);
+        assert_eq!(default_dir, expected_configured);
 
         // 3. Subdirectory inside configured_root is allowed (even if not yet created)
         let sub = configured.join("aoi_exports");
         let sub_resolved =
             resolve_workbench_export_directory(Some(&sub.to_string_lossy()), Some(&configured_str))
                 .unwrap();
-        assert!(sub_resolved.ends_with("aoi_exports"));
+        assert_eq!(sub_resolved, expected_configured.join("aoi_exports"));
 
         // 4. Arbitrary directory outside authorized roots is rejected
         let outside_err = resolve_workbench_export_directory(
@@ -1453,12 +1470,26 @@ mod tests {
             "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
         );
 
-        // 5. Parent traversal is rejected
+        // 5. Parent traversal and CurDir segments are rejected
         let traversal = format!("{}/../escape", configured_str);
         let traversal_err =
             resolve_workbench_export_directory(Some(&traversal), Some(&configured_str));
         assert_eq!(
             traversal_err.unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+        let curdir_interior = format!("{}/./aoi_exports", configured_str);
+        let curdir_interior_err =
+            resolve_workbench_export_directory(Some(&curdir_interior), Some(&configured_str));
+        assert_eq!(
+            curdir_interior_err.unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+        let curdir_trailing = format!("{}/.", configured_str);
+        let curdir_trailing_err =
+            resolve_workbench_export_directory(Some(&curdir_trailing), Some(&configured_str));
+        assert_eq!(
+            curdir_trailing_err.unwrap_err(),
             "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
         );
 
@@ -1479,5 +1510,71 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&configured);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn workbench_export_directory_rejects_dangling_symlink_and_canonicalizes_symlinked_default() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage-wb-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_root = base.join("real_root");
+        let symlinked_root = base.join("symlinked_root");
+        let uncreated_outside = base.join("uncreated_outside_target");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&real_root).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_root, &symlinked_root).unwrap();
+            let dangling = real_root.join("dangling_escape");
+            std::os::unix::fs::symlink(&uncreated_outside, &dangling).unwrap();
+            let real_root_str = real_root.to_string_lossy().to_string();
+
+            // Dangling symlink pointing to an uncreated outside directory MUST be rejected
+            let direct_err = resolve_workbench_export_directory(
+                Some(&dangling.to_string_lossy()),
+                Some(&real_root_str),
+            );
+            assert_eq!(
+                direct_err.unwrap_err(),
+                "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+            );
+            let nested_err = resolve_workbench_export_directory(
+                Some(&dangling.join("nested").to_string_lossy()),
+                Some(&real_root_str),
+            );
+            assert_eq!(
+                nested_err.unwrap_err(),
+                "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+            );
+            assert!(!uncreated_outside.exists());
+
+            // Symlinked default root (requested_output_dir = None) canonicalizes cleanly
+            let resolved_default =
+                resolve_workbench_export_directory(None, Some(&symlinked_root.to_string_lossy()))
+                    .unwrap();
+            assert_eq!(
+                resolved_default,
+                windows_display_path(&canonical(&real_root).unwrap())
+            );
+        }
+
+        // Verify Windows verbatim drive prefix normalization helper
+        assert_eq!(
+            strip_verbatim_drive_prefix_str(r"\\?\C:\Users\demo\Downloads\aoi_exports"),
+            r"C:\Users\demo\Downloads\aoi_exports"
+        );
+        let display_noop = windows_display_path(&real_root);
+        #[cfg(not(windows))]
+        assert_eq!(display_noop, real_root);
+        #[cfg(windows)]
+        assert!(!display_noop.to_string_lossy().starts_with(r"\\?\"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

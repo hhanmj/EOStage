@@ -651,3 +651,136 @@ test("P2-2: per-layer busy state is independent, stale workspace completions are
   expandLayerRow(view, "gee:local-vec-1");
   assert.equal(view.queryByTestId("gis-layer-export-feedback-gee:local-vec-1"), null);
 });
+
+test("R2-P1-2: portal export menu mounts at zIndex 1600 with measured coordinates (never 8px,8px fallback)", () => {
+  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> =>
+    makeExportOk("/tmp/out.geojson");
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
+  );
+  expandLayerRow(view, "aoi:active");
+
+  const trigger = view.getByTestId("gis-layer-export-trigger-aoi:active");
+  const origGetRect = trigger.getBoundingClientRect.bind(trigger);
+  trigger.getBoundingClientRect = () =>
+    ({
+      top: 200,
+      bottom: 224,
+      left: 120,
+      right: 200,
+      width: 80,
+      height: 24,
+      x: 120,
+      y: 200,
+      toJSON: () => ({}),
+    }) as DOMRect;
+
+  const observedPositions: Array<{ left: string; top: string; zIndex: string }> = [];
+  const observer = new MutationObserver((mutations) => {
+    for (const mutation of mutations) {
+      for (const node of Array.from(mutation.addedNodes)) {
+        if (
+          node instanceof HTMLElement &&
+          node.getAttribute("data-testid") === "gis-layer-export-menu-aoi:active"
+        ) {
+          observedPositions.push({
+            left: node.style.left,
+            top: node.style.top,
+            zIndex: node.style.zIndex,
+          });
+        }
+      }
+    }
+  });
+  observer.observe(document.body, { childList: true });
+
+  try {
+    fireEvent.click(trigger);
+    const menu = view.getByTestId("gis-layer-export-menu-aoi:active");
+    assert.equal(menu.style.zIndex, "1600");
+    assert.equal(menu.style.left, "120px");
+    assert.equal(menu.style.top, "228px");
+    assert.equal(menu.getAttribute("data-placement"), "down");
+    for (const snap of observedPositions) {
+      assert.notEqual(
+        `${snap.left},${snap.top}`,
+        "8px,8px",
+        "portal menu must never mount at hardcoded (8px, 8px) fallback before measurement",
+      );
+      assert.equal(snap.zIndex, "1600");
+    }
+  } finally {
+    observer.disconnect();
+    trigger.getBoundingClientRect = origGetRect;
+  }
+});
+
+test("R2-P1-2: collapsing row, collapsing group, or removing layer clears exportMenuLayerId so Escape is not swallowed", () => {
+  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> =>
+    makeExportOk("/tmp/out.geojson");
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
+  );
+
+  const dispatchEscape = (): KeyboardEvent => {
+    const escEvent = new window.KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(escEvent);
+    });
+    return escEvent;
+  };
+
+  // Case 1: Collapse the expanded layer row without pointerdown (simulating keyboard toggle)
+  expandLayerRow(view, "aoi:active");
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-aoi:active"));
+  assert.ok(view.getByTestId("gis-layer-export-menu-aoi:active"));
+  const aoiRow = view.getByTestId("gis-layer-row-aoi:active");
+  const aoiExpandBtn = aoiRow.querySelector("button[aria-expanded]");
+  assert.ok(aoiExpandBtn);
+  fireEvent.click(aoiExpandBtn);
+  assert.equal(view.queryByTestId("gis-layer-export-menu-aoi:active"), null);
+  assert.equal(
+    dispatchEscape().defaultPrevented,
+    false,
+    "Escape must NOT be swallowed after collapsing the expanded layer row",
+  );
+  // Re-expanding the row must NOT mysteriously reopen the stale export menu
+  fireEvent.click(aoiExpandBtn);
+  assert.equal(view.queryByTestId("gis-layer-export-menu-aoi:active"), null);
+
+  // Case 2: Collapse the target layer's group without pointerdown
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-aoi:active"));
+  assert.ok(view.getByTestId("gis-layer-export-menu-aoi:active"));
+  const aoiGroup = view.getByTestId("gis-layer-group-study_area_vector");
+  const groupToggleBtn = aoiGroup.querySelector("button[aria-expanded]");
+  assert.ok(groupToggleBtn);
+  fireEvent.click(groupToggleBtn);
+  assert.equal(view.queryByTestId("gis-layer-export-menu-aoi:active"), null);
+  assert.equal(
+    dispatchEscape().defaultPrevented,
+    false,
+    "Escape must NOT be swallowed after collapsing the layer group",
+  );
+  // Re-expanding the group must keep the menu closed
+  fireEvent.click(groupToggleBtn);
+  assert.equal(view.queryByTestId("gis-layer-export-menu-aoi:active"), null);
+
+  // Case 3: External store update removes the target layer while its export menu is open
+  expandLayerRow(view, "gee:local-vec-1");
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-gee:local-vec-1"));
+  assert.ok(view.getByTestId("gis-layer-export-menu-gee:local-vec-1"));
+  const remainingLayers = seedExportTestLayers().filter((item) => item.id !== "gee:local-vec-1");
+  act(() => {
+    syncDerivedMapLayers("manual", remainingLayers);
+  });
+  assert.equal(view.queryByTestId("gis-layer-export-menu-gee:local-vec-1"), null);
+  assert.equal(
+    dispatchEscape().defaultPrevented,
+    false,
+    "Escape must NOT be swallowed after the target layer is removed from the store",
+  );
+});

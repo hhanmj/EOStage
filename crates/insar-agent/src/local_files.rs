@@ -71,6 +71,7 @@ pub const MAX_DOCUMENT_CHARS: usize = 2_000_000;
 pub const MAX_VECTOR_FEATURES: usize = 5_000;
 pub const MAX_FILENAME_CHARS: usize = 128;
 pub const MAX_FILENAME_BYTES: usize = 240;
+pub const MAX_CANDIDATE_FILENAME_BYTES: usize = 255;
 pub const MAX_SUFFIX_ATTEMPTS: u32 = 1_000;
 
 pub const TABLE_FORMATS: &[&str] = &["csv", "xlsx", "json", "md"];
@@ -246,12 +247,16 @@ pub fn resolve_scoped_directory(
         ));
     }
     let cleaned = PathBuf::from(trimmed);
-    if cleaned.components().any(|part| {
-        matches!(
-            part,
-            std::path::Component::CurDir | std::path::Component::ParentDir
-        )
-    }) {
+    if trimmed
+        .split(['/', '\\'])
+        .any(|segment| segment == "." || segment == "..")
+        || cleaned.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
         return Err(denied(
             "directory",
             "must not contain . or .. segments",
@@ -273,6 +278,13 @@ pub fn resolve_scoped_directory(
         if prefix.exists() {
             existing = Some(prefix.to_path_buf());
             break;
+        }
+        if fs::symlink_metadata(prefix).is_ok() {
+            return Err(LocalFileError::PathDenied(format!(
+                "{} contains a dangling symlink at {}",
+                trimmed,
+                prefix.to_string_lossy()
+            )));
         }
     }
     let final_path = if cleaned.exists() {
@@ -432,12 +444,21 @@ fn write_temp_file(dir: &Path, target: &Path, payload: &[u8]) -> Result<PathBuf,
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let sequence = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base_name = target
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or("export");
+    let mut prefix_end = base_name.len().min(120);
+    while prefix_end > 0 && !base_name.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let safe_prefix = if prefix_end > 0 {
+        &base_name[..prefix_end]
+    } else {
+        "export"
+    };
     let temp_name = format!(
-        ".{}.tmp-{}-{nonce}-{sequence}",
-        target
-            .file_name()
-            .and_then(|part| part.to_str())
-            .unwrap_or("export"),
+        ".{safe_prefix}.tmp-{}-{nonce}-{sequence}",
         std::process::id()
     );
     let temp = dir.join(temp_name);
@@ -944,7 +965,9 @@ pub fn write_atomic_unique(
         } else {
             format!("{stem}_{index}.{ext}")
         };
-        if candidate_name.len() > MAX_FILENAME_CHARS {
+        if candidate_name.chars().count() > MAX_FILENAME_CHARS + 16
+            || candidate_name.len() > MAX_CANDIDATE_FILENAME_BYTES
+        {
             break;
         }
         let candidate = dir.join(candidate_name);
@@ -2922,7 +2945,9 @@ fn write_shapefile_bundle(
         } else {
             format!("{requested_stem}_{index}")
         };
-        if candidate_stem.len() > MAX_FILENAME_CHARS {
+        if candidate_stem.chars().count() > MAX_FILENAME_CHARS + 16
+            || candidate_stem.len() + 4 > MAX_CANDIDATE_FILENAME_BYTES
+        {
             break;
         }
         let all_free = ["shp", "shx", "dbf", "prj", "cpg"]
@@ -5846,6 +5871,104 @@ mod tests {
             export_spatial_vector_with_working_aoi(&valid, &working_aoi, None).unwrap();
         assert!(path.exists());
         assert_eq!(meta.feature_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_scoped_directory_rejects_dangling_symlink_escape() {
+        let base = unique_dir("dangling-symlink-scope");
+        let inside = base.join("inside");
+        let uncreated_outside = base.join("uncreated_outside");
+        fs::create_dir_all(&inside).unwrap();
+
+        #[cfg(unix)]
+        {
+            let dangling = inside.join("escape_link");
+            std::os::unix::fs::symlink(&uncreated_outside, &dangling).unwrap();
+
+            assert!(matches!(
+                resolve_scoped_directory(&dangling.to_string_lossy(), true),
+                Err(LocalFileError::PathDenied(_))
+            ));
+            assert!(matches!(
+                resolve_scoped_directory(&dangling.join("nested").to_string_lossy(), true),
+                Err(LocalFileError::PathDenied(_))
+            ));
+
+            let input = ExportVectorInput {
+                filename: "escape_test".to_owned(),
+                format: "geojson".to_owned(),
+                features: json!([{
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [102.5, 23.2]}
+                }]),
+                output_dir: Some(dangling.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+                use_working_aoi: None,
+            };
+            assert!(matches!(
+                export_spatial_vector(&input, None),
+                Err(LocalFileError::PathDenied(_))
+            ));
+            assert!(!uncreated_outside.exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_spatial_vector_writes_long_cjk_filenames_for_geojson_and_shapefile() {
+        let dir = unique_dir("long-cjk-vector-export");
+        let dir_str = dir.to_string_lossy().to_string();
+        let cjk_60 = "红".repeat(60);
+        let polygon_feature = json!([{
+            "type": "Feature",
+            "properties": {"name": "红河州"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                    [102.0, 22.5],
+                    [103.5, 22.5],
+                    [103.5, 24.0],
+                    [102.0, 24.0],
+                    [102.0, 22.5]
+                ]]
+            }
+        }]);
+
+        let geojson_input = ExportVectorInput {
+            filename: cjk_60.clone(),
+            format: "geojson".to_owned(),
+            features: polygon_feature.clone(),
+            output_dir: Some(dir_str.clone()),
+            batch_id: None,
+            selected_only: None,
+            use_working_aoi: None,
+        };
+        let (geojson_path, geojson_meta) = export_spatial_vector(&geojson_input, None).unwrap();
+        assert_eq!(geojson_meta.filename, format!("{cjk_60}.geojson"));
+        assert!(geojson_path.exists());
+        assert!(fs::metadata(&geojson_path).unwrap().len() > 0);
+
+        let shp_input = ExportVectorInput {
+            filename: cjk_60.clone(),
+            format: "shp".to_owned(),
+            features: polygon_feature,
+            output_dir: Some(dir_str),
+            batch_id: None,
+            selected_only: None,
+            use_working_aoi: None,
+        };
+        let (shp_path, shp_meta) = export_spatial_vector(&shp_input, None).unwrap();
+        assert_eq!(shp_meta.filename, format!("{cjk_60}.shp"));
+        assert!(shp_path.exists());
+        for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+            let member = dir.join(format!("{cjk_60}.{ext}"));
+            assert!(member.exists(), "expected shapefile member {ext} on disk");
+            assert!(fs::metadata(&member).unwrap().len() > 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -832,14 +832,48 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     setExportFeedbackByLayerId({});
   }, [props.workspaceId]);
 
+  const activeExportMenuLayer = useMemo(() => {
+    if (exportMenuLayerId === null) return null;
+    if (expandedId !== exportMenuLayerId) return null;
+    const targetLayer = orderedLayers.find((item) => item.id === exportMenuLayerId);
+    if (!targetLayer) return null;
+    const groupKey = resolveLayerSourceKindGroup(targetLayer);
+    if (collapsedGroups[groupKey]) return null;
+    const targetGeeLayer = targetLayer.source.geeLayerId
+      ? workspace.cloud.layers.find((item) => item.id === targetLayer.source.geeLayerId) ?? null
+      : null;
+    if (!props.onExportVectorLayer || !isVectorLayerExportable(targetLayer, targetGeeLayer)) {
+      return null;
+    }
+    return targetLayer;
+  }, [
+    collapsedGroups,
+    expandedId,
+    exportMenuLayerId,
+    orderedLayers,
+    props.onExportVectorLayer,
+    workspace.cloud.layers,
+  ]);
+  const effectiveExportMenuLayerId = activeExportMenuLayer?.id ?? null;
+
   useEffect(() => {
-    if (exportMenuLayerId === null) {
+    if (exportMenuLayerId !== null && effectiveExportMenuLayerId === null) {
+      setExportMenuLayerId(null);
+      setExportMenuPosition(null);
+    }
+  }, [effectiveExportMenuLayerId, exportMenuLayerId]);
+
+  useLayoutEffect(() => {
+    if (effectiveExportMenuLayerId === null) {
       setExportMenuPosition(null);
       return;
     }
     const computePosition = () => {
       const trigger = exportMenuTriggerRef.current;
-      if (!trigger) return;
+      if (!trigger) {
+        setExportMenuPosition(null);
+        return;
+      }
       const rect = trigger.getBoundingClientRect();
       const menuWidth = 160;
       const menuEstHeight = 136;
@@ -889,7 +923,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       window.removeEventListener("resize", computePosition);
       window.removeEventListener("scroll", computePosition, true);
     };
-  }, [exportMenuLayerId]);
+  }, [effectiveExportMenuLayerId]);
 
   const handleExportVectorFormat = async (
     layer: MapLayerRecord,
@@ -1502,19 +1536,20 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               {Boolean(props.onExportVectorLayer) && isVectorLayerExportable(layer, geeLayer) && (
                 <div className="relative">
                   <button
-                    ref={exportMenuLayerId === layer.id ? exportMenuTriggerRef : undefined}
+                    ref={effectiveExportMenuLayerId === layer.id ? exportMenuTriggerRef : undefined}
                     type="button"
                     data-testid={`gis-layer-export-trigger-${layer.id}`}
                     disabled={Boolean(exportBusyByLayerId[layer.id])}
                     aria-haspopup="menu"
-                    aria-expanded={exportMenuLayerId === layer.id}
+                    aria-expanded={effectiveExportMenuLayerId === layer.id}
                     aria-label={t("panels.map.layerManagerExportAria", { title: displayTitle })}
-                    onClick={() =>
-                      setExportMenuLayerId((current) => (current === layer.id ? null : layer.id))
-                    }
+                    onClick={() => {
+                      setExportMenuPosition(null);
+                      setExportMenuLayerId((current) => (current === layer.id ? null : layer.id));
+                    }}
                     className={cn(
                       "inline-flex h-6 items-center gap-1 rounded-sp-sm border px-2 text-xs cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50",
-                      exportMenuLayerId === layer.id
+                      effectiveExportMenuLayerId === layer.id
                         ? "border-sp-accent-line bg-sp-accent-bg text-sp-accent-text"
                         : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
                     )}
@@ -1527,31 +1562,28 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                     </span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
                   </button>
-                  {exportMenuLayerId === layer.id &&
+                  {effectiveExportMenuLayerId === layer.id &&
+                    exportMenuPosition !== null &&
                     (() => {
                       const menuNode = (
                         <div
                           ref={exportMenuPortalRef}
                           role="menu"
                           data-testid={`gis-layer-export-menu-${layer.id}`}
-                          data-placement={exportMenuPosition?.placement ?? "down"}
-                          style={
-                            exportMenuPosition
-                              ? {
-                                  position: "fixed",
-                                  left: `${exportMenuPosition.left}px`,
-                                  top:
-                                    exportMenuPosition.top !== undefined
-                                      ? `${exportMenuPosition.top}px`
-                                      : undefined,
-                                  bottom:
-                                    exportMenuPosition.bottom !== undefined
-                                      ? `${exportMenuPosition.bottom}px`
-                                      : undefined,
-                                  zIndex: 90,
-                                }
-                              : { position: "fixed", left: "8px", top: "8px", zIndex: 90 }
-                          }
+                          data-placement={exportMenuPosition.placement}
+                          style={{
+                            position: "fixed",
+                            left: `${exportMenuPosition.left}px`,
+                            top:
+                              exportMenuPosition.top !== undefined
+                                ? `${exportMenuPosition.top}px`
+                                : undefined,
+                            bottom:
+                              exportMenuPosition.bottom !== undefined
+                                ? `${exportMenuPosition.bottom}px`
+                                : undefined,
+                            zIndex: 1600,
+                          }}
                           className="min-w-[152px] rounded-sp-md border border-sp-line bg-sp-surface py-1 shadow-lg"
                         >
                           {SPATIAL_VECTOR_EXPORT_FORMATS.map((entry) => (
