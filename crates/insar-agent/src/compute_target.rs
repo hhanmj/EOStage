@@ -424,8 +424,7 @@ fn is_disallowed_remote_host(host: &str, disallow_private: bool) -> bool {
                 // Block deprecated IPv4-compatible IPv6 (::w.x.y.z) and NAT64 (64:ff9b::/96).
                 let is_v4_compatible =
                     segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1);
-                let is_nat64 =
-                    segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+                let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
                 let is_ula = disallow_private && (segs[0] & 0xfe00) == 0xfc00;
                 v6.is_loopback()
                     || v6.is_unspecified()
@@ -616,7 +615,9 @@ impl DataUri {
                 path,
             } => {
                 reject_unsafe_raw_chars(host)?;
-                if host.contains('@') || (host.contains(':') && !host.starts_with('[')) {
+                if host.contains('@')
+                    || (host.contains(':') && !(host.starts_with('[') && host.ends_with(']')))
+                {
                     return Err(DataUriParseError::EmbeddedCredentials);
                 }
                 if !is_valid_hostname(host) {
@@ -685,7 +686,10 @@ impl DataUri {
             } => {
                 reject_unsafe_raw_chars(catalog)?;
                 reject_unsafe_raw_chars(collection)?;
-                if catalog.contains('@') || catalog.contains(':') {
+                if catalog.contains('@')
+                    || (catalog.contains(':')
+                        && !(catalog.starts_with('[') && catalog.ends_with(']')))
+                {
                     return Err(DataUriParseError::EmbeddedCredentials);
                 }
                 if !is_valid_hostname(catalog) {
@@ -1017,7 +1021,9 @@ fn parse_stac_uri(rest: &str) -> Result<DataUri, DataUriParseError> {
                 .to_owned(),
         ));
     };
-    if catalog.contains('@') || catalog.contains(':') {
+    if catalog.contains('@')
+        || (catalog.contains(':') && !(catalog.starts_with('[') && catalog.ends_with(']')))
+    {
         return Err(DataUriParseError::EmbeddedCredentials);
     }
     let (collection, item) = match tail.split_once('/') {
@@ -2752,14 +2758,18 @@ impl RegisteredComputeTarget {
         if req.estimated_walltime_sec > caps.max_walltime_sec {
             return false;
         }
-        if let Some(max_cpus) = caps.max_cpus {
-            if req.min_cpus > max_cpus {
-                return false;
+        if req.min_cpus > 0 {
+            match caps.max_cpus {
+                Some(max_cpus) if req.min_cpus > max_cpus => return false,
+                None if req.min_cpus > 1 => return false,
+                _ => {}
             }
         }
-        if let Some(max_memory_mb) = caps.max_memory_mb {
-            if req.min_memory_mb > max_memory_mb {
-                return false;
+        if req.min_memory_mb > 0 {
+            match caps.max_memory_mb {
+                Some(max_memory_mb) if req.min_memory_mb > max_memory_mb => return false,
+                None => return false,
+                _ => {}
             }
         }
         true
@@ -3648,7 +3658,7 @@ mod tests {
             output_dir_uri: DataUri::parse("slurm://earth-hpc/gpfs/scratch/out").unwrap(),
             input_mounts: vec![],
             args: vec![],
-            env: BTreeMap::from([("EOSTAGE_TRACK".to_owned(), "042".to_owned())]),
+            env: BTreeMap::from([("SAR_TRACK".to_owned(), "042".to_owned())]),
             env_profile: None,
             network_policy: NetworkPolicy::Deny,
             walltime_sec: 600,
@@ -3708,9 +3718,8 @@ mod tests {
         local_only
             .register(RegisteredComputeTarget::LocalHost(sample_local_target()))
             .unwrap();
-        let remote_archive = vec![
-            DataUri::parse("slurm://earth-hpc/gpfs/sar_archive/track042").unwrap(),
-        ];
+        let remote_archive =
+            vec![DataUri::parse("slurm://earth-hpc/gpfs/sar_archive/track042").unwrap()];
         assert!(matches!(
             local_only.recommend_target(
                 &remote_archive,
@@ -3866,23 +3875,19 @@ mod tests {
         // Deserialize applies identical slash normalization as DataUri::parse and validates.
         let de_gee: DataUri =
             serde_json::from_str(r#"{"scheme":"gee","asset_id":"/COPERNICUS/S2_SR/"}"#).unwrap();
-        assert_eq!(
-            de_gee,
-            DataUri::parse("gee:///COPERNICUS/S2_SR/").unwrap()
-        );
-        let de_s3: DataUri =
-            serde_json::from_str(r#"{"scheme":"s3","bucket":"copernicus-dem","key":"/tiles/a.tif"}"#)
-                .unwrap();
+        assert_eq!(de_gee, DataUri::parse("gee:///COPERNICUS/S2_SR/").unwrap());
+        let de_s3: DataUri = serde_json::from_str(
+            r#"{"scheme":"s3","bucket":"copernicus-dem","key":"/tiles/a.tif"}"#,
+        )
+        .unwrap();
         assert_eq!(
             de_s3,
             DataUri::parse("s3://copernicus-dem//tiles/a.tif").unwrap()
         );
-        assert!(
-            serde_json::from_str::<DataUri>(
-                r#"{"scheme":"stac","catalog":"10.0.0.1","collection":"s2"}"#
-            )
-            .is_err()
-        );
+        assert!(serde_json::from_str::<DataUri>(
+            r#"{"scheme":"stac","catalog":"10.0.0.1","collection":"s2"}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -3918,10 +3923,7 @@ mod tests {
         assert_eq!(plan.working_dir.as_deref(), Some("/scratch/eostage/work"));
         let remote_cmd = plan.argv.last().unwrap();
         assert!(remote_cmd.starts_with("cd -- '/scratch/eostage/work' && "));
-        assert_eq!(
-            plan.env_vars.get("NO_PROXY").map(String::as_str),
-            Some("*")
-        );
+        assert_eq!(plan.env_vars.get("NO_PROXY").map(String::as_str), Some("*"));
         assert_eq!(
             plan.env_vars
                 .get("CPL_VSIL_CURL_ALLOWED_EXTENSIONS")
@@ -4002,10 +4004,9 @@ mod tests {
         ));
 
         let mut dup_mount = base_ssh_spec;
-        let mount_uri = DataUri::parse(
-            "ssh://researcher@gpu01.geolab.example.edu:2222/data/sar_archive/t42",
-        )
-        .unwrap();
+        let mount_uri =
+            DataUri::parse("ssh://researcher@gpu01.geolab.example.edu:2222/data/sar_archive/t42")
+                .unwrap();
         dup_mount.input_mounts = vec![
             DataMountSpec {
                 alias: "sar".to_owned(),
@@ -4060,10 +4061,7 @@ mod tests {
         // splitn(4, '|') preserves pipe characters inside the reason field.
         let sq = parse_squeue_output("2001|PENDING|0:00|QOSMaxJobs|detail|extra\n");
         assert_eq!(sq.len(), 1);
-        assert_eq!(
-            sq[0].reason.as_deref(),
-            Some("QOSMaxJobs|detail|extra")
-        );
+        assert_eq!(sq[0].reason.as_deref(), Some("QOSMaxJobs|detail|extra"));
 
         let mut bad_walltime = sample_slurm_target();
         bad_walltime.max_walltime_sec = MAX_SLURM_WALLTIME_SEC + 1;

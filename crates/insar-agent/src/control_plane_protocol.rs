@@ -492,7 +492,9 @@ fn validate_protocol_identifier(value: &str, field: &str) -> Result<(), JsonRpcE
     if !is_valid_protocol_identifier(value) {
         return Err(JsonRpcError::new(
             JSON_RPC_INVALID_PARAMS,
-            format!("invalid {field}: must be 1..={MAX_PROTOCOL_IDENTIFIER_LEN} safe ASCII characters"),
+            format!(
+                "invalid {field}: must be 1..={MAX_PROTOCOL_IDENTIFIER_LEN} safe ASCII characters"
+            ),
         ));
     }
     Ok(())
