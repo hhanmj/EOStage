@@ -8,17 +8,24 @@ mod application;
 mod cli_console;
 mod commands;
 mod compat_worker;
+pub mod compute_commands;
 pub mod compute_local;
 pub mod control_plane;
 mod desktop_ui_prefs;
 mod diagnostics;
+mod direct_download_bridge;
 mod eostage_account;
 mod error;
 mod event_target_guard;
 pub mod external_gis_bridge;
 mod external_url;
+pub mod file_actions;
 pub mod gcj02_protocol;
 pub mod gee_cloud_suite;
+#[cfg_attr(
+    target_os = "linux",
+    allow(clippy::unnecessary_cast, clippy::needless_bool)
+)]
 pub mod geodata_tools;
 mod hyp3;
 mod hyp3_agent;
@@ -41,6 +48,7 @@ mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
 pub mod web_tools;
+pub mod workspace_commands;
 
 use tauri::{Emitter, Manager};
 
@@ -2186,7 +2194,8 @@ fn run_desktop_with_application_service(
         .manage(insar_burst_safe_runtime)
         .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
-        .manage(local_file_actions::VerifiedLocalOutputDirectories::default());
+        .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
+        .manage(file_actions::FileThumbnailCache::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
@@ -2605,6 +2614,14 @@ fn run_desktop_with_application_service(
             commands::application_open_local_file,
             commands::application_reveal_local_file,
             commands::application_reveal_local_directory,
+            commands::application_stat_local_files,
+            commands::application_generate_file_thumbnail,
+            commands::application_preview_file_artifact,
+            commands::application_open_local_file_with,
+            commands::application_save_local_file_as,
+            commands::application_copy_local_file_path,
+            commands::application_copy_local_files_to_clipboard,
+            commands::application_open_local_dir_in_terminal,
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,
@@ -2835,6 +2852,35 @@ fn run_desktop_with_application_service(
             commands::agent_plan_reject,
             commands::agent_question_answer,
             commands::agent_run_cancel,
+            workspace_commands::workspace_v2_list,
+            workspace_commands::workspace_v2_get_detail,
+            workspace_commands::workspace_v2_create,
+            workspace_commands::workspace_v2_update,
+            workspace_commands::workspace_v2_archive,
+            workspace_commands::workspace_v2_delete,
+            workspace_commands::workspace_v2_select_active,
+            workspace_commands::workspace_v2_mounts_list,
+            workspace_commands::workspace_v2_mount_upsert,
+            workspace_commands::workspace_v2_mount_remove,
+            workspace_commands::workspace_v2_spatial_save,
+            workspace_commands::workspace_v2_spatial_update,
+            workspace_commands::workspace_v2_sync_manifest,
+            workspace_commands::workspace_v2_list_python_envs,
+            workspace_commands::workspace_v2_pick_directory,
+            workspace_commands::agent_run_steer,
+            workspace_commands::agent_run_steer_enqueue,
+            workspace_commands::agent_run_steer_list,
+            workspace_commands::agent_run_steer_withdraw,
+            workspace_commands::agent_run_steer_clear,
+            workspace_commands::agent_session_pinned_constraints_list,
+            workspace_commands::agent_session_pinned_constraints_upsert,
+            workspace_commands::agent_session_pinned_constraints_remove,
+            compute_commands::compute_read_run_manifest,
+            compute_commands::compute_read_lineage_entries,
+            compute_commands::compute_read_workspace_lineage,
+            compute_commands::compute_verify_lineage_chain,
+            compute_commands::compute_read_quicklook_data_url,
+            compute_commands::compute_export_repro_script,
             commands::agent_runs_list,
             commands::agent_session_work,
             commands::agent_import_workbench_batch,

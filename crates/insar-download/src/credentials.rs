@@ -1998,8 +1998,72 @@ mod platform_keyring {
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 mod platform_keyring {
     use keyring::Entry;
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
 
     use super::DesktopCredentialError;
+
+    /// Returns `true` when executing inside a Cargo or nextest unit/integration
+    /// test binary (`<target>/<profile>/deps/...` or `NEXTEST=1`), isolating
+    /// headless Linux tests to a process-local in-memory store unless
+    /// `EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS=1`.
+    fn is_cargo_test_binary() -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        if std::env::var_os("EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            return false;
+        }
+        if std::env::var_os("NEXTEST").is_some()
+            || std::env::var_os("NEXTEST_RUN_ID").is_some()
+            || std::env::var_os("NEXTEST_EXECUTION_MODE").is_some()
+        {
+            return true;
+        }
+        let in_deps_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.parent()
+                    .and_then(|dir| dir.file_name())
+                    .map(|name| name == std::ffi::OsStr::new("deps"))
+            })
+            .unwrap_or(false);
+        let under_cargo =
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some() || std::env::var_os("CARGO").is_some();
+        in_deps_dir && under_cargo
+    }
+
+    fn test_store() -> &'static Mutex<BTreeMap<(String, String), String>> {
+        static TEST_STORE: OnceLock<Mutex<BTreeMap<(String, String), String>>> = OnceLock::new();
+        TEST_STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    pub(super) fn get_raw(
+        service: &str,
+        username: &str,
+    ) -> Result<Option<String>, DesktopCredentialError> {
+        if super::is_isolated_empty_keychain_mode() {
+            return Ok(None);
+        }
+        if is_cargo_test_binary() {
+            let guard = test_store()
+                .lock()
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            return Ok(guard
+                .get(&(service.to_owned(), username.to_owned()))
+                .cloned());
+        }
+        match Entry::new(service, username)
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?
+            .get_password()
+        {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(DesktopCredentialError::StoreUnavailable),
+        }
+    }
 
     pub(super) fn get(
         service: &str,
@@ -2007,6 +2071,15 @@ mod platform_keyring {
     ) -> Result<Option<String>, DesktopCredentialError> {
         if super::is_isolated_empty_keychain_mode() {
             return Ok(None);
+        }
+        if is_cargo_test_binary() {
+            let guard = test_store()
+                .lock()
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            return Ok(guard
+                .get(&(service.to_owned(), username.to_owned()))
+                .filter(|value| !value.trim().is_empty())
+                .cloned());
         }
         let entry =
             Entry::new(service, username).map_err(|_| DesktopCredentialError::StoreUnavailable)?;
@@ -2024,6 +2097,16 @@ mod platform_keyring {
         if super::is_isolated_empty_keychain_mode() {
             return Err(DesktopCredentialError::StoreUnavailable);
         }
+        if is_cargo_test_binary() {
+            let mut guard = test_store()
+                .lock()
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            guard.insert(
+                (service.to_owned(), username.to_owned()),
+                password.to_owned(),
+            );
+            return Ok(());
+        }
         Entry::new(service, username)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)?
             .set_password(password)
@@ -2033,6 +2116,14 @@ mod platform_keyring {
     pub(super) fn delete(service: &str, username: &str) -> Result<bool, DesktopCredentialError> {
         if super::is_isolated_empty_keychain_mode() {
             return Err(DesktopCredentialError::StoreUnavailable);
+        }
+        if is_cargo_test_binary() {
+            let mut guard = test_store()
+                .lock()
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            return Ok(guard
+                .remove(&(service.to_owned(), username.to_owned()))
+                .is_some());
         }
         let entry =
             Entry::new(service, username).map_err(|_| DesktopCredentialError::StoreUnavailable)?;

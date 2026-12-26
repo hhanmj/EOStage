@@ -694,6 +694,15 @@ type ApplicationCommand =
   | "application_open_external_url"
   | "application_open_local_file"
   | "application_reveal_local_file"
+  | "application_reveal_local_directory"
+  | "application_stat_local_files"
+  | "application_generate_file_thumbnail"
+  | "application_preview_file_artifact"
+  | "application_open_local_file_with"
+  | "application_save_local_file_as"
+  | "application_copy_local_file_path"
+  | "application_copy_local_files_to_clipboard"
+  | "application_open_local_dir_in_terminal"
   | "application_update_workbench_selection"
   | "application_workspace_open"
   | "application_project_create"
@@ -3822,6 +3831,113 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const statLocalFiles = async (paths: string[]) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_stat_local_files", { paths }),
+      );
+      return record?.ok === true && Array.isArray(record.items)
+        ? (record as DesktopNativeJsonResult)
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const generateFileThumbnail = async (path: string, maxEdgePx?: number) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_generate_file_thumbnail", {
+          path,
+          maxEdgePx: typeof maxEdgePx === "number" ? maxEdgePx : undefined,
+        }),
+      );
+      return record?.ok === true
+        ? (record as DesktopNativeJsonResult)
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const previewFileArtifact = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_preview_file_artifact", { path }),
+      );
+      return record?.ok === true && typeof record.kind === "string"
+        ? (record as DesktopNativeJsonResult)
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const openLocalFileWith = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_open_local_file_with", { path }),
+      );
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const saveLocalFileAs = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_save_local_file_as", { path }),
+      );
+      return record?.ok === true
+        ? (record as DesktopNativeJsonResult)
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const copyLocalFilePath = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_copy_local_file_path", { path }),
+      );
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const copyLocalFilesToClipboard = async (paths: string[]) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_copy_local_files_to_clipboard", { paths }),
+      );
+      return record?.ok === true && typeof record.count === "number"
+        ? (record as DesktopNativeJsonResult)
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const openLocalDirInTerminal = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_open_local_dir_in_terminal", { path }),
+      );
+      return record?.ok === true && typeof record.directory === "string" && record.directory.length > 0
+        ? { ok: true as const, directory: record.directory }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
   const openExternalUrl = async (url: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_open_external_url", { url }));
@@ -5003,6 +5119,14 @@ export function createTauriDesktopShellBridge(
       openLocalFile,
       revealLocalFile,
       revealLocalDirectory,
+      statLocalFiles,
+      generateFileThumbnail,
+      previewFileArtifact,
+      openLocalFileWith,
+      saveLocalFileAs,
+      copyLocalFilePath,
+      copyLocalFilesToClipboard,
+      openLocalDirInTerminal,
       standaloneDem,
       createStandaloneDemTask,
       importScenes,

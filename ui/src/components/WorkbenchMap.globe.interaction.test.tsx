@@ -4259,3 +4259,90 @@ test("WorkbenchMap forwards onChangeDisplayOptions for MintPy overlays and hides
     assert.equal(view.queryByTestId("insar-map-display-controls"), null);
   });
 });
+
+test("SWOT geodataRasterOverlay fallback is blocked and continental-pass dblclick keeps active AOI camera", async () => {
+  const globe = fakeRuntime();
+  const aoiBbox: Bbox = { west: 101.82, south: 23.09, east: 102.62, north: 23.43, crs: "EPSG:4326" };
+  const lakeSpScene: SceneRow = {
+    scene_id: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01",
+    file_name: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01.zip",
+    platform: "SWOT",
+    dataset: "science.swot.l2-hr.hydrology.v1",
+    product_type: "LakeSP (Obs)",
+    footprint_bbox: { west: 98.0, south: 1.0, east: 112.0, north: 48.0, crs: "EPSG:4326" },
+    native_metadata: { subproduct: "LakeSP", is_continental_pass: true, geometry_source: "bounding_rectangle" },
+  } as SceneRow;
+  let dblClickedId: string | null = null;
+
+  render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={aoiBbox}
+        aoiBbox={aoiBbox}
+        scenes={[lakeSpScene]}
+        selectedSceneId={lakeSpScene.scene_id}
+        geodataRasterOverlay={{
+          id: "SWOT_L2_HR_Raster_100m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01",
+          label: "SWOT Raster chart",
+          previewDataUrl: "https://archive.swot.podaac.earthdata.nasa.gov/browse.png",
+          bbox: { west: 102.38, south: 22.77, east: 103.83, north: 24.1, crs: "EPSG:4326" },
+          tileUrlTemplate: null,
+        }}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        onSceneSelect={(id) => {
+          dblClickedId = id;
+        }}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />
+    </div>,
+  );
+
+  await waitFor(() => {
+    assert.ok(globe.layers.has("globe-scene-fill-outline-dashed"), "dashed outline layer must mount");
+    assert.ok(globe.layers.has("globe-selected-fill-outline-dashed"), "dashed selected outline layer must mount");
+  });
+
+  // SWOT Matplotlib chart must NEVER be mounted as a MapLibre globe image overlay.
+  const imageSourceIds = [...globe.sources.keys()].filter((k) => k.startsWith("globe-image-"));
+  assert.deepEqual(imageSourceIds, []);
+
+  // Dashed outline layers must be stacked above globe-aoi-fill-outline.
+  const order = globe.state.layerOrder ?? [...globe.layers.keys()];
+  const aoiIdx = order.indexOf("globe-aoi-fill-outline");
+  const dashedIdx = order.indexOf("globe-scene-fill-outline-dashed");
+  const selDashedIdx = order.indexOf("globe-selected-fill-outline-dashed");
+  if (aoiIdx >= 0 && dashedIdx >= 0) {
+    assert.ok(dashedIdx > aoiIdx, "dashed outline must sit above AOI outline");
+  }
+  if (aoiIdx >= 0 && selDashedIdx >= 0) {
+    assert.ok(selDashedIdx > aoiIdx, "selected dashed outline must sit above AOI outline");
+  }
+
+  const fitsBefore = globe.state.fits.length;
+  const fliesBefore = globe.state.flies.length;
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.some((id) => id === "globe-scene-fill" || id === "globe-selected-fill")) {
+      return [{ properties: { sceneId: lakeSpScene.scene_id, isContinentalPass: true } }];
+    }
+    return [];
+  };
+  act(() => {
+    globe.emit("dblclick", { point: { x: 102.2, y: 23.2 }, preventDefault() {} });
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(dblClickedId, lakeSpScene.scene_id, "dblclick must still invoke onSceneSelect");
+  assert.equal(globe.state.fits.length, fitsBefore, "continental-pass dblclick must not fitBounds over active AOI");
+  assert.equal(globe.state.flies.length, fliesBefore, "continental-pass dblclick must not flyTo over active AOI");
+});

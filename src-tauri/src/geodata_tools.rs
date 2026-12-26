@@ -12066,94 +12066,12 @@ pub(crate) fn read_json_response_bounded(
         .map_err(|e| format!("{context_tag}: JSON_PARSE_FAILED ({e})"))
 }
 
-struct ActiveExternalTransferContext {
-    service: std::sync::Arc<insar_application_service::ApplicationService>,
-    dataset: String,
-    task_id: String,
-    item_id: String,
-    output_root: PathBuf,
-}
+use crate::direct_download_bridge::{
+    active_external_transfer_control_state, report_active_external_transfer_progress,
+    ActiveExternalTransferGuard,
+};
 
-thread_local! {
-    static ACTIVE_EXTERNAL_TRANSFER: std::cell::RefCell<Option<ActiveExternalTransferContext>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-struct ActiveExternalTransferGuard {
-    prev: Option<ActiveExternalTransferContext>,
-}
-
-impl ActiveExternalTransferGuard {
-    fn enter(
-        service: std::sync::Arc<insar_application_service::ApplicationService>,
-        dataset: String,
-        task_id: String,
-        item_id: String,
-        output_root: PathBuf,
-    ) -> Self {
-        let prev = ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
-            slot.borrow_mut().replace(ActiveExternalTransferContext {
-                service,
-                dataset,
-                task_id,
-                item_id,
-                output_root,
-            })
-        });
-        Self { prev }
-    }
-}
-
-fn active_external_transfer_meta_path() -> Option<PathBuf> {
-    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
-        slot.borrow().as_ref().and_then(|ctx| {
-            insar_application_service::external_part_meta_path(
-                &ctx.output_root,
-                &ctx.task_id,
-                &ctx.item_id,
-            )
-        })
-    })
-}
-
-impl Drop for ActiveExternalTransferGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
-    }
-}
-
-pub(crate) fn active_external_transfer_control_state(
-) -> Option<insar_application_service::ExternalDownloadTaskControlState> {
-    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
-        slot.borrow().as_ref().map(|ctx| {
-            ctx.service
-                .pending_external_download_item_control_state(&ctx.task_id, &ctx.item_id)
-        })
-    })
-}
-
-pub(crate) fn report_active_external_transfer_progress(
-    bytes_completed: u64,
-    total_bytes: Option<u64>,
-    bytes_per_second: f64,
-) {
-    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
-        if let Some(ctx) = slot.borrow().as_ref() {
-            ctx.service.report_pending_external_download_progress(
-                &ctx.dataset,
-                &ctx.task_id,
-                &ctx.item_id,
-                bytes_completed,
-                total_bytes,
-                bytes_per_second,
-            );
-        }
-    });
-}
-
+#[cfg(test)]
 pub(crate) fn parse_content_range_start_and_total(header_val: &str) -> Option<(u64, Option<u64>)> {
     let rest = header_val.trim().strip_prefix("bytes ")?;
     let (range_part, total_part) = rest.split_once('/')?;
@@ -12167,14 +12085,7 @@ pub(crate) fn parse_content_range_start_and_total(header_val: &str) -> Option<(u
     Some((start, total))
 }
 
-fn active_external_transfer_owner() -> Option<(String, String)> {
-    ACTIVE_EXTERNAL_TRANSFER.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|ctx| (ctx.task_id.clone(), ctx.item_id.clone()))
-    })
-}
-
+#[cfg(test)]
 fn short_sha256_hex_12(input: &str) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
@@ -12191,6 +12102,7 @@ pub(crate) fn deterministic_external_part_path(dest: &Path) -> Option<PathBuf> {
     deterministic_external_part_path_for_owner(dest, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn deterministic_external_part_path_for_owner(
     dest: &Path,
     task_id: Option<&str>,
@@ -12492,26 +12404,6 @@ where
     Ok(written)
 }
 
-fn extract_response_validators(
-    resp: &reqwest::blocking::Response,
-) -> (Option<String>, Option<String>) {
-    let etag = resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("W/"))
-        .map(str::to_owned);
-    let last_modified = resp
-        .headers()
-        .get(reqwest::header::LAST_MODIFIED)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    (etag, last_modified)
-}
-
 fn load_external_part_metadata(
     meta_path: &Path,
 ) -> Option<insar_application_service::ExternalPartMetadata> {
@@ -12523,6 +12415,7 @@ fn load_external_part_metadata(
     serde_json::from_slice(&bytes).ok()
 }
 
+#[cfg(test)]
 fn save_external_part_metadata(
     meta_path: &Path,
     meta: &insar_application_service::ExternalPartMetadata,
@@ -12554,55 +12447,6 @@ fn remove_external_part_and_meta(part_path: &Path, meta_path: Option<&Path>) {
     remove_external_part_meta(meta_path);
 }
 
-fn open_external_part_file_nofollow(
-    #[cfg_attr(not(unix), allow(unused_variables))] parent: &Path,
-    part_path: &Path,
-    resume: bool,
-    context_tag: &str,
-) -> Result<fs::File, String> {
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::io::{AsRawFd, FromRawFd};
-        let Some(part_name) = part_path.file_name() else {
-            return Err(format!("{context_tag}: 无效暂存文件名"));
-        };
-        let name_c = CString::new(part_name.as_bytes())
-            .map_err(|_| format!("{context_tag}: 暂存文件名含非法空字符"))?;
-        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, context_tag)?;
-        let flags = if resume {
-            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC
-        } else {
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC
-        };
-        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name_c.as_ptr(), flags, 0o644) };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("{context_tag}: 打开断点暂存文件失败 ({err})"));
-        }
-        let file = unsafe { fs::File::from_raw_fd(fd) };
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{context_tag}: 读取断点暂存文件属性失败 ({e})"))?;
-        if !meta.is_file() {
-            return Err(format!("{context_tag}: 断点暂存路径不是普通文件"));
-        }
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        preflight_safe_output_file(part_path, context_tag)?;
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).write(true);
-        if !resume {
-            opts.create(true).truncate(true);
-        }
-        opts.open(part_path)
-            .map_err(|e| format!("{context_tag}: 打开断点暂存文件失败 ({e})"))
-    }
-}
-
 /// Resumable SSRF-guarded HTTPS download to a validated destination file.
 /// Preserves a deterministic `.eostage.part` sibling file (plus validator
 /// sidecar) on Pause and resumes via HTTP `Range` + `If-Range` on Resume/Retry;
@@ -12623,262 +12467,32 @@ pub(crate) fn download_ssrf_guarded_resumable_to_validated_dest<F>(
 where
     F: FnOnce(&mut fs::File) -> Result<(), String>,
 {
-    use std::io::{Seek, SeekFrom};
-    let meta_path = active_external_transfer_meta_path();
-    let owner = active_external_transfer_owner();
-    let part_path = deterministic_external_part_path_for_owner(
-        dest,
-        owner.as_ref().map(|(tid, _)| tid.as_str()),
-        owner.as_ref().map(|(_, iid)| iid.as_str()),
-    )
-    .ok_or_else(|| format!("{context_tag}: 无效暂存路径"))?;
-    if let Some(ctrl) = active_external_transfer_control_state() {
-        match ctrl {
-            insar_application_service::ExternalDownloadTaskControlState::Cancelled => {
-                remove_external_part_and_meta(&part_path, meta_path.as_deref());
-                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_CANCELLED"));
-            }
-            insar_application_service::ExternalDownloadTaskControlState::Paused => {
-                return Err(format!("{context_tag}: EXTERNAL_DOWNLOAD_PAUSED"));
-            }
-            insar_application_service::ExternalDownloadTaskControlState::Active => {}
-        }
-    }
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
-    preflight_safe_output_file(dest, context_tag)?;
-    fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
-    preflight_safe_output_file(&part_path, context_tag)?;
-
-    let existing_offset = fs::symlink_metadata(&part_path)
+    let auth = crate::direct_download_bridge::transfer_auth_from_parts(bearer_token, None)?;
+    let profile = reqwest::Url::parse(raw_url)
         .ok()
-        .filter(|m| m.is_file() && !m.file_type().is_symlink())
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let saved_meta = meta_path.as_deref().and_then(load_external_part_metadata);
-    let saved_validator_header = saved_meta.as_ref().and_then(|m| {
-        m.etag
-            .as_deref()
-            .filter(|e| !e.is_empty() && !e.starts_with("W/"))
-            .or_else(|| m.last_modified.as_deref().filter(|l| !l.is_empty()))
-            .map(str::to_owned)
-    });
-
-    let mut range_header =
-        (existing_offset > 0 && existing_offset < max_bytes && saved_validator_header.is_some())
-            .then(|| format!("bytes={existing_offset}-"));
-    let if_range_headers: Option<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>> =
-        if range_header.is_some() {
-            saved_validator_header.as_deref().and_then(|val| {
-                reqwest::header::HeaderValue::from_str(val)
-                    .ok()
-                    .map(|hv| vec![(reqwest::header::IF_RANGE, hv)])
-            })
-        } else {
-            None
-        };
-    let cleanup_if_cancelled = || {
-        if active_external_transfer_control_state()
-            == Some(insar_application_service::ExternalDownloadTaskControlState::Cancelled)
-        {
-            remove_external_part_and_meta(&part_path, meta_path.as_deref());
-        }
-    };
-
-    let mut resp = execute_ssrf_guarded_get_with_headers(
-        app_data_dir,
-        raw_url,
-        bearer_token,
-        range_header.as_deref(),
-        if_range_headers.as_deref(),
-        host_allowlist_fn,
-        allow_debug_loopback,
-        timeout_secs,
-        context_tag,
-    )
-    .inspect_err(|_| cleanup_if_cancelled())?;
-    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_header.is_some() {
-        remove_external_part_and_meta(&part_path, meta_path.as_deref());
-        range_header = None;
-        resp = execute_ssrf_guarded_get(
+        .map(|u| insar_download::DomainProfile::classify_url(&u))
+        .unwrap_or(insar_download::DomainProfile::Generic);
+    let done = crate::direct_download_bridge::download_direct_validated(
+        crate::direct_download_bridge::DirectBridgeParams {
             app_data_dir,
-            raw_url,
-            bearer_token,
-            None,
-            host_allowlist_fn,
-            allow_debug_loopback,
+            url: raw_url,
+            dest,
+            domain_profile: profile,
+            max_bytes,
+            expected_size: None,
+            checksum: None,
+            strict_part_context: false,
+            allow_loopback: allow_debug_loopback,
             timeout_secs,
             context_tag,
-        )
-        .inspect_err(|_| cleanup_if_cancelled())?;
-    }
-    let status = resp.status();
-    if !status.is_success() {
-        cleanup_if_cancelled();
-        return Err(format!("{context_tag}: HTTP {status}"));
-    }
-    if let Err(err) = check_response_headers_safe(&resp, context_tag, false) {
-        cleanup_if_cancelled();
-        return Err(err);
-    }
-
-    let (resume_offset, total_expected) =
-        if status == reqwest::StatusCode::PARTIAL_CONTENT && range_header.is_some() {
-            let (resp_etag, resp_lm) = extract_response_validators(&resp);
-            let validator_mismatch = saved_meta.as_ref().is_some_and(|sm| {
-                let etag_bad = sm
-                    .etag
-                    .as_deref()
-                    .zip(resp_etag.as_deref())
-                    .is_some_and(|(a, b)| a != b);
-                let lm_bad = sm
-                    .last_modified
-                    .as_deref()
-                    .zip(resp_lm.as_deref())
-                    .is_some_and(|(a, b)| a != b);
-                etag_bad || lm_bad
-            });
-            let cr = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_start_and_total);
-            match cr {
-                Some((start, total)) if start == existing_offset && !validator_mismatch => {
-                    let total_len = total.or_else(|| {
-                        resp.content_length()
-                            .map(|cl| existing_offset.saturating_add(cl))
-                    });
-                    (existing_offset, total_len)
-                }
-                _ => {
-                    // Server returned unexpected range or mismatched validator; restart cleanly from 0.
-                    remove_external_part_and_meta(&part_path, meta_path.as_deref());
-                    resp = execute_ssrf_guarded_get(
-                        app_data_dir,
-                        raw_url,
-                        bearer_token,
-                        None,
-                        host_allowlist_fn,
-                        allow_debug_loopback,
-                        timeout_secs,
-                        context_tag,
-                    )
-                    .inspect_err(|_| cleanup_if_cancelled())?
-                    .error_for_status()
-                    .map_err(|e| format!("{context_tag}: HTTP_ERROR ({e})"))
-                    .inspect_err(|_| cleanup_if_cancelled())?;
-                    if let Err(err) = check_response_headers_safe(&resp, context_tag, false) {
-                        cleanup_if_cancelled();
-                        return Err(err);
-                    }
-                    (0, resp.content_length())
-                }
-            }
-        } else {
-            (0, resp.content_length())
-        };
-
-    if let Some(total) = total_expected {
-        if total == 0 {
-            remove_external_part_and_meta(&part_path, meta_path.as_deref());
-            return Err(format!("{context_tag}: 远端响应长度为 0 字节"));
-        }
-        if total > max_bytes {
-            remove_external_part_and_meta(&part_path, meta_path.as_deref());
-            return Err(format!(
-                "{context_tag}: PAYLOAD_TOO_LARGE (Content-Length {total} bytes 超过上限 {max_bytes} bytes)"
-            ));
-        }
-    }
-
-    let (resp_etag, resp_lm) = extract_response_validators(&resp);
-    if let Some(mp) = meta_path.as_deref() {
-        let etag = if resume_offset > 0 {
-            resp_etag.or_else(|| saved_meta.as_ref().and_then(|m| m.etag.clone()))
-        } else {
-            resp_etag
-        };
-        let last_modified = if resume_offset > 0 {
-            resp_lm.or_else(|| saved_meta.as_ref().and_then(|m| m.last_modified.clone()))
-        } else {
-            resp_lm
-        };
-        save_external_part_metadata(
-            mp,
-            &insar_application_service::ExternalPartMetadata {
-                part_path: part_path.to_string_lossy().to_string(),
-                etag,
-                last_modified,
-            },
-        );
-    }
-
-    let mut open_file = match open_external_part_file_nofollow(
-        parent,
-        &part_path,
-        resume_offset > 0,
-        context_tag,
-    ) {
-        Ok(mut f) => {
-            if resume_offset > 0 {
-                if let Err(e) = f.seek(SeekFrom::Start(resume_offset)) {
-                    drop(f);
-                    cleanup_if_cancelled();
-                    return Err(format!("{context_tag}: 定位断点偏移失败 ({e})"));
-                }
-            }
-            f
-        }
-        Err(err) => {
-            cleanup_if_cancelled();
-            return Err(err);
-        }
-    };
-
-    let expected_chunk_len = resp.content_length();
-    let written = match stream_resp_into_open_file_with_cancel_and_offset(
-        &mut resp,
-        &mut open_file,
-        expected_chunk_len,
-        resume_offset,
-        total_expected,
-        max_bytes,
-        context_tag,
-        None,
-    ) {
-        Ok(w) => w,
-        Err(err) => {
-            drop(open_file);
-            let is_paused = err.contains("EXTERNAL_DOWNLOAD_PAUSED")
-                && active_external_transfer_control_state()
-                    != Some(insar_application_service::ExternalDownloadTaskControlState::Cancelled);
-            if !is_paused {
-                remove_external_part_and_meta(&part_path, meta_path.as_deref());
-            }
-            return Err(err);
-        }
-    };
-
-    if let Err(err) = validator(&mut open_file) {
-        drop(open_file);
-        remove_external_part_and_meta(&part_path, meta_path.as_deref());
-        return Err(err);
-    }
-    let expected_dev_ino = file_dev_ino(&open_file);
-    #[cfg(not(unix))]
-    drop(open_file);
-    atomic_replace_verified_file(&part_path, dest, expected_dev_ino, context_tag).inspect_err(
-        |_e| {
-            remove_external_part_and_meta(&part_path, meta_path.as_deref());
+            host_allowlist_fn,
+            cancel_flag: None,
         },
-    )?;
-    #[cfg(unix)]
-    drop(open_file);
-    remove_external_part_meta(meta_path.as_deref());
-    Ok(written)
+        &auth,
+        |f, _| validator(f),
+    )
+    .map_err(|err| crate::direct_download_bridge::format_direct_error(context_tag, err))?;
+    Ok(done.bytes_written)
 }
 
 pub(crate) fn validate_and_promote_temp_file<F>(
@@ -13680,36 +13294,34 @@ fn execute_gem15_public_gcs_query(
             downloaded_bytes = existing_sz;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
-            let resp = execute_ssrf_guarded_get(
-                app_data_dir,
-                &dl_url,
-                None,
-                None,
-                Some(is_trusted_builtin_geodata_host),
-                false,
-                1800,
-                "GEM15_DOWNLOAD",
-            )?
-            .error_for_status()
-            .map_err(|e| format!("GEM15_HTTP_ERROR ({dl_url}): {e}"))?;
-            fs::create_dir_all(&out_dir).map_err(|e| {
-                format!(
-                    "CREATE_OUTPUT_DIR_FAILED ({}): {e}",
-                    out_dir.to_string_lossy()
-                )
-            })?;
             let written =
-                stream_http_to_validated_dest(
-                    resp,
-                    &dest,
-                    2 * 1024 * 1024 * 1024,
-                    &format!("GEM15_DOWNLOAD ({item_id})"),
-                    |f| {
+                crate::direct_download_bridge::download_direct_validated(
+                    crate::direct_download_bridge::DirectBridgeParams {
+                        app_data_dir,
+                        url: &dl_url,
+                        dest: &dest,
+                        domain_profile: insar_download::DomainProfile::Gem15Gcs,
+                        max_bytes: 2 * 1024 * 1024 * 1024,
+                        expected_size: None,
+                        checksum: None,
+                        strict_part_context: false,
+                        allow_loopback: false,
+                        timeout_secs: 1800,
+                        context_tag: &format!("GEM15_DOWNLOAD ({item_id})"),
+                        host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                        cancel_flag: None,
+                    },
+                    &insar_download::TransferAuth::None,
+                    |f, _| {
                         validate_tiff_ifd_structure_from_file(f).map(|_| ()).map_err(|err| {
                         format!("GEM15_INVALID_TIFF: 下载的 {item_id} 非有效 GeoTIFF 文件 ({err})")
                     })
                     },
-                )?;
+                )
+                .map_err(|err| {
+                    crate::direct_download_bridge::format_direct_error("GEM15_DOWNLOAD", err)
+                })?
+                .bytes_written;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         }
@@ -18438,6 +18050,7 @@ fn is_trusted_edl_redirect_host(host: &str) -> bool {
     h.ends_with(".cloudfront.net") && h.len() > ".cloudfront.net".len() && !h.starts_with('.')
 }
 
+#[cfg(test)]
 fn execute_edl_manual_get(
     app_data_dir: &Path,
     data_url: &str,
@@ -18447,6 +18060,7 @@ fn execute_edl_manual_get(
     execute_edl_manual_get_with_loopback(app_data_dir, data_url, auth, auth_err_msg, false)
 }
 
+#[cfg(test)]
 fn execute_edl_manual_get_with_loopback(
     app_data_dir: &Path,
     data_url: &str,
@@ -24592,33 +24206,24 @@ pub fn execute_open_geodata_query_with_progress(
                         downloaded_bytes = existing_full_len;
                         downloaded_file = Some(out_file_full.to_string_lossy().to_string());
                     } else {
-                    let resp = execute_ssrf_guarded_get(
-                        app_data_dir,
-                        signed_url,
-                        None,
-                        None,
-                        Some(is_trusted_builtin_geodata_host),
-                        true,
-                        120,
-                        "MPC_STAC_DOWNLOAD",
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "MPC_STAC_DOWNLOAD_FAILED ({collection}/{item_id}): 网络请求失败 ({e}); clip={clip_err_detail}"
-                        )
-                    })?
-                    .error_for_status()
-                    .map_err(|e| {
-                        format!(
-                            "MPC_STAC_HTTP_ERROR ({collection}/{item_id}): {e}; clip={clip_err_detail}"
-                        )
-                    })?;
-                    let written = stream_http_to_validated_dest(
-                        resp,
-                        &out_file_full,
-                        MAX_SCIENCE_DOWNLOAD_BYTES,
-                        &format!("MPC_STAC_DOWNLOAD ({collection}/{item_id})"),
-                        |f| {
+                    let written = crate::direct_download_bridge::download_direct_validated(
+                        crate::direct_download_bridge::DirectBridgeParams {
+                            app_data_dir,
+                            url: signed_url,
+                            dest: &out_file_full,
+                            domain_profile: insar_download::DomainProfile::MpcAzureBlob,
+                            max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                            expected_size: None,
+                            checksum: None,
+                            strict_part_context: false,
+                            allow_loopback: cfg!(debug_assertions),
+                            timeout_secs: 600,
+                            context_tag: &format!("MPC_STAC_DOWNLOAD ({collection}/{item_id})"),
+                            host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                            cancel_flag: None,
+                        },
+                        &insar_download::TransferAuth::None,
+                        |f, _| {
                             validate_science_artifact_open_file(f, ext)
                                 .map(|_| ())
                                 .map_err(|err| {
@@ -24627,7 +24232,17 @@ pub fn execute_open_geodata_query_with_progress(
                                     )
                                 })
                         },
-                    )?;
+                    )
+                    .map_err(|err| {
+                        format!(
+                            "MPC_STAC_DOWNLOAD_FAILED ({collection}/{item_id}): {}; clip={clip_err_detail}",
+                            crate::direct_download_bridge::format_direct_error(
+                                "MPC_STAC_DOWNLOAD",
+                                err
+                            )
+                        )
+                    })?
+                    .bytes_written;
                     target_item_id_out = Some(item_id.to_owned());
                     downloaded_bytes = written;
                     downloaded_file = Some(out_file_full.to_string_lossy().to_string());
@@ -25315,14 +24930,30 @@ pub fn execute_open_geodata_query_with_progress(
                     downloaded_bytes = existing_bytes;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 } else {
-                    let auth = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
-                    let resp = execute_edl_manual_get(app_data_dir, &data_url, &auth, AUTH_ERR_MSG)?;
-                    let written = stream_http_to_validated_dest(
-                        resp,
-                        &fpath,
-                        science_download_max_bytes(&dataset, short_name),
-                        &format!("EARTHDATA_SCIENCE_DOWNLOAD ({short_name}/{item_id})"),
-                        |f| {
+                    let auth_mat = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
+                    let auth = crate::direct_download_bridge::transfer_auth_from_parts(
+                        auth_mat.bearer.as_deref(),
+                        auth_mat.basic.as_ref(),
+                    )?;
+                    let written = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
+                        crate::direct_download_bridge::DirectBridgeParams {
+                            app_data_dir,
+                            url: &data_url,
+                            dest: &fpath,
+                            domain_profile: insar_download::DomainProfile::AsfEarthdata,
+                            max_bytes: science_download_max_bytes(&dataset, short_name),
+                            expected_size: None,
+                            checksum: None,
+                            strict_part_context: false,
+                            allow_loopback: false,
+                            timeout_secs: 600,
+                            context_tag: &format!("EARTHDATA_SCIENCE_DOWNLOAD ({short_name}/{item_id})"),
+                            host_allowlist_fn: Some(is_trusted_edl_or_science_host),
+                            cancel_flag: None,
+                        },
+                        &auth,
+                        is_trusted_edl_redirect_host,
+                        |f, _| {
                             validate_science_artifact_open_file(f, ext)
                                 .map(|_| ())
                                 .map_err(|err| {
@@ -25335,7 +24966,18 @@ pub fn execute_open_geodata_query_with_progress(
                                     }
                                 })
                         },
-                    )?;
+                    )
+                    .map_err(|err| {
+                        if err.http_status == Some(401) || err.http_status == Some(403) {
+                            AUTH_ERR_MSG.to_owned()
+                        } else {
+                            crate::direct_download_bridge::format_direct_error(
+                                "EARTHDATA_SCIENCE_DOWNLOAD",
+                                err,
+                            )
+                        }
+                    })?
+                    .bytes_written;
 
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
@@ -25510,15 +25152,30 @@ pub fn execute_open_geodata_query_with_progress(
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 } else {
                     let auth_err = eo_dataset.earthdata_auth_error();
-                    let auth = resolve_earthdata_auth_materials(auth_err)?;
-                    let resp = execute_edl_manual_get(app_data_dir, &data_url, &auth, auth_err)?;
-                    fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                    let written = stream_http_to_validated_dest(
-                        resp,
-                        &fpath,
-                        MAX_SCIENCE_DOWNLOAD_BYTES,
-                        &format!("EARTHDATA_OPEN_EO_DOWNLOAD ({}/{item_id})", spec.code),
-                        |f| {
+                    let auth_mat = resolve_earthdata_auth_materials(auth_err)?;
+                    let auth = crate::direct_download_bridge::transfer_auth_from_parts(
+                        auth_mat.bearer.as_deref(),
+                        auth_mat.basic.as_ref(),
+                    )?;
+                    let written = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
+                        crate::direct_download_bridge::DirectBridgeParams {
+                            app_data_dir,
+                            url: &data_url,
+                            dest: &fpath,
+                            domain_profile: insar_download::DomainProfile::AsfEarthdata,
+                            max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                            expected_size: None,
+                            checksum: None,
+                            strict_part_context: false,
+                            allow_loopback: false,
+                            timeout_secs: 600,
+                            context_tag: &format!("EARTHDATA_OPEN_EO_DOWNLOAD ({}/{item_id})", spec.code),
+                            host_allowlist_fn: Some(is_trusted_edl_or_science_host),
+                            cancel_flag: None,
+                        },
+                        &auth,
+                        is_trusted_edl_redirect_host,
+                        |f, _| {
                             use std::io::{Read, Seek, SeekFrom};
                             f.seek(SeekFrom::Start(0))
                                 .map_err(|e| format!("READ_DOWNLOADED_GRANULE_FAILED: {e}"))?;
@@ -25531,7 +25188,18 @@ pub fn execute_open_geodata_query_with_progress(
                                 .map(|_| ())
                                 .map_err(|struct_err| format!("OPEN_EO_INVALID_STRUCTURE: {struct_err}"))
                         },
-                    )?;
+                    )
+                    .map_err(|err| {
+                        if err.http_status == Some(401) || err.http_status == Some(403) {
+                            auth_err.to_owned()
+                        } else {
+                            crate::direct_download_bridge::format_direct_error(
+                                "EARTHDATA_OPEN_EO_DOWNLOAD",
+                                err,
+                            )
+                        }
+                    })?
+                    .bytes_written;
 
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
@@ -26270,58 +25938,55 @@ pub fn execute_open_geodata_query_with_progress(
                         downloaded_bytes = existing_len;
                         downloaded_file = Some(out_file.to_string_lossy().to_string());
                     } else {
-                        let raw_dl_file = make_unique_tmp_path(&out_dir, &safe_frame, "tif");
-                        let mut raw_open_opt: Option<(fs::File, u64)> = None;
-                        let mut last_dl_err = String::new();
-                        for attempt in 0..3 {
-                            match execute_ssrf_guarded_get(
+                        let raw_dl_file = out_dir.join(format!("{safe_frame}.licsar_raw.tif"));
+                        let done = crate::direct_download_bridge::download_direct_validated(
+                            crate::direct_download_bridge::DirectBridgeParams {
                                 app_data_dir,
-                                &chosen_vs.tif_url,
-                                None,
-                                None,
-                                Some(is_trusted_builtin_geodata_host),
-                                false,
-                                120,
-                                "LICSAR_GEOTIFF",
-                            ) {
-                                Ok(resp) if resp.status().is_success() => {
-                                    fs::create_dir_all(&out_dir)
-                                        .map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                                    match stream_http_to_verified_open_file(
-                                        resp,
-                                        &raw_dl_file,
-                                        MAX_SCIENCE_DOWNLOAD_BYTES,
-                                        "LICSAR_GEOTIFF_DOWNLOAD",
-                                    ) {
-                                        Ok((f, written)) => {
-                                            downloaded_bytes = written;
-                                            raw_open_opt = Some((f, written));
-                                            break;
-                                        }
-                                        Err(e) => last_dl_err = e,
-                                    }
+                                url: &chosen_vs.tif_url,
+                                dest: &raw_dl_file,
+                                domain_profile: insar_download::DomainProfile::CometLicsar,
+                                max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                                expected_size: None,
+                                checksum: None,
+                                strict_part_context: false,
+                                allow_loopback: false,
+                                timeout_secs: 300,
+                                context_tag: "LICSAR_GEOTIFF_DOWNLOAD",
+                                host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                                cancel_flag: None,
+                            },
+                            &insar_download::TransferAuth::None,
+                            |f, _| {
+                                validate_tiff_ifd_structure_from_file(f).map(|_| ()).map_err(|err| {
+                                    format!(
+                                        "LICSAR_INVALID_TIFF_STRUCTURE: 下载的 LiCSAR 文件未通过 GeoTIFF IFD 结构校验 ({err})"
+                                    )
+                                })
+                            },
+                        )
+                        .map_err(|err| {
+                            if err.cancelled || err.paused {
+                                if err.cancelled {
+                                    let _ = fs::remove_file(&raw_dl_file);
                                 }
-                                Ok(resp) => last_dl_err = format!("HTTP {}", resp.status()),
-                                Err(e) => last_dl_err = e,
+                                return crate::direct_download_bridge::format_direct_error(
+                                    "LICSAR_GEOTIFF_DOWNLOAD",
+                                    err,
+                                );
                             }
-                            if attempt < 2 {
-                                sleep_cancellable(Duration::from_millis(600), "LICSAR_GEOTIFF")?;
+                            let _ = fs::remove_file(&raw_dl_file);
+                            if err.code == "VALIDATION_FAILED" {
+                                err.reason_zh
+                            } else {
+                                format!(
+                                    "LICSAR_GEOTIFF_DOWNLOAD_FAILED: 无法从 JASMIN 下载真实 GeoTIFF ({}): {}",
+                                    chosen_vs.tif_url,
+                                    err.reason_zh
+                                )
                             }
-                        }
-                        let Some((mut raw_file, _)) = raw_open_opt else {
-                            let _ = fs::remove_file(&raw_dl_file);
-                            return Err(format!(
-                                "LICSAR_GEOTIFF_DOWNLOAD_FAILED: 无法从 JASMIN 下载真实 GeoTIFF ({}): {last_dl_err}",
-                                chosen_vs.tif_url
-                            ));
-                        };
-                        if let Err(err) = validate_tiff_ifd_structure_from_file(&mut raw_file) {
-                            drop(raw_file);
-                            let _ = fs::remove_file(&raw_dl_file);
-                            return Err(format!(
-                                "LICSAR_INVALID_TIFF_STRUCTURE: 下载的 LiCSAR 文件未通过 GeoTIFF IFD 结构校验 ({err})"
-                            ));
-                        }
+                        })?;
+                        downloaded_bytes = done.bytes_written;
+                        let raw_file = open_file_readonly_nofollow(&raw_dl_file, "LICSAR_DOWNLOAD")?;
                         let raw_dev_ino = file_dev_ino(&raw_file);
                         #[cfg(not(unix))]
                         drop(raw_file);
@@ -26937,15 +26602,30 @@ pub fn execute_open_geodata_query_with_progress(
                     downloaded_bytes = existing_bytes;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 } else {
-                    let auth = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
-                    let dl_resp =
-                        execute_edl_manual_get(app_data_dir, &data_url, &auth, AUTH_ERR_MSG)?;
-                    let written = stream_http_to_validated_dest(
-                        dl_resp,
-                        &fpath,
-                        MAX_SCIENCE_DOWNLOAD_BYTES,
-                        &format!("NISAR_OE_DOWNLOAD ({item_id})"),
-                        |f| {
+                    let auth_mat = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
+                    let auth = crate::direct_download_bridge::transfer_auth_from_parts(
+                        auth_mat.bearer.as_deref(),
+                        auth_mat.basic.as_ref(),
+                    )?;
+                    let written = crate::direct_download_bridge::download_direct_validated_with_redirect_allowlist(
+                        crate::direct_download_bridge::DirectBridgeParams {
+                            app_data_dir,
+                            url: &data_url,
+                            dest: &fpath,
+                            domain_profile: insar_download::DomainProfile::AsfEarthdata,
+                            max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                            expected_size: None,
+                            checksum: None,
+                            strict_part_context: false,
+                            allow_loopback: false,
+                            timeout_secs: 600,
+                            context_tag: &format!("NISAR_OE_DOWNLOAD ({item_id})"),
+                            host_allowlist_fn: Some(is_trusted_edl_or_science_host),
+                            cancel_flag: None,
+                        },
+                        &auth,
+                        is_trusted_edl_redirect_host,
+                        |f, _| {
                             use std::io::{Read, Seek, SeekFrom};
                             f.seek(SeekFrom::Start(0))
                                 .map_err(|e| format!("READ_ORBIT_XML_FAILED: {e}"))?;
@@ -26968,7 +26648,18 @@ pub fn execute_open_geodata_query_with_progress(
                                 },
                             )
                         },
-                    )?;
+                    )
+                    .map_err(|err| {
+                        if err.http_status == Some(401) || err.http_status == Some(403) {
+                            AUTH_ERR_MSG.to_owned()
+                        } else {
+                            crate::direct_download_bridge::format_direct_error(
+                                "NISAR_OE_DOWNLOAD",
+                                err,
+                            )
+                        }
+                    })?
+                    .bytes_written;
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 }
@@ -29226,59 +28917,79 @@ pub fn execute_open_geodata_query_with_progress(
                     downloaded_bytes = existing_bytes;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 } else {
-                    let mut dl_resp = None;
+                    let mut written_opt: Option<u64> = None;
                     for attempt in 0..4 {
-                        let r = execute_ssrf_guarded_get(
-                            app_data_dir,
-                            data_url,
-                            Some(bearer_tok.as_str()),
-                            None,
-                            Some(is_trusted_builtin_geodata_host),
-                            false,
-                            1800,
-                            "BHOONIDHI_SBAND",
+                        let auth = insar_download::TransferAuth::bearer(bearer_tok.as_str())
+                            .map_err(|e| format!("BHOONIDHI_UNAUTHORIZED: {e}"))?;
+                        let res = crate::direct_download_bridge::download_direct_validated(
+                            crate::direct_download_bridge::DirectBridgeParams {
+                                app_data_dir,
+                                url: data_url,
+                                dest: &fpath,
+                                domain_profile: insar_download::DomainProfile::IsroBhoonidhi,
+                                max_bytes: 8 * 1024 * 1024 * 1024,
+                                expected_size: None,
+                                checksum: None,
+                                strict_part_context: false,
+                                allow_loopback: false,
+                                timeout_secs: 1800,
+                                context_tag: &format!("BHOONIDHI_SBAND_DOWNLOAD ({item_id})"),
+                                host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                                cancel_flag: None,
+                            },
+                            &auth,
+                            |f, _| {
+                                validate_hdf5_superblock_from_file(f).map(|_| ()).map_err(|err| {
+                                    format!(
+                                        "BHOONIDHI_INVALID_HDF5_STRUCTURE: 下载的 {item_id} 未通过 HDF5 结构校验 ({err})"
+                                    )
+                                })
+                            },
                         );
-                        match r {
-                            Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt < 3 => {
+                        match res {
+                            Ok(done) => {
+                                written_opt = Some(done.bytes_written);
+                                break;
+                            }
+                            Err(err) if err.cancelled || err.paused => {
+                                return Err(crate::direct_download_bridge::format_direct_error(
+                                    &format!("BHOONIDHI_SBAND_DOWNLOAD ({item_id})"),
+                                    err,
+                                ));
+                            }
+                            Err(err) if err.http_status == Some(401) && attempt < 3 => {
                                 let (nt, ng) = sess_guard.refresh_after_rejection(tok_gen)?;
                                 bearer_tok = nt;
                                 tok_gen = ng;
                                 continue;
                             }
-                            Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 3 => {
-                                sleep_cancellable(Duration::from_secs(35), "BHOONIDHI_SBAND")?;
+                            Err(err) if err.http_status == Some(429) && attempt < 3 => {
+                                let wait = Duration::from_secs(
+                                    insar_download::bhoonidhi_rate_limit_cooldown_remaining_secs()
+                                        .unwrap_or(35),
+                                );
+                                sleep_cancellable(wait, "BHOONIDHI_SBAND")?;
                                 continue;
                             }
-                            Ok(resp) if resp.status().is_success() => {
-                                dl_resp = Some(resp);
-                                break;
+                            Err(err) if err.code == "VALIDATION_FAILED" => {
+                                return Err(err.reason_zh);
                             }
-                            Ok(resp) => {
+                            Err(err) if err.http_status.is_some() => {
                                 return Err(format!(
                                     "BHOONIDHI_DOWNLOAD_HTTP_ERROR ({item_id}): HTTP {}",
-                                    resp.status()
+                                    err.http_status.unwrap_or(0)
                                 ));
                             }
-                            Err(e) => {
-                                return Err(format!("BHOONIDHI_DOWNLOAD_NETWORK_FAILED ({item_id}): {e}"));
+                            Err(err) => {
+                                return Err(format!(
+                                    "BHOONIDHI_DOWNLOAD_NETWORK_FAILED ({item_id}): {}",
+                                    err.reason_zh
+                                ));
                             }
                         }
                     }
-                    let resp = dl_resp.ok_or_else(|| format!("BHOONIDHI_DOWNLOAD_RATE_LIMITED ({item_id})"))?;
-                    fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                    let written = stream_http_to_validated_dest(
-                        resp,
-                        &fpath,
-                        8 * 1024 * 1024 * 1024,
-                        &format!("BHOONIDHI_SBAND_DOWNLOAD ({item_id})"),
-                        |f| {
-                            validate_hdf5_superblock_from_file(f).map(|_| ()).map_err(|err| {
-                                format!(
-                                    "BHOONIDHI_INVALID_HDF5_STRUCTURE: 下载的 {item_id} 未通过 HDF5 结构校验 ({err})"
-                                )
-                            })
-                        },
-                    )?;
+                    let written = written_opt
+                        .ok_or_else(|| format!("BHOONIDHI_DOWNLOAD_RATE_LIMITED ({item_id})"))?;
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 }
@@ -32760,7 +32471,12 @@ fn cleanup_external_item_part_safely(output_root: &Path, task_id: &str, item_id:
         let name_ok = part_path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.') && n.ends_with(".eostage.part"));
+            .is_some_and(|n| {
+                n.starts_with('.')
+                    && (n.ends_with(".eostage.part")
+                        || n.ends_with(".eostage-stage")
+                        || n.ends_with(".eostage-stage.part"))
+            });
         let under_root = part_path.is_absolute()
             && !part_path
                 .components()
@@ -32773,6 +32489,7 @@ fn cleanup_external_item_part_safely(output_root: &Path, task_id: &str, item_id:
                     }
             });
         if name_ok && under_root {
+            insar_download::cleanup_staging_artifacts(&part_path);
             remove_external_part_and_meta(&part_path, Some(&meta_path));
             return;
         }
@@ -34987,24 +34704,24 @@ fn execute_noaa_aws_weather_query(
                 downloaded_bytes = existing_bytes;
                 downloaded_file = Some(dest.to_string_lossy().to_string());
             } else {
-                let resp = execute_ssrf_guarded_get(
-                    app_data_dir,
-                    dl_url,
-                    None,
-                    None,
-                    Some(is_trusted_builtin_geodata_host),
-                    false,
-                    180,
-                    "NOAA_GOES",
-                )?
-                .error_for_status()
-                .map_err(|e| format!("NOAA_GOES_HTTP_ERROR: {e}"))?;
-                let written = stream_http_to_validated_dest(
-                    resp,
-                    &dest,
-                    512 * 1024 * 1024,
-                    &format!("NOAA_GOES ({item_id})"),
-                    |f| {
+                let written = crate::direct_download_bridge::download_direct_validated(
+                    crate::direct_download_bridge::DirectBridgeParams {
+                        app_data_dir,
+                        url: dl_url,
+                        dest: &dest,
+                        domain_profile: insar_download::DomainProfile::AwsOpenData,
+                        max_bytes: 512 * 1024 * 1024,
+                        expected_size: None,
+                        checksum: None,
+                        strict_part_context: false,
+                        allow_loopback: false,
+                        timeout_secs: 180,
+                        context_tag: &format!("NOAA_GOES ({item_id})"),
+                        host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                        cancel_flag: None,
+                    },
+                    &insar_download::TransferAuth::None,
+                    |f, _| {
                         validate_netcdf_or_hdf5_structure_from_file(f)
                             .map(|_| ())
                             .map_err(|err| {
@@ -35013,7 +34730,11 @@ fn execute_noaa_aws_weather_query(
                                 )
                             })
                     },
-                )?;
+                )
+                .map_err(|err| {
+                    crate::direct_download_bridge::format_direct_error("NOAA_GOES", err)
+                })?
+                .bytes_written;
                 downloaded_bytes = written;
                 downloaded_file = Some(dest.to_string_lossy().to_string());
             }
@@ -35205,29 +34926,31 @@ fn execute_noaa_aws_weather_query(
             downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else if tool_name_eq(req, "full") {
-            let resp = execute_ssrf_guarded_get(
-                app_data_dir,
-                grib_url,
-                None,
-                None,
-                Some(is_trusted_builtin_geodata_host),
-                false,
-                240,
-                "NOAA_GFS_FULL",
-            )?
-            .error_for_status()
-            .map_err(|e| format!("NOAA_GFS_HTTP_ERROR: {e}"))?;
-            let written = stream_http_to_validated_dest(
-                resp,
-                &dest,
-                1024 * 1024 * 1024,
-                &format!("NOAA_GFS ({item_id})"),
-                |f| {
+            let written = crate::direct_download_bridge::download_direct_validated(
+                crate::direct_download_bridge::DirectBridgeParams {
+                    app_data_dir,
+                    url: grib_url,
+                    dest: &dest,
+                    domain_profile: insar_download::DomainProfile::AwsOpenData,
+                    max_bytes: 1024 * 1024 * 1024,
+                    expected_size: None,
+                    checksum: None,
+                    strict_part_context: false,
+                    allow_loopback: false,
+                    timeout_secs: 240,
+                    context_tag: &format!("NOAA_GFS ({item_id})"),
+                    host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                    cancel_flag: None,
+                },
+                &insar_download::TransferAuth::None,
+                |f, _| {
                     validate_grib2_file_from_file(f)
                         .map(|_| ())
                         .map_err(|err| format!("NOAA_GFS_INVALID_GRIB2: {item_id} ({err})"))
                 },
-            )?;
+            )
+            .map_err(|err| crate::direct_download_bridge::format_direct_error("NOAA_GFS", err))?
+            .bytes_written;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
@@ -35940,25 +35663,27 @@ fn execute_overture_maps_query(
         let have_valid_parquet =
             dest_parquet.is_file() && validate_parquet_file_magic(&dest_parquet).is_ok();
         if !have_valid_parquet {
-            let resp = execute_ssrf_guarded_get(
-                app_data_dir,
-                aws_href,
-                None,
-                None,
-                Some(is_trusted_builtin_geodata_host),
-                false,
-                300,
-                "OVERTURE",
-            )?
-            .error_for_status()
-            .map_err(|e| format!("OVERTURE_HTTP_ERROR: {e}"))?;
-            let written = stream_http_to_validated_dest(
-                resp,
-                &dest_parquet,
-                2 * 1024 * 1024 * 1024,
-                &format!("OVERTURE ({item_id})"),
-                validate_parquet_file_magic_from_file,
-            )?;
+            let written = crate::direct_download_bridge::download_direct_validated(
+                crate::direct_download_bridge::DirectBridgeParams {
+                    app_data_dir,
+                    url: aws_href,
+                    dest: &dest_parquet,
+                    domain_profile: insar_download::DomainProfile::AwsOpenData,
+                    max_bytes: 2 * 1024 * 1024 * 1024,
+                    expected_size: None,
+                    checksum: None,
+                    strict_part_context: false,
+                    allow_loopback: false,
+                    timeout_secs: 300,
+                    context_tag: &format!("OVERTURE ({item_id})"),
+                    host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
+                    cancel_flag: None,
+                },
+                &insar_download::TransferAuth::None,
+                |f, _| validate_parquet_file_magic_from_file(f),
+            )
+            .map_err(|err| crate::direct_download_bridge::format_direct_error("OVERTURE", err))?
+            .bytes_written;
             downloaded_bytes = written;
         } else {
             already_exists = true;
@@ -52813,40 +52538,6 @@ mod raster_probe_source_tests {
             ActiveExternalWorkerGuard::try_acquire_in(&registry, task_id).is_some(),
             "after release, a subsequent submit/resume must acquire immediately"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_external_part_file_nofollow_rejects_symlink_and_preserves_target() {
-        let root = std::env::temp_dir().join(format!(
-            "eostage-ext-part-nofollow-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp dir");
-        let target = root.join("innocent.txt");
-        fs::write(&target, b"keep-me").expect("write target");
-        let part_link = root.join(".scene.tiff.eostage.part");
-        std::os::unix::fs::symlink(&target, &part_link).expect("create symlink");
-
-        let err_fresh = open_external_part_file_nofollow(&root, &part_link, false, "TEST_NOFOLLOW")
-            .expect_err("fresh open must reject symlink");
-        assert!(!err_fresh.is_empty());
-        assert_eq!(
-            fs::read(&target).expect("target intact"),
-            b"keep-me",
-            "symlink target must never be truncated"
-        );
-
-        let err_resume = open_external_part_file_nofollow(&root, &part_link, true, "TEST_NOFOLLOW")
-            .expect_err("resume open must reject symlink");
-        assert!(!err_resume.is_empty());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

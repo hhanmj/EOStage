@@ -1,5 +1,8 @@
 import { formatByteSize } from "@/lib/formatByteSize";
-import { isContinentalPassSwotFootprint } from "@/lib/asfFullSceneTask";
+import {
+  isContinentalPassSwotFootprint,
+  isSwotSceneRow,
+} from "@/lib/asfFullSceneTask";
 import { metersPerPixel, resolveMetricScale } from "@/lib/mapScale";
 import { uniqueAttributionLinks } from "@/lib/mapAttribution";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
@@ -3110,8 +3113,16 @@ function WorkbenchMapComponent({
           (overlayUrl.length > 0 && layer.previewDataUrl?.trim() === overlayUrl)),
     );
   }, [effectiveGeodataOverlay, geeLayerSnap.layers]);
+  const isGeodataOverlayNonGeoSwotChart = useMemo(() => {
+    if (!effectiveGeodataOverlay || effectiveGeodataOverlay.tileUrlTemplate) return false;
+    const id = effectiveGeodataOverlay.id || "";
+    if (/^SWOT_L2_HR_/i.test(id)) return true;
+    const matched = scenes.find((s) => s.scene_id === id || s.product_key === id);
+    return Boolean(matched && isSwotSceneRow(matched));
+  }, [effectiveGeodataOverlay, scenes]);
   const hasGeodataOverlayAvailable = Boolean(
     effectiveGeodataOverlay &&
+      !isGeodataOverlayNonGeoSwotChart &&
       !isGeodataOverlayDuplicatedByPinned &&
       !isGeodataOverlayDuplicatedByGeeTileLayer &&
       (effectiveGeodataOverlay.tileUrlTemplate ||

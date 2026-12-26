@@ -405,7 +405,11 @@ import type {
 } from "@/lib/generated/v3-contracts";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { sceneRowToSnapshotItem } from "@/shell/api/rowProjection";
-import { asfFullSceneTaskItemFromScene } from "@/lib/asfFullSceneTask";
+import {
+  asfFullSceneTaskItemFromScene,
+  isNonGeoreferencedChartPreview,
+  SWOT_L2_HYDROLOGY_RESOURCE_ID,
+} from "@/lib/asfFullSceneTask";
 import {
   listSources,
   getSourceViews,
@@ -2341,6 +2345,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       (selectedSceneId ? scenes.find((s) => s.scene_id === selectedSceneId) : undefined) ??
       scenes[0];
     if (!activeScene) {
+      setGeodataRasterOverlay((prev) => (prev?.tileUrlTemplate ? prev : null));
+      return;
+    }
+    // SWOT L2 browse PNGs are opaque non-georeferenced Matplotlib charts; never auto-mount them
+    // onto MapLibre via the generic geodataRasterOverlay fallback.
+    if (
+      activeResourceId === SWOT_L2_HYDROLOGY_RESOURCE_ID ||
+      isNonGeoreferencedChartPreview(activeScene)
+    ) {
       setGeodataRasterOverlay((prev) => (prev?.tileUrlTemplate ? prev : null));
       return;
     }

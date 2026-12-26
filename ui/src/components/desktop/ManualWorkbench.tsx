@@ -25,7 +25,11 @@ import {
   MessageSquarePlus,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
-import { countHiddenContinentalPassSwotFootprints } from "@/lib/asfFullSceneTask";
+import { emitTopToast } from "@/components/ui/TopCenterToast";
+import {
+  countHiddenContinentalPassSwotFootprints,
+  isContinentalPassSpan,
+} from "@/lib/asfFullSceneTask";
 import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
@@ -685,6 +689,13 @@ export function ManualWorkbench({
     });
   }, [focusBoundsRequest]);
   const handleFocusScene = useCallback((scene: SceneRow) => {
+    if (isContinentalPassSpan(scene) && Boolean(workingAoi)) {
+      emitTopToast({
+        text: t("mapWorkbench.results.swotContinentalPassSelectedHint"),
+        tone: "neutral",
+      });
+      return;
+    }
     const bbox = resolveSceneFocusBbox(scene);
     if (!bbox) return;
     sceneFocusNonceRef.current += 1;
@@ -692,7 +703,7 @@ export function ManualWorkbench({
       bbox,
       nonce: sceneFocusNonceRef.current,
     });
-  }, []);
+  }, [workingAoi, t]);
   const [containerWidth, setContainerWidth] = useState(layoutWidth ?? 0);
   const [draggingSplitter, setDraggingSplitter] = useState<ManualColumnSplitter | null>(null);
 
@@ -2524,16 +2535,36 @@ export function ManualWorkbench({
         )}
 
         {/* 大陆级 SWOT Pass 范围默认隐藏提示条 */}
-        {countHiddenContinentalPassSwotFootprints(scenes) > 0 && (
-          <div
-            data-testid="swot-continental-pass-hint"
-            role="note"
-            className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary"
-          >
-            <Info className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-            <span className="truncate">{t("mapWorkbench.results.swotContinentalPassHint")}</span>
-          </div>
-        )}
+        {(() => {
+          const selectedRowObj = selectedSceneId
+            ? scenes.find((s) => s.scene_id === selectedSceneId) ?? null
+            : null;
+          if (selectedRowObj && isContinentalPassSpan(selectedRowObj)) {
+            return (
+              <div
+                data-testid="swot-continental-pass-selected-hint"
+                role="note"
+                className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-sp-warning-bg/70 border-b border-sp-line text-xs text-sp-warning-text"
+              >
+                <Info className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("mapWorkbench.results.swotContinentalPassSelectedHint")}</span>
+              </div>
+            );
+          }
+          if (countHiddenContinentalPassSwotFootprints(scenes) > 0) {
+            return (
+              <div
+                data-testid="swot-continental-pass-hint"
+                role="note"
+                className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary"
+              >
+                <Info className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                <span className="truncate">{t("mapWorkbench.results.swotContinentalPassHint")}</span>
+              </div>
+            );
+          }
+          return null;
+        })()}
 
         {/* 组级地图范围隐藏/Solo 提醒横幅 */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" && (

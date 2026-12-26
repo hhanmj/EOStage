@@ -701,13 +701,24 @@ fn normalized_path_segments(path: &Path) -> Vec<String> {
         .collect()
 }
 
+fn is_windows_drive_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn path_starts_with_normalized(candidate: &Path, prefix: &Path) -> bool {
     let cand_segs = normalized_path_segments(candidate);
     let pref_segs = normalized_path_segments(prefix);
     if pref_segs.len() > cand_segs.len() {
         return false;
     }
-    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let both_windows_drives = cand_segs
+        .first()
+        .is_some_and(|seg| is_windows_drive_segment(seg))
+        && pref_segs
+            .first()
+            .is_some_and(|seg| is_windows_drive_segment(seg));
+    let case_insensitive = cfg!(any(windows, target_os = "macos")) || both_windows_drives;
     cand_segs.iter().zip(pref_segs.iter()).all(|(c, p)| {
         if case_insensitive {
             c.eq_ignore_ascii_case(p)

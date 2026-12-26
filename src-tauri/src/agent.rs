@@ -6108,6 +6108,27 @@ impl AgentHostState {
         )
         .map_err(agent_error)?;
         host.set_max_steps(16);
+        let active_ws_file = self.root.as_deref().map(|r| r.join("active_workspace_id"));
+        if let Some(ref path) = active_ws_file {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let candidate = raw.trim();
+                if !candidate.is_empty() {
+                    let valid = self
+                        .application
+                        .with_store(|store| {
+                            store
+                                .get_workspace(candidate)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|w| !w.archived)
+                        })
+                        .unwrap_or(false);
+                    if valid {
+                        host.set_active_workspace_id(Some(candidate.to_owned()));
+                    }
+                }
+            }
+        }
         if let Ok(notifier_slot) = self.notifier.lock() {
             if let Some(notifier) = notifier_slot.as_ref() {
                 host.set_notifier(Arc::clone(notifier));

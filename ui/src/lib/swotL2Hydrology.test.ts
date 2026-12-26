@@ -4,7 +4,12 @@ import assert from "node:assert/strict";
 import {
   asfFullSceneTaskItemFromScene,
   countHiddenContinentalPassSwotFootprints,
+  isContinentalPassSpan,
   isContinentalPassSwotFootprint,
+  isNonGeoreferencedChartPreview,
+  isSwotPassVectorProduct,
+  isSwotRasterProduct,
+  swotScaleKind,
   SWOT_L2_HYDROLOGY_RESOURCE_ID,
 } from "./asfFullSceneTask.ts";
 import { mapOpenGeodataResponseToScenes } from "./openGeodataSceneMapper.ts";
@@ -382,5 +387,62 @@ describe("SWOT L2 Terrestrial Hydrology (LakeSP / RiverSP / Raster) end-to-end U
       },
     } as any;
     assert.equal(isContinentalPassSwotFootprint(normalizedCross180WithGeom), false);
+  });
+
+  it("classifies SWOT chart previews, scale kinds, and >6 deg continental spans", () => {
+    const rasterScene = {
+      dataset: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      scene_id: "SWOT_L2_HR_Raster_100m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01",
+      file_name: "SWOT_L2_HR_Raster_100m_UTM48Q_N_x_x_x_060_396_057F_20261217T085343_20261217T085404_PID2_01.nc",
+      native_metadata: { subproduct: "Raster", resolution: "100m", geometry_source: "gpolygon" },
+      footprint_bbox: { west: 102.38, south: 22.77, east: 103.83, north: 24.1, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    const lakeSpScene = {
+      dataset: SWOT_L2_HYDROLOGY_RESOURCE_ID,
+      scene_id: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01",
+      file_name: "SWOT_L2_HR_LakeSP_Obs_060_396_AS_20261217T085000_20261217T090200_PID2_01.zip",
+      native_metadata: { subproduct: "LakeSP", geometry_source: "bounding_rectangle", is_continental_pass: true },
+      footprint_bbox: { west: 98.0, south: 1.0, east: 112.0, north: 48.0, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    const mediumPassScene = {
+      ...rasterScene,
+      footprint_bbox: { west: 100.0, south: 20.0, east: 107.0, north: 26.5, crs: "EPSG:4326" },
+    } as any;
+
+    assert.equal(isSwotRasterProduct(rasterScene), true);
+    assert.equal(isSwotPassVectorProduct(rasterScene), false);
+    assert.equal(isNonGeoreferencedChartPreview(rasterScene), true);
+    assert.equal(swotScaleKind(rasterScene), "tile_128km");
+    assert.equal(isContinentalPassSpan(rasterScene), false);
+
+    assert.equal(isSwotRasterProduct(lakeSpScene), false);
+    assert.equal(isSwotPassVectorProduct(lakeSpScene), true);
+    assert.equal(isNonGeoreferencedChartPreview(lakeSpScene), true);
+    assert.equal(swotScaleKind(lakeSpScene), "continental_pass_vector");
+    assert.equal(isContinentalPassSpan(lakeSpScene), true);
+
+    assert.equal(isContinentalPassSpan(mediumPassScene), true);
+
+    // Non-SWOT 10°x10° scenes (e.g. JRC GSW tile or high-latitude Sentinel-1) must NEVER be classified as SWOT continental pass.
+    const jrcTileScene = {
+      dataset: "science.jrc.gsw.v1",
+      scene_id: "occurrence_100E_30Nv1_4_2021",
+      file_name: "occurrence_100E_30Nv1_4_2021.tif",
+      native_metadata: {},
+      footprint_bbox: { west: 100.0, south: 20.0, east: 110.0, north: 30.0, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    const highLatS1Scene = {
+      dataset: "SENTINEL-1",
+      scene_id: "S1A_IW_SLC__1SDV_20261201T000000_001",
+      file_name: "S1A_IW_SLC__1SDV_20261201T000000_001.SAFE",
+      native_metadata: {},
+      footprint_bbox: { west: 10.0, south: 76.0, east: 19.0, north: 79.0, crs: "EPSG:4326" },
+      footprint_geojson: null,
+    } as any;
+    assert.equal(isContinentalPassSpan(jrcTileScene), false);
+    assert.equal(isContinentalPassSpan(highLatS1Scene), false);
   });
 });

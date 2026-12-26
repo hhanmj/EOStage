@@ -303,6 +303,14 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_open_local_file",
         "application_reveal_local_file",
         "application_reveal_local_directory",
+        "application_stat_local_files",
+        "application_generate_file_thumbnail",
+        "application_preview_file_artifact",
+        "application_open_local_file_with",
+        "application_save_local_file_as",
+        "application_copy_local_file_path",
+        "application_copy_local_files_to_clipboard",
+        "application_open_local_dir_in_terminal",
         "application_mapgis_inspect",
         "application_mapgis_convert",
         "application_open_geodata_query",
@@ -1229,5 +1237,89 @@ fn download_and_task_commands_stay_off_the_window_thread() {
             body.contains("tauri::async_runtime::spawn_blocking(move ||"),
             "{command} must execute blocking store/fs/opener work on blocking pool"
         );
+    }
+}
+
+#[test]
+fn p1e1_workspace_and_compute_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let ws_cmds = include_str!("../src/workspace_commands.rs");
+    let compute_cmds = include_str!("../src/compute_commands.rs");
+
+    for command in [
+        "workspace_v2_list",
+        "workspace_v2_get_detail",
+        "workspace_v2_create",
+        "workspace_v2_update",
+        "workspace_v2_archive",
+        "workspace_v2_delete",
+        "workspace_v2_select_active",
+        "workspace_v2_mounts_list",
+        "workspace_v2_mount_upsert",
+        "workspace_v2_mount_remove",
+        "workspace_v2_spatial_save",
+        "workspace_v2_spatial_update",
+        "workspace_v2_sync_manifest",
+        "workspace_v2_list_python_envs",
+        "workspace_v2_pick_directory",
+        "agent_run_steer",
+        "agent_run_steer_enqueue",
+        "agent_run_steer_list",
+        "agent_run_steer_withdraw",
+        "agent_run_steer_clear",
+        "agent_session_pinned_constraints_list",
+        "agent_session_pinned_constraints_upsert",
+        "agent_session_pinned_constraints_remove",
+    ] {
+        assert!(
+            shell.contains(&format!("workspace_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(ws_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        let is_alias = matches!(command, "workspace_v2_spatial_update" | "agent_run_steer");
+        if !is_alias {
+            assert!(
+                body.contains("validate_application_window(&window)?"),
+                "{command} must validate application window"
+            );
+            assert!(
+                body.contains("tauri::async_runtime::spawn_blocking(move ||"),
+                "{command} must run off the window thread"
+            );
+        }
+    }
+
+    for command in [
+        "compute_read_run_manifest",
+        "compute_read_lineage_entries",
+        "compute_read_workspace_lineage",
+        "compute_verify_lineage_chain",
+        "compute_read_quicklook_data_url",
+        "compute_export_repro_script",
+    ] {
+        assert!(
+            shell.contains(&format!("compute_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(compute_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        let is_alias = command == "compute_read_workspace_lineage";
+        if !is_alias {
+            assert!(
+                body.contains("validate_application_window(&window)?"),
+                "{command} must validate application window"
+            );
+            assert!(
+                body.contains("tauri::async_runtime::spawn_blocking(move ||"),
+                "{command} must run off the window thread"
+            );
+        }
     }
 }

@@ -2,6 +2,7 @@ import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
 import type { Bbox, Json, SceneRow } from "../bridge.ts";
 import { sceneProductKey } from "../sarProduct.ts";
 import { sceneFootprintRenderModel } from "../sceneFootprint.ts";
+import { isContinentalPassSpan } from "../asfFullSceneTask.ts";
 import { isOpticalScene, MAP_GENERAL_FOOTPRINT_COLOR, sceneFootprintColor } from "../sceneFootprintColor.ts";
 
 import type { SwipeRasterSpec } from "./maplibreSwipeLayers.ts";
@@ -743,6 +744,7 @@ export function buildGlobeLayers(input: {
         hovered: id === input.hoveredSceneId,
         color,
         isGeneral,
+        isContinentalPass: isContinentalPassSpan(scene),
         bbox: (() => {
           const fb = scene.footprint_bbox;
           if (

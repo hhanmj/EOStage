@@ -24,6 +24,7 @@ mod cdse_quicklook;
 mod checksum;
 mod credentials;
 mod destination_lease;
+pub mod direct_transfer;
 pub mod disk_guard;
 mod execution_policy;
 mod execution_policy_registry;
@@ -224,6 +225,11 @@ pub use destination_lease::{
     destination_lease_key_for_qualification_test, DestinationLeaseController,
     DestinationLeaseError, DestinationLeaseGuard, DestinationLeaseSnapshot, OpaqueDestinationKey,
 };
+pub use direct_transfer::{
+    cleanup_part_artifacts, cleanup_staging_artifacts, deterministic_staging_path_for,
+    DirectTransferError, DirectTransferFacade, DirectTransferProgress, DirectTransferRequest,
+    DirectTransferResult,
+};
 pub(crate) use execution_policy::evaluate_resolver_cutover_eligibility_with_artifact_validators;
 pub use execution_policy::{
     apply_nisar_overlay_policies, build_burst_frozen_asset_access, commit_nisar_overlay_policies,
@@ -257,8 +263,8 @@ pub use execution_policy_registry::{
     USGS_LANDSAT_C2_L2_RESOLVER_ID_V2,
 };
 pub use file_core::{
-    finalize_part, inspect_destination, inspect_destination_verified, inspect_resolved_destination,
-    open_part_for_transfer, open_part_preallocated_for_segmented,
+    cleanup_segment_temp_files, finalize_part, inspect_destination, inspect_destination_verified,
+    inspect_resolved_destination, open_part_for_transfer, open_part_preallocated_for_segmented,
     open_part_preallocated_for_segmented_with_caps, part_completed_bytes, part_path,
     plan_download_target, plan_sar_catalog_target, probe_volume_capabilities, read_exact_at,
     required_ssd_staging_bytes, DiskStagingMode, DownloadFileError, FilePreparation,
@@ -301,10 +307,10 @@ pub use hdf5_range_transfer::{
 };
 pub use http_transfer::{
     AcceptedPollBudget, AcceptedPollBudgetError, AuthRejection, BurstAuthEndpoints,
-    BurstPrewarmOutcome, BurstSessionError, EarthdataAuthProbeOutcome, HttpTransfer,
-    RedirectBudget, ResolvedTransferResult, ResolvedTransferSession, ResponseHostClass,
-    TransferAttemptLedger, TransferAuth, TransferOptions, TransferProgress, TransferRequest,
-    TransferRequestError, TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
+    BurstPrewarmOutcome, BurstSessionError, EarthdataAuthProbeOutcome, HostAllowlistFn,
+    HttpTransfer, RedirectBudget, ResolvedTransferResult, ResolvedTransferSession,
+    ResponseHostClass, TransferAttemptLedger, TransferAuth, TransferOptions, TransferProgress,
+    TransferRequest, TransferRequestError, TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
 };
 #[cfg(feature = "nisar-subset-live-acceptance")]
 #[doc(hidden)]

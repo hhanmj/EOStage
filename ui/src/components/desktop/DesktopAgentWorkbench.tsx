@@ -1,4 +1,5 @@
 import { taskOutputDir } from "@/shell/api/taskLogic";
+import { isContinentalPassSpan } from "@/lib/asfFullSceneTask";
 import { taskCardSizeLine } from "@/shell/api/taskCardLogic";
 import { formatRunStarted } from "@/shell/api/agentRunBadges";
 import {
@@ -47,6 +48,7 @@ import {
   Check,
   X,
   FileQuestion,
+  FolderOpen,
   Search,
   Settings,
   HelpCircle,
@@ -212,6 +214,7 @@ import { AgentErrorCard } from "./AgentErrorCard";
 import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
 import { AgentExportedFileResults } from "./ExportedFileCard";
+import { ArtifactFilesPanel } from "./artifacts/ArtifactFilesPanel";
 import { AgentStatusBadge } from "./agent/agentStatusPresentation";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import { AgentThinkingCard, UnifiedTurnProcessHeader } from "./agent/AgentThinkingCard";
@@ -1134,6 +1137,7 @@ interface MemoizedAssistantTurnRowProps {
   thinkingDurationMs: number | null;
   showElapsedWithoutText: boolean;
   exportedFiles: typeof EMPTY_EXPORTED_FILES;
+  onPreviewArtifact?: (file: typeof EMPTY_EXPORTED_FILES[number]) => void;
   isFinalReply: boolean;
   isRunning: boolean;
   onRetryTurn: (runId: string) => void;
@@ -1150,6 +1154,7 @@ const MemoizedAssistantTurnRow = React.memo(function MemoizedAssistantTurnRow({
   thinkingDurationMs,
   showElapsedWithoutText,
   exportedFiles,
+  onPreviewArtifact,
   isFinalReply,
   isRunning,
   onRetryTurn,
@@ -1175,7 +1180,7 @@ const MemoizedAssistantTurnRow = React.memo(function MemoizedAssistantTurnRow({
           />
         )}
         <AgentMarkdownRenderer content={text} />
-        <AgentExportedFileResults files={exportedFiles} />
+        <AgentExportedFileResults files={exportedFiles} onPreviewArtifact={onPreviewArtifact} />
         {isFinalReply && (
           <AgentMessageActionBar
             role="assistant"
@@ -1697,9 +1702,11 @@ export function DesktopAgentWorkbench({
   const [panelTab, setPanelTab] = useState<PanelTab>(() => {
     if (typeof window !== "undefined" && import.meta.env.DEV) {
       if (window.location.hash.includes("tab=task")) return "task";
+      if (window.location.hash.includes("tab=files")) return "files";
     }
     return "map";
   });
+  const [filesPanelSelectedPath, setFilesPanelSelectedPath] = useState<string | null>(null);
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
   const [hydratedBatchTotalCount, setHydratedBatchTotalCount] = useState<number | null>(null);
@@ -1877,6 +1884,20 @@ export function DesktopAgentWorkbench({
       }
     },
     [dockMode, onPanelOpenChange, onViewOnMap]
+  );
+
+  const handlePreviewArtifact = useCallback(
+    (file: (typeof EMPTY_EXPORTED_FILES)[number]) => {
+      if (file.path) {
+        setFilesPanelSelectedPath(file.path);
+      }
+      setPanelTab("files");
+      setDragPanelCollapsed(false);
+      setPanelIntent("file-preview");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+    },
+    [onPanelOpenChange]
   );
 
   const handleDrawRectAction = useCallback(() => {
@@ -4486,6 +4507,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [classifiedItems],
   );
 
+  const sessionExportedFiles = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<(typeof EMPTY_EXPORTED_FILES)[number]> = [];
+    for (const list of exportedFilesByReplyIndex.values()) {
+      for (const file of list) {
+        if (!file.path || seen.has(file.path)) continue;
+        seen.add(file.path);
+        out.push(file);
+      }
+    }
+    return out;
+  }, [exportedFilesByReplyIndex]);
+
   // 记录所有已被 confirm_card 或 plan_card 消费的 plan_id，防止 progress_card 产生冗余「状态：执行中/已完成」行
   const allConfirmPlanIds = useMemo(() => {
     const set = new Set<string>();
@@ -6974,6 +7008,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             })}
             taskTitle={t("agent.workbench.tasksTitle", { count: agentTasks.length })}
             taskLabel={t("agent.workbench.workAndResults", { count: sessionTaskCount })}
+            filesLabel={t("agent.filesPanel.tabLabel")}
           />
 
           {panelMode === "docked" ? (
@@ -6983,9 +7018,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
               aria-label={t("agent.workbench.collapsePanel")}
               title={t("agent.workbench.collapsePanel")}
               onClick={() => handleClosePanel("button")}
-              className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-black/[0.06] dark:hover:bg-white/10 hover:text-sp-text cursor-pointer transition-colors shrink-0"
+              className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text/75 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/10 hover:text-sp-text cursor-pointer transition-colors shrink-0"
             >
-              <ChevronRight className="w-3.5 h-3.5" />
+              <ChevronRight className="w-3.5 h-3.5" strokeWidth={2} />
             </button>
           ) : (
             <button
@@ -7399,7 +7434,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         const target = id
                           ? effectiveScenes.find((s) => s.scene_id === id)
                           : null;
-                        if (target?.footprint_bbox) {
+                        if (
+                          target?.footprint_bbox &&
+                          !(isContinentalPassSpan(target) && Boolean(workbenchAoi))
+                        ) {
                           triggerFocusBounds(target.footprint_bbox);
                         }
                       }}
@@ -7581,6 +7619,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
               />
             </div>
+          )}
+
+          {panelTab === "files" && (
+            <ArtifactFilesPanel
+              files={sessionExportedFiles}
+              selectedPath={filesPanelSelectedPath}
+              onSelectPath={setFilesPanelSelectedPath}
+            />
           )}
         </div>
       </aside>
@@ -8262,6 +8308,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               exportedFiles={
                                 exportedFilesByReplyIndex.get(idx) ?? EMPTY_EXPORTED_FILES
                               }
+                              onPreviewArtifact={handlePreviewArtifact}
                               isFinalReply={isFinalReply}
                               isRunning={activeRunId === item.run_id}
                               onRetryTurn={handleRetryTurn}
@@ -8489,6 +8536,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               <AgentConclusionCard
                                 item={item}
                                 exportedFiles={exportedFilesByReplyIndex.get(idx) ?? []}
+                                onPreviewArtifact={handlePreviewArtifact}
                                 agentTasks={agentTasks}
                                 suppressedTaskIds={taskCardLedger.suppressedTaskIdsByConclusionIdx.get(idx)}
                                 isEvidenceExpanded={expandedEvidences[item.run_id] || false}
@@ -9269,6 +9317,7 @@ interface AdaptivePanelPillNavbarProps {
   resultsLabel: string;
   taskTitle: string;
   taskLabel: string;
+  filesLabel: string;
 }
 
 function AdaptivePanelPillNavbar({
@@ -9278,6 +9327,7 @@ function AdaptivePanelPillNavbar({
   resultsLabel,
   taskTitle,
   taskLabel,
+  filesLabel,
 }: AdaptivePanelPillNavbarProps) {
   const [hoveredTab, setHoveredTab] = useState<PanelTab | null>(null);
   const [focusedTab, setFocusedTab] = useState<PanelTab | null>(null);
@@ -9286,17 +9336,20 @@ function AdaptivePanelPillNavbar({
     map: null,
     results: null,
     task: null,
+    files: null,
   });
   const labelRefs = useRef<Record<PanelTab, HTMLSpanElement | null>>({
     map: null,
     results: null,
     task: null,
+    files: null,
   });
 
   const [labelWidths, setLabelWidths] = useState<Record<PanelTab, number>>({
     map: 28,
     results: 64,
     task: 76,
+    files: 36,
   });
 
   const items = useMemo(
@@ -9323,8 +9376,15 @@ function AdaptivePanelPillNavbar({
           title: taskTitle,
           ariaLabel: taskLabel,
         },
+        {
+          key: "files" as const,
+          icon: FolderOpen,
+          label: filesLabel,
+          title: filesLabel,
+          ariaLabel: filesLabel,
+        },
       ] as const,
-    [mapLabel, resultsLabel, taskTitle, taskLabel]
+    [mapLabel, resultsLabel, taskTitle, taskLabel, filesLabel]
   );
 
   useEffect(() => {
@@ -9333,6 +9393,7 @@ function AdaptivePanelPillNavbar({
         map: 28,
         results: 64,
         task: 76,
+        files: 36,
       };
       for (const item of items) {
         const el = labelRefs.current[item.key];
@@ -9345,7 +9406,8 @@ function AdaptivePanelPillNavbar({
       setLabelWidths((prev) =>
         prev.map === next.map &&
         prev.results === next.results &&
-        prev.task === next.task
+        prev.task === next.task &&
+        prev.files === next.files
           ? prev
           : next
       );

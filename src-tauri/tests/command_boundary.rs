@@ -328,6 +328,38 @@ fn local_burst_to_safe_commands_are_typed_async_and_registered() {
     );
     assert!(commands.contains("pub async fn application_reveal_local_directory"));
     assert!(shell.contains("commands::application_reveal_local_directory"));
+    for name in [
+        "application_stat_local_files",
+        "application_generate_file_thumbnail",
+        "application_preview_file_artifact",
+        "application_open_local_file_with",
+        "application_save_local_file_as",
+        "application_copy_local_file_path",
+        "application_copy_local_files_to_clipboard",
+        "application_open_local_dir_in_terminal",
+    ] {
+        assert_eq!(
+            nearest_tauri_command_attribute(commands, name),
+            "#[tauri::command]"
+        );
+        let sig = format!("pub async fn {name}");
+        let start = commands
+            .find(&sig)
+            .unwrap_or_else(|| panic!("missing command {name}"));
+        let body = &commands[start..(start + 1_200).min(commands.len())];
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{name} must guard window origin"
+        );
+        assert!(
+            body.contains("spawn_blocking"),
+            "{name} must offload blocking I/O / OS calls"
+        );
+        assert!(
+            shell.contains(&format!("commands::{name}")),
+            "{name} must be registered in lib.rs"
+        );
+    }
     assert!(commands.contains("validate_local_directory_action_target"));
     assert!(local_file_actions.contains("pub fn validate_local_directory_action_target"));
     assert!(local_file_actions.contains("pub fn reveal_local_directory"));
