@@ -1167,7 +1167,7 @@ export function AgentModelPicker({
     <div
       ref={containerRef}
       className={cn(
-        "relative min-w-0 shrink",
+        "relative min-w-[96px] shrink",
         compact
           ? "max-w-[220px] @min-[620px]:max-w-[240px] @min-[760px]:max-w-[260px]"
           : "max-w-[220px] @min-[480px]:max-w-[240px] @min-[680px]:max-w-[260px]"

@@ -1292,10 +1292,10 @@ export function AgentComposer({
             </div>
           )}
 
-          {/* Bottom `ComposerToolbar` — 单行不换行 */}
+          {/* Bottom `ComposerToolbar` — 窄栏下允许优雅折行，避免挤扁模型选择器 */}
           <div
             data-testid="agent-composer-toolbar"
-            className="flex flex-nowrap items-center justify-between gap-2 pt-1 min-w-0"
+            className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pt-1 min-w-0"
           >
             {/* Left: `+` Attach, `[/]` Slash Skills, `SlidersHorizontal + Agent` Permission */}
             <div className="flex items-center gap-0.5 shrink-0">

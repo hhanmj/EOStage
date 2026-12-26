@@ -73,8 +73,9 @@ function formatHumanEvidenceRefLabel(
   agentTasks: ApplicationTask[]
 ): string {
   const rawLabel = (rf.label || "").trim();
+  const refId = typeof rf.id === "string" ? rf.id.trim() : "";
   if (rf.kind === "batch") {
-    const mapped = batchLabelsById?.[rf.id]?.trim();
+    const mapped = batchLabelsById?.[refId]?.trim();
     if (mapped) return mapped;
     if (rawLabel && !RAW_BATCH_UUID_RE.test(rawLabel)) {
       return rawLabel;
@@ -85,7 +86,9 @@ function formatHumanEvidenceRefLabel(
   }
   if (rf.kind === "task") {
     const matched = agentTasks.find(
-      (tk) => tk.task_id === rf.id || (tk as { id?: string }).id === rf.id
+      (tk) =>
+        (typeof tk.task_id === "string" && tk.task_id.trim() === refId) ||
+        (typeof (tk as { id?: string }).id === "string" && (tk as { id?: string }).id?.trim() === refId)
     );
     if (matched?.name?.trim()) {
       return matched.name.trim();
@@ -95,7 +98,7 @@ function formatHumanEvidenceRefLabel(
     }
     return `下载任务记录 #${index + 1}`;
   }
-  return rawLabel || rf.id;
+  return rawLabel || refId;
 }
 
 export function AgentConclusionCard({

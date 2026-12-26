@@ -173,6 +173,7 @@ export function GeeLayerStackHud({
   suppressExpandedStack = false,
   hideFloatingStack = false,
   onRequestExpandStack,
+  hasExternalTopRightToolbar = false,
 }: {
   workspaceId?: MapWorkspaceId;
   swipeLeftLayer?: MapSwipeLayerSpec | null;
@@ -189,6 +190,7 @@ export function GeeLayerStackHud({
   /** When true, renders only the swipe divider & status bar (zero competing floating layer stack). */
   hideFloatingStack?: boolean;
   onRequestExpandStack?: () => void;
+  hasExternalTopRightToolbar?: boolean;
 } = {}) {
   const { t } = useI18n();
   const { layers, swipe } = useGeeLayerStore(workspaceId);
@@ -351,8 +353,13 @@ export function GeeLayerStackHud({
   const hasLocalLayers = layers.some(
     (l) => getLayerSourceBadgeKind(l) !== "gee_cloud"
   );
-  const swipeBadgesTopClass =
-    hasTopSplitHeader && hasControlledPin && onClearSwipe ? "top-24" : "top-14";
+  const swipeBadgesTopClass = hasExternalTopRightToolbar
+    ? hasControlledPin && onClearSwipe
+      ? "top-[8.5rem]"
+      : "top-24"
+    : hasTopSplitHeader && hasControlledPin && onClearSwipe
+      ? "top-24"
+      : "top-14";
   const effectivePanelOpen = panelOpen && !suppressExpandedStack;
 
   return (
@@ -446,7 +453,7 @@ export function GeeLayerStackHud({
         <div
           className={cn(
             "pointer-events-none absolute left-16 right-36 z-[630] flex justify-center",
-            hasTopSplitHeader ? "top-14" : "top-3"
+            hasExternalTopRightToolbar ? "top-24" : hasTopSplitHeader ? "top-14" : "top-3"
           )}
         >
           <div

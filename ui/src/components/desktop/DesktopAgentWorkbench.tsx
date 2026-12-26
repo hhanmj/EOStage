@@ -6023,7 +6023,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
     const knownTaskIds = new Set<string>();
     for (const tk of agentTasks) {
-      if (tk.task_id) knownTaskIds.add(tk.task_id);
+      const tid = typeof tk.task_id === "string" ? tk.task_id.trim() : "";
+      if (tid) knownTaskIds.add(tid);
     }
     return buildSessionTaskCardLedger(classifiedItems, createdTaskIdsByPlan, {
       suppressedIndices: turnProcessMeta.suppressedDuplicateTerminalIndices,
@@ -7530,9 +7531,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   chrome="panel"
                   resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator || dockMode === "full"}
                   disableSceneHoverCard
-                  verticalTopRightControls
+                  hasExternalTopRightToolbar={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable}
                   topOverlayOffsetClass="top-3"
-                  stackPopoverTopClass="top-14"
+                  stackPopoverTopClass={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable ? "top-24" : "top-14"}
                   fitScope="aoi-and-results"
                   lockViewportOnSceneChange={true}
                   popupTitleMode="display_name"
@@ -7619,7 +7620,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable) && (
                   <div
                     data-testid="agent-map-top-toolbar"
-                    className="pointer-events-none absolute top-12 right-3 z-[750] flex max-w-[calc(100%-4.5rem)] flex-wrap items-center justify-end gap-1.5"
+                    className="pointer-events-none absolute top-12 right-3 z-[635] flex max-w-[calc(100%-4.5rem)] flex-wrap items-center justify-end gap-1.5"
                   >
                     {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentGeeLayers) && (
                       <span
@@ -7629,8 +7630,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" aria-hidden="true" />
                         <span>
                           {hasAgentGeeLayers
-                            ? `来自当前对话 · ${agentGeeLayerSnap.layers.length} 个云端/矢量图层`
-                            : "当前对话研究区"}
+                            ? t("agent.workbench.mapProvenanceLayers", {
+                                count: agentGeeLayerSnap.layers.length,
+                              })
+                            : t("agent.workbench.mapProvenanceStudyArea")}
                         </span>
                       </span>
                     )}
@@ -7662,11 +7665,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             effectiveActiveBatchId
                           )
                         }
-                        title="将当前对话结果同步到地图工作台"
+                        title={t("agent.workbench.syncToMapWorkbenchTitle")}
                         className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text-secondary hover:text-sp-text inline-flex items-center gap-1.5 shadow-overlay backdrop-blur-md transition-colors cursor-pointer"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
-                        <span>同步到地图工作台</span>
+                        <span>{t("agent.workbench.syncToMapWorkbench")}</span>
                       </button>
                     )}
                     {hasMapPreviewAvailable && (
@@ -9604,7 +9607,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <div
                   data-testid="eo-timeline-ticks"
                   aria-label={t("agent.workbench.timelineTicksAria")}
-                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 z-10 flex flex-col items-end gap-2 py-2.5"
+                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 z-10 flex max-h-[calc(100%-5.5rem)] overflow-hidden flex-col items-end gap-2 py-2.5"
                 >
                   {classifiedItems.map((item, idx) => {
                     const isUserMsg = item.kind === "message" && item.role === "user";

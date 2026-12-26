@@ -60,7 +60,7 @@ export const panels = {
     ascending: "升轨",
     descending: "降轨",
     optical: "光学",
-    footprintHoverHint: "悬停行高亮足迹，点足迹定位到行",
+    footprintHoverHint: "悬停行高亮范围，点范围定位到行",
     sameTrackList: "同幅影像清单",
     close: "关闭",
     trueColorTiles: "真彩瓦片",
