@@ -21,6 +21,8 @@ import {
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { openExternalUrl, type Bbox } from "@/lib/bridge";
+import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
+import { explainMessageKey } from "@/shell/api/errorExplanations";
 import {
   listStacIndexCatalogs,
   resolveOpenScienceRepoFiles,
@@ -56,6 +58,100 @@ function formatByteSize(bytes: number | null | undefined): string | null {
   if (mb < 1024) return `${mb.toFixed(1)} MB`;
   const gb = mb / 1024;
   return `${gb.toFixed(2)} GB`;
+}
+
+function isPrivateOrLoopbackIpv4(hostname: string): boolean {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : Number.NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = nums;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+export function sanitizeOpenScienceHttpsUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host || !host.includes(".")) return null;
+  if (host.startsWith("[") || host.includes(":")) return null;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return null;
+  }
+  if (isPrivateOrLoopbackIpv4(host)) return null;
+  return parsed.toString();
+}
+
+export function formatOpenScienceError(err: unknown): string {
+  if (err instanceof Error) {
+    const withCode = err as Error & { code?: unknown; message_key?: unknown };
+    if (typeof withCode.code === "string" && withCode.code.trim()) {
+      return formatBridgeErrorValue(withCode);
+    }
+    const msg = err.message.trim();
+    if (msg && msg !== "[object Object]") return msg;
+    return formatBridgeErrorValue(err);
+  }
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    if (trimmed && trimmed !== "[object Object]") return trimmed;
+    return formatBridgeErrorValue(err);
+  }
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    if (typeof record.code === "string" && record.code.trim()) {
+      return formatBridgeErrorValue(record);
+    }
+    if (typeof record.message_key === "string" && record.message_key.trim()) {
+      const explained = explainMessageKey(record.message_key.trim());
+      if (explained) return explained;
+    }
+    return formatBridgeErrorValue(record);
+  }
+  return formatBridgeErrorValue(err);
+}
+
+function isResolvableDataCiteHit(hit: OpenScienceDatasetHit): boolean {
+  const doi = (hit.doi ?? "").trim().toLowerCase();
+  if (doi.startsWith("10.5281/zenodo.") || doi.startsWith("10.6084/m9.figshare.")) {
+    return true;
+  }
+  const safeUrl = sanitizeOpenScienceHttpsUrl(hit.landing_url);
+  if (safeUrl) {
+    try {
+      const host = new URL(safeUrl).hostname.toLowerCase();
+      if (
+        host === "zenodo.org" ||
+        host.endsWith(".zenodo.org") ||
+        host === "figshare.com" ||
+        host.endsWith(".figshare.com")
+      ) {
+        return true;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return false;
 }
 
 function toOpenScienceBbox(bbox?: Bbox | null): OpenScienceBbox | undefined {
@@ -104,8 +200,32 @@ export function OpenScienceDiscoveryPanel({
   const [filesErrorById, setFilesErrorById] = useState<Record<string, string>>({});
   const [copiedDoiId, setCopiedDoiId] = useState<string | null>(null);
 
+  const isMountedRef = useRef(true);
+  const searchSeqRef = useRef(0);
+  const fileResolveGenRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+  const loadingFilesIdsRef = useRef<Record<string, boolean>>({});
   const lastAutoQueryRef = useRef<string>("");
   const validBbox = toOpenScienceBbox(workingBbox);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const resetPerHitTransientState = useCallback(() => {
+    setExpandedHitIds({});
+    setLoadingFilesIds({});
+    loadingFilesIdsRef.current = {};
+    setResolvedFilesById({});
+    setFilesErrorById({});
+  }, []);
 
   const runSearch = useCallback(
     async (overrideQuery?: string, overrideSources?: OpenScienceSource[]) => {
@@ -115,6 +235,9 @@ export function OpenScienceDiscoveryPanel({
       if (!q && !bboxParam) return;
       if (srcs.length === 0) return;
 
+      const seq = ++searchSeqRef.current;
+      fileResolveGenRef.current += 1;
+      resetPerHitTransientState();
       setLoading(true);
       setError(null);
       setHasSearched(true);
@@ -129,33 +252,42 @@ export function OpenScienceDiscoveryPanel({
           },
           invoker
         );
+        if (!isMountedRef.current || seq !== searchSeqRef.current) return;
         setResponse(res);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
+        if (!isMountedRef.current || seq !== searchSeqRef.current) return;
+        setError(formatOpenScienceError(err));
         setResponse(null);
       } finally {
-        setLoading(false);
+        if (isMountedRef.current && seq === searchSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [invoker, query, selectedSources, useAoiBbox, validBbox]
+    [invoker, query, resetPerHitTransientState, selectedSources, useAoiBbox, validBbox]
   );
 
   const handleBrowseStacIndex = useCallback(async () => {
+    const seq = ++searchSeqRef.current;
+    fileResolveGenRef.current += 1;
+    resetPerHitTransientState();
     setLoading(true);
     setError(null);
     setHasSearched(true);
     try {
       const res = await listStacIndexCatalogs(query.trim() || undefined, 25, invoker);
+      if (!isMountedRef.current || seq !== searchSeqRef.current) return;
       setResponse(res);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg);
+      if (!isMountedRef.current || seq !== searchSeqRef.current) return;
+      setError(formatOpenScienceError(err));
       setResponse(null);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && seq === searchSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [invoker, query]);
+  }, [invoker, query, resetPerHitTransientState]);
 
   useEffect(() => {
     const trimmed = initialQuery.trim();
@@ -184,13 +316,20 @@ export function OpenScienceDiscoveryPanel({
     }
 
     setExpandedHitIds((prev) => ({ ...prev, [hit.id]: true }));
-    if (hit.files_loaded || resolvedFilesById[hit.id]) {
+    if (
+      hit.files_loaded ||
+      resolvedFilesById[hit.id] ||
+      loadingFilesIds[hit.id] ||
+      loadingFilesIdsRef.current[hit.id]
+    ) {
       return;
     }
 
     const doiOrId = (hit.doi || hit.id).trim();
     if (!doiOrId) return;
 
+    const gen = fileResolveGenRef.current;
+    loadingFilesIdsRef.current[hit.id] = true;
     setLoadingFilesIds((prev) => ({ ...prev, [hit.id]: true }));
     setFilesErrorById((prev) => {
       const next = { ...prev };
@@ -203,12 +342,18 @@ export function OpenScienceDiscoveryPanel({
         { doi_or_id: doiOrId, source: hit.source },
         invoker
       );
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
       setResolvedFilesById((prev) => ({ ...prev, [hit.id]: res.files ?? [] }));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setFilesErrorById((prev) => ({ ...prev, [hit.id]: msg }));
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
+      setFilesErrorById((prev) => ({ ...prev, [hit.id]: formatOpenScienceError(err) }));
     } finally {
-      setLoadingFilesIds((prev) => ({ ...prev, [hit.id]: false }));
+      if (gen === fileResolveGenRef.current) {
+        delete loadingFilesIdsRef.current[hit.id];
+        if (isMountedRef.current) {
+          setLoadingFilesIds((prev) => ({ ...prev, [hit.id]: false }));
+        }
+      }
     }
   };
 
@@ -217,8 +362,14 @@ export function OpenScienceDiscoveryPanel({
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(hit.doi).catch(() => {});
     }
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setCopiedDoiId(hit.id);
-    window.setTimeout(() => {
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      if (!isMountedRef.current) return;
       setCopiedDoiId((prev) => (prev === hit.id ? null : prev));
     }, 1500);
   };
@@ -434,11 +585,17 @@ export function OpenScienceDiscoveryPanel({
               : (resolvedFilesById[hit.id] ?? []);
             const filesError = filesErrorById[hit.id];
             const sizeLabel = formatByteSize(hit.total_size_bytes);
+            const safeLandingUrl = sanitizeOpenScienceHttpsUrl(hit.landing_url);
             const canResolveFiles =
               hit.source === "zenodo" ||
               hit.source === "figshare" ||
-              hit.source === "datacite" ||
+              (hit.source === "datacite" && isResolvableDataCiteHit(hit)) ||
+              Boolean(hit.files_loaded) ||
               (hit.file_count ?? 0) > 0;
+            const isDoiCopied = copiedDoiId === hit.id;
+            const doiCopyLabel = isDoiCopied
+              ? t("panels.catalogModal.openScienceCopiedDoi")
+              : t("panels.catalogModal.openScienceCopyDoi");
 
             return (
               <div
@@ -478,12 +635,12 @@ export function OpenScienceDiscoveryPanel({
                     </div>
                   </div>
 
-                  {hit.landing_url && (
+                  {safeLandingUrl && (
                     <button
                       type="button"
                       data-testid={`open-science-landing-${hit.id}`}
                       onClick={() => {
-                        void openExternalUrl(hit.landing_url!).catch(() => {});
+                        void openExternalUrl(safeLandingUrl).catch(() => {});
                       }}
                       className="h-7 px-2 rounded-[6px] border border-sp-line bg-sp-surface-muted text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer shrink-0 inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                     >
@@ -508,11 +665,15 @@ export function OpenScienceDiscoveryPanel({
                         data-testid={`open-science-copy-doi-${hit.id}`}
                         onClick={() => handleCopyDoi(hit)}
                         className="inline-flex items-center gap-1 font-mono text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded px-1"
-                        title={t("panels.catalogModal.openScienceCopyDoi")}
+                        title={doiCopyLabel}
+                        aria-label={doiCopyLabel}
                       >
                         <span className="truncate max-w-[220px]">DOI: {hit.doi}</span>
-                        {copiedDoiId === hit.id ? (
-                          <Check className="h-3 w-3 text-sp-success-text shrink-0" />
+                        {isDoiCopied ? (
+                          <>
+                            <Check className="h-3 w-3 text-sp-success-text shrink-0" />
+                            <span className="font-sans text-sp-success-text">{doiCopyLabel}</span>
+                          </>
                         ) : (
                           <Copy className="h-3 w-3 shrink-0" />
                         )}
@@ -567,11 +728,12 @@ export function OpenScienceDiscoveryPanel({
                         {t("panels.catalogModal.openScienceNoFiles")}
                       </div>
                     ) : (
-                      filesList.map((file) => {
+                      filesList.map((file, fileIdx) => {
                         const fSize = formatByteSize(file.size_bytes);
+                        const safeDownloadUrl = sanitizeOpenScienceHttpsUrl(file.download_url);
                         return (
                           <div
-                            key={`${file.name}-${file.download_url}`}
+                            key={`${file.name}-${file.download_url}-${fileIdx}`}
                             className="flex items-center justify-between gap-2 py-1 px-1.5 rounded hover:bg-sp-hover"
                           >
                             <span className="font-mono text-xs text-sp-text truncate flex-1">
@@ -583,11 +745,12 @@ export function OpenScienceDiscoveryPanel({
                                   {fSize}
                                 </span>
                               )}
-                              {file.download_url && (
+                              {safeDownloadUrl && (
                                 <button
                                   type="button"
+                                  data-testid={`open-science-file-download-${hit.id}-${fileIdx}`}
                                   onClick={() => {
-                                    void openExternalUrl(file.download_url).catch(() => {});
+                                    void openExternalUrl(safeDownloadUrl).catch(() => {});
                                   }}
                                   className="text-xs text-sp-text-secondary hover:text-sp-text underline cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded"
                                 >

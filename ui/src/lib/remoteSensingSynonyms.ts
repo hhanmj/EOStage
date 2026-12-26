@@ -197,6 +197,54 @@ export const REMOTE_SENSING_SYNONYM_GROUPS: readonly RemoteSensingSynonymGroup[]
   },
 ];
 
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff]/;
+
+function isCjkTerm(text: string): boolean {
+  return CJK_CHAR_RE.test(text);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function tokenizeAsciiQuery(text: string): string[] {
+  return text
+    .split(/[^a-z0-9-]+/)
+    .map((tok) => tok.trim())
+    .filter((tok) => tok.length > 0);
+}
+
+function makeAsciiWordBoundaryRegex(token: string): RegExp {
+  return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:$|[^a-z0-9])`);
+}
+
+function matchesSynonymTerm(
+  normalized: string,
+  queryHasCjk: boolean,
+  asciiTokens: readonly string[],
+  termLower: string,
+): boolean {
+  if (termLower === normalized) return true;
+
+  if (isCjkTerm(termLower)) {
+    if (!queryHasCjk || normalized.length < 2) return false;
+    return termLower.includes(normalized) || normalized.includes(termLower);
+  }
+
+  // Multi-word ASCII synonym phrase (e.g. "soil moisture", "water level")
+  if (termLower.includes(" ")) {
+    if (makeAsciiWordBoundaryRegex(termLower).test(normalized)) return true;
+    return normalized.length >= 4 && termLower.startsWith(normalized);
+  }
+
+  // Single-token ASCII synonym: exact token match, or prefix match only when token length >= 4
+  for (const tok of asciiTokens) {
+    if (tok === termLower) return true;
+    if (tok.length >= 4 && termLower.startsWith(tok)) return true;
+  }
+  return false;
+}
+
 /**
  * Expands a normalized user query into matching synonym tokens across zh-CN / en / ja.
  * Returns at minimum `[normalizedQuery]` when non-empty.
@@ -205,12 +253,14 @@ export function expandRemoteSensingQuery(rawQuery: string): string[] {
   const normalized = rawQuery.trim().toLowerCase();
   if (!normalized) return [];
 
+  const queryHasCjk = isCjkTerm(normalized);
+  const asciiTokens = tokenizeAsciiQuery(normalized);
+
   const expanded = new Set<string>([normalized]);
   for (const group of REMOTE_SENSING_SYNONYM_GROUPS) {
-    const matched = group.terms.some((term) => {
-      const t = term.toLowerCase();
-      return t === normalized || (normalized.length >= 2 && (t.includes(normalized) || normalized.includes(t)));
-    });
+    const matched = group.terms.some((term) =>
+      matchesSynonymTerm(normalized, queryHasCjk, asciiTokens, term.toLowerCase()),
+    );
     if (matched) {
       for (const term of group.terms) {
         expanded.add(term.toLowerCase());
@@ -221,21 +271,47 @@ export function expandRemoteSensingQuery(rawQuery: string): string[] {
 }
 
 /**
+ * Precompiles a reusable O(1)-setup matcher for a query across candidate searchable strings.
+ */
+export function createRemoteSensingQueryMatcher(
+  rawQuery: string,
+): (searchableText: string) => boolean {
+  const normalized = rawQuery.trim().toLowerCase();
+  if (!normalized) return () => true;
+
+  const synonyms = expandRemoteSensingQuery(normalized);
+  if (synonyms.length <= 1) {
+    return (searchableText: string) => searchableText.toLowerCase().includes(normalized);
+  }
+
+  const substringTokens: string[] = [];
+  const boundaryRegexes: RegExp[] = [];
+  for (const token of synonyms) {
+    if (token === normalized) continue;
+    if (!isCjkTerm(token) && token.length <= 4) {
+      boundaryRegexes.push(makeAsciiWordBoundaryRegex(token));
+    } else {
+      substringTokens.push(token);
+    }
+  }
+
+  return (searchableText: string) => {
+    const hay = searchableText.toLowerCase();
+    if (hay.includes(normalized)) return true;
+    for (const token of substringTokens) {
+      if (hay.includes(token)) return true;
+    }
+    for (const re of boundaryRegexes) {
+      if (re.test(hay)) return true;
+    }
+    return false;
+  };
+}
+
+/**
  * Checks whether a searchable text matches the raw query directly or through
  * curated remote sensing synonyms.
  */
 export function matchesRemoteSensingQuery(searchableText: string, rawQuery: string): boolean {
-  const normalized = rawQuery.trim().toLowerCase();
-  if (!normalized) return true;
-  const hay = searchableText.toLowerCase();
-  if (hay.includes(normalized)) return true;
-
-  const synonyms = expandRemoteSensingQuery(normalized);
-  if (synonyms.length <= 1) return false;
-  for (const token of synonyms) {
-    if (token !== normalized && hay.includes(token)) {
-      return true;
-    }
-  }
-  return false;
+  return createRemoteSensingQueryMatcher(rawQuery)(searchableText);
 }

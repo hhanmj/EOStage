@@ -120,6 +120,119 @@ test("pin persistence and pinned-first sorting work cleanly", () => {
   assert.deepEqual(getPinnedSourceIds(), []);
 });
 
+test("zero locale drift across zh-CN, en, and ja for all catalog items + explicit datum/sensor/resolution invariants", () => {
+  const zh = buildCatalogItems(undefined, undefined, "zh-CN");
+  const en = buildCatalogItems(undefined, undefined, "en");
+  const ja = buildCatalogItems(undefined, undefined, "ja");
+  assert.equal(zh.length, en.length);
+  assert.equal(zh.length, ja.length);
+
+  for (let i = 0; i < zh.length; i += 1) {
+    const pZh = getSourceScientificProfile(zh[i]);
+    const pEn = getSourceScientificProfile(en[i]);
+    const pJa = getSourceScientificProfile(ja[i]);
+    assert.deepEqual(
+      pEn,
+      pZh,
+      `en profile drifted from zh-CN for ${zh[i].resourceId}`,
+    );
+    assert.deepEqual(
+      pJa,
+      pZh,
+      `ja profile drifted from zh-CN for ${zh[i].resourceId}`,
+    );
+  }
+
+  for (const list of [zh, en, ja]) {
+    const byId = new Map(list.map((item) => [item.resourceId, item]));
+
+    // Explicit vertical datum invariants
+    assert.equal(inferVerticalDatum(byId.get("dem.aw3d30.v1")!), "egm96");
+    assert.equal(inferVerticalDatum(byId.get("dem.aw3d30-ellipsoidal.v1")!), "wgs84_ellipsoid");
+    assert.equal(inferVerticalDatum(byId.get("science.gee.gem-15.v1")!), "egm96");
+    assert.equal(inferVerticalDatum(byId.get("science.opera.rtc-s1.v1")!), null);
+    assert.equal(inferVerticalDatum(byId.get("science.gebco.bathymetry-2026.v1")!), null);
+
+    // Explicit sensor family invariants
+    assert.equal(getSourceScientificProfile(byId.get("science.gee.dem-glo30.v1")!).sensorFamily, "dem_altimetry");
+    assert.equal(getSourceScientificProfile(byId.get("science.gee.nasadem.v1")!).sensorFamily, "dem_altimetry");
+    assert.equal(getSourceScientificProfile(byId.get("science.gee.gem-15.v1")!).sensorFamily, "dem_altimetry");
+    assert.equal(getSourceScientificProfile(byId.get("science.isro.eos04.sm.v1")!).sensorFamily, "sar");
+    for (const opticalId of [
+      "science.esa.worldcover.v1",
+      "science.jrc.gsw.v1",
+      "science.modis.ndvi.v1",
+      "science.whu.clcd.v1",
+      "science.nasa.ecostress.l2t.v1",
+      "auxiliary.xyz-tiles.v1",
+    ]) {
+      assert.equal(
+        getSourceScientificProfile(byId.get(opticalId)!).sensorFamily,
+        "optical",
+        `expected ${opticalId} to classify as optical`,
+      );
+    }
+
+    // Explicit resolution tier invariants
+    assert.equal(getSourceScientificProfile(byId.get("science.jrc.gsw.v1")!).resolutionTier, "10m_30m");
+    assert.equal(getSourceScientificProfile(byId.get("science.opera.disp-s1.v1")!).resolutionTier, "10m_30m");
+    assert.equal(getSourceScientificProfile(byId.get("science.aws.sentinel-1-grd.v1")!).resolutionTier, "sub_10m");
+    assert.equal(getSourceScientificProfile(byId.get("science.alos-2.palsar-2.scansar-l1.1.v1")!).resolutionTier, "30m_250m");
+    assert.equal(getSourceScientificProfile(byId.get("science.isro.eos04.mrs-l2b.v1")!).resolutionTier, "10m_30m");
+  }
+});
+
+test("pinned sources storage handles corrupted JSON, non-arrays, mixed arrays, over-cap eviction, and QuotaExceededError", () => {
+  const store = installMemoryStorage();
+  const key = "eostage.dataCatalog.pinnedSources.v1";
+
+  // Corrupted JSON
+  store.set(key, "{bad");
+  assert.deepEqual(getPinnedSourceIds(), []);
+
+  // Non-array JSON values
+  for (const nonArray of ["{}", "42", "null", "\"dem.cop30.v1\""]) {
+    store.set(key, nonArray);
+    assert.deepEqual(getPinnedSourceIds(), []);
+  }
+
+  // Mixed array with non-strings, blanks, and duplicates
+  store.set(key, JSON.stringify([null, 123, "  ", "dem.cop30.v1", "dem.cop30.v1", " dem.srtm-gl1.v1 "]));
+  assert.deepEqual(getPinnedSourceIds(), ["dem.cop30.v1", "dem.srtm-gl1.v1"]);
+
+  // Over-cap array truncated to MAX_PINNED_SOURCES (16)
+  const overCap = Array.from({ length: 24 }, (_, idx) => `src.${idx}`);
+  store.set(key, JSON.stringify(overCap));
+  const readCapped = getPinnedSourceIds();
+  assert.equal(readCapped.length, 16);
+  assert.equal(readCapped[0], "src.0");
+  assert.equal(readCapped[15], "src.15");
+
+  // Adding a new pin evicts oldest beyond cap
+  const afterPush = togglePinnedSourceId("src.new");
+  assert.equal(afterPush.length, 16);
+  assert.equal(afterPush[0], "src.new");
+  assert.ok(!afterPush.includes("src.15"));
+
+  // QuotaExceededError on setItem does not throw
+  const throwingStorage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: () => {
+      const err = new Error("QuotaExceededError");
+      err.name = "QuotaExceededError";
+      throw err;
+    },
+    removeItem: (k: string) => store.delete(k),
+    clear: () => store.clear(),
+  };
+  (globalThis as any).window = { localStorage: throwingStorage };
+  (globalThis as any).localStorage = throwingStorage;
+  assert.doesNotThrow(() => {
+    const res = togglePinnedSourceId("dem.nisar-dem.v1");
+    assert.equal(res[0], "dem.nisar-dem.v1");
+  });
+});
+
 test("toggleCompareCandidateId caps at 4 and toggles cleanly", () => {
   let ids: string[] = [];
   ids = toggleCompareCandidateId(ids, "a");

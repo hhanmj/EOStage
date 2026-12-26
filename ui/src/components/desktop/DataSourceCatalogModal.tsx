@@ -170,7 +170,8 @@ function loadLastCatalogModalState(): PersistedCatalogModalState | null {
     if (!parsed || typeof parsed !== "object") return null;
     const activeCategory =
       typeof parsed.activeCategory === "string" &&
-      VALID_CATALOG_CATEGORIES.has(parsed.activeCategory as CatalogCategoryKey)
+      VALID_CATALOG_CATEGORIES.has(parsed.activeCategory as CatalogCategoryKey) &&
+      parsed.activeCategory !== "open-science"
         ? (parsed.activeCategory as CatalogCategoryKey)
         : null;
     if (!activeCategory) return null;
@@ -265,6 +266,7 @@ export function DataSourceCatalogModal({
   const [openScienceSeedQuery, setOpenScienceSeedQuery] = useState("");
   const [highlightedId, setHighlightedId] = useState<string>(activeResourceId);
 
+  const modalRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const geeAssetInputRef = useRef<HTMLInputElement | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
@@ -316,8 +318,10 @@ export function DataSourceCatalogModal({
 
     const saved = lockedToGee ? null : loadLastCatalogModalState();
     const seededQuery = initialQuery?.trim() ?? "";
+    let effectiveCategory: CatalogCategoryKey = "primary-sar";
 
     if (lockedToGee) {
+      effectiveCategory = "gee-catalog";
       setActiveCategory("gee-catalog");
       setGeeTheme("all");
       setBandFilter("all");
@@ -327,6 +331,7 @@ export function DataSourceCatalogModal({
       setSearchQuery(seededQuery);
       setOpenScienceSeedQuery("");
     } else if (initialCategory && VALID_CATALOG_CATEGORIES.has(initialCategory)) {
+      effectiveCategory = initialCategory;
       setActiveCategory(initialCategory);
       setGeeTheme("all");
       setBandFilter("all");
@@ -341,6 +346,7 @@ export function DataSourceCatalogModal({
         setOpenScienceSeedQuery("");
       }
     } else if (saved) {
+      effectiveCategory = saved.activeCategory;
       setActiveCategory(saved.activeCategory);
       setGeeTheme(saved.geeTheme);
       setBandFilter(saved.bandFilter);
@@ -348,16 +354,17 @@ export function DataSourceCatalogModal({
       setHighlightedId(saved.highlightedId || effectiveInitialHighlight);
       lastScrollTopRef.current = saved.scrollTop;
       setSearchQuery(seededQuery);
-      setOpenScienceSeedQuery(saved.activeCategory === "open-science" ? seededQuery : "");
+      setOpenScienceSeedQuery("");
     } else {
       const matchedMeta = CATALOG_METADATA_REGISTRY[effectiveInitialHighlight];
       if (matchedMeta?.category) {
-        setActiveCategory(matchedMeta.category);
+        effectiveCategory = matchedMeta.category;
       } else if (effectiveInitialHighlight.startsWith("science.gee.")) {
-        setActiveCategory("gee-catalog");
+        effectiveCategory = "gee-catalog";
       } else {
-        setActiveCategory("primary-sar");
+        effectiveCategory = "primary-sar";
       }
+      setActiveCategory(effectiveCategory);
       setGeeTheme("all");
       setBandFilter("all");
       setAccountFilter("all");
@@ -372,7 +379,7 @@ export function DataSourceCatalogModal({
     );
     setHydratedForOpen(true);
 
-    const restoreTop = saved?.scrollTop ?? 0;
+    const restoreTop = effectiveCategory === "open-science" ? 0 : (saved?.scrollTop ?? 0);
     if (restoreTop > 0 && typeof window.requestAnimationFrame === "function") {
       window.requestAnimationFrame(() => {
         if (listContainerRef.current) {
@@ -381,13 +388,20 @@ export function DataSourceCatalogModal({
       });
     }
     const focusTimer = window.setTimeout(() => {
-      searchInputRef.current?.focus();
+      if (effectiveCategory === "open-science") {
+        const openScienceInput = modalRootRef.current?.querySelector<HTMLInputElement>(
+          '[data-testid="open-science-query-input"]'
+        );
+        openScienceInput?.focus();
+      } else {
+        searchInputRef.current?.focus();
+      }
     }, 50);
     return () => window.clearTimeout(focusTimer);
   }, [isOpen, activeResourceId, lockedToGee, initialCategory, initialQuery]);
 
   useEffect(() => {
-    if (!isOpen || lockedToGee || !hydratedForOpen) return;
+    if (!isOpen || lockedToGee || !hydratedForOpen || activeCategory === "open-science") return;
     saveLastCatalogModalState({
       activeCategory,
       highlightedId: highlightedId || null,
@@ -513,21 +527,35 @@ export function DataSourceCatalogModal({
     () => countActiveScientificFacets(scientificFacets),
     [scientificFacets]
   );
-  const pinnedIdSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+  const allItemIdSet = useMemo(
+    () => new Set(allItems.map((i) => i.resourceId)),
+    [allItems]
+  );
+  const visiblePinnedIds = useMemo(
+    () => pinnedIds.filter((id) => allItemIdSet.has(id)),
+    [pinnedIds, allItemIdSet]
+  );
+  const visiblePinnedIdSet = useMemo(() => new Set(visiblePinnedIds), [visiblePinnedIds]);
   const isCrossCategorySearch =
+    !lockedToGee && !isOpenScienceMode && searchQuery.trim().length > 0;
+  const showRadarBandFilter =
     !lockedToGee &&
     !isOpenScienceMode &&
-    (searchQuery.trim().length > 0 || activeScientificFacetCount > 0 || Boolean(scientificFacets.pinnedOnly));
+    (RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) || searchQuery.trim().length > 0) &&
+    (scientificFacets.sensorFamily === "all" || scientificFacets.sensorFamily === "sar") &&
+    scientificFacets.verticalDatum === "all";
 
   useEffect(() => {
-    if (
-      !RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) &&
-      !isCrossCategorySearch &&
-      bandFilter !== "all"
-    ) {
+    if (!showRadarBandFilter && bandFilter !== "all") {
       setBandFilter("all");
     }
-  }, [activeCategory, isCrossCategorySearch, bandFilter]);
+  }, [showRadarBandFilter, bandFilter]);
+
+  useEffect(() => {
+    if (visiblePinnedIds.length === 0 && scientificFacets.pinnedOnly) {
+      setScientificFacets((prev) => ({ ...prev, pinnedOnly: false }));
+    }
+  }, [visiblePinnedIds.length, scientificFacets.pinnedOnly]);
 
   // 4. 过滤当前条目列表（含科学属性筛选与已固定置顶）
   const filteredItems = useMemo(() => {
@@ -542,8 +570,8 @@ export function DataSourceCatalogModal({
     });
     const faceted = lockedToGee
       ? base
-      : filterByScientificFacets(base, scientificFacets, pinnedIdSet);
-    return lockedToGee ? faceted : sortCatalogItemsWithPinned(faceted, pinnedIds);
+      : filterByScientificFacets(base, scientificFacets, visiblePinnedIdSet);
+    return lockedToGee ? faceted : sortCatalogItemsWithPinned(faceted, visiblePinnedIds);
   }, [
     allItems,
     isOpenScienceMode,
@@ -555,8 +583,8 @@ export function DataSourceCatalogModal({
     accountFilter,
     recentIds,
     scientificFacets,
-    pinnedIdSet,
-    pinnedIds,
+    visiblePinnedIdSet,
+    visiblePinnedIds,
   ]);
 
   const comparedItems = useMemo(() => {
@@ -901,6 +929,7 @@ export function DataSourceCatalogModal({
       transparentBackdrop={true}
     >
       <div
+        ref={modalRootRef}
         className="w-[min(94vw,960px)] h-[min(88vh,660px)] bg-sp-surface rounded-[14px] border border-sp-line shadow-[0_20px_60px_-15px_rgba(0,0,0,0.28)] ring-1 ring-black/10 dark:ring-white/10 flex flex-col overflow-hidden sp-modal-panel-enter"
         data-testid="data-source-catalog-modal"
       >
@@ -916,6 +945,9 @@ export function DataSourceCatalogModal({
             onChange={(e) => {
               const val = e.target.value;
               setSearchQuery(val);
+              if (isCompareOpen && val.trim()) {
+                setIsCompareOpen(false);
+              }
               if (isOpenScienceMode && val.trim()) {
                 setActiveCategory("primary-all");
               }
@@ -1161,8 +1193,8 @@ export function DataSourceCatalogModal({
 
             {!lockedToGee && !isOpenScienceMode && (
               <>
-            {/* 波段筛选标签（仅在雷达/全部主数据/最近使用或跨分类搜索下显示，避免非雷达分类下出现死芯片） */}
-            {(RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) || isCrossCategorySearch) && (
+            {/* 波段筛选标签（仅在雷达/全部主数据/最近使用或自由文本搜索且未切换非 SAR 传感器/高程基准时显示） */}
+            {showRadarBandFilter && (
               <>
                 <div
                   data-testid="catalog-band-filter-heading"
@@ -1387,7 +1419,7 @@ export function DataSourceCatalogModal({
                 data-testid="catalog-popular-chips-bar"
                 className="shrink-0 px-2.5 py-1.5 border-b border-sp-line bg-sp-surface-muted/40 flex items-center gap-1.5 overflow-x-auto"
               >
-                {pinnedIds.length > 0 && (
+                {visiblePinnedIds.length > 0 && (
                   <button
                     type="button"
                     data-testid="catalog-pinned-filter-chip"
@@ -1402,7 +1434,7 @@ export function DataSourceCatalogModal({
                   >
                     <Pin className="h-3 w-3 shrink-0" />
                     <span>
-                      {t("panels.catalogModal.pinnedChip", { count: pinnedIds.length })}
+                      {t("panels.catalogModal.pinnedChip", { count: visiblePinnedIds.length })}
                     </span>
                   </button>
                 )}
@@ -1432,7 +1464,7 @@ export function DataSourceCatalogModal({
             ref={listContainerRef}
             data-testid="catalog-list-scroll-container"
             onScroll={(e) => {
-              if (!isOpen || lockedToGee || !hydratedForOpen) return;
+              if (!isOpen || lockedToGee || !hydratedForOpen || activeCategory === "open-science") return;
               lastScrollTopRef.current = e.currentTarget.scrollTop;
               if (scrollSaveTimerRef.current !== null) {
                 window.clearTimeout(scrollSaveTimerRef.current);
@@ -1650,7 +1682,7 @@ export function DataSourceCatalogModal({
                     ? item.resourceId === activeGeePresetId
                     : item.resourceId === normalizedCurrentResourceId;
                 const itemProfile = getSourceScientificProfile(item);
-                const isPinned = pinnedIdSet.has(item.resourceId);
+                const isPinned = visiblePinnedIdSet.has(item.resourceId);
                 const isCompared = compareIds.includes(item.resourceId);
                 const compareMaxed = !isCompared && compareIds.length >= MAX_COMPARE_SOURCES;
 

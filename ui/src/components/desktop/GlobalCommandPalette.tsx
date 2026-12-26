@@ -60,7 +60,7 @@ import {
   getRecentSourceIds,
   type CatalogItem,
 } from "@/lib/dataSourceCatalogLogic";
-import { matchesRemoteSensingQuery } from "@/lib/remoteSensingSynonyms";
+import { createRemoteSensingQueryMatcher } from "@/lib/remoteSensingSynonyms";
 import {
   getAllSkills,
   loadDisabledSkillIds,
@@ -739,14 +739,10 @@ export function GlobalCommandPalette({
     workspaces,
   ]);
 
+  const queryMatcher = useMemo(() => createRemoteSensingQueryMatcher(query), [query]);
+
   const tabCounts = useMemo(() => {
     const q = query.trim();
-    const matchesQuery = (item: PaletteCommandItem) =>
-      !q ||
-      matchesRemoteSensingQuery(
-        `${item.title} ${item.subtitle} ${item.keywords}`,
-        q,
-      );
     const counts: Record<CommandPaletteTabKey, number> = {
       all: 0,
       workspaces: 0,
@@ -756,24 +752,21 @@ export function GlobalCommandPalette({
       artifacts: 0,
     };
     for (const item of allCommands) {
-      if (!matchesQuery(item)) continue;
+      if (q && !queryMatcher(`${item.title} ${item.subtitle} ${item.keywords}`)) continue;
       counts.all += 1;
       counts[item.group] += 1;
     }
     return counts;
-  }, [allCommands, query]);
+  }, [allCommands, query, queryMatcher]);
 
   const filteredCommands = useMemo(() => {
     const q = query.trim();
     return allCommands.filter((item) => {
       if (activeTab !== "all" && item.group !== activeTab) return false;
       if (!q) return true;
-      return matchesRemoteSensingQuery(
-        `${item.title} ${item.subtitle} ${item.keywords}`,
-        q,
-      );
+      return queryMatcher(`${item.title} ${item.subtitle} ${item.keywords}`);
     });
-  }, [activeTab, allCommands, query]);
+  }, [activeTab, allCommands, query, queryMatcher]);
 
   useEffect(() => {
     setActiveIndex(0);

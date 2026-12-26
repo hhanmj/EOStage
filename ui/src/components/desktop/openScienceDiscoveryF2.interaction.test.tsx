@@ -6,7 +6,10 @@ import { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
-import { clearPinnedSources } from "../../lib/dataSourceCatalogFacets";
+import {
+  clearPinnedSources,
+  PINNED_CATALOG_SOURCES_STORAGE_KEY,
+} from "../../lib/dataSourceCatalogFacets";
 import type { SourceDescriptor } from "../../shell/api/types";
 import type {
   OpenScienceFilesResponse,
@@ -313,4 +316,363 @@ test("GlobalCommandPalette matches bilingual remote sensing synonyms and offers 
 
   fireEvent.click(fallbackBtn);
   assert.deepEqual(openScienceQueries, ["cryosphere_zenodo_xyz_2026"]);
+
+  // [P1-6] Regression: partial-word queries must not false-match short synonyms and must reach fallback
+  for (const query of ["gemini_unrelated_2026", "podcast_unrelated_2026"]) {
+    fireEvent.change(input, { target: { value: query } });
+    assert.ok(view.getByTestId("command-palette-empty"), `expected empty state for "${query}"`);
+    assert.ok(
+      view.getByTestId("command-palette-open-science-fallback"),
+      `expected Open Science fallback for "${query}"`
+    );
+  }
+});
+
+test("[P1-2][P1-3][P1-4][P2-3] OpenScienceDiscoveryPanel guards async races, ShellError objects, unsafe URLs, DOI copy feedback, and DataCite file resolution", async () => {
+  const unsafeJsUrl = ["javascript", "alert(1)"].join(":");
+  const unsafeHttpUrl = ["http", "//example.com/data.tif"].join(":");
+  const safeHttpsZenodoUrl = ["https", "//zenodo.org/records/1001"].join(":");
+  const safeHttpsFileUrl = ["https", "//zenodo.org/records/1001/files/vel.tif"].join(":");
+  const pangaeaLandingUrl = ["https", "//doi.pangaea.de/10.1594/PANGAEA.999999"].join(":");
+
+  // 1. Out-of-order search resolution: first search resolves AFTER second search and must be discarded
+  const pendingSearches: Array<{
+    query: string;
+    resolve: (value: OpenScienceSearchResponse) => void;
+  }> = [];
+  let resolveFilesCalls = 0;
+  let resolvePendingFiles: ((value: OpenScienceFilesResponse) => void) | null = null;
+  let throwShellErrorNext = false;
+
+  const mockInvoker: OpenScienceInvoker = async <T,>(
+    command: string,
+    args?: Record<string, unknown>
+  ): Promise<T> => {
+    if (throwShellErrorNext) {
+      throwShellErrorNext = false;
+      throw {
+        code: "OPEN_SCIENCE_UNSUPPORTED_REPO",
+        message_key: "open_science.unsupported_repository",
+        context: "pangaea archive",
+      };
+    }
+    if (command === "open_science_resolve_files") {
+      resolveFilesCalls += 1;
+      return new Promise<T>((resolve) => {
+        resolvePendingFiles = resolve as (value: OpenScienceFilesResponse) => void;
+      });
+    }
+    const req = (args as { request: { query: string } }).request;
+    return new Promise<T>((resolve) => {
+      pendingSearches.push({
+        query: req.query,
+        resolve: resolve as (value: OpenScienceSearchResponse) => void,
+      });
+    });
+  };
+
+  // Mock clipboard for DOI copy feedback
+  let copiedText = "";
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedText = text;
+      },
+    },
+  });
+
+  try {
+    const view = render(
+      <DataSourceCatalogModal
+        isOpen
+        initialCategory="open-science"
+        availableSources={SAMPLE_SOURCES}
+        activeResourceId="science.sentinel-1.slc.v1"
+        openScienceInvoker={mockInvoker}
+        onClose={() => {}}
+        onSelectSource={() => {}}
+      />
+    );
+
+    const queryInput = view.getByTestId("open-science-query-input");
+
+    // Fire search #1 ("older-query")
+    fireEvent.change(queryInput, { target: { value: "older-query" } });
+    fireEvent.click(view.getByTestId("open-science-search-submit-btn"));
+
+    // Fire search #2 ("newer-query") via form submit (Enter) while #1 is still in-flight
+    fireEvent.change(queryInput, { target: { value: "newer-query" } });
+    const form = queryInput.closest("form");
+    assert.ok(form);
+    fireEvent.submit(form);
+
+    assert.equal(pendingSearches.length, 2);
+
+    // Resolve #2 FIRST
+    await act(async () => {
+      pendingSearches[1].resolve({
+        hits: [
+          {
+            source: "zenodo",
+            id: "zenodo-1001",
+            doi: "10.5281/zenodo.1001",
+            title: "Newer Valid Hit",
+            description: "Safe HTTPS landing URL",
+            authors: ["B. Author"],
+            publisher: "Zenodo",
+            publication_year: 2026,
+            license: "CC-BY-4.0",
+            landing_url: safeHttpsZenodoUrl,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 2,
+            total_size_bytes: 1024,
+            files_loaded: false,
+            files: [],
+            tags: [],
+          },
+          {
+            source: "datacite",
+            id: "datacite-unsafe",
+            doi: "10.1594/PANGAEA.999999",
+            title: "Unsafe URL & Non-Resolvable DataCite Hit",
+            description: "Has javascript: landing URL and is not Zenodo/Figshare",
+            authors: [],
+            publisher: "PANGAEA",
+            publication_year: 2025,
+            license: null,
+            landing_url: unsafeJsUrl,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 0,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            tags: [],
+          },
+          {
+            source: "figshare",
+            id: "figshare-http",
+            doi: "10.6084/m9.figshare.777",
+            title: "Insecure HTTP Landing URL Hit",
+            description: "Has http:// landing URL",
+            authors: [],
+            publisher: "Figshare",
+            publication_year: 2025,
+            license: null,
+            landing_url: unsafeHttpUrl,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 0,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            tags: [],
+          },
+          {
+            source: "datacite",
+            id: "datacite-pangaea-https",
+            doi: "10.1594/PANGAEA.999999",
+            title: "PANGAEA HTTPS Hit",
+            description: "Valid HTTPS URL but not Zenodo/Figshare",
+            authors: [],
+            publisher: "PANGAEA",
+            publication_year: 2025,
+            license: null,
+            landing_url: pangaeaLandingUrl,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 0,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            tags: [],
+          },
+        ],
+        total: 4,
+        per_source_status: [],
+        warnings: [],
+      });
+    });
+
+    // Now resolve #1 LATE — must be ignored
+    await act(async () => {
+      pendingSearches[0].resolve({
+        hits: [
+          {
+            source: "zenodo",
+            id: "zenodo-stale",
+            doi: "10.5281/zenodo.0000",
+            title: "Stale Older Hit",
+            description: "Must be discarded",
+            authors: [],
+            publisher: "Zenodo",
+            publication_year: 2020,
+            license: null,
+            landing_url: null,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 0,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            tags: [],
+          },
+        ],
+        total: 1,
+        per_source_status: [],
+        warnings: [],
+      });
+    });
+
+    assert.ok(view.getByTestId("open-science-hit-zenodo-1001"));
+    assert.equal(view.queryByTestId("open-science-hit-zenodo-stale"), null);
+
+    // [P1-4] Safe HTTPS hit has landing button; javascript: and http:// hits do NOT
+    const safeCard = view.getByTestId("open-science-hit-zenodo-1001");
+    assert.ok(safeCard.querySelector('[data-testid="open-science-landing-zenodo-1001"]'));
+    assert.equal(view.queryByTestId("open-science-landing-datacite-unsafe"), null);
+    assert.equal(view.queryByTestId("open-science-landing-figshare-http"), null);
+
+    // [P2-3] Non-Zenodo/Figshare DataCite hits with file_count=0 hide Inspect files button
+    assert.equal(view.queryByTestId("open-science-files-toggle-datacite-pangaea-https"), null);
+    assert.ok(view.getByTestId("open-science-files-toggle-zenodo-1001"));
+
+    // [P2-3] DOI copy button shows openScienceCopiedDoi feedback
+    const copyBtn = view.getByTestId("open-science-copy-doi-zenodo-1001");
+    await act(async () => {
+      fireEvent.click(copyBtn);
+    });
+    assert.equal(copiedText, "10.5281/zenodo.1001");
+    assert.match(copyBtn.textContent ?? "", /已复制|Copied|コピー済み/);
+
+    // [P1-2] Expand -> collapse -> re-expand while loading does NOT trigger duplicate concurrent IPC calls
+    const filesToggle = view.getByTestId("open-science-files-toggle-zenodo-1001");
+    fireEvent.click(filesToggle); // expand & start IPC
+    fireEvent.click(filesToggle); // collapse
+    fireEvent.click(filesToggle); // re-expand while still loading
+    assert.equal(resolveFilesCalls, 1);
+
+    // Resolve files with 1 safe HTTPS URL and 1 unsafe http:// URL
+    await act(async () => {
+      resolvePendingFiles?.({
+        doi_or_id: "10.5281/zenodo.1001",
+        source: "zenodo",
+        resolved_repo: "zenodo:1001",
+        files: [
+          {
+            name: "vel.tif",
+            size_bytes: 512,
+            download_url: safeHttpsFileUrl,
+            mime_type: "image/tiff",
+          },
+          {
+            name: "insecure.tif",
+            size_bytes: 512,
+            download_url: unsafeHttpUrl,
+            mime_type: "image/tiff",
+          },
+        ],
+      });
+    });
+
+    const filesList = view.getByTestId("open-science-files-list-zenodo-1001");
+    const downloadBtns = filesList.querySelectorAll("button");
+    assert.equal(downloadBtns.length, 1, "only the safe HTTPS file should render a download button");
+
+    // [P1-3] Serialized Tauri ShellError plain object renders localized message, never "[object Object]"
+    throwShellErrorNext = true;
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-search-submit-btn"));
+    });
+    const errText = view.getByTestId("open-science-error-state").textContent ?? "";
+    assert.ok(errText.length > 0);
+    assert.equal(errText.includes("[object Object]"), false);
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+  }
+});
+
+test("[P1-5][P2-1][P2-2] DataSourceCatalogModal enforces category scoping, radar-band visibility invariant, Open Science focus/persistence, and visible pinned count", async () => {
+  // [P2-2] Pre-seed pinned sources with 1 valid ID and 2 stale/unknown IDs
+  window.localStorage.setItem(
+    PINNED_CATALOG_SOURCES_STORAGE_KEY,
+    JSON.stringify(["dem.cop30.v1", "removed.stale.dataset.v1", "deleted.source.v9"])
+  );
+
+  // [P2-1] Open directly in open-science mode
+  const openScienceView = render(
+    <DataSourceCatalogModal
+      isOpen
+      initialCategory="open-science"
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="science.sentinel-1.slc.v1"
+      onClose={() => {}}
+      onSelectSource={() => {}}
+    />
+  );
+
+  // Wait for the 50ms focus timer
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 80));
+  });
+  const openScienceInput = openScienceView.getByTestId("open-science-query-input");
+  assert.equal(
+    document.activeElement,
+    openScienceInput,
+    "open-science mode should focus open-science-query-input, not top local search input"
+  );
+
+  // [P2-1] localStorage must NOT persist "open-science" as sticky default reopen category
+  const savedRaw = window.localStorage.getItem("eostage.dataSourceCatalog.lastState.v1");
+  if (savedRaw) {
+    const parsed = JSON.parse(savedRaw) as { activeCategory?: string };
+    assert.notEqual(parsed.activeCategory, "open-science");
+  }
+
+  cleanup();
+
+  // [P1-5] & [P2-2] Reopen normally
+  const view = render(
+    <DataSourceCatalogModal
+      isOpen
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="science.sentinel-1.slc.v1"
+      onClose={() => {}}
+      onSelectSource={() => {}}
+    />
+  );
+
+  // [P2-2] Pinned chip must show 1 (only dem.cop30.v1), NOT 3
+  const pinnedChip = view.getByTestId("catalog-pinned-filter-chip");
+  assert.match(pinnedChip.textContent ?? "", /\(1\)|（1）|1/);
+  assert.equal((pinnedChip.textContent ?? "").includes("3"), false);
+
+  // [P1-5] In primary-dem, applying scientific facets must stay scoped to primary-dem (no SAR leakage)
+  fireEvent.click(view.getByTestId("catalog-nav-primary-dem"));
+  fireEvent.click(view.getByTestId("catalog-scientific-facets-toggle"));
+  fireEvent.click(view.getByTestId("catalog-facet-sensor-sar"));
+
+  // No SAR datasets should leak into primary-dem
+  assert.equal(view.queryByTestId("catalog-datum-badge-dem.cop30.v1"), null);
+  assert.equal(view.queryByTestId("catalog-datum-badge-dem.nisar-dem.v1"), null);
+
+  // Reset sensor facet, switch to primary-all, verify radar band chips hide when optical or verticalDatum is active
+  fireEvent.click(view.getByTestId("catalog-facet-sensor-all"));
+  fireEvent.click(view.getByTestId("catalog-nav-primary-all"));
+  assert.ok(view.queryByRole("button", { name: "C-Band" }) || view.getByTestId("catalog-scientific-facets-panel"));
+
+  // Selecting optical sensorFamily hides radar band filter
+  fireEvent.click(view.getByTestId("catalog-facet-sensor-optical"));
+  assert.equal(view.queryByRole("button", { name: "C-Band" }), null);
+
+  // Selecting sar restores radar band filter, then selecting verticalDatum hides it
+  fireEvent.click(view.getByTestId("catalog-facet-sensor-sar"));
+  fireEvent.click(view.getByTestId("catalog-facet-datum-egm2008"));
+  assert.equal(view.queryByRole("button", { name: "C-Band" }), null);
 });

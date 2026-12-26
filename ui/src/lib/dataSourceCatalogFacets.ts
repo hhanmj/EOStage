@@ -6,7 +6,7 @@
 
 import type { Locale } from "../i18n/types.ts";
 import { getStorage } from "./webStorage.ts";
-import type { CatalogItem } from "./dataSourceCatalogLogic.ts";
+import { CATALOG_METADATA_REGISTRY, type CatalogItem } from "./dataSourceCatalogLogic.ts";
 
 export type VerticalDatumKind = "all" | "egm2008" | "egm96" | "wgs84_ellipsoid";
 export type SpatialResolutionTier = "all" | "sub_10m" | "10m_30m" | "30m_250m" | "coarse_or_vector";
@@ -84,7 +84,6 @@ const VERTICAL_DATUM_OVERRIDES: Record<string, Exclude<VerticalDatumKind, "all">
   "dem.fabdem.v1": "egm2008",
   "science.gee.dem-glo30.v1": "egm2008",
   "science.swot.l2-hr.hydrology.v1": "egm2008",
-  "science.gebco.bathymetry-2026.v1": "egm2008",
   "science.noaa.etopo-2022.v1": "egm2008",
   "dem.aw3d30.v1": "egm96",
   "dem.srtm-gl1.v1": "egm96",
@@ -94,6 +93,7 @@ const VERTICAL_DATUM_OVERRIDES: Record<string, Exclude<VerticalDatumKind, "all">
   "dem.gem15-dsm.v1": "egm96",
   "dem.aster-gdem.v3": "egm96",
   "science.gee.nasadem.v1": "egm96",
+  "science.gee.gem-15.v1": "egm96",
 };
 
 const RESOLUTION_OVERRIDES: Record<
@@ -119,6 +119,34 @@ const RESOLUTION_OVERRIDES: Record<
   "science.sentinel-2.l2a.v1": {
     tier: "sub_10m",
     label: { "zh-CN": "10 / 20 / 60 m", en: "10 / 20 / 60 m", ja: "10 / 20 / 60 m" },
+  },
+  "science.sentinel-2.l1c.v1": {
+    tier: "sub_10m",
+    label: { "zh-CN": "10 / 20 / 60 m", en: "10 / 20 / 60 m", ja: "10 / 20 / 60 m" },
+  },
+  "science.opera.disp-s1.v1": {
+    tier: "10m_30m",
+    label: { "zh-CN": "30 m", en: "30 m", ja: "30 m" },
+  },
+  "science.aws.sentinel-1-grd.v1": {
+    tier: "sub_10m",
+    label: { "zh-CN": "10 m", en: "10 m", ja: "10 m" },
+  },
+  "science.alos.palsar-mosaic.v1": {
+    tier: "10m_30m",
+    label: { "zh-CN": "25 m", en: "25 m", ja: "25 m" },
+  },
+  "science.alos-2.palsar-2.scansar-l1.1.v1": {
+    tier: "30m_250m",
+    label: { "zh-CN": "50 m", en: "50 m", ja: "50 m" },
+  },
+  "science.isro.eos04.mrs-l2b.v1": {
+    tier: "10m_30m",
+    label: { "zh-CN": "18 / 25 m", en: "18 / 25 m", ja: "18 / 25 m" },
+  },
+  "science.jrc.gsw.v1": {
+    tier: "10m_30m",
+    label: { "zh-CN": "30 m", en: "30 m", ja: "30 m" },
   },
   "science.landsat.c2-l2.v1": {
     tier: "10m_30m",
@@ -218,7 +246,13 @@ export function inferVerticalDatum(item: CatalogItem): Exclude<VerticalDatumKind
   if (VERTICAL_DATUM_OVERRIDES[item.resourceId]) {
     return VERTICAL_DATUM_OVERRIDES[item.resourceId];
   }
-  const haystack = `${item.name} ${item.subtitle} ${item.description}`.toLowerCase();
+  if (inferSensorFamily(item) !== "dem_altimetry") {
+    return null;
+  }
+  const canonical = CATALOG_METADATA_REGISTRY[item.resourceId];
+  const haystack = canonical
+    ? `${canonical.name} ${canonical.subtitle} ${canonical.description}`.toLowerCase()
+    : `${item.name} ${item.subtitle} ${item.description}`.toLowerCase();
   if (haystack.includes("egm2008") || haystack.includes("egm-2008")) return "egm2008";
   if (haystack.includes("egm96") || haystack.includes("egm-96")) return "egm96";
   if (haystack.includes("ellipsoid") || haystack.includes("椭球高") || haystack.includes("楕円体")) {
@@ -243,17 +277,39 @@ export function formatVerticalDatumBadge(
   }
 }
 
+const OPTICAL_THEMATIC_RESOURCE_IDS: ReadonlySet<string> = new Set([
+  "science.esa.worldcover.v1",
+  "science.jrc.gsw.v1",
+  "science.modis.ndvi.v1",
+  "science.whu.clcd.v1",
+  "science.nasa.ecostress.l2t.v1",
+  "auxiliary.xyz-tiles.v1",
+]);
+
 export function inferSensorFamily(item: CatalogItem): Exclude<CatalogSensorFamily, "all"> {
-  if (item.category === "primary-sar" || item.bandTag === "C" || item.bandTag === "L" || item.bandTag === "S" || item.bandTag === "X") {
+  if (
+    item.category === "primary-sar" ||
+    item.bandTag === "C" ||
+    item.bandTag === "L" ||
+    item.bandTag === "S" ||
+    item.bandTag === "X" ||
+    item.resourceId === "science.isro.eos04.sm.v1"
+  ) {
     return "sar";
   }
-  if (item.category === "primary-optical" || item.bandTag === "optical") {
+  if (
+    item.category === "primary-optical" ||
+    item.bandTag === "optical" ||
+    OPTICAL_THEMATIC_RESOURCE_IDS.has(item.resourceId)
+  ) {
     return "optical";
   }
   if (
     item.category === "primary-dem" ||
+    item.bandTag === "dem" ||
     item.resourceId.startsWith("dem.") ||
     item.resourceId === "science.swot.l2-hr.hydrology.v1" ||
+    item.resourceId === "science.tum.eot20.v1" ||
     item.resourceId.includes("bathymetry") ||
     item.resourceId.includes("etopo")
   ) {
@@ -278,7 +334,8 @@ function inferResolution(
   if (RESOLUTION_OVERRIDES[item.resourceId]) {
     return RESOLUTION_OVERRIDES[item.resourceId];
   }
-  const text = `${item.name} ${item.subtitle}`;
+  const canonical = CATALOG_METADATA_REGISTRY[item.resourceId];
+  const text = canonical ? `${canonical.name} ${canonical.subtitle}` : `${item.name} ${item.subtitle}`;
   const mMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:m|米)(?!\w)/i);
   if (mMatch) {
     const val = Number.parseFloat(mMatch[1]);
