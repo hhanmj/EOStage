@@ -7866,6 +7866,33 @@ impl AgentExportCard {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMcpUiCard {
+    pub connector_id: String,
+    pub resource_uri: String,
+    pub tool_name: String,
+    pub display_mode: String,
+}
+
+impl AgentMcpUiCard {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.connector_id.chars().count() < 1 {
+            return Err("connector_id is too short".to_string());
+        }
+        if self.resource_uri.chars().count() < 1 {
+            return Err("resource_uri is too short".to_string());
+        }
+        if self.tool_name.chars().count() < 1 {
+            return Err("tool_name is too short".to_string());
+        }
+        if !["inline", "aux_pane"].contains(&self.display_mode.as_str()) {
+            return Err("display_mode must be one of the declared values".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum AgentToolRoundStatus {
     #[serde(rename = "running")]
@@ -7911,6 +7938,8 @@ pub struct AgentToolRoundPayload {
     pub preview_display_name: Option<String>,
     #[serde(default)]
     pub export_card: Option<AgentExportCard>,
+    #[serde(default)]
+    pub ui_card: Option<AgentMcpUiCard>,
 }
 
 impl AgentToolRoundPayload {
@@ -7943,6 +7972,11 @@ impl AgentToolRoundPayload {
             value
                 .validate()
                 .map_err(|error| format!("{}.{}", "export_card", error))?;
+        }
+        if let Some(value) = &self.ui_card {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "ui_card", error))?;
         }
         Ok(())
     }

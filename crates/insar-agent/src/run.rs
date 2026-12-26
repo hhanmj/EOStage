@@ -901,6 +901,9 @@ pub fn collect_dangling_stream_closures(
         if let Some(ec) = open_payload.get("export_card").filter(|v| !v.is_null()) {
             closed["export_card"] = ec.clone();
         }
+        if let Some(uc) = open_payload.get("ui_card").filter(|v| !v.is_null()) {
+            closed["ui_card"] = uc.clone();
+        }
         closures.push(("tool_round".to_owned(), closed));
     }
     Ok((max_seq, closures))

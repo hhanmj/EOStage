@@ -492,3 +492,71 @@ fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
     assert!(commands.contains("crate::gee_cloud_suite::remove_session_gee_artifact("));
     assert!(gee_mod.contains("pub fn remove_session_gee_artifact("));
 }
+
+#[test]
+fn mcp_apps_commands_are_typed_registered_and_permission_gated() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    let mcp_apps = include_str!("../src/mcp_apps.rs");
+    let tauri_conf = include_str!("../tauri.conf.json");
+
+    for command in [
+        "application_mcp_list_resources",
+        "application_mcp_read_ui_resource",
+        "application_mcp_app_call_tool",
+        "application_mcp_app_approve_tool",
+        "application_mcp_app_unmount",
+    ] {
+        assert!(
+            commands.contains(&format!("pub async fn {command}")),
+            "{command} must expose a typed Tauri boundary"
+        );
+        assert!(
+            shell.contains(&format!("commands::{command}")),
+            "{command} must be registered in the one Tauri host"
+        );
+    }
+
+    assert!(
+        shell.contains(".manage(mcp_apps::McpAppHostState::default())"),
+        "McpAppHostState must be managed by the Tauri host"
+    );
+    assert!(
+        commands.contains("permission_mode_get("),
+        "ui/call-tool command must read the session PermissionMode"
+    );
+    assert!(
+        mcp_apps.contains("decide_with_cap_and_taint("),
+        "MCP Apps host must route ui/call-tool through EOStage PermissionMode"
+    );
+    assert!(
+        mcp_apps.contains("MCP_APP_CROSS_CONNECTOR_DENIED"),
+        "MCP Apps host must enforce same-connector isolation"
+    );
+    let tauri_dev_conf = include_str!("../tauri.dev.conf.json");
+    assert!(
+        tauri_conf.contains("\"script-src\": [\"'self'\"]")
+            && tauri_dev_conf.contains("\"script-src\": [\"'self'\"]"),
+        "parent document script-src must remain strictly 'self'"
+    );
+    assert!(
+        tauri_conf.contains("\"frame-src\": [\"'self'\", \"http://127.0.0.1:*\"]")
+            && tauri_conf.contains("\"child-src\": [\"'self'\", \"http://127.0.0.1:*\"]")
+            && tauri_dev_conf.contains("\"frame-src\": [\"'self'\", \"http://127.0.0.1:*\"]")
+            && tauri_dev_conf.contains("\"child-src\": [\"'self'\", \"http://127.0.0.1:*\"]"),
+        "tauri configs must allow isolated loopback MCP App sandbox frames"
+    );
+    assert!(
+        mcp_apps.contains("/mcp-app-frame/")
+            && mcp_apps.contains("Cache-Control: no-store")
+            && mcp_apps.contains("X-Content-Type-Options: nosniff")
+            && mcp_apps.contains("Referrer-Policy: no-referrer"),
+        "MCP Apps host must serve sandbox HTML with independent loopback HTTP security headers"
+    );
+    assert!(
+        tauri_conf.contains("\"object-src\": [\"'none'\"]")
+            && tauri_conf.contains("\"form-action\": [\"'none'\"]")
+            && tauri_conf.contains("\"frame-ancestors\": [\"'none'\"]"),
+        "tauri.conf.json must preserve strict CSP restrictions"
+    );
+}
