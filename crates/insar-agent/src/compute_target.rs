@@ -7,21 +7,27 @@
 //! validation, command/script generation, status parsing, and data-gravity
 //! routing layer for hybrid local, SSH, SLURM HPC, and cloud GEE targets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::data_uri::DataURI;
+use crate::data_uri::{DataURI, DataUriError};
 use crate::geo_compute::is_blocked_env_key;
 
 const MAX_DATA_URI_BYTES: usize = 4096;
 const MAX_IDENTIFIER_LEN: usize = 64;
 const MAX_SSH_CONNECT_TIMEOUT_SEC: u32 = 120;
+const MAX_SLURM_WALLTIME_SEC: u64 = 365 * 86_400;
+const MAX_JOB_ARGS: usize = 64;
+const MAX_JOB_ARG_BYTES: usize = 4096;
+const MAX_JOB_ENV_ENTRIES: usize = 64;
+const MAX_JOB_ENV_VALUE_BYTES: usize = 8192;
+const MAX_JOB_INPUT_MOUNTS: usize = 32;
 const LARGE_DATASET_GRAVITY_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024 * 1024; // 100 GiB
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -271,7 +277,9 @@ impl<'de> Deserialize<'de> for DataUri {
                 path,
             },
             RawPhase3DataUri::Slurm { cluster, path } => Self::Slurm { cluster, path },
-            RawPhase3DataUri::Gee { asset_id } => Self::Gee { asset_id },
+            RawPhase3DataUri::Gee { asset_id } => Self::Gee {
+                asset_id: asset_id.trim_matches('/').to_owned(),
+            },
             RawPhase3DataUri::Stac {
                 catalog,
                 collection,
@@ -281,7 +289,10 @@ impl<'de> Deserialize<'de> for DataUri {
                 collection,
                 item,
             },
-            RawPhase3DataUri::S3 { bucket, key } => Self::S3 { bucket, key },
+            RawPhase3DataUri::S3 { bucket, key } => Self::S3 {
+                bucket,
+                key: key.trim_start_matches('/').to_owned(),
+            },
             RawPhase3DataUri::Blob { sha256 } => Self::Blob {
                 sha256: sha256.to_ascii_lowercase(),
             },
@@ -309,13 +320,17 @@ fn reject_unsafe_raw_chars(raw: &str) -> Result<(), DataUriParseError> {
     if raw.contains('\0') {
         return Err(DataUriParseError::NullByte);
     }
-    if raw.chars().any(char::is_control) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Err(DataUriParseError::ControlCharacter);
     }
     if contains_shell_metachar(raw) {
         return Err(DataUriParseError::ShellMetacharacter);
     }
-    // Check percent-encoded NUL, control chars, shell metachars, and path separators.
+    // Check percent-encoded NUL, control chars, shell metachars, and path separators first
+    // so specific security error variants remain deterministic before rejecting generic '%'.
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -340,46 +355,55 @@ fn reject_unsafe_raw_chars(raw: &str) -> Result<(), DataUriParseError> {
         }
         i += 1;
     }
-    Ok(())
-}
-
-fn percent_decode_segment_strict(seg: &str) -> Result<String, DataUriParseError> {
-    reject_unsafe_raw_chars(seg)?;
-    let bytes = seg.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+    if raw.contains('%') {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("%2e%2e") || lower.contains(".%2e") || lower.contains("%2e.") {
+            return Err(DataUriParseError::PathTraversal);
         }
-        out.push(bytes[i]);
-        i += 1;
+        return Err(DataUriParseError::InvalidFormat(
+            "percent-encoding is not permitted in DataUri".to_owned(),
+        ));
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    if raw.contains('?') || raw.contains('#') {
+        return Err(DataUriParseError::InvalidFormat(
+            "query '?' and fragment '#' are not permitted in DataUri".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn reject_path_traversal(path: &str) -> Result<(), DataUriParseError> {
     reject_unsafe_raw_chars(path)?;
     for seg in path.split(['/', '\\']) {
-        let decoded = percent_decode_segment_strict(seg)?;
-        if decoded == ".." {
+        if seg == ".." {
             return Err(DataUriParseError::PathTraversal);
         }
     }
     Ok(())
 }
 
-fn is_disallowed_remote_host(host: &str) -> bool {
+fn is_disallowed_ipv4(v4: Ipv4Addr, disallow_private: bool) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let is_reserved_high = octets[0] >= 240;
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || is_reserved_high
+        || (disallow_private && (v4.is_private() || is_cgnat))
+}
+
+fn is_disallowed_remote_host(host: &str, disallow_private: bool) -> bool {
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    let lower = unbracketed.to_ascii_lowercase();
+    let canonical = unbracketed.trim_end_matches('.');
+    let lower = canonical.to_ascii_lowercase();
     if lower == "localhost"
         || lower.ends_with(".localhost")
         || lower == "0.0.0.0"
@@ -388,18 +412,29 @@ fn is_disallowed_remote_host(host: &str) -> bool {
     {
         return true;
     }
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+    if let Ok(ip) = canonical.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast()
-            }
+            IpAddr::V4(v4) => is_disallowed_ipv4(v4, disallow_private),
             IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                let is_v4_mapped_blocked = v6.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-                });
-                v6.is_loopback() || v6.is_unspecified() || is_link_local || is_v4_mapped_blocked
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_v4_mapped_blocked = v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_disallowed_ipv4(v4, disallow_private));
+                // Block deprecated IPv4-compatible IPv6 (::w.x.y.z) and NAT64 (64:ff9b::/96).
+                let is_v4_compatible =
+                    segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1);
+                let is_nat64 =
+                    segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+                let is_ula = disallow_private && (segs[0] & 0xfe00) == 0xfc00;
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_link_local
+                    || is_v4_mapped_blocked
+                    || is_v4_compatible
+                    || is_nat64
+                    || is_ula
             }
         };
     }
@@ -410,15 +445,48 @@ fn is_disallowed_remote_host(host: &str) -> bool {
     false
 }
 
+/// Validates an RFC 1123 hostname, canonical dotted-quad IPv4 literal, or
+/// bracketed IPv6 literal. Rejects trailing dots and non-canonical numeric IPv4
+/// forms (decimal, octal, hex, or 2-3 part shorthand).
 fn is_valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || host.starts_with('-') || host.starts_with('.') {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+    {
         return false;
     }
-    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return inner.parse::<IpAddr>().is_ok();
+    if host.starts_with('[') || host.ends_with(']') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        return inner.parse::<Ipv6Addr>().is_ok();
     }
-    host.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    // Valid DNS TLDs and canonical non-IP hostnames never end with a digit-led label;
+    // this rejects non-canonical numeric IPv4 literals (decimal, octal, hex, 127.1, etc.).
+    last_label
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic())
 }
 
 fn is_valid_ssh_username(user: &str) -> bool {
@@ -440,14 +508,15 @@ fn is_valid_strict_identifier(value: &str) -> bool {
 }
 
 fn validate_abs_posix_path(path: &str, label: &str) -> Result<(), DataUriParseError> {
+    reject_path_traversal(path)?;
     if path.is_empty() || !path.starts_with('/') {
         return Err(DataUriParseError::InvalidFormat(format!(
             "{label} must be an absolute POSIX path starting with '/'"
         )));
     }
-    if path == "/" || path.starts_with("//") {
+    if path == "/" || path.contains("//") {
         return Err(DataUriParseError::InvalidFormat(format!(
-            "{label} must not be root '/' or UNC '//'"
+            "{label} must not be root '/' or contain '//'"
         )));
     }
     if path.contains('\\') {
@@ -455,7 +524,22 @@ fn validate_abs_posix_path(path: &str, label: &str) -> Result<(), DataUriParseEr
             "{label} must not contain backslashes"
         )));
     }
-    reject_path_traversal(path)
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(DataUriParseError::InvalidFormat(format!(
+            "{label} contains characters outside [A-Za-z0-9._/-]"
+        )));
+    }
+    for seg in path[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('-') {
+            return Err(DataUriParseError::InvalidFormat(format!(
+                "{label} contains invalid path segment '{seg}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl DataUri {
@@ -540,7 +624,7 @@ impl DataUri {
                         "invalid ssh host".to_owned(),
                     ));
                 }
-                if is_disallowed_remote_host(host) {
+                if is_disallowed_remote_host(host, false) {
                     return Err(DataUriParseError::DisallowedHost(host.clone()));
                 }
                 if *port == Some(0) {
@@ -571,7 +655,7 @@ impl DataUri {
                         "invalid slurm cluster name".to_owned(),
                     ));
                 }
-                if is_disallowed_remote_host(cluster) {
+                if is_disallowed_remote_host(cluster, false) {
                     return Err(DataUriParseError::DisallowedHost(cluster.clone()));
                 }
                 validate_abs_posix_path(path, "slurm remote path")
@@ -581,16 +665,18 @@ impl DataUri {
                 if asset_id.contains('@') {
                     return Err(DataUriParseError::EmbeddedCredentials);
                 }
-                let trimmed = asset_id.trim_matches('/');
-                if trimmed.is_empty()
-                    || trimmed.contains(char::is_whitespace)
-                    || trimmed.contains('\\')
+                if asset_id.is_empty()
+                    || asset_id.starts_with('/')
+                    || asset_id.ends_with('/')
+                    || asset_id.contains("//")
+                    || asset_id.contains(char::is_whitespace)
+                    || asset_id.contains('\\')
                 {
                     return Err(DataUriParseError::InvalidFormat(
                         "invalid gee asset_id".to_owned(),
                     ));
                 }
-                reject_path_traversal(trimmed)
+                reject_path_traversal(asset_id)
             }
             Self::Stac {
                 catalog,
@@ -607,7 +693,7 @@ impl DataUri {
                         "invalid stac catalog host".to_owned(),
                     ));
                 }
-                if is_disallowed_remote_host(catalog) {
+                if is_disallowed_remote_host(catalog, true) {
                     return Err(DataUriParseError::DisallowedHost(catalog.clone()));
                 }
                 if !is_valid_strict_identifier(collection) {
@@ -644,9 +730,13 @@ impl DataUri {
                         "invalid s3 bucket name".to_owned(),
                     ));
                 }
-                if key.is_empty() || key.contains('\\') {
+                if key.is_empty()
+                    || key.starts_with('/')
+                    || key.contains("//")
+                    || key.contains('\\')
+                {
                     return Err(DataUriParseError::InvalidFormat(
-                        "s3 key must be non-empty and use '/' separators".to_owned(),
+                        "s3 key must be non-empty, normalized, and use '/' separators".to_owned(),
                     ));
                 }
                 reject_path_traversal(key)
@@ -672,6 +762,19 @@ impl DataUri {
             Self::S3 { .. } => "s3",
             Self::Blob { .. } => "blob",
         }
+    }
+
+    /// Returns `true` for remote/cloud archive schemes that carry TB-scale
+    /// data-gravity weight, as opposed to small stageable local/blob inputs.
+    pub fn is_archive_gravity_scheme(&self) -> bool {
+        matches!(
+            self,
+            Self::Slurm { .. }
+                | Self::Ssh { .. }
+                | Self::S3 { .. }
+                | Self::Gee { .. }
+                | Self::Stac { .. }
+        )
     }
 
     pub fn canonical_uri(&self) -> String {
@@ -742,6 +845,87 @@ impl DataUri {
 impl fmt::Display for DataUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.canonical_uri())
+    }
+}
+
+impl TryFrom<&DataURI> for DataUri {
+    type Error = DataUriParseError;
+
+    fn try_from(uri: &DataURI) -> Result<Self, Self::Error> {
+        let converted = match uri {
+            DataURI::File { path } => {
+                let path_str = path.to_str().ok_or_else(|| {
+                    DataUriParseError::InvalidFormat("file path is not valid UTF-8".to_owned())
+                })?;
+                Self::Local {
+                    path: path_str.to_owned(),
+                }
+            }
+            DataURI::S3 { bucket, key, .. } => Self::S3 {
+                bucket: bucket.clone(),
+                key: key.trim_start_matches('/').to_owned(),
+            },
+            DataURI::Ssh {
+                host,
+                port,
+                user,
+                remote_path,
+            } => Self::Ssh {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                path: remote_path.clone(),
+            },
+            DataURI::Gee { asset_id } => Self::Gee {
+                asset_id: asset_id.trim_matches('/').to_owned(),
+            },
+            DataURI::Https { .. } => {
+                return Err(DataUriParseError::UnsupportedScheme("https".to_owned()));
+            }
+        };
+        converted.validate()?;
+        Ok(converted)
+    }
+}
+
+impl TryFrom<&DataUri> for DataURI {
+    type Error = DataUriError;
+
+    fn try_from(uri: &DataUri) -> Result<Self, Self::Error> {
+        uri.validate().map_err(|_| DataUriError::Invalid {
+            scheme: uri.scheme(),
+            reason: "failed Phase 3 DataUri validation",
+        })?;
+        let converted = match uri {
+            DataUri::Local { path } => Self::File {
+                path: PathBuf::from(path),
+            },
+            DataUri::S3 { bucket, key } => Self::S3 {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                endpoint: None,
+                region: None,
+            },
+            DataUri::Ssh {
+                host,
+                port,
+                user,
+                path,
+            } => Self::Ssh {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                remote_path: path.clone(),
+            },
+            DataUri::Gee { asset_id } => Self::Gee {
+                asset_id: asset_id.clone(),
+            },
+            DataUri::Slurm { .. } | DataUri::Stac { .. } | DataUri::Blob { .. } => {
+                return Err(DataUriError::UnsupportedScheme(uri.scheme().to_owned()));
+            }
+        };
+        converted.validate()?;
+        Ok(converted)
     }
 }
 
@@ -909,12 +1093,62 @@ fn validate_allowed_remote_roots(roots: &[String]) -> Result<(), ComputeTargetEr
     Ok(())
 }
 
+fn is_blocked_runtime_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "IFS"
+            | "CDPATH"
+            | "ENV"
+            | "SHELLOPTS"
+            | "PROMPT_COMMAND"
+            | "ZDOTDIR"
+    ) || [
+        "BASH",
+        "GLIBC_",
+        "SLURM_",
+        "SBATCH_",
+        "SQUEUE_",
+        "SACCT_",
+        "SRUN_",
+        "SSH_",
+        "GIT_",
+        "SSL_",
+        "CURL_",
+        "REQUESTS_",
+        "CPL_",
+        "GDAL_",
+        "PROJ_",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix))
+}
+
 fn validate_extra_env(
     env: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, ComputeTargetError> {
+    if env.len() > MAX_JOB_ENV_ENTRIES {
+        return Err(ComputeTargetError::InvalidRequest(format!(
+            "env entry count {} exceeds maximum {MAX_JOB_ENV_ENTRIES}",
+            env.len()
+        )));
+    }
     let mut out = BTreeMap::new();
     for (k, v) in env {
-        if is_blocked_env_key(k) {
+        if k.is_empty() {
+            return Err(ComputeTargetError::SecurityRejected(
+                "environment variable key must not be empty".to_owned(),
+            ));
+        }
+        if is_blocked_env_key(k) || is_blocked_runtime_env_key(k) {
             return Err(ComputeTargetError::SecurityRejected(format!(
                 "environment variable '{k}' is blocked"
             )));
@@ -926,7 +1160,15 @@ fn validate_extra_env(
                 "invalid environment variable key '{k}'"
             )));
         }
-        if v.contains('\0') || v.chars().any(char::is_control) {
+        if v.len() > MAX_JOB_ENV_VALUE_BYTES {
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "environment variable '{k}' exceeds {MAX_JOB_ENV_VALUE_BYTES} bytes"
+            )));
+        }
+        if v.contains('\0')
+            || v.chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
             return Err(ComputeTargetError::SecurityRejected(format!(
                 "environment variable '{k}' contains control characters"
             )));
@@ -937,8 +1179,23 @@ fn validate_extra_env(
 }
 
 fn validate_job_args(args: &[String]) -> Result<(), ComputeTargetError> {
+    if args.len() > MAX_JOB_ARGS {
+        return Err(ComputeTargetError::InvalidRequest(format!(
+            "job argument count {} exceeds maximum {MAX_JOB_ARGS}",
+            args.len()
+        )));
+    }
     for arg in args {
-        if arg.contains('\0') || arg.chars().any(char::is_control) {
+        if arg.len() > MAX_JOB_ARG_BYTES {
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "job argument length exceeds maximum {MAX_JOB_ARG_BYTES} bytes"
+            )));
+        }
+        if arg.contains('\0')
+            || arg
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
             return Err(ComputeTargetError::SecurityRejected(
                 "job argument contains NUL or control characters".to_owned(),
             ));
@@ -969,6 +1226,10 @@ pub struct ComputeTargetCapabilities {
     pub supports_gpu: bool,
     pub supports_network_isolation: bool,
     pub max_walltime_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
     pub supported_uri_schemes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_id: Option<String>,
@@ -996,6 +1257,7 @@ impl ComputeJobState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DataMountSpec {
     pub alias: String,
     pub uri: DataUri,
@@ -1008,6 +1270,7 @@ fn default_read_only() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComputeJobSpec {
     pub job_id: String,
     pub workspace_id: String,
@@ -1043,6 +1306,7 @@ fn default_memory_mb() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComputeJobRequirements {
     #[serde(default)]
     pub requires_gpu: bool,
@@ -1071,6 +1335,8 @@ pub struct ComputeExecutionPlan {
     pub job_id: String,
     pub target_id: String,
     pub target_kind: ComputeTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_script: Option<String>,
@@ -1121,10 +1387,28 @@ fn validate_common_job_spec(spec: &ComputeJobSpec) -> Result<(), ComputeTargetEr
             "cpus must be greater than zero".to_owned(),
         ));
     }
+    if spec.memory_mb == 0 {
+        return Err(ComputeTargetError::InvalidRequest(
+            "memory_mb must be greater than zero".to_owned(),
+        ));
+    }
     validate_job_args(&spec.args)?;
     let _ = validate_extra_env(&spec.env)?;
+    if spec.input_mounts.len() > MAX_JOB_INPUT_MOUNTS {
+        return Err(ComputeTargetError::InvalidRequest(format!(
+            "input_mounts count {} exceeds maximum {MAX_JOB_INPUT_MOUNTS}",
+            spec.input_mounts.len()
+        )));
+    }
+    let mut seen_aliases = BTreeSet::new();
     for m in &spec.input_mounts {
         validate_mount_alias(&m.alias)?;
+        if !seen_aliases.insert(m.alias.as_str()) {
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "duplicate input mount alias '{}'",
+                m.alias
+            )));
+        }
         m.uri
             .validate()
             .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
@@ -1144,6 +1428,10 @@ pub struct LocalHostTarget {
     pub max_concurrency: u32,
     pub supports_gpu: bool,
     pub max_walltime_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
 }
 
 impl LocalHostTarget {
@@ -1162,6 +1450,11 @@ impl LocalHostTarget {
                 "max_concurrency and max_walltime_sec must be > 0".to_owned(),
             ));
         }
+        if self.max_cpus == Some(0) || self.max_memory_mb == Some(0) {
+            return Err(ComputeTargetError::InvalidRequest(
+                "max_cpus and max_memory_mb must be > 0 when set".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -1174,6 +1467,8 @@ impl LocalHostTarget {
             supports_gpu: self.supports_gpu,
             supports_network_isolation: true,
             max_walltime_sec: self.max_walltime_sec,
+            max_cpus: self.max_cpus,
+            max_memory_mb: self.max_memory_mb,
             supported_uri_schemes: vec!["local".to_owned(), "blob".to_owned()],
             endpoint_id: None,
         }
@@ -1190,6 +1485,22 @@ impl LocalHostTarget {
                 "walltime_sec {} exceeds local target limit {}",
                 spec.walltime_sec, self.max_walltime_sec
             )));
+        }
+        if let Some(limit) = self.max_cpus {
+            if spec.cpus > limit {
+                return Err(ComputeTargetError::InvalidRequest(format!(
+                    "requested cpus {} exceeds local target limit {limit}",
+                    spec.cpus
+                )));
+            }
+        }
+        if let Some(limit) = self.max_memory_mb {
+            if spec.memory_mb > limit {
+                return Err(ComputeTargetError::InvalidRequest(format!(
+                    "requested memory_mb {} exceeds local target limit {limit}",
+                    spec.memory_mb
+                )));
+            }
         }
         if spec.gpus > 0 && !self.supports_gpu {
             return Err(ComputeTargetError::InvalidRequest(
@@ -1276,6 +1587,7 @@ impl LocalHostTarget {
             job_id: spec.job_id.clone(),
             target_id: self.target_id.clone(),
             target_kind: ComputeTargetKind::LocalHost,
+            working_dir: Some(work_dir.clone()),
             argv,
             batch_script: None,
             env_vars,
@@ -1309,6 +1621,10 @@ pub struct RemoteSshTarget {
     pub max_concurrency: u32,
     pub supports_gpu: bool,
     pub max_walltime_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
 }
 
 impl RemoteSshTarget {
@@ -1318,7 +1634,7 @@ impl RemoteSshTarget {
                 "ssh target_id is invalid".to_owned(),
             ));
         }
-        if !is_valid_hostname(&self.host) || is_disallowed_remote_host(&self.host) {
+        if !is_valid_hostname(&self.host) || is_disallowed_remote_host(&self.host, false) {
             return Err(ComputeTargetError::SecurityRejected(format!(
                 "disallowed or invalid ssh host '{}'",
                 self.host
@@ -1357,6 +1673,11 @@ impl RemoteSshTarget {
         if let Some(kh) = self.known_hosts_file.as_deref() {
             validate_abs_posix_path(kh, "known_hosts_file")
                 .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
+            if kh == "/dev/null" {
+                return Err(ComputeTargetError::SecurityRejected(
+                    "known_hosts_file must not be /dev/null".to_owned(),
+                ));
+            }
         }
         if let Some(id_file) = self.identity_file.as_deref() {
             validate_abs_posix_path(id_file, "identity_file")
@@ -1365,6 +1686,11 @@ impl RemoteSshTarget {
         if self.max_concurrency == 0 || self.max_walltime_sec == 0 {
             return Err(ComputeTargetError::InvalidRequest(
                 "max_concurrency and max_walltime_sec must be > 0".to_owned(),
+            ));
+        }
+        if self.max_cpus == Some(0) || self.max_memory_mb == Some(0) {
+            return Err(ComputeTargetError::InvalidRequest(
+                "max_cpus and max_memory_mb must be > 0 when set".to_owned(),
             ));
         }
         Ok(())
@@ -1379,6 +1705,8 @@ impl RemoteSshTarget {
             supports_gpu: self.supports_gpu,
             supports_network_isolation: false,
             max_walltime_sec: self.max_walltime_sec,
+            max_cpus: self.max_cpus,
+            max_memory_mb: self.max_memory_mb,
             supported_uri_schemes: vec!["ssh".to_owned()],
             endpoint_id: Some(self.host.clone()),
         }
@@ -1419,10 +1747,41 @@ impl RemoteSshTarget {
                 spec.walltime_sec, self.max_walltime_sec
             )));
         }
+        if let Some(limit) = self.max_cpus {
+            if spec.cpus > limit {
+                return Err(ComputeTargetError::InvalidRequest(format!(
+                    "requested cpus {} exceeds ssh target limit {limit}",
+                    spec.cpus
+                )));
+            }
+        }
+        if let Some(limit) = self.max_memory_mb {
+            if spec.memory_mb > limit {
+                return Err(ComputeTargetError::InvalidRequest(format!(
+                    "requested memory_mb {} exceeds ssh target limit {limit}",
+                    spec.memory_mb
+                )));
+            }
+        }
         if spec.gpus > 0 && !self.supports_gpu {
             return Err(ComputeTargetError::InvalidRequest(
                 "remote ssh target does not support GPU requests".to_owned(),
             ));
+        }
+        for arg in &spec.args {
+            if arg.contains('!') || arg.contains('\\') {
+                return Err(ComputeTargetError::SecurityRejected(
+                    "ssh job arguments must not contain non-POSIX shell hazard characters '!' or '\\'"
+                        .to_owned(),
+                ));
+            }
+        }
+        for (k, v) in &spec.env {
+            if v.contains('!') || v.contains('\\') {
+                return Err(ComputeTargetError::SecurityRejected(format!(
+                    "ssh env '{k}' must not contain non-POSIX shell hazard characters '!' or '\\'"
+                )));
+            }
         }
 
         let script_path = self.extract_authorized_remote_path(&spec.script_uri)?;
@@ -1431,6 +1790,11 @@ impl RemoteSshTarget {
 
         let mut env_vars = validate_extra_env(&spec.env)?;
         env_vars.insert("PROJ_NETWORK".to_owned(), "OFF".to_owned());
+        env_vars.insert("NO_PROXY".to_owned(), "*".to_owned());
+        env_vars.insert(
+            "CPL_VSIL_CURL_ALLOWED_EXTENSIONS".to_owned(),
+            "NONE".to_owned(),
+        );
         env_vars.insert("EOSTAGE_WORKSPACE_SCRATCH".to_owned(), work_dir.clone());
         env_vars.insert("EOSTAGE_OUTPUTS_DIR".to_owned(), out_dir.clone());
 
@@ -1482,10 +1846,15 @@ impl RemoteSshTarget {
             remote_tokens.push(shell_single_quote(arg));
         }
 
+        let cd_prefix = format!("cd -- {}", shell_single_quote(&work_dir));
         let remote_exec_line = if ro_checks.is_empty() {
-            remote_tokens.join(" ")
+            format!("{cd_prefix} && {}", remote_tokens.join(" "))
         } else {
-            format!("{} && {}", ro_checks.join(" && "), remote_tokens.join(" "))
+            format!(
+                "{cd_prefix} && {} && {}",
+                ro_checks.join(" && "),
+                remote_tokens.join(" ")
+            )
         };
 
         let mut argv = vec![
@@ -1515,16 +1884,25 @@ impl RemoteSshTarget {
         argv.push(format!("{}@{}", self.user, self.host));
         argv.push(remote_exec_line);
 
+        let mut warnings = Vec::new();
+        if spec.network_policy == NetworkPolicy::Deny {
+            warnings.push(
+                "RemoteSshTarget does not enforce OS-level network isolation (supports_network_isolation=false); PROJ_NETWORK=OFF, NO_PROXY=*, and CPL_VSIL_CURL_ALLOWED_EXTENSIONS=NONE are set as best-effort guardrails."
+                    .to_owned(),
+            );
+        }
+
         Ok(ComputeExecutionPlan {
             job_id: spec.job_id.clone(),
             target_id: self.target_id.clone(),
             target_kind: ComputeTargetKind::RemoteSsh,
+            working_dir: Some(work_dir),
             argv,
             batch_script: None,
             env_vars,
             data_localities: localities,
             read_only_mount_checks: ro_checks,
-            warnings: Vec::new(),
+            warnings,
             estimated_transfer_required: transfer_required,
         })
     }
@@ -1535,6 +1913,7 @@ impl RemoteSshTarget {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlurmJobOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<String>,
@@ -1674,6 +2053,12 @@ impl SlurmTarget {
                 "slurm resource limits must be positive".to_owned(),
             ));
         }
+        if self.max_walltime_sec > MAX_SLURM_WALLTIME_SEC {
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "max_walltime_sec {} exceeds maximum {MAX_SLURM_WALLTIME_SEC}",
+                self.max_walltime_sec
+            )));
+        }
         Ok(())
     }
 
@@ -1684,8 +2069,10 @@ impl SlurmTarget {
             max_concurrency: self.max_concurrency,
             supports_read_only_mounts: true,
             supports_gpu: self.max_gpus > 0,
-            supports_network_isolation: true,
+            supports_network_isolation: false,
             max_walltime_sec: self.max_walltime_sec,
+            max_cpus: Some(self.max_cpus),
+            max_memory_mb: Some(self.max_memory_mb),
             supported_uri_schemes: vec!["slurm".to_owned()],
             endpoint_id: Some(self.cluster_name.clone()),
         }
@@ -1793,6 +2180,11 @@ impl SlurmTarget {
 
         let mut env_vars = validate_extra_env(&spec.env)?;
         env_vars.insert("PROJ_NETWORK".to_owned(), "OFF".to_owned());
+        env_vars.insert("NO_PROXY".to_owned(), "*".to_owned());
+        env_vars.insert(
+            "CPL_VSIL_CURL_ALLOWED_EXTENSIONS".to_owned(),
+            "NONE".to_owned(),
+        );
         env_vars.insert("EOSTAGE_WORKSPACE_SCRATCH".to_owned(), work_dir.clone());
         env_vars.insert("EOSTAGE_OUTPUTS_DIR".to_owned(), out_dir.clone());
 
@@ -1856,7 +2248,12 @@ impl SlurmTarget {
         lines.push("#SBATCH --export=NONE".to_owned());
         lines.push(String::new());
         lines.push("set -euo pipefail".to_owned());
-        lines.push(format!("cd {}", shell_single_quote(&work_dir)));
+        lines.push("EOSTAGE_RAW_SLURM_JOB_ID=\"${SLURM_JOB_ID:-unknown}\"".to_owned());
+        lines.push(
+            "if [[ \"${EOSTAGE_RAW_SLURM_JOB_ID}\" =~ ^[0-9]+(_[0-9]+)?$ ]]; then EOSTAGE_SLURM_JOB_ID=\"${EOSTAGE_RAW_SLURM_JOB_ID}\"; else EOSTAGE_SLURM_JOB_ID=\"unknown\"; fi"
+                .to_owned(),
+        );
+        lines.push(format!("cd -- {}", shell_single_quote(&work_dir)));
         for (k, v) in &env_vars {
             lines.push(format!("export {k}={}", shell_single_quote(v)));
         }
@@ -1878,7 +2275,7 @@ impl SlurmTarget {
         lines.push("EOSTAGE_EXIT_CODE=$?".to_owned());
         lines.push("set -e".to_owned());
         lines.push(format!(
-            "printf '{{\"job_id\":\"%s\",\"slurm_job_id\":\"%s\",\"exit_code\":%d}}\\n' {} \"${{SLURM_JOB_ID:-unknown}}\" \"${{EOSTAGE_EXIT_CODE}}\" > {}",
+            "printf '{{\"job_id\":\"%s\",\"slurm_job_id\":\"%s\",\"exit_code\":%d}}\\n' {} \"${{EOSTAGE_SLURM_JOB_ID}}\" \"${{EOSTAGE_EXIT_CODE}}\" > {}",
             shell_single_quote(&spec.job_id),
             shell_single_quote(&exit_receipt_path)
         ));
@@ -1888,16 +2285,25 @@ impl SlurmTarget {
         let batch_script = lines.join("\n");
         let argv = Self::build_sbatch_argv(&batch_script_path)?;
 
+        let mut warnings = Vec::new();
+        if spec.network_policy == NetworkPolicy::Deny {
+            warnings.push(
+                "SlurmTarget does not enforce OS-level network isolation (supports_network_isolation=false); PROJ_NETWORK=OFF, NO_PROXY=*, and CPL_VSIL_CURL_ALLOWED_EXTENSIONS=NONE are set as best-effort guardrails."
+                    .to_owned(),
+            );
+        }
+
         Ok(ComputeExecutionPlan {
             job_id: spec.job_id.clone(),
             target_id: self.target_id.clone(),
             target_kind: ComputeTargetKind::SlurmHpc,
+            working_dir: Some(work_dir),
             argv,
             batch_script: Some(batch_script),
             env_vars,
             data_localities: localities,
             read_only_mount_checks: ro_checks,
-            warnings: Vec::new(),
+            warnings,
             estimated_transfer_required: transfer_required,
         })
     }
@@ -1971,14 +2377,14 @@ pub fn parse_slurm_state(raw: &str) -> ComputeJobState {
         .trim_end_matches('+')
         .to_ascii_uppercase();
     match token.as_str() {
-        "PENDING" | "PD" | "CONFIGURING" | "CF" | "REQUEUED" | "RQ" | "RESV_DEL_HOLD" | "RD" => {
+        "PENDING" | "PD" | "CONFIGURING" | "CF" | "REQUEUED" | "RQ" | "REQUEUE_FED" | "RF"
+        | "REQUEUE_HOLD" | "RH" | "RESV_DEL_HOLD" | "RD" | "SPECIAL_EXIT" | "SE" => {
             ComputeJobState::Queued
         }
-        "RUNNING" | "R" | "COMPLETING" | "CG" | "STAGE_OUT" | "SO" | "SUSPENDED" | "S" => {
-            ComputeJobState::Running
-        }
+        "RUNNING" | "R" | "COMPLETING" | "CG" | "STAGE_OUT" | "SO" | "SUSPENDED" | "S"
+        | "STOPPED" | "ST" | "SIGNALING" | "SI" | "RESIZING" | "RS" => ComputeJobState::Running,
         "COMPLETED" | "CD" => ComputeJobState::Succeeded,
-        "CANCELLED" | "CA" => ComputeJobState::Cancelled,
+        "CANCELLED" | "CA" | "REVOKED" | "RV" => ComputeJobState::Cancelled,
         "TIMEOUT" | "TO" | "DEADLINE" | "DL" => ComputeJobState::TimedOut,
         "FAILED" | "F" | "NODE_FAIL" | "NF" | "OUT_OF_MEMORY" | "OOM" | "BOOT_FAIL" | "BF"
         | "PREEMPTED" | "PR" => ComputeJobState::Failed,
@@ -1994,7 +2400,7 @@ pub fn parse_squeue_output(stdout: &str) -> Vec<SlurmJobStatusRecord> {
         if trimmed.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = trimmed.split('|').collect();
+        let parts: Vec<&str> = trimmed.splitn(4, '|').collect();
         if parts.len() < 2 {
             continue;
         }
@@ -2038,7 +2444,7 @@ pub fn parse_sacct_output(stdout: &str) -> Vec<SlurmJobStatusRecord> {
         if trimmed.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = trimmed.split('|').collect();
+        let parts: Vec<&str> = trimmed.splitn(4, '|').collect();
         if parts.len() < 2 {
             continue;
         }
@@ -2090,6 +2496,10 @@ pub struct CloudGeeTarget {
     pub project_id: String,
     pub max_concurrency: u32,
     pub max_walltime_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
 }
 
 impl CloudGeeTarget {
@@ -2109,6 +2519,11 @@ impl CloudGeeTarget {
                 "max_concurrency and max_walltime_sec must be > 0".to_owned(),
             ));
         }
+        if self.max_cpus == Some(0) || self.max_memory_mb == Some(0) {
+            return Err(ComputeTargetError::InvalidRequest(
+                "max_cpus and max_memory_mb must be > 0 when set".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -2121,8 +2536,19 @@ impl CloudGeeTarget {
             supports_gpu: false,
             supports_network_isolation: false,
             max_walltime_sec: self.max_walltime_sec,
+            max_cpus: self.max_cpus,
+            max_memory_mb: self.max_memory_mb,
             supported_uri_schemes: vec!["gee".to_owned(), "stac".to_owned(), "s3".to_owned()],
             endpoint_id: Some(self.project_id.clone()),
+        }
+    }
+
+    fn ensure_cloud_uri(uri: &DataUri) -> Result<(), ComputeTargetError> {
+        match uri {
+            DataUri::Gee { .. } | DataUri::Stac { .. } | DataUri::S3 { .. } => Ok(()),
+            other => Err(ComputeTargetError::UnsupportedUriScheme(
+                other.scheme().to_owned(),
+            )),
         }
     }
 
@@ -2138,11 +2564,30 @@ impl CloudGeeTarget {
                 spec.walltime_sec, self.max_walltime_sec
             )));
         }
+        if let Some(limit) = self.max_cpus {
+            if spec.cpus > limit {
+                return Err(ComputeTargetError::InvalidRequest(format!(
+                    "requested cpus {} exceeds CloudGee limit {limit}",
+                    spec.cpus
+                )));
+            }
+        }
+        if let Some(limit) = self.max_memory_mb {
+            if spec.memory_mb > limit {
+                return Err(ComputeTargetError::InvalidRequest(format!(
+                    "requested memory_mb {} exceeds CloudGee limit {limit}",
+                    spec.memory_mb
+                )));
+            }
+        }
         if spec.gpus > 0 {
             return Err(ComputeTargetError::InvalidRequest(
                 "CloudGee target does not support GPU requests".to_owned(),
             ));
         }
+        Self::ensure_cloud_uri(&spec.script_uri)?;
+        Self::ensure_cloud_uri(&spec.working_dir_uri)?;
+        Self::ensure_cloud_uri(&spec.output_dir_uri)?;
 
         let mut env_vars = validate_extra_env(&spec.env)?;
         env_vars.insert("EOSTAGE_GEE_PROJECT".to_owned(), self.project_id.clone());
@@ -2159,16 +2604,8 @@ impl CloudGeeTarget {
                 uri: m.uri.canonical_uri(),
                 locality: loc,
             });
-            match &m.uri {
-                DataUri::Gee { .. } | DataUri::Stac { .. } | DataUri::S3 { .. } => {
-                    asset_bindings.insert(m.alias.clone(), m.uri.canonical_uri());
-                }
-                other => {
-                    return Err(ComputeTargetError::UnsupportedUriScheme(
-                        other.scheme().to_owned(),
-                    ));
-                }
-            }
+            Self::ensure_cloud_uri(&m.uri)?;
+            asset_bindings.insert(m.alias.clone(), m.uri.canonical_uri());
         }
         let bindings_json = serde_json::to_string(&asset_bindings)
             .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
@@ -2181,18 +2618,30 @@ impl CloudGeeTarget {
             "--script".to_owned(),
             spec.script_uri.canonical_uri(),
         ];
-        argv.extend(spec.args.iter().cloned());
+        if !spec.args.is_empty() {
+            argv.push("--".to_owned());
+            argv.extend(spec.args.iter().cloned());
+        }
+
+        let mut warnings = Vec::new();
+        if spec.network_policy == NetworkPolicy::Deny {
+            warnings.push(
+                "CloudGeeTarget executes in managed cloud infrastructure and does not enforce OS-level network isolation (supports_network_isolation=false)."
+                    .to_owned(),
+            );
+        }
 
         Ok(ComputeExecutionPlan {
             job_id: spec.job_id.clone(),
             target_id: self.target_id.clone(),
             target_kind: ComputeTargetKind::CloudGee,
+            working_dir: Some(spec.working_dir_uri.canonical_uri()),
             argv,
             batch_script: None,
             env_vars,
             data_localities: localities,
             read_only_mount_checks: Vec::new(),
-            warnings: Vec::new(),
+            warnings,
             estimated_transfer_required: transfer_required,
         })
     }
@@ -2251,6 +2700,44 @@ impl RegisteredComputeTarget {
         }
     }
 
+    /// Evaluates concrete URI locality against this target, verifying both
+    /// endpoint identity and `workspace_root` / `allowed_remote_roots` containment.
+    pub fn uri_locality(&self, uri: &DataUri) -> DataLocality {
+        match (self, uri) {
+            (Self::LocalHost(t), DataUri::Local { path }) => {
+                if posix_path_under_allowed_roots(path, std::slice::from_ref(&t.workspace_root)) {
+                    DataLocality::SameHostMount
+                } else {
+                    DataLocality::RemoteFetchRequired
+                }
+            }
+            (Self::LocalHost(_), DataUri::Blob { .. }) => DataLocality::CoLocatedReadOnly,
+            (Self::RemoteSsh(t), DataUri::Ssh { host, path, .. }) => {
+                if host.eq_ignore_ascii_case(&t.host)
+                    && posix_path_under_allowed_roots(path, &t.allowed_remote_roots)
+                {
+                    DataLocality::CoLocatedReadOnly
+                } else {
+                    DataLocality::RemoteFetchRequired
+                }
+            }
+            (Self::SlurmHpc(t), DataUri::Slurm { cluster, path }) => {
+                if cluster.eq_ignore_ascii_case(&t.cluster_name)
+                    && posix_path_under_allowed_roots(path, &t.allowed_remote_roots)
+                {
+                    DataLocality::CoLocatedReadOnly
+                } else {
+                    DataLocality::RemoteFetchRequired
+                }
+            }
+            (
+                Self::CloudGee(_),
+                DataUri::Gee { .. } | DataUri::Stac { .. } | DataUri::S3 { .. },
+            ) => DataLocality::CloudNative,
+            _ => DataLocality::RemoteFetchRequired,
+        }
+    }
+
     fn satisfies_requirements(&self, req: &ComputeJobRequirements) -> bool {
         let caps = self.capabilities();
         if req.requires_gpu && !caps.supports_gpu {
@@ -2265,8 +2752,13 @@ impl RegisteredComputeTarget {
         if req.estimated_walltime_sec > caps.max_walltime_sec {
             return false;
         }
-        if let Self::SlurmHpc(slurm) = self {
-            if req.min_cpus > slurm.max_cpus || req.min_memory_mb > slurm.max_memory_mb {
+        if let Some(max_cpus) = caps.max_cpus {
+            if req.min_cpus > max_cpus {
+                return false;
+            }
+        }
+        if let Some(max_memory_mb) = caps.max_memory_mb {
+            if req.min_memory_mb > max_memory_mb {
                 return false;
             }
         }
@@ -2334,9 +2826,10 @@ impl ComputeTargetRegistry {
     }
 
     /// Recommends the best registered compute target for a set of input URIs
-    /// and job requirements, strictly respecting data gravity: never recommends
-    /// pulling TB-scale remote archives to a local laptop when a co-located
-    /// SSH/SLURM or cloud-native target satisfies the requirements.
+    /// and job requirements, strictly respecting data gravity: weights archive
+    /// schemes (`Slurm`/`Ssh`/`S3`/`Gee`/`Stac`) over small stageable `Local`/`Blob`
+    /// files, verifies allowed-root containment, and excludes `LocalHost` when
+    /// `estimated_data_bytes >= 100 GiB` would require pulling a remote archive.
     pub fn recommend_target(
         &self,
         uris: &[DataUri],
@@ -2376,10 +2869,10 @@ impl ComputeTargetRegistry {
             let mut localities = Vec::with_capacity(uris.len());
             let mut colocated_count = 0usize;
             let mut remote_fetch_count = 0usize;
+            let mut remote_archive_fetch_count = 0usize;
 
             for uri in uris {
-                let loc =
-                    uri.data_gravity_locality_for_endpoint(caps.kind, caps.endpoint_id.as_deref());
+                let loc = target.uri_locality(uri);
                 match loc {
                     DataLocality::CoLocatedReadOnly => {
                         score += 120;
@@ -2394,9 +2887,15 @@ impl ComputeTargetRegistry {
                         colocated_count += 1;
                     }
                     DataLocality::RemoteFetchRequired => {
-                        // Heavy penalty for moving large remote archives across hosts.
-                        let penalty = if is_large_dataset { 1_000 } else { 150 };
-                        score -= penalty;
+                        if uri.is_archive_gravity_scheme() {
+                            // Heavy archive-gravity penalty for moving remote/cloud archives.
+                            let penalty = if is_large_dataset { 2_000 } else { 500 };
+                            score -= penalty;
+                            remote_archive_fetch_count += 1;
+                        } else {
+                            // Small stageable local/blob files carry only a minor staging cost.
+                            score -= 25;
+                        }
                         remote_fetch_count += 1;
                     }
                 }
@@ -2406,16 +2905,17 @@ impl ComputeTargetRegistry {
                 });
             }
 
+            // Never pull 100+ GiB remote/cloud archives onto a local laptop.
+            if is_large_dataset
+                && caps.kind == ComputeTargetKind::LocalHost
+                && remote_archive_fetch_count > 0
+            {
+                continue;
+            }
+
             // Tie-breaker: when no URIs are provided, prefer local host for low latency.
             if uris.is_empty() && caps.kind == ComputeTargetKind::LocalHost {
                 score += 10;
-            }
-            // Extra penalty if attempting to pull large remote datasets onto a local laptop.
-            if is_large_dataset
-                && caps.kind == ComputeTargetKind::LocalHost
-                && remote_fetch_count > 0
-            {
-                score -= 5_000;
             }
 
             let estimated_transfer_required = remote_fetch_count > 0;
@@ -2456,7 +2956,10 @@ impl ComputeTargetRegistry {
         }
 
         best.ok_or_else(|| {
-            ComputeTargetError::NoEligibleTarget("unable to select a compute target".to_owned())
+            ComputeTargetError::NoEligibleTarget(
+                "no eligible compute target satisfies data-gravity and resource constraints"
+                    .to_owned(),
+            )
         })
     }
 }
@@ -2525,6 +3028,8 @@ mod tests {
             max_concurrency: 2,
             supports_gpu: false,
             max_walltime_sec: 3_600,
+            max_cpus: Some(8),
+            max_memory_mb: Some(32_768),
         }
     }
 
@@ -2547,6 +3052,8 @@ mod tests {
             max_concurrency: 4,
             supports_gpu: true,
             max_walltime_sec: 86_400,
+            max_cpus: Some(32),
+            max_memory_mb: Some(131_072),
         }
     }
 
@@ -2576,6 +3083,8 @@ mod tests {
             project_id: "eo-research-proj".to_owned(),
             max_concurrency: 16,
             max_walltime_sec: 7_200,
+            max_cpus: None,
+            max_memory_mb: None,
         }
     }
 
@@ -3040,5 +3549,563 @@ mod tests {
         assert_eq!(rec_local.target_id, "local-laptop");
         assert_eq!(rec_local.target_kind, ComputeTargetKind::LocalHost);
         assert!(!rec_local.estimated_transfer_required);
+    }
+
+    #[test]
+    fn p0_1_posix_path_charset_env_blocklist_and_slurm_job_id_sanitization() {
+        // Strict POSIX path character policy on Local, Ssh, Slurm URIs.
+        for bad_uri in [
+            "local:///work/space path/run.py",
+            "local:///work/quote'path/run.py",
+            "local:///work/hash#path/run.py",
+            "local:///work/pct%20path/run.py",
+            "local:///work//double/run.py",
+            "local:///work/./dot/run.py",
+            "local:///work/-flag/run.py",
+            "ssh://hpc.example.edu/data/space file.tif",
+            "ssh://hpc.example.edu/data/-opt/file.tif",
+            "slurm://earth-hpc/gpfs/dir#SBATCH/run.py",
+            "slurm://earth-hpc/gpfs/-leading/run.py",
+        ] {
+            assert!(
+                DataUri::parse(bad_uri).is_err(),
+                "expected strict POSIX path rejection for {bad_uri}"
+            );
+        }
+
+        // Strict POSIX path policy on target config fields.
+        let mut bad_local = sample_local_target();
+        bad_local.python_bin = "/opt/my env/python3".to_owned();
+        assert!(matches!(
+            bad_local.validate(),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        let mut bad_ssh = sample_ssh_target();
+        bad_ssh.identity_file = Some("/home/user/-key".to_owned());
+        assert!(matches!(
+            bad_ssh.validate(),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        let mut bad_slurm = sample_slurm_target();
+        bad_slurm.allowed_remote_roots = vec!["/gpfs/sar archive".to_owned()];
+        assert!(matches!(
+            bad_slurm.validate(),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // Runtime / shell / TLS / GDAL / PROJ / SSH / SLURM env keys must be blocked.
+        for blocked_key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "IFS",
+            "CDPATH",
+            "ENV",
+            "BASH_ENV",
+            "SHELLOPTS",
+            "PROMPT_COMMAND",
+            "ZDOTDIR",
+            "GLIBC_TUNABLES",
+            "SLURM_JOB_ID",
+            "SBATCH_EXPORT",
+            "SQUEUE_FORMAT",
+            "SACCT_FORMAT",
+            "SRUN_CPUS_PER_TASK",
+            "SSH_ASKPASS",
+            "GIT_SSH_COMMAND",
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "CPL_VSIL_CURL_ALLOWED_EXTENSIONS",
+            "GDAL_DATA",
+            "PROJ_LIB",
+        ] {
+            let env = BTreeMap::from([(blocked_key.to_owned(), "override".to_owned())]);
+            assert!(
+                matches!(
+                    validate_extra_env(&env),
+                    Err(ComputeTargetError::SecurityRejected(_))
+                ),
+                "expected runtime env key '{blocked_key}' to be blocked"
+            );
+        }
+
+        // SlurmTarget snapshots & sanitizes SLURM_JOB_ID before any `export` statements.
+        let slurm = sample_slurm_target();
+        let spec = ComputeJobSpec {
+            job_id: "job-slurm-sanitize".to_owned(),
+            workspace_id: "ws-nisar".to_owned(),
+            job_name: "sanitize_check".to_owned(),
+            script_uri: DataUri::parse("slurm://earth-hpc/gpfs/scratch/run.py").unwrap(),
+            working_dir_uri: DataUri::parse("slurm://earth-hpc/gpfs/scratch/work").unwrap(),
+            output_dir_uri: DataUri::parse("slurm://earth-hpc/gpfs/scratch/out").unwrap(),
+            input_mounts: vec![],
+            args: vec![],
+            env: BTreeMap::from([("EOSTAGE_TRACK".to_owned(), "042".to_owned())]),
+            env_profile: None,
+            network_policy: NetworkPolicy::Deny,
+            walltime_sec: 600,
+            cpus: 4,
+            memory_mb: 8_192,
+            gpus: 0,
+        };
+        let plan = slurm.plan_job(&spec).expect("valid slurm plan");
+        let script = plan.batch_script.as_deref().unwrap();
+        let snap_pos = script
+            .find("EOSTAGE_RAW_SLURM_JOB_ID=\"${SLURM_JOB_ID:-unknown}\"")
+            .expect("SLURM_JOB_ID snapshot present");
+        let regex_pos = script
+            .find("^[0-9]+(_[0-9]+)?$")
+            .expect("SLURM_JOB_ID sanitization regex present");
+        let first_export_pos = script.find("\nexport ").expect("export lines present");
+        assert!(snap_pos < regex_pos);
+        assert!(regex_pos < first_export_pos);
+        assert!(script.contains("\"${EOSTAGE_SLURM_JOB_ID}\""));
+        assert!(!script.contains("printf '{\"job_id\":\"%s\",\"slurm_job_id\":\"%s\",\"exit_code\":%d}\\n' 'job-slurm-sanitize' \"${SLURM_JOB_ID"));
+    }
+
+    #[test]
+    fn p0_2_tb_scale_gravity_root_containment_resource_bounds_and_honest_isolation() {
+        let mut reg = ComputeTargetRegistry::new();
+        reg.register(RegisteredComputeTarget::LocalHost(sample_local_target()))
+            .unwrap();
+        reg.register(RegisteredComputeTarget::RemoteSsh(sample_ssh_target()))
+            .unwrap();
+        reg.register(RegisteredComputeTarget::SlurmHpc(sample_slurm_target()))
+            .unwrap();
+        reg.register(RegisteredComputeTarget::CloudGee(sample_gee_target()))
+            .unwrap();
+
+        // 1 SLURM archive URI + 2 small stageable local/blob URIs on a 2 TiB dataset
+        // must still route to SlurmHpc rather than LocalHost.
+        let mixed_uris = vec![
+            DataUri::parse("slurm://earth-hpc/gpfs/sar_archive/nisar_stack").unwrap(),
+            DataUri::parse("local:///work/insar-ws/scripts/run.py").unwrap(),
+            DataUri::parse(&format!("blob:sha256:{}", "b".repeat(64))).unwrap(),
+        ];
+        let rec = reg
+            .recommend_target(
+                &mixed_uris,
+                &ComputeJobRequirements {
+                    estimated_data_bytes: Some(2 * 1024 * 1024 * 1024 * 1024),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rec.target_id, "hpc-slurm");
+        assert_eq!(rec.target_kind, ComputeTargetKind::SlurmHpc);
+
+        // When only LocalHost is registered and a 100+ GiB remote archive would need
+        // RemoteFetchRequired, LocalHost must be excluded (NoEligibleTarget).
+        let mut local_only = ComputeTargetRegistry::new();
+        local_only
+            .register(RegisteredComputeTarget::LocalHost(sample_local_target()))
+            .unwrap();
+        let remote_archive = vec![
+            DataUri::parse("slurm://earth-hpc/gpfs/sar_archive/track042").unwrap(),
+        ];
+        assert!(matches!(
+            local_only.recommend_target(
+                &remote_archive,
+                &ComputeJobRequirements {
+                    estimated_data_bytes: Some(200 * 1024 * 1024 * 1024),
+                    ..Default::default()
+                },
+            ),
+            Err(ComputeTargetError::NoEligibleTarget(_))
+        ));
+
+        // Root containment inside RegisteredComputeTarget::uri_locality.
+        let slurm_reg = RegisteredComputeTarget::SlurmHpc(sample_slurm_target());
+        let inside_slurm = DataUri::parse("slurm://earth-hpc/gpfs/sar_archive/a.tif").unwrap();
+        let outside_slurm = DataUri::parse("slurm://earth-hpc/etc/passwd").unwrap();
+        assert_eq!(
+            slurm_reg.uri_locality(&inside_slurm),
+            DataLocality::CoLocatedReadOnly
+        );
+        assert_eq!(
+            slurm_reg.uri_locality(&outside_slurm),
+            DataLocality::RemoteFetchRequired
+        );
+
+        let local_reg = RegisteredComputeTarget::LocalHost(sample_local_target());
+        let outside_local = DataUri::parse("local:///tmp/outside/scene.tif").unwrap();
+        assert_eq!(
+            local_reg.uri_locality(&outside_local),
+            DataLocality::RemoteFetchRequired
+        );
+
+        // max_cpus / max_memory_mb filtering in recommend_target.
+        let high_cpu_rec = reg
+            .recommend_target(
+                &[],
+                &ComputeJobRequirements {
+                    min_cpus: 48,
+                    min_memory_mb: 200_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(high_cpu_rec.target_id, "hpc-slurm");
+
+        // Honest SlurmTarget network isolation + guardrail env vars + warnings.
+        let slurm = sample_slurm_target();
+        assert!(!slurm.capabilities().supports_network_isolation);
+        let slurm_spec = ComputeJobSpec {
+            job_id: "job-iso-slurm".to_owned(),
+            workspace_id: "ws-01".to_owned(),
+            job_name: "iso_test".to_owned(),
+            script_uri: DataUri::parse("slurm://earth-hpc/gpfs/scratch/run.py").unwrap(),
+            working_dir_uri: DataUri::parse("slurm://earth-hpc/gpfs/scratch/work").unwrap(),
+            output_dir_uri: DataUri::parse("slurm://earth-hpc/gpfs/scratch/out").unwrap(),
+            input_mounts: vec![],
+            args: vec![],
+            env: BTreeMap::new(),
+            env_profile: None,
+            network_policy: NetworkPolicy::Deny,
+            walltime_sec: 300,
+            cpus: 2,
+            memory_mb: 4_096,
+            gpus: 0,
+        };
+        let slurm_plan = slurm.plan_job(&slurm_spec).unwrap();
+        assert_eq!(
+            slurm_plan.env_vars.get("NO_PROXY").map(String::as_str),
+            Some("*")
+        );
+        assert_eq!(
+            slurm_plan
+                .env_vars
+                .get("CPL_VSIL_CURL_ALLOWED_EXTENSIONS")
+                .map(String::as_str),
+            Some("NONE")
+        );
+        assert!(
+            slurm_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("supports_network_isolation=false")),
+            "expected explicit network isolation warning on SlurmTarget"
+        );
+
+        // require_network_isolation == true must exclude SlurmTarget and select LocalHost.
+        let iso_rec = reg
+            .recommend_target(
+                &[],
+                &ComputeJobRequirements {
+                    require_network_isolation: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(iso_rec.target_id, "local-laptop");
+    }
+
+    #[test]
+    fn p1_1_data_uri_host_filter_percent_encoding_and_deserialize_parity() {
+        // Trailing dot and non-canonical numeric IPv4 literals rejected.
+        for bad in [
+            "ssh://hpc.example.edu./data/x",
+            "stac://catalog.example.org./col",
+            "ssh://2130706433/data/x",
+            "ssh://0177.0.0.1/data/x",
+            "ssh://0x7f.0.0.1/data/x",
+            "ssh://127.1/data/x",
+            "stac://2130706433/col",
+        ] {
+            assert!(
+                DataUri::parse(bad).is_err(),
+                "expected invalid/non-canonical host rejection for {bad}"
+            );
+        }
+
+        // IPv4-compatible IPv6, NAT64, multicast, and STAC private/CGNAT/ULA hosts rejected.
+        for disallowed in [
+            "ssh://[::127.0.0.1]/data/x",
+            "ssh://[64:ff9b::127.0.0.1]/data/x",
+            "ssh://224.0.0.1/data/x",
+            "ssh://[ff02::1]/data/x",
+            "stac://10.0.0.5/col",
+            "stac://192.168.1.10/col",
+            "stac://100.64.0.1/col",
+            "stac://[fd00::1]/col",
+        ] {
+            assert!(
+                matches!(
+                    DataUri::parse(disallowed),
+                    Err(DataUriParseError::DisallowedHost(_))
+                ),
+                "expected DisallowedHost for {disallowed}"
+            );
+        }
+
+        // Private LAN IPv4 remains allowed for SSH compute nodes.
+        assert!(DataUri::parse("ssh://10.10.0.5/data/sar").is_ok());
+
+        // Reject %, ?, #, U+2028, U+2029 across schemes.
+        for bad in [
+            "s3://copernicus-dem/tiles/a%20b.tif",
+            "s3://copernicus-dem/tiles/a.tif?sig=1",
+            "s3://copernicus-dem/tiles/a.tif#frag",
+            "gee://COPERNICUS/S2\u{2028}SR",
+            "gee://COPERNICUS/S2\u{2029}SR",
+        ] {
+            assert!(
+                DataUri::parse(bad).is_err(),
+                "expected special-char rejection for {bad}"
+            );
+        }
+
+        // Deserialize applies identical slash normalization as DataUri::parse and validates.
+        let de_gee: DataUri =
+            serde_json::from_str(r#"{"scheme":"gee","asset_id":"/COPERNICUS/S2_SR/"}"#).unwrap();
+        assert_eq!(
+            de_gee,
+            DataUri::parse("gee:///COPERNICUS/S2_SR/").unwrap()
+        );
+        let de_s3: DataUri =
+            serde_json::from_str(r#"{"scheme":"s3","bucket":"copernicus-dem","key":"/tiles/a.tif"}"#)
+                .unwrap();
+        assert_eq!(
+            de_s3,
+            DataUri::parse("s3://copernicus-dem//tiles/a.tif").unwrap()
+        );
+        assert!(
+            serde_json::from_str::<DataUri>(
+                r#"{"scheme":"stac","catalog":"10.0.0.1","collection":"s2"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn p1_2_ssh_cd_shell_hazards_known_hosts_gee_and_job_spec_bounds() {
+        let ssh = sample_ssh_target();
+        let base_ssh_spec = ComputeJobSpec {
+            job_id: "job-ssh-p12".to_owned(),
+            workspace_id: "ws-01".to_owned(),
+            job_name: "ssh_p12".to_owned(),
+            script_uri: DataUri::parse(
+                "ssh://researcher@gpu01.geolab.example.edu:2222/scratch/eostage/run.py",
+            )
+            .unwrap(),
+            working_dir_uri: DataUri::parse(
+                "ssh://researcher@gpu01.geolab.example.edu:2222/scratch/eostage/work",
+            )
+            .unwrap(),
+            output_dir_uri: DataUri::parse(
+                "ssh://researcher@gpu01.geolab.example.edu:2222/scratch/eostage/out",
+            )
+            .unwrap(),
+            input_mounts: vec![],
+            args: vec!["--mode".to_owned(), "fast".to_owned()],
+            env: BTreeMap::new(),
+            env_profile: None,
+            network_policy: NetworkPolicy::Deny,
+            walltime_sec: 600,
+            cpus: 2,
+            memory_mb: 4_096,
+            gpus: 0,
+        };
+        let plan = ssh.plan_job(&base_ssh_spec).unwrap();
+        assert_eq!(plan.working_dir.as_deref(), Some("/scratch/eostage/work"));
+        let remote_cmd = plan.argv.last().unwrap();
+        assert!(remote_cmd.starts_with("cd -- '/scratch/eostage/work' && "));
+        assert_eq!(
+            plan.env_vars.get("NO_PROXY").map(String::as_str),
+            Some("*")
+        );
+        assert_eq!(
+            plan.env_vars
+                .get("CPL_VSIL_CURL_ALLOWED_EXTENSIONS")
+                .map(String::as_str),
+            Some("NONE")
+        );
+        assert!(!plan.warnings.is_empty());
+
+        // Non-POSIX shell hazards ('!' and '\\') rejected on RemoteSshTarget.
+        let mut bang_arg = base_ssh_spec.clone();
+        bang_arg.args = vec!["hello!world".to_owned()];
+        assert!(matches!(
+            ssh.plan_job(&bang_arg),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+        let mut slash_env = base_ssh_spec.clone();
+        slash_env
+            .env
+            .insert("SAFE_KEY".to_owned(), r"a\b".to_owned());
+        assert!(matches!(
+            ssh.plan_job(&slash_env),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // known_hosts_file rejects /dev/null and spaces.
+        let mut devnull_ssh = sample_ssh_target();
+        devnull_ssh.known_hosts_file = Some("/dev/null".to_owned());
+        assert!(matches!(
+            devnull_ssh.validate(),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // CloudGeeTarget validates URI schemes and inserts "--" before spec.args.
+        let gee = sample_gee_target();
+        let gee_spec = ComputeJobSpec {
+            job_id: "job-gee-01".to_owned(),
+            workspace_id: "ws-01".to_owned(),
+            job_name: "gee_ndvi".to_owned(),
+            script_uri: DataUri::parse("gee://projects/eo/scripts/ndvi").unwrap(),
+            working_dir_uri: DataUri::parse("s3://eo-bucket/work").unwrap(),
+            output_dir_uri: DataUri::parse("s3://eo-bucket/out").unwrap(),
+            input_mounts: vec![],
+            args: vec!["--scale".to_owned(), "10".to_owned()],
+            env: BTreeMap::new(),
+            env_profile: None,
+            network_policy: NetworkPolicy::Deny,
+            walltime_sec: 300,
+            cpus: 1,
+            memory_mb: 1_024,
+            gpus: 0,
+        };
+        let gee_plan = gee.plan_job(&gee_spec).unwrap();
+        assert_eq!(gee_plan.working_dir.as_deref(), Some("s3://eo-bucket/work"));
+        let sep_idx = gee_plan.argv.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&gee_plan.argv[sep_idx + 1..], &["--scale", "10"]);
+        assert!(!gee_plan.warnings.is_empty());
+
+        let mut bad_gee_uri = gee_spec;
+        bad_gee_uri.script_uri = DataUri::parse("local:///work/insar-ws/run.py").unwrap();
+        assert!(matches!(
+            gee.plan_job(&bad_gee_uri),
+            Err(ComputeTargetError::UnsupportedUriScheme(_))
+        ));
+
+        // ComputeJobSpec bounds: memory_mb == 0, args count/len, env count/len, mounts count/duplicate.
+        let mut zero_mem = base_ssh_spec.clone();
+        zero_mem.memory_mb = 0;
+        assert!(matches!(
+            ssh.plan_job(&zero_mem),
+            Err(ComputeTargetError::InvalidRequest(_))
+        ));
+
+        let mut too_many_args = base_ssh_spec.clone();
+        too_many_args.args = vec!["x".to_owned(); MAX_JOB_ARGS + 1];
+        assert!(matches!(
+            ssh.plan_job(&too_many_args),
+            Err(ComputeTargetError::InvalidRequest(_))
+        ));
+
+        let mut dup_mount = base_ssh_spec;
+        let mount_uri = DataUri::parse(
+            "ssh://researcher@gpu01.geolab.example.edu:2222/data/sar_archive/t42",
+        )
+        .unwrap();
+        dup_mount.input_mounts = vec![
+            DataMountSpec {
+                alias: "sar".to_owned(),
+                uri: mount_uri.clone(),
+                read_only: true,
+            },
+            DataMountSpec {
+                alias: "sar".to_owned(),
+                uri: mount_uri,
+                read_only: true,
+            },
+        ];
+        assert!(matches!(
+            ssh.plan_job(&dup_mount),
+            Err(ComputeTargetError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn p1_4_compute_spec_serde_denies_unknown_fields() {
+        assert!(serde_json::from_str::<DataMountSpec>(
+            r#"{"alias":"a","uri":{"scheme":"local","path":"/work/a"},"read_only":true,"extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ComputeJobRequirements>(
+            r#"{"requires_gpu":false,"unknown_flag":true}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<SlurmJobOverrides>(
+            r#"{"partition":"geo-gpu","extra_sbatch":"--nodelist=root"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn p2_1_slurm_extended_states_splitn_and_walltime_cap() {
+        assert_eq!(parse_slurm_state("REVOKED"), ComputeJobState::Cancelled);
+        assert_eq!(parse_slurm_state("RV"), ComputeJobState::Cancelled);
+        assert_eq!(parse_slurm_state("REQUEUE_FED"), ComputeJobState::Queued);
+        assert_eq!(parse_slurm_state("RF"), ComputeJobState::Queued);
+        assert_eq!(parse_slurm_state("REQUEUE_HOLD"), ComputeJobState::Queued);
+        assert_eq!(parse_slurm_state("RH"), ComputeJobState::Queued);
+        assert_eq!(parse_slurm_state("SPECIAL_EXIT"), ComputeJobState::Queued);
+        assert_eq!(parse_slurm_state("SE"), ComputeJobState::Queued);
+        assert_eq!(parse_slurm_state("STOPPED"), ComputeJobState::Running);
+        assert_eq!(parse_slurm_state("ST"), ComputeJobState::Running);
+        assert_eq!(parse_slurm_state("SIGNALING"), ComputeJobState::Running);
+        assert_eq!(parse_slurm_state("SI"), ComputeJobState::Running);
+        assert_eq!(parse_slurm_state("RESIZING"), ComputeJobState::Running);
+        assert_eq!(parse_slurm_state("RS"), ComputeJobState::Running);
+
+        // splitn(4, '|') preserves pipe characters inside the reason field.
+        let sq = parse_squeue_output("2001|PENDING|0:00|QOSMaxJobs|detail|extra\n");
+        assert_eq!(sq.len(), 1);
+        assert_eq!(
+            sq[0].reason.as_deref(),
+            Some("QOSMaxJobs|detail|extra")
+        );
+
+        let mut bad_walltime = sample_slurm_target();
+        bad_walltime.max_walltime_sec = MAX_SLURM_WALLTIME_SEC + 1;
+        assert!(matches!(
+            bad_walltime.validate(),
+            Err(ComputeTargetError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn p2_2_data_uri_try_from_conversions() {
+        let local_old = DataURI::parse("file:///work/insar-ws/scene.tif").unwrap();
+        let local_new = DataUri::try_from(&local_old).unwrap();
+        assert_eq!(
+            local_new,
+            DataUri::parse("local:///work/insar-ws/scene.tif").unwrap()
+        );
+        let local_back = DataURI::try_from(&local_new).unwrap();
+        assert_eq!(local_back, local_old);
+
+        let s3_old = DataURI::parse("s3://copernicus-dem-30m/tiles/n37e036.tif").unwrap();
+        let s3_new = DataUri::try_from(&s3_old).unwrap();
+        assert_eq!(
+            s3_new,
+            DataUri::parse("s3://copernicus-dem-30m/tiles/n37e036.tif").unwrap()
+        );
+        assert_eq!(DataURI::try_from(&s3_new).unwrap(), s3_old);
+
+        let gee_old = DataURI::parse("gee://COPERNICUS/S2_SR_HARMONIZED").unwrap();
+        let gee_new = DataUri::try_from(&gee_old).unwrap();
+        assert_eq!(DataURI::try_from(&gee_new).unwrap(), gee_old);
+
+        let https_old = DataURI::parse(concat!("https", "://example.org/data.tif")).unwrap();
+        assert!(matches!(
+            DataUri::try_from(&https_old),
+            Err(DataUriParseError::UnsupportedScheme(_))
+        ));
+
+        let slurm_new = DataUri::parse("slurm://earth-hpc/gpfs/sar_archive/a.tif").unwrap();
+        assert!(matches!(
+            DataURI::try_from(&slurm_new),
+            Err(DataUriError::UnsupportedScheme(_))
+        ));
     }
 }
