@@ -127,6 +127,27 @@ export function formatCleanSwipeLayerTitle(
     cleaned = fallbackSensor;
   }
 
+  if (
+    /\b(?:dem|dsm|dtm|glo[-_]?30|glo[-_]?90|srtm|nasadem|fabdem|aw3d30|aster[\s_-]*gdem|merit[\s_-]*dem|elevation)\b|哥白尼.*高程|数字高程|高程模型/i.test(
+      cleaned
+    )
+  ) {
+    cleaned = cleaned
+      .replace(/\s*[（(]([^()（）]+)[）)]/g, (_full, inner: string) => {
+        const parts = inner
+          .split(/\s*[·•,，/]\s*/)
+          .map((part) => part.trim())
+          .filter(
+            (part) =>
+              part.length > 0 &&
+              !/^(?:median|mean|mosaic|min|max|first|mode|sum|中值|均值|镶嵌)$/i.test(part)
+          );
+        return parts.length === 0 ? "" : ` (${parts.join(" · ")})`;
+      })
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
   if (acquisitionDate && !cleaned.includes(acquisitionDate)) {
     return `${cleaned} (${acquisitionDate})`;
   }

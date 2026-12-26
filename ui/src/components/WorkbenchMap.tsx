@@ -1921,6 +1921,20 @@ export function resolveEffectiveFocusRequest(
     candidate.nonce >= best.nonce ? candidate : best);
 }
 
+/** Formats a pixel probe reading while deduplicating units that repeat the metric/band name (e.g. NDVI + NDVI). */
+export function formatPixelProbeMetricValue(
+  band: string,
+  value: number,
+  unit?: string | null,
+): string {
+  const formatted = Number(value).toFixed(4);
+  const cleanUnit = (unit ?? "").trim();
+  if (!cleanUnit || cleanUnit.toLowerCase() === band.trim().toLowerCase()) {
+    return formatted;
+  }
+  return `${formatted} ${cleanUnit}`;
+}
+
 function WorkbenchMapComponent({
   bbox,
   aoiBbox,
@@ -5397,17 +5411,22 @@ function WorkbenchMapComponent({
                   <div key={band} className="flex items-center justify-between font-mono tabular-nums">
                     <span className="text-sp-text-secondary">{band}</span>
                     <span className="font-semibold text-sp-text">
-                      {Number(val).toFixed(4)}
-                      {geeProbeState.result?.unit ? ` ${geeProbeState.result.unit}` : ""}
+                      {formatPixelProbeMetricValue(band, val, geeProbeState.result?.unit)}
                     </span>
                   </div>
                 ))
               )}
-              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-sp-divider text-xs text-sp-text-muted">
-                <span className="font-mono truncate">{geeProbeState.result.dataset_id}</span>
+              <div className="flex flex-col gap-0.5 pt-1 border-t border-sp-divider text-xs text-sp-text-muted">
+                <span className="font-mono truncate" title={geeProbeState.result.dataset_id}>
+                  {geeProbeState.result.dataset_id}
+                </span>
                 {geeProbeState.result.qa_mask_method && (
-                  <span>
-                    · {t("mapWorkbench.gee.probeMaskLabel")}: {geeProbeState.result.qa_mask_method}
+                  <span
+                    data-testid="gee-pixel-probe-mask"
+                    className="truncate"
+                    title={geeProbeState.result.qa_mask_method}
+                  >
+                    {t("mapWorkbench.gee.probeMaskLabel")}: {geeProbeState.result.qa_mask_method}
                   </span>
                 )}
               </div>

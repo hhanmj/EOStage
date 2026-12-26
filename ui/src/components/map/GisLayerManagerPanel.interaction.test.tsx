@@ -1236,18 +1236,20 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
   assert.ok(metaRow.contains(zoomBtn));
   assert.ok(metaRow.contains(setAoiBtn));
 
-  // Non-extension GEE layer titles render as a single clean span without middle-split tail clipping
+  // Non-extension GEE layer titles render as a single clean span without middle-split tail clipping,
+  // and static DEM layers strip temporal reducer suffixes like (median).
   assert.equal(titleEl.querySelectorAll("span").length, 1);
   assert.equal(titleEl.textContent, "Sentinel-2 NDVI 均值合成 (2026-09~12)");
   const demTitleEl = view.getByTestId("gis-layer-title-gee:dem-median");
   assert.equal(demTitleEl.querySelectorAll("span").length, 1);
-  assert.equal(demTitleEl.textContent, "Copernicus DEM GLO-30 (median)");
+  assert.equal(demTitleEl.textContent, "Copernicus DEM GLO-30");
 
   // F-2 Bounded max-height when colorbar legend is mounted, scrollable body, shrink-0 footer
   const root = view.getByTestId("gis-layer-manager");
   assert.ok(root.className.includes("max-h-[min(56vh,calc(100%-13.5rem))]"));
   const listBody = view.getByRole("list");
   assert.ok(listBody.className.includes("overflow-y-auto"));
+  assert.ok(listBody.className.includes("overflow-x-hidden"));
   const footer = view.getByTestId("gis-basemap-tiles-section");
   assert.ok(footer.className.includes("shrink-0"));
 
@@ -1261,4 +1263,206 @@ test("F-1 & F-2: non-truncated header, 2-row readable titles, and bounded max-he
     />,
   );
   assert.ok(view.getByTestId("gis-layer-manager").className.includes("max-h-[min(58vh,calc(100%-12.5rem))]"));
+});
+
+test("Visual QC R1 P1-1: colorbar tabs use crisp semantic short labels with zero ND... slicing and zero (median) on static DEM", async () => {
+  const {
+    RasterColorbarLegendCard,
+    formatColorbarTabLabel,
+    stripStaticDemReducerSuffix,
+  } = await import("./RasterColorbarLegendCard");
+  const { resolveGeeArtifactDisplayTitle } = await import("../../lib/geeCloudSuiteClient");
+  const { formatCleanSwipeLayerTitle } = await import("../desktop/GeeLayerStackAndSwipe");
+
+  // Semantic tab label derivation
+  assert.equal(formatColorbarTabLabel("NDVI (2026-09~12)"), "NDVI");
+  assert.equal(formatColorbarTabLabel("Sentinel-2 NDVI 均值合成 (2026-09~12)"), "NDVI");
+  assert.equal(formatColorbarTabLabel("哥白尼 30m DEM (median)"), "COP30 DEM");
+  assert.equal(formatColorbarTabLabel("Copernicus DEM GLO-30 (median)"), "COP30 DEM");
+  assert.equal(formatColorbarTabLabel("NASADEM 30m (mean)"), "NASADEM");
+  assert.equal(formatColorbarTabLabel("SRTM 30m (mosaic)"), "SRTM DEM");
+
+  // Static DEM reducer suffix stripped across colorbar, GEE artifact title, and swipe title helpers
+  assert.equal(stripStaticDemReducerSuffix("Copernicus DEM GLO-30 (median)"), "Copernicus DEM GLO-30");
+  assert.equal(stripStaticDemReducerSuffix("哥白尼 30m DEM (median)"), "哥白尼 30m DEM");
+  assert.equal(
+    formatCleanSwipeLayerTitle("Copernicus DEM GLO-30 (median)"),
+    "Copernicus DEM GLO-30",
+  );
+  assert.equal(
+    resolveGeeArtifactDisplayTitle({
+      artifact_id: "dem-1",
+      title: "Copernicus DEM GLO-30 (median)",
+      dataset_id: "COPERNICUS/DEM/GLO30",
+      operation: "median",
+      bbox: [110, 30, 111, 31],
+      start_date: "2026-01-01",
+      end_date: "2026-12-31",
+      vis_min: 0,
+      vis_max: 4000,
+      palette: [],
+      unit: "m",
+      created_at: 0,
+    }),
+    "Copernicus DEM GLO-30",
+  );
+
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  const view = render(
+    <RasterColorbarLegendCard
+      entries={[
+        {
+          id: "ndvi-a",
+          title: "NDVI (2026-09~12)",
+          palette: ["d73027", "fee08b", "1a9850"],
+          min: -0.2,
+          max: 0.85,
+          unit: "NDVI",
+        },
+        {
+          id: "dem-b",
+          title: "哥白尼 30m DEM (median)",
+          palette: ["006837", "ffffcc", "8c510a"],
+          min: 0,
+          max: 4500,
+          unit: "m",
+        },
+      ]}
+    />,
+  );
+
+  const tab1 = view.getByTestId("raster-colorbar-legend-tab-ndvi-a");
+  const tab2 = view.getByTestId("raster-colorbar-legend-tab-dem-b");
+  assert.equal(tab1.textContent?.trim(), "NDVI");
+  assert.equal(tab1.getAttribute("title"), "NDVI (2026-09~12)");
+  assert.equal(tab2.textContent?.trim(), "COP30 DEM");
+  assert.equal(tab2.getAttribute("title"), "哥白尼 30m DEM");
+  assert.equal(view.getByTestId("raster-colorbar-legend-card").textContent?.includes("(median)"), false);
+  assert.equal(view.getByTestId("raster-colorbar-legend-card").textContent?.includes("ND..."), false);
+
+  // Duplicate metric labels disambiguate cleanly using trailing qualifier
+  view.rerender(
+    <RasterColorbarLegendCard
+      entries={[
+        {
+          id: "ndvi-2025",
+          title: "NDVI (2025-06~08)",
+          palette: ["#d73027", "#1a9850"],
+          min: -0.2,
+          max: 0.8,
+          unit: "NDVI",
+        },
+        {
+          id: "ndvi-2026",
+          title: "NDVI (2026-09~12)",
+          palette: ["#d73027", "#1a9850"],
+          min: -0.2,
+          max: 0.8,
+          unit: "NDVI",
+        },
+      ]}
+    />,
+  );
+  assert.equal(view.getByTestId("raster-colorbar-legend-tab-ndvi-2025").textContent?.trim(), "NDVI 2025-06~08");
+  assert.equal(view.getByTestId("raster-colorbar-legend-tab-ndvi-2026").textContent?.trim(), "NDVI 2026-09~12");
+});
+
+test("Visual QC R1 P1-1: suppresses duplicate continuous colorbar inside layer manager when RasterColorbarLegendCard is active while keeping restyle editor", async () => {
+  const { pushWorkspaceCloudLayer } = await import("../../lib/mapLayerStore");
+  pushWorkspaceCloudLayer(
+    {
+      id: "ndvi-dedup",
+      title: "NDVI (2026-09~12)",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      artifactId: "art-ndvi-dedup",
+      bbox: [110, 30, 111, 31],
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      tileUrlTemplate: "/tiles/ndvi-dedup/{z}/{x}/{y}.png",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["d73027", "fee08b", "1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "manual",
+  );
+  syncDerivedMapLayers("manual", [
+    ...seedLayers(),
+    {
+      id: "gee:ndvi-dedup",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "NDVI (2026-09~12)",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: -0.2, max: 0.8, palette: ["d73027", "fee08b", "1a9850"], unit: "NDVI" } },
+      source: { geeLayerId: "ndvi-dedup", bbox: BBOX },
+    },
+  ]);
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" hasColorbarLegend={true} />);
+  const row = view.getByTestId("gis-layer-row-gee:ndvi-dedup");
+  // Swatch color is normalized with leading # and uses semantic border token across themes
+  const swatch = view.getByTestId("gis-layer-swatch-gee:ndvi-dedup");
+  assert.equal(swatch.getAttribute("data-swatch-color"), "#1a9850");
+  assert.ok(swatch.className.includes("border-sp-line/70"));
+
+  // Expand row: NO duplicate static continuous colorbar when bottom-left legend card is active
+  fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(row.querySelector('[data-testid="gis-layer-legend"]'), null);
+
+  // Interactive restyle editor still opens on demand
+  fireEvent.click(view.getByTestId("gee-restyle-toggle-ndvi-dedup"));
+  assert.ok(view.getByTestId("gee-restyle-panel-ndvi-dedup"));
+
+  // When bottom-left colorbar card is NOT active, continuous legend still renders inside expanded row
+  view.rerender(<GisLayerManagerPanel workspaceId="manual" hasColorbarLegend={false} />);
+  assert.ok(view.getByTestId("gis-layer-row-gee:ndvi-dedup").querySelector('[data-testid="gis-layer-legend"]'));
+});
+
+test("Visual QC R1 P1-3: separates AOI into Study Area & Vectors group across zh-CN/en/ja and prevents right-edge zoom icon clipping", () => {
+  const localeChecks = [
+    { locale: "zh-CN", groupLabel: "研究区与矢量", catalogLabel: "检索结果" },
+    { locale: "en", groupLabel: "Study Area & Vectors", catalogLabel: "Search Results" },
+    { locale: "ja", groupLabel: "研究範囲・ベクタ", catalogLabel: "検索結果" },
+  ] as const;
+
+  for (const check of localeChecks) {
+    cleanup();
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, check.locale);
+    setCurrentLocale(check.locale);
+    resetMapLayerStoreForTest();
+    syncDerivedMapLayers("manual", seedLayers());
+
+    const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+    const studyAreaGroup = view.getByTestId("gis-layer-group-study_area_vector");
+    const catalogGroup = view.getByTestId("gis-layer-group-catalog_overlay");
+    const aoiRow = view.getByTestId("gis-layer-row-aoi:active");
+    const footprintRow = view.getByTestId("gis-layer-row-workbench:scene-footprints");
+
+    assert.ok(studyAreaGroup.textContent?.includes(check.groupLabel));
+    assert.ok(catalogGroup.textContent?.includes(check.catalogLabel));
+    assert.ok(studyAreaGroup.contains(aoiRow), "AOI must sit in study_area_vector group");
+    assert.equal(catalogGroup.contains(aoiRow), false, "AOI must NOT sit in catalog_overlay group");
+    assert.ok(catalogGroup.contains(footprintRow), "search footprints remain in catalog_overlay group");
+
+    // Right-edge clipping guard: meta row has pr-1.5, zoom button is shrink-0, list has overflow-x-hidden
+    const aoiMeta = view.getByTestId("gis-layer-row-meta-aoi:active");
+    assert.ok(aoiMeta.className.includes("pr-1.5"));
+    const aoiZoom = view.getByTestId("gis-layer-zoom-aoi:active");
+    assert.ok(aoiZoom.className.includes("shrink-0"));
+    assert.ok(view.getByRole("list").className.includes("overflow-x-hidden"));
+  }
 });

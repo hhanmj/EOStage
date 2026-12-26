@@ -54,7 +54,11 @@ import {
   type MapLayerRecord,
   type MapWorkspaceId,
 } from "@/lib/mapLayerStore";
-import { formatColorbarTickValue } from "./RasterColorbarLegendCard";
+import {
+  formatColorbarTickValue,
+  normalizePaletteColor,
+  stripStaticDemReducerSuffix,
+} from "./RasterColorbarLegendCard";
 
 export interface GisLayerManagerPanelProps {
   workspaceId: MapWorkspaceId;
@@ -117,15 +121,18 @@ export interface GisLayerManagerPanelProps {
   hasColorbarLegend?: boolean;
 }
 
-const SOURCE_KIND_GROUP_ORDER: readonly MapLayerSourceKind[] = [
+type LayerManagerGroupKey = MapLayerSourceKind | "study_area_vector";
+
+const SOURCE_KIND_GROUP_ORDER: readonly LayerManagerGroupKey[] = [
   "local_file",
   "gee_cloud",
   "geo_compute",
+  "study_area_vector",
   "catalog_overlay",
   "insar_deck",
 ];
 
-function resolveLayerSourceKindGroup(layer: MapLayerRecord): MapLayerSourceKind {
+function resolveLayerSourceKindGroup(layer: MapLayerRecord): LayerManagerGroupKey {
   if (layer.origin === "local" || layer.kind === "local_artifact") {
     return "local_file";
   }
@@ -134,6 +141,9 @@ function resolveLayerSourceKindGroup(layer: MapLayerRecord): MapLayerSourceKind 
   }
   if (layer.origin === "geo_compute") {
     return "geo_compute";
+  }
+  if (layer.origin === "aoi" || layer.kind === "aoi") {
+    return "study_area_vector";
   }
   if (
     layer.id.startsWith("insar:") ||
@@ -144,7 +154,7 @@ function resolveLayerSourceKindGroup(layer: MapLayerRecord): MapLayerSourceKind 
   return "catalog_overlay";
 }
 
-function sourceKindGroupLabelKey(sourceKind: MapLayerSourceKind) {
+function sourceKindGroupLabelKey(sourceKind: LayerManagerGroupKey) {
   switch (sourceKind) {
     case "local_file":
       return "panels.map.layerManagerGroupLocalFile" as const;
@@ -152,11 +162,30 @@ function sourceKindGroupLabelKey(sourceKind: MapLayerSourceKind) {
       return "panels.map.layerManagerGroupGeeCloud" as const;
     case "geo_compute":
       return "panels.map.layerManagerGroupGeoCompute" as const;
+    case "study_area_vector":
+      return "panels.map.layerManagerGroupStudyAreaVector" as const;
     case "catalog_overlay":
       return "panels.map.layerManagerGroupCatalogOverlay" as const;
     case "insar_deck":
       return "panels.map.layerManagerGroupInsarDeck" as const;
   }
+}
+
+function resolveLayerSwatchColor(layer: MapLayerRecord): string {
+  const itemColor = layer.legend.items?.[0]?.color;
+  if (typeof itemColor === "string" && itemColor.trim().length > 0) {
+    return normalizePaletteColor(itemColor);
+  }
+  const palette = layer.legend.continuous?.palette;
+  if (Array.isArray(palette) && palette.length > 0) {
+    const lastValid = [...palette]
+      .reverse()
+      .find((entry) => typeof entry === "string" && entry.trim().length > 0);
+    if (lastValid) {
+      return normalizePaletteColor(lastValid);
+    }
+  }
+  return "#94a3b8";
 }
 
 function originLabelKey(origin: MapLayerOrigin) {
@@ -279,13 +308,16 @@ function LayerLegendStrip({
   layer,
   legendLabel,
   continuousLabel,
+  suppressContinuous,
 }: {
   layer: MapLayerRecord;
   legendLabel: string;
   continuousLabel: string;
+  suppressContinuous?: boolean;
 }) {
   const { continuous, items } = layer.legend;
   if (
+    !suppressContinuous &&
     continuous &&
     Array.isArray(continuous.palette) &&
     continuous.palette.length >= 2 &&
@@ -293,7 +325,8 @@ function LayerLegendStrip({
     Number.isFinite(continuous.min) &&
     Number.isFinite(continuous.max)
   ) {
-    const gradient = `linear-gradient(90deg, ${continuous.palette.join(", ")})`;
+    const normalizedPalette = continuous.palette.map((c) => normalizePaletteColor(c));
+    const gradient = `linear-gradient(90deg, ${normalizedPalette.join(", ")})`;
     return (
       <div
         data-testid="gis-layer-legend"
@@ -367,10 +400,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   );
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<MapLayerSourceKind, boolean>>({
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<LayerManagerGroupKey, boolean>>({
     local_file: false,
     gee_cloud: false,
     geo_compute: false,
+    study_area_vector: false,
     catalog_overlay: false,
     insar_deck: false,
   });
@@ -646,15 +680,13 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       geeLayer.operation !== "before" &&
       geeLayer.operation !== "after",
     );
-    const swatchColor =
-      layer.legend.items?.[0]?.color ??
-      layer.legend.continuous?.palette?.[layer.legend.continuous.palette.length - 1] ??
-      "#94a3b8";
+    const swatchColor = resolveLayerSwatchColor(layer);
+    const displayTitle = stripStaticDemReducerSuffix(layer.title, layer.subtitle);
     const subtitleLabel = formatLayerSubtitle(layer, t);
-    const hasFileExtension = /\.[A-Za-z0-9]{1,8}$/.test(layer.title.trim());
+    const hasFileExtension = /\.[A-Za-z0-9]{1,8}$/.test(displayTitle.trim());
     const [titleHead, titleTail] = hasFileExtension
-      ? splitFilenameMiddle(layer.title)
-      : [layer.title, ""];
+      ? splitFilenameMiddle(displayTitle)
+      : [displayTitle, ""];
     const canSetAsAoi =
       Boolean(props.onSetLayerAsAoi) &&
       layer.kind !== "aoi" &&
@@ -735,7 +767,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           dragOverId === layer.id && "border-t-2 border-t-sp-accent bg-sp-accent/5",
         )}
       >
-        <div className="px-1.5 py-1.5">
+        <div className="px-2 py-1.5">
           <div
             data-testid={`gis-layer-row-primary-${layer.id}`}
             className="flex min-w-0 items-center gap-1.5"
@@ -776,7 +808,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               onClick={() => handleToggleVisible(layer)}
               aria-label={t(
                 layer.visible ? "panels.map.layerManagerHideLayer" : "panels.map.layerManagerShowLayer",
-                { title: layer.title },
+                { title: displayTitle },
               )}
               aria-pressed={layer.visible}
               className={cn(
@@ -794,7 +826,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               />
             ) : (
               <span
-                className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/10"
+                data-testid={`gis-layer-swatch-${layer.id}`}
+                data-swatch-color={swatchColor}
+                className="h-2.5 w-2.5 shrink-0 rounded-full border border-sp-line/70"
                 style={{ background: swatchColor, opacity: effectivelyVisible ? 1 : 0.35 }}
               />
             )}
@@ -807,7 +841,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 expanded
                   ? "panels.map.layerManagerCollapseLayer"
                   : "panels.map.layerManagerExpandLayer",
-                { title: layer.title },
+                { title: displayTitle },
               )}
               className="min-w-0 flex-1 text-left cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded-sp-sm"
             >
@@ -817,7 +851,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                   "flex min-w-0 w-full items-baseline text-xs font-medium text-sp-text",
                   !effectivelyVisible && "text-sp-text-muted line-through",
                 )}
-                title={layer.title}
+                title={displayTitle}
               >
                 <span className="min-w-0 truncate">{titleHead}</span>
                 {titleTail && <span className="shrink-0 whitespace-nowrap">{titleTail}</span>}
@@ -837,7 +871,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
           <div
             data-testid={`gis-layer-row-meta-${layer.id}`}
-            className="mt-1 flex min-w-0 items-center justify-between gap-1.5 pl-[48px] pr-0.5"
+            className="mt-1 flex min-w-0 items-center justify-between gap-1.5 pl-[48px] pr-1.5"
           >
             <span
               data-testid={`gis-layer-origin-badge-${layer.id}`}
@@ -901,9 +935,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                   type="button"
                   data-testid={`gis-layer-zoom-${layer.id}`}
                   onClick={() => handleFocusLayer(layer)}
-                  aria-label={`${t("panels.map.layerManagerZoomTo")} ${layer.title}`}
+                  aria-label={`${t("panels.map.layerManagerZoomTo")} ${displayTitle}`}
                   title={t("panels.map.layerManagerZoomTo")}
-                  className="inline-flex h-5 w-5 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                 >
                   <LocateFixed className="h-3 w-3" />
                 </button>
@@ -1163,6 +1197,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               layer={layer}
               legendLabel={t("panels.map.layerManagerLegend")}
               continuousLabel={t("panels.map.layerManagerContinuousLegend")}
+              suppressContinuous={Boolean(props.hasColorbarLegend)}
             />
           </div>
         )}
@@ -1273,7 +1308,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         </div>
       )}
 
-      <div role="list" aria-label={t("panels.map.layerManagerTitle")} className="min-h-0 flex-1 overflow-y-auto">
+      <div role="list" aria-label={t("panels.map.layerManagerTitle")} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
         {groupedEntries.length === 0 ? (
           <p
             data-testid="gis-layer-empty-state"

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
-import React from "react";
+import React, { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
 import {
@@ -178,7 +178,9 @@ test("R1 P1-3 & P2-2: WorkbenchMap rasterLegendEntries follow top-to-bottom stor
   assert.ok(bottomPx >= 132, `Expected colorbar bottom offset >= 132px, got ${bottomPx}`);
 
   // Reorder gee:ndwi-second above gee:ndvi-top and verify colorbar follows live top-most layer
-  reorderLayer("manual", "gee:ndwi-second", "gee:ndvi-top");
+  act(() => {
+    reorderLayer("manual", "gee:ndwi-second", "gee:ndvi-top");
+  });
   assert.ok(view.getByTestId("raster-colorbar-legend-card").textContent?.includes("NDWI Second"));
 });
 
@@ -204,4 +206,19 @@ test("R1 P1-4, P1-5 & P2-1: WorkbenchGlobeMap draw/probe precedence, vector-over
 
   // P2-1: handleBeforeStyleReload sets styleReadyRef.current = false
   assert.match(globeSrc, /const handleBeforeStyleReload = useCallback\(\(\) => \{\s*styleReadyRef\.current = false;/);
+});
+
+test("Visual QC R1 P2-4: pixel probe deduplicates repeated metric/unit labels and omits leading middot before QA mask line", async () => {
+  const { formatPixelProbeMetricValue } = await import("../WorkbenchMap");
+  assert.equal(formatPixelProbeMetricValue("NDVI", 0.2553, "NDVI"), "0.2553");
+  assert.equal(formatPixelProbeMetricValue("NDVI", 0.2553, "ndvi"), "0.2553");
+  assert.equal(formatPixelProbeMetricValue("Elevation", 1234.5, "m"), "1234.5000 m");
+  assert.equal(formatPixelProbeMetricValue("B4", 0.1234, ""), "0.1234");
+
+  const mapSrc = fs.readFileSync(path.join(SRC_ROOT, "components/WorkbenchMap.tsx"), "utf8");
+  const maskIdx = mapSrc.indexOf('data-testid="gee-pixel-probe-mask"');
+  assert.ok(maskIdx > 0, "expected gee-pixel-probe-mask element in WorkbenchMap.tsx");
+  const maskSnippet = mapSrc.slice(maskIdx, maskIdx + 360);
+  assert.equal(maskSnippet.includes("· "), false, "mask line must not have a stray leading middot");
+  assert.match(maskSnippet, /t\("mapWorkbench\.gee\.probeMaskLabel"\)\}: \{geeProbeState\.result\.qa_mask_method\}/);
 });
