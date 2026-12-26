@@ -1228,7 +1228,8 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       assert.strictEqual(jumpBtn.textContent, "");
       assert.ok((jumpBtn.getAttribute("aria-label") || "").length > 0);
       assert.ok((jumpBtn.getAttribute("title") || "").length > 0);
-      assert.strictEqual(jumpBtn.parentElement?.className.includes("left-1/2"), true);
+      assert.strictEqual(jumpBtn.parentElement?.getAttribute("data-position"), "composer-top-right");
+      assert.strictEqual(jumpBtn.parentElement?.className.includes("left-1/2"), false);
       fireEvent.click(jumpBtn);
       await waitFor(() => assert.ok(scrollView.queryByTestId("btn-jump-latest") === null));
     }

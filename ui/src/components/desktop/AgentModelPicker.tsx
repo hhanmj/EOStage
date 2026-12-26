@@ -1169,8 +1169,8 @@ export function AgentModelPicker({
       className={cn(
         "relative min-w-0 shrink",
         compact
-          ? "max-w-[104px] @min-[620px]:max-w-[132px] @min-[760px]:max-w-[168px]"
-          : "max-w-[130px] @min-[480px]:max-w-[180px] @min-[680px]:max-w-[220px]"
+          ? "max-w-[220px] @min-[620px]:max-w-[240px] @min-[760px]:max-w-[260px]"
+          : "max-w-[220px] @min-[480px]:max-w-[240px] @min-[680px]:max-w-[260px]"
       )}
     >
       <button
@@ -1213,7 +1213,11 @@ export function AgentModelPicker({
           isStale && "text-sp-warning-text hover:bg-sp-warning-bg hover:text-sp-warning-text"
         )}
       >
-        <span data-testid="agent-model-picker-label" className="block min-w-0 flex-1 truncate">
+        <span
+          data-testid="agent-model-picker-label"
+          title={fullLabel}
+          className="block min-w-0 flex-1 truncate"
+        >
           {displayLabel}
         </span>
         {activeModelMeta.isFree === true && (

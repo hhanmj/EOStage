@@ -191,10 +191,15 @@ export function AgentConclusionCard({
 
   const suppressedTaskIdSet = useMemo(() => {
     if (!suppressedTaskIds) return null;
-    return suppressedTaskIds instanceof Set ? suppressedTaskIds : new Set(suppressedTaskIds);
+    const normalized = new Set<string>();
+    for (const id of suppressedTaskIds) {
+      const trimmed = typeof id === "string" ? id.trim() : "";
+      if (trimmed) normalized.add(trimmed);
+    }
+    return normalized;
   }, [suppressedTaskIds]);
   const taskRefs = projEvidence.refs.filter(
-    (r) => r.kind === "task" && (!suppressedTaskIdSet || !suppressedTaskIdSet.has(r.id))
+    (r) => r.kind === "task" && (!suppressedTaskIdSet || !suppressedTaskIdSet.has(r.id.trim()))
   );
   const rawTaskModels = buildTaskCardModels(taskRefs, agentTasks);
   const taskModels = useMemo(() => {

@@ -7613,88 +7613,93 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   swipePosition={swipePosition}
                   onSwipePositionChange={setSwipePosition}
                   onClearSwipe={clearSwipe}
-                  topControls={
-                    <>
-                      {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentGeeLayers) && (
-                        <span
-                          data-testid="agent-map-provenance-badge"
-                          className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay select-none"
-                        >
-                          <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" aria-hidden="true" />
-                          <span>
-                            {hasAgentGeeLayers
-                              ? `来自当前对话 · ${agentGeeLayerSnap.layers.length} 个云端/矢量图层`
-                              : "当前对话研究区"}
-                          </span>
-                        </span>
-                      )}
-                      {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
-                        <button
-                          type="button"
-                          data-testid="btn-sync-agent-to-workbench"
-                          onClick={() =>
-                            void onOpenInMapWorkbench(
-                              effectiveActiveResourceId,
-                              effectiveActiveBatchId
-                            )
-                          }
-                          title="将当前对话结果同步到地图工作台"
-                          className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text-secondary hover:text-sp-text inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          <span>同步到地图工作台</span>
-                        </button>
-                      )}
-                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
-                        <button
-                          type="button"
-                          data-testid="btn-agent-fit-bounds"
-                          onClick={() =>
-                            fitScenesOrAoiBounds(
-                              agentGrouping.mapVisibleScenes.length > 0
-                                ? agentGrouping.mapVisibleScenes
-                                : effectiveScenes
-                            )
-                          }
-                          title={t("agent.multiBatch.fitMapExtent")}
-                          className="h-7 px-2.5 rounded-full bg-sp-surface/90 text-xs font-medium text-sp-text-secondary hover:text-sp-text inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer"
-                        >
-                          <LocateFixed className="h-3.5 w-3.5" />
-                          <span>{t("agent.multiBatch.fitMapExtent")}</span>
-                        </button>
-                      )}
-                      {hasMapPreviewAvailable && (
-                        <button
-                          type="button"
-                          data-testid="btn-toggle-map-preview"
-                          onClick={() => setMapPreviewEnabled((prev) => !prev)}
-                          title={
-                            mapPreviewEnabled
-                              ? t("agent.workbench.hideMapPreviewTitle")
-                              : t("agent.workbench.showMapPreviewTitle")
-                          }
-                          className={cn(
-                            "h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer",
-                            mapPreviewEnabled
-                              ? "bg-sp-accent-fill text-sp-accent-ink"
-                              : "bg-sp-surface/90 text-sp-text-secondary hover:text-sp-text"
-                          )}
-                        >
-                          {mapPreviewEnabled ? (
-                            <Eye className="h-3.5 w-3.5" />
-                          ) : (
-                            <EyeOff className="h-3.5 w-3.5" />
-                          )}
-                          <span>
-                            {mapPreviewEnabled
-                              ? t("agent.workbench.mapPreviewOn")
-                              : t("agent.workbench.mapPreviewOff")}
-                          </span>
-                        </button>
-                      )}
-                    </>
-                  }
                 />
+
+                {/* Split-map top-right action strip (keeps bottom-left clean with legend + coordinates only) */}
+                {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable) && (
+                  <div
+                    data-testid="agent-map-top-toolbar"
+                    className="pointer-events-none absolute top-12 right-3 z-[750] flex max-w-[calc(100%-4.5rem)] flex-wrap items-center justify-end gap-1.5"
+                  >
+                    {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                      <span
+                        data-testid="agent-map-provenance-badge"
+                        className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay backdrop-blur-md select-none"
+                      >
+                        <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" aria-hidden="true" />
+                        <span>
+                          {hasAgentGeeLayers
+                            ? `来自当前对话 · ${agentGeeLayerSnap.layers.length} 个云端/矢量图层`
+                            : "当前对话研究区"}
+                        </span>
+                      </span>
+                    )}
+                    {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                      <button
+                        type="button"
+                        data-testid="btn-agent-fit-bounds"
+                        onClick={() =>
+                          fitScenesOrAoiBounds(
+                            agentGrouping.mapVisibleScenes.length > 0
+                              ? agentGrouping.mapVisibleScenes
+                              : effectiveScenes
+                          )
+                        }
+                        title={t("agent.multiBatch.fitMapExtent")}
+                        className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text-secondary hover:text-sp-text inline-flex items-center gap-1.5 shadow-overlay backdrop-blur-md transition-colors cursor-pointer"
+                      >
+                        <LocateFixed className="h-3.5 w-3.5" />
+                        <span>{t("agent.multiBatch.fitMapExtent")}</span>
+                      </button>
+                    )}
+                    {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                      <button
+                        type="button"
+                        data-testid="btn-sync-agent-to-workbench"
+                        onClick={() =>
+                          void onOpenInMapWorkbench(
+                            effectiveActiveResourceId,
+                            effectiveActiveBatchId
+                          )
+                        }
+                        title="将当前对话结果同步到地图工作台"
+                        className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text-secondary hover:text-sp-text inline-flex items-center gap-1.5 shadow-overlay backdrop-blur-md transition-colors cursor-pointer"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>同步到地图工作台</span>
+                      </button>
+                    )}
+                    {hasMapPreviewAvailable && (
+                      <button
+                        type="button"
+                        data-testid="btn-toggle-map-preview"
+                        onClick={() => setMapPreviewEnabled((prev) => !prev)}
+                        title={
+                          mapPreviewEnabled
+                            ? t("agent.workbench.hideMapPreviewTitle")
+                            : t("agent.workbench.showMapPreviewTitle")
+                        }
+                        className={cn(
+                          "pointer-events-auto h-7 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 shadow-overlay backdrop-blur-md transition-colors cursor-pointer",
+                          mapPreviewEnabled
+                            ? "border-transparent bg-sp-accent-fill text-sp-accent-ink"
+                            : "border-sp-line bg-sp-surface/95 text-sp-text-secondary hover:text-sp-text"
+                        )}
+                      >
+                        {mapPreviewEnabled ? (
+                          <Eye className="h-3.5 w-3.5" />
+                        ) : (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {mapPreviewEnabled
+                            ? t("agent.workbench.mapPreviewOn")
+                            : t("agent.workbench.mapPreviewOff")}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* 地图底部统一数据坞收拢胶囊（点击展开同屏/全屏数据坞） */}
                 {effectiveScenes.length > 0 && dockMode === "collapsed" && (
@@ -8501,7 +8506,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onTouchMove={handleScrollTouchMove}
                   className="cds-scroll-fade-y flex-1 min-h-0 overflow-y-auto sp-scroll-gutter"
                 >
-                <div className="w-full max-w-[760px] mx-auto px-6 pt-6 pb-12 flex flex-col gap-4">
+                <div className="w-full max-w-[760px] mx-auto pl-6 pr-8 pt-6 pb-16 flex flex-col gap-4">
                   {!isRealDesktop && !isFixtureMode ? (
                     <StatusStateCard
                       variant="not_connected"
@@ -9599,7 +9604,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <div
                   data-testid="eo-timeline-ticks"
                   aria-label={t("agent.workbench.timelineTicksAria")}
-                  className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 z-10 flex flex-col items-end gap-1.5 py-2"
+                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 z-10 flex flex-col items-end gap-2 py-2.5"
                 >
                   {classifiedItems.map((item, idx) => {
                     const isUserMsg = item.kind === "message" && item.role === "user";
@@ -9634,17 +9639,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           );
                           target?.scrollIntoView({ behavior: "smooth", block: "center" });
                         }}
-                        className="pointer-events-auto relative group/tick flex items-center py-0.5 px-1 cursor-pointer outline-none"
+                        className="pointer-events-auto relative group/tick flex items-center rounded-full py-1 px-1.5 hover:bg-sp-hover/60 focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer outline-none transition-colors duration-fast"
                       >
-                        <span className="pointer-events-none absolute right-full top-1/2 mr-1.5 -translate-y-1/2 whitespace-nowrap max-w-[160px] truncate rounded-md bg-sp-card px-2 py-0.5 text-xs text-sp-text shadow-overlay border border-sp-line opacity-0 group-hover/tick:opacity-100 group-focus-visible/tick:opacity-100 transition-opacity duration-fast">
+                        <span className="pointer-events-none absolute right-full top-1/2 mr-2 -translate-y-1/2 whitespace-nowrap max-w-[180px] truncate rounded-md bg-sp-card px-2 py-0.5 text-xs text-sp-text shadow-overlay border border-sp-line opacity-0 group-hover/tick:opacity-100 group-focus-visible/tick:opacity-100 transition-opacity duration-fast">
                           {tickLabel}
                         </span>
                         <span
                           className={cn(
-                            "h-0.5 rounded-full transition-all duration-fast",
+                            "h-[2.5px] rounded-full transition-all duration-fast",
                             isUserMsg
-                              ? "w-3 bg-sp-text-secondary group-hover/tick:w-4 group-hover/tick:bg-sp-accent"
-                              : "w-2 bg-sp-text-disabled group-hover/tick:w-3.5 group-hover/tick:bg-sp-text"
+                              ? "w-3.5 bg-sp-text-secondary group-hover/tick:w-5 group-hover/tick:bg-sp-accent"
+                              : "w-2.5 bg-sp-text-muted/60 group-hover/tick:w-4 group-hover/tick:bg-sp-text"
                           )}
                         />
                       </button>
@@ -9652,26 +9657,29 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   })}
                 </div>
               )}
-
-              {/* 距底 >120px 时在消息区底部居中浮现单圆形下箭头回底按钮 */}
-              {showScrollBottomBtn && (
-                <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-10">
-                  <button
-                    type="button"
-                    data-testid="btn-jump-latest"
-                    onClick={() => scrollToBottom(true)}
-                    aria-label={t("agent.workbench.jumpLatest")}
-                    title={t("agent.workbench.jumpLatest")}
-                    className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full bg-sp-surface border border-sp-line text-sp-text shadow-modal hover:bg-sp-hover hover:border-sp-accent/50 transition-all duration-fast ease-sp cursor-pointer"
-                  >
-                    <ArrowDown className="h-4 w-4 text-sp-accent" />
-                  </button>
-                </div>
-              )}
             </div>
 
             {/* 底部输入框区（EOStage 同心圆 InputShell；ask_user_question 已按时间顺序内联渲染在对话流中） */}
-              <div className="px-3 pb-3 pt-1 bg-sp-surface shrink-0">
+              <div className="relative px-3 pb-3 pt-1 bg-sp-surface shrink-0">
+                {/* 距底 >120px 时在输入框顶部右缘停靠单圆形下箭头回底按钮，绝不遮挡正文或代码块 */}
+                {showScrollBottomBtn && (
+                  <div
+                    data-testid="agent-scroll-bottom-dock"
+                    data-position="composer-top-right"
+                    className="pointer-events-none absolute -top-10 right-4 z-20 flex justify-end"
+                  >
+                    <button
+                      type="button"
+                      data-testid="btn-jump-latest"
+                      onClick={() => scrollToBottom(true)}
+                      aria-label={t("agent.workbench.jumpLatest")}
+                      title={t("agent.workbench.jumpLatest")}
+                      className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full bg-sp-surface border border-sp-line text-sp-text shadow-modal hover:bg-sp-hover hover:border-sp-accent/50 transition-all duration-fast ease-sp cursor-pointer"
+                    >
+                      <ArrowDown className="h-4 w-4 text-sp-accent" />
+                    </button>
+                  </div>
+                )}
                 <div
                   className="max-w-[712px] mx-auto flex flex-col gap-2"
                   data-testid="agent-active-composer-shell"

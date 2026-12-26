@@ -541,8 +541,8 @@ test("W5-2e Specification (E2: Titlebar Panel Toggle, Edge Handle Z-Index, Scrol
     );
   });
 
-  // User UX spec update: 跳转最新消息按钮改为消息区底部居中单个圆形下箭头图标按钮 (btn-jump-latest)
-  await t.test("E2c: DesktopAgentWorkbench.tsx 跳至最新 container uses bottom-center circular arrow without bottom-20 right-8", () => {
+  // UX spec: 跳转最新消息按钮停靠在输入框顶部右缘 (composer-top-right)，避免覆盖消息正文或代码块
+  await t.test("E2c: DesktopAgentWorkbench.tsx 跳至最新 container docks at composer top-right without covering body text", () => {
     assert.doesNotMatch(
       workbenchContent,
       /bottom-20 right-8/,
@@ -550,8 +550,8 @@ test("W5-2e Specification (E2: Titlebar Panel Toggle, Edge Handle Z-Index, Scrol
     );
     assert.match(
       workbenchContent,
-      /bottom-3 left-1\/2 -translate-x-1\/2/,
-      "DesktopAgentWorkbench.tsx 跳至最新 container must center at bottom via 'bottom-3 left-1/2 -translate-x-1/2'"
+      /data-position="composer-top-right"[\s\S]*?-top-10 right-4/,
+      "DesktopAgentWorkbench.tsx 跳至最新 container must dock at composer top-right gutter"
     );
     assert.match(
       workbenchContent,
