@@ -3728,11 +3728,10 @@ test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppresse
         false,
         "static geodata image source must not mount over live GEE XYZ tiles",
       );
-      const panel = view.getByTestId("gee-layer-stack-panel");
-      const bottomPx = Number.parseInt(panel.parentElement?.style.bottom || "0", 10);
-      assert.ok(
-        bottomPx >= 84,
-        `GeeLayerStackHud must sit above bottom-left legend dock (>=84px), got: ${panel.parentElement?.style.bottom}`,
+      assert.equal(
+        view.queryByTestId("gee-layer-stack-panel"),
+        null,
+        "WorkbenchMap must NOT render a competing floating gee-layer-stack-panel",
       );
     });
   } finally {
@@ -3774,7 +3773,8 @@ test("AOI fill is strictly hollow (0) and scene footprints render strictly above
     assert.ok(idx("globe-scene-fill-outline") < idx("globe-selected-fill"), `${label}: scene-outline < selected-fill`);
     assert.ok(idx("globe-selected-fill") < idx("globe-selected-halo"), `${label}: selected-fill < selected-halo`);
     assert.ok(idx("globe-selected-halo") < idx("globe-selected-fill-outline"), `${label}: selected-halo < selected-outline`);
-    assert.ok(idx("globe-selected-fill-outline") < idx("aoi-fill"), `${label}: selected-outline < edit aoi-fill`);
+    assert.ok(idx("globe-selected-fill-outline") < idx("globe-aoi-top-outline"), `${label}: selected-outline < aoi-top-outline`);
+    assert.ok(idx("globe-aoi-top-outline") < idx("aoi-fill"), `${label}: aoi-top-outline < edit aoi-fill`);
     assert.ok(idx("aoi-fill") < idx("aoi-line"), `${label}: edit aoi-fill < aoi-line`);
     assert.ok(idx("aoi-line") < idx("aoi-midpoints"), `${label}: edit aoi-line < aoi-midpoints`);
     assert.ok(idx("aoi-midpoints") < idx("aoi-vertices"), `${label}: edit aoi-midpoints < aoi-vertices`);
@@ -4412,29 +4412,30 @@ test("opening top-left GisLayerManagerPanel collapses bottom-left GeeLayerStackH
     );
 
     await waitFor(() => {
-      assert.ok(view.getByTestId("gee-layer-stack-panel"), "bottom-left stack panel starts expanded");
-    });
-
-    // Tamed focus ring on Set as AOI button
-    const setAoiBtn = view.getByTestId("gee-layer-set-aoi-local-vec-mutual-excl");
-    assert.ok(setAoiBtn.className.includes("outline-none"));
-    assert.ok(setAoiBtn.className.includes("focus-visible:ring-1"));
-    assert.ok(setAoiBtn.className.includes("focus-visible:ring-sp-text-secondary"));
-
-    // Open top-left GisLayerManagerPanel -> bottom-left stack panel must automatically collapse
-    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-    await waitFor(() => {
-      assert.ok(view.getByTestId("map-layers-popover"), "top-left GisLayerManagerPanel popover must open");
       assert.equal(
         view.queryByTestId("gee-layer-stack-panel"),
         null,
-        "bottom-left expanded GeeLayerStackHud must collapse while top-left GisLayerManagerPanel is open",
+        "WorkbenchMap must never mount a competing bottom-left gee-layer-stack-panel",
       );
-      assert.ok(
-        view.getByTestId("gee-layer-stack-pill"),
-        "bottom-left stack should collapse cleanly to its compact pill",
+      assert.equal(
+        view.queryByTestId("gee-layer-stack-pill"),
+        null,
+        "WorkbenchMap must never mount a competing bottom-left gee-layer-stack-pill",
       );
     });
+
+    // Open top-left GisLayerManagerPanel -> single unified grouped layer manager
+    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("map-layers-popover"), "top-left GisLayerManagerPanel popover must open");
+      assert.equal(view.queryByTestId("gee-layer-stack-panel"), null);
+    });
+
+    // Tamed focus ring on Set as AOI button inside unified GisLayerManagerPanel
+    const setAoiBtn = view.getByTestId("gis-layer-set-aoi-gee:local-vec-mutual-excl");
+    assert.ok(setAoiBtn.className.includes("outline-none"));
+    assert.ok(setAoiBtn.className.includes("focus-visible:ring-1"));
+    assert.ok(setAoiBtn.className.includes("focus-visible:ring-sp-text-secondary"));
 
     // Expand the local_vector layer row in GisLayerManagerPanel: zero raw `local_vector` and unified `不透明度`
     const row = view.getByTestId("gis-layer-row-gee:local-vec-mutual-excl");
@@ -4447,13 +4448,6 @@ test("opening top-left GisLayerManagerPanel collapses bottom-left GeeLayerStackH
       view.getByTestId("gis-layer-origin-badge-gee:local-vec-mutual-excl").textContent?.trim(),
       "本地文件",
     );
-
-    // Clicking the bottom-left pill closes top-left popover and restores the bottom-left panel
-    fireEvent.click(view.getByTestId("gee-layer-stack-pill"));
-    await waitFor(() => {
-      assert.equal(view.queryByTestId("map-layers-popover"), null);
-      assert.ok(view.getByTestId("gee-layer-stack-panel"));
-    });
   } finally {
     resetGeeLayerStoreForTest();
     cleanup();

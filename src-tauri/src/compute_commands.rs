@@ -2,9 +2,10 @@
 //! `geo_compute` run manifests, hash-chained `lineage.jsonl`, quicklook PNG
 //! thumbnails, and standalone zero-EOStage-dependency Python reproduction scripts.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use insar_agent::geo_compute::{verify_lineage_chain, LineageEntry};
@@ -70,6 +71,14 @@ pub struct ReproScriptExportView {
     pub python_script: String,
     pub script_sha256: Option<String>,
     pub embedded_source: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproScriptSaveResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub destination: Option<String>,
+    pub bytes_written: u64,
 }
 
 fn compute_err(code: &'static str, detail: impl Into<String>) -> ShellError {
@@ -882,6 +891,105 @@ pub async fn compute_export_repro_script(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+#[tauri::command]
+pub async fn compute_save_repro_script(
+    window: WebviewWindow,
+    workspace_id: String,
+    run_id: String,
+) -> Result<ReproScriptSaveResult, ShellError> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let app_for_export = app.clone();
+    let repro = tauri::async_runtime::spawn_blocking(move || {
+        let (root, scratch) = app_for_export
+            .state::<AgentHostState>()
+            .application()
+            .with_store(|store| resolve_workspace_root_and_scratch(store, &workspace_id))
+            .map_err(agent_error)??;
+        export_repro_script_core(&workspace_id, &root, &scratch, &run_id)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    let suggested_name = repro.filename.clone();
+    let app_for_dialog = app.clone();
+    let window_for_dialog = window.clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_parent(&window_for_dialog)
+            .set_file_name(&suggested_name)
+            .add_filter("Python", &["py"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
+
+    let Some(destination_fp) = chosen else {
+        return Ok(ReproScriptSaveResult {
+            ok: true,
+            cancelled: true,
+            destination: None,
+            bytes_written: 0,
+        });
+    };
+    let destination = destination_fp
+        .into_path()
+        .map_err(|err| compute_err("COMPUTE_SAVE_INVALID_DESTINATION", err.to_string()))?;
+    let bytes = repro.python_script.into_bytes();
+    let bytes_written = bytes.len() as u64;
+    let dest_display = destination.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || write_file_atomic(&destination, &bytes))
+        .await
+        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    Ok(ReproScriptSaveResult {
+        ok: true,
+        cancelled: false,
+        destination: Some(dest_display),
+        bytes_written,
+    })
+}
+
+static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_file_atomic(destination: &Path, bytes: &[u8]) -> Result<(), ShellError> {
+    let parent = destination.parent().ok_or_else(|| {
+        compute_err(
+            "COMPUTE_SAVE_INVALID_DESTINATION",
+            "destination path has no parent directory",
+        )
+    })?;
+    let file_name = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repro.py");
+    let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write as _;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, destination)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(compute_err("COMPUTE_SAVE_FAILED", err.to_string()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1195,6 +1303,30 @@ mod tests {
         let corrupt =
             export_repro_script_core("ws-flat", &root, &scratch, "run-flat-1").unwrap_err();
         assert_eq!(corrupt.code, "COMPUTE_LINEAGE_CORRUPT");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_atomic_writes_overwrites_and_cleans_up_tmp() {
+        let root = temp_ws("atomic-save");
+        let dest = root.join("repro_run.py");
+
+        write_file_atomic(&dest, b"# first\n").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"# first\n");
+
+        write_file_atomic(&dest, b"# second\n").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"# second\n");
+
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no .tmp file should remain: {leftovers:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

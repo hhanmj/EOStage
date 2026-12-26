@@ -68,6 +68,7 @@ export type GlobeExternalVectorLabelStyle = {
 /** Declarative external vector overlay (geodata, InSAR markers, GEE vectors...). */
 export type GlobeExternalVectorLayer = {
   id: string;
+  title?: string;
   geojson: unknown;
   opacity: number;
   points?: readonly GlobeExternalVectorPointStyle[];
@@ -100,7 +101,7 @@ export type GlobeLayers = {
   /** Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in 2D/3D. */
   externalVectors?: readonly GlobeExternalVectorLayer[];
   geeRasterLayers?: readonly GlobeGeeRasterLayer[];
-  geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
+  geeVectorLayers?: readonly { id: string; title?: string; geojson: unknown; opacity: number }[];
   extraVectorLayers?: readonly GlobeExtraVectorLayer[];
   localPmTiles?: GlobeLocalPmTilesLayer | null;
   swipe?: GlobeSwipeSpec | null;
@@ -713,7 +714,7 @@ export function buildGlobeLayers(input: {
   images?: readonly GlobeRasterOverlay[];
   externalVectors?: readonly GlobeExternalVectorLayer[];
   geeRasterLayers?: readonly GlobeGeeRasterLayer[];
-  geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
+  geeVectorLayers?: readonly { id: string; title?: string; geojson: unknown; opacity: number }[];
   extraVectorLayers?: readonly GlobeExtraVectorLayer[];
   localPmTiles?: GlobeLocalPmTilesLayer | null;
   swipe?: GlobeSwipeSpec | null;

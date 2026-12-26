@@ -68,6 +68,7 @@ import {
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentContextHud } from "./AgentContextHud";
+import type { CompactionStatusEvent } from "@/shell/api/workspaceComputeTypes";
 import { resolveActiveModelMeta } from "@/shell/api/channelModels";
 import {
   readSessionModelSelection,
@@ -144,6 +145,7 @@ export interface AgentComposerProps {
   onOpenPerfSettings?: () => void;
   contextRuns?: readonly ContextTelemetryRunSummary[];
   contextEvents?: readonly ContextTelemetryEventLike[];
+  compactionStatus?: CompactionStatusEvent | null;
   permissionView: AgentPermissionModeView | null;
   permissionStatus: "loading" | "ready" | "error";
   permissionPending?: boolean;
@@ -228,6 +230,7 @@ export function AgentComposer({
   onChannelGoSettings,
   contextRuns = [],
   contextEvents = [],
+  compactionStatus = null,
   permissionView,
   permissionStatus,
   permissionPending = false,
@@ -1624,12 +1627,14 @@ export function AgentComposer({
             {/* Right: Pulse HUD (minimal circle or pro inline pills) + Model Picker + Single Circular Send Button */}
             <div className="flex flex-nowrap items-center justify-end gap-1.5 ml-auto min-w-0 flex-1">
               <AgentContextHud
+                sessionId={sessionId}
                 runs={contextRuns}
                 events={contextEvents}
                 draftText={value}
                 maxContextTokens={activeModelMeta.contextWindow}
                 modelLabel={activeModelMeta.modelLabel}
                 compact={compact}
+                compactionStatus={compactionStatus}
               />
 
               <AgentModelPicker

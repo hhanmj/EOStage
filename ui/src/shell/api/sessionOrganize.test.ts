@@ -122,14 +122,38 @@ test("sessionOrganize 纯逻辑", async (t) => {
     assert.deepEqual(buildSessionMenu(s("a", "x"), [], { organize: false }), []);
   });
 
-  await t.test("buildWorkspaceMenu：未绑定/已绑定文件夹", () => {
-    assert.deepEqual(buildWorkspaceMenu(w("1", "甲", "x")).map((m) => m.label), ["重命名", "设置文件夹", "删除工作区"]);
-    assert.deepEqual(buildWorkspaceMenu(w("1", "甲", "x", "D:/data")).map((m) => m.label), [
-      "重命名",
-      "更换文件夹",
-      "解除文件夹",
-      "删除工作区",
+  await t.test("buildWorkspaceMenu：统一项目上下文菜单（置顶/设置/打开目录/归档对话/移除项目）", () => {
+    const unbound = buildWorkspaceMenu(w("1", "甲", "x"), {
+      pinned: false,
+      platform: "mac",
+      hasUnarchivedChats: true,
+    });
+    assert.deepEqual(unbound.map((m) => m.label), [
+      "置顶项目",
+      "本地项目设置",
+      "在访达中打开",
+      "归档对话",
+      "移除项目",
     ]);
+    assert.deepEqual(unbound.map((m) => m.shortcut ?? null), ["P", "E", "O", "A", null]);
+    assert.equal(unbound.find((m) => m.id === "open-folder")?.disabled, true);
+    assert.equal(unbound.at(-1)?.dividerBefore, true);
+    assert.equal(unbound.at(-1)?.danger, true);
+
+    const boundWin = buildWorkspaceMenu(w("1", "甲", "x", "D:/data"), {
+      pinned: true,
+      platform: "windows",
+      hasUnarchivedChats: false,
+    });
+    assert.deepEqual(boundWin.map((m) => m.label), [
+      "取消置顶",
+      "本地项目设置",
+      "在资源管理器中打开",
+      "归档对话",
+      "移除项目",
+    ]);
+    assert.equal(boundWin.find((m) => m.id === "open-folder")?.disabled, false);
+    assert.equal(boundWin.find((m) => m.id === "archive-chats")?.disabled, true);
   });
 
   await t.test("replaceSession / detachWorkspaceSessions", () => {

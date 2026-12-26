@@ -1710,6 +1710,17 @@ select optgroup {
   outline-offset: 1px;
 }
 
+.dark .eo-tactile-primary:disabled,
+[data-theme="dark"] .eo-tactile-primary:disabled,
+.dark .eo-settings-btn-primary:disabled,
+[data-theme="dark"] .eo-settings-btn-primary:disabled {
+  background-color: #27272a;
+  color: #71717a;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+  opacity: 1;
+}
+
 .eo-tactile-secondary,
 [data-testid^="model-test-btn-"] {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.62), 0 1px 2px rgba(15, 23, 42, 0.05);
@@ -1871,7 +1882,7 @@ select optgroup {
 .sp-dock-dots {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   opacity: 1;
   transform: scale(1);
   transition:
@@ -1961,9 +1972,9 @@ select optgroup {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
-  padding: 3px 6px;
+  padding: 4px 8px;
   font-size: calc(12px * var(--sp-font-scale, 1));
   border-radius: 7px;
   transition: color 160ms var(--sp-ease);
@@ -3382,4 +3393,52 @@ select optgroup {
   .eo-stage1-glass-rise {
     animation: none !important;
   }
+}
+
+/* Unified restrained industrial range slider (14px circular thumb, neutral focus-visible ring) */
+.sp-range-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--sp-line-strong, var(--sp-line));
+  cursor: pointer;
+  outline: none;
+}
+
+.sp-range-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--sp-surface);
+  border: 1.5px solid var(--sp-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.sp-range-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.06);
+}
+
+.sp-range-slider:focus-visible {
+  outline-color: transparent;
+  box-shadow: 0 0 0 2px var(--sp-surface), 0 0 0 3.5px var(--sp-text-secondary);
+}
+
+.sp-range-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--sp-surface);
+  border: 1.5px solid var(--sp-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.sp-range-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--sp-line-strong, var(--sp-line));
 }

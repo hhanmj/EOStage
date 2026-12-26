@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  listStacIndexCatalogs,
   resolveOpenScienceFiles,
+  resolveOpenScienceRepoFiles,
   searchOpenScienceDatasets,
   type OpenScienceFilesResponse,
   type OpenScienceSearchResponse,
@@ -55,7 +57,8 @@ describe("openScienceBridge", () => {
     assert.equal(result.total, 0);
   });
 
-  it("invokes open_science_resolve_files with doi_or_id", async () => {
+  it("invokes open_science_resolve_files with doi_or_id and exposes resolveOpenScienceRepoFiles alias", async () => {
+    assert.equal(resolveOpenScienceRepoFiles, resolveOpenScienceFiles);
     const captured: Array<{ command: string; args: Record<string, unknown> | undefined }> = [];
     const mockResponse: OpenScienceFilesResponse = {
       doi_or_id: "10.5281/zenodo.123456",
@@ -64,7 +67,7 @@ describe("openScienceBridge", () => {
       files: [],
     };
 
-    const result = await resolveOpenScienceFiles(
+    const result = await resolveOpenScienceRepoFiles(
       { doi_or_id: "10.5281/zenodo.123456" },
       async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
         captured.push({ command, args });
@@ -78,6 +81,57 @@ describe("openScienceBridge", () => {
       request: { doi_or_id: "10.5281/zenodo.123456" },
     });
     assert.equal(result.resolved_repo, "zenodo:123456");
+  });
+
+  it("lists STAC Index catalogs via listStacIndexCatalogs with default or custom query", async () => {
+    const captured: Array<{ command: string; args: Record<string, unknown> | undefined }> = [];
+    const mockResponse: OpenScienceSearchResponse = {
+      hits: [],
+      total: 0,
+      per_source_status: [
+        {
+          source: "stac_index",
+          ok: true,
+          hit_count: 0,
+          total_available: 0,
+          elapsed_ms: 8,
+          error: null,
+        },
+      ],
+      warnings: [],
+    };
+
+    const invoker = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      captured.push({ command, args });
+      return mockResponse as T;
+    };
+
+    await listStacIndexCatalogs(undefined, 25, invoker);
+    await listStacIndexCatalogs("sentinel", 10, invoker);
+
+    assert.equal(captured.length, 2);
+    assert.deepEqual(captured[0], {
+      command: "open_science_search",
+      args: {
+        request: {
+          query: "https",
+          sources: ["stac_index"],
+          page: 1,
+          page_size: 25,
+        },
+      },
+    });
+    assert.deepEqual(captured[1], {
+      command: "open_science_search",
+      args: {
+        request: {
+          query: "sentinel",
+          sources: ["stac_index"],
+          page: 1,
+          page_size: 10,
+        },
+      },
+    });
   });
 
   it("rejects when invoked outside Tauri desktop host without custom invoker", async () => {

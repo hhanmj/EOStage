@@ -98,6 +98,13 @@ import {
 import type { AgentSpatialArtifact } from "./DesktopAgentDrawer";
 import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWorkbench";
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
+import {
+  syncActiveWorkspaceV2ForSession,
+  workspaceV2Create,
+  workspaceV2List,
+  workspaceV2PickDirectory,
+  workspaceV2SelectActive,
+} from "@/lib/workspaceComputeBridge";
 import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import {
@@ -1052,6 +1059,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return () => window.removeEventListener("keydown", onKey);
   }, [shellFontSize, changeShellFontSize]);
 
+  const paletteSessionsRef = useRef<AgentSessionSummary[]>([]);
+
   const handleOpenSessionFromNav = useCallback(
     (sessionId: string) => {
       setAgentOpenSessionId(sessionId);
@@ -1060,6 +1069,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       activeAgentSessionIdRef.current = sessionId;
       setActiveAgentSessionId(sessionId);
       setAgentSessionWorkspace(peekAgentSessionWorkspaceState(sessionId));
+      const matched = paletteSessionsRef.current.find((s) => s.session_id === sessionId);
+      if (matched) {
+        void syncActiveWorkspaceV2ForSession(matched.workspace_id ?? null);
+      }
       if (import.meta.env.DEV && isFixtureBackend()) {
         setAgentPanelOpen(true);
       }
@@ -2786,7 +2799,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [manualFocusBoundsRequest, setManualFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const manualFocusNonceRef = useRef(0);
   const adminModalCallerRef = useRef<"workbench" | "agent">("workbench");
-  const pendingResearchAfterFilterRemoveRef = useRef(false);
   const silentFallbackAttemptsRef = useRef(new Map<string, number>());
   const triggerSearchRef = useRef<
     ((execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[] }) => Promise<boolean | void>) | null
@@ -7765,16 +7777,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       hint: authHint,
                     });
               if (isPostActivateCtx()) {
+                const showRightNotice =
+                  retireOutcome.ok &&
+                  !(effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) &&
+                  !isSourceSearchOnly(effectiveResourceId);
                 setInlineToolResult({ ok: true, message: summaryMsg });
-                if (retireOutcome.ok) {
-                  if (
-                    (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
-                    isSourceSearchOnly(effectiveResourceId)
-                  ) {
-                    setTaskOutcomeNotice(null);
-                  } else {
-                    setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
-                  }
+                if (showRightNotice) {
+                  setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
+                } else if (retireOutcome.ok) {
+                  setTaskOutcomeNotice(null);
                 }
               }
               finishSearchBusy();
@@ -12746,58 +12757,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     });
   }, [handleAgentRectDraw]);
 
-  const handleConditionRemoved = useCallback((removedId: string) => {
-    if (removedId === "aoi") {
-      const shownBatchId = displayedBatchRef.current;
-      const activeViewBatchId = batchFor(activeResourceIdRef.current)?.batch_id;
-      if (shownBatchId || activeViewBatchId) {
-        setBatchSearchRequests((prev) => {
-          const hasShown = shownBatchId ? prev.has(shownBatchId) : false;
-          const hasActive = activeViewBatchId ? prev.has(activeViewBatchId) : false;
-          if (!hasShown && !hasActive) return prev;
-          const next = new Map(prev);
-          if (shownBatchId) next.delete(shownBatchId);
-          if (activeViewBatchId) next.delete(activeViewBatchId);
-          return next;
-        });
-      }
-      setScenes([]);
-      setBatchTotalCount(null);
-      setBatchDelivery(null);
-      setRowStates(new Map());
-      setSelectedSceneId(null);
-      setCheckedSceneIds(new Set());
-      setAllMatchingSelected(false);
-      setExcludedSceneIds(new Set());
-      setSearchError(null);
-      return;
-    }
-    pendingResearchAfterFilterRemoveRef.current = true;
-  }, [batchFor]);
-
-  useEffect(() => {
-    if (!pendingResearchAfterFilterRemoveRef.current) return;
-    pendingResearchAfterFilterRemoveRef.current = false;
-    if (workingAoi && workingGeometry) {
-      void handleTriggerSearch().catch(() => {});
-    }
-  }, [
-    startDate,
-    endDate,
-    platforms,
-    productType,
-    polarizations,
-    beamModes,
-    lookDirection,
-    orbitDirection,
-    relativeOrbit,
-    path,
-    frame,
-    opticalDrafts,
-    workingAoi,
-    workingGeometry,
-    handleTriggerSearch,
-  ]);
 
   // 存储路径持久化 (严格只发 4 字段有效载荷，剥离 ok 包装字段)
   const handleSaveStoragePath = useCallback(async (newPath: string): Promise<boolean> => {
@@ -14427,6 +14386,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [useAgentTopbarAoi, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
 
   const [dataCatalogOpen, setDataCatalogOpen] = useState(false);
+  const [dataCatalogInitialCategory, setDataCatalogInitialCategory] = useState<"open-science" | undefined>(undefined);
+  const [dataCatalogInitialQuery, setDataCatalogInitialQuery] = useState<string>("");
   const [dataCatalogGeeOnly, setDataCatalogGeeOnly] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [guidedTourOpen, setGuidedTourOpen] = useState(false);
@@ -14729,6 +14690,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
   const [paletteSessions, setPaletteSessions] = useState<AgentSessionSummary[]>([]);
   const [paletteWorkspaces, setPaletteWorkspaces] = useState<AgentWorkspace[]>([]);
+  const [activeWorkspaceV2Id, setActiveWorkspaceV2Id] = useState<string | null>(null);
   const agentSessionManualOutputDirsRef = useRef<Map<string, string>>(new Map());
   const activeConfirmIds = downloadConfirmationDraft?.selectedProductIds ?? landsatDownloadRequest?.itemIds ?? null;
   const activeConfirmPrefill = downloadConfirmationDraft?.destinationPrefill ?? landsatDownloadRequest?.outputRoot ?? "";
@@ -15005,17 +14967,31 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setDataCatalogOpen(true);
   }, []);
 
+  const paletteV2WorkspaceIdsRef = useRef<Set<string>>(new Set());
+
   const refreshPaletteSessions = useCallback(async () => {
     if (isFixtureBackend()) return;
     const agent = getDesktopShellBridge()?.agent;
-    if (!agent?.sessionsList) return;
     try {
-      const [list, wsList] = await Promise.all([
-        agent.sessionsList(),
-        agent.workspacesList ? agent.workspacesList().catch(() => []) : Promise.resolve([]),
+      const [list, wsV2List, legacyWsList] = await Promise.all([
+        agent?.sessionsList ? agent.sessionsList().catch(() => []) : Promise.resolve([]),
+        workspaceV2List(false).catch(() => []),
+        agent?.workspacesList ? agent.workspacesList().catch(() => []) : Promise.resolve([]),
       ]);
+      paletteSessionsRef.current = list;
       setPaletteSessions(list);
-      setPaletteWorkspaces(wsList);
+      const v2Mapped = wsV2List.map((item) => ({
+        workspace_id: item.workspace.workspace_id,
+        name: item.workspace.name,
+        folder: item.workspace.root_dir ?? item.workspace.scratch_root ?? null,
+        created_at: item.workspace.created_at,
+      }));
+      const v2Ids = new Set(v2Mapped.map((w) => w.workspace_id));
+      paletteV2WorkspaceIdsRef.current = v2Ids;
+      const legacyOnly = legacyWsList.filter((w) => !v2Ids.has(w.workspace_id));
+      setPaletteWorkspaces([...v2Mapped, ...legacyOnly]);
+      const activeV2 = wsV2List.find((item) => item.active)?.workspace.workspace_id ?? null;
+      setActiveWorkspaceV2Id(activeV2);
     } catch {
       // ignore transient reload failures
     }
@@ -15045,10 +15021,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   useEffect(() => {
     void refreshPaletteSessions();
-    const unsubscribe = subscribeSessionsChanged(() => {
+    const handleSync = () => {
       void refreshPaletteSessions();
-    });
-    return unsubscribe;
+    };
+    const unsubscribeSessions = subscribeSessionsChanged(handleSync);
+    const unsubscribeHostWorkspace = subscribeDesktopHostEvent("agent:workspace-sync", handleSync);
+    if (typeof window !== "undefined") {
+      window.addEventListener("agent:workspace-sync", handleSync);
+    }
+    return () => {
+      unsubscribeSessions();
+      unsubscribeHostWorkspace();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("agent:workspace-sync", handleSync);
+      }
+    };
   }, [refreshPaletteSessions, agentOpenSessionId, agentActivity.liveRunIds.length]);
 
   const activeSessionKey = agentOpenSessionId ?? agentSessionMemory.recall() ?? null;
@@ -15126,6 +15113,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [route]);
 
   const activeWorkspace = useMemo(() => {
+    if (activeWorkspaceV2Id) {
+      const v2Active = paletteWorkspaces.find((w) => w.workspace_id === activeWorkspaceV2Id);
+      if (v2Active) return v2Active;
+    }
     const sessId = agentOpenSessionId ?? activeAgentSessionId;
     if (sessId) {
       const sess = paletteSessions.find((s) => s.session_id === sessId);
@@ -15134,10 +15125,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     }
     return null;
-  }, [activeAgentSessionId, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
+  }, [activeAgentSessionId, activeWorkspaceV2Id, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
+
+  useEffect(() => {
+    if (newChatNonce > 0) {
+      void syncActiveWorkspaceV2ForSession(null);
+    }
+  }, [newChatNonce]);
 
   const handleSelectWorkspace = useCallback(
     async (workspaceId: string) => {
+      const agent = getDesktopShellBridge()?.agent;
+      if (paletteV2WorkspaceIdsRef.current.has(workspaceId)) {
+        try {
+          await workspaceV2SelectActive(workspaceId);
+          setActiveWorkspaceV2Id(workspaceId);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("agent:workspace-sync"));
+          }
+        } catch {
+          setTaskOutcomeNotice({
+            tone: "danger",
+            text: translate("shell.sessions.workspaceCreateFailed"),
+          });
+          return;
+        }
+      }
       const wsSessions = paletteSessions.filter((s) => s.workspace_id === workspaceId);
       if (wsSessions.length > 0) {
         const latest = [...wsSessions].sort((a, b) =>
@@ -15146,7 +15159,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         handleOpenSessionFromNav(latest.session_id);
         return;
       }
-      const agent = getDesktopShellBridge()?.agent;
       if (agent?.sessionsCreate) {
         try {
           const created = await agent.sessionsCreate(null, workspaceId);
@@ -15169,11 +15181,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleCreateWorkspace = useCallback(async () => {
     const agent = getDesktopShellBridge()?.agent;
-    if (!agent?.workspacesCreate) {
-      navigate("agent");
-      return;
-    }
     try {
+      const defaultRoot =
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath) ||
+        null;
+      const pickedDir = await workspaceV2PickDirectory(
+        translate("agent.workspaceV2.rootDirLabel"),
+        defaultRoot,
+      );
+      if (!pickedDir) return;
       const baseName = translate("shell.sessions.defaultWorkspace");
       const existingNames = new Set(paletteWorkspaces.map((w) => w.name.trim()));
       let uniqueName = baseName;
@@ -15182,13 +15199,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         uniqueName = `${baseName} ${suffix}`;
         suffix += 1;
       }
-      const created = await agent.workspacesCreate(uniqueName);
+      const createdDetail = await workspaceV2Create({
+        name: uniqueName,
+        root_dir: pickedDir,
+      });
+      const activeDetail = await workspaceV2SelectActive(createdDetail.workspace.workspace_id);
+      const mapped: AgentWorkspace = {
+        workspace_id: activeDetail.workspace.workspace_id,
+        name: activeDetail.workspace.name,
+        folder: activeDetail.workspace.root_dir ?? activeDetail.workspace.scratch_root ?? null,
+        created_at: activeDetail.workspace.created_at,
+      };
+      setActiveWorkspaceV2Id(mapped.workspace_id);
       setPaletteWorkspaces((prev) => [
-        created,
-        ...prev.filter((w) => w.workspace_id !== created.workspace_id),
+        mapped,
+        ...prev.filter((w) => w.workspace_id !== mapped.workspace_id),
       ]);
-      if (agent.sessionsCreate) {
-        const sess = await agent.sessionsCreate(null, created.workspace_id);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("agent:workspace-sync"));
+      }
+      if (agent?.sessionsCreate) {
+        const sess = await agent.sessionsCreate(null, mapped.workspace_id);
         notifySessionsChanged();
         await refreshPaletteSessions();
         handleOpenSessionFromNav(sess.session_id);
@@ -15203,7 +15234,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         text: translate("shell.sessions.workspaceCreateFailed"),
       });
     }
-  }, [handleOpenSessionFromNav, navigate, paletteWorkspaces, refreshPaletteSessions, translate]);
+  }, [
+    handleOpenSessionFromNav,
+    navigate,
+    paletteWorkspaces,
+    refreshPaletteSessions,
+    sarDownloadPolicy?.default_output_root,
+    storageRootPath,
+    translate,
+  ]);
 
   return (
     <div
@@ -15669,7 +15708,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               isVisible={route === "workbench"}
               hideMultiProviderSelector
               forceExpandSearchSignal={tourExpandSearchSignal}
-              onConditionRemoved={handleConditionRemoved}
               scientificMode={scientificMode}
               onScientificModeChange={(nextMode) => {
                 if (nextMode !== scientificMode) {
@@ -16185,9 +16223,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   isOpen={dataCatalogOpen}
                   lockedToGee={dataCatalogGeeOnly}
                   closeOnHashChange={!guidedTourOpen}
+                  initialCategory={dataCatalogInitialCategory}
+                  initialQuery={dataCatalogInitialQuery}
                   onClose={() => {
                     setDataCatalogOpen(false);
                     setDataCatalogGeeOnly(false);
+                    setDataCatalogInitialCategory(undefined);
+                    setDataCatalogInitialQuery("");
                   }}
                   availableSources={availableSources}
                   activeResourceId={activeResourceId}
@@ -16200,6 +16242,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   workingBbox={workingAoi}
                   onOpenAccountSettings={() => {
                     setDataCatalogOpen(false);
+                    setDataCatalogInitialCategory(undefined);
+                    setDataCatalogInitialQuery("");
                     setSettingsCategory("auth");
                     navigate("settings");
                   }}
@@ -16211,6 +16255,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           <GlobalCommandPalette
             open={commandPaletteOpen}
             onOpenChange={setCommandPaletteOpen}
+            onSearchOpenScience={(q) => {
+              setDataCatalogGeeOnly(false);
+              setDataCatalogInitialCategory("open-science");
+              setDataCatalogInitialQuery(q);
+              setDataCatalogOpen(true);
+            }}
             enableGlobalShortcut
             onNavigate={(nextRoute) => navigate(nextRoute)}
             onOpenScientificMode={(mode, presetTool) => {

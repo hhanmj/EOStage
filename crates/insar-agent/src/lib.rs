@@ -2,12 +2,14 @@
 
 pub mod aoi;
 pub mod artifact_spill;
+pub mod bench_pilot;
 pub mod catalog;
 pub mod checkpoint;
 pub mod citation;
 pub mod compaction;
 pub mod compute_target;
 pub mod context_sanitize;
+pub mod control_plane_protocol;
 pub mod data_uri;
 pub mod eval_harness;
 pub mod executor;
@@ -15,6 +17,7 @@ pub mod fact_verifier;
 pub mod geo_compute;
 pub mod goal_manifest;
 pub mod guardrails;
+pub mod headless_cli;
 pub mod history;
 pub mod host;
 pub mod insar_knowledge;
