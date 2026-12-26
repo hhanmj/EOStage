@@ -2266,7 +2266,7 @@ export function InsarNodeInspector({
                               className={cn(
                                 "h-6 rounded-sp-sm border px-2 text-xs font-mono cursor-pointer",
                                 active
-                                  ? "border-sp-accent bg-sp-accent-soft text-sp-accent"
+                                  ? "border-sp-accent bg-sp-accent/15 text-sp-accent"
                                   : "border-sp-line bg-sp-card text-sp-text-muted hover:text-sp-text",
                               )}
                             >

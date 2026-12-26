@@ -5,7 +5,7 @@ import type { InsarPipelineRunStatus } from "@/shell/api/insarMintpy";
 import {
   normalizeVelocityColormap,
   type InsarVelocityColormap,
-} from "@/lib/insarMintpyPlot";
+} from "./insarMintpyPlot.ts";
 
 export type InsarMapInspectMode = "off" | "query" | "pick_reference";
 
