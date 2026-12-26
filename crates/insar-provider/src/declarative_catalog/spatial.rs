@@ -8,6 +8,7 @@ pub type Bbox = [f64; 4];
 
 const EPSILON: f64 = 1e-12;
 const OVERLAP_GRID_STEPS: usize = 16;
+const LON_SHIFTS: [f64; 3] = [-360.0, 0.0, 360.0];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AoiPolygon {
@@ -45,15 +46,14 @@ impl AoiPolygon {
     }
 
     pub fn contains_point(&self, point: [f64; 2]) -> bool {
-        if !point_in_ring(point, &self.exterior) {
-            return false;
-        }
-        for hole in &self.holes {
-            if point_strictly_inside_ring(point, hole) {
-                return false;
-            }
-        }
-        true
+        let unwrapped = self.to_unwrapped_polygon();
+        LON_SHIFTS
+            .iter()
+            .any(|&shift| unwrapped.contains_point([point[0] + shift, point[1]]))
+    }
+
+    fn to_unwrapped_polygon(&self) -> SimplePolygon {
+        unwrap_polygon(&self.exterior, &self.holes)
     }
 }
 
@@ -86,6 +86,97 @@ fn validate_ring(ring: &[[f64; 2]], label: &str) -> Result<(), DeclarativeCatalo
         )));
     }
     Ok(())
+}
+
+/// Unwraps ring or polyline longitudes sequentially so consecutive vertices always
+/// satisfy `(lon[i] - lon[i - 1]).abs() <= 180.0`.
+fn unwrap_ring(ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    if ring.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(ring.len());
+    let mut prev_lon = ring[0][0];
+    out.push(ring[0]);
+    for &[lon, lat] in &ring[1..] {
+        let mut adjusted = lon;
+        while adjusted - prev_lon > 180.0 {
+            adjusted -= 360.0;
+        }
+        while adjusted - prev_lon < -180.0 {
+            adjusted += 360.0;
+        }
+        out.push([adjusted, lat]);
+        prev_lon = adjusted;
+    }
+    out
+}
+
+/// Unwraps a ring anchored near `anchor_lon` so holes align with their exterior ring
+/// in the unwrapped longitude domain.
+fn unwrap_ring_near(ring: &[[f64; 2]], anchor_lon: f64) -> Vec<[f64; 2]> {
+    if ring.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(ring.len());
+    let mut first_lon = ring[0][0];
+    while first_lon - anchor_lon > 180.0 {
+        first_lon -= 360.0;
+    }
+    while first_lon - anchor_lon < -180.0 {
+        first_lon += 360.0;
+    }
+    out.push([first_lon, ring[0][1]]);
+    let mut prev_lon = first_lon;
+    for &[lon, lat] in &ring[1..] {
+        let mut adjusted = lon;
+        while adjusted - prev_lon > 180.0 {
+            adjusted -= 360.0;
+        }
+        while adjusted - prev_lon < -180.0 {
+            adjusted += 360.0;
+        }
+        out.push([adjusted, lat]);
+        prev_lon = adjusted;
+    }
+    out
+}
+
+fn unwrap_polygon(exterior: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> SimplePolygon {
+    let unwrapped_ext = unwrap_ring(exterior);
+    let anchor_lon = if unwrapped_ext.is_empty() {
+        0.0
+    } else {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for &[lon, _] in &unwrapped_ext {
+            min_x = min_x.min(lon);
+            max_x = max_x.max(lon);
+        }
+        0.5 * (min_x + max_x)
+    };
+    let unwrapped_holes = holes
+        .iter()
+        .map(|h| unwrap_ring_near(h, anchor_lon))
+        .collect();
+    SimplePolygon {
+        exterior: unwrapped_ext,
+        holes: unwrapped_holes,
+    }
+}
+
+fn shift_ring(ring: &[[f64; 2]], shift: f64) -> Vec<[f64; 2]> {
+    ring.iter().map(|&[lon, lat]| [lon + shift, lat]).collect()
+}
+
+fn shift_polygon(poly: &SimplePolygon, shift: f64) -> SimplePolygon {
+    SimplePolygon {
+        exterior: shift_ring(&poly.exterior, shift),
+        holes: poly
+            .holes
+            .iter()
+            .map(|h| shift_ring(h, shift))
+            .collect(),
+    }
 }
 
 /// Computes remote query bbox(es) for an AOI polygon.
@@ -189,11 +280,19 @@ pub fn local_polygon_intersects_item(
         };
     }
 
-    let parsed_geom = item_geometry.and_then(parse_geojson_geometry);
-    let effective_geom = match parsed_geom {
-        Some(geom) => geom,
-        None => match item_bbox.and_then(bbox_to_polygon) {
-            Some(poly) => ItemGeometry::Polygons(vec![poly]),
+    // Fail closed when an explicit item geometry is malformed rather than falling back to bbox.
+    let effective_geom = match item_geometry {
+        Some(geom_val) => match parse_geojson_geometry(geom_val) {
+            Some(geom) => geom,
+            None => {
+                return IntersectionResult {
+                    intersects: false,
+                    overlap_ratio: 0.0,
+                };
+            }
+        },
+        None => match item_bbox.and_then(bbox_to_polygons) {
+            Some(polys) => ItemGeometry::Polygons(polys),
             None => {
                 return IntersectionResult {
                     intersects: false,
@@ -203,9 +302,13 @@ pub fn local_polygon_intersects_item(
         },
     };
 
-    // Fast bbox pre-check (skip when AOI crosses antimeridian so we never false-reject).
+    // Fast bbox pre-check (skip when AOI or item crosses antimeridian so we never false-reject).
     if let (Ok(aoi_bboxes), Some(ib)) = (compute_remote_bboxes(aoi), item_bbox) {
-        if aoi_bboxes.len() == 1 && ib[0] <= ib[2] && !bboxes_overlap(aoi_bboxes[0], ib) {
+        if aoi_bboxes.len() == 1
+            && ib[0] <= ib[2]
+            && ib[1] <= ib[3]
+            && !bboxes_overlap(aoi_bboxes[0], ib)
+        {
             return IntersectionResult {
                 intersects: false,
                 overlap_ratio: 0.0,
@@ -213,30 +316,51 @@ pub fn local_polygon_intersects_item(
         }
     }
 
+    let unwrapped_aoi = aoi.to_unwrapped_polygon();
+
     match &effective_geom {
         ItemGeometry::Points(points) => {
-            let hit = points.iter().any(|&p| aoi.contains_point(p));
+            let hit = points.iter().any(|&p| {
+                LON_SHIFTS
+                    .iter()
+                    .any(|&shift| unwrapped_aoi.contains_point([p[0] + shift, p[1]]))
+            });
             IntersectionResult {
                 intersects: hit,
                 overlap_ratio: if hit { 0.01 } else { 0.0 },
             }
         }
         ItemGeometry::Lines(lines) => {
-            let hit = lines.iter().any(|line| line_intersects_aoi(line, aoi));
+            let hit = lines.iter().any(|line| {
+                let unwrapped_line = unwrap_ring(line);
+                LON_SHIFTS.iter().any(|&shift| {
+                    let shifted = shift_ring(&unwrapped_line, shift);
+                    line_intersects_polygon(&shifted, &unwrapped_aoi)
+                })
+            });
             IntersectionResult {
                 intersects: hit,
                 overlap_ratio: if hit { 0.01 } else { 0.0 },
             }
         }
         ItemGeometry::Polygons(polys) => {
-            let intersects = polys.iter().any(|poly| polygons_intersect(aoi, poly));
+            let unwrapped_polys: Vec<SimplePolygon> = polys
+                .iter()
+                .map(|p| unwrap_polygon(&p.exterior, &p.holes))
+                .collect();
+            let intersects = unwrapped_polys.iter().any(|poly| {
+                LON_SHIFTS.iter().any(|&shift| {
+                    let shifted = shift_polygon(poly, shift);
+                    polygons_intersect(&unwrapped_aoi, &shifted)
+                })
+            });
             if !intersects {
                 return IntersectionResult {
                     intersects: false,
                     overlap_ratio: 0.0,
                 };
             }
-            let ratio = estimate_overlap_ratio(aoi, polys);
+            let ratio = estimate_overlap_ratio(&unwrapped_aoi, &unwrapped_polys);
             IntersectionResult {
                 intersects: true,
                 overlap_ratio: ratio,
@@ -272,12 +396,8 @@ enum ItemGeometry {
     Polygons(Vec<SimplePolygon>),
 }
 
-fn bbox_to_polygon(bbox: Bbox) -> Option<SimplePolygon> {
-    if !bbox.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let [west, south, east, north] = bbox;
-    Some(SimplePolygon {
+fn rect_polygon(west: f64, south: f64, east: f64, north: f64) -> SimplePolygon {
+    SimplePolygon {
         exterior: vec![
             [west, south],
             [east, south],
@@ -286,7 +406,30 @@ fn bbox_to_polygon(bbox: Bbox) -> Option<SimplePolygon> {
             [west, south],
         ],
         holes: Vec::new(),
-    })
+    }
+}
+
+fn bbox_to_polygons(bbox: Bbox) -> Option<Vec<SimplePolygon>> {
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [west, south, east, north] = bbox;
+    if !(-180.0..=180.0).contains(&west)
+        || !(-180.0..=180.0).contains(&east)
+        || !(-90.0..=90.0).contains(&south)
+        || !(-90.0..=90.0).contains(&north)
+        || south > north
+    {
+        return None;
+    }
+    if west > east {
+        Some(vec![
+            rect_polygon(west, south, 180.0, north),
+            rect_polygon(-180.0, south, east, north),
+        ])
+    } else {
+        Some(vec![rect_polygon(west, south, east, north)])
+    }
 }
 
 fn parse_coord(val: &Value) -> Option<[f64; 2]> {
@@ -296,17 +439,32 @@ fn parse_coord(val: &Value) -> Option<[f64; 2]> {
     }
     let lon = arr[0].as_f64()?;
     let lat = arr[1].as_f64()?;
-    if lon.is_finite() && lat.is_finite() {
-        Some([lon, lat])
-    } else {
-        None
+    if !lon.is_finite()
+        || !lat.is_finite()
+        || !(-180.0..=180.0).contains(&lon)
+        || !(-90.0..=90.0).contains(&lat)
+    {
+        return None;
     }
+    // Fail closed if optional altitude/extra coordinate elements are non-numeric or non-finite.
+    for extra in &arr[2..] {
+        let z = extra.as_f64()?;
+        if !z.is_finite() {
+            return None;
+        }
+    }
+    Some([lon, lat])
 }
 
 fn parse_ring(val: &Value) -> Option<Vec<[f64; 2]>> {
     let arr = val.as_array()?;
-    let coords: Vec<[f64; 2]> = arr.iter().filter_map(parse_coord).collect();
-    if coords.len() >= 3 {
+    let coords: Vec<[f64; 2]> = arr.iter().map(parse_coord).collect::<Option<Vec<_>>>()?;
+    let effective_len = if coords.len() >= 2 && coords_equal(coords[0], coords[coords.len() - 1]) {
+        coords.len() - 1
+    } else {
+        coords.len()
+    };
+    if effective_len >= 3 {
         Some(coords)
     } else {
         None
@@ -316,7 +474,11 @@ fn parse_ring(val: &Value) -> Option<Vec<[f64; 2]>> {
 fn parse_polygon_coords(val: &Value) -> Option<SimplePolygon> {
     let rings = val.as_array()?;
     let exterior = parse_ring(rings.first()?)?;
-    let holes = rings.iter().skip(1).filter_map(parse_ring).collect();
+    let holes = rings
+        .iter()
+        .skip(1)
+        .map(parse_ring)
+        .collect::<Option<Vec<_>>>()?;
     Some(SimplePolygon { exterior, holes })
 }
 
@@ -326,7 +488,11 @@ fn parse_geojson_geometry(val: &Value) -> Option<ItemGeometry> {
     match geom_type {
         "Point" => Some(ItemGeometry::Points(vec![parse_coord(coords)?])),
         "MultiPoint" => {
-            let pts: Vec<[f64; 2]> = coords.as_array()?.iter().filter_map(parse_coord).collect();
+            let pts = coords
+                .as_array()?
+                .iter()
+                .map(parse_coord)
+                .collect::<Option<Vec<_>>>()?;
             if pts.is_empty() {
                 None
             } else {
@@ -334,7 +500,11 @@ fn parse_geojson_geometry(val: &Value) -> Option<ItemGeometry> {
             }
         }
         "LineString" => {
-            let line: Vec<[f64; 2]> = coords.as_array()?.iter().filter_map(parse_coord).collect();
+            let line = coords
+                .as_array()?
+                .iter()
+                .map(parse_coord)
+                .collect::<Option<Vec<_>>>()?;
             if line.len() >= 2 {
                 Some(ItemGeometry::Lines(vec![line]))
             } else {
@@ -342,22 +512,18 @@ fn parse_geojson_geometry(val: &Value) -> Option<ItemGeometry> {
             }
         }
         "MultiLineString" => {
-            let lines: Vec<Vec<[f64; 2]>> = coords
+            let lines = coords
                 .as_array()?
                 .iter()
-                .filter_map(|line_val| {
-                    let pts: Vec<[f64; 2]> = line_val
+                .map(|line_val| {
+                    let pts = line_val
                         .as_array()?
                         .iter()
-                        .filter_map(parse_coord)
-                        .collect();
-                    if pts.len() >= 2 {
-                        Some(pts)
-                    } else {
-                        None
-                    }
+                        .map(parse_coord)
+                        .collect::<Option<Vec<_>>>()?;
+                    (pts.len() >= 2).then_some(pts)
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()?;
             if lines.is_empty() {
                 None
             } else {
@@ -366,11 +532,11 @@ fn parse_geojson_geometry(val: &Value) -> Option<ItemGeometry> {
         }
         "Polygon" => Some(ItemGeometry::Polygons(vec![parse_polygon_coords(coords)?])),
         "MultiPolygon" => {
-            let polys: Vec<SimplePolygon> = coords
+            let polys = coords
                 .as_array()?
                 .iter()
-                .filter_map(parse_polygon_coords)
-                .collect();
+                .map(parse_polygon_coords)
+                .collect::<Option<Vec<_>>>()?;
             if polys.is_empty() {
                 None
             } else {
@@ -478,7 +644,7 @@ fn segments_intersect(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) ->
     false
 }
 
-fn line_intersects_aoi(line: &[[f64; 2]], aoi: &AoiPolygon) -> bool {
+fn line_intersects_polygon(line: &[[f64; 2]], aoi: &SimplePolygon) -> bool {
     if line.iter().any(|&p| aoi.contains_point(p)) {
         return true;
     }
@@ -501,7 +667,7 @@ fn line_intersects_aoi(line: &[[f64; 2]], aoi: &AoiPolygon) -> bool {
     false
 }
 
-fn polygons_intersect(aoi: &AoiPolygon, item: &SimplePolygon) -> bool {
+fn polygons_intersect(aoi: &SimplePolygon, item: &SimplePolygon) -> bool {
     // 1. Any item vertex inside AOI (respecting AOI holes).
     if item.exterior.iter().any(|&p| aoi.contains_point(p)) {
         return true;
@@ -539,7 +705,7 @@ fn polygons_intersect(aoi: &AoiPolygon, item: &SimplePolygon) -> bool {
     false
 }
 
-fn estimate_overlap_ratio(aoi: &AoiPolygon, items: &[SimplePolygon]) -> f64 {
+fn estimate_overlap_ratio(aoi: &SimplePolygon, items: &[SimplePolygon]) -> f64 {
     let mut min_lon = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;
     let mut min_lat = f64::INFINITY;
@@ -565,7 +731,11 @@ fn estimate_overlap_ratio(aoi: &AoiPolygon, items: &[SimplePolygon]) -> f64 {
             let pt = [x, y];
             if aoi.contains_point(pt) {
                 aoi_samples += 1;
-                if items.iter().any(|poly| poly.contains_point(pt)) {
+                if items.iter().any(|poly| {
+                    LON_SHIFTS
+                        .iter()
+                        .any(|&shift| poly.contains_point([x + shift, y]))
+                }) {
                     overlap_samples += 1;
                 }
             }

@@ -20,6 +20,28 @@ pub const ALLOWED_TEMPLATE_PLACEHOLDERS: &[&str] = &[
     "collection",
 ];
 
+const MAX_NAME_LEN: usize = 120;
+const MAX_PROVIDER_LEN: usize = 80;
+const MAX_DOMAIN_LEN: usize = 64;
+const MAX_VERTICAL_DATUM_LEN: usize = 64;
+const MAX_LICENSE_LEN: usize = 120;
+const MAX_DESCRIPTION_LEN: usize = 512;
+const MAX_COLLECTIONS: usize = 64;
+const MAX_COLLECTION_LEN: usize = 128;
+const MIN_BASE_URL_LEN: usize = 10;
+const MAX_BASE_URL_LEN: usize = 512;
+const MAX_SEARCH_PATH_LEN: usize = 512;
+const MAX_ALLOWED_HOSTS: usize = 32;
+const MAX_HOST_LEN: usize = 253;
+const MAX_QUERY_TEMPLATE_LEN: usize = 1024;
+const MAX_STATIC_HEADER_VALUE_LEN: usize = 256;
+const MAX_AUTH_PREFIX_LEN: usize = 32;
+const MAX_AUTH_PARAM_NAME_LEN: usize = 64;
+const MAX_MAPPING_PATH_LEN: usize = 128;
+const MAX_DOWNLOAD_ASSET_KEYS: usize = 32;
+const MAX_DOWNLOAD_ASSET_KEY_LEN: usize = 64;
+const MAX_CURSOR_PARAM_LEN: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogProtocol {
@@ -138,7 +160,7 @@ pub struct DeclarativeCatalogManifest {
     pub auth: AuthSpec,
     pub query_policy: QueryPolicy,
     pub result_mapping: ResultMapping,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pagination: Option<PaginationSpec>,
     pub collections: Vec<String>,
 }
@@ -168,46 +190,35 @@ impl DeclarativeCatalogManifest {
             )));
         }
 
-        if self.name.trim().is_empty() {
-            return Err(DeclarativeCatalogError::InvalidManifest(
-                "name must not be empty".to_owned(),
-            ));
-        }
-        if self.provider.trim().is_empty() {
-            return Err(DeclarativeCatalogError::InvalidManifest(
-                "provider must not be empty".to_owned(),
-            ));
-        }
-        if self.domain.trim().is_empty() {
-            return Err(DeclarativeCatalogError::InvalidManifest(
-                "domain must not be empty".to_owned(),
-            ));
-        }
-        if self.license.trim().is_empty() {
-            return Err(DeclarativeCatalogError::InvalidManifest(
-                "license must not be empty".to_owned(),
-            ));
-        }
+        validate_bounded_non_empty(&self.name, "name", MAX_NAME_LEN)?;
+        validate_bounded_non_empty(&self.provider, "provider", MAX_PROVIDER_LEN)?;
+        validate_bounded_non_empty(&self.domain, "domain", MAX_DOMAIN_LEN)?;
+        validate_bounded_non_empty(&self.license, "license", MAX_LICENSE_LEN)?;
+
         if let Some(datum) = &self.vertical_datum {
-            if datum.trim().is_empty() {
-                return Err(DeclarativeCatalogError::InvalidManifest(
-                    "vertical_datum, when present, must not be empty".to_owned(),
-                ));
+            validate_bounded_non_empty(datum, "vertical_datum", MAX_VERTICAL_DATUM_LEN)?;
+        }
+        if let Some(desc) = &self.description {
+            if desc.chars().count() > MAX_DESCRIPTION_LEN {
+                return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                    "description exceeds maximum length of {MAX_DESCRIPTION_LEN} characters"
+                )));
             }
         }
 
-        if self.collections.is_empty() {
-            return Err(DeclarativeCatalogError::InvalidManifest(
-                "collections must contain at least one collection identifier".to_owned(),
-            ));
+        if self.collections.is_empty() || self.collections.len() > MAX_COLLECTIONS {
+            return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                "collections must contain between 1 and {MAX_COLLECTIONS} entries, got {}",
+                self.collections.len()
+            )));
         }
         let mut seen_collections = BTreeSet::new();
         for col in &self.collections {
             let trimmed = col.trim();
-            if trimmed.is_empty() {
-                return Err(DeclarativeCatalogError::InvalidManifest(
-                    "collections must not contain empty entries".to_owned(),
-                ));
+            if trimmed.is_empty() || col.chars().count() > MAX_COLLECTION_LEN {
+                return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                    "collection identifier must be 1..={MAX_COLLECTION_LEN} characters"
+                )));
             }
             if !seen_collections.insert(trimmed.to_owned()) {
                 return Err(DeclarativeCatalogError::InvalidManifest(format!(
@@ -228,33 +239,68 @@ impl DeclarativeCatalogManifest {
             )));
         }
 
-        if self.result_mapping.items_path.trim().is_empty() {
-            return Err(DeclarativeCatalogError::InvalidManifest(
-                "result_mapping.items_path must not be empty".to_owned(),
-            ));
+        validate_result_mapping(&self.result_mapping)?;
+
+        let base_url_len = self.endpoint.base_url.chars().count();
+        if !(MIN_BASE_URL_LEN..=MAX_BASE_URL_LEN).contains(&base_url_len) {
+            return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                "endpoint.base_url length must be in {MIN_BASE_URL_LEN}..={MAX_BASE_URL_LEN}"
+            )));
         }
-        if self.result_mapping.id.trim().is_empty() {
-            return Err(DeclarativeCatalogError::InvalidManifest(
-                "result_mapping.id must not be empty".to_owned(),
-            ));
+
+        if self.endpoint.allowed_hosts.len() > MAX_ALLOWED_HOSTS {
+            return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                "endpoint.allowed_hosts exceeds maximum of {MAX_ALLOWED_HOSTS} entries"
+            )));
+        }
+        let mut seen_hosts = BTreeSet::new();
+        for host in &self.endpoint.allowed_hosts {
+            let trimmed = host.trim();
+            if trimmed.is_empty() || host.chars().count() > MAX_HOST_LEN {
+                return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                    "endpoint.allowed_hosts entry must be 1..={MAX_HOST_LEN} characters"
+                )));
+            }
+            if !seen_hosts.insert(trimmed.to_ascii_lowercase()) {
+                return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                    "duplicate endpoint.allowed_hosts entry '{trimmed}'"
+                )));
+            }
         }
 
         // Validate endpoint URL (static check; live DNS check happens at request execution time).
-        security::validate_url(
+        let parsed_base = security::validate_url(
             &self.endpoint.base_url,
             allow_loopback_http,
             &self.endpoint.allowed_hosts,
             false,
         )?;
+        if parsed_base.query().is_some() || parsed_base.fragment().is_some() {
+            return Err(DeclarativeCatalogError::InvalidManifest(
+                "endpoint.base_url must not contain query parameters or fragments".to_owned(),
+            ));
+        }
 
         validate_static_headers(&self.endpoint.headers)?;
         validate_auth_spec(&self.auth)?;
 
         let mut found_placeholders = BTreeSet::new();
         if let Some(search_path) = &self.endpoint.search_path {
+            if search_path.chars().count() > MAX_SEARCH_PATH_LEN {
+                return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                    "endpoint.search_path exceeds maximum length of {MAX_SEARCH_PATH_LEN} characters"
+                )));
+            }
+            validate_endpoint_relative_path(search_path, "endpoint.search_path")?;
             validate_template_placeholders(search_path, &mut found_placeholders)?;
         }
         if let Some(query_template) = &self.endpoint.query_template {
+            if query_template.chars().count() > MAX_QUERY_TEMPLATE_LEN {
+                return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                    "endpoint.query_template exceeds maximum length of {MAX_QUERY_TEMPLATE_LEN} characters"
+                )));
+            }
+            validate_endpoint_relative_path(query_template, "endpoint.query_template")?;
             validate_template_placeholders(query_template, &mut found_placeholders)?;
         }
 
@@ -286,7 +332,10 @@ impl DeclarativeCatalogManifest {
 
         if let Some(pagination) = &self.pagination {
             if let Some(param) = &pagination.cursor_param {
-                if param.trim().is_empty() || param.bytes().any(|b| b.is_ascii_whitespace()) {
+                if param.trim().is_empty()
+                    || param.chars().count() > MAX_CURSOR_PARAM_LEN
+                    || param.bytes().any(|b| b.is_ascii_whitespace())
+                {
                     return Err(DeclarativeCatalogError::InvalidManifest(format!(
                         "invalid pagination.cursor_param '{param}'"
                     )));
@@ -296,6 +345,101 @@ impl DeclarativeCatalogManifest {
 
         Ok(())
     }
+}
+
+fn validate_bounded_non_empty(
+    value: &str,
+    field: &str,
+    max_len: usize,
+) -> Result<(), DeclarativeCatalogError> {
+    if value.trim().is_empty() {
+        return Err(DeclarativeCatalogError::InvalidManifest(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if value.chars().count() > max_len {
+        return Err(DeclarativeCatalogError::InvalidManifest(format!(
+            "{field} exceeds maximum length of {max_len} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_result_mapping(mapping: &ResultMapping) -> Result<(), DeclarativeCatalogError> {
+    validate_bounded_non_empty(
+        &mapping.items_path,
+        "result_mapping.items_path",
+        MAX_MAPPING_PATH_LEN,
+    )?;
+    validate_bounded_non_empty(&mapping.id, "result_mapping.id", MAX_MAPPING_PATH_LEN)?;
+    for (field, opt) in [
+        ("result_mapping.collection", &mapping.collection),
+        ("result_mapping.datetime", &mapping.datetime),
+        ("result_mapping.bbox", &mapping.bbox),
+        ("result_mapping.geometry", &mapping.geometry),
+        ("result_mapping.assets_path", &mapping.assets_path),
+        ("result_mapping.cloud_cover", &mapping.cloud_cover),
+        ("result_mapping.next_cursor_path", &mapping.next_cursor_path),
+    ] {
+        if let Some(val) = opt {
+            if val.chars().count() > MAX_MAPPING_PATH_LEN {
+                return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                    "{field} exceeds maximum length of {MAX_MAPPING_PATH_LEN} characters"
+                )));
+            }
+        }
+    }
+    if mapping.download_asset_keys.len() > MAX_DOWNLOAD_ASSET_KEYS {
+        return Err(DeclarativeCatalogError::InvalidManifest(format!(
+            "result_mapping.download_asset_keys exceeds maximum of {MAX_DOWNLOAD_ASSET_KEYS} entries"
+        )));
+    }
+    for key in &mapping.download_asset_keys {
+        if key.trim().is_empty() || key.chars().count() > MAX_DOWNLOAD_ASSET_KEY_LEN {
+            return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                "result_mapping.download_asset_keys entry must be 1..={MAX_DOWNLOAD_ASSET_KEY_LEN} characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a relative `search_path` or `query_template` against path traversal (`..`),
+/// backslashes, fragments (`#`), and scheme/authority injection.
+pub fn validate_endpoint_relative_path(
+    raw: &str,
+    field: &str,
+) -> Result<(), DeclarativeCatalogError> {
+    if raw.contains('\r') || raw.contains('\n') {
+        return Err(DeclarativeCatalogError::InvalidManifest(format!(
+            "{field} must not contain CR/LF characters"
+        )));
+    }
+    if raw.contains('\\') || raw.contains('#') {
+        return Err(DeclarativeCatalogError::InvalidManifest(format!(
+            "{field} must not contain '\\' or '#' characters"
+        )));
+    }
+    let path_part = raw.split('?').next().unwrap_or(raw);
+    if path_part.starts_with("//") || path_part.contains("://") {
+        return Err(DeclarativeCatalogError::InvalidManifest(format!(
+            "{field} must be a relative path without scheme or authority"
+        )));
+    }
+    for segment in path_part.split('/') {
+        let lower = segment.to_ascii_lowercase();
+        if lower == ".."
+            || lower == "%2e%2e"
+            || lower == ".%2e"
+            || lower == "%2e."
+            || lower.contains("%5c")
+        {
+            return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                "{field} must not contain path traversal segments"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn is_valid_plugin_id(id: &str) -> bool {
@@ -360,6 +504,11 @@ fn validate_auth_spec(auth: &AuthSpec) -> Result<(), DeclarativeCatalogError> {
                         "auth header prefix must not contain CR/LF".to_owned(),
                     ));
                 }
+                if p.chars().count() > MAX_AUTH_PREFIX_LEN {
+                    return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                        "auth header prefix exceeds maximum length of {MAX_AUTH_PREFIX_LEN} characters"
+                    )));
+                }
             }
             Ok(())
         }
@@ -373,6 +522,7 @@ fn validate_auth_spec(auth: &AuthSpec) -> Result<(), DeclarativeCatalogError> {
                 )));
             }
             if param_name.trim().is_empty()
+                || param_name.chars().count() > MAX_AUTH_PARAM_NAME_LEN
                 || param_name
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || matches!(b, b'&' | b'=' | b'#' | b'?'))
@@ -415,6 +565,11 @@ fn validate_static_headers(
         if value.contains('\r') || value.contains('\n') {
             return Err(DeclarativeCatalogError::InvalidManifest(format!(
                 "static header '{name}' value must not contain CR/LF"
+            )));
+        }
+        if value.chars().count() > MAX_STATIC_HEADER_VALUE_LEN {
+            return Err(DeclarativeCatalogError::InvalidManifest(format!(
+                "static header '{name}' value exceeds maximum length of {MAX_STATIC_HEADER_VALUE_LEN} characters"
             )));
         }
         if FORBIDDEN_STATIC_HEADERS

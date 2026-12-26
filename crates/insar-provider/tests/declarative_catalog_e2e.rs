@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::net::{Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use insar_core::ProxyPolicy;
 use insar_provider::declarative_catalog::{
-    builtin_catalog_manifests, compute_remote_bboxes, security, AoiPolygon, AuthSpec,
-    CatalogPluginRegistry, CatalogProtocol, DeclarativeCatalogEngine, DeclarativeCatalogError,
-    DeclarativeCatalogManifest, DeclarativeCatalogQuery, EndpointSpec, HttpMethod, PaginationSpec,
-    PaginationStyle, QueryPolicy, ResultMapping, SecurityConfig,
+    builtin_catalog_manifests, compute_remote_bboxes, local_polygon_intersects_item, security,
+    AoiPolygon, AuthSpec, CatalogPluginRegistry, CatalogProtocol, DeclarativeCatalogEngine,
+    DeclarativeCatalogError, DeclarativeCatalogManifest, DeclarativeCatalogQuery, EndpointSpec,
+    HttpMethod, PaginationSpec, PaginationStyle, QueryPolicy, ResultMapping, SecurityConfig,
     DECLARATIVE_CATALOG_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ fn mk_url(scheme: &str, host: &str, path: &str) -> String {
 
 struct CapturedHttpRequest {
     request_line: String,
+    headers: String,
     body: String,
 }
 
@@ -69,6 +70,10 @@ async fn read_http_request(stream: &TcpStream) -> CapturedHttpRequest {
 
     let text = String::from_utf8_lossy(&raw).into_owned();
     let request_line = text.lines().next().unwrap_or_default().to_owned();
+    let headers = match header_end {
+        Some(end) if raw.len() >= end => String::from_utf8_lossy(&raw[..end]).into_owned(),
+        _ => text,
+    };
     let body = match header_end {
         Some(end) if raw.len() >= end => {
             let body_end = (end + content_length).min(raw.len());
@@ -76,7 +81,11 @@ async fn read_http_request(stream: &TcpStream) -> CapturedHttpRequest {
         }
         _ => String::new(),
     };
-    CapturedHttpRequest { request_line, body }
+    CapturedHttpRequest {
+        request_line,
+        headers,
+        body,
+    }
 }
 
 async fn write_all_async(stream: &TcpStream, data: &[u8]) {
@@ -781,4 +790,899 @@ fn auth_env_var_validation_rejects_lowercase_and_accepts_uppercase() {
     manifest
         .validate()
         .expect("uppercase env_var must be accepted");
+}
+
+// ==========================================================================
+// Carbon Round-1 Regression Tests (P0-1 through P2-3)
+// ==========================================================================
+
+#[test]
+fn p0_1_antimeridian_local_intersection_fiji_and_chukotka() {
+    // Fiji antimeridian AOI: 178E -> 178W (4 deg wide, NOT 356 deg across 0 deg)
+    let fiji_aoi = AoiPolygon::from_exterior(vec![
+        [178.0, -18.0],
+        [-178.0, -18.0],
+        [-178.0, -16.0],
+        [178.0, -16.0],
+    ])
+    .expect("valid Fiji AOI");
+
+    // Eastern-half interior scene
+    let east_geom = json!({
+        "type": "Polygon",
+        "coordinates": [[[178.5, -17.5], [179.5, -17.5], [179.5, -16.5], [178.5, -16.5], [178.5, -17.5]]]
+    });
+    let east_res = local_polygon_intersects_item(
+        &fiji_aoi,
+        Some([178.5, -17.5, 179.5, -16.5]),
+        Some(&east_geom),
+    );
+    assert!(east_res.intersects, "Fiji eastern-half scene must intersect");
+    assert!(east_res.overlap_ratio > 0.0);
+
+    // Western-half interior scene
+    let west_geom = json!({
+        "type": "Polygon",
+        "coordinates": [[[-179.5, -17.5], [-178.5, -17.5], [-178.5, -16.5], [-179.5, -16.5], [-179.5, -17.5]]]
+    });
+    let west_res = local_polygon_intersects_item(
+        &fiji_aoi,
+        Some([-179.5, -17.5, -178.5, -16.5]),
+        Some(&west_geom),
+    );
+    assert!(west_res.intersects, "Fiji western-half scene must intersect");
+    assert!(west_res.overlap_ratio > 0.0);
+
+    // Antimeridian-straddling bbox-only item (west > east)
+    let straddle_bbox_res =
+        local_polygon_intersects_item(&fiji_aoi, Some([179.0, -17.5, -179.0, -16.5]), None);
+    assert!(
+        straddle_bbox_res.intersects,
+        "antimeridian-straddling bbox item must intersect"
+    );
+    assert!(straddle_bbox_res.overlap_ratio > 0.0);
+
+    // Scene outside AOI in the complement (175E..177.5E) MUST NOT intersect
+    let outside_geom = json!({
+        "type": "Polygon",
+        "coordinates": [[[175.0, -17.5], [177.5, -17.5], [177.5, -16.5], [175.0, -16.5], [175.0, -17.5]]]
+    });
+    let outside_res = local_polygon_intersects_item(
+        &fiji_aoi,
+        Some([175.0, -17.5, 177.5, -16.5]),
+        Some(&outside_geom),
+    );
+    assert!(
+        !outside_res.intersects,
+        "scene in [175E..177.5E] outside Fiji AOI must NOT intersect"
+    );
+
+    // Chukotka antimeridian AOI: 179E -> 179W (2 deg wide)
+    let chukotka_aoi = AoiPolygon::from_exterior(vec![
+        [179.0, 65.0],
+        [-179.0, 65.0],
+        [-179.0, 67.0],
+        [179.0, 67.0],
+    ])
+    .expect("valid Chukotka AOI");
+    let chukotka_straddle = json!({
+        "type": "Polygon",
+        "coordinates": [[[179.5, 65.5], [-179.5, 65.5], [-179.5, 66.5], [179.5, 66.5], [179.5, 65.5]]]
+    });
+    assert!(
+        local_polygon_intersects_item(&chukotka_aoi, None, Some(&chukotka_straddle)).intersects
+    );
+    let prime_meridian_scene = json!({
+        "type": "Polygon",
+        "coordinates": [[[0.0, 65.5], [1.0, 65.5], [1.0, 66.5], [0.0, 66.5], [0.0, 65.5]]]
+    });
+    assert!(
+        !local_polygon_intersects_item(&chukotka_aoi, None, Some(&prime_meridian_scene))
+            .intersects,
+        "Prime Meridian scene must NOT intersect Chukotka AOI"
+    );
+}
+
+#[test]
+fn p0_1_antimeridian_e2e_search_keeps_east_west_straddling_and_filters_outside() {
+    let east_resp = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "id": "fiji-east-hit",
+                "bbox": [178.5, -17.5, 179.5, -16.5],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[178.5, -17.5], [179.5, -17.5], [179.5, -16.5], [178.5, -16.5], [178.5, -17.5]]]
+                }
+            },
+            {
+                "id": "fiji-outside-miss",
+                "bbox": [175.0, -17.5, 177.5, -16.5],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[175.0, -17.5], [177.5, -17.5], [177.5, -16.5], [175.0, -16.5], [175.0, -17.5]]]
+                }
+            }
+        ]
+    });
+    let west_resp = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "id": "fiji-west-hit",
+                "bbox": [-179.5, -17.5, -178.5, -16.5],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-179.5, -17.5], [-178.5, -17.5], [-178.5, -16.5], [-179.5, -16.5], [-179.5, -17.5]]]
+                }
+            },
+            {
+                "id": "fiji-straddle-hit",
+                "bbox": [179.2, -17.2, -179.2, -16.8],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[179.2, -17.2], [-179.2, -17.2], [-179.2, -16.8], [179.2, -16.8], [179.2, -17.2]]]
+                }
+            }
+        ]
+    });
+
+    let (addr, server_handle) = spawn_tokio_loopback_server(vec![
+        http_json_response(&east_resp.to_string()),
+        http_json_response(&west_resp.to_string()),
+    ]);
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(
+            loopback_stac_manifest("fiji-stac", mk_url("http", &addr.to_string(), "")),
+            true,
+        )
+        .expect("register fiji plugin");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+
+    let fiji_aoi = AoiPolygon::from_exterior(vec![
+        [178.0, -18.0],
+        [-178.0, -18.0],
+        [-178.0, -16.0],
+        [178.0, -16.0],
+    ])
+    .expect("valid Fiji AOI");
+
+    let result = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "fiji-stac".to_owned(),
+            aoi: fiji_aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(10),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("antimeridian search");
+
+    let captured = server_handle.join().expect("join server");
+    assert_eq!(captured.len(), 2);
+    assert_eq!(result.filtered_out_count, 1);
+    let ids: Vec<&str> = result.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, vec!["fiji-east-hit", "fiji-west-hit", "fiji-straddle-hit"]);
+    assert!(result.next_cursor.is_none());
+}
+
+#[test]
+fn p0_2_empty_allowlist_pins_to_base_host_and_blocks_cross_host_redirect() {
+    let (target_addr, _target_handle) = spawn_tokio_loopback_server(vec![http_json_response(
+        &json!({"features": []}).to_string(),
+    )]);
+    // Redirect from 127.0.0.1 -> localhost (different host) with empty allowed_hosts.
+    let target_loc = mk_url("http", &format!("localhost:{}", target_addr.port()), "/search");
+    let redirect_resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {target_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let (origin_addr, origin_handle) = spawn_tokio_loopback_server(vec![redirect_resp]);
+
+    let mut manifest = loopback_stac_manifest(
+        "empty-allowlist",
+        mk_url("http", &origin_addr.to_string(), ""),
+    );
+    manifest.endpoint.allowed_hosts.clear();
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(manifest, true)
+        .expect("register empty allowlist manifest");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    let aoi = AoiPolygon::from_exterior(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        .expect("aoi");
+    let err = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "empty-allowlist".to_owned(),
+            aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect_err("cross-host redirect with empty allowed_hosts must be blocked");
+    let _ = origin_handle.join();
+    assert!(matches!(err, DeclarativeCatalogError::SecurityViolation(_)));
+}
+
+#[test]
+fn p0_2_cross_origin_redirect_strips_custom_header_env_and_query_param_env() {
+    let hdr_val = ["hdr", "fixture", "val", "98765"].join("-");
+    let qp_val = ["qp", "fixture", "val", "54321"].join("-");
+    std::env::set_var("EOSTAGE_TEST_P02_HDR_KEY", &hdr_val);
+    std::env::set_var("EOSTAGE_TEST_P02_QP_KEY", &qp_val);
+
+    // Case 1: HeaderEnv across cross-origin redirect (different port on 127.0.0.1)
+    let ok_body = json!({"features": []}).to_string();
+    let (dest_addr, dest_handle) = spawn_tokio_loopback_server(vec![http_json_response(&ok_body)]);
+    let dest_loc = mk_url("http", &dest_addr.to_string(), "/redirected");
+    let redirect_resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {dest_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let (origin_addr, origin_handle) = spawn_tokio_loopback_server(vec![redirect_resp]);
+
+    let mut manifest = loopback_stac_manifest(
+        "hdr-redirect",
+        mk_url("http", &origin_addr.to_string(), ""),
+    );
+    manifest.auth = AuthSpec::HeaderEnv {
+        header_name: "X-Api-Key".to_owned(),
+        env_var: "EOSTAGE_TEST_P02_HDR_KEY".to_owned(),
+        prefix: Some("Key ".to_owned()),
+    };
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(manifest, true)
+        .expect("register hdr redirect manifest");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    let aoi = AoiPolygon::from_exterior(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        .expect("aoi");
+    engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "hdr-redirect".to_owned(),
+            aoi: aoi.clone(),
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("cross-origin redirect within allowlist succeeds with auth stripped");
+
+    let origin_reqs = origin_handle.join().expect("origin join");
+    let dest_reqs = dest_handle.join().expect("dest join");
+    assert_eq!(origin_reqs.len(), 1);
+    assert_eq!(dest_reqs.len(), 1);
+    assert!(
+        origin_reqs[0].headers.contains(&hdr_val),
+        "origin request must carry HeaderEnv value"
+    );
+    assert!(
+        !dest_reqs[0].headers.contains(&hdr_val)
+            && !dest_reqs[0].headers.to_ascii_lowercase().contains("x-api-key"),
+        "cross-origin redirect target MUST NOT receive HeaderEnv value: {}",
+        dest_reqs[0].headers
+    );
+    // 302 from POST must also downgrade method to GET
+    assert!(dest_reqs[0].request_line.starts_with("GET /redirected "));
+
+    // Case 2: QueryParamEnv across cross-origin redirect
+    let (dest2_addr, dest2_handle) = spawn_tokio_loopback_server(vec![http_json_response(&ok_body)]);
+    let dest2_loc = mk_url("http", &dest2_addr.to_string(), "/redirected");
+    let redirect2_resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {dest2_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let (origin2_addr, origin2_handle) = spawn_tokio_loopback_server(vec![redirect2_resp]);
+
+    let mut qp_manifest = loopback_stac_manifest(
+        "qp-redirect",
+        mk_url("http", &origin2_addr.to_string(), ""),
+    );
+    qp_manifest.auth = AuthSpec::QueryParamEnv {
+        param_name: "api_key".to_owned(),
+        env_var: "EOSTAGE_TEST_P02_QP_KEY".to_owned(),
+    };
+    let mut reg2 = CatalogPluginRegistry::new();
+    reg2.register_with_options(qp_manifest, true)
+        .expect("register qp redirect manifest");
+    let engine2 = DeclarativeCatalogEngine::new(
+        reg2,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    engine2
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "qp-redirect".to_owned(),
+            aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("qp cross-origin redirect succeeds with secret stripped");
+    let origin2_reqs = origin2_handle.join().expect("origin2 join");
+    let dest2_reqs = dest2_handle.join().expect("dest2 join");
+    assert!(origin2_reqs[0].request_line.contains(&qp_val));
+    assert!(
+        !dest2_reqs[0].request_line.contains(&qp_val),
+        "cross-origin redirect target MUST NOT receive QueryParamEnv value"
+    );
+
+    std::env::remove_var("EOSTAGE_TEST_P02_HDR_KEY");
+    std::env::remove_var("EOSTAGE_TEST_P02_QP_KEY");
+}
+
+#[test]
+fn p0_2_query_param_secret_is_redacted_from_transport_errors() {
+    let fixture_val = ["qp", "redact", "fixture", "777"].join("_");
+    std::env::set_var("EOSTAGE_TEST_P02_REDACT_KEY", &fixture_val);
+
+    // Bind and immediately drop a loopback listener to obtain an unused closed port.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        listener.local_addr().expect("local addr").port()
+    };
+
+    let mut manifest = loopback_stac_manifest(
+        "redact-qp",
+        mk_url("http", &format!("127.0.0.1:{closed_port}"), ""),
+    );
+    manifest.auth = AuthSpec::QueryParamEnv {
+        param_name: "custom_secret_param".to_owned(),
+        env_var: "EOSTAGE_TEST_P02_REDACT_KEY".to_owned(),
+    };
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(manifest, true)
+        .expect("register redact manifest");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    let aoi = AoiPolygon::from_exterior(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        .expect("aoi");
+    let err = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "redact-qp".to_owned(),
+            aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect_err("closed port must fail");
+    std::env::remove_var("EOSTAGE_TEST_P02_REDACT_KEY");
+
+    let err_text = err.to_string();
+    assert!(
+        !err_text.contains(&fixture_val),
+        "QueryParamEnv value leaked into error string: {err_text}"
+    );
+}
+
+#[test]
+fn p1_1_stac_6_element_3d_bbox_parsed_and_bad_lengths_rejected() {
+    let resp = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "id": "3dep-tile-3d-bbox",
+                "bbox": [-123.0, 37.0, -10.0, -122.0, 38.0, 800.0],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-123.0, 37.0], [-122.0, 37.0], [-122.0, 38.0], [-123.0, 38.0], [-123.0, 37.0]]]
+                }
+            },
+            {
+                "id": "bad-5-elem-bbox",
+                "bbox": [-123.0, 37.0, 0.0, -122.0, 38.0],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-123.0, 37.0], [-122.0, 37.0], [-122.0, 38.0], [-123.0, 38.0], [-123.0, 37.0]]]
+                }
+            }
+        ]
+    });
+    let (addr, server_handle) = spawn_tokio_loopback_server(vec![http_json_response(&resp.to_string())]);
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(
+            loopback_stac_manifest("stac-3d-bbox", mk_url("http", &addr.to_string(), "")),
+            true,
+        )
+        .expect("register 3d bbox plugin");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    let aoi = AoiPolygon::from_exterior(vec![
+        [-122.8, 37.2],
+        [-122.2, 37.2],
+        [-122.2, 37.8],
+        [-122.8, 37.8],
+    ])
+    .expect("valid Bay Area AOI");
+    let result = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "stac-3d-bbox".to_owned(),
+            aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(10),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("3d bbox search");
+    let _ = server_handle.join();
+    assert_eq!(result.items.len(), 2);
+    assert_eq!(result.items[0].id, "3dep-tile-3d-bbox");
+    assert_eq!(result.items[0].bbox, Some([-123.0, 37.0, -122.0, 38.0]));
+    assert!(result.items[0].intersects_aoi);
+    // 5-element bbox must be rejected (parsed as None) rather than misparsed
+    assert_eq!(result.items[1].id, "bad-5-elem-bbox");
+    assert_eq!(result.items[1].bbox, None);
+}
+
+#[test]
+fn p1_2_stac_api_v1_get_serializes_bbox_collections_datetime_limit_and_cursor() {
+    let resp = json!({"type": "FeatureCollection", "features": []});
+    let (addr, server_handle) = spawn_tokio_loopback_server(vec![http_json_response(&resp.to_string())]);
+
+    let mut manifest = loopback_stac_manifest("stac-get", mk_url("http", &addr.to_string(), ""));
+    manifest.endpoint.method = Some(HttpMethod::Get);
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(manifest, true)
+        .expect("register GET stac plugin");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    let aoi = AoiPolygon::from_exterior(vec![[10.0, 20.0], [11.0, 20.0], [11.0, 21.0], [10.0, 21.0]])
+        .expect("aoi");
+    engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "stac-get".to_owned(),
+            aoi,
+            start_datetime: Some("2025-01-01".to_owned()),
+            end_datetime: Some("2025-01-31".to_owned()),
+            collections: vec!["col-a".to_owned(), "col-b".to_owned()],
+            limit: Some(7),
+            cursor: Some("next_tok_42".to_owned()),
+            strict_local_intersection: true,
+        })
+        .expect("STAC GET search");
+
+    let captured = server_handle.join().expect("join");
+    assert_eq!(captured.len(), 1);
+    let line = &captured[0].request_line;
+    assert!(line.starts_with("GET /search?"), "got: {line}");
+    let req_target = line.split_whitespace().nth(1).unwrap_or("");
+    let parsed = Url::parse(&mk_url("http", "127.0.0.1", req_target)).expect("parse GET target");
+    let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(params.get("bbox").map(String::as_str), Some("10,20,11,21"));
+    assert_eq!(params.get("limit").map(String::as_str), Some("7"));
+    assert_eq!(params.get("collections").map(String::as_str), Some("col-a,col-b"));
+    assert_eq!(
+        params.get("datetime").map(String::as_str),
+        Some("2025-01-01T00:00:00Z/2025-01-31T23:59:59Z")
+    );
+    assert_eq!(params.get("token").map(String::as_str), Some("next_tok_42"));
+}
+
+#[test]
+fn p1_3_antimeridian_split_pagination_respects_limit_and_advances_halves_independently() {
+    let mk_feat = |id: &str, bbox: [f64; 4]| {
+        json!({
+            "id": id,
+            "bbox": bbox,
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[bbox[0], bbox[1]], [bbox[2], bbox[1]], [bbox[2], bbox[3]], [bbox[0], bbox[3]], [bbox[0], bbox[1]]]]
+            }
+        })
+    };
+
+    // Request 1 (Page 1, East): returns 2 items + east-p2 (fills limit=2, West not queried yet)
+    let r1_east_p1 = json!({
+        "features": [
+            mk_feat("e1", [178.1, -17.5, 178.5, -16.5]),
+            mk_feat("e2", [178.6, -17.5, 179.0, -16.5])
+        ],
+        "context": {"next": "east-p2"}
+    });
+    // Request 2 (Page 2, East with east-p2): returns 1 item + no next (East exhausted)
+    let r2_east_p2 = json!({
+        "features": [mk_feat("e3", [179.1, -17.5, 179.5, -16.5])]
+    });
+    // Request 3 (Page 2, West initial with limit=1): returns 1 item + west-p2
+    let r3_west_p1 = json!({
+        "features": [mk_feat("w1", [-179.5, -17.5, -179.1, -16.5])],
+        "context": {"next": "west-p2"}
+    });
+    // Request 4 (Page 3, West with west-p2; East skipped!): returns final item + no next
+    let r4_west_p2 = json!({
+        "features": [mk_feat("w2", [-179.0, -17.5, -178.5, -16.5])]
+    });
+
+    let (addr, server_handle) = spawn_tokio_loopback_server(vec![
+        http_json_response(&r1_east_p1.to_string()),
+        http_json_response(&r2_east_p2.to_string()),
+        http_json_response(&r3_west_p1.to_string()),
+        http_json_response(&r4_west_p2.to_string()),
+    ]);
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(
+            loopback_stac_manifest("split-pag", mk_url("http", &addr.to_string(), "")),
+            true,
+        )
+        .expect("register split pag plugin");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    let fiji_aoi = AoiPolygon::from_exterior(vec![
+        [178.0, -18.0],
+        [-178.0, -18.0],
+        [-178.0, -16.0],
+        [178.0, -16.0],
+    ])
+    .expect("valid Fiji AOI");
+
+    // Page 1
+    let p1 = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "split-pag".to_owned(),
+            aoi: fiji_aoi.clone(),
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(2),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("page 1");
+    assert_eq!(p1.items.len(), 2);
+    assert_eq!(p1.items[0].id, "e1");
+    assert_eq!(p1.items[1].id, "e2");
+    let c1 = p1.next_cursor.expect("page 1 composite cursor");
+    assert!(c1.starts_with("eostage-split-v1:"));
+
+    // Page 2
+    let p2 = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "split-pag".to_owned(),
+            aoi: fiji_aoi.clone(),
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(2),
+            cursor: Some(c1),
+            strict_local_intersection: true,
+        })
+        .expect("page 2");
+    assert_eq!(p2.items.len(), 2);
+    assert_eq!(p2.items[0].id, "e3");
+    assert_eq!(p2.items[1].id, "w1");
+    let c2 = p2.next_cursor.expect("page 2 composite cursor");
+
+    // Page 3
+    let p3 = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "split-pag".to_owned(),
+            aoi: fiji_aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(2),
+            cursor: Some(c2),
+            strict_local_intersection: true,
+        })
+        .expect("page 3");
+    assert_eq!(p3.items.len(), 1);
+    assert_eq!(p3.items[0].id, "w2");
+    assert!(p3.next_cursor.is_none(), "both halves exhausted");
+
+    let captured = server_handle.join().expect("join");
+    assert_eq!(captured.len(), 4);
+    let b2: Value = serde_json::from_str(&captured[1].body).expect("b2");
+    assert_eq!(b2.get("token").and_then(Value::as_str), Some("east-p2"));
+    let b3: Value = serde_json::from_str(&captured[2].body).expect("b3");
+    assert!(b3.get("token").is_none(), "west initial must not receive east cursor");
+    assert_eq!(b3.get("limit").and_then(Value::as_u64), Some(1));
+    let b4: Value = serde_json::from_str(&captured[3].body).expect("b4");
+    assert_eq!(b4.get("token").and_then(Value::as_str), Some("west-p2"));
+}
+
+#[test]
+fn p1_4_path_traversal_query_fragment_and_ipv6_hardening() {
+    let base = builtin_catalog_manifests().expect("builtins")[0].clone();
+
+    // base_url with query or fragment rejected
+    let mut bad_query_base = base.clone();
+    bad_query_base.endpoint.base_url = mk_url("https", "earth-search.aws.element84.com", "/v1?x=1");
+    assert!(bad_query_base.validate().is_err());
+
+    let mut bad_frag_base = base.clone();
+    bad_frag_base.endpoint.base_url = mk_url("https", "earth-search.aws.element84.com", "/v1#frag");
+    assert!(bad_frag_base.validate().is_err());
+
+    // search_path with .. traversal, percent-encoded .., backslash, or fragment rejected
+    for bad_path in [
+        "/../../../internal/admin",
+        "/%2e%2e/internal",
+        "/search\\internal",
+        "/search#frag",
+        "//evil.example/search",
+    ] {
+        let mut m = base.clone();
+        m.endpoint.search_path = Some(bad_path.to_owned());
+        assert!(
+            m.validate().is_err(),
+            "search_path '{bad_path}' must be rejected"
+        );
+    }
+
+    // IPv6 special-purpose non-global ranges must all be rejected
+    let blocked_v6 = [
+        "::",
+        "::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "fe80::1",
+        "fec0::1",
+        "ff02::1",
+        "100::1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::1",
+        "::ffff:127.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "2001:db8::1",
+        "2001:0000::1",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
+        "2002:7f00:0001::1",
+        "2002:c0a8:0101::1",
+        "3ffe::1",
+    ];
+    for addr_str in blocked_v6 {
+        let ip: Ipv6Addr = addr_str.parse().expect("parse ipv6");
+        assert!(
+            !security::is_public_ipv6(ip),
+            "non-global IPv6 '{addr_str}' must be rejected"
+        );
+    }
+
+    // Real global unicast IPv6 must be allowed
+    let public_v6: Ipv6Addr = "2606:4700:4700::1111".parse().expect("parse public ipv6");
+    assert!(security::is_public_ipv6(public_v6));
+}
+
+#[test]
+fn p1_5_stac_links_next_extracts_token_from_href_and_custom_body_param() {
+    let next_path = format!("/api/stac/v1/search?{}={}&limit=10", "token", "page2_href_99");
+    let next_href = mk_url("https", "planetarycomputer.microsoft.com", &next_path);
+    let body_href = mk_url(
+        "https",
+        "planetarycomputer.microsoft.com",
+        "/api/stac/v1/search",
+    );
+    let resp_href_token = json!({
+        "type": "FeatureCollection",
+        "features": [],
+        "links": [
+            {
+                "rel": "next",
+                "href": next_href
+            }
+        ]
+    });
+    let resp_custom_body = json!({
+        "type": "FeatureCollection",
+        "features": [],
+        "links": [
+            {
+                "rel": "next",
+                "href": body_href,
+                "body": {
+                    "cursor_key": "tok_from_body_77"
+                }
+            }
+        ]
+    });
+    let (addr, server_handle) = spawn_tokio_loopback_server(vec![
+        http_json_response(&resp_href_token.to_string()),
+        http_json_response(&resp_custom_body.to_string()),
+    ]);
+
+    let mut m1 = loopback_stac_manifest("links-href", mk_url("http", &addr.to_string(), ""));
+    m1.result_mapping.next_cursor_path = None;
+    m1.pagination = Some(PaginationSpec {
+        style: PaginationStyle::StacToken,
+        cursor_param: Some("token".to_owned()),
+    });
+
+    let mut m2 = loopback_stac_manifest("links-body", mk_url("http", &addr.to_string(), ""));
+    m2.result_mapping.next_cursor_path = None;
+    m2.pagination = Some(PaginationSpec {
+        style: PaginationStyle::StacToken,
+        cursor_param: Some("cursor_key".to_owned()),
+    });
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry.register_with_options(m1, true).expect("reg m1");
+    registry.register_with_options(m2, true).expect("reg m2");
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    let aoi = AoiPolygon::from_exterior(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        .expect("aoi");
+
+    let r1 = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "links-href".to_owned(),
+            aoi: aoi.clone(),
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("r1");
+    assert_eq!(r1.next_cursor.as_deref(), Some("page2_href_99"));
+
+    let r2 = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "links-body".to_owned(),
+            aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("r2");
+    assert_eq!(r2.next_cursor.as_deref(), Some("tok_from_body_77"));
+    let _ = server_handle.join();
+}
+
+#[test]
+fn p2_1_schema_alignment_pagination_omitted_and_bounds_enforced() {
+    let mut manifest = builtin_catalog_manifests().expect("builtins")[0].clone();
+    manifest.pagination = None;
+    let serialized = serde_json::to_value(&manifest).expect("serialize");
+    assert!(
+        serialized.get("pagination").is_none(),
+        "pagination: None must be omitted during serialization"
+    );
+
+    // Exceeding maxLength / maxItems bounds must be rejected by validate_with_options
+    let mut too_many_cols = manifest.clone();
+    too_many_cols.collections = (0..65).map(|i| format!("col-{i}")).collect();
+    assert!(too_many_cols.validate().is_err());
+
+    let mut too_many_hosts = manifest.clone();
+    too_many_hosts.endpoint.allowed_hosts = (0..33)
+        .map(|i| format!("host{i}.example.com"))
+        .collect();
+    assert!(too_many_hosts.validate().is_err());
+
+    let mut too_long_name = manifest.clone();
+    too_long_name.name = "A".repeat(121);
+    assert!(too_long_name.validate().is_err());
+
+    let mut too_many_keys = manifest;
+    too_many_keys.result_mapping.download_asset_keys =
+        (0..33).map(|i| format!("key_{i}")).collect();
+    assert!(too_many_keys.validate().is_err());
+}
+
+#[test]
+fn p2_2_parse_geojson_geometry_fails_closed_on_invalid_coords_and_holes() {
+    let aoi = AoiPolygon::from_exterior(vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
+        .expect("aoi");
+
+    // Polygon with out-of-bounds longitude vertex (999.0) must fail closed
+    let bad_vertex = json!({
+        "type": "Polygon",
+        "coordinates": [[[1.0, 1.0], [999.0, 1.0], [5.0, 5.0], [1.0, 5.0], [1.0, 1.0]]]
+    });
+    assert!(
+        !local_polygon_intersects_item(&aoi, Some([1.0, 1.0, 5.0, 5.0]), Some(&bad_vertex))
+            .intersects,
+        "geometry with out-of-bounds vertex must fail closed"
+    );
+
+    // Polygon with malformed hole ring (only 2 vertices) must fail closed instead of dropping hole
+    let bad_hole = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[1.0, 1.0], [5.0, 1.0], [5.0, 5.0], [1.0, 5.0], [1.0, 1.0]],
+            [[2.0, 2.0], [3.0, 3.0]]
+        ]
+    });
+    assert!(
+        !local_polygon_intersects_item(&aoi, Some([1.0, 1.0, 5.0, 5.0]), Some(&bad_hole))
+            .intersects,
+        "geometry with malformed hole ring must fail closed"
+    );
+}
+
+#[test]
+fn p2_3_manifest_loader_rejects_parent_dir_traversal_components() {
+    let err = security::check_no_symlink_ancestors(Path::new("../outside.json"))
+        .expect_err("relative path with '..' must be rejected");
+    assert!(matches!(err, DeclarativeCatalogError::SecurityViolation(_)));
+
+    let mut reg = CatalogPluginRegistry::new();
+    let err = reg
+        .load_dir(Path::new("sub/../dir"))
+        .expect_err("load_dir with '..' component must be rejected");
+    assert!(matches!(err, DeclarativeCatalogError::SecurityViolation(_)));
 }

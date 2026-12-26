@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -40,6 +40,14 @@ impl Default for SecurityConfig {
     }
 }
 
+/// A validated URL together with any DNS-resolved socket addresses that must be
+/// pinned into the HTTP client to eliminate DNS rebinding TOCTOU windows.
+#[derive(Debug, Clone)]
+pub struct ValidatedUrl {
+    pub url: Url,
+    pub resolved_addrs: Vec<SocketAddr>,
+}
+
 pub fn is_loopback_host(host: Option<Host<&str>>) -> bool {
     match host {
         Some(Host::Domain(domain)) => domain
@@ -73,38 +81,47 @@ pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 pub fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    // Handle IPv4-mapped IPv6 (::ffff:0:0/96) via IPv4 rules first.
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_public_ipv4(mapped);
     }
     let segments = ip.segments();
-    // Deprecated IPv4-compatible IPv6 (::/96)
-    if segments[0..6] == [0; 6] {
-        let embedded = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
-        return is_public_ipv4(embedded);
-    }
-    // Local-use NAT64 (64:ff9b:1::/48, RFC 8215)
-    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+    // Require IANA Global Unicast (2000::/3). This rejects unspecified (::),
+    // loopback (::1), deprecated IPv4-compatible (::/96), IPv4-translated
+    // (::ffff:0:0:0/96), NAT64 (64:ff9b::/96, 64:ff9b:1::/48), Discard-Only
+    // (100::/64), ULA (fc00::/7), link-local (fe80::/10), site-local
+    // (fec0::/10), and multicast (ff00::/8) by default.
+    if (segments[0] & 0xe000) != 0x2000 {
         return false;
     }
-    // Well-known NAT64 (64:ff9b::/96, RFC 6052)
-    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
-        let embedded = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
-        return is_public_ipv4(embedded);
+    // Teredo (2001:0000::/32, RFC 4380)
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return false;
     }
-    // 6to4 (2002::/16, RFC 3056)
+    // Benchmarking (2001:0002:0000::/48, RFC 5180)
+    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
+        return false;
+    }
+    // ORCHID (2001:0010::/28, RFC 4843) and ORCHIDv2 (2001:0020::/28, RFC 7343)
+    if segments[0] == 0x2001
+        && ((segments[1] & 0xfff0) == 0x0010 || (segments[1] & 0xfff0) == 0x0020)
+    {
+        return false;
+    }
+    // Documentation (2001:0db8::/32, RFC 3849)
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return false;
+    }
+    // 6to4 (2002::/16, RFC 3056): reject non-public embedded IPv4 addresses
     if segments[0] == 0x2002 {
         let embedded = Ipv4Addr::from(((segments[1] as u32) << 16) | (segments[2] as u32));
         return is_public_ipv4(embedded);
     }
-    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    let is_unicast_link_local = (segments[0] & 0xffc0) == 0xfe80;
-    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_unicast_link_local
-        || is_documentation)
+    // 6bone (3ffe::/16, RFC 3701)
+    if segments[0] == 0x3ffe {
+        return false;
+    }
+    true
 }
 
 pub fn is_public_ip(ip: IpAddr) -> bool {
@@ -112,6 +129,36 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_public_ipv4(v4),
         IpAddr::V6(v6) => is_public_ipv6(v6),
     }
+}
+
+/// Computes the effective host allowlist for a manifest endpoint.
+/// When `allowed_hosts` is empty, pins to the `base_url` host so redirects
+/// cannot escape to arbitrary third-party hosts.
+pub fn effective_allowed_hosts(
+    base_url: &str,
+    allowed_hosts: &[String],
+) -> Result<Vec<String>, DeclarativeCatalogError> {
+    if !allowed_hosts.is_empty() {
+        return Ok(allowed_hosts.to_vec());
+    }
+    let parsed = Url::parse(base_url.trim()).map_err(|err| {
+        DeclarativeCatalogError::SecurityViolation(format!(
+            "malformed base_url for host allowlist derivation: {err}"
+        ))
+    })?;
+    let host_str = parsed.host_str().ok_or_else(|| {
+        DeclarativeCatalogError::SecurityViolation("base_url is missing host".to_owned())
+    })?;
+    let normalized = host_str
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(DeclarativeCatalogError::SecurityViolation(
+            "base_url host is empty".to_owned(),
+        ));
+    }
+    Ok(vec![normalized])
 }
 
 fn check_host_allowlist(
@@ -149,9 +196,21 @@ pub fn validate_url(
     allowed_hosts: &[String],
     check_dns: bool,
 ) -> Result<Url, DeclarativeCatalogError> {
+    validate_url_with_addrs(raw, allow_loopback_http, allowed_hosts, check_dns)
+        .map(|validated| validated.url)
+}
+
+/// Validates a URL against scheme, SSRF, and host-allowlist policies, returning
+/// both the parsed `Url` and any DNS-resolved `SocketAddr`s for connection pinning.
+pub fn validate_url_with_addrs(
+    raw: &str,
+    allow_loopback_http: bool,
+    allowed_hosts: &[String],
+    check_dns: bool,
+) -> Result<ValidatedUrl, DeclarativeCatalogError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|err| {
-        DeclarativeCatalogError::SecurityViolation(format!("malformed URL '{trimmed}': {err}"))
+        DeclarativeCatalogError::SecurityViolation(format!("malformed URL: {err}"))
     })?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -174,7 +233,45 @@ pub fn validate_url(
             )));
         }
         check_host_allowlist(&parsed, allowed_hosts)?;
-        return Ok(parsed);
+        let mut resolved_addrs = Vec::new();
+        if check_dns {
+            if let Host::Domain(domain) = host {
+                let domain_lc = domain.trim_end_matches('.').to_ascii_lowercase();
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let addrs = (domain_lc.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|err| {
+                        DeclarativeCatalogError::SecurityViolation(format!(
+                            "DNS resolution failed for '{domain_lc}': {err}"
+                        ))
+                    })?;
+                for addr in addrs {
+                    let is_addr_loopback = match addr.ip() {
+                        IpAddr::V4(v4) => v4.is_loopback(),
+                        IpAddr::V6(v6) => {
+                            v6.is_loopback()
+                                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                        }
+                    };
+                    if !is_addr_loopback {
+                        return Err(DeclarativeCatalogError::SecurityViolation(format!(
+                            "loopback host '{domain_lc}' resolved to non-loopback IP '{}'",
+                            addr.ip()
+                        )));
+                    }
+                    resolved_addrs.push(addr);
+                }
+                if resolved_addrs.is_empty() {
+                    return Err(DeclarativeCatalogError::SecurityViolation(format!(
+                        "DNS resolution returned no addresses for '{domain_lc}'"
+                    )));
+                }
+            }
+        }
+        return Ok(ValidatedUrl {
+            url: parsed,
+            resolved_addrs,
+        });
     }
 
     if parsed.scheme() != "https" {
@@ -183,6 +280,8 @@ pub fn validate_url(
             parsed.scheme()
         )));
     }
+
+    let mut resolved_addrs = Vec::new();
 
     match host {
         Host::Domain(domain) => {
@@ -208,17 +307,16 @@ pub fn validate_url(
                             "DNS resolution failed for '{domain_lc}': {err}"
                         ))
                     })?;
-                let mut resolved_any = false;
                 for addr in addrs {
-                    resolved_any = true;
                     if !is_public_ip(addr.ip()) {
                         return Err(DeclarativeCatalogError::SecurityViolation(format!(
                             "host '{domain_lc}' resolved to non-public IP '{}'",
                             addr.ip()
                         )));
                     }
+                    resolved_addrs.push(addr);
                 }
-                if !resolved_any {
+                if resolved_addrs.is_empty() {
                     return Err(DeclarativeCatalogError::SecurityViolation(format!(
                         "DNS resolution returned no addresses for '{domain_lc}'"
                     )));
@@ -243,7 +341,10 @@ pub fn validate_url(
         }
     }
 
-    Ok(parsed)
+    Ok(ValidatedUrl {
+        url: parsed,
+        resolved_addrs,
+    })
 }
 
 pub fn redirect_target_allowed(
@@ -253,6 +354,23 @@ pub fn redirect_target_allowed(
     allowed_hosts: &[String],
     check_dns: bool,
 ) -> Result<(), DeclarativeCatalogError> {
+    redirect_target_allowed_with_addrs(
+        initial,
+        target,
+        allow_loopback_http,
+        allowed_hosts,
+        check_dns,
+    )
+    .map(|_| ())
+}
+
+pub fn redirect_target_allowed_with_addrs(
+    initial: Option<&Url>,
+    target: &Url,
+    allow_loopback_http: bool,
+    allowed_hosts: &[String],
+    check_dns: bool,
+) -> Result<ValidatedUrl, DeclarativeCatalogError> {
     if allow_loopback_http && is_loopback_host(target.host()) {
         let initial_is_loopback = initial.is_some_and(|u| is_loopback_host(u.host()));
         if !initial_is_loopback {
@@ -261,44 +379,44 @@ pub fn redirect_target_allowed(
             ));
         }
     }
-    validate_url(
+    let effective_hosts = if allowed_hosts.is_empty() {
+        if let Some(init) = initial {
+            effective_allowed_hosts(init.as_str(), allowed_hosts)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        allowed_hosts.to_vec()
+    };
+    validate_url_with_addrs(
         target.as_str(),
         allow_loopback_http,
-        allowed_hosts,
+        &effective_hosts,
         check_dns,
     )
-    .map(|_| ())
 }
 
-pub fn build_hardened_client(
+/// Builds a single-hop hardened `reqwest::blocking::Client` with automatic redirects
+/// disabled (`Policy::none()`) and DNS pinned via `resolve_to_addrs` when validated
+/// addresses were resolved.
+pub fn build_pinned_hop_client(
     config: &SecurityConfig,
-    allowed_hosts: Vec<String>,
+    validated: &ValidatedUrl,
 ) -> Result<reqwest::blocking::Client, DeclarativeCatalogError> {
-    let allow_loopback = config.allow_loopback_http;
-    let resolve_dns = config.resolve_dns;
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
-            return attempt.error("HTTP redirect limit exceeded");
-        }
-        match redirect_target_allowed(
-            attempt.previous().first(),
-            attempt.url(),
-            allow_loopback,
-            &allowed_hosts,
-            resolve_dns,
-        ) {
-            Ok(()) => attempt.follow(),
-            Err(err) => attempt.error(err),
-        }
-    });
-
     let connect_timeout = config.timeout.min(Duration::from_secs(10));
-    let builder = reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(config.timeout)
         .connect_timeout(connect_timeout)
         .referer(false)
-        .redirect(redirect_policy)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT);
+
+    if let Some(Host::Domain(domain)) = validated.url.host() {
+        if !validated.resolved_addrs.is_empty() {
+            let domain_lc = domain.trim_end_matches('.').to_ascii_lowercase();
+            builder = builder.resolve_to_addrs(&domain_lc, &validated.resolved_addrs);
+        }
+    }
 
     blocking_builder_with_proxy(builder, config.proxy_policy)
         .build()
@@ -351,10 +469,25 @@ fn is_macos_os_root_symlink(path: &Path) -> bool {
     }
 }
 
-/// Rejects any symlink at `path` or any of its ancestor directories.
+/// Rejects `..` parent-directory traversal and any symlink at `path` or any of its
+/// ancestor directories (anchoring relative paths against the current working directory).
 pub fn check_no_symlink_ancestors(path: &Path) -> Result<(), DeclarativeCatalogError> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(DeclarativeCatalogError::SecurityViolation(format!(
+            "manifest path '{}' must not contain '..' parent directory components",
+            path.display()
+        )));
+    }
+    let anchored: PathBuf = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     let mut prefix = PathBuf::new();
-    for component in path.components() {
+    for component in anchored.components() {
         prefix.push(component);
         if matches!(
             component,
@@ -376,7 +509,8 @@ pub fn check_no_symlink_ancestors(path: &Path) -> Result<(), DeclarativeCatalogE
     Ok(())
 }
 
-/// Reads a catalog plugin manifest file with strict symlink rejection and size cap.
+/// Reads a catalog plugin manifest file with strict symlink rejection, post-open
+/// file identity verification against symlink-swap TOCTOU, and size cap.
 pub fn read_bounded_manifest_file(path: &Path) -> Result<String, DeclarativeCatalogError> {
     check_no_symlink_ancestors(path)?;
     let meta = fs::symlink_metadata(path)?;
@@ -399,7 +533,9 @@ pub fn read_bounded_manifest_file(path: &Path) -> Result<String, DeclarativeCata
             MAX_MANIFEST_BYTES
         )));
     }
-    let file = fs::File::open(path)?;
+
+    let file = open_verified_manifest_file(path, &meta)?;
+
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_MANIFEST_BYTES as u64) as usize);
     file.take((MAX_MANIFEST_BYTES as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -416,4 +552,60 @@ pub fn read_bounded_manifest_file(path: &Path) -> Result<String, DeclarativeCata
             path.display()
         ))
     })
+}
+
+fn open_verified_manifest_file(
+    path: &Path,
+    lstat_meta: &fs::Metadata,
+) -> Result<fs::File, DeclarativeCatalogError> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): do not follow reparse points/symlinks.
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+
+    let open_meta = file.metadata()?;
+    if !open_meta.is_file() {
+        return Err(DeclarativeCatalogError::SymlinkRejected(format!(
+            "opened manifest '{}' is not a regular file",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (lstat_meta.dev(), lstat_meta.ino()) != (open_meta.dev(), open_meta.ino()) {
+            return Err(DeclarativeCatalogError::SymlinkRejected(format!(
+                "manifest '{}' changed identity between lstat and open (possible symlink swap)",
+                path.display()
+            )));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (open_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(DeclarativeCatalogError::SymlinkRejected(format!(
+                "manifest '{}' is a Windows reparse point / symbolic link",
+                path.display()
+            )));
+        }
+        let _ = lstat_meta;
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = lstat_meta;
+    }
+
+    Ok(file)
 }

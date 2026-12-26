@@ -28,6 +28,9 @@
       "type": "string",
       "description": "Unique lowercase plugin identifier. Must not contain '..' path traversal sequences.",
       "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+      "not": {
+        "pattern": "\\.\\."
+      },
       "minLength": 2,
       "maxLength": 64
     },
@@ -88,7 +91,14 @@
       "$ref": "#/$defs/result_mapping"
     },
     "pagination": {
-      "$ref": "#/$defs/pagination_spec"
+      "oneOf": [
+        {
+          "$ref": "#/$defs/pagination_spec"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "collections": {
       "type": "array",
@@ -113,7 +123,7 @@
         "base_url": {
           "type": "string",
           "format": "uri",
-          "pattern": "^https://[^\\s]+$",
+          "pattern": "^https://[^\\s?#]+$",
           "minLength": 10,
           "maxLength": 512
         },
@@ -156,6 +166,9 @@
         "headers": {
           "type": "object",
           "description": "Optional non-secret static HTTP request headers.",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
           "additionalProperties": {
             "type": "string",
             "maxLength": 256
@@ -208,6 +221,7 @@
             },
             "header_name": {
               "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
               "minLength": 1,
               "maxLength": 64
             },
@@ -238,6 +252,7 @@
             },
             "param_name": {
               "type": "string",
+              "pattern": "^[^\\s&=#?]{1,64}$",
               "minLength": 1,
               "maxLength": 64
             },
@@ -254,9 +269,7 @@
       "additionalProperties": false,
       "required": [
         "bbox_first",
-        "max_limit",
-        "supports_datetime",
-        "supports_collections"
+        "max_limit"
       ],
       "properties": {
         "bbox_first": {
@@ -270,10 +283,12 @@
           "maximum": 1000
         },
         "supports_datetime": {
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "supports_collections": {
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -376,6 +391,8 @@
             "string",
             "null"
           ],
+          "pattern": "^[^\\s]{1,64}$",
+          "minLength": 1,
           "maxLength": 64
         }
       }
