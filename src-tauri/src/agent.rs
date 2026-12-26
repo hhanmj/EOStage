@@ -15476,20 +15476,25 @@ data: [DONE]
                 SendContext::default(),
             )
             .unwrap();
-        let confirm = (0..3000)
-            .find_map(|_| {
-                let events = host.stream_poll(&session, 0).unwrap().events;
-                events
-                    .iter()
-                    .find(|event| event.kind == "confirm_card")
-                    .map(|event| event.payload.clone())
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "real desktop export must park on its confirm card: {:?}",
-                    host.stream_poll(&session, 0).unwrap().events
-                )
-            });
+        let mut confirm = None;
+        for _ in 0..1000 {
+            let events = host.stream_poll(&session, 0).unwrap().events;
+            if let Some(payload) = events
+                .iter()
+                .find(|event| event.kind == "confirm_card")
+                .map(|event| event.payload.clone())
+            {
+                confirm = Some(payload);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let confirm = confirm.unwrap_or_else(|| {
+            panic!(
+                "real desktop export must park on its confirm card: {:?}",
+                host.stream_poll(&session, 0).unwrap().events
+            )
+        });
         host.plan_approve(
             confirm["plan_id"].as_str().unwrap(),
             confirm["snapshot"].clone(),

@@ -281,6 +281,10 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
             let mut safe = serde_json::Map::new();
             for (key, entry) in map {
                 let lower = key.to_ascii_lowercase();
+                let allowed_usage_metric_key = matches!(
+                    lower.as_str(),
+                    "input_tokens" | "output_tokens" | "max_input_tokens"
+                ) && entry.is_u64();
                 if [
                     "token",
                     "password",
@@ -295,6 +299,7 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
                 .iter()
                 .any(|s| lower.contains(s))
                     && !insar_agent_model::privacy::is_allowed_token_budget_key(&lower)
+                    && !allowed_usage_metric_key
                 {
                     return Err(RunError::Unsafe);
                 }
@@ -359,9 +364,12 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
             }) {
                 return Err(RunError::Unsafe);
             }
-            let stripped = strip_canonical_artifact_handles(
-                &kept.replace("https://", "").replace("http://", ""),
+            let handles_stripped = strip_canonical_artifact_handles(
+                &crate::subagent_verify::strip_safe_artifact_handle_tokens(kept),
             );
+            let stripped = handles_stripped
+                .replace("https://", "")
+                .replace("http://", "");
             let text = stripped.as_str();
             // Paths may be embedded within prose: conservative refusal is safer
             // than an incomplete regex scrub. Allowed refs must be relative.
@@ -417,7 +425,7 @@ fn strip_canonical_artifact_handles(input: &str) -> String {
         let left_ok = input[..start]
             .chars()
             .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '/' | '\\' | ':'));
         let tail = &input[start..];
         let token_len = tail
             .find(|c: char| {
@@ -431,12 +439,16 @@ fn strip_canonical_artifact_handles(input: &str) -> String {
             .unwrap_or(tail.len());
         let raw_token = &tail[..token_len];
 
+        let is_valid_canonical = |candidate: &str| {
+            crate::artifact_spill::ParsedHandleUri::parse(candidate).is_ok()
+                && crate::subagent_verify::is_safe_artifact_handle_token(candidate)
+        };
         let valid_len = if !left_ok {
             None
-        } else if crate::artifact_spill::ParsedHandleUri::parse(raw_token).is_ok() {
+        } else if is_valid_canonical(raw_token) {
             Some(raw_token.len())
         } else if let Some(trimmed) = raw_token.strip_suffix('.') {
-            if crate::artifact_spill::ParsedHandleUri::parse(trimmed).is_ok() {
+            if is_valid_canonical(trimmed) {
                 Some(trimmed.len())
             } else {
                 None
