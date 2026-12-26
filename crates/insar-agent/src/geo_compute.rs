@@ -72,6 +72,10 @@ pub struct GeoComputeInput {
     pub auto_inspect: bool,
     #[serde(default)]
     pub allow_constant_mask: bool,
+    #[serde(default)]
+    pub readonly_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 fn default_timeout_sec() -> u64 {
@@ -272,6 +276,16 @@ pub fn geo_compute_tool_schema() -> Value {
                 "type": "boolean",
                 "default": false,
                 "description": "Set true when a uniform constant mask or single-class discrete raster output is scientifically expected (exempts CONSTANT_ARRAY from PHY-OPT-003 while still blocking ALL_NODATA and MISSING_CRS)."
+            },
+            "readonly_verify": {
+                "type": "boolean",
+                "default": false,
+                "description": "Execute inside an isolated ephemeral read-only verification sandbox without writing workspace scripts, outputs, run logs, or lineage."
+            },
+            "target": {
+                "type": "string",
+                "enum": ["local"],
+                "description": "Compute execution target (currently only 'local')."
             }
         }
     })
@@ -427,6 +441,16 @@ pub fn validate_geo_compute_input(input: &GeoComputeInput) -> Result<String, Geo
         ));
     }
     let normalized_script = validate_script_rel_path(&input.script_rel_path)?;
+    if !matches!(input.target.as_deref(), None | Some("local")) {
+        return Err(GeoComputeError::SecurityRejected(
+            "geo_compute allows only local execution target".into(),
+        ));
+    }
+    if input.readonly_verify && input.script_content.is_some() {
+        return Err(GeoComputeError::SecurityRejected(
+            "readonly_verify forbids inline script_content".into(),
+        ));
+    }
     if let Some(content) = input.script_content.as_deref() {
         if content.len() > MAX_GEO_COMPUTE_SCRIPT_BYTES {
             return Err(GeoComputeError::InvalidInput(
@@ -1022,8 +1046,58 @@ mod tests {
             timeout_sec: 60,
             auto_inspect: true,
             allow_constant_mask: false,
+            readonly_verify: false,
+            target: None,
         };
         assert!(validate_geo_compute_input(&bad_input).is_err());
+
+        let readonly_with_content = GeoComputeInput {
+            workspace_id: "ws-1".into(),
+            script_rel_path: "scripts/verify.py".into(),
+            script_content: Some("print(1)".into()),
+            env_name: None,
+            args: vec![],
+            input_mounts: vec![],
+            timeout_sec: 60,
+            auto_inspect: false,
+            allow_constant_mask: false,
+            readonly_verify: true,
+            target: Some("local".into()),
+        };
+        assert!(validate_geo_compute_input(&readonly_with_content).is_err());
+
+        let remote_target = GeoComputeInput {
+            workspace_id: "ws-1".into(),
+            script_rel_path: "scripts/verify.py".into(),
+            script_content: None,
+            env_name: None,
+            args: vec![],
+            input_mounts: vec![],
+            timeout_sec: 60,
+            auto_inspect: false,
+            allow_constant_mask: false,
+            readonly_verify: true,
+            target: Some("remote".into()),
+        };
+        assert!(validate_geo_compute_input(&remote_target).is_err());
+
+        let valid_readonly = GeoComputeInput {
+            workspace_id: "ws-1".into(),
+            script_rel_path: "scripts/verify.py".into(),
+            script_content: None,
+            env_name: None,
+            args: vec!["--check".into()],
+            input_mounts: vec!["raw".into()],
+            timeout_sec: 60,
+            auto_inspect: false,
+            allow_constant_mask: false,
+            readonly_verify: true,
+            target: Some("local".into()),
+        };
+        assert_eq!(
+            validate_geo_compute_input(&valid_readonly).unwrap(),
+            "scripts/verify.py"
+        );
     }
 
     #[test]
@@ -1231,6 +1305,8 @@ mod tests {
             timeout_sec: 60,
             auto_inspect: true,
             allow_constant_mask: false,
+            readonly_verify: false,
+            target: None,
         };
         let pre = preflight_geo_compute(&blocked_input, None);
         assert!(pre.has_blocking());
@@ -1246,6 +1322,8 @@ mod tests {
             timeout_sec: 60,
             auto_inspect: true,
             allow_constant_mask: false,
+            readonly_verify: false,
+            target: None,
         };
         let pre_ok = preflight_geo_compute(&clean_input, None);
         assert!(pre_ok.passed);

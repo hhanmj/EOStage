@@ -2721,7 +2721,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [manualFocusBoundsRequest, setManualFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const manualFocusNonceRef = useRef(0);
   const adminModalCallerRef = useRef<"workbench" | "agent">("workbench");
-  const pendingResearchAfterFilterRemoveRef = useRef(false);
   const silentFallbackAttemptsRef = useRef(new Map<string, number>());
   const triggerSearchRef = useRef<
     ((execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[] }) => Promise<boolean | void>) | null
@@ -7220,16 +7219,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       hint: authHint,
                     });
               if (isPostActivateCtx()) {
+                const showRightNotice =
+                  retireOutcome.ok &&
+                  !(effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) &&
+                  !isSourceSearchOnly(effectiveResourceId);
                 setInlineToolResult({ ok: true, message: summaryMsg });
-                if (retireOutcome.ok) {
-                  if (
-                    (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
-                    isSourceSearchOnly(effectiveResourceId)
-                  ) {
-                    setTaskOutcomeNotice(null);
-                  } else {
-                    setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
-                  }
+                if (showRightNotice) {
+                  setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
+                } else if (retireOutcome.ok) {
+                  setTaskOutcomeNotice(null);
                 }
               }
               finishSearchBusy();
@@ -12193,58 +12191,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     });
   }, [handleAgentRectDraw]);
 
-  const handleConditionRemoved = useCallback((removedId: string) => {
-    if (removedId === "aoi") {
-      const shownBatchId = displayedBatchRef.current;
-      const activeViewBatchId = batchFor(activeResourceIdRef.current)?.batch_id;
-      if (shownBatchId || activeViewBatchId) {
-        setBatchSearchRequests((prev) => {
-          const hasShown = shownBatchId ? prev.has(shownBatchId) : false;
-          const hasActive = activeViewBatchId ? prev.has(activeViewBatchId) : false;
-          if (!hasShown && !hasActive) return prev;
-          const next = new Map(prev);
-          if (shownBatchId) next.delete(shownBatchId);
-          if (activeViewBatchId) next.delete(activeViewBatchId);
-          return next;
-        });
-      }
-      setScenes([]);
-      setBatchTotalCount(null);
-      setBatchDelivery(null);
-      setRowStates(new Map());
-      setSelectedSceneId(null);
-      setCheckedSceneIds(new Set());
-      setAllMatchingSelected(false);
-      setExcludedSceneIds(new Set());
-      setSearchError(null);
-      return;
-    }
-    pendingResearchAfterFilterRemoveRef.current = true;
-  }, [batchFor]);
-
-  useEffect(() => {
-    if (!pendingResearchAfterFilterRemoveRef.current) return;
-    pendingResearchAfterFilterRemoveRef.current = false;
-    if (workingAoi && workingGeometry) {
-      void handleTriggerSearch().catch(() => {});
-    }
-  }, [
-    startDate,
-    endDate,
-    platforms,
-    productType,
-    polarizations,
-    beamModes,
-    lookDirection,
-    orbitDirection,
-    relativeOrbit,
-    path,
-    frame,
-    opticalDrafts,
-    workingAoi,
-    workingGeometry,
-    handleTriggerSearch,
-  ]);
 
   // 存储路径持久化 (严格只发 4 字段有效载荷，剥离 ok 包装字段)
   const handleSaveStoragePath = useCallback(async (newPath: string): Promise<boolean> => {
@@ -15108,7 +15054,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               isVisible={route === "workbench"}
               hideMultiProviderSelector
               forceExpandSearchSignal={tourExpandSearchSignal}
-              onConditionRemoved={handleConditionRemoved}
               scientificMode={scientificMode}
               onScientificModeChange={(nextMode) => {
                 if (nextMode !== scientificMode) {

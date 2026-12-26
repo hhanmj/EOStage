@@ -215,9 +215,13 @@ pub fn scrub(value: &Value) -> Value {
                 properties
                     .iter()
                     .map(|(key, value)| {
+                        let allowed_usage_metric_key = matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "input_tokens" | "output_tokens" | "max_input_tokens"
+                        ) && value.is_u64();
                         (
                             key.clone(),
-                            if sensitive_key(key) {
+                            if sensitive_key(key) && !allowed_usage_metric_key {
                                 Value::String("[redacted]".into())
                             } else {
                                 scrub(value)

@@ -32,7 +32,42 @@ fn safe_text(text: &str) -> bool {
 }
 /// A word as it may be sent: itself, the check's rewrite of it when that
 /// passes in turn, else [`TEXT_MARKER`].
+fn trim_handle_wrapper(word: &str) -> &str {
+    word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | '.'
+                | ';'
+                | '【'
+                | '】'
+                | '（'
+                | '）'
+                | '《'
+                | '》'
+                | '。'
+                | '，'
+                | '；'
+        )
+    })
+}
+
 fn sendable_word(word: &str) -> String {
+    if crate::subagent_verify::is_safe_artifact_handle_token(trim_handle_wrapper(word))
+        && safe_text(word)
+    {
+        return word.to_owned();
+    }
     if safe_text(word) {
         return word.to_owned();
     }
@@ -390,12 +425,15 @@ fn secret_span(run: &str) -> Option<(usize, usize)> {
 /// `word` with each secret-shaped run inside it replaced: the run may sit
 /// after Chinese text or an opening mark (`令牌【<jwt>】`, a backquote).
 /// Strictly validated canonical artifact handles (`blob:sha256:<64-lowercase-hex>`,
-/// `local://<run_id>/<seq>.log`, `stac://<item_id>`) are preserved verbatim
-/// rather than rewritten as bare secrets.
+/// `local://<run_id>/<seq>.log`, `local://scratch/...`, `local://scripts/...`,
+/// `stac://...`, `agent://<valid_subagent_id>.jsonl`, `s3://...`, `gee://...`)
+/// are preserved verbatim rather than rewritten as bare secrets.
 fn shape_word(word: &str) -> String {
+    if crate::subagent_verify::is_safe_artifact_handle_token(trim_handle_wrapper(word)) {
+        return word.to_owned();
+    }
     const BLOB_PREFIX: &str = "blob:sha256:";
-    const LOCAL_PREFIX: &str = "local:";
-    const STAC_PREFIX: &str = "stac:";
+    const SCHEME_PREFIXES: [&str; 5] = ["local:", "stac:", "agent:", "s3:", "gee:"];
     let mut output = String::with_capacity(word.len());
     let mut rest = word;
     while let Some(start) = rest.find(secret_char) {
@@ -410,23 +448,21 @@ fn shape_word(word: &str) -> String {
                 && output[..output.len() - prefix.len()]
                     .chars()
                     .next_back()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                    .is_none_or(|c| {
+                        !c.is_ascii_alphanumeric() && !matches!(c, '_' | '/' | '\\' | ':')
+                    })
         };
         let is_canonical_handle = (left_boundary_ok(BLOB_PREFIX)
-            && crate::artifact_spill::ParsedHandleUri::parse(&format!("{BLOB_PREFIX}{candidate}"))
-                .is_ok())
+            && crate::subagent_verify::is_safe_artifact_handle_token(&format!(
+                "{BLOB_PREFIX}{candidate}"
+            )))
             || (run.starts_with("//")
-                && left_boundary_ok(LOCAL_PREFIX)
-                && crate::artifact_spill::ParsedHandleUri::parse(&format!(
-                    "{LOCAL_PREFIX}{candidate}"
-                ))
-                .is_ok())
-            || (run.starts_with("//")
-                && left_boundary_ok(STAC_PREFIX)
-                && crate::artifact_spill::ParsedHandleUri::parse(&format!(
-                    "{STAC_PREFIX}{candidate}"
-                ))
-                .is_ok());
+                && SCHEME_PREFIXES.iter().any(|prefix| {
+                    left_boundary_ok(prefix)
+                        && crate::subagent_verify::is_safe_artifact_handle_token(&format!(
+                            "{prefix}{candidate}"
+                        ))
+                }));
         if is_canonical_handle {
             output.push_str(run);
         } else {
@@ -1210,6 +1246,9 @@ fn path_runs(text: &str) -> String {
 
 /// A string value as it may travel inside a JSON string.
 fn nested_string(text: &str) -> Value {
+    if crate::subagent_verify::is_safe_artifact_handle_token(text) && safe_text(text) {
+        return json!(text);
+    }
     // A credential header in a tool result (the loop's scrub may have left
     // `Bearer [redacted] <token>`) goes before the word checks.
     let redacted = redact_credentials(text);
@@ -1249,9 +1288,14 @@ pub fn nested_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(key, _)| {
+                .filter(|(key, entry)| {
                     let mut probe = serde_json::Map::new();
-                    probe.insert((*key).clone(), Value::Null);
+                    let probe_val = if entry.is_u64() {
+                        (*entry).clone()
+                    } else {
+                        Value::Null
+                    };
+                    probe.insert((*key).clone(), probe_val);
                     crate::run::safe_value(&Value::Object(probe)).is_ok()
                         && serde_json::to_string(key.as_str())
                             .map(|escaped| safe_text(&escaped))

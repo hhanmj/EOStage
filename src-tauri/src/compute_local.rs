@@ -1322,6 +1322,7 @@ impl LocalHostTarget {
         &self,
         req: &ComputeExecutionRequest,
         cancel_flag: &Arc<AtomicBool>,
+        readonly_verify: bool,
     ) -> Result<(ComputeExecutionResult, bool, &'static str), ComputeTargetError> {
         let extra_env = filter_extra_env(&req.extra_env)
             .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
@@ -1330,7 +1331,7 @@ impl LocalHostTarget {
         let working_dir = self.resolve_uri(&req.working_dir)?;
         let outputs_dir = self.resolve_uri(&req.scratch_outputs_dir)?;
 
-        // Enforce dual-zone policy: script and working_dir must live in Zone W.
+        // Enforce dual-zone policy: script must live in Zone W.
         let script_zone = classify_workspace_path(&script_path, &self.workspace_policy)
             .map_err(|e| ComputeTargetError::AccessDenied(e.to_string()))?;
         if !matches!(
@@ -1342,21 +1343,34 @@ impl LocalHostTarget {
                 script_path.display()
             )));
         }
-        let work_zone = classify_workspace_path(&working_dir, &self.workspace_policy)
-            .map_err(|e| ComputeTargetError::AccessDenied(e.to_string()))?;
-        if work_zone != WorkspaceZone::WritableScratch {
-            return Err(ComputeTargetError::AccessDenied(format!(
-                "working_dir must reside in writable scratch/: {}",
-                working_dir.display()
-            )));
-        }
-        let out_zone = classify_workspace_path(&outputs_dir, &self.workspace_policy)
-            .map_err(|e| ComputeTargetError::AccessDenied(e.to_string()))?;
-        if out_zone != WorkspaceZone::WritableScratch {
-            return Err(ComputeTargetError::AccessDenied(format!(
-                "outputs_dir must reside in writable scratch/: {}",
-                outputs_dir.display()
-            )));
+        if readonly_verify {
+            // Read-only verification must use an isolated ephemeral directory outside the workspace.
+            let canon_ws = canonicalize_path_lossy(&self.workspace_policy.workspace_root);
+            let canon_work = canonicalize_path_lossy(&working_dir);
+            let canon_out = canonicalize_path_lossy(&outputs_dir);
+            if canon_work.starts_with(&canon_ws) || canon_out.starts_with(&canon_ws) {
+                return Err(ComputeTargetError::AccessDenied(
+                    "readonly_verify working_dir and outputs_dir must reside outside the workspace"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            let work_zone = classify_workspace_path(&working_dir, &self.workspace_policy)
+                .map_err(|e| ComputeTargetError::AccessDenied(e.to_string()))?;
+            if work_zone != WorkspaceZone::WritableScratch {
+                return Err(ComputeTargetError::AccessDenied(format!(
+                    "working_dir must reside in writable scratch/: {}",
+                    working_dir.display()
+                )));
+            }
+            let out_zone = classify_workspace_path(&outputs_dir, &self.workspace_policy)
+                .map_err(|e| ComputeTargetError::AccessDenied(e.to_string()))?;
+            if out_zone != WorkspaceZone::WritableScratch {
+                return Err(ComputeTargetError::AccessDenied(format!(
+                    "outputs_dir must reside in writable scratch/: {}",
+                    outputs_dir.display()
+                )));
+            }
         }
 
         if !script_path.is_file() {
@@ -1390,6 +1404,14 @@ impl LocalHostTarget {
                 canon_mount.to_string_lossy().into_owned(),
             );
         }
+        if readonly_verify {
+            // Expose existing workspace scratch/outputs read-only so verification scripts
+            // can inspect produced artifacts without any write permission in Zone W.
+            let ws_outputs = self.workspace_policy.scratch_dir.join("outputs");
+            if ws_outputs.is_dir() {
+                authorized_mount_paths.push(canonicalize_path_lossy(&ws_outputs));
+            }
+        }
         let mut allowed_read_roots: Vec<String> = authorized_mount_paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1402,6 +1424,7 @@ impl LocalHostTarget {
         let forbidden_paths = vec![
             canonicalize_path_lossy(&self.workspace_policy.lineage_log),
             canonicalize_path_lossy(&self.workspace_policy.workspace_root.join(".eostage")),
+            canonicalize_path_lossy(&self.workspace_policy.scratch_dir.join(".runs")),
             canonicalize_path_lossy(&working_dir.join(".runs")),
         ];
         let forbidden_json = serde_json::to_string(
@@ -1616,8 +1639,16 @@ impl ComputeTarget for LocalHostTarget {
         req: &ComputeExecutionRequest,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ComputeExecutionResult, ComputeTargetError> {
-        self.execute_with_details(req, cancel_flag)
+        self.execute_with_details(req, cancel_flag, false)
             .map(|(r, _, _)| r)
+    }
+}
+
+struct EphemeralDirGuard(PathBuf);
+
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1646,6 +1677,12 @@ fn finalize_postflight_guard(
 /// running preflight physics guard BEFORE writing `script_content`, capturing
 /// output artifacts and health checks, enforcing truncation receipt parity, and
 /// appending one hash-chained record to `.eostage/lineage.jsonl` (host Rust only).
+///
+/// When `input.readonly_verify` is `true`, execution runs in an isolated
+/// ephemeral temporary directory outside the workspace with zero writes to
+/// workspace Zone W (`scripts/` / `scratch/`), zero run manifests/logs under
+/// `scratch/.runs/`, zero mutations to `.eostage/lineage.jsonl`, and zero
+/// mutations to the caller's physics repair circuit breaker.
 pub fn execute_geo_compute_request(
     app_data_dir: &Path,
     workspace_policy: &WorkspacePathPolicy,
@@ -1684,7 +1721,114 @@ pub fn execute_geo_compute_request_with_context(
     let normalized_script_rel =
         validate_geo_compute_input(input).map_err(|e| format!("GEO_COMPUTE_INVALID: {e}"))?;
 
+    if input.readonly_verify && input.script_content.is_some() {
+        return Err(
+            "GEO_COMPUTE_READONLY_VIOLATION: readonly_verify forbids inline script_content"
+                .to_owned(),
+        );
+    }
+
     let script_abs = workspace_policy.workspace_root.join(&normalized_script_rel);
+
+    if input.readonly_verify {
+        let script_sha256 = sha256_file_cancellable(&script_abs, Some(cancel_flag))
+            .map_err(|e| format!("GEO_COMPUTE_SCRIPT_MISSING: {e}"))?;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let run_id = format!("gc_{}_{}", std::process::id(), nonce);
+
+        let selected_mounts: Vec<_> = if input.input_mounts.is_empty() {
+            mount_bindings.to_vec()
+        } else {
+            mount_bindings
+                .iter()
+                .filter(|m| input.input_mounts.contains(&m.alias))
+                .cloned()
+                .collect()
+        };
+
+        let ephemeral_root = std::env::temp_dir().join(format!(
+            "eostage-ro-verify-{}-{}",
+            std::process::id(),
+            nonce
+        ));
+        let ephemeral_outputs = ephemeral_root.join("outputs");
+        fs::create_dir_all(&ephemeral_outputs)
+            .map_err(|e| format!("GEO_COMPUTE_RO_SCRATCH_FAILED: {e}"))?;
+        let _ephemeral_guard = EphemeralDirGuard(ephemeral_root.clone());
+
+        let req = ComputeExecutionRequest {
+            run_id: run_id.clone(),
+            workspace_id: input.workspace_id.clone(),
+            script_path: DataURI::File { path: script_abs },
+            working_dir: DataURI::File {
+                path: ephemeral_root,
+            },
+            read_only_mounts: selected_mounts,
+            scratch_outputs_dir: DataURI::File {
+                path: ephemeral_outputs,
+            },
+            env_profile: input.env_name.clone(),
+            extra_args: input.args.clone(),
+            extra_env: BTreeMap::new(),
+            network_policy: NetworkPolicy::Deny,
+            timeout_ms: input.timeout_sec.saturating_mul(1000),
+            max_scratch_bytes: DEFAULT_MAX_SCRATCH_BYTES,
+            max_scratch_files: DEFAULT_MAX_SCRATCH_FILES,
+        };
+
+        let target = LocalHostTarget::new(app_data_dir.to_path_buf(), workspace_policy.clone());
+        let (res, truncated, _sandbox_enforcement) = target
+            .execute_with_details(&req, cancel_flag, true)
+            .map_err(|e| format!("GEO_COMPUTE_EXEC_FAILED: {e}"))?;
+
+        let status = if res.cancelled {
+            GeoComputeStatus::Cancelled
+        } else if res.timed_out {
+            GeoComputeStatus::TimedOut
+        } else if res.exit_code == 0 {
+            GeoComputeStatus::Succeeded
+        } else {
+            GeoComputeStatus::Failed
+        };
+
+        let mut logs_json = json!({
+            "stdout": res.stdout_dehydrated,
+            "stderr": res.stderr_dehydrated,
+            "truncated": truncated,
+            "complete": !truncated,
+        });
+        enforce_truncation_receipt_parity(&mut logs_json, truncated);
+        let logs: GeoComputeLogs = serde_json::from_value(logs_json).unwrap_or(GeoComputeLogs {
+            stdout: res.stdout_dehydrated,
+            stderr: res.stderr_dehydrated,
+            truncated,
+            complete: !truncated,
+            full_log_rel_path: None,
+        });
+
+        return Ok(GeoComputeOutput {
+            run_id,
+            workspace_id: input.workspace_id.clone(),
+            target_id: res.target_id,
+            status,
+            exit_code: res.exit_code,
+            duration_ms: res.duration_ms,
+            script: GeoComputeScriptInfo {
+                rel_path: normalized_script_rel,
+                sha256: script_sha256,
+            },
+            env_fingerprint: res.env_fingerprint,
+            logs,
+            artifacts: Vec::new(),
+            lineage_entry_id: String::new(),
+            physics_guard: None,
+        });
+    }
+
     // Evaluate preflight physics guard BEFORE writing script_content to disk so
     // a blocked draft never overwrites an existing valid script on disk.
     let preflight_script = input
@@ -1753,10 +1897,6 @@ pub fn execute_geo_compute_request_with_context(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let run_id = format!("gc_{}_{}", std::process::id(), nonce);
-    let run_dir = workspace_policy.scratch_dir.join(".runs").join(&run_id);
-    fs::create_dir_all(&run_dir).map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
-    let outputs_dir = workspace_policy.scratch_dir.join("outputs");
-    fs::create_dir_all(&outputs_dir).map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
 
     // Filter mounts by requested aliases when input_mounts is non-empty.
     let selected_mounts: Vec<_> = if input.input_mounts.is_empty() {
@@ -1768,6 +1908,11 @@ pub fn execute_geo_compute_request_with_context(
             .cloned()
             .collect()
     };
+
+    let run_dir = workspace_policy.scratch_dir.join(".runs").join(&run_id);
+    fs::create_dir_all(&run_dir).map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
+    let outputs_dir = workspace_policy.scratch_dir.join("outputs");
+    fs::create_dir_all(&outputs_dir).map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
 
     let req = ComputeExecutionRequest {
         run_id: run_id.clone(),
@@ -1791,7 +1936,7 @@ pub fn execute_geo_compute_request_with_context(
 
     let target = LocalHostTarget::new(app_data_dir.to_path_buf(), workspace_policy.clone());
     let (res, truncated, sandbox_enforcement) = target
-        .execute_with_details(&req, cancel_flag)
+        .execute_with_details(&req, cancel_flag, false)
         .map_err(|e| format!("GEO_COMPUTE_EXEC_FAILED: {e}"))?;
 
     // Persist combined dehydrated log inside scratch/.runs/<run_id>/combined.log.
@@ -2082,6 +2227,8 @@ with open(out, "w", encoding="utf-8") as fh:
                 timeout_sec: 30,
                 auto_inspect: false,
                 allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
             },
             Some("sess-1"),
             &cancel,
@@ -2114,6 +2261,8 @@ with open(out, "w", encoding="utf-8") as fh:
                 timeout_sec: 30,
                 auto_inspect: false,
                 allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
             },
             Some("sess-1"),
             &cancel,
@@ -2243,6 +2392,8 @@ print(json.dumps({
                 timeout_sec: 30,
                 auto_inspect: false,
                 allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
             },
             Some("sess-audit"),
             &cancel,
@@ -2352,6 +2503,8 @@ print(json.dumps({
                 timeout_sec: 30,
                 auto_inspect: false,
                 allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
             },
             Some("sess-audit-r2"),
             &cancel,
@@ -2459,6 +2612,8 @@ print(json.dumps({{
                 timeout_sec: 30,
                 auto_inspect: false,
                 allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
             },
             Some("sess-read-ctypes"),
             &cancel,
@@ -2594,6 +2749,8 @@ print("wrote-20")
                 timeout_sec: 30,
                 auto_inspect: true,
                 allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
             },
             Some("sess-20"),
             &cancel,
@@ -2626,6 +2783,95 @@ print("wrote-20")
     }
 
     #[test]
+    fn readonly_verify_accepts_verifier_payload_blocks_zone_w_and_skips_lineage() {
+        let (root, app_data, policy) = temp_workspace("readonly-verify");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mount_path = policy.read_only_mounts[0].clone();
+        fs::write(mount_path.join("sample.txt"), b"VERIFIED_DATA").unwrap();
+        let mounts = vec![MountBinding {
+            alias: "raw".to_owned(),
+            uri: DataURI::File { path: mount_path },
+            read_only: true,
+        }];
+
+        let ws_scratch_probe = policy
+            .scratch_dir
+            .join("outputs")
+            .join("should_not_exist.txt");
+        let script_path = policy.scripts_dir.join("verify_readonly.py");
+        let script_src = format!(
+            r#"import json, os
+mounts = json.loads(os.environ["EOSTAGE_MOUNTS_JSON"])
+sample = open(os.path.join(mounts["raw"], "sample.txt"), "r", encoding="utf-8").read()
+ws_write_blocked = False
+try:
+    with open({ws_probe:?}, "w", encoding="utf-8") as fh:
+        fh.write("illegal")
+except PermissionError:
+    ws_write_blocked = True
+print(json.dumps({{"sample": sample, "ws_write_blocked": ws_write_blocked}}))
+"#,
+            ws_probe = ws_scratch_probe.to_string_lossy()
+        );
+        fs::write(&script_path, script_src).unwrap();
+
+        let verifier_args = json!({
+            "workspace_id": "ws-ro-verify",
+            "script_rel_path": "scripts/verify_readonly.py",
+            "input_mounts": ["raw"],
+            "timeout_sec": 30,
+            "readonly_verify": true,
+            "target": "local"
+        });
+        assert_eq!(
+            insar_agent::subagent_verify::SubagentToolPolicy::authorize_tool_call(
+                insar_agent::subagent_verify::SubagentRole::Verifier,
+                0,
+                6,
+                "geo_compute",
+                &verifier_args,
+                None,
+                false,
+            ),
+            insar_agent::subagent_verify::ToolAuthorizationDecision::Allow
+        );
+        let parsed: GeoComputeInput =
+            serde_json::from_value(verifier_args).expect("verifier payload must deserialize");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &mounts,
+            &parsed,
+            Some("sess-ro"),
+            &cancel,
+        )
+        .expect("readonly_verify run succeeds");
+
+        assert_eq!(
+            out.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out.logs.stderr
+        );
+        let parsed_stdout: Value = serde_json::from_str(out.logs.stdout.trim()).unwrap();
+        assert_eq!(parsed_stdout["sample"], json!("VERIFIED_DATA"));
+        assert_eq!(parsed_stdout["ws_write_blocked"], json!(true));
+        assert!(out.artifacts.is_empty());
+        assert!(out.lineage_entry_id.is_empty());
+        assert!(out.logs.full_log_rel_path.is_none());
+        assert!(!ws_scratch_probe.exists());
+        assert!(!policy.lineage_log.exists());
+        assert!(!policy.scratch_dir.join(".runs").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn preflight_block_preserves_existing_script_wires_aoi_and_circuit_breaker() {
         let (root, app_data, policy) = temp_workspace("preflight-block-preserve");
         let existing_script = policy.scripts_dir.join("analyze.py");
@@ -2645,6 +2891,8 @@ print("wrote-20")
             timeout_sec: 30,
             auto_inspect: false,
             allow_constant_mask: false,
+            readonly_verify: false,
+            target: None,
         };
         // Beijing AOI -> UTM Zone 50N (EPSG:32650).
         let beijing_bbox = Some([116.2, 39.8, 116.6, 40.1]);
