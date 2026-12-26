@@ -937,14 +937,13 @@ fn local_file_export<S: UnifiedApplication>(
         _ => {
             let request: crate::local_files::ExportVectorInput =
                 serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+            crate::local_files::validate_vector_export_source_exclusivity(&request)?;
             let (_path, exported) = if request.use_working_aoi == Some(true) {
                 let Some(aoi) = working_aoi else {
                     return Err(ErrorClass::InvalidParameters);
                 };
-                crate::local_files::export_spatial_vector_from_working_aoi(
-                    &request.filename,
-                    &request.format,
-                    request.output_dir.as_deref(),
+                crate::local_files::export_spatial_vector_with_working_aoi(
+                    &request,
                     aoi,
                     default_root.as_deref(),
                 )?

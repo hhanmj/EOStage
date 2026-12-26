@@ -99,7 +99,7 @@ fn sensitive_reason(path: &Path) -> bool {
     false
 }
 
-fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
+pub(crate) fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(root) = configured.map(str::trim).filter(|root| !root.is_empty()) {
         roots.push(PathBuf::from(root));
@@ -115,6 +115,93 @@ fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
         .into_iter()
         .filter_map(|root| canonical(&root))
         .collect()
+}
+
+/// Resolve the default export directory for workbench one-click vector exports:
+/// use the configured download/export root when present, otherwise fall back to
+/// the user's Downloads directory (falling back to Documents) so clean installs
+/// work out of the box and land inside `authorized_roots`.
+pub(crate) fn default_workbench_export_root(configured: Option<&str>) -> Option<PathBuf> {
+    if let Some(root) = configured.map(str::trim).filter(|root| !root.is_empty()) {
+        return Some(PathBuf::from(root));
+    }
+    let mut fallback_downloads: Option<PathBuf> = None;
+    for variable in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(variable) {
+            let home = PathBuf::from(home);
+            let downloads = home.join("Downloads");
+            if downloads.is_dir() {
+                return Some(downloads);
+            }
+            let documents = home.join("Documents");
+            if documents.is_dir() {
+                return Some(documents);
+            }
+            if fallback_downloads.is_none() {
+                fallback_downloads = Some(downloads);
+            }
+        }
+    }
+    fallback_downloads
+}
+
+/// Confine workbench vector exports strictly to `authorized_roots`.
+///
+/// When `requested_output_dir` is omitted or blank, falls back to
+/// [`default_workbench_export_root`]. When provided, verifies the target
+/// directory's nearest existing canonical ancestor resides within an authorized
+/// root so callers cannot write outside the allowed export directories.
+pub(crate) fn resolve_workbench_export_directory(
+    requested_output_dir: Option<&str>,
+    configured_root: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = requested_output_dir
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    else {
+        return default_workbench_export_root(configured_root)
+            .ok_or_else(|| "V3_EXPORT_ROOT_UNAVAILABLE".to_string());
+    };
+    if raw.len() > 1024 || raw.chars().any(char::is_control) || is_unc_or_device_path(raw) {
+        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+    }
+    let requested = PathBuf::from(raw);
+    if !requested.is_absolute()
+        || requested
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+    }
+    let roots = authorized_roots(configured_root);
+    if roots.is_empty() {
+        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+    }
+    let mut existing_ancestor: &Path = requested.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing_ancestor.exists() {
+        let Some(name) = existing_ancestor.file_name() else {
+            return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing_ancestor.parent() else {
+            return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+        };
+        existing_ancestor = parent;
+    }
+    let canonical_ancestor = canonical(existing_ancestor)
+        .ok_or_else(|| "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string())?;
+    if !roots
+        .iter()
+        .any(|root| canonical_ancestor.starts_with(root))
+    {
+        return Err("V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS".to_string());
+    }
+    let mut resolved = canonical_ancestor;
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(resolved)
 }
 
 /// Maximum number of local files accepted by a single atomic batch action
@@ -1325,5 +1412,75 @@ mod tests {
         }
         assert!(!plan.remove_keys.iter().any(|k| k == "LD_LIBRARY_PATH"));
         assert!(plan.set_vars.is_empty());
+    }
+
+    #[test]
+    fn workbench_export_directory_falls_back_to_authorized_root_and_rejects_escape() {
+        let configured = std::env::temp_dir().join(format!(
+            "eostage-wb-export-root-{}",
+            std::process::id()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "eostage-wb-export-outside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&configured);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&configured).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let configured_str = configured.to_string_lossy().to_string();
+
+        // 1. Clean install (configured_root = None) falls back to Downloads or Documents
+        if let Some(fallback) = default_workbench_export_root(None) {
+            let file_name = fallback.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            assert!(file_name == "Downloads" || file_name == "Documents");
+        }
+
+        // 2. Omitted output_dir uses configured_root when present
+        let default_dir =
+            resolve_workbench_export_directory(None, Some(&configured_str)).unwrap();
+        assert_eq!(default_dir, configured);
+
+        // 3. Subdirectory inside configured_root is allowed (even if not yet created)
+        let sub = configured.join("aoi_exports");
+        let sub_resolved = resolve_workbench_export_directory(
+            Some(&sub.to_string_lossy()),
+            Some(&configured_str),
+        )
+        .unwrap();
+        assert!(sub_resolved.ends_with("aoi_exports"));
+
+        // 4. Arbitrary directory outside authorized roots is rejected
+        let outside_err = resolve_workbench_export_directory(
+            Some(&outside.to_string_lossy()),
+            Some(&configured_str),
+        );
+        assert_eq!(
+            outside_err.unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+
+        // 5. Parent traversal is rejected
+        let traversal = format!("{}/../escape", configured_str);
+        let traversal_err =
+            resolve_workbench_export_directory(Some(&traversal), Some(&configured_str));
+        assert_eq!(
+            traversal_err.unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+
+        // 6. Exported file inside configured_root passes reveal validation
+        let sample_file = configured.join("honghe.geojson");
+        std::fs::write(&sample_file, b"{\"type\":\"FeatureCollection\",\"features\":[]}").unwrap();
+        let validated = validate_local_file_action_target(
+            &sample_file.to_string_lossy(),
+            false,
+            Some(&configured_str),
+            &[],
+        );
+        assert!(validated.is_ok());
+
+        let _ = std::fs::remove_dir_all(&configured);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

@@ -400,3 +400,248 @@ test("vector export helpers sanitize filenames and fall back to AOI bbox polygon
   assert.equal(geom.type, "Polygon");
   assert.equal(geom.coordinates[0].length, 5);
 });
+
+test("P1-2: export aria-label and error banner interpolate {title} and {error} with zero raw placeholders", async () => {
+  for (const locale of ["zh-CN", "en", "ja"] as const) {
+    cleanup();
+    setCurrentLocale(locale);
+    const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> => ({
+      ok: false,
+      error: "",
+      code: "V3_EXPORT_VECTOR_FAILED",
+    });
+    const view = render(
+      <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
+    );
+    expandLayerRow(view, "aoi:active");
+    const trigger = view.getByTestId("gis-layer-export-trigger-aoi:active");
+    const ariaLabel = trigger.getAttribute("aria-label") ?? "";
+    assert.ok(ariaLabel.includes("红河州边界"), `locale ${locale} aria-label must include layer title`);
+    assert.equal(ariaLabel.includes("{title}"), false, `locale ${locale} aria-label must not leak {title}`);
+
+    fireEvent.click(trigger);
+    fireEvent.click(view.getByTestId("gis-layer-export-format-aoi:active-geojson"));
+    await flushAsync();
+
+    const bannerText = view.getByTestId("gis-layer-export-feedback-aoi:active").textContent ?? "";
+    assert.equal(bannerText.includes("{error}"), false, `locale ${locale} error banner must not leak {error}`);
+    assert.ok(bannerText.length > 0);
+  }
+});
+
+test("P1-3: export menu renders in document.body portal with fixed positioning, flips upward near viewport bottom, and Escape stops panel dismissal", () => {
+  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> =>
+    makeExportOk("/tmp/out.geojson");
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
+  );
+  expandLayerRow(view, "aoi:active");
+
+  const trigger = view.getByTestId("gis-layer-export-trigger-aoi:active");
+  const origGetRect = trigger.getBoundingClientRect.bind(trigger);
+  trigger.getBoundingClientRect = () =>
+    ({
+      top: 760,
+      bottom: 784,
+      left: 40,
+      right: 120,
+      width: 80,
+      height: 24,
+      x: 40,
+      y: 760,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  const origInnerHeight = window.innerHeight;
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+
+  try {
+    fireEvent.click(trigger);
+    const menu = view.getByTestId("gis-layer-export-menu-aoi:active");
+    const panel = view.getByTestId("gis-layer-manager");
+    assert.equal(
+      panel.contains(menu),
+      false,
+      "export menu must be portaled outside overflow-hidden layer manager panel",
+    );
+    assert.equal(menu.parentElement, document.body);
+    assert.equal(menu.style.position, "fixed");
+    assert.equal(menu.getAttribute("data-placement"), "up");
+
+    // Simulate WorkbenchMap's bubble-phase Escape listener checking !e.defaultPrevented
+    let outerPanelClosed = false;
+    const outerEscapeListener = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        outerPanelClosed = true;
+      }
+    };
+    window.addEventListener("keydown", outerEscapeListener);
+    try {
+      const escEvent = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(escEvent);
+      assert.equal(escEvent.defaultPrevented, true, "Escape on open menu must call preventDefault()");
+      assert.equal(outerPanelClosed, false, "Escape on open menu must NOT close outer layer panel");
+      assert.equal(view.queryByTestId("gis-layer-export-menu-aoi:active"), null);
+    } finally {
+      window.removeEventListener("keydown", outerEscapeListener);
+    }
+  } finally {
+    trigger.getBoundingClientRect = origGetRect;
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});
+
+test("P1-4: deriveVectorExportFilenameStem preserves non-extension dots and enforces <= 96 UTF-8 bytes without splitting surrogate pairs", () => {
+  assert.equal(
+    deriveVectorExportFilenameStem("01.红河哈尼族彝族自治州"),
+    "01.红河哈尼族彝族自治州",
+  );
+  assert.equal(deriveVectorExportFilenameStem("Sentinel-1_v1.2"), "Sentinel-1_v1.2");
+
+  const longCjk = "红河哈尼族彝族自治州行政区划边界矢量导出测试".repeat(4);
+  const cjkStem = deriveVectorExportFilenameStem(longCjk);
+  assert.ok(new TextEncoder().encode(cjkStem).length <= 96);
+  assert.ok(cjkStem.length > 0);
+
+  const emojiTitle = "🛰️".repeat(30);
+  const emojiStem = deriveVectorExportFilenameStem(emojiTitle);
+  assert.ok(new TextEncoder().encode(emojiStem).length <= 96);
+  // Ensure no unpaired surrogate code units
+  assert.equal(/[\uD800-\uDFFF]/.test(emojiStem.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "")), false);
+});
+
+test("P2-1: GeometryCollection flattens to base features and unsupported/empty geometries are not exportable", () => {
+  const baseLayer = {
+    id: "gee:gc-test",
+    workspaceId: "manual",
+    kind: "gee_vector" as const,
+    group: "vector" as const,
+    origin: "local" as const,
+    title: "Mixed Collection",
+    persistence: "ephemeral" as const,
+    visible: true,
+    opacity: 1,
+    zIndex: 0,
+    pinned: false,
+    removable: true,
+    reorderable: true,
+    swipeEligible: false,
+    status: "ready" as const,
+    capabilities: { flat: true, globe: true },
+    legend: {},
+  };
+
+  const validGcLayer = {
+    ...baseLayer,
+    source: {
+      geojson: {
+        type: "GeometryCollection",
+        geometries: [
+          { type: "Point", coordinates: [102.5, 23.2] },
+          {
+            type: "LineString",
+            coordinates: [
+              [102.1, 23.1],
+              [102.6, 23.4],
+            ],
+          },
+        ],
+      },
+    },
+  };
+  assert.equal(isVectorLayerExportable(validGcLayer), true);
+  const flattened = buildExportableVectorFeatures(validGcLayer);
+  assert.equal(flattened.length, 2);
+  assert.equal((flattened[0].geometry as { type: string }).type, "Point");
+  assert.equal((flattened[1].geometry as { type: string }).type, "LineString");
+
+  const emptyGcLayer = {
+    ...baseLayer,
+    source: { geojson: { type: "GeometryCollection", geometries: [] } },
+  };
+  assert.equal(isVectorLayerExportable(emptyGcLayer), false);
+
+  const emptyCoordsLayer = {
+    ...baseLayer,
+    source: { geojson: { type: "Polygon", coordinates: [] } },
+  };
+  assert.equal(isVectorLayerExportable(emptyCoordsLayer), false);
+
+  const unsupportedTypeLayer = {
+    ...baseLayer,
+    source: { geojson: { type: "Circle", coordinates: [102.5, 23.2] } },
+  };
+  assert.equal(isVectorLayerExportable(unsupportedTypeLayer), false);
+});
+
+test("P2-2: per-layer busy state is independent, stale workspace completions are dropped, and AOI updates clear stale feedback", async () => {
+  const resolvers: Record<string, (res: ExportWorkbenchVectorResult) => void> = {};
+  const onExportVectorLayer = (
+    layer: { id: string },
+  ): Promise<ExportWorkbenchVectorResult> =>
+    new Promise((resolve) => {
+      resolvers[layer.id] = resolve;
+    });
+
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
+  );
+  expandLayerRow(view, "aoi:active");
+  expandLayerRow(view, "gee:local-vec-1");
+
+  // Start export on both layers concurrently
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-aoi:active"));
+  fireEvent.click(view.getByTestId("gis-layer-export-format-aoi:active-geojson"));
+
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-gee:local-vec-1"));
+  fireEvent.click(view.getByTestId("gis-layer-export-format-gee:local-vec-1-kml"));
+
+  // Both triggers must be independently disabled while in flight
+  assert.equal(
+    (view.getByTestId("gis-layer-export-trigger-aoi:active") as HTMLButtonElement).disabled,
+    true,
+  );
+  assert.equal(
+    (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
+    true,
+  );
+
+  // Finish only AOI export; local vector layer must remain busy
+  resolvers["aoi:active"](makeExportOk("/tmp/aoi.geojson", "geojson"));
+  await flushAsync();
+  assert.equal(
+    (view.getByTestId("gis-layer-export-trigger-aoi:active") as HTMLButtonElement).disabled,
+    false,
+  );
+  assert.equal(
+    (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
+    true,
+  );
+  assert.ok(view.getByTestId("gis-layer-export-feedback-aoi:active"));
+
+  // Updating AOI geometry/title clears stale AOI feedback
+  const updatedLayers = seedExportTestLayers();
+  updatedLayers[0] = {
+    ...updatedLayers[0],
+    title: "玉溪市边界",
+  };
+  act(() => {
+    syncDerivedMapLayers("manual", updatedLayers);
+  });
+  assert.equal(view.queryByTestId("gis-layer-export-feedback-aoi:active"), null);
+
+  // Switch workspace while local-vec-1 export is still in flight; resolving it must NOT leak feedback
+  act(() => {
+    syncDerivedMapLayers("session:ws-2", seedExportTestLayers());
+  });
+  view.rerender(
+    <GisLayerManagerPanel workspaceId="session:ws-2" onExportVectorLayer={onExportVectorLayer} />,
+  );
+  resolvers["gee:local-vec-1"](makeExportOk("/tmp/stale.kml", "kml"));
+  await flushAsync();
+  expandLayerRow(view, "gee:local-vec-1");
+  assert.equal(view.queryByTestId("gis-layer-export-feedback-gee:local-vec-1"), null);
+});

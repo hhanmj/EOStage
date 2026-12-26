@@ -777,13 +777,13 @@ impl UnifiedApplication for DesktopGeeAgentService {
     fn application_export_spatial_vector(&self, input: &Value) -> Result<Value, ErrorClass> {
         let request: insar_agent::local_files::ExportVectorInput =
             serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        insar_agent::local_files::validate_vector_export_source_exclusivity(&request)
+            .map_err(ErrorClass::from)?;
         let root = self.inner.application_default_output_root().ok().flatten();
         if request.use_working_aoi == Some(true) {
             let working_aoi = self.inner.application_working_aoi()?;
-            return insar_agent::local_files::export_spatial_vector_from_working_aoi(
-                &request.filename,
-                &request.format,
-                request.output_dir.as_deref(),
+            return insar_agent::local_files::export_spatial_vector_with_working_aoi(
+                &request,
                 &working_aoi,
                 root.as_deref(),
             )
@@ -5967,6 +5967,7 @@ pub struct AgentHostState {
     application: AgentApplication,
     root: Option<PathBuf>,
     host: Mutex<Option<Arc<DesktopAgentHost>>>,
+    workbench_exported_files: Mutex<Vec<PathBuf>>,
     notifier: Mutex<Option<AgentHostNotifier>>,
     /// Guest credentials and the latest server-authoritative allowlist are
     /// shared with model routing so logout/catalog refresh can invalidate both.
@@ -5983,6 +5984,7 @@ impl AgentHostState {
             application,
             root,
             host: Mutex::new(None),
+            workbench_exported_files: Mutex::new(Vec::new()),
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -6027,12 +6029,33 @@ impl AgentHostState {
         &self.application
     }
 
+    pub fn record_exported_file(&self, path: PathBuf) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Ok(mut recorded) = self.workbench_exported_files.lock() {
+            if !recorded.contains(&canonical) {
+                if recorded.len() >= 512 {
+                    recorded.remove(0);
+                }
+                recorded.push(canonical);
+            }
+        }
+    }
+
     pub fn exported_files(&self) -> Vec<PathBuf> {
-        self.host
+        let mut files = self
+            .host
             .lock()
             .ok()
             .and_then(|host| host.as_ref().map(|host| host.exported_files()))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Ok(recorded) = self.workbench_exported_files.lock() {
+            for path in recorded.iter() {
+                if !files.contains(path) {
+                    files.push(path.clone());
+                }
+            }
+        }
+        files
     }
 
     fn root(&self) -> Result<PathBuf, HostError> {

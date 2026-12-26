@@ -3860,7 +3860,7 @@ function WorkbenchMapComponent({
   useEffect(() => {
     if (!layersOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         setLayersOpen(false);
       }
     };
