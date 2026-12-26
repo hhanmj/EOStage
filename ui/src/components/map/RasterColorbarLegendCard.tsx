@@ -18,7 +18,7 @@ export interface RasterColorbarLegendCardProps {
   bottomOffsetPx?: number;
 }
 
-function formatTickValue(value: number): string {
+export function formatColorbarTickValue(value: number): string {
   if (!Number.isFinite(value)) return "—";
   const abs = Math.abs(value);
   if (abs >= 1000) return value.toFixed(0);
@@ -50,6 +50,7 @@ export function RasterColorbarLegendCard({
         (entry) =>
           Array.isArray(entry.palette) &&
           entry.palette.length >= 2 &&
+          entry.palette.every((color) => typeof color === "string" && color.trim().length > 0) &&
           Number.isFinite(entry.min) &&
           Number.isFinite(entry.max),
       ),
@@ -71,7 +72,7 @@ export function RasterColorbarLegendCard({
   const active =
     validEntries.find((entry) => entry.id === selectedId) ?? validEntries[0];
   const gradientCss = `linear-gradient(90deg, ${active.palette.map(normalizePaletteColor).join(", ")})`;
-  const midValue = (active.min + active.max) / 2;
+  const midValue = active.min / 2 + active.max / 2;
   const [head, tail] = splitFilenameMiddle(active.title);
 
   return (
@@ -86,7 +87,7 @@ export function RasterColorbarLegendCard({
         <div className="min-w-0 flex items-center gap-1.5">
           <Palette className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
           <span
-            className="min-w-0 flex items-baseline text-[11px] font-medium text-sp-text"
+            className="min-w-0 flex items-baseline text-xs font-medium text-sp-text"
             title={active.title}
             data-testid="raster-colorbar-legend-title"
           >
@@ -134,7 +135,7 @@ export function RasterColorbarLegendCard({
                     aria-pressed={isSelected}
                     title={entry.title}
                     onClick={() => setSelectedId(entry.id)}
-                    className={`max-w-[100px] inline-flex items-baseline rounded-sp-xs border px-1.5 py-0.5 text-[10px] outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer transition-colors ${
+                    className={`max-w-[100px] inline-flex items-baseline rounded-sp-xs border px-1.5 py-0.5 text-xs outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer transition-colors ${
                       isSelected
                         ? "border-sp-text/30 bg-sp-hover font-medium text-sp-text"
                         : "border-transparent text-sp-text-muted hover:border-sp-line hover:text-sp-text"
@@ -154,11 +155,11 @@ export function RasterColorbarLegendCard({
             style={{ background: gradientCss }}
           />
 
-          <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-sp-text-secondary">
-            <span data-testid="raster-colorbar-min">{formatTickValue(active.min)}</span>
-            <span className="text-sp-text-muted">{formatTickValue(midValue)}</span>
+          <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums text-sp-text-secondary">
+            <span data-testid="raster-colorbar-min">{formatColorbarTickValue(active.min)}</span>
+            <span className="text-sp-text-muted">{formatColorbarTickValue(midValue)}</span>
             <span data-testid="raster-colorbar-max">
-              {formatTickValue(active.max)}
+              {formatColorbarTickValue(active.max)}
               {active.unit ? ` ${active.unit}` : ""}
             </span>
           </div>

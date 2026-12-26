@@ -7398,6 +7398,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onRectDraw={onRectDraw || (() => {})}
                   onPolygonDraw={onPolygonDraw || (() => {})}
                   onPointDraw={onPointDraw || (() => {})}
+                  onVectorAoiImported={
+                    onUpdateWorkbenchAoi
+                      ? (geometry, bbox, label) => {
+                          onUpdateWorkbenchAoi(bbox, label, geometry, activeSessionIdRef.current || null);
+                        }
+                      : undefined
+                  }
                   layerKey={mapLayerKey}
                   onLayerChange={onMapLayerChange || (() => {})}
                   globeToggleEnabled

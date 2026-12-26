@@ -223,13 +223,20 @@ test("live opacity slider writes the unified store", () => {
   assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"]?.opacity, 0.45);
 });
 
-test("up/down reorder buttons change store z-order", () => {
+test("up/down reorder buttons change store z-order within the same sourceKind group", () => {
   const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  // gee:ndvi and gee:ndvi2 share the cloud_raster group; moving gee:ndvi2 up places it above gee:ndvi
+  const ndvi2Row = view.getByTestId("gis-layer-row-gee:ndvi2");
+  fireEvent.click(ndvi2Row.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(ndvi2Row, "上移"));
+  const order = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((layer) => layer.id);
+  assert.ok(order.indexOf("gee:ndvi2") < order.indexOf("gee:ndvi"));
+
+  // preview:s1 is the sole item in catalog_overlay, so its move-up button is disabled
   const previewRow = view.getByTestId("gis-layer-row-preview:s1");
   fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
-  fireEvent.click(rowButton(previewRow, "上移"));
-  const order = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((layer) => layer.id);
-  assert.ok(order.indexOf("preview:s1") < order.indexOf("gee:ndvi2"));
+  const previewUpBtn = view.getByTestId("gis-layer-up-preview:s1") as HTMLButtonElement;
+  assert.equal(previewUpBtn.disabled, true);
 });
 
 test("pin protects ephemeral layers from the clear sweep; remove fires the GEE callback", () => {
@@ -965,4 +972,174 @@ test("Slice 2: VectorFeatureInspectorPopover caps attribute rows, supports Escap
   // Escape key dismisses popover
   fireEvent.keyDown(window, { key: "Escape" });
   assert.equal(closed, 1);
+});
+
+test("R1 P1-1: GisLayerManagerPanel surfaces GEE dynamic restyle for eligible raster artifact layers", async () => {
+  const { pushWorkspaceCloudLayer } = await import("../../lib/mapLayerStore");
+  pushWorkspaceCloudLayer(
+    {
+      id: "ndvi-restyle",
+      title: "NDVI Restyleable",
+      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+      operation: "ndvi",
+      artifactId: "art-ndvi-1",
+      bbox: [110, 30, 111, 31],
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      tileUrlTemplate: "/tiles/ndvi-restyle/{z}/{x}/{y}.png",
+      visMin: -0.2,
+      visMax: 0.8,
+      palette: ["#d73027", "#fee08b", "#1a9850"],
+      unit: "NDVI",
+    },
+    false,
+    "manual",
+  );
+  syncDerivedMapLayers("manual", [
+    ...seedLayers(),
+    {
+      id: "gee:ndvi-restyle",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "NDVI Restyleable",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: -0.2, max: 0.8, palette: ["#d73027", "#fee08b", "#1a9850"], unit: "NDVI" } },
+      source: { geeLayerId: "ndvi-restyle", bbox: BBOX },
+    },
+  ]);
+
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const row = view.getByTestId("gis-layer-row-gee:ndvi-restyle");
+  fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+  const toggleBtn = view.getByTestId("gee-restyle-toggle-ndvi-restyle");
+  assert.ok(toggleBtn);
+  fireEvent.click(toggleBtn);
+  const panel = view.getByTestId("gee-restyle-panel-ndvi-restyle");
+  assert.ok(panel);
+  assert.ok(view.getByTestId("gee-restyle-min-ndvi-restyle"));
+  assert.ok(view.getByTestId("gee-restyle-max-ndvi-restyle"));
+  assert.ok(view.getByTestId("gee-restyle-apply-ndvi-restyle"));
+  // Invalid min >= max surfaces localized validation error
+  fireEvent.change(view.getByTestId("gee-restyle-min-ndvi-restyle"), { target: { value: "1.5" } });
+  fireEvent.change(view.getByTestId("gee-restyle-max-ndvi-restyle"), { target: { value: "0.5" } });
+  fireEvent.click(view.getByTestId("gee-restyle-apply-ndvi-restyle"));
+  assert.ok(panel.querySelector('[role="alert"]'));
+});
+
+test("R1 P1-3 & P2-2: cross-group drop is blocked, range slider prevents dragstart, and typography/radius tokens are compliant", () => {
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const beforeOrder = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+  const previewRow = view.getByTestId("gis-layer-row-preview:s1");
+  const geeRow = view.getByTestId("gis-layer-row-gee:ndvi");
+
+  // Cross-group drag-drop (catalog_overlay -> cloud_raster) must be ignored
+  const dt = {
+    effectAllowed: "",
+    dropEffect: "",
+    data: {} as Record<string, string>,
+    setData(k: string, v: string) {
+      this.data[k] = v;
+    },
+    getData(k: string) {
+      return this.data[k] ?? "";
+    },
+  };
+  fireEvent.dragStart(previewRow, { dataTransfer: dt });
+  fireEvent.dragOver(geeRow, { dataTransfer: dt });
+  fireEvent.drop(geeRow, { dataTransfer: dt });
+  const afterCrossDrop = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+  assert.deepEqual(afterCrossDrop, beforeOrder);
+
+  // Range slider dragstart inside expanded row must be prevented so scrubbing isn't hijacked
+  fireEvent.click(geeRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const slider = view.getByTestId("gis-layer-opacity-gee:ndvi");
+  const dragEvent = new window.Event("dragstart", { bubbles: true, cancelable: true });
+  slider.dispatchEvent(dragEvent);
+  assert.equal(dragEvent.defaultPrevented, true);
+
+  // P2-2: origin badge uses text-xs (>= 12px) and persistence badge uses rounded-sp-xs
+  const originBadge = view.getByTestId("gis-layer-origin-badge-gee:ndvi");
+  assert.ok(originBadge.className.includes("text-xs"));
+  assert.equal(originBadge.className.includes("text-[11px]"), false);
+});
+
+test("R1 P1-5: formatPropertyValue, VectorFeatureInspectorPopover, and RasterColorbarLegendCard harden edge cases and Escape guards", async () => {
+  const { formatPropertyValue, VectorFeatureInspectorPopover } = await import(
+    "./VectorFeatureInspectorPopover"
+  );
+  const { RasterColorbarLegendCard } = await import("./RasterColorbarLegendCard");
+
+  // Object.create(null), circular object, nested object/array never throw
+  const nullProto = Object.assign(Object.create(null), { k: 1 });
+  assert.equal(formatPropertyValue(nullProto), '{"k":1}');
+  const circular: Record<string, unknown> = { name: "loop" };
+  circular.self = circular;
+  assert.equal(formatPropertyValue(circular), "[object Object]");
+  assert.equal(formatPropertyValue([1, 2, 3]), "[1,2,3]");
+
+  // VectorFeatureInspectorPopover: raw reconciler ID title falls back to localized label, Escape respects escapeDisabled & aria-modal
+  let closed = 0;
+  const props = Object.assign(Object.create(null), { nested: circular, ok: "yes" });
+  const inspectorView = render(
+    <VectorFeatureInspectorPopover
+      feature={{
+        layerId: "eostage-reg-lyr-vec-1",
+        layerTitle: "eostage-reg-lyr-vec-1",
+        geometryType: "Point",
+        properties: props,
+        lon: Number.NaN,
+        lat: Number.NaN,
+      }}
+      escapeDisabled={true}
+      onClose={() => {
+        closed += 1;
+      }}
+    />,
+  );
+  assert.equal(
+    inspectorView.getByTestId("vector-feature-inspector-popover").textContent?.includes("eostage-reg-lyr-"),
+    false,
+  );
+  assert.equal(inspectorView.getByTestId("vector-feature-prop-nested").textContent?.includes("[object Object]"), true);
+  fireEvent.keyDown(window, { key: "Escape" });
+  assert.equal(closed, 0);
+  inspectorView.unmount();
+
+  // RasterColorbarLegendCard: overflow-safe midpoint and non-string palette validation
+  const huge = Number.MAX_VALUE / 1.5;
+  const cardView = render(
+    <RasterColorbarLegendCard
+      entries={[
+        {
+          id: "bad-palette",
+          title: "Bad",
+          palette: ["#000", null as unknown as string],
+          min: 0,
+          max: 1,
+        },
+        {
+          id: "huge-range",
+          title: "Huge Range",
+          palette: ["#000000", "#ffffff"],
+          min: huge,
+          max: huge,
+          unit: "m",
+        },
+      ]}
+    />,
+  );
+  const card = cardView.getByTestId("raster-colorbar-legend-card");
+  assert.equal(card.textContent?.includes("Infinity"), false);
+  assert.equal(card.textContent?.includes("Bad"), false);
+  assert.ok(card.textContent?.includes("Huge Range"));
 });

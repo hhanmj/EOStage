@@ -689,3 +689,75 @@ test("setWorkspaceCloudSwipePair honors autoZoom false by preserving the existin
   snapshot = getWorkspaceCloudSnapshot("manual");
   assert.equal(snapshot.zoomTarget?.bbox[0], 130);
 });
+
+test("R1 P1-3: moveLayerByDelta and reorderLayer keep cloud.layers synced with orderedLayerIds", () => {
+  const mkCloud = (id: string) => ({
+    id,
+    title: id,
+    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "ndvi",
+    bbox: [110, 30, 111, 31] as [number, number, number, number],
+    visible: true,
+    opacity: 0.9,
+    pinned: true,
+    tileUrlTemplate: `/tiles/${id}/{z}/{x}/{y}.png`,
+    visMin: -1,
+    visMax: 1,
+    palette: ["#d73027", "#1a9850"],
+    unit: "NDVI",
+  });
+  pushWorkspaceCloudLayer(mkCloud("cloud-a"), false, "manual");
+  pushWorkspaceCloudLayer(mkCloud("cloud-b"), false, "manual");
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:cloud-a",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "Cloud A",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDVI" } },
+      source: { geeLayerId: "cloud-a", bbox: BBOX },
+    },
+    {
+      id: "gee:cloud-b",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "Cloud B",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: true,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDVI" } },
+      source: { geeLayerId: "cloud-b", bbox: BBOX },
+    },
+  ]);
+
+  // Initial order in orderedLayerIds is ["gee:cloud-a", "gee:cloud-b"]
+  reorderLayer("manual", "gee:cloud-b", "gee:cloud-a");
+  assert.deepEqual(
+    getWorkspaceCloudSnapshot("manual").layers.map((l) => l.id),
+    ["cloud-b", "cloud-a"],
+  );
+
+  // Move cloud-b down back below cloud-a via moveLayerByDelta
+  moveLayerByDelta("manual", "gee:cloud-b", 1);
+  assert.deepEqual(
+    getWorkspaceCloudSnapshot("manual").layers.map((l) => l.id),
+    ["cloud-a", "cloud-b"],
+  );
+});

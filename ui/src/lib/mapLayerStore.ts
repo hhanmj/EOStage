@@ -878,6 +878,20 @@ export function setLayerPinned(
   });
 }
 
+function sortCloudLayersByOrder(
+  layers: readonly CloudMapLayerItem[],
+  orderedCloudIds: readonly string[],
+): CloudMapLayerItem[] {
+  if (layers.length < 2 || orderedCloudIds.length === 0) return [...layers];
+  const rank = new Map<string, number>();
+  orderedCloudIds.forEach((id, idx) => rank.set(id, idx));
+  return [...layers].sort((a, b) => {
+    const ra = rank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+    const rb = rank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+    return ra - rb;
+  });
+}
+
 export function moveLayerByDelta(
   workspaceId: MapWorkspaceId,
   layerId: string,
@@ -902,6 +916,13 @@ export function moveLayerByDelta(
     return {
       ...current,
       orderedLayerIds: nextOrder,
+      cloud:
+        nextCloudOrder.length >= 2
+          ? {
+              ...current.cloud,
+              layers: sortCloudLayersByOrder(current.cloud.layers, nextCloudOrder),
+            }
+          : current.cloud,
     };
   });
   if (moved && nextCloudOrder && (nextCloudOrder as string[]).length >= 2) {
@@ -935,6 +956,13 @@ export function reorderLayer(
     return {
       ...current,
       orderedLayerIds: nextOrder,
+      cloud:
+        nextCloudOrder.length >= 2
+          ? {
+              ...current.cloud,
+              layers: sortCloudLayersByOrder(current.cloud.layers, nextCloudOrder),
+            }
+          : current.cloud,
     };
   });
   if (moved && nextCloudOrder && (nextCloudOrder as string[]).length >= 2) {

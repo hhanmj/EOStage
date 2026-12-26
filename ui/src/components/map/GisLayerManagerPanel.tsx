@@ -1,4 +1,4 @@
-import { useId, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -11,9 +11,11 @@ import {
   Globe2,
   GripVertical,
   Layers3,
+  Loader2,
   LocateFixed,
   Map as MapIcon,
   MapPinned,
+  Palette,
   PencilRuler,
   Pin,
   PinOff,
@@ -22,6 +24,13 @@ import {
 import type { Bbox } from "@/lib/bridge";
 import { useI18n } from "@/i18n";
 import { splitFilenameMiddle } from "@/lib/filenameTruncate";
+import {
+  GEE_PALETTE_PRESETS,
+  geeRestyleLayer,
+  resolveSessionIdFromWorkspaceId,
+  updateGeeMapLayer,
+  type GeeMapLayerItem,
+} from "@/lib/geeCloudSuiteClient";
 import type { MapLayerSourceKind } from "@/lib/mapLayers/types";
 import { cn } from "@/lib/utils";
 import {
@@ -30,7 +39,6 @@ import {
   clearSwipe,
   getMapLayerStoreSnapshot,
   isLayerEffectivelyVisible,
-  moveLayerByDelta,
   removeLayer,
   reorderLayer,
   requestZoomToLayer,
@@ -46,6 +54,7 @@ import {
   type MapLayerRecord,
   type MapWorkspaceId,
 } from "@/lib/mapLayerStore";
+import { formatColorbarTickValue } from "./RasterColorbarLegendCard";
 
 export interface GisLayerManagerPanelProps {
   workspaceId: MapWorkspaceId;
@@ -270,7 +279,14 @@ function LayerLegendStrip({
   continuousLabel: string;
 }) {
   const { continuous, items } = layer.legend;
-  if (continuous && continuous.palette.length > 0) {
+  if (
+    continuous &&
+    Array.isArray(continuous.palette) &&
+    continuous.palette.length >= 2 &&
+    continuous.palette.every((c) => typeof c === "string" && c.trim().length > 0) &&
+    Number.isFinite(continuous.min) &&
+    Number.isFinite(continuous.max)
+  ) {
     const gradient = `linear-gradient(90deg, ${continuous.palette.join(", ")})`;
     return (
       <div
@@ -289,8 +305,8 @@ function LayerLegendStrip({
           style={{ background: gradient, opacity: Math.max(0.15, layer.opacity) }}
         />
         <div className="mt-1 flex items-center justify-between text-xs tabular-nums text-sp-text-muted">
-          <span>{continuous.min}</span>
-          <span>{continuous.max}</span>
+          <span>{formatColorbarTickValue(continuous.min)}</span>
+          <span>{formatColorbarTickValue(continuous.max)}</span>
         </div>
       </div>
     );
@@ -496,6 +512,90 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     });
   };
 
+  const [restyleOpenId, setRestyleOpenId] = useState<string | null>(null);
+  const [restyleMin, setRestyleMin] = useState<string>("");
+  const [restyleMax, setRestyleMax] = useState<string>("");
+  const [restylePalette, setRestylePalette] = useState<string[]>([]);
+  const [restyleBusyId, setRestyleBusyId] = useState<string | null>(null);
+  const [restyleError, setRestyleError] = useState<string | null>(null);
+  const restyleReqSeqRef = useRef(0);
+  const restyleOpenIdRef = useRef<string | null>(null);
+  restyleOpenIdRef.current = restyleOpenId;
+  const sessionId = resolveSessionIdFromWorkspaceId(props.workspaceId);
+
+  useEffect(() => {
+    restyleReqSeqRef.current += 1;
+    setRestyleOpenId(null);
+    setRestyleBusyId(null);
+    setRestyleError(null);
+  }, [props.workspaceId]);
+
+  const openRestyleFor = (geeLayer: GeeMapLayerItem) => {
+    if (geeLayer.operation === "before" || geeLayer.operation === "after") return;
+    if (restyleOpenId === geeLayer.id) {
+      setRestyleOpenId(null);
+      setRestyleError(null);
+      return;
+    }
+    setRestyleOpenId(geeLayer.id);
+    setRestyleMin(String(Number(geeLayer.visMin ?? 0).toFixed(2)));
+    setRestyleMax(String(Number(geeLayer.visMax ?? 1).toFixed(2)));
+    // Preserve empty palette on multi-band RGB composites so stretch-only restyle
+    // never injects single-band paletteColors.
+    setRestylePalette(
+      Array.isArray(geeLayer.palette) && geeLayer.palette.length >= 2 ? [...geeLayer.palette] : [],
+    );
+    setRestyleError(null);
+  };
+
+  const applyRestyle = async (geeLayer: GeeMapLayerItem, paletteOverride?: string[]) => {
+    if (!geeLayer.artifactId || geeLayer.operation === "before" || geeLayer.operation === "after") return;
+    const nextMin = Number.parseFloat(restyleMin.trim());
+    const nextMax = Number.parseFloat(restyleMax.trim());
+    if (!Number.isFinite(nextMin) || !Number.isFinite(nextMax) || nextMin >= nextMax) {
+      setRestyleError(t("mapWorkbench.gee.restyleInvalidRange"));
+      return;
+    }
+    const isRgbComposite = !Array.isArray(geeLayer.palette) || geeLayer.palette.length < 2;
+    const nextPalette = isRgbComposite ? [] : paletteOverride ?? restylePalette;
+    const reqSeq = ++restyleReqSeqRef.current;
+    setRestyleBusyId(geeLayer.id);
+    setRestyleError(null);
+    try {
+      const res = await geeRestyleLayer({
+        artifactId: geeLayer.artifactId,
+        sessionId,
+        visMin: nextMin,
+        visMax: nextMax,
+        palette: nextPalette.length >= 2 ? nextPalette : undefined,
+      });
+      updateGeeMapLayer(
+        geeLayer.id,
+        {
+          tileUrlTemplate: res.tile_url_template,
+          visMin: res.vis_min,
+          visMax: res.vis_max,
+          palette: res.palette,
+        },
+        props.workspaceId,
+      );
+      if (restyleReqSeqRef.current === reqSeq && restyleOpenIdRef.current === geeLayer.id) {
+        setRestylePalette(res.palette);
+        setRestyleMin(String(res.vis_min));
+        setRestyleMax(String(res.vis_max));
+      }
+    } catch (err: unknown) {
+      if (restyleReqSeqRef.current === reqSeq && restyleOpenIdRef.current === geeLayer.id) {
+        const msg = err instanceof Error ? err.message : "";
+        setRestyleError(msg || t("mapWorkbench.gee.errorCallFailed"));
+      }
+    } finally {
+      if (restyleReqSeqRef.current === reqSeq) {
+        setRestyleBusyId(null);
+      }
+    }
+  };
+
   const groupedEntries = SOURCE_KIND_GROUP_ORDER.map((sourceKind) => ({
     sourceKind,
     layers: orderedLayers.filter((layer) => resolveLayerSourceKindGroup(layer) === sourceKind),
@@ -512,13 +612,10 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       idxInGroup >= 0 ? groupLayers[idxInGroup + delta] : undefined;
     if (neighborInGroup?.reorderable) {
       reorderLayer(props.workspaceId, layer.id, neighborInGroup.id);
-      return;
     }
-    moveLayerByDelta(props.workspaceId, layer.id, delta);
   };
 
   const renderLayerRow = (layer: MapLayerRecord, groupLayers: MapLayerRecord[]) => {
-    const globalIndex = orderedLayers.findIndex((item) => item.id === layer.id);
     const idxInGroup = groupLayers.findIndex((item) => item.id === layer.id);
     const expanded = expandedId === layer.id;
     const effectivelyVisible = isLayerEffectivelyVisible(workspace, layer);
@@ -526,16 +623,23 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const isRight = workspace.swipe.rightLayerId === layer.id;
     const canMoveUp =
       layer.reorderable &&
-      ((idxInGroup > 0 && Boolean(groupLayers[idxInGroup - 1]?.reorderable)) ||
-        (globalIndex > 0 && Boolean(orderedLayers[globalIndex - 1]?.reorderable)));
+      idxInGroup > 0 &&
+      Boolean(groupLayers[idxInGroup - 1]?.reorderable);
     const canMoveDown =
       layer.reorderable &&
-      ((idxInGroup >= 0 &&
-        idxInGroup < groupLayers.length - 1 &&
-        Boolean(groupLayers[idxInGroup + 1]?.reorderable)) ||
-        (globalIndex >= 0 &&
-          globalIndex < orderedLayers.length - 1 &&
-          Boolean(orderedLayers[globalIndex + 1]?.reorderable)));
+      idxInGroup >= 0 &&
+      idxInGroup < groupLayers.length - 1 &&
+      Boolean(groupLayers[idxInGroup + 1]?.reorderable);
+    const rowSourceKind = resolveLayerSourceKindGroup(layer);
+    const geeLayer = layer.source.geeLayerId
+      ? workspace.cloud.layers.find((item) => item.id === layer.source.geeLayerId) ?? null
+      : null;
+    const canRestyleGeeLayer = Boolean(
+      geeLayer?.artifactId &&
+      geeLayer?.tileUrlTemplate &&
+      geeLayer.operation !== "before" &&
+      geeLayer.operation !== "after",
+    );
     const swatchColor =
       layer.legend.items?.[0]?.color ??
       layer.legend.continuous?.palette?.[layer.legend.continuous.palette.length - 1] ??
@@ -552,7 +656,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         key={layer.id}
         data-testid={`gis-layer-row-${layer.id}`}
         data-origin={layer.origin}
-        data-source-kind={resolveLayerSourceKindGroup(layer)}
+        data-source-kind={rowSourceKind}
         data-visible={effectivelyVisible}
         data-pinned={layer.pinned}
         data-status={layer.status}
@@ -570,12 +674,25 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         }}
         onDragStart={(event) => {
           if (!layer.reorderable) return;
+          const target = event.target instanceof Element ? event.target : null;
+          if (target?.closest("input, textarea, select, [data-no-drag='true']")) {
+            event.preventDefault();
+            return;
+          }
           setDragId(layer.id);
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("text/plain", layer.id);
         }}
         onDragOver={(event) => {
           if (!dragId || dragId === layer.id || !layer.reorderable) return;
+          const draggedLayer = workspace.layersById[dragId];
+          if (
+            !draggedLayer ||
+            !draggedLayer.reorderable ||
+            resolveLayerSourceKindGroup(draggedLayer) !== rowSourceKind
+          ) {
+            return;
+          }
           event.preventDefault();
           event.dataTransfer.dropEffect = "move";
           if (dragOverId !== layer.id) setDragOverId(layer.id);
@@ -588,8 +705,15 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           const sourceId = dragId || event.dataTransfer.getData("text/plain");
           setDragId(null);
           setDragOverId(null);
-          if (sourceId && sourceId !== layer.id) {
-            reorderLayer(props.workspaceId, sourceId, layer.id);
+          if (sourceId && sourceId !== layer.id && layer.reorderable) {
+            const sourceLayer = workspace.layersById[sourceId];
+            if (
+              sourceLayer &&
+              sourceLayer.reorderable &&
+              resolveLayerSourceKindGroup(sourceLayer) === rowSourceKind
+            ) {
+              reorderLayer(props.workspaceId, sourceId, layer.id);
+            }
           }
         }}
         onDragEnd={() => {
@@ -689,7 +813,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               <span
                 data-testid={`gis-layer-origin-badge-${layer.id}`}
                 className={cn(
-                  "shrink-0 rounded-full border px-1.5 py-0.5 text-[11px] font-medium leading-none",
+                  "shrink-0 rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
                   originBadgeToneClass(layer.origin),
                 )}
               >
@@ -770,7 +894,15 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         </div>
 
         {expanded && (
-          <div className="space-y-2 border-t border-sp-line/50 px-2.5 pb-2.5 pt-2">
+          <div
+            draggable={false}
+            data-no-drag="true"
+            onDragStart={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            className="space-y-2 border-t border-sp-line/50 px-2.5 pb-2.5 pt-2"
+          >
             <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted">
               <span
                 data-testid={`gis-layer-subtitle-${layer.id}`}
@@ -779,7 +911,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               >
                 {subtitleLabel}
               </span>
-              <span className="shrink-0 rounded border border-sp-line px-1.5 py-0.5 text-xs">
+              <span className="shrink-0 rounded-sp-xs border border-sp-line px-1.5 py-0.5 text-xs">
                 {t(persistenceLabelKey(layer.persistence))}
               </span>
             </div>
@@ -803,6 +935,12 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 type="range"
                 min="0"
                 max="100"
+                draggable={false}
+                onPointerDown={(event) => event.stopPropagation()}
+                onDragStart={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
                 value={Math.round(layer.opacity * 100)}
                 onChange={(event) => handleOpacityChange(layer, Number(event.target.value) / 100)}
                 className="sp-range-slider min-w-0 flex-1"
@@ -874,6 +1012,25 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </div>
               )}
 
+              {canRestyleGeeLayer && geeLayer && (
+                <button
+                  type="button"
+                  data-testid={`gee-restyle-toggle-${geeLayer.id}`}
+                  aria-pressed={restyleOpenId === geeLayer.id}
+                  aria-label={t("mapWorkbench.gee.restyleToggleAria", { title: layer.title })}
+                  title={t("mapWorkbench.gee.restyleToggleTitle")}
+                  onClick={() => openRestyleFor(geeLayer)}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    restyleOpenId === geeLayer.id
+                      ? "border-sp-accent bg-sp-accent/15 text-sp-accent font-medium"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  <Palette className="h-3 w-3" /> {t("mapWorkbench.gee.restyleToggleTitle")}
+                </button>
+              )}
+
               {layer.removable && (
                 <button
                   type="button"
@@ -885,6 +1042,83 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </button>
               )}
             </div>
+
+            {canRestyleGeeLayer && geeLayer && restyleOpenId === geeLayer.id && (
+              <div
+                data-testid={`gee-restyle-panel-${geeLayer.id}`}
+                className="space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-surface p-2 text-xs"
+              >
+                {Array.isArray(geeLayer.palette) && geeLayer.palette.length >= 2 && (
+                  <div className="space-y-1">
+                    <span className="block text-xs text-sp-text-muted">
+                      {t("mapWorkbench.gee.restylePaletteLabel")}
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {GEE_PALETTE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`gee-restyle-preset-${preset.id}`}
+                          disabled={restyleBusyId === geeLayer.id}
+                          onClick={() => {
+                            setRestylePalette([...preset.colors]);
+                            void applyRestyle(geeLayer, [...preset.colors]);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-sp-xs border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                        >
+                          <span
+                            className="inline-block h-2 w-5 rounded-full"
+                            style={{
+                              background: `linear-gradient(90deg, ${preset.colors.join(", ")})`,
+                            }}
+                          />
+                          <span>{preset.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="flex items-end gap-1.5">
+                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-xs text-sp-text-muted">
+                    <span>{t("mapWorkbench.gee.restyleMinLabel")}</span>
+                    <input
+                      type="number"
+                      step="any"
+                      data-testid={`gee-restyle-min-${geeLayer.id}`}
+                      value={restyleMin}
+                      onChange={(event) => setRestyleMin(event.target.value)}
+                      className="h-6 w-full rounded-sp-xs border border-sp-line bg-sp-card px-1.5 font-mono text-xs tabular-nums text-sp-text outline-none focus:border-sp-accent"
+                    />
+                  </label>
+                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-xs text-sp-text-muted">
+                    <span>{t("mapWorkbench.gee.restyleMaxLabel")}</span>
+                    <input
+                      type="number"
+                      step="any"
+                      data-testid={`gee-restyle-max-${geeLayer.id}`}
+                      value={restyleMax}
+                      onChange={(event) => setRestyleMax(event.target.value)}
+                      className="h-6 w-full rounded-sp-xs border border-sp-line bg-sp-card px-1.5 font-mono text-xs tabular-nums text-sp-text outline-none focus:border-sp-accent"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    data-testid={`gee-restyle-apply-${geeLayer.id}`}
+                    disabled={restyleBusyId === geeLayer.id}
+                    onClick={() => void applyRestyle(geeLayer)}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-xs bg-sp-accent-fill px-2 text-xs font-medium text-sp-accent-ink hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    {restyleBusyId === geeLayer.id && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>{t("mapWorkbench.gee.restyleApplyBtn")}</span>
+                  </button>
+                </div>
+                {restyleError && (
+                  <div role="alert" className="text-xs text-sp-danger-text">
+                    {restyleError}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center gap-2 text-xs text-sp-text-muted">
               <span className="inline-flex items-center gap-1">
@@ -1097,7 +1331,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               {props.footerSummary && (
                 <span
                   data-testid="gis-basemap-tiles-summary"
-                  className="min-w-0 truncate rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-[11px] leading-none text-sp-text-muted"
+                  className="min-w-0 truncate rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs leading-none text-sp-text-muted"
                   title={`${props.footerSummary.basemapLabel} · ${props.footerSummary.labelsLabel}`}
                 >
                   {props.footerSummary.basemapLabel} · {props.footerSummary.labelsLabel}
