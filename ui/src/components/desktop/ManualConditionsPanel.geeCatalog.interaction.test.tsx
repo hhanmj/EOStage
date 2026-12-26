@@ -738,15 +738,15 @@ test("8. Item 1 & Item 8: NISAR Release Tier uses official Validated/Provisional
   });
   assert.deepStrictEqual(getWorkbenchToolOptions().nisarReleaseTiers, ["validated"]);
 
-  // Item 8: 5 date presets in flex-wrap row (近3月, 近半年, 近1年, 近3年, 近5年) so localized labels never clip
+  // Item 8: 5 date presets in flex-wrap row (近 3 月, 近半年, 近 1 年, 近 3 年, 近 5 年) so localized labels never clip
   const presetsBar = view.getByTestId("time-quick-presets");
   assert.ok(presetsBar.className.includes("flex-wrap"));
   const expectedPresets = [
-    ["3m", "近3月"],
+    ["3m", "近 3 月"],
     ["6m", "近半年"],
-    ["1y", "近1年"],
-    ["3y", "近3年"],
-    ["5y", "近5年"],
+    ["1y", "近 1 年"],
+    ["3y", "近 3 年"],
+    ["5y", "近 5 年"],
   ] as const;
   for (const [kind, label] of expectedPresets) {
     const btn = view.getByTestId(`time-quick-${kind}`);
@@ -977,8 +977,8 @@ test("12. NASA OPERA RTC-S1 renders COG layer select, inline Orbit buttons (even
     assert.ok(dynView.queryByTestId("opera-rtc-s1-panel") !== null);
     const orbitGroup = dynView.getByTestId("opera-rtc-orbit-group");
     assert.ok(orbitGroup !== null);
-    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Ascending" }));
-    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Descending" }));
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "升轨" }));
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "降轨" }));
     assert.deepStrictEqual(orbitClicks, ["ascending", "descending"]);
     assert.ok(dynView.queryByTestId("derived-sar-track-input") !== null);
     assert.ok(dynView.queryByTestId("derived-sar-frame-input") !== null);
@@ -1018,8 +1018,8 @@ test("ManualConditionsPanel renders MPC Sentinel-1 RTC polarization, orbit, trac
     assert.ok(view.queryByLabelText("MPC Sentinel-1 RTC 极化图层") !== null);
     assert.ok(view.queryByLabelText("Sentinel-1 卫星平台") !== null);
     const orbitGroup = view.getByTestId("mpc-s1-rtc-orbit-group");
-    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Ascending" }));
-    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Descending" }));
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "升轨" }));
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "降轨" }));
     assert.deepStrictEqual(orbitClicks, ["ascending", "descending"]);
     assert.ok(view.queryByTestId("derived-sar-track-input") !== null);
     assert.ok(view.queryByTestId("derived-sar-frame-input") === null);

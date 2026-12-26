@@ -6,9 +6,27 @@
 const WIDE_CODEPOINT_RE =
   /[\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3040-\u3247\u3250-\u4dbf\u4e00-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/;
 
+const graphemeSegmenter: Intl.Segmenter | null =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+/**
+ * Splits a string into Unicode grapheme clusters using `Intl.Segmenter` when
+ * available (falling back to `Array.from`), so combining marks (e.g. macOS NFD
+ * kana dakuten `\u3099`/`\u309A`) and emoji ZWJ sequences are never split mid-cluster.
+ */
+export function segmentGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (graphemeSegmenter) {
+    return Array.from(graphemeSegmenter.segment(text), (seg) => seg.segment);
+  }
+  return Array.from(text);
+}
+
 export function estimateDisplayWidth(text: string): number {
   let width = 0;
-  for (const ch of Array.from(text)) {
+  for (const ch of segmentGraphemes(text)) {
     const code = ch.codePointAt(0) ?? 0;
     if (code > 0xffff || WIDE_CODEPOINT_RE.test(ch)) {
       width += 2;
@@ -19,12 +37,15 @@ export function estimateDisplayWidth(text: string): number {
   return width;
 }
 
+const STRICT_EXT_RE = /^\.[A-Za-z0-9]{1,10}$/;
+
 function findExtensionIndex(chars: string[], maxExtLength = 12): number {
   const dotIdx = chars.lastIndexOf(".");
   // Leading dotfiles (e.g. `.gitignore`) are not treated as extensions.
   if (dotIdx <= 0) return -1;
   const extLen = chars.length - dotIdx;
   if (extLen < 2 || extLen > maxExtLength) return -1;
+  if (!STRICT_EXT_RE.test(chars.slice(dotIdx).join(""))) return -1;
   return dotIdx;
 }
 
@@ -41,7 +62,7 @@ export function splitFilenameMiddle(
   extraStemChars = 4,
 ): [head: string, tail: string] {
   if (!filename) return ["", ""];
-  const chars = Array.from(filename);
+  const chars = segmentGraphemes(filename);
   const totalWidth = estimateDisplayWidth(filename);
   const dotIdx = findExtensionIndex(chars);
 
@@ -52,7 +73,7 @@ export function splitFilenameMiddle(
     }
     const extChars = chars.slice(dotIdx);
     const stemLen = dotIdx;
-    // Always leave at least 2 codepoints in `head` and preserve at most ~60% of the stem in `tail`.
+    // Always leave at least 2 graphemes in `head` and preserve at most ~60% of the stem in `tail`.
     const maxStemInTail = Math.max(0, Math.min(extraStemChars, stemLen - 2, Math.floor(stemLen * 0.6)));
     const splitAt = dotIdx - maxStemInTail;
     const head = chars.slice(0, splitAt).join("");
@@ -81,7 +102,7 @@ export function formatFilenameMiddleEllipsis(
   maxDisplayWidth = 24,
 ): string {
   if (!filename) return "";
-  const chars = Array.from(filename);
+  const chars = segmentGraphemes(filename);
   if (estimateDisplayWidth(filename) <= maxDisplayWidth) {
     return filename;
   }

@@ -19,6 +19,21 @@ const geometry = {
   coordinates: [[[110, 30], [111, 30], [111, 31], [110, 31], [110, 30]]],
 };
 const bbox: Bbox = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" };
+const sampleScene: ManualWorkbenchProps["scenes"][number] = {
+  scene_id: "scene-current",
+  file_name: "S1A_IW_SLC__1SDV_TEST_PRODUCT.SAFE",
+  platform: "Sentinel-1A",
+  product_type: "SLC",
+  beam_mode: "IW",
+  polarization: "VV+VH",
+  acquisition_datetime: "2024-04-08T10:01:32Z",
+  absolute_orbit: null,
+  relative_orbit: 69,
+  path: 69,
+  frame: 450,
+  orbit_direction: "ascending",
+  has_url: true,
+};
 
 function Harness({ width = 1440, ...overrides }: Partial<ManualWorkbenchProps> & { width?: number }) {
   const widthRef = React.useRef(width);
@@ -199,17 +214,32 @@ test("same-frame header stays compact at the default results width and row sizes
   assert.ok(view.getByText("已勾选 2（3.0 GB）"));
 });
 
-test("condition tags focus their group, remove only the draft filter, and mark changed conditions", async () => {
-  const view = render(<Harness />);
-  const tag = view.getByRole("button", { name: "ASCENDING", exact: true });
-  fireEvent.click(tag);
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-  await waitFor(() => {
-    assert.equal(view.container.querySelector('[data-condition-group="orbit"]')?.getAttribute("data-condition-focused"), "true");
-  });
-  fireEvent.click(view.getByRole("button", { name: "移除轨道方向" }));
-  assert.ok(view.getByText("条件已更改"));
-  assert.ok(view.getByRole("button", { name: "ASCENDING", exact: true }));
+test("changing draft filters marks conditionsChanged in both SAR and non-SAR modes without redundant currentConditions bar", () => {
+  const sarView = render(<Harness />);
+  assert.equal(sarView.queryByLabelText("本次条件"), null);
+  assert.equal(sarView.queryByText("条件已更改"), null);
+  const orbitGroup = sarView.container.querySelector('[data-condition-group="orbit"]') as HTMLElement;
+  assert.ok(orbitGroup);
+  fireEvent.click(within(orbitGroup).getByRole("button", { name: "降轨" }));
+  assert.ok(sarView.getByText("条件已更改"));
+  sarView.unmount();
+
+  const opticalView = render(
+    <Harness
+      scientificMode="optical"
+      activeResourceId="science.sentinel-2.l2a.v1"
+      frozenSearchRequest={{
+        resource_id: "science.sentinel-2.l2a.v1",
+        aoi: geometry,
+        aoi_name: "武汉市 · 湖北省",
+        time_range: { start: "2025-01-01", end: "2025-02-01" },
+        filters: {},
+        request_id: "req-optical-1",
+      }}
+    />,
+  );
+  assert.ok(opticalView.getByText("条件已更改"));
+  opticalView.unmount();
 });
 
 test("narrow windows retain the map dialog and Escape dismissal", () => {
@@ -324,8 +354,7 @@ test("ALOS-2 beam mode WBS restricts polarization to HH and condition tags refle
   }
 
   const view = render(<Alos2Harness />);
-  assert.ok(view.getByRole("button", { name: "移除波束模式" }));
-  assert.ok(view.getByRole("button", { name: "移除视向" }));
+  assert.equal(view.queryByLabelText("本次条件"), null);
 
   fireEvent.click(view.getByRole("button", { name: "WBS", exact: true }));
   assert.ok(view.getByText("WBS 单极化仅支持 HH"));
@@ -570,9 +599,21 @@ test("P1-3: hideMultiProviderSelector prevents duplicate provider selector and N
   assert.equal(hostedView.queryByTestId("multi-provider-selector"), null, "hosted ManualWorkbench suppresses duplicate inline selector");
   hostedView.unmount();
 
+  const emptyNisarView = render(
+    <ManualWorkbench
+      {...baseProps}
+      scenes={[]}
+      activeResourceId="science.nisar.l.rslc.provisional.v1"
+    />,
+  );
+  assert.equal(emptyNisarView.queryByTestId("btn-nisar-subset-download"), null, "0-scene state hides batch toolbar");
+  emptyNisarView.unmount();
+
   const nisarView = render(
     <ManualWorkbench
       {...baseProps}
+      scenes={[sampleScene]}
+      resultTotalCount={1}
       activeResourceId="science.nisar.l.rslc.provisional.v1"
     />,
   );
@@ -582,9 +623,24 @@ test("P1-3: hideMultiProviderSelector prevents duplicate provider selector and N
   assert.equal(nisarView.getByTestId("conditions-header-category-badge").textContent, "SAR");
   nisarView.unmount();
 
+  const emptyOpticalView = render(
+    <ManualWorkbench
+      {...baseProps}
+      scenes={[]}
+      activeResourceId="science.sentinel-2.l2a.v1"
+      scientificMode="optical"
+      canBatchOpticalAoiClip
+      onOpenBatchOpticalAoiClip={() => {}}
+    />,
+  );
+  assert.equal(emptyOpticalView.queryByTestId("btn-optical-aoi-clip-batch"), null, "0-scene state hides optical batch clip toolbar");
+  emptyOpticalView.unmount();
+
   const opticalView = render(
     <ManualWorkbench
       {...baseProps}
+      scenes={[sampleScene]}
+      resultTotalCount={1}
       activeResourceId="science.sentinel-2.l2a.v1"
       scientificMode="optical"
       canBatchOpticalAoiClip

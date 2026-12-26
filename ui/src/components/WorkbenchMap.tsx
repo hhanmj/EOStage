@@ -5454,7 +5454,7 @@ function WorkbenchMapComponent({
                       ref={legendGridContentRef}
                       data-testid="map-dock-legend-grid"
                       className={cn(
-                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max min-w-full border-t border-sp-divider",
+                        "grid gap-x-3 gap-y-1 px-2.5 pb-2 pt-1.5 text-xs w-max min-w-full border-t border-sp-divider",
                         declutterLegendItems.length === 1
                           ? "grid-cols-[max-content]"
                           : "grid-cols-[max-content_max-content]"
