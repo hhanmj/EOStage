@@ -1,0 +1,18 @@
+export const geeExport = {
+  title: "导出 GEE 代码与筛选清单",
+  subtitle: "零配额消耗，可复现导出当前研究区、时间窗与已选影像",
+  formatPython: "GEE Python",
+  formatJavaScript: "GEE JS",
+  formatCsv: "CSV 清单",
+  formatJson: "JSON 清单",
+  datasetLabel: "数据集",
+  dateRangeLabel: "日期范围",
+  sceneCountLabel: "已选 {count} 景",
+  conditionOnlyLabel: "按检索条件导出",
+  copyBtn: "复制内容",
+  copiedBtn: "已复制",
+  downloadBtn: "下载文件",
+  sendToInspectBtn: "送入脚本审查试运行",
+  closeBtn: "关闭",
+  errorPrefix: "导出生成失败：{message}",
+} as const;
