@@ -1,0 +1,3437 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Download,
+  FileCode2,
+  FolderOpen,
+  FolderPlus,
+  Layers,
+  Loader2,
+  Minus,
+  Play,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  Square,
+  Trash2,
+} from "lucide-react";
+import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
+import {
+  inspectExternalGis,
+  isTauriDesktopHost,
+  pickDirectory,
+  type ExternalGisInspectReport,
+} from "@/lib/bridge";
+import { formatBytes } from "@/shell/api/rowProjection";
+import { selectCanonicalInsarModeQuality } from "@/lib/insarModeQuality";
+import { sanitizeInsarLiveContextText } from "@/lib/insarLiveContext";
+import {
+  extractHyp3ErrorMessage,
+  extractInsarErrorCode,
+  hyp3OpenOutputDir,
+  hyp3PrepareMintpyWorkspace,
+  type Hyp3Deployment,
+  type Hyp3MintpyTropoMethod,
+  type Hyp3MintpyUnwrapErrorMethod,
+  type Hyp3TrackedJob,
+} from "@/shell/api/hyp3";
+import {
+  hasIfgManifestTestAdapterForTests,
+  ifgManifestImportLocalDir,
+  ifgManifestList,
+  ifgManifestOpenDir,
+  ifgManifestPrepareWorkspace,
+  ifgManifestRemoveStack,
+  ifgManifestVerifyStack,
+  type IfgProductEntry,
+  type IfgSourceKind,
+  type IfgStackSummary,
+} from "@/shell/api/ifgManifest";
+import {
+  applyInsarPipelineEvent,
+  insarCheckTransitWeather,
+  insarMintpyApplyCorrections,
+  insarMintpyCancelRun,
+  insarMintpyExport,
+  insarMintpyGetRunStatus,
+  insarMintpyQueryPixel,
+  insarMintpyQueryResult,
+  insarMintpyRunPipeline,
+  subscribeInsarPipelineEvents,
+  type InsarErrorPrescription,
+  type InsarPipelineRunStatus,
+  type InsarModeQualityVerdict,
+  type InsarTransitWeatherReport,
+} from "@/shell/api/insarMintpy";
+import {
+  generateMintpyPrepBundle,
+  groupMintpyReadyBatches,
+  triggerTextFileDownload,
+} from "@/lib/insarBaselinePlot";
+import { EmptyState } from "@/components/ui/EmptyState";
+import { EmptyStateIcon } from "@/components/ui/EmptyStateVisuals";
+import { SpSelect } from "@/components/ui/SpSelect";
+import { emitTopToast } from "@/components/ui/TopCenterToast";
+import {
+  buildInsarMapOverlayFromResult,
+  createInsarMapGenerationTracker,
+  type InsarMapOverlayLayer,
+} from "@/lib/insarMapOverlay";
+import {
+  normalizeVelocityColormap,
+  type InsarVelocityColormap,
+} from "@/lib/insarMintpyPlot";
+import {
+  InsarMintpyResultPanel,
+  type MintpyCorrectionsSummary,
+  type MintpyOverviewData,
+  type MintpyPixelData,
+} from "./InsarMintpyResultPanel";
+import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
+import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import { InsarLogDrawer } from "./InsarLogDrawer";
+import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
+import type { InsarParamPatch } from "@/lib/insarParamSuggestions";
+import type { InsarL2EngineKind, InsarSopRecipeId } from "@/shell/api/insarProject";
+import {
+  INSAR_PIPELINE_DISPLAY_STAGES,
+  resolveInsarEffectiveRunState,
+  type InsarRunStageFailure,
+} from "@/lib/insarPipelineStages";
+
+export type InsarInversionSubStep = "03" | "04" | "05";
+
+export interface InsarInversionRuntimeSummary {
+  mintpyReady: boolean;
+  envLabel: string;
+  probing: boolean;
+  stackCount: number | null;
+  activeStackName: string | null;
+  pipelineState: string | null;
+  hasResults: boolean;
+  resultMeta: string | null;
+  activeError: string | null;
+  // Real machine error code for the active inversion diagnostic (for example
+  // `MINTPY_ENV_MISSING` / `INSAR_DISCONNECTED_NETWORK`), kept separate from
+  // the user-visible `activeError` summary so the snapshot preserves identity.
+  activeErrorCode: string | null;
+  // WS2: real stack readiness + network identity + pipeline stage records so
+  // the passive snapshot never guesses from a stack name or staged scenes.
+  stackReady: boolean;
+  epochCount: number;
+  pairCount: number;
+  currentStep: string | null;
+  stageRecords: Array<{ step: string; status: string }>;
+  // Canonical Python/Rust verdict projected unchanged into the passive Agent
+  // context so the copilot cannot report a clean run that the UI marks RISK.
+  modeQuality?: InsarModeQualityVerdict | null;
+  /** Optional live log lines & active workspace dir projected to the standardized workbench. */
+  workspaceDir?: string | null;
+  mintpyDir?: string | null;
+  previewPngDataUrl?: string | null;
+  overviewStats?: MintpyOverviewData["stats"] | null;
+  velocityColormap?: InsarVelocityColormap;
+  velocityMinSpatialCoh?: number;
+  velocityVabsOverride?: number | null;
+  logsTail?: string[];
+  logsByStep?: Array<{ step: string; line: string }>;
+  runId?: string | null;
+}
+
+export interface InsarPipelineProjectContext {
+  projectId: string;
+  recipeId: InsarSopRecipeId;
+  l2Engine: InsarL2EngineKind;
+}
+
+export interface InsarPipelineSettledEvent {
+  runId: string;
+  finalState: "completed" | "failed" | "cancelled";
+  workspaceDir: string | null;
+  mintpyDir: string | null;
+  pairCount: number | null;
+  epochCount: number | null;
+  minMmYr: number | null;
+  maxMmYr: number | null;
+  meanMmYr: number | null;
+  p98AbsMmYr: number | null;
+  validSampledPixels: number | null;
+  durationMsTotal: number | null;
+  colormap?: string | null;
+  modeQualityStatus: string | null;
+  modeQualityVerdictId: string | null;
+  previewPngPath: string | null;
+  previewPngDataUrl?: string | null;
+  mapOverlayPngPath: string | null;
+  mapOverlayBoundsLatLon: [number, number, number, number] | null;
+  timeseriesBaseSha256: string | null;
+  paramsSnapshot: Record<string, unknown>;
+  projectContext?: InsarPipelineProjectContext | null;
+}
+
+export interface InsarInversionWorkbenchController {
+  runPipeline: (
+    overrideParams?: Record<string, unknown>,
+    overrideWorkspaceDir?: string | null,
+    overrideManifestId?: string | null,
+    projectContext?: InsarPipelineProjectContext | null,
+  ) => Promise<void>;
+  cancelPipeline: (overrideWorkspaceDir?: string | null) => Promise<void>;
+  hydrateWorkspace: (workspaceDir: string | null) => Promise<void>;
+  pushOverviewToMap: (preferredTitle?: string | null) => void;
+  updateVelocityDisplay: (
+    patch: {
+      colormap?: InsarVelocityColormap;
+      minSpatialCoh?: number;
+      vabsOverrideMmYr?: number | null;
+    },
+    workspaceDirOverride?: string | null,
+  ) => Promise<void>;
+  hydrateAndPushOverviewToMap: (
+    workspaceDir: string | null,
+    preferredTitle?: string | null,
+    sourceKindOverride?: string | null,
+  ) => Promise<void>;
+  importLocalDir: () => Promise<void>;
+  verifyStack: (stackId: string) => Promise<void>;
+  prepareWorkspace: (stackId: string) => Promise<void>;
+  syncEffectiveParams: (effectiveParams: Record<string, unknown>) => void;
+}
+
+export interface InsarInversionTabProps {
+  active: boolean;
+  /** Whether the parent InSAR page route is currently visible (false while hidden in #/settings). */
+  pageActive?: boolean;
+  deployment?: Hyp3Deployment;
+  jobs: Hyp3TrackedJob[];
+  defaultOutputDir?: string | null;
+  selectedBatchName: string | null;
+  onSelectBatchName: (name: string | null) => void;
+  activeSubStep?: InsarInversionSubStep;
+  onSelectSubStep?: (step: InsarInversionSubStep) => void;
+  controlledByParent?: boolean;
+  onRuntimeStatusChange?: (summary: InsarInversionRuntimeSummary) => void;
+  onGoToJobs?: () => void;
+  onOpenRuntimeSettings?: () => void;
+  onOpenInsarHyp3?: () => void;
+  onOpenGacosRequest?: () => void;
+  onPushToMap?: (layer: InsarMapOverlayLayer) => void;
+  onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
+  inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
+  /** Open docked InSAR Assistant to recommend troposphere correction mode. */
+  onRecommendTropoMode?: () => void;
+  /** Open docked InSAR Assistant to diagnose a pipeline error or prescription. */
+  onDiagnosePipelineError?: (errorSummary?: string | null) => void;
+  /** Open docked InSAR Assistant to interpret Step 05 velocity/quality results. */
+  onInterpretResults?: () => void;
+  /** Report current Step 04 form parameters for parameter-suggestion diff previews. */
+  onStep04ParamsChange?: (params: {
+    coherenceThreshold: string;
+    tropoMethod: Hyp3MintpyTropoMethod;
+    unwrapErrorMethod: Hyp3MintpyUnwrapErrorMethod;
+    referenceLalo: string;
+  }) => void;
+  /** Explicit user-confirmed parameter patch applied from the InSAR Assistant card. */
+  externalParamPatch?: { nonce: number; patch: InsarParamPatch } | null;
+  /** Controlled visibility for Step 03 right workspace rail (used for <1440px mutual exclusion). */
+  step03RightPaneOpen?: boolean;
+  /** Controlled visibility for Step 04 left parameter rail (used for <1440px mutual exclusion). */
+  step04LeftPaneOpen?: boolean;
+  /** Imperative controller bridge allowing Standardized Workbench to invoke real IPC actions. */
+  workbenchControllerRef?: React.MutableRefObject<InsarInversionWorkbenchController | null>;
+  /** Fires strictly once whenever a real pipeline run settles (even while Step 04 is hidden). */
+  onPipelineSettled?: (event: InsarPipelineSettledEvent) => void;
+  /** Fires when user imports/prepares a stack or workspace so parent can auto-link the project. */
+  onStackOrWorkspaceBound?: (binding: { stackId?: string | null; workspaceDir?: string | null }) => void;
+  /** Fires after any manifest mutation (import/verify/remove) so parent refreshes stack lists & workbench QC. */
+  onManifestChanged?: () => void;
+}
+
+interface WorkspaceSummaryView {
+  stack_id?: string;
+  effective_input_dir?: string;
+  workspace_dir: string;
+  unpacked_pair_count: number;
+  total_pair_count: number;
+  valid_bperp_count: number;
+  generated_files: string[];
+  warnings: string[];
+}
+
+function buildSyntheticStacksFromJobs(
+  jobs: Hyp3TrackedJob[],
+  deployment: Hyp3Deployment,
+): IfgStackSummary[] {
+  return groupMintpyReadyBatches(jobs).map((b) => ({
+    stack_id: `synth:${deployment}:${b.batchName}`,
+    name: b.batchName,
+    source_kind: "hyp3" as const,
+    source_deployment: deployment,
+    root_dir: null,
+    workspace_dir: null,
+    product_count: b.jobCount,
+    ready_product_count: b.jobCount,
+    missing_path_count: 0,
+    incomplete_layer_count: 0,
+    corrupt_count: 0,
+    total_bytes: b.totalBytes,
+    has_conncomp_all: b.hasConncompAll,
+    has_lv_phi_any: false,
+    epoch_dates: [],
+    duplicate_pair_warnings: [],
+    job_types: b.jobTypes,
+    geometry_status: "unchecked" as const,
+    geometry_detail: null,
+    crs_epsg: null,
+    common_bounds: null,
+    needs_clip_align: null,
+    mintpy_ready: true,
+    warnings: [],
+    products: [],
+    created_at: "",
+    updated_at: "",
+  }));
+}
+
+function manifestSourceLabelKey(kind: IfgSourceKind) {
+  switch (kind) {
+    case "hyp3":
+      return "panels.hyp3.manifestSourceHyp3" as const;
+    case "local_dir":
+      return "panels.hyp3.manifestSourceLocal" as const;
+    case "licsar":
+      return "panels.hyp3.manifestSourceLicsar" as const;
+    case "aria_gunw":
+      return "panels.hyp3.manifestSourceAriaGunw" as const;
+    case "opera":
+      return "panels.hyp3.manifestSourceOpera" as const;
+    case "egms":
+      return "panels.hyp3.manifestSourceEgms" as const;
+    case "local_isce":
+      return "panels.hyp3.manifestSourceIsce" as const;
+  }
+}
+
+export function InsarInversionTab({
+  active,
+  pageActive = active,
+  deployment = "basic",
+  jobs,
+  defaultOutputDir = null,
+  selectedBatchName,
+  onSelectBatchName,
+  activeSubStep,
+  onSelectSubStep,
+  controlledByParent = false,
+  onRuntimeStatusChange,
+  onGoToJobs,
+  onOpenRuntimeSettings,
+  onOpenInsarHyp3,
+  onOpenGacosRequest,
+  onPushToMap,
+  onPreviewExportOnMap,
+  inspectExternalGisOverride,
+  onRecommendTropoMode,
+  onDiagnosePipelineError,
+  onInterpretResults,
+  onStep04ParamsChange,
+  externalParamPatch,
+  step03RightPaneOpen = true,
+  step04LeftPaneOpen = true,
+  workbenchControllerRef,
+  onPipelineSettled,
+  onStackOrWorkspaceBound,
+  onManifestChanged,
+}: InsarInversionTabProps) {
+  const { t } = useI18n();
+  const [internalSubStep, setInternalSubStep] = useState<InsarInversionSubStep>("03");
+  const currentStep: InsarInversionSubStep = activeSubStep ?? internalSubStep;
+  const selectSubStep = useCallback(
+    (step: InsarInversionSubStep) => {
+      if (onSelectSubStep) {
+        onSelectSubStep(step);
+      } else {
+        setInternalSubStep(step);
+      }
+    },
+    [onSelectSubStep]
+  );
+  const [manifestStacks, setManifestStacks] = useState<IfgStackSummary[]>([]);
+  const [hasLoadedManifestOnce, setHasLoadedManifestOnce] = useState<boolean>(false);
+  const [usingBridgeFallback, setUsingBridgeFallback] = useState<boolean>(false);
+  const [loadingManifest, setLoadingManifest] = useState<boolean>(false);
+  const [manifestError, setManifestError] = useState<string | null>(null);
+  const [manifestErrorCode, setManifestErrorCode] = useState<string | null>(null);
+  const [importPanelOpen, setImportPanelOpen] = useState<boolean>(false);
+  const [importDirText, setImportDirText] = useState<string>("");
+  const [importingLocal, setImportingLocal] = useState<boolean>(false);
+  const [verifyingStackId, setVerifyingStackId] = useState<string | null>(null);
+  const [removingStackId, setRemovingStackId] = useState<string | null>(null);
+
+  const [tropoMethod, setTropoMethod] = useState<Hyp3MintpyTropoMethod>("no");
+  const [gisReport, setGisReport] = useState<ExternalGisInspectReport | null>(null);
+  const [probingEnv, setProbingEnv] = useState<boolean>(false);
+  const [selectedCondaPrefix, setSelectedCondaPrefix] = useState<string>("");
+  const [velocityColormap, setVelocityColormap] = useState<InsarVelocityColormap>("turbo_r");
+  const [velocityMinSpatialCoh, setVelocityMinSpatialCoh] = useState<number>(0.4);
+  const [velocityVabsOverride, setVelocityVabsOverride] = useState<number | null>(null);
+  const velocityDisplayGenRef = useRef<number>(0);
+  const requestedVelocityDisplayRef = useRef<{
+    colormap: InsarVelocityColormap;
+    minSpatialCoh: number;
+    vabsOverrideMmYr: number | null;
+  }>({ colormap: "turbo_r", minSpatialCoh: 0.4, vabsOverrideMmYr: null });
+  const activeWorkspaceRef = useRef<string>("");
+  useEffect(() => {
+    return () => {
+      velocityDisplayGenRef.current += 1;
+    };
+  }, []);
+
+  const [workspaceDir, setWorkspaceDir] = useState<string>("");
+  const [networkCoherenceBased, setNetworkCoherenceBased] = useState<boolean>(true);
+  const [networkKeepMst, setNetworkKeepMst] = useState<boolean>(true);
+  const [inversionWeightFunc, setInversionWeightFunc] = useState<string>("var");
+  const [coherenceThresholdText, setCoherenceThresholdText] = useState<string>("0.45");
+  const [referenceLalo, setReferenceLalo] = useState<string>("");
+  const [unwrapErrorMethod, setUnwrapErrorMethod] =
+    useState<Hyp3MintpyUnwrapErrorMethod | "bridging+phase_closure">("no");
+  const lastAppliedParamPatchNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!onStep04ParamsChange) return;
+    const normalizedUnwrap: Hyp3MintpyUnwrapErrorMethod =
+      unwrapErrorMethod === "bridging+phase_closure" ? "bridging_phase_closure" : unwrapErrorMethod;
+    onStep04ParamsChange({
+      coherenceThreshold: coherenceThresholdText.trim(),
+      tropoMethod,
+      unwrapErrorMethod: normalizedUnwrap,
+      referenceLalo: referenceLalo.trim(),
+    });
+  }, [coherenceThresholdText, tropoMethod, unwrapErrorMethod, referenceLalo, onStep04ParamsChange]);
+
+  useEffect(() => {
+    if (!externalParamPatch) return;
+    if (externalParamPatch.nonce === lastAppliedParamPatchNonceRef.current) return;
+    lastAppliedParamPatchNonceRef.current = externalParamPatch.nonce;
+    const { patch } = externalParamPatch;
+    if (typeof patch.coherenceThreshold === "number" && Number.isFinite(patch.coherenceThreshold)) {
+      setCoherenceThresholdText(String(patch.coherenceThreshold));
+    }
+    if (patch.tropoMethod) {
+      setTropoMethod(patch.tropoMethod);
+    }
+    if (patch.unwrapErrorMethod) {
+      setUnwrapErrorMethod(patch.unwrapErrorMethod);
+    }
+    if (typeof patch.referenceLalo === "string") {
+      setReferenceLalo(patch.referenceLalo);
+    }
+  }, [externalParamPatch]);
+  const [preparingWorkspace, setPreparingWorkspace] = useState<boolean>(false);
+  const [workspaceResult, setWorkspaceResult] = useState<WorkspaceSummaryView | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [workspaceErrorCode, setWorkspaceErrorCode] = useState<string | null>(null);
+  const [pipelinePrepDone, setPipelinePrepDone] = useState<boolean>(false);
+  const [lastRunElapsedMs, setLastRunElapsedMs] = useState<number | null>(null);
+  const [localSafePreflightOpen, setLocalSafePreflightOpen] = useState<boolean>(false);
+  const [runStageFailure, setRunStageFailure] = useState<InsarRunStageFailure | null>(null);
+  const [runCancelled, setRunCancelled] = useState<boolean>(false);
+
+  // Full MintPy pipeline + result interactive state
+  const [runningPipeline, setRunningPipeline] = useState<boolean>(false);
+  const [activePipelineWs, setActivePipelineWs] = useState<string>("");
+  useEffect(() => {
+    activeWorkspaceRef.current = activePipelineWs.trim();
+  }, [activePipelineWs]);
+  const [pipelineStatus, setPipelineStatus] = useState<InsarPipelineRunStatus | null>(null);
+  const [selectedLogStageKey, setSelectedLogStageKey] = useState<string>("workspace_prepare");
+  const [pipelineError, setPipelineError] = useState<string | null>(null);
+  const [pipelineErrorCode, setPipelineErrorCode] = useState<string | null>(null);
+  const [pipelinePrescription, setPipelinePrescription] = useState<InsarErrorPrescription | null>(null);
+  const [overviewData, setOverviewData] = useState<MintpyOverviewData | null>(null);
+  const [pixelData, setPixelData] = useState<MintpyPixelData | null>(null);
+  const [correctionsReport, setCorrectionsReport] = useState<MintpyCorrectionsSummary | null>(null);
+  const [weatherReport, setWeatherReport] = useState<InsarTransitWeatherReport | null>(null);
+
+  const [corrDeramp, setCorrDeramp] = useState<"no" | "linear" | "quadratic">("linear");
+  const [corrTopoRes, setCorrTopoRes] = useState<boolean>(true);
+  const [tempCohText, setTempCohText] = useState<string>("0.60");
+  const [corrRefLalo, setCorrRefLalo] = useState<string>("auto");
+  const [corrRefDate, setCorrRefDate] = useState<string>("auto");
+  const [fitModel, setFitModel] = useState<"linear" | "linear_seasonal">("linear");
+  const [lastPickedCoords, setLastPickedCoords] = useState<{ row: number; col: number } | null>(null);
+  const pixelQueryTrackerRef = useRef(createInsarMapGenerationTracker());
+
+  const [queryingPixel, setQueryingPixel] = useState<boolean>(false);
+  const [applyingCorrections, setApplyingCorrections] = useState<boolean>(false);
+  const applyingCorrectionsOpRef = useRef<number>(0);
+  const [checkingWeather, setCheckingWeather] = useState<boolean>(false);
+  const [exportingFormat, setExportingFormat] = useState<string | null>(null);
+  const [lastExportInfo, setLastExportInfo] = useState<{
+    format: string;
+    output_path: string;
+    size_bytes: number;
+  } | null>(null);
+
+  const probedOnceRef = useRef<boolean>(false);
+  const wasPageActiveRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const runStartedAtRef = useRef<number | null>(null);
+  const unsubPipelineRef = useRef<(() => void) | null>(null);
+  const fallbackPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const receivedLiveEventRef = useRef<boolean>(false);
+  const hydrateGenRef = useRef<number>(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      unsubPipelineRef.current?.();
+      unsubPipelineRef.current = null;
+      if (fallbackPollTimerRef.current) {
+        clearInterval(fallbackPollTimerRef.current);
+        fallbackPollTimerRef.current = null;
+      }
+    };
+  }, []);
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
+
+  const jobsDownloadSig = useMemo(
+    () =>
+      jobs
+        .map((j) => `${j.job.job_id}:${Object.keys(j.local_downloads).length}`)
+        .join("|"),
+    [jobs],
+  );
+
+  const refreshManifest = useCallback(async (): Promise<IfgStackSummary[]> => {
+    const canQueryManifest =
+      isTauriDesktopHost() || hasIfgManifestTestAdapterForTests();
+    if (!canQueryManifest) {
+      setUsingBridgeFallback(true);
+      const synth = buildSyntheticStacksFromJobs(jobsRef.current, deployment);
+      setManifestStacks(synth);
+      setHasLoadedManifestOnce(true);
+      return synth;
+    }
+    setUsingBridgeFallback(false);
+    setLoadingManifest(true);
+    setManifestError(null);
+    setManifestErrorCode(null);
+    try {
+      const resp = await ifgManifestList();
+      setManifestStacks(resp.stacks);
+      setHasLoadedManifestOnce(true);
+      return resp.stacks;
+    } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
+      setManifestError(extractHyp3ErrorMessage(err));
+      return [];
+    } finally {
+      setLoadingManifest(false);
+    }
+  }, [deployment]);
+
+  useEffect(() => {
+    if (!active && !pageActive && !usingBridgeFallback) return;
+    void refreshManifest();
+  }, [active, pageActive, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
+
+  // Hidden on Steps 01/02: still refresh on a real download-signature change
+  // once the manifest was loaded at least once, so Step 03's badge updates
+  // live after Step 02 downloads complete.
+  const lastHiddenManifestSigRef = useRef<string | null>(jobsDownloadSig);
+  useEffect(() => {
+    const prevSig = lastHiddenManifestSigRef.current;
+    lastHiddenManifestSigRef.current = jobsDownloadSig;
+    if (active || pageActive || usingBridgeFallback) return;
+    if (!hasLoadedManifestOnce || prevSig === jobsDownloadSig) return;
+    void refreshManifest();
+  }, [active, pageActive, hasLoadedManifestOnce, jobsDownloadSig, refreshManifest, usingBridgeFallback]);
+
+  useEffect(() => {
+    if (!hasLoadedManifestOnce || loadingManifest) return;
+    if (manifestStacks.length === 0) {
+      if (selectedBatchName !== null) {
+        onSelectBatchName(null);
+      }
+      return;
+    }
+    if (
+      !selectedBatchName ||
+      !manifestStacks.some((s) => s.stack_id === selectedBatchName || s.name === selectedBatchName)
+    ) {
+      onSelectBatchName(manifestStacks[0].stack_id);
+    }
+  }, [hasLoadedManifestOnce, loadingManifest, manifestStacks, onSelectBatchName, selectedBatchName]);
+
+  useEffect(() => {
+    setWorkspaceDir("");
+    setWorkspaceResult(null);
+    setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
+    setPipelinePrepDone(false);
+    setLastRunElapsedMs(null);
+    setRunStageFailure(null);
+    setRunCancelled(false);
+    if (!runningPipeline) {
+      pixelQueryTrackerRef.current.resetOverlay();
+      setActivePipelineWs("");
+    }
+  }, [selectedBatchName, deployment]);
+
+  const activeStack = useMemo(
+    () =>
+      manifestStacks.find(
+        (s) => s.stack_id === selectedBatchName || s.name === selectedBatchName,
+      ) ??
+      manifestStacks[0] ??
+      null,
+    [manifestStacks, selectedBatchName],
+  );
+
+  // WS2: derive true readiness from layer completeness, not from a stack name.
+  // A named stack with missing/incomplete/corrupt layers is not ready; a valid
+  // imported stack reports its real pair/epoch counts (never a hard-coded 0).
+  const activeStackEpochCount = activeStack?.epoch_dates.length ?? 0;
+  const activeStackPairCount = activeStack
+    ? Math.max(activeStack.products.length, activeStack.product_count)
+    : 0;
+  const activeStackReady = Boolean(
+    activeStack &&
+      activeStack.mintpy_ready &&
+      activeStack.incomplete_layer_count === 0 &&
+      activeStack.corrupt_count === 0 &&
+      activeStack.missing_path_count === 0 &&
+      activeStackEpochCount >= 2 &&
+      activeStackPairCount > 0,
+  );
+
+  const runProbe = useCallback(async () => {
+    setProbingEnv(true);
+    try {
+      const report = inspectExternalGisOverride
+        ? await inspectExternalGisOverride()
+        : await inspectExternalGis(true);
+      setGisReport(report);
+      const envs = report?.conda_environments ?? [];
+      if (envs.length > 0) {
+        const pref = report?.prefs?.preferred_conda_env?.trim();
+        const preferredMatch = pref
+          ? envs.find((e) => e.id === pref || e.name === pref || e.env_prefix === pref)
+          : undefined;
+        const mintpyMatch = envs.find((e) =>
+          (e.geo_packages ?? []).some((p) => p.toLowerCase() === "mintpy")
+        );
+        const chosen = preferredMatch ?? mintpyMatch ?? envs[0];
+        if (chosen) {
+          setSelectedCondaPrefix((prev) => {
+            if (prev && envs.some((e) => e.env_prefix === prev)) return prev;
+            return chosen.env_prefix;
+          });
+        }
+      }
+    } catch {
+      setGisReport(null);
+    } finally {
+      setProbingEnv(false);
+    }
+  }, [inspectExternalGisOverride]);
+
+  const detectedPackages = useMemo(() => {
+    const set = new Set<string>();
+    for (const env of gisReport?.conda_environments ?? []) {
+      for (const pkg of env.geo_packages ?? []) {
+        set.add(pkg.toLowerCase());
+      }
+    }
+    return set;
+  }, [gisReport]);
+
+  const condaEnvs = gisReport?.conda_environments ?? [];
+
+  const effectiveCondaPrefix = useMemo(() => {
+    const explicit = selectedCondaPrefix.trim();
+    if (explicit) return explicit;
+    const mintpyEnv = condaEnvs.find((e) =>
+      (e.geo_packages ?? []).some((p) => p.toLowerCase() === "mintpy")
+    );
+    return mintpyEnv?.env_prefix ?? condaEnvs[0]?.env_prefix ?? null;
+  }, [condaEnvs, selectedCondaPrefix]);
+
+  const activeCondaEnvInfo = useMemo(
+    () =>
+      condaEnvs.find((e) => e.env_prefix === effectiveCondaPrefix) ??
+      condaEnvs.find((e) =>
+        (e.geo_packages ?? []).some((p) => p.toLowerCase() === "mintpy")
+      ) ??
+      null,
+    [condaEnvs, effectiveCondaPrefix]
+  );
+
+  const hasMintpy = useMemo(() => {
+    if (activeCondaEnvInfo) {
+      return (activeCondaEnvInfo.geo_packages ?? []).some(
+        (p) => p.toLowerCase() === "mintpy"
+      );
+    }
+    return detectedPackages.has("mintpy");
+  }, [activeCondaEnvInfo, detectedPackages]);
+
+  useEffect(() => {
+    if (!pageActive) {
+      wasPageActiveRef.current = false;
+      return;
+    }
+    const firstProbe = !probedOnceRef.current;
+    const returningWhileMissing =
+      !wasPageActiveRef.current && probedOnceRef.current && !hasMintpy;
+    wasPageActiveRef.current = true;
+    if (firstProbe) {
+      probedOnceRef.current = true;
+      void runProbe();
+    } else if (returningWhileMissing) {
+      void runProbe();
+    }
+  }, [pageActive, runProbe, hasMintpy]);
+
+  const resultMetaText = useMemo(() => {
+    if (!overviewData?.shape || overviewData.shape.length < 2) return null;
+    return t("panels.hyp3.workflowStep05ReadyMeta", {
+      rows: String(overviewData.shape[0]),
+      cols: String(overviewData.shape[1]),
+      epochs: String(overviewData.dates?.length ?? 0),
+    });
+  }, [overviewData?.dates?.length, overviewData?.shape, t]);
+
+  useEffect(() => {
+    const effectiveState = resolveInsarEffectiveRunState({
+      runningPipeline,
+      pipelineState: pipelineStatus?.state ?? null,
+      runStageFailure,
+      runCancelled,
+    });
+    onRuntimeStatusChange?.({
+      mintpyReady: hasMintpy,
+      envLabel:
+        activeCondaEnvInfo?.name ||
+        (hasMintpy ? t("panels.hyp3.inversionEnvReady") : t("panels.hyp3.inversionEnvMissing")),
+      probing: probingEnv,
+      stackCount: hasLoadedManifestOnce ? manifestStacks.length : null,
+      activeStackName: activeStack?.name ?? null,
+      pipelineState: effectiveState === "idle" ? null : effectiveState,
+      hasResults: Boolean(overviewData && activePipelineWs),
+      resultMeta: resultMetaText,
+      activeError: pipelinePrescription?.summary ?? pipelineError ?? manifestError ?? workspaceError ?? null,
+      activeErrorCode:
+        pipelinePrescription?.code ??
+        (pipelineError
+          ? pipelineErrorCode
+          : manifestError
+            ? manifestErrorCode
+            : workspaceError
+              ? workspaceErrorCode
+              : null),
+      stackReady: activeStackReady,
+      epochCount: activeStackEpochCount,
+      pairCount: activeStackPairCount,
+      currentStep: pipelineStatus?.current_step ?? null,
+      stageRecords: (pipelineStatus?.stages ?? []).map((stage) => ({
+        step: stage.step,
+        status: stage.status,
+      })),
+      modeQuality: selectCanonicalInsarModeQuality(
+        overviewData?.mode_quality,
+        correctionsReport?.mode_quality,
+        pipelineStatus?.mode_quality,
+      ),
+      workspaceDir: activePipelineWs || null,
+      mintpyDir: pipelineStatus?.mintpy_dir ?? null,
+      previewPngDataUrl: overviewData?.preview_png_data_url ?? null,
+      overviewStats: overviewData?.stats ?? null,
+      // Carbon Major-1 / Codex M3: bind rendered colorbar strictly to returned PNG colormap.
+      velocityColormap: normalizeVelocityColormap(overviewData?.colormap ?? velocityColormap),
+      velocityMinSpatialCoh:
+        overviewData?.stats?.applied_min_spatial_coh ?? velocityMinSpatialCoh,
+      velocityVabsOverride:
+        overviewData?.stats?.vabs_override_mm_yr !== undefined
+          ? (overviewData.stats.vabs_override_mm_yr ?? null)
+          : velocityVabsOverride,
+      logsTail: pipelineStatus?.logs_tail ?? [],
+      logsByStep: pipelineStatus?.logs_by_step ?? [],
+      runId: pipelineStatus?.run_id ?? null,
+    });
+  }, [
+    activeCondaEnvInfo?.name,
+    activePipelineWs,
+    activeStack?.name,
+    activeStackEpochCount,
+    activeStackPairCount,
+    activeStackReady,
+    correctionsReport?.mode_quality,
+    hasMintpy,
+    manifestError,
+    manifestErrorCode,
+    hasLoadedManifestOnce,
+    manifestStacks.length,
+    onRuntimeStatusChange,
+    overviewData,
+    overviewData?.mode_quality,
+    pipelineError,
+    pipelineErrorCode,
+    pipelinePrescription?.code,
+    pipelinePrescription?.summary,
+    pipelineStatus?.current_step,
+    velocityColormap,
+    velocityMinSpatialCoh,
+    velocityVabsOverride,
+    pipelineStatus?.mintpy_dir,
+    pipelineStatus?.stages,
+    pipelineStatus?.state,
+    pipelineStatus?.mode_quality,
+    pipelineStatus?.logs_tail,
+    pipelineStatus?.logs_by_step,
+    pipelineStatus?.run_id,
+    probingEnv,
+    resultMetaText,
+    runCancelled,
+    runStageFailure,
+    runningPipeline,
+    t,
+    workspaceError,
+    workspaceErrorCode,
+  ]);
+
+  const importFolderPath = async (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    setImportingLocal(true);
+    setManifestError(null);
+    setManifestErrorCode(null);
+    try {
+      const summary = await ifgManifestImportLocalDir({
+        dir_path: trimmed,
+        conda_env_path: effectiveCondaPrefix,
+      });
+      setManifestStacks((prev) => {
+        const rest = prev.filter((s) => s.stack_id !== summary.stack_id);
+        return [summary, ...rest];
+      });
+      onSelectBatchName(summary.stack_id);
+      onStackOrWorkspaceBound?.({ stackId: summary.stack_id });
+      onManifestChanged?.();
+      setImportDirText("");
+      setImportPanelOpen(false);
+      emitTopToast({
+        tone: "success",
+        text: t("panels.hyp3.manifestImportSuccess", {
+          name: summary.name,
+          ready: String(summary.ready_product_count),
+          total: String(summary.product_count),
+        }),
+      });
+    } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
+      setManifestError(extractHyp3ErrorMessage(err));
+    } finally {
+      setImportingLocal(false);
+    }
+  };
+
+  const handleBrowseLocalManifestDir = async () => {
+    const picked = await pickDirectory(t("panels.hyp3.manifestImportBtn"));
+    if (picked?.ok && picked.path) {
+      setImportDirText(picked.path);
+      await importFolderPath(picked.path);
+    }
+  };
+
+  const handleVerifyStack = async (stack: IfgStackSummary) => {
+    setVerifyingStackId(stack.stack_id);
+    setManifestError(null);
+    setManifestErrorCode(null);
+    try {
+      const updated = await ifgManifestVerifyStack({
+        stack_id: stack.stack_id,
+        check_checksums: true,
+        conda_env_path: effectiveCondaPrefix,
+      });
+      setManifestStacks((prev) =>
+        prev.map((s) => (s.stack_id === updated.stack_id ? updated : s)),
+      );
+      onManifestChanged?.();
+      emitTopToast({
+        tone: updated.mintpy_ready ? "success" : "danger",
+        text: t("panels.hyp3.manifestVerifyDone", { name: updated.name }),
+      });
+    } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
+      setManifestError(extractHyp3ErrorMessage(err));
+    } finally {
+      setVerifyingStackId(null);
+    }
+  };
+
+  const handleRemoveStack = async (stack: IfgStackSummary) => {
+    setRemovingStackId(stack.stack_id);
+    setManifestError(null);
+    setManifestErrorCode(null);
+    try {
+      await ifgManifestRemoveStack(stack.stack_id);
+      setManifestStacks((prev) => prev.filter((s) => s.stack_id !== stack.stack_id));
+      onManifestChanged?.();
+      emitTopToast({
+        tone: "neutral",
+        text: t("panels.hyp3.manifestRemoveDone", { name: stack.name }),
+      });
+    } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
+      setManifestError(extractHyp3ErrorMessage(err));
+    } finally {
+      setRemovingStackId(null);
+    }
+  };
+
+  const handleBrowseWorkspaceDir = async () => {
+    const picked = await pickDirectory(t("panels.hyp3.inversionWorkspaceDirLabel"));
+    if (picked?.ok && picked.path) {
+      setWorkspaceDir(picked.path);
+    }
+  };
+
+  const prepareActiveStackWorkspace = async (
+    explicitStack?: IfgStackSummary | null,
+    overrideParams?: Record<string, unknown>,
+    overrideWorkspaceDir?: string | null,
+  ): Promise<WorkspaceSummaryView> => {
+    const targetStack = explicitStack ?? activeStack;
+    if (!targetStack) {
+      throw new Error(t("panels.hyp3.inversionNoBatchSelectedHint"));
+    }
+    const wsTarget =
+      overrideWorkspaceDir !== undefined
+        ? overrideWorkspaceDir?.trim() || null
+        : workspaceDir.trim() || null;
+    const parsedCoh =
+      typeof overrideParams?.network_min_coherence === "number"
+        ? overrideParams.network_min_coherence
+        : Number.parseFloat(coherenceThresholdText.trim());
+    const cohVal =
+      Number.isFinite(parsedCoh) && parsedCoh > 0 && parsedCoh <= 1 ? parsedCoh : null;
+    const rawUnwrap =
+      typeof overrideParams?.unwrap_error_method === "string" &&
+      overrideParams.unwrap_error_method.trim()
+        ? overrideParams.unwrap_error_method.trim()
+        : unwrapErrorMethod;
+    const hyp3Unwrap: Hyp3MintpyUnwrapErrorMethod =
+      rawUnwrap === "bridging+phase_closure" || rawUnwrap === "bridging_phase_closure"
+        ? "bridging_phase_closure"
+        : (rawUnwrap as Hyp3MintpyUnwrapErrorMethod);
+    const effTropo = (
+      typeof overrideParams?.tropo_method === "string" && overrideParams.tropo_method.trim()
+        ? overrideParams.tropo_method.trim()
+        : tropoMethod
+    ) as Hyp3MintpyTropoMethod;
+    const effRefLalo =
+      typeof overrideParams?.reference_lalo === "string"
+        ? overrideParams.reference_lalo.trim() || null
+        : referenceLalo.trim() || null;
+
+    if (usingBridgeFallback && !hasIfgManifestTestAdapterForTests()) {
+      const res = await hyp3PrepareMintpyWorkspace({
+        deployment,
+        batch_name: targetStack.name,
+        workspace_dir: wsTarget,
+        use_gacos: effTropo === "gacos",
+        tropo_method: effTropo,
+        unwrap_error_method: hyp3Unwrap,
+        coherence_threshold: cohVal,
+        reference_lalo: effRefLalo,
+      });
+      return {
+        stack_id: targetStack.stack_id,
+        effective_input_dir: res.workspace_dir,
+        workspace_dir: res.workspace_dir,
+        unpacked_pair_count: res.unpacked_pair_count,
+        total_pair_count: res.total_pair_count,
+        valid_bperp_count: res.valid_bperp_count,
+        generated_files: res.generated_files,
+        warnings: res.warnings,
+      };
+    }
+    const res = await ifgManifestPrepareWorkspace({
+      stack_id: targetStack.stack_id,
+      workspace_dir: wsTarget,
+      use_gacos: effTropo === "gacos",
+      tropo_method: effTropo,
+      unwrap_error_method: hyp3Unwrap,
+      coherence_threshold: cohVal,
+      reference_lalo: effRefLalo,
+    });
+    setManifestStacks((prev) =>
+      prev.map((s) =>
+        s.stack_id === targetStack.stack_id
+          ? { ...s, workspace_dir: res.workspace_dir }
+          : s,
+      ),
+    );
+    return res;
+  };
+
+  const handlePrepareWorkspace = async (explicitStack?: IfgStackSummary | null) => {
+    const targetStack = explicitStack ?? activeStack;
+    if (!targetStack) return;
+    setPreparingWorkspace(true);
+    setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
+    try {
+      const res = await prepareActiveStackWorkspace(targetStack);
+      setWorkspaceResult(res);
+      setPipelinePrepDone(true);
+      onStackOrWorkspaceBound?.({
+        stackId: res.stack_id ?? targetStack.stack_id,
+        workspaceDir: res.workspace_dir,
+      });
+      onManifestChanged?.();
+      emitTopToast({
+        tone: "success",
+        text: t("panels.hyp3.inversionWorkspaceSuccess", {
+          count: String(res.unpacked_pair_count),
+        }),
+      });
+    } catch (err) {
+      setWorkspaceErrorCode(extractInsarErrorCode(err));
+      setWorkspaceError(extractHyp3ErrorMessage(err));
+    } finally {
+      setPreparingWorkspace(false);
+    }
+  };
+
+  const loadPixelSeries = useCallback(
+    async (
+      wsPath: string,
+      row: number,
+      col: number,
+      modelOverride?: "linear" | "linear_seasonal"
+    ) => {
+      const token = pixelQueryTrackerRef.current.beginPixelQuery();
+      setQueryingPixel(true);
+      try {
+        const px = (await insarMintpyQueryPixel({
+          workspace_dir: wsPath,
+          conda_env_path: effectiveCondaPrefix,
+          row,
+          col,
+          fit_model: modelOverride ?? fitModel,
+        })) as unknown as MintpyPixelData;
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        if (px.status === "ok") {
+          setLastPickedCoords({
+            row: px.row ?? row,
+            col: px.col ?? col,
+          });
+        } else {
+          setLastPickedCoords(null);
+        }
+        setPixelData(px);
+      } catch (err) {
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        setPipelineErrorCode(extractInsarErrorCode(err));
+        setPipelineError(extractHyp3ErrorMessage(err));
+      } finally {
+        if (pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) {
+          setQueryingPixel(false);
+        }
+      }
+    },
+    [effectiveCondaPrefix, fitModel]
+  );
+
+  const loadPixelByLatLon = useCallback(
+    async (wsPath: string, lat: number, lon: number) => {
+      const token = pixelQueryTrackerRef.current.beginPixelQuery();
+      setQueryingPixel(true);
+      try {
+        const px = (await insarMintpyQueryPixel({
+          workspace_dir: wsPath,
+          conda_env_path: effectiveCondaPrefix,
+          lat,
+          lon,
+          fit_model: fitModel,
+        })) as unknown as MintpyPixelData;
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        if (px.status === "ok" && px.row != null && px.col != null) {
+          setLastPickedCoords({ row: px.row, col: px.col });
+        } else {
+          setLastPickedCoords(null);
+        }
+        setPixelData(px);
+      } catch (err) {
+        if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        setPipelineErrorCode(extractInsarErrorCode(err));
+        setPipelineError(extractHyp3ErrorMessage(err));
+      } finally {
+        if (pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) {
+          setQueryingPixel(false);
+        }
+      }
+    },
+    [effectiveCondaPrefix, fitModel]
+  );
+
+  const handleRunMintpyPipeline = async (
+    overrideParams?: Record<string, unknown>,
+    overrideWorkspaceDir?: string | null,
+    overrideManifestId?: string | null,
+    projectContext?: InsarPipelineProjectContext | null,
+  ) => {
+    const invokedFromWorkbench =
+      overrideManifestId !== undefined || overrideWorkspaceDir !== undefined;
+    const explicitWs = overrideWorkspaceDir?.trim() || "";
+    const explicitMid = overrideManifestId?.trim() || "";
+    if (invokedFromWorkbench) {
+      if (!explicitWs && !explicitMid) {
+        setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
+        return;
+      }
+    } else if (!activeStack?.mintpy_ready) {
+      return;
+    }
+
+    let resolvedStack: IfgStackSummary | null = null;
+    if (invokedFromWorkbench) {
+      if (explicitMid) {
+        let pool = manifestStacks;
+        if (!hasLoadedManifestOnce) {
+          pool = await refreshManifest();
+        }
+        resolvedStack = pool.find((st) => st.stack_id === explicitMid) ?? null;
+        if (!resolvedStack && !explicitWs) {
+          setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
+          return;
+        }
+      }
+    } else {
+      resolvedStack = activeStack;
+    }
+
+    const canProceedWithExistingWs = Boolean(explicitWs);
+    if (!resolvedStack?.mintpy_ready && !canProceedWithExistingWs) {
+      setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
+      return;
+    }
+
+    setRunningPipeline(true);
+    setPipelineError(null);
+    setPipelineErrorCode(null);
+    setPipelinePrescription(null);
+    setPipelineStatus(null);
+    setPipelinePrepDone(false);
+    setLastRunElapsedMs(null);
+    setRunStageFailure(null);
+    setRunCancelled(false);
+    setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
+    setOverviewData(null);
+    setPixelData(null);
+    setLastPickedCoords(null);
+    pixelQueryTrackerRef.current.resetOverlay();
+    setWeatherReport(null);
+    setLastExportInfo(null);
+    runStartedAtRef.current = Date.now();
+
+    let targetInputDir = "";
+    let targetWsDir = explicitWs;
+    let phase: "prepare" | "mintpy" | "post" = "prepare";
+
+    const effCohBased =
+      typeof overrideParams?.network_coherence_based === "boolean"
+        ? overrideParams.network_coherence_based
+        : networkCoherenceBased;
+    const effKeepMst =
+      typeof overrideParams?.network_keep_min_span_tree === "boolean"
+        ? overrideParams.network_keep_min_span_tree
+        : networkKeepMst;
+    const effWeightFunc =
+      typeof overrideParams?.inversion_weight_func === "string" &&
+      overrideParams.inversion_weight_func.trim()
+        ? overrideParams.inversion_weight_func.trim()
+        : inversionWeightFunc;
+    const effCohRaw =
+      typeof overrideParams?.network_min_coherence === "number"
+        ? overrideParams.network_min_coherence
+        : Number.parseFloat(coherenceThresholdText.trim());
+    const effCoh =
+      Number.isFinite(effCohRaw) && effCohRaw > 0 && effCohRaw <= 1 ? effCohRaw : 0.45;
+    const effRefLalo =
+      typeof overrideParams?.reference_lalo === "string"
+        ? overrideParams.reference_lalo.trim() || null
+        : referenceLalo.trim() || null;
+    const rawUnwrap =
+      typeof overrideParams?.unwrap_error_method === "string" &&
+      overrideParams.unwrap_error_method.trim()
+        ? overrideParams.unwrap_error_method.trim()
+        : unwrapErrorMethod;
+    const effUnwrap =
+      rawUnwrap.toLowerCase().replace(/-/g, "_") === "bridging_phase_closure"
+        ? "bridging+phase_closure"
+        : rawUnwrap;
+    const effTropo =
+      typeof overrideParams?.tropo_method === "string" && overrideParams.tropo_method.trim()
+        ? overrideParams.tropo_method.trim()
+        : tropoMethod;
+
+    const paramsSnapshot: Record<string, unknown> = {
+      network_coherence_based: effCohBased,
+      network_min_coherence: effCoh,
+      network_keep_min_span_tree: effKeepMst,
+      reference_lalo: effRefLalo ?? "",
+      unwrap_error_method: effUnwrap,
+      tropo_method: effTropo,
+      inversion_weight_func: effWeightFunc,
+    };
+
+    const makeUniqueFallbackRunId = () =>
+      `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const emitSettled = (
+      finalState: "completed" | "failed" | "cancelled",
+      settledRunId: string | null,
+      settledMintpyDir: string | null,
+      settledOverview: MintpyOverviewData | null,
+      settledQuality: InsarModeQualityVerdict | null,
+      elapsedMs: number | null,
+    ) => {
+      if (!onPipelineSettled) return;
+      const bounds = settledOverview?.map_overlay_bounds_latlon;
+      const validBounds: [number, number, number, number] | null =
+        Array.isArray(bounds) &&
+        bounds.length === 4 &&
+        bounds.every((n) => typeof n === "number" && Number.isFinite(n))
+          ? [bounds[0], bounds[1], bounds[2], bounds[3]]
+          : null;
+      const resolvedEpochCount =
+        (resolvedStack?.epoch_dates.length ?? 0) > 0
+          ? resolvedStack!.epoch_dates.length
+          : (settledOverview?.dates?.length ?? 0);
+      const resolvedPairCount = resolvedStack
+        ? Math.max(resolvedStack.products.length, resolvedStack.product_count)
+        : 0;
+      onPipelineSettled({
+        runId: settledRunId?.trim() || makeUniqueFallbackRunId(),
+        finalState,
+        workspaceDir: targetWsDir || null,
+        mintpyDir: settledMintpyDir,
+        pairCount: resolvedPairCount > 0 ? resolvedPairCount : null,
+        epochCount: resolvedEpochCount > 0 ? resolvedEpochCount : null,
+        minMmYr: settledOverview?.stats?.min_mm_yr ?? null,
+        maxMmYr: settledOverview?.stats?.max_mm_yr ?? null,
+        meanMmYr: settledOverview?.stats?.mean_mm_yr ?? null,
+        p98AbsMmYr: settledOverview?.stats?.p98_abs_mm_yr ?? null,
+        validSampledPixels: settledOverview?.stats?.valid_sampled_pixels ?? null,
+        durationMsTotal: elapsedMs,
+        colormap: settledOverview?.colormap ?? null,
+        modeQualityStatus: settledQuality?.status ?? null,
+        modeQualityVerdictId: settledQuality?.verdict_id ?? null,
+        previewPngPath: settledOverview?.preview_png_path ?? null,
+        previewPngDataUrl: settledOverview?.preview_png_data_url ?? null,
+        mapOverlayPngPath: settledOverview?.map_overlay_png_path ?? null,
+        mapOverlayBoundsLatLon: validBounds,
+        timeseriesBaseSha256: settledOverview?.provenance?.timeseries_base_sha256 ?? null,
+        paramsSnapshot,
+        projectContext: projectContext ?? null,
+      });
+    };
+
+    const cleanupStream = () => {
+      unsubPipelineRef.current?.();
+      unsubPipelineRef.current = null;
+      if (fallbackPollTimerRef.current) {
+        clearInterval(fallbackPollTimerRef.current);
+        fallbackPollTimerRef.current = null;
+      }
+    };
+
+    let lastObservedRunId: string | null = null;
+    let lastObservedMintpyDir: string | null = null;
+
+    try {
+      if (canProceedWithExistingWs && (!resolvedStack || !resolvedStack.mintpy_ready)) {
+        targetInputDir = targetWsDir;
+      } else {
+        const needsPrep =
+          !workspaceResult ||
+          workspaceResult.stack_id !== resolvedStack!.stack_id ||
+          (targetWsDir && workspaceResult.workspace_dir !== targetWsDir) ||
+          (workspaceDir.trim() && workspaceResult.workspace_dir !== workspaceDir.trim());
+        const prep = needsPrep
+          ? await prepareActiveStackWorkspace(
+              resolvedStack,
+              overrideParams,
+              invokedFromWorkbench ? overrideWorkspaceDir ?? null : undefined,
+            )
+          : workspaceResult;
+        if (!mountedRef.current) return;
+        if (needsPrep) {
+          setWorkspaceResult(prep);
+        }
+        targetInputDir = prep.effective_input_dir || prep.workspace_dir;
+        targetWsDir = prep.workspace_dir;
+        onStackOrWorkspaceBound?.({
+          stackId: resolvedStack?.stack_id ?? null,
+          workspaceDir: targetWsDir,
+        });
+      }
+      setPipelinePrepDone(true);
+      phase = "mintpy";
+
+      setActivePipelineWs(targetWsDir);
+
+      cleanupStream();
+      receivedLiveEventRef.current = false;
+      const normWs = targetWsDir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+      unsubPipelineRef.current = subscribeInsarPipelineEvents((evt) => {
+        if (!mountedRef.current) return;
+        const evtWs = evt.workspace_dir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+        if (evtWs !== normWs) return;
+        receivedLiveEventRef.current = true;
+        if (fallbackPollTimerRef.current) {
+          clearInterval(fallbackPollTimerRef.current);
+          fallbackPollTimerRef.current = null;
+        }
+        setPipelineStatus((prev) => applyInsarPipelineEvent(prev, evt, targetWsDir));
+      });
+
+      // Fallback recovery poll only if no structured host event has arrived yet
+      fallbackPollTimerRef.current = setInterval(() => {
+        if (!mountedRef.current || receivedLiveEventRef.current) return;
+        void insarMintpyGetRunStatus(targetWsDir)
+          .then((snap) => {
+            if (mountedRef.current && !receivedLiveEventRef.current) {
+              setPipelineStatus(snap);
+            }
+          })
+          .catch(() => {
+            // Early ticks before workspace mkdir are expected to miss run_status.json
+          });
+      }, 4000);
+
+      const runStatus = await insarMintpyRunPipeline({
+        input_dir: targetInputDir,
+        workspace_dir: targetWsDir,
+        params: {
+          conda_env_path: effectiveCondaPrefix,
+          network_coherence_based: effCohBased,
+          network_min_coherence: effCoh,
+          network_keep_min_span_tree: effKeepMst,
+          reference_lalo: effRefLalo,
+          unwrap_error_method: effUnwrap,
+          troposphere: effTropo,
+          tropo_method: effTropo,
+          inversion_weight_func: effWeightFunc,
+          auto_clip_align: true,
+        },
+      });
+      if (!mountedRef.current) return;
+      lastObservedRunId = runStatus.run_id || null;
+      lastObservedMintpyDir = runStatus.mintpy_dir || null;
+      setPipelineStatus(runStatus);
+      if (runStatus.state === "cancelled") {
+        setRunCancelled(true);
+        emitSettled(
+          "cancelled",
+          lastObservedRunId,
+          lastObservedMintpyDir,
+          null,
+          runStatus.mode_quality ?? null,
+          runStartedAtRef.current !== null ? Date.now() - runStartedAtRef.current : null,
+        );
+        return;
+      }
+      if (runStatus.state === "failed") {
+        if (runStatus.error) {
+          setPipelinePrescription(runStatus.error);
+        }
+        emitSettled(
+          "failed",
+          lastObservedRunId,
+          lastObservedMintpyDir,
+          null,
+          runStatus.mode_quality ?? null,
+          runStartedAtRef.current !== null ? Date.now() - runStartedAtRef.current : null,
+        );
+        return;
+      }
+      phase = "post";
+
+      // Pipeline finalizes the selected tropospheric correction into timeseries_base.h5; chain reversible corrections before querying results.
+      const tempCohNum = Number.parseFloat(tempCohText.trim());
+      const corrRes = (await insarMintpyApplyCorrections({
+        workspace_dir: targetWsDir,
+        conda_env_path: effectiveCondaPrefix,
+        reference_lalo: corrRefLalo.trim() || effRefLalo || "auto",
+        reference_date: corrRefDate.trim() || "auto",
+        deramp: corrDeramp,
+        troposphere: effTropo,
+        topographic_residual: corrTopoRes,
+        temporal_coherence_threshold:
+          Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
+      })) as MintpyCorrectionsSummary;
+      if (!mountedRef.current) return;
+      setCorrectionsReport(corrRes);
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
+      );
+
+      const ov = (await insarMintpyQueryResult({
+        workspace_dir: targetWsDir,
+        conda_env_path: effectiveCondaPrefix,
+        colormap: velocityColormap,
+        min_spatial_coh: velocityMinSpatialCoh,
+        vabs_override_mm_yr: velocityVabsOverride,
+      })) as MintpyOverviewData;
+      if (!mountedRef.current) return;
+      setOverviewData(ov);
+      const finalQuality = ov.mode_quality ?? corrRes.mode_quality ?? runStatus.mode_quality ?? null;
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: finalQuality } : prev,
+      );
+
+      const nRows = ov.shape?.[0] ?? 0;
+      const nCols = ov.shape?.[1] ?? 0;
+      if (nRows > 0 && nCols > 0) {
+        const midR = Math.floor(nRows / 2);
+        const midC = Math.floor(nCols / 2);
+        await loadPixelSeries(targetWsDir, midR, midC, fitModel);
+      }
+
+      if (!mountedRef.current) return;
+      emitTopToast({
+        tone: "success",
+        text: t("panels.hyp3.inversionPipelineDoneToast"),
+      });
+      // Stay on Step 04 so the honest pipeline timeline, warnings and logs remain
+      // visible. The user advances to Step 05 with the explicit quality-summary CTA.
+      const totalElapsed =
+        runStartedAtRef.current !== null ? Date.now() - runStartedAtRef.current : null;
+      if (totalElapsed !== null) {
+        setLastRunElapsedMs(totalElapsed);
+      }
+      emitSettled(
+        "completed",
+        lastObservedRunId,
+        lastObservedMintpyDir,
+        ov,
+        finalQuality,
+        totalElapsed,
+      );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const errCode = extractInsarErrorCode(err);
+      const errMessage = extractHyp3ErrorMessage(err);
+      const cancelled = errCode === "INSAR_RUN_CANCELLED";
+      setPipelineErrorCode(errCode);
+      setPipelineError(errMessage);
+      if (cancelled) {
+        setRunCancelled(true);
+      }
+      if (phase === "prepare") {
+        setWorkspaceErrorCode(errCode);
+        setWorkspaceError(errMessage);
+        setRunStageFailure({ stage: "workspace_prepare", cancelled });
+      } else if (phase === "post") {
+        setRunStageFailure({ stage: "post_process", cancelled });
+      }
+      // Post-processing failures must never be overwritten by the on-disk MintPy
+      // snapshot, which legitimately reports stages 2-6 as completed.
+      if (phase !== "post" && targetWsDir) {
+        try {
+          const finalSnap = await insarMintpyGetRunStatus(targetWsDir);
+          if (!mountedRef.current) return;
+          lastObservedRunId = finalSnap.run_id || lastObservedRunId;
+          lastObservedMintpyDir = finalSnap.mintpy_dir || lastObservedMintpyDir;
+          setPipelineStatus(finalSnap);
+          if (finalSnap.state === "cancelled") {
+            setRunCancelled(true);
+          }
+          if (finalSnap.error) {
+            setPipelinePrescription(finalSnap.error);
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+      emitSettled(
+        cancelled ? "cancelled" : "failed",
+        lastObservedRunId,
+        lastObservedMintpyDir,
+        null,
+        null,
+        runStartedAtRef.current !== null ? Date.now() - runStartedAtRef.current : null,
+      );
+    } finally {
+      cleanupStream();
+      if (mountedRef.current) {
+        setRunningPipeline(false);
+      }
+    }
+  };
+
+  const handleCancelMintpy = async (overrideWorkspaceDir?: string | null) => {
+    const target = overrideWorkspaceDir?.trim() || activePipelineWs;
+    if (!target) return;
+    try {
+      await insarMintpyCancelRun(target);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  useEffect(() => {
+    if (!workbenchControllerRef) return;
+    workbenchControllerRef.current = {
+      runPipeline: handleRunMintpyPipeline,
+      cancelPipeline: handleCancelMintpy,
+      hydrateWorkspace: async (wsDir: string | null) => {
+        const gen = ++hydrateGenRef.current;
+        const dGen = ++velocityDisplayGenRef.current;
+        applyingCorrectionsOpRef.current += 1;
+        setApplyingCorrections(false);
+        const trimmed = wsDir?.trim() ?? "";
+        activeWorkspaceRef.current = trimmed;
+        requestedVelocityDisplayRef.current = {
+          colormap: "turbo_r",
+          minSpatialCoh: 0.4,
+          vabsOverrideMmYr: null,
+        };
+
+        // Always clear previous project results/logs immediately on switch.
+        pixelQueryTrackerRef.current.resetOverlay();
+        setOverviewData(null);
+        setCorrectionsReport(null);
+        setPixelData(null);
+        setLastPickedCoords(null);
+        setWeatherReport(null);
+        setLastExportInfo(null);
+        setPipelineStatus(null);
+        setPipelineError(null);
+        setPipelineErrorCode(null);
+        setPipelinePrescription(null);
+        setRunStageFailure(null);
+        setRunCancelled(false);
+
+        if (!trimmed) {
+          setActivePipelineWs("");
+          setWorkspaceDir("");
+          return;
+        }
+        setActivePipelineWs(trimmed);
+        setWorkspaceDir(trimmed);
+        try {
+          const snap = await insarMintpyGetRunStatus(trimmed);
+          if (
+            !mountedRef.current ||
+            gen !== hydrateGenRef.current ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
+          setPipelineStatus(snap);
+          if (snap.state === "completed") {
+            try {
+              const reqOpts = requestedVelocityDisplayRef.current;
+              const ov = (await insarMintpyQueryResult({
+                workspace_dir: trimmed,
+                conda_env_path: effectiveCondaPrefix,
+                colormap: reqOpts.colormap,
+                min_spatial_coh: reqOpts.minSpatialCoh,
+                vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+              })) as MintpyOverviewData;
+              if (
+                mountedRef.current &&
+                gen === hydrateGenRef.current &&
+                velocityDisplayGenRef.current === dGen &&
+                activeWorkspaceRef.current === trimmed
+              ) {
+                requestedVelocityDisplayRef.current = {
+                  colormap: normalizeVelocityColormap(ov.colormap ?? reqOpts.colormap),
+                  minSpatialCoh: ov.stats?.applied_min_spatial_coh ?? reqOpts.minSpatialCoh,
+                  vabsOverrideMmYr:
+                    ov.stats?.vabs_override_mm_yr !== undefined
+                      ? (ov.stats.vabs_override_mm_yr ?? null)
+                      : reqOpts.vabsOverrideMmYr,
+                };
+                setVelocityColormap(requestedVelocityDisplayRef.current.colormap);
+                setVelocityMinSpatialCoh(requestedVelocityDisplayRef.current.minSpatialCoh);
+                setVelocityVabsOverride(requestedVelocityDisplayRef.current.vabsOverrideMmYr);
+                setOverviewData(ov);
+                setPipelineStatus((prev) =>
+                  prev
+                    ? { ...prev, mode_quality: ov.mode_quality ?? prev.mode_quality ?? null }
+                    : prev,
+                );
+              }
+            } catch {
+              // Workspace completed metadata exists even if Python overview query is unavailable.
+            }
+          }
+        } catch {
+          if (
+            !mountedRef.current ||
+            gen !== hydrateGenRef.current ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
+          // Linked workspace has no run_status.json yet; keep cleared null state.
+          setPipelineStatus(null);
+        }
+      },
+      pushOverviewToMap: (preferredTitle?: string | null) => {
+        if (!onPushToMap || !overviewData) return;
+        const rawStackName = activeStack?.name?.trim() || null;
+        const cleanTitle =
+          preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
+            ? preferredTitle.trim()
+            : rawStackName || preferredTitle?.trim() || null;
+        const overlay = buildInsarMapOverlayFromResult({
+          overview: overviewData,
+          workspaceDir: activePipelineWs,
+          condaEnvPath: effectiveCondaPrefix,
+          stackId: activeStack?.stack_id ?? null,
+          stackName: cleanTitle,
+          sourceKind: activeStack?.source_kind ?? "hyp3",
+          pipelineStatus,
+          deramp: corrDeramp,
+          troposphere: tropoMethod,
+          topographicResidual: corrTopoRes,
+        });
+        if (overlay) {
+          onPushToMap(overlay);
+        }
+      },
+      hydrateAndPushOverviewToMap: async (
+        targetWs: string | null,
+        preferredTitle?: string | null,
+        sourceKindOverride?: string | null,
+      ) => {
+        if (!onPushToMap) return;
+        const trimmed = targetWs?.trim() || "";
+        if (!trimmed) return;
+        // [R4-1 / R5-1] Bump hydrateGenRef and guard every await + final push so
+        // switching projects/workspaces or unmounting mid-flight cancels stale run A.
+        const gen = ++hydrateGenRef.current;
+        const dGen = ++velocityDisplayGenRef.current;
+        activeWorkspaceRef.current = trimmed;
+        let freshOverview: MintpyOverviewData | null = null;
+        let freshStatus: InsarPipelineRunStatus | null = null;
+        try {
+          const snap = await insarMintpyGetRunStatus(trimmed);
+          if (
+            !mountedRef.current ||
+            hydrateGenRef.current !== gen ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
+          freshStatus = snap;
+          setPipelineStatus(snap);
+          if (snap.state === "completed") {
+            const reqOpts = requestedVelocityDisplayRef.current;
+            freshOverview = (await insarMintpyQueryResult({
+              workspace_dir: trimmed,
+              conda_env_path: effectiveCondaPrefix,
+              colormap: reqOpts.colormap,
+              min_spatial_coh: reqOpts.minSpatialCoh,
+              vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+            })) as MintpyOverviewData;
+            if (
+              !mountedRef.current ||
+              hydrateGenRef.current !== gen ||
+              velocityDisplayGenRef.current !== dGen ||
+              activeWorkspaceRef.current !== trimmed
+            ) {
+              return;
+            }
+            setOverviewData(freshOverview);
+            setPipelineStatus((prev) =>
+              prev
+                ? { ...prev, mode_quality: freshOverview?.mode_quality ?? prev.mode_quality ?? null }
+                : prev,
+            );
+          }
+        } catch {
+          return;
+        }
+        if (
+          !freshOverview ||
+          !mountedRef.current ||
+          hydrateGenRef.current !== gen ||
+          velocityDisplayGenRef.current !== dGen ||
+          activeWorkspaceRef.current !== trimmed
+        ) {
+          return;
+        }
+        const rawStackName = activeStack?.name?.trim() || null;
+        const cleanTitle =
+          preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
+            ? preferredTitle.trim()
+            : rawStackName || preferredTitle?.trim() || null;
+        const overlay = buildInsarMapOverlayFromResult({
+          overview: freshOverview,
+          workspaceDir: trimmed,
+          condaEnvPath: effectiveCondaPrefix,
+          stackId: activeStack?.stack_id ?? null,
+          stackName: cleanTitle,
+          sourceKind: sourceKindOverride?.trim() || activeStack?.source_kind || "hyp3",
+          pipelineStatus: freshStatus,
+          deramp: corrDeramp,
+          troposphere: tropoMethod,
+          topographicResidual: corrTopoRes,
+        });
+        if (overlay && mountedRef.current && hydrateGenRef.current === gen) {
+          onPushToMap(overlay);
+        }
+      },
+      updateVelocityDisplay: async (patch, workspaceDirOverride) => {
+        const baseReq = requestedVelocityDisplayRef.current;
+        const nextColormap =
+          patch.colormap !== undefined
+            ? normalizeVelocityColormap(patch.colormap)
+            : baseReq.colormap;
+        const nextMinCoh =
+          patch.minSpatialCoh !== undefined ? patch.minSpatialCoh : baseReq.minSpatialCoh;
+        const nextVabsOverride =
+          patch.vabsOverrideMmYr !== undefined
+            ? patch.vabsOverrideMmYr
+            : baseReq.vabsOverrideMmYr;
+        requestedVelocityDisplayRef.current = {
+          colormap: nextColormap,
+          minSpatialCoh: nextMinCoh,
+          vabsOverrideMmYr: nextVabsOverride,
+        };
+        const trimmed = workspaceDirOverride?.trim() || activePipelineWs.trim();
+        if (!trimmed) {
+          setVelocityColormap(nextColormap);
+          setVelocityMinSpatialCoh(nextMinCoh);
+          setVelocityVabsOverride(nextVabsOverride);
+          return;
+        }
+        // Carbon Major-1 / Codex M3 + R2-1 + R2-m2: merge rapid clicks against
+        // requestedVelocityDisplayRef, NEVER mutate rendered legend before PNG returns,
+        // and interlock workspace + hydrateGen + displayGen after await.
+        const hGen = hydrateGenRef.current;
+        const gen = ++velocityDisplayGenRef.current;
+        try {
+          const ov = (await insarMintpyQueryResult({
+            workspace_dir: trimmed,
+            conda_env_path: effectiveCondaPrefix,
+            colormap: nextColormap,
+            min_spatial_coh: nextMinCoh,
+            vabs_override_mm_yr: nextVabsOverride,
+          })) as MintpyOverviewData;
+          if (
+            !mountedRef.current ||
+            velocityDisplayGenRef.current !== gen ||
+            hydrateGenRef.current !== hGen ||
+            activeWorkspaceRef.current !== trimmed
+          ) {
+            return;
+          }
+          setVelocityColormap(normalizeVelocityColormap(ov.colormap ?? nextColormap));
+          setVelocityMinSpatialCoh(ov.stats?.applied_min_spatial_coh ?? nextMinCoh);
+          setVelocityVabsOverride(
+            ov.stats?.vabs_override_mm_yr !== undefined
+              ? (ov.stats.vabs_override_mm_yr ?? null)
+              : nextVabsOverride,
+          );
+          setOverviewData(ov);
+        } catch {
+          // Keep previous rendered preview & colorbar strictly in lockstep on error.
+        }
+      },
+      importLocalDir: async () => {
+        await handleBrowseLocalManifestDir();
+      },
+      verifyStack: async (stackId: string) => {
+        let pool = manifestStacks;
+        if (!hasLoadedManifestOnce) {
+          pool = await refreshManifest();
+        }
+        const target = pool.find((st) => st.stack_id === stackId);
+        if (target) {
+          await handleVerifyStack(target);
+        }
+      },
+      prepareWorkspace: async (stackId: string) => {
+        let pool = manifestStacks;
+        if (!hasLoadedManifestOnce) {
+          pool = await refreshManifest();
+        }
+        const target = pool.find((st) => st.stack_id === stackId);
+        if (!target) return;
+        await handlePrepareWorkspace(target);
+      },
+      syncEffectiveParams: (eff: Record<string, unknown>) => {
+        if (typeof eff.network_coherence_based === "boolean") {
+          setNetworkCoherenceBased(eff.network_coherence_based);
+        }
+        if (typeof eff.network_keep_min_span_tree === "boolean") {
+          setNetworkKeepMst(eff.network_keep_min_span_tree);
+        }
+        if (typeof eff.inversion_weight_func === "string" && eff.inversion_weight_func.trim()) {
+          setInversionWeightFunc(eff.inversion_weight_func.trim());
+        }
+        if (typeof eff.network_min_coherence === "number" && Number.isFinite(eff.network_min_coherence)) {
+          setCoherenceThresholdText(String(eff.network_min_coherence));
+        }
+        if (typeof eff.reference_lalo === "string") {
+          setReferenceLalo(eff.reference_lalo);
+        }
+        if (typeof eff.unwrap_error_method === "string" && eff.unwrap_error_method.trim()) {
+          const norm = eff.unwrap_error_method.trim();
+          setUnwrapErrorMethod(
+            (norm === "bridging+phase_closure" ? "bridging+phase_closure" : norm) as
+              | Hyp3MintpyUnwrapErrorMethod
+              | "bridging+phase_closure",
+          );
+        }
+        if (typeof eff.tropo_method === "string" && eff.tropo_method.trim()) {
+          setTropoMethod(eff.tropo_method.trim() as Hyp3MintpyTropoMethod);
+        }
+      },
+    };
+    return () => {
+      if (workbenchControllerRef) workbenchControllerRef.current = null;
+    };
+  });
+
+  const handleReapplyCorrections = async () => {
+    const capturedWorkspace = activePipelineWs.trim();
+    if (!capturedWorkspace) return;
+    const hGen = hydrateGenRef.current;
+    const opId = ++applyingCorrectionsOpRef.current;
+    setApplyingCorrections(true);
+    setPipelineError(null);
+    setPipelineErrorCode(null);
+    try {
+      const tempCohNum = Number.parseFloat(tempCohText.trim());
+      const corrRes = (await insarMintpyApplyCorrections({
+        workspace_dir: capturedWorkspace,
+        conda_env_path: effectiveCondaPrefix,
+        reference_lalo: corrRefLalo.trim() || "auto",
+        reference_date: corrRefDate.trim() || "auto",
+        deramp: corrDeramp,
+        troposphere: tropoMethod,
+        topographic_residual: corrTopoRes,
+        temporal_coherence_threshold:
+          Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
+      })) as MintpyCorrectionsSummary;
+      if (
+        !mountedRef.current ||
+        activeWorkspaceRef.current !== capturedWorkspace ||
+        hydrateGenRef.current !== hGen
+      ) {
+        return;
+      }
+      setCorrectionsReport(corrRes);
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
+      );
+
+      // Codex R3-1: claim a fresh display generation AFTER applyCorrections resolves
+      // and query with the latest requested display options so concurrent colormap/filter
+      // clicks never leave pre-correction velocities rendered.
+      const reqOpts = requestedVelocityDisplayRef.current;
+      const postDisplayGen = ++velocityDisplayGenRef.current;
+      const ov = (await insarMintpyQueryResult({
+        workspace_dir: capturedWorkspace,
+        conda_env_path: effectiveCondaPrefix,
+        colormap: reqOpts.colormap,
+        min_spatial_coh: reqOpts.minSpatialCoh,
+        vabs_override_mm_yr: reqOpts.vabsOverrideMmYr,
+      })) as MintpyOverviewData;
+      if (
+        !mountedRef.current ||
+        activeWorkspaceRef.current !== capturedWorkspace ||
+        hydrateGenRef.current !== hGen ||
+        velocityDisplayGenRef.current !== postDisplayGen
+      ) {
+        return;
+      }
+      setOverviewData(ov);
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: ov.mode_quality ?? corrRes.mode_quality ?? null } : prev,
+      );
+
+      if (lastPickedCoords) {
+        await loadPixelSeries(capturedWorkspace, lastPickedCoords.row, lastPickedCoords.col);
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        activeWorkspaceRef.current === capturedWorkspace &&
+        hydrateGenRef.current === hGen
+      ) {
+        setPipelineErrorCode(extractInsarErrorCode(err));
+        setPipelineError(extractHyp3ErrorMessage(err));
+      }
+    } finally {
+      // Codex R3-2: clear only if this operation still owns applyingCorrections,
+      // while hydrateWorkspace resets applyingCorrections immediately on A->B switch.
+      if (mountedRef.current && applyingCorrectionsOpRef.current === opId) {
+        setApplyingCorrections(false);
+      }
+    }
+  };
+
+  const handleCheckWeather = async () => {
+    if (!overviewData?.dates || overviewData.dates.length === 0) return;
+    setCheckingWeather(true);
+    setPipelineError(null);
+    setPipelineErrorCode(null);
+    try {
+      let lat = pixelData?.status === "ok" ? pixelData.lat : undefined;
+      let lon = pixelData?.status === "ok" ? pixelData.lon : undefined;
+      if (lat == null || lon == null) {
+        const b = overviewData.bounds_latlon;
+        if (b && b.length >= 4) {
+          lat = (b[0] + b[2]) / 2;
+          lon = (b[1] + b[3]) / 2;
+        }
+      }
+      if (lat == null || lon == null) {
+        throw new Error("缺少 WGS84 坐标以查询过境天气");
+      }
+      const report = await insarCheckTransitWeather({
+        latitude: lat,
+        longitude: lon,
+        dates: overviewData.dates,
+        workspace_dir: activePipelineWs || undefined,
+      });
+      setWeatherReport(report);
+    } catch (err) {
+      setPipelineErrorCode(extractInsarErrorCode(err));
+      setPipelineError(extractHyp3ErrorMessage(err));
+    } finally {
+      setCheckingWeather(false);
+    }
+  };
+
+  const handleExportFormat = async (
+    fmt: "geotiff" | "gpkg" | "shp" | "csv" | "qc_brief"
+  ) => {
+    if (!activePipelineWs) return;
+    setExportingFormat(fmt);
+    setPipelineError(null);
+    setPipelineErrorCode(null);
+    const extMap = {
+      geotiff: "velocity.tif",
+      gpkg: "velocity.gpkg",
+      shp: "velocity.shp",
+      csv: "pixel_timeseries.csv",
+      qc_brief: "processing_qc_brief.md",
+    };
+    const sep = activePipelineWs.includes("\\") ? "\\" : "/";
+    const outPath = `${activePipelineWs.replace(/[\\/]+$/, "")}${sep}exports${sep}${extMap[fmt]}`;
+    try {
+      const res = await insarMintpyExport({
+        workspace_dir: activePipelineWs,
+        format: fmt,
+        output_path: outPath,
+        conda_env_path: effectiveCondaPrefix,
+        max_points: 2000,
+        row: lastPickedCoords?.row,
+        col: lastPickedCoords?.col,
+        fit_model: fitModel,
+      });
+      const outStr = String(res.output_path || outPath);
+      const sizeNum = Number(res.size_bytes || 0);
+      setLastExportInfo({ format: fmt, output_path: outStr, size_bytes: sizeNum });
+      emitTopToast({
+        tone: "success",
+        text: t("panels.hyp3.inversionExportSuccess", {
+          format: fmt,
+          path: outStr,
+          size: formatBytes(sizeNum),
+        }),
+      });
+    } catch (err) {
+      setPipelineErrorCode(extractInsarErrorCode(err));
+      setPipelineError(extractHyp3ErrorMessage(err));
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
+  const handleOpenWorkspaceDir = async () => {
+    const dir = workspaceResult?.workspace_dir || activePipelineWs;
+    if (!dir) return;
+    setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
+    try {
+      if (usingBridgeFallback && !hasIfgManifestTestAdapterForTests()) {
+        await hyp3OpenOutputDir(deployment, null, dir);
+      } else {
+        await ifgManifestOpenDir({
+          stack_id: activeStack?.stack_id ?? null,
+          workspace_dir: dir,
+        });
+      }
+    } catch (err) {
+      setWorkspaceErrorCode(extractInsarErrorCode(err));
+      setWorkspaceError(extractHyp3ErrorMessage(err));
+    }
+  };
+
+  const handleExportCfg = () => {
+    if (!activeStack) return;
+    const hyp3Unwrap: Hyp3MintpyUnwrapErrorMethod =
+      unwrapErrorMethod === "bridging+phase_closure" ? "bridging_phase_closure" : unwrapErrorMethod;
+    const bundle = generateMintpyPrepBundle(activeStack.name, {
+      useGacos: tropoMethod === "gacos",
+      tropoMethod,
+      unwrapErrorMethod: hyp3Unwrap,
+      outputDir: defaultOutputDir,
+      hasConncomp: activeStack.has_conncomp_all,
+      hasLvPhi: activeStack.has_lv_phi_any,
+    });
+    triggerTextFileDownload(
+      "smallbaselineApp.cfg",
+      bundle.cfgText,
+      "text/plain;charset=utf-8"
+    );
+    emitTopToast({
+      tone: "success",
+      text: t("panels.hyp3.inversionExportCfgSuccess"),
+    });
+  };
+
+  const handleExportPrepScript = () => {
+    if (!activeStack) return;
+    const hyp3Unwrap: Hyp3MintpyUnwrapErrorMethod =
+      unwrapErrorMethod === "bridging+phase_closure" ? "bridging_phase_closure" : unwrapErrorMethod;
+    const bundle = generateMintpyPrepBundle(activeStack.name, {
+      useGacos: tropoMethod === "gacos",
+      tropoMethod,
+      unwrapErrorMethod: hyp3Unwrap,
+      outputDir: defaultOutputDir,
+      hasConncomp: activeStack.has_conncomp_all,
+      hasLvPhi: activeStack.has_lv_phi_any,
+    });
+    triggerTextFileDownload(
+      "prepare_hyp3_for_mintpy.py",
+      bundle.prepScriptText,
+      "text/x-python;charset=utf-8"
+    );
+    emitTopToast({
+      tone: "success",
+      text: t("panels.hyp3.inversionExportPrepSuccess"),
+    });
+  };
+
+  const canRunMintpy =
+    !runningPipeline &&
+    Boolean(activeStack && activeStack.mintpy_ready);
+
+  const totalStageDurationMs = useMemo(
+    () => (pipelineStatus?.stages ?? []).reduce((sum, s) => sum + (s.duration_ms || 0), 0),
+    [pipelineStatus?.stages]
+  );
+
+  const modeQualityVerdict = useMemo(
+    () =>
+      selectCanonicalInsarModeQuality(
+        overviewData?.mode_quality,
+        correctionsReport?.mode_quality,
+        pipelineStatus?.mode_quality,
+      ),
+    [overviewData?.mode_quality, correctionsReport?.mode_quality, pipelineStatus?.mode_quality],
+  );
+
+  const effectiveRunState = useMemo(
+    () =>
+      resolveInsarEffectiveRunState({
+        runningPipeline,
+        pipelineState: pipelineStatus?.state ?? null,
+        runStageFailure,
+        runCancelled,
+      }),
+    [pipelineStatus?.state, runCancelled, runStageFailure, runningPipeline],
+  );
+
+  const step04RunCompleted =
+    effectiveRunState === "completed" && Boolean(overviewData && activePipelineWs);
+
+  const troposphereModeLabel = useMemo(() => {
+    if (tropoMethod === "no") return t("panels.hyp3.pipelineStepTroposphereSkipped");
+    if (tropoMethod === "pyaps") return t("panels.hyp3.inversionTropoPyaps");
+    if (tropoMethod === "opera") return t("panels.hyp3.inversionTropoOpera");
+    if (tropoMethod === "gacos") return t("panels.hyp3.inversionTropoGacos");
+    return t("panels.hyp3.inversionTropoHeightCorrelation");
+  }, [tropoMethod, t]);
+
+  const displayPipelineStages = useMemo(() => {
+    const stageRecords = pipelineStatus?.stages ?? [];
+    const anyStageStarted = stageRecords.length > 0 || Boolean(pipelineStatus?.current_step);
+    const prepRunning =
+      preparingWorkspace || (runningPipeline && !pipelinePrepDone && !anyStageStarted);
+    const prepCompleted = pipelinePrepDone || Boolean(workspaceResult) || anyStageStarted;
+    const prepFailed =
+      runStageFailure?.stage === "workspace_prepare" ||
+      (Boolean(workspaceError) && !prepCompleted);
+    const postRunning = runningPipeline && pipelineStatus?.state === "completed";
+    const postFailed =
+      (runStageFailure?.stage === "post_process" && !runStageFailure.cancelled) ||
+      (pipelineStatus?.state === "failed" &&
+        pipelineStatus?.current_step === "post_process");
+    const postCancelled =
+      (runStageFailure?.stage === "post_process" &&
+        Boolean(runStageFailure.cancelled)) ||
+      (effectiveRunState === "cancelled" &&
+        (pipelineStatus?.state === "completed" ||
+          pipelineStatus?.current_step === "post_process"));
+    const postCompleted = effectiveRunState === "completed";
+
+    return INSAR_PIPELINE_DISPLAY_STAGES.map((meta) => {
+      if (meta.key === "workspace_prepare") {
+        const stepState = prepFailed
+          ? "failed"
+          : prepRunning
+            ? "running"
+            : prepCompleted
+              ? "completed"
+              : "pending";
+        return {
+          key: meta.key,
+          label: t(meta.labelKey),
+          stepState: stepState as
+            | "pending"
+            | "running"
+            | "completed"
+            | "cached"
+            | "failed"
+            | "cancelled"
+            | "skipped",
+          durationMs: undefined as number | undefined,
+        };
+      }
+      if (meta.key === "post_process") {
+        // Stage 8 only turns failed when the post-MintPy corrections/query failed;
+        // an earlier MintPy stage failure leaves it pending.
+        const stepState = postFailed
+          ? "failed"
+          : postCancelled
+            ? "cancelled"
+            : postRunning
+              ? "running"
+              : postCompleted
+                ? "completed"
+                : "pending";
+        return {
+          key: meta.key,
+          label: t(meta.labelKey),
+          stepState: stepState as
+            | "pending"
+            | "running"
+            | "completed"
+            | "cached"
+            | "failed"
+            | "cancelled"
+            | "skipped",
+          durationMs: undefined as number | undefined,
+        };
+      }
+      const matched = stageRecords.find((s) => s.step === meta.key);
+      const isRunningStep = runningPipeline && pipelineStatus?.current_step === meta.key;
+      const isFailedStep =
+        effectiveRunState === "failed" &&
+        pipelineStatus?.state === "failed" &&
+        pipelineStatus?.current_step === meta.key;
+      const isCancelledStep =
+        effectiveRunState === "cancelled" &&
+        (pipelineStatus?.current_step === meta.key ||
+          matched?.status === "cancelled" ||
+          matched?.status === "running");
+      const label =
+        meta.key === "correct_troposphere"
+          ? `${t(meta.labelKey)} · ${troposphereModeLabel}`
+          : t(meta.labelKey);
+      const stepState = isCancelledStep
+        ? "cancelled"
+        : isRunningStep
+          ? "running"
+          : matched?.status === "completed"
+            ? "completed"
+            : matched?.status === "skipped_cached"
+              ? "cached"
+              : matched?.status === "skipped_disabled" || matched?.status === "skipped"
+                ? "skipped"
+                : meta.key === "correct_troposphere" &&
+                    tropoMethod === "no" &&
+                    effectiveRunState === "completed" &&
+                    !matched
+                  ? "skipped"
+                  : matched?.status === "failed"
+                    ? "failed"
+                    : matched?.status === "cancelled"
+                      ? "cancelled"
+                      : isFailedStep
+                        ? "failed"
+                        : matched?.status === "running"
+                          ? "running"
+                          : "pending";
+      return {
+        key: meta.key,
+        label,
+        stepState: stepState as
+          | "pending"
+          | "running"
+          | "completed"
+          | "cached"
+          | "failed"
+          | "cancelled"
+          | "skipped",
+        durationMs: matched?.duration_ms,
+      };
+    });
+  }, [
+    effectiveRunState,
+    pipelinePrepDone,
+    pipelineStatus,
+    preparingWorkspace,
+    runStageFailure,
+    runningPipeline,
+    t,
+    tropoMethod,
+    troposphereModeLabel,
+    workspaceError,
+    workspaceResult,
+  ]);
+
+  const pipelineStateLabel =
+    effectiveRunState === "completed"
+      ? t("panels.hyp3.pipelineStatusCompleted")
+      : effectiveRunState === "failed"
+        ? t("panels.hyp3.pipelineStatusFailed")
+        : effectiveRunState === "cancelled"
+          ? t("panels.hyp3.pipelineStatusCancelled")
+          : effectiveRunState === "running"
+            ? t("panels.hyp3.pipelineStatusRunning")
+            : null;
+
+  const step04ElapsedMs = lastRunElapsedMs ?? totalStageDurationMs;
+
+  const diagnosticCount =
+    (manifestError ? 1 : 0) +
+    (pipelineError ? 1 : 0) +
+    (workspaceError ? 1 : 0) +
+    (activeStack?.warnings.length ?? 0);
+
+  return (
+    <div
+      data-testid="insar-inversion-tab"
+      className="flex-1 min-h-0 flex flex-col overflow-hidden bg-sp-surface text-sp-text"
+    >
+      {/* Standalone fallback sub-step bar when mounted outside InsarProcessingPage */}
+      {!controlledByParent && (
+        <div
+          data-testid="insar-standalone-stepbar"
+          className="h-10 shrink-0 border-b border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-1.5">
+            {(
+              [
+                { key: "03", titleKey: "panels.hyp3.workflowStep03Title" },
+                { key: "04", titleKey: "panels.hyp3.workflowStep04Title" },
+                { key: "05", titleKey: "panels.hyp3.workflowStep05Title" },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                data-testid={`insar-standalone-step-${item.key}`}
+                onClick={() => selectSubStep(item.key)}
+                className={cn(
+                  "h-7 px-2.5 rounded-sp-sm border text-[12px] font-medium cursor-pointer transition-colors",
+                  currentStep === item.key
+                    ? "border-sp-accent-fill bg-sp-selected text-sp-text font-semibold"
+                    : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover"
+                )}
+              >
+                {item.key} {t(item.titleKey)}
+              </button>
+            ))}
+          </div>
+          {onGoToJobs && (
+            <button
+              type="button"
+              onClick={onGoToJobs}
+              className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+            >
+              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>{t("panels.hyp3.inversionManageJobsBtn")}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* MODULE 03: Stack Manifest & Workspace Prep (Calm 2-Column Workspace) */}
+      {currentStep === "03" && (
+        <div
+          data-testid="insar-module-03-view"
+          className="flex-1 min-h-0 flex overflow-hidden"
+        >
+          {/* Left Primary Column: Stack List + Local Import + Verify + Details */}
+          <div className="flex-1 min-w-0 flex flex-col overflow-hidden bg-sp-surface">
+            <div className="shrink-0 border-b border-sp-line bg-sp-canvas/60 px-4 py-2.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[13px] font-semibold text-sp-text truncate">
+                  {t("panels.hyp3.manifestTitle")}
+                </span>
+                <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-mono font-semibold tabular-nums text-sp-text-secondary">
+                  {manifestStacks.length}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="insar-manifest-import-btn"
+                onClick={() => setImportPanelOpen((prev) => !prev)}
+                className="eo-settings-btn-secondary h-7 px-2.5 text-[12px] whitespace-nowrap shrink-0"
+              >
+                <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{t("panels.hyp3.manifestImportBtn")}</span>
+              </button>
+            </div>
+
+            {importPanelOpen && (
+              <div
+                data-testid="insar-manifest-import-bar"
+                className="shrink-0 border-b border-sp-line bg-sp-canvas px-4 py-2.5 space-y-2"
+              >
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    data-testid="insar-manifest-import-path-input"
+                    value={importDirText}
+                    onChange={(e) => setImportDirText(e.target.value)}
+                    placeholder={t("panels.hyp3.manifestImportPathPlaceholder")}
+                    className="eo-settings-input h-8 flex-1 min-w-0 px-2.5 font-mono text-[12px]"
+                  />
+                  <button
+                    type="button"
+                    data-testid="insar-manifest-browse-btn"
+                    disabled={importingLocal}
+                    onClick={() => void handleBrowseLocalManifestDir()}
+                    aria-label={t("panels.hyp3.changeDirBtn")}
+                    className="eo-settings-btn-secondary h-8 w-8 !px-0 shrink-0"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="insar-manifest-import-submit-btn"
+                    disabled={importingLocal || !importDirText.trim()}
+                    onClick={() => void importFolderPath(importDirText)}
+                    className="eo-settings-btn-primary h-8 px-3 text-[12px] whitespace-nowrap disabled:opacity-45"
+                  >
+                    {importingLocal
+                      ? t("panels.hyp3.manifestImportingBtn")
+                      : t("panels.hyp3.manifestImportSubmitBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="insar-manifest-import-cancel-btn"
+                    onClick={() => setImportPanelOpen(false)}
+                    className="eo-settings-btn-secondary h-8 px-2.5 text-[12px] whitespace-nowrap"
+                  >
+                    {t("panels.hyp3.manifestImportCancelBtn")}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+              {manifestError && (
+                <div
+                  role="alert"
+                  data-testid="insar-manifest-error-alert"
+                  className="flex items-start gap-2 rounded-sp-md border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>{manifestError}</span>
+                </div>
+              )}
+
+              {manifestStacks.length === 0 ? (
+                <div data-testid="insar-inversion-empty-stacks" className="py-8">
+                  <EmptyState
+                    kind="first-use"
+                    size="page"
+                    visual={<EmptyStateIcon name="layers" size={48} />}
+                    title={
+                      loadingManifest
+                        ? t("panels.hyp3.manifestImportingBtn")
+                        : t("panels.hyp3.manifestEmptyTitle")
+                    }
+                    primaryAction={{
+                      label: t("panels.hyp3.manifestImportBtn"),
+                      onClick: () => setImportPanelOpen(true),
+                    }}
+                  />
+                </div>
+              ) : (
+                <div
+                  data-testid="insar-inversion-batch-list"
+                  className="divide-y divide-sp-line rounded-sp-md border border-sp-line bg-sp-card overflow-hidden"
+                >
+                  {manifestStacks.map((stack) => {
+                    const selected = activeStack?.stack_id === stack.stack_id;
+                    const hasPathErr = stack.missing_path_count > 0;
+                    const hasCorrupt = stack.corrupt_count > 0;
+                    const hasLayerErr = stack.incomplete_layer_count > 0;
+                    const hasGeomErr =
+                      stack.geometry_status === "crs_mismatch" ||
+                      stack.geometry_status === "no_overlap";
+                    const isDisplacementProduct =
+                      stack.product_family === "displacement_product";
+                    const isExternalFormat =
+                      isDisplacementProduct ||
+                      stack.source_kind === "licsar" ||
+                      stack.source_kind === "aria_gunw";
+                    const statusBadgeClass =
+                      hasCorrupt || hasPathErr || hasGeomErr
+                        ? "bg-sp-danger-bg text-sp-danger-text"
+                        : isExternalFormat
+                          ? "border border-sp-line bg-sp-surface text-sp-text-secondary"
+                          : hasLayerErr
+                            ? "bg-sp-warning-bg text-sp-warning-text"
+                            : "bg-sp-success-bg text-sp-success-text";
+                    const statusBadgeLabel = hasCorrupt
+                      ? t("panels.hyp3.manifestStatusCorrupt", {
+                          count: String(stack.corrupt_count),
+                        })
+                      : hasPathErr
+                        ? t("panels.hyp3.manifestStatusMissingPath", {
+                            count: String(stack.missing_path_count),
+                          })
+                        : stack.geometry_status === "crs_mismatch"
+                          ? t("panels.hyp3.manifestStatusCrsMismatch")
+                          : stack.geometry_status === "no_overlap"
+                            ? t("panels.hyp3.manifestStatusNoOverlap")
+                            : isDisplacementProduct
+                              ? t("panels.hyp3.manifestStatusDisplacementProduct")
+                              : isExternalFormat
+                                ? t("panels.hyp3.manifestStatusExternalFormat")
+                                : hasLayerErr
+                                  ? t("panels.hyp3.manifestStatusIncomplete", {
+                                      count: String(stack.incomplete_layer_count),
+                                    })
+                                  : t("panels.hyp3.manifestStatusReady");
+
+                    return (
+                      <button
+                        key={stack.stack_id}
+                        type="button"
+                        data-testid={`insar-inversion-batch-${stack.name}`}
+                        data-stack-id={stack.stack_id}
+                        onClick={() => onSelectBatchName(stack.stack_id)}
+                        className={cn(
+                          "w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left text-[12px] transition-colors cursor-pointer border-l-2",
+                          selected
+                            ? "border-l-sp-accent-fill bg-sp-selected"
+                            : "border-l-transparent hover:bg-sp-hover"
+                        )}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-sp-text truncate">
+                              {stack.name}
+                            </span>
+                            <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary">
+                              {t(manifestSourceLabelKey(stack.source_kind))}
+                            </span>
+                            <span
+                              className={cn(
+                                "rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold",
+                                statusBadgeClass
+                              )}
+                            >
+                              {statusBadgeLabel}
+                            </span>
+                            {stack.has_conncomp_all && (
+                              <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary">
+                                conncomp
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-xs text-sp-text-muted tabular-nums truncate">
+                            {t("panels.hyp3.manifestPairStats", {
+                              ready: String(stack.ready_product_count),
+                              total: String(stack.product_count),
+                              size: formatBytes(stack.total_bytes),
+                            })}
+                            {stack.epoch_dates.length >= 2
+                              ? ` · ${stack.epoch_dates[0]}–${stack.epoch_dates[stack.epoch_dates.length - 1]}`
+                              : ""}
+                            {stack.crs_epsg ? ` · EPSG:${stack.crs_epsg}` : ""}
+                          </div>
+                        </div>
+                        {selected && (
+                          <CheckCircle2
+                            className="h-4 w-4 shrink-0 text-sp-success-text"
+                            strokeWidth={1.75}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Selected Stack Integrity Actions & Products Manifest */}
+              {activeStack && !usingBridgeFallback && (
+                <div
+                  data-testid="insar-manifest-selected-bar"
+                  className="rounded-sp-md border border-sp-line bg-sp-card p-3 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      className="font-mono text-xs text-sp-text-muted truncate min-w-0 flex-1"
+                      title={activeStack.root_dir ?? undefined}
+                    >
+                      {activeStack.root_dir ? activeStack.root_dir : activeStack.name}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="insar-manifest-verify-btn"
+                        disabled={verifyingStackId === activeStack.stack_id}
+                        onClick={() => void handleVerifyStack(activeStack)}
+                        className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        <span>
+                          {verifyingStackId === activeStack.stack_id
+                            ? t("panels.hyp3.manifestVerifyingBtn")
+                            : t("panels.hyp3.manifestVerifyBtn")}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="insar-manifest-remove-btn"
+                        disabled={removingStackId === activeStack.stack_id}
+                        title={t("panels.hyp3.manifestRemoveTitle")}
+                        onClick={() => void handleRemoveStack(activeStack)}
+                        className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap text-sp-danger-text"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        <span>{t("panels.hyp3.manifestRemoveBtn")}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {activeStack.warnings.length > 0 && (
+                    <div
+                      data-testid="insar-manifest-warning-banner"
+                      className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-1.5 space-y-0.5 text-xs text-sp-warning-text"
+                    >
+                      {activeStack.warnings.map((w, idx) => (
+                        <div key={idx}>{w}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {activeStack.products.length > 0 && (
+                    <details
+                      data-testid="insar-manifest-products-details"
+                      className="text-xs text-sp-text-secondary"
+                    >
+                      <summary className="cursor-pointer font-semibold text-sp-text-secondary select-none">
+                        {t("panels.hyp3.manifestProductsSummary", {
+                          count: String(activeStack.products.length),
+                        })}
+                      </summary>
+                      <div className="mt-2 space-y-1 max-h-44 overflow-y-auto">
+                        {activeStack.products.map((prod: IfgProductEntry) => {
+                          const statusKey =
+                            prod.disk_status === "ready"
+                              ? "panels.hyp3.manifestEntryReady"
+                              : prod.disk_status === "incomplete_layers"
+                                ? "panels.hyp3.manifestEntryIncomplete"
+                                : prod.disk_status === "corrupt" ||
+                                    prod.disk_status === "checksum_mismatch"
+                                  ? "panels.hyp3.manifestEntryCorrupt"
+                                  : "panels.hyp3.manifestEntryMissing";
+                          return (
+                            <div
+                              key={prod.product_id}
+                              className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5 font-mono text-xs"
+                            >
+                              <span className="truncate min-w-0 flex-1 text-sp-text">
+                                {prod.display_name}
+                              </span>
+                              {!prod.layers.conncomp && (
+                                <span className="rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-sp-warning-text shrink-0">
+                                  {t("panels.hyp3.manifestLayerNoConncomp")}
+                                </span>
+                              )}
+                              <span
+                                className={cn(
+                                  "rounded-sp-sm px-1.5 py-0.5 font-semibold shrink-0",
+                                  prod.disk_status === "ready"
+                                    ? "bg-sp-success-bg text-sp-success-text"
+                                    : "bg-sp-warning-bg text-sp-warning-text"
+                                )}
+                              >
+                                {t(statusKey)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right Panel: Workspace Directory + Collapsed Secondary Script Tools + Next CTA */}
+          {step03RightPaneOpen && (
+          <aside
+            data-testid="insar-step03-right-pane"
+            className="w-[316px] xl:w-[344px] shrink-0 border-l border-sp-line bg-sp-canvas flex flex-col min-h-0"
+          >
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3.5">
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <Layers className="h-3.5 w-3.5 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+                  <span className="text-[12.5px] font-semibold text-sp-text">
+                    {t("panels.hyp3.workflowStep03Title")}
+                  </span>
+                </div>
+                <div className="text-xs text-sp-text-muted truncate">
+                  {activeStack
+                    ? t("panels.hyp3.inversionSelectedBatchHint", { name: activeStack.name })
+                    : t("panels.hyp3.inversionNoBatchSelectedHint")}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="insar-workspace-dir-input"
+                    className="text-[12px] font-medium text-sp-text-secondary"
+                  >
+                    {t("panels.hyp3.inversionWorkspaceDirLabel")}
+                  </label>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintWorkspaceDir")}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="insar-workspace-dir-input"
+                    data-testid="insar-workspace-dir-input"
+                    type="text"
+                    value={workspaceDir}
+                    onChange={(e) => setWorkspaceDir(e.target.value)}
+                    placeholder={
+                      defaultOutputDir ||
+                      t("panels.hyp3.inversionWorkspaceDirPlaceholder")
+                    }
+                    className="eo-settings-input h-8 flex-1 min-w-0 px-2.5 font-mono text-[12px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleBrowseWorkspaceDir()}
+                    aria-label={t("panels.hyp3.changeDirBtn")}
+                    className="eo-settings-btn-secondary h-8 w-8 !px-0 shrink-0"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                </div>
+              </div>
+
+              {(!activeStack ||
+                activeStack.source_kind === "local_dir" ||
+                activeStack.source_kind === "local_isce") && (
+                <details
+                  data-testid="insar-local-safe-preflight"
+                  open={localSafePreflightOpen}
+                  onToggle={(e) =>
+                    setLocalSafePreflightOpen((e.currentTarget as HTMLDetailsElement).open)
+                  }
+                  className="border-t border-sp-line pt-3 space-y-2"
+                >
+                  <summary className="cursor-pointer text-xs font-semibold text-sp-text-secondary select-none">
+                    {t("panels.hyp3.localSafePreflightTitle")}
+                  </summary>
+                  {localSafePreflightOpen && (
+                    <div className="pt-2">
+                      <BurstSafePreflightCard
+                        onOpenRuntimeSettings={onOpenRuntimeSettings}
+                        onOpenInsarHyp3={onOpenInsarHyp3}
+                      />
+                    </div>
+                  )}
+                </details>
+              )}
+
+              {/* Collapsed-by-default Secondary Workspace & CLI Script Export */}
+              <details
+                data-testid="insar-secondary-scripts-details"
+                open={Boolean(workspaceResult) || undefined}
+                className="border-t border-sp-line pt-3 space-y-2"
+              >
+                <summary className="cursor-pointer text-xs font-semibold text-sp-text-muted uppercase tracking-wider select-none">
+                  {t("panels.hyp3.secondaryScriptsTitle")}
+                </summary>
+                <div className="pt-2 space-y-2">
+                  <button
+                    type="button"
+                    data-testid="insar-prepare-mintpy-workspace-btn"
+                    disabled={
+                      !activeStack || !activeStack.mintpy_ready || preparingWorkspace || runningPipeline
+                    }
+                    onClick={() => void handlePrepareWorkspace()}
+                    className="eo-settings-btn-secondary h-8 w-full text-[12px] disabled:opacity-45"
+                  >
+                    <Layers className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>
+                      {preparingWorkspace
+                        ? t("panels.hyp3.inversionPreparingWorkspaceBtn")
+                        : t("panels.hyp3.inversionPrepareWorkspaceBtn")}
+                    </span>
+                  </button>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="insar-export-mintpy-cfg-btn"
+                      disabled={!activeStack}
+                      onClick={handleExportCfg}
+                      className="eo-settings-btn-secondary h-7 w-full text-xs disabled:opacity-45"
+                    >
+                      <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>smallbaseline.cfg</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="insar-export-mintpy-prep-btn"
+                      disabled={!activeStack}
+                      onClick={handleExportPrepScript}
+                      className="eo-settings-btn-secondary h-7 w-full text-xs disabled:opacity-45"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>prepare (.py)</span>
+                    </button>
+                  </div>
+                </div>
+              </details>
+
+              {workspaceError && (
+                <div
+                  role="alert"
+                  className="rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
+                >
+                  {workspaceError}
+                </div>
+              )}
+
+              {workspaceResult && (
+                <div
+                  data-testid="insar-workspace-result-card"
+                  className="rounded-sp-sm border border-sp-line bg-sp-surface p-2.5 space-y-1.5 text-xs"
+                >
+                  <div className="font-semibold text-sp-success-text">
+                    {t("panels.hyp3.inversionWorkspaceReadySummary", {
+                      unpacked: String(workspaceResult.unpacked_pair_count),
+                      total: String(workspaceResult.total_pair_count),
+                      bperp: String(workspaceResult.valid_bperp_count),
+                    })}
+                  </div>
+                  <div
+                    className="font-mono text-sp-text-secondary break-all"
+                    title={workspaceResult.workspace_dir}
+                  >
+                    {workspaceResult.workspace_dir}
+                  </div>
+                  {workspaceResult.generated_files.length > 0 && (
+                    <div className="space-y-0.5 font-mono text-sp-text-muted max-h-24 overflow-y-auto">
+                      {workspaceResult.generated_files.map((fname) => (
+                        <div key={fname} className="truncate">
+                          · {fname}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {workspaceResult.warnings.length > 0 && (
+                    <div className="text-sp-warning-text space-y-0.5">
+                      {workspaceResult.warnings.map((w, idx) => (
+                        <div key={idx}>{w}</div>
+                      ))}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="insar-open-workspace-dir-btn"
+                    onClick={() => void handleOpenWorkspaceDir()}
+                    className="eo-settings-btn-secondary h-7 w-full text-xs"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>{t("panels.hyp3.inversionOpenWorkspaceDirBtn")}</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="pt-2">
+                <button
+                  type="button"
+                  data-testid="insar-step03-next-btn"
+                  disabled={!activeStack}
+                  onClick={() => selectSubStep("04")}
+                  className="eo-settings-btn-primary h-8 w-full text-[12px] disabled:opacity-45"
+                >
+                  <span>{t("panels.hyp3.step03NextToPipelineBtn")}</span>
+                  <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+            </div>
+          </aside>
+          )}
+        </div>
+      )}
+
+      {/* MODULE 04: Inversion Setup & Vertical 7-Stage MintPy Execution Pipeline */}
+      {currentStep === "04" && (
+        <div
+          data-testid="insar-module-04-view"
+          className="flex-1 min-h-0 flex overflow-hidden"
+        >
+          {/* Left Parameter & Runtime Control Column */}
+          {step04LeftPaneOpen && (
+          <aside
+            data-testid="insar-step04-left-pane"
+            className="w-[336px] xl:w-[368px] shrink-0 border-r border-sp-line bg-sp-canvas flex flex-col min-h-0"
+          >
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
+              <div className="text-xs text-sp-text-muted truncate">
+                {activeStack
+                  ? t("panels.hyp3.inversionSelectedBatchHint", { name: activeStack.name })
+                  : t("panels.hyp3.inversionNoBatchSelectedHint")}
+              </div>
+
+              {condaEnvs.length > 1 && (
+                <div className="space-y-1" data-testid="insar-conda-env-picker">
+                  <label className="text-[12px] font-medium text-sp-text-secondary">
+                    {t("panels.hyp3.envMintpyLabel")}
+                  </label>
+                  <SpSelect
+                    data-testid="insar-conda-env-select"
+                    value={effectiveCondaPrefix ?? ""}
+                    onChange={(v) => setSelectedCondaPrefix(v)}
+                    options={condaEnvs.map((e) => ({
+                      value: e.env_prefix,
+                      label: `${e.name} (${e.geo_packages.join(",") || "py"})`,
+                    }))}
+                  />
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="insar-coherence-thresh-input"
+                    className="text-[12px] font-medium text-sp-text-secondary"
+                  >
+                    {t("panels.hyp3.inversionCoherenceThreshLabel")}
+                  </label>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintCoherenceRange")}</span>
+                </div>
+                <input
+                  id="insar-coherence-thresh-input"
+                  data-testid="insar-coherence-thresh-input"
+                  type="text"
+                  value={coherenceThresholdText}
+                  onChange={(e) => setCoherenceThresholdText(e.target.value)}
+                  placeholder="0.4"
+                  className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="insar-ref-lalo-input"
+                    className="text-[12px] font-medium text-sp-text-secondary"
+                  >
+                    {t("panels.hyp3.inversionRefLaloLabel")}
+                  </label>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintRefLaloFormat")}</span>
+                </div>
+                <input
+                  id="insar-ref-lalo-input"
+                  data-testid="insar-ref-lalo-input"
+                  type="text"
+                  value={referenceLalo}
+                  onChange={(e) => setReferenceLalo(e.target.value)}
+                  placeholder="auto"
+                  className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <label className="text-[12px] font-medium text-sp-text-secondary">
+                      {t("panels.hyp3.inversionTropoMethodLabel")}
+                    </label>
+                    <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintTropoModes")}</span>
+                  </div>
+                  {onRecommendTropoMode && (
+                    <InsarAssistantTrigger
+                      scenario="tropo_mode"
+                      onTrigger={onRecommendTropoMode}
+                    />
+                  )}
+                </div>
+                <SpSelect
+                  data-testid="insar-tropo-method-select"
+                  value={tropoMethod}
+                  onChange={(value) => setTropoMethod(value as Hyp3MintpyTropoMethod)}
+                  options={[
+                    { value: "pyaps", label: t("panels.hyp3.inversionTropoPyaps") },
+                    { value: "opera", label: t("panels.hyp3.inversionTropoOpera") },
+                    { value: "gacos", label: t("panels.hyp3.inversionTropoGacos") },
+                    { value: "height_correlation", label: t("panels.hyp3.inversionTropoHeightCorrelation") },
+                    { value: "no", label: t("panels.hyp3.inversionTropoNo") },
+                  ]}
+                />
+                <p className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs leading-relaxed text-sp-text-secondary">
+                  {tropoMethod === "pyaps" && t("panels.hyp3.inversionTropoPyapsHint")}
+                  {tropoMethod === "opera" && t("panels.hyp3.inversionTropoOperaHint")}
+                  {tropoMethod === "gacos" && t("panels.hyp3.inversionTropoGacosHint")}
+                  {tropoMethod === "height_correlation" && t("panels.hyp3.inversionTropoHeightHint")}
+                  {tropoMethod === "no" && t("panels.hyp3.inversionTropoNoHint")}
+                </p>
+                {tropoMethod === "gacos" && onOpenGacosRequest && (
+                  <button
+                    type="button"
+                    data-testid="insar-open-gacos-request-btn"
+                    onClick={onOpenGacosRequest}
+                    className="eo-settings-btn-secondary h-7 w-full px-2.5 text-xs whitespace-nowrap"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    {t("panels.hyp3.inversionOpenGacosRequest")}
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[12px] font-medium text-sp-text-secondary">
+                    {t("panels.hyp3.inversionUnwrapMethodLabel")}
+                  </label>
+                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintUnwrapStrategy")}</span>
+                </div>
+                <SpSelect
+                  data-testid="insar-unwrap-method-select"
+                  value={
+                    unwrapErrorMethod === "bridging_phase_closure"
+                      ? "bridging+phase_closure"
+                      : unwrapErrorMethod
+                  }
+                  onChange={(value) =>
+                    setUnwrapErrorMethod(
+                      value as Hyp3MintpyUnwrapErrorMethod | "bridging+phase_closure",
+                    )
+                  }
+                  options={[
+                    { value: "no", label: t("panels.hyp3.inversionUnwrapNo") },
+                    { value: "bridging", label: t("panels.hyp3.inversionUnwrapBridging") },
+                    { value: "phase_closure", label: t("panels.hyp3.inversionUnwrapPhaseClosure") },
+                    { value: "bridging+phase_closure", label: t("panels.hyp3.inversionUnwrapBridgingPhaseClosure") },
+                  ]}
+                />
+                {(unwrapErrorMethod === "bridging" ||
+                  unwrapErrorMethod === "bridging_phase_closure" ||
+                  unwrapErrorMethod === "bridging+phase_closure") && (
+                  <p className="rounded-sp-sm border border-sp-status-warning/30 bg-sp-warning-bg px-2.5 py-2 text-xs leading-relaxed text-sp-warning-text">
+                    {t("panels.hyp3.inversionUnwrapCaution")}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Single Unambiguous Primary Execution Footer */}
+            <div className="shrink-0 border-t border-sp-line bg-sp-surface p-3 space-y-2">
+              {!probingEnv && !hasMintpy && (
+                <div
+                  data-testid="insar-mintpy-blocking-hint"
+                  className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-xs text-sp-warning-text leading-relaxed"
+                >
+                  {t("panels.hyp3.inversionRuntimeBlockingHint")}
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="insar-run-mintpy-pipeline-btn"
+                  disabled={!canRunMintpy}
+                  onClick={() => void handleRunMintpyPipeline()}
+                  className="eo-settings-btn-primary flex-1 h-9 text-[12.5px] disabled:opacity-45"
+                >
+                  {runningPipeline ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  )}
+                  <span>
+                    {runningPipeline
+                      ? t("panels.hyp3.inversionRunningPipelineBtn")
+                      : t("panels.hyp3.inversionRunPipelineBtn")}
+                  </span>
+                </button>
+
+                {runningPipeline && (
+                  <button
+                    type="button"
+                    data-testid="insar-cancel-mintpy-btn"
+                    onClick={() => void handleCancelMintpy()}
+                    className="eo-settings-btn-secondary h-9 px-3 text-[12px] text-sp-danger-text shrink-0"
+                  >
+                    <Square className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>{t("panels.hyp3.inversionCancelRunBtn")}</span>
+                  </button>
+                )}
+                {onOpenRuntimeSettings && (
+                  <button
+                    type="button"
+                    data-testid="insar-open-runtime-settings-btn"
+                    onClick={onOpenRuntimeSettings}
+                    title={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
+                    aria-label={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
+                    className="eo-settings-btn-secondary h-9 w-9 !px-0 shrink-0"
+                  >
+                    <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="insar-probe-env-btn"
+                  disabled={probingEnv}
+                  onClick={() => void runProbe()}
+                  title={t("panels.hyp3.inversionRefreshEnvBtn")}
+                  aria-label={t("panels.hyp3.inversionRefreshEnvBtn")}
+                  className="eo-settings-btn-secondary h-9 w-9 !px-0 shrink-0"
+                >
+                  <RefreshCw
+                    className={cn("h-3.5 w-3.5", probingEnv && "animate-spin")}
+                    strokeWidth={1.75}
+                  />
+                </button>
+              </div>
+            </div>
+          </aside>
+          )}
+
+          {/* Right Spacious Column: Authoritative Vertical 7-Stage MintPy Execution Timeline */}
+          <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3.5 bg-sp-surface">
+            {(pipelineError || pipelinePrescription) && (
+              <div
+                role="alert"
+                data-testid="insar-pipeline-error-alert"
+                className="flex flex-wrap items-start justify-between gap-2 rounded-sp-md border border-sp-line bg-sp-danger-bg px-3 py-2.5 text-xs text-sp-danger-text"
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <div className="space-y-1">
+                    {pipelinePrescription ? (
+                      <>
+                        <div className="font-bold">
+                          [{pipelinePrescription.code}] {pipelinePrescription.summary}
+                        </div>
+                        <div>{pipelinePrescription.actionable_fix}</div>
+                      </>
+                    ) : (
+                      <div>{pipelineError}</div>
+                    )}
+                  </div>
+                </div>
+                {onDiagnosePipelineError && (
+                  <InsarAssistantTrigger
+                    scenario="pipeline_error"
+                    onTrigger={() =>
+                      onDiagnosePipelineError(
+                        pipelinePrescription
+                          ? `[${sanitizeInsarLiveContextText(pipelinePrescription.code, 48)}] ${sanitizeInsarLiveContextText(pipelinePrescription.summary, 180)}`
+                          : sanitizeInsarLiveContextText(pipelineError ?? "", 180),
+                      )
+                    }
+                  />
+                )}
+              </div>
+            )}
+
+            {step04RunCompleted && (
+              <section
+                data-testid="insar-step04-completion-summary"
+                className="rounded-sp-md border border-sp-line bg-sp-card p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <h2 className="text-[13px] font-bold text-sp-text">
+                      {t("panels.hyp3.step04CompletionTitle")}
+                    </h2>
+                    <p className="text-xs text-sp-text-muted" data-testid="insar-step04-elapsed">
+                      {t("panels.hyp3.step04ElapsedLabel", {
+                        seconds: (step04ElapsedMs / 1000).toFixed(1),
+                      })}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="insar-step04-next-btn"
+                    onClick={() => selectSubStep("05")}
+                    className="eo-settings-btn-primary h-8 px-3.5 text-[12px] whitespace-nowrap"
+                  >
+                    <span>{t("panels.hyp3.step04NextToResultsBtn")}</span>
+                    <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                </div>
+                <InsarModeQualityCard verdict={modeQualityVerdict} />
+              </section>
+            )}
+
+            <section
+              data-testid="insar-pipeline-status-card"
+              className="rounded-sp-md border border-sp-line bg-sp-card p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-line pb-2.5">
+                <div className="space-y-0.5">
+                  <h2 className="text-[13px] font-bold text-sp-text">
+                    {t("panels.hyp3.inversionMintpyStepsLabel")}
+                  </h2>
+                  <p className="text-xs text-sp-text-muted">
+                    {t("panels.hyp3.inversionModeMintpyDesc")}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {pipelineStatus?.timeseries_base_sha256 && (
+                    <span
+                      title={`timeseries_base.h5 SHA-256: ${pipelineStatus.timeseries_base_sha256}`}
+                      className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs text-sp-text-muted tabular-nums"
+                    >
+                      base {pipelineStatus.timeseries_base_sha256.slice(0, 12)}
+                    </span>
+                  )}
+                  {effectiveRunState !== "idle" ? (
+                    <span
+                      data-testid="insar-pipeline-state-badge"
+                      className={cn(
+                        "rounded-sp-sm px-2 py-0.5 font-mono text-xs font-semibold tabular-nums",
+                        effectiveRunState === "completed"
+                          ? "bg-sp-success-bg text-sp-success-text"
+                          : effectiveRunState === "failed"
+                            ? "bg-sp-danger-bg text-sp-danger-text"
+                            : effectiveRunState === "cancelled"
+                              ? "border border-sp-line bg-sp-surface text-sp-text-muted"
+                              : "bg-sp-warning-bg text-sp-warning-text"
+                      )}
+                    >
+                      {effectiveRunState === "completed" && totalStageDurationMs > 0
+                        ? `${(totalStageDurationMs / 1000).toFixed(2)}s`
+                        : pipelineStateLabel}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-sp-text-muted">
+                      {t("panels.hyp3.pipelineStagesCountBadge", {
+                        count: String(INSAR_PIPELINE_DISPLAY_STAGES.length),
+                      })}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <ol
+                data-testid="insar-pipeline-vertical-steps"
+                className="relative ml-3 pl-4 border-l border-sp-line space-y-2"
+              >
+                {displayPipelineStages.map((stepMeta, idx) => {
+                  const stepState = stepMeta.stepState;
+                  const statusLabel =
+                    stepState === "running"
+                      ? t("panels.hyp3.pipelineStatusRunning")
+                      : stepState === "skipped"
+                        ? t("panels.hyp3.pipelineStatusSkipped")
+                      : stepState === "cancelled"
+                        ? t("panels.hyp3.pipelineStatusCancelled")
+                        : stepState === "cached"
+                          ? t("panels.hyp3.pipelineStatusCached")
+                          : stepState === "completed"
+                            ? stepMeta.key === "correct_troposphere" && tropoMethod === "no"
+                              ? t("panels.hyp3.pipelineStatusSkipped")
+                              : stepMeta.durationMs
+                                ? `${stepMeta.durationMs}ms`
+                                : t("panels.hyp3.pipelineStatusCompleted")
+                            : stepState === "failed"
+                              ? t("panels.hyp3.pipelineStatusFailed")
+                              : t("panels.hyp3.pipelineStatusPending");
+
+                  return (
+                    <li
+                      key={stepMeta.key}
+                      data-testid={`insar-pipeline-step-${stepMeta.key}`}
+                      data-step-state={stepState}
+                      onClick={() => setSelectedLogStageKey(stepMeta.key)}
+                      className={cn(
+                        "flex items-center justify-between gap-3 rounded-sp-sm border px-3 py-2.5 transition-colors cursor-pointer",
+                        stepState === "running"
+                          ? "border-sp-accent-fill bg-sp-selected"
+                          : stepState === "failed"
+                            ? "border-sp-line bg-sp-danger-bg/60"
+                            : stepState === "cancelled"
+                              ? "border-sp-line bg-sp-warning-bg/50"
+                              : selectedLogStageKey === stepMeta.key
+                                ? "border-sp-text-muted bg-sp-hover"
+                                : "border-sp-line bg-sp-surface"
+                      )}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="shrink-0">
+                          {stepState === "completed" || stepState === "cached" ? (
+                            <CheckCircle2
+                              className="h-4 w-4 text-sp-success-text"
+                              strokeWidth={1.75}
+                            />
+                          ) : stepState === "skipped" ? (
+                            <Minus
+                              className="h-4 w-4 text-sp-text-muted"
+                              strokeWidth={1.75}
+                            />
+                          ) : stepState === "running" ? (
+                            <Loader2
+                              className="h-4 w-4 text-sp-text animate-spin"
+                              strokeWidth={1.75}
+                            />
+                          ) : stepState === "cancelled" ? (
+                            <Square
+                              className="h-4 w-4 text-sp-warning-text"
+                              strokeWidth={1.75}
+                            />
+                          ) : stepState === "failed" ? (
+                            <AlertTriangle
+                              className="h-4 w-4 text-sp-danger-text"
+                              strokeWidth={1.75}
+                            />
+                          ) : (
+                            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-sp-line bg-sp-canvas font-mono text-xs font-semibold text-sp-text-muted tabular-nums">
+                              {String(idx + 1).padStart(2, "0")}
+                            </span>
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <div
+                            className={cn(
+                              "text-[12.5px] truncate",
+                              stepState === "pending" || stepState === "skipped"
+                                ? "text-sp-text-secondary"
+                                : "font-semibold text-sp-text"
+                            )}
+                          >
+                            {stepMeta.label}
+                          </div>
+                          <div className="font-mono text-xs text-sp-text-muted truncate">
+                            {stepMeta.key}
+                          </div>
+                        </div>
+                      </div>
+
+                      <span
+                        className={cn(
+                          "font-mono text-xs tabular-nums shrink-0",
+                          stepState === "completed" || stepState === "cached"
+                            ? "text-sp-success-text font-semibold"
+                            : stepState === "skipped"
+                              ? "text-sp-text-muted font-semibold"
+                            : stepState === "running"
+                              ? "text-sp-text font-semibold"
+                              : stepState === "cancelled"
+                                ? "text-sp-warning-text font-semibold"
+                                : stepState === "failed"
+                                  ? "text-sp-danger-text font-semibold"
+                                  : "text-sp-text-muted"
+                        )}
+                      >
+                        {statusLabel}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              <InsarLogDrawer
+                logs={pipelineStatus?.logs_tail ?? []}
+                logsByStep={pipelineStatus?.logs_by_step}
+                workspaceDir={activePipelineWs || null}
+                selectedStageKey={selectedLogStageKey}
+              />
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* MODULE 05: Full-Width Analytical Deformation Results & Export Canvas */}
+      {currentStep === "05" && (
+        <div
+          data-testid="insar-module-05-view"
+          className="flex-1 min-h-0 overflow-y-auto p-4 bg-sp-surface"
+        >
+          {overviewData && activePipelineWs ? (
+            <InsarMintpyResultPanel
+              workspaceDir={activePipelineWs}
+              overview={overviewData}
+              pixelData={pixelData}
+              correctionsReport={correctionsReport}
+              weatherReport={weatherReport}
+              queryingPixel={queryingPixel}
+              applyingCorrections={applyingCorrections}
+              checkingWeather={checkingWeather}
+              exportingFormat={exportingFormat}
+              deramp={corrDeramp}
+              troposphere={tropoMethod}
+              troposphereLocked={Boolean(pipelineStatus)}
+              topographicResidual={corrTopoRes}
+              tempCohThreshold={tempCohText}
+              referenceLalo={corrRefLalo}
+              referenceDate={corrRefDate}
+              fitModel={fitModel}
+              onChangeDeramp={setCorrDeramp}
+              onChangeTroposphere={(value) => setTropoMethod(value as Hyp3MintpyTropoMethod)}
+              onChangeTopographicResidual={setCorrTopoRes}
+              onChangeTempCohThreshold={setTempCohText}
+              onChangeReferenceLalo={setCorrRefLalo}
+              onChangeReferenceDate={setCorrRefDate}
+              onInterpretResults={onInterpretResults}
+              onChangeFitModel={(m) => {
+                setFitModel(m);
+                if (activePipelineWs && lastPickedCoords) {
+                  void loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col, m);
+                }
+              }}
+              onPickPixel={(row, col) => {
+                if (activePipelineWs) {
+                  void loadPixelSeries(activePipelineWs, row, col);
+                }
+              }}
+              onPickLatLon={(lat, lon) => {
+                if (activePipelineWs) {
+                  void loadPixelByLatLon(activePipelineWs, lat, lon);
+                }
+              }}
+              onApplyCorrections={() => void handleReapplyCorrections()}
+              onCheckWeather={() => void handleCheckWeather()}
+              onExportFormat={(fmt) => void handleExportFormat(fmt)}
+              lastExportInfo={lastExportInfo}
+              onPreviewExportOnMap={onPreviewExportOnMap}
+              onReturnToStep04={() => selectSubStep("04")}
+              mapActive={active && pageActive && currentStep === "05"}
+              onPushToMap={
+                onPushToMap
+                  ? () => {
+                      const layer = buildInsarMapOverlayFromResult({
+                        overview: overviewData,
+                        workspaceDir: activePipelineWs,
+                        condaEnvPath: effectiveCondaPrefix,
+                        stackId: activeStack?.stack_id ?? null,
+                        stackName: activeStack?.name ?? null,
+                        sourceKind: activeStack?.source_kind ?? "hyp3",
+                        pipelineStatus,
+                        deramp: corrDeramp,
+                        troposphere: tropoMethod,
+                        topographicResidual: corrTopoRes,
+                      });
+                      if (layer) {
+                        onPushToMap(layer);
+                      }
+                    }
+                  : undefined
+              }
+            />
+          ) : (
+            <div className="h-full flex items-center justify-center py-12">
+              <EmptyState
+                kind="first-use"
+                size="page"
+                visual={<EmptyStateIcon name="layers" size={48} />}
+                title={t("panels.hyp3.step05EmptyTitle")}
+                description={t("panels.hyp3.step05EmptyDesc")}
+                primaryAction={{
+                  label: t("panels.hyp3.step05BackToPipelineBtn"),
+                  onClick: () => selectSubStep("04"),
+                  testId: "insar-step05-goto-pipeline-btn",
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Clean scientific status summary */}
+      <footer
+        data-testid="insar-inversion-status-bar"
+        className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
+      >
+        <div className="flex items-center gap-3 min-w-0 truncate">
+          <span className="truncate text-sp-text-secondary">
+            {activeStack ? activeStack.name : "—"}
+          </span>
+          {(overviewData?.crs_epsg ?? activeStack?.crs_epsg) && (
+            <span>EPSG:{overviewData?.crs_epsg ?? activeStack?.crs_epsg}</span>
+          )}
+          {overviewData?.shape && overviewData.shape.length >= 2 && (
+            <span>
+              {overviewData.shape[1]}×{overviewData.shape[0]}
+            </span>
+          )}
+          {overviewData?.dates && overviewData.dates.length > 0 && (
+            <span>
+              {t("panels.hyp3.inversionEpochsBadge", {
+                count: String(overviewData.dates.length),
+              })}
+            </span>
+          )}
+          {overviewData?.reference_date && (
+            <span>
+              {t("panels.hyp3.inversionReferenceBadge", {
+                date: overviewData.reference_date,
+              })}
+            </span>
+          )}
+          {pipelineStatus?.timeseries_base_sha256 && (
+            <span title={`timeseries_base.h5 SHA-256: ${pipelineStatus.timeseries_base_sha256}`}>
+              base {pipelineStatus.timeseries_base_sha256.slice(0, 8)}
+            </span>
+          )}
+        </div>
+        {diagnosticCount > 0 ? (
+          <details data-testid="insar-inversion-diagnostics-details" className="shrink-0 relative">
+            <summary className="cursor-pointer font-semibold text-sp-danger-text select-none">
+              {t("panels.hyp3.statusBarDiagCount", { count: String(diagnosticCount) })}
+            </summary>
+            <div className="absolute right-0 bottom-6 z-20 w-56 rounded-sp-sm border border-sp-line bg-sp-surface p-2 space-y-1 text-xs text-sp-text-secondary">
+              <div>{t("panels.hyp3.inversionLogsTitle")}</div>
+            </div>
+          </details>
+        ) : (
+          <span className="shrink-0 text-sp-text-muted">{t("panels.hyp3.statusSummaryReady")}</span>
+        )}
+      </footer>
+    </div>
+  );
+}

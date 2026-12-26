@@ -329,6 +329,38 @@
       "user_guidance": "The geo_compute script exceeded its timeout limit and its process tree was terminated.",
       "agent_next_step": "Summarize dehydrated stderr/stdout logs and optimize chunking or ask the user to confirm a longer timeout.",
       "action_route": "user_confirm"
+    },
+    {
+      "code": "INSAR_PROJECT_OUTSIDE_ROOT",
+      "error_class": "filesystem",
+      "retryable": false,
+      "user_guidance": "The requested InSAR path escapes the authorized project or input directory boundary (or traverses a symlink).",
+      "agent_next_step": "Stop without modifying files and ask the user to pick a regular non-symlink path inside an approved directory.",
+      "action_route": "inspect_local"
+    },
+    {
+      "code": "INSAR_DEM_LOW_COVERAGE",
+      "error_class": "invalid_input",
+      "retryable": false,
+      "user_guidance": "The supplied DEM covers less than 99% of the burst footprint, which can distort topographic phase removal and geocoding.",
+      "agent_next_step": "Report the exact DEM coverage ratio and recommend supplying a wider DEM covering the full burst intersection before re-running.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "INSAR_ESD_CONVERGENCE_WARN",
+      "error_class": "integrity",
+      "retryable": false,
+      "user_guidance": "Enhanced Spectral Diversity (ESD) azimuth refinement did not fully converge or exceeded the 0.01 px residual threshold.",
+      "agent_next_step": "Inspect overlap coherence and burst pairing before accepting multi-burst interferogram phase continuity.",
+      "action_route": "inspect_local"
+    },
+    {
+      "code": "INSAR_LOCAL_L2_APPROVAL_REQUIRED",
+      "error_class": "invalid_input",
+      "retryable": false,
+      "user_guidance": "Local InSAR project mutation, processing, and map push tools require explicit persisted approval before execution.",
+      "agent_next_step": "Submit a plan via propose_plan and wait for user approval; never retry an unapproved or tampered call automatically.",
+      "action_route": "user_confirm"
     }
   ]
 }

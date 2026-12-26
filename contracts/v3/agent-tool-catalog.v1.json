@@ -2245,6 +2245,190 @@
    }
   },
   {
+   "tool_id": "insar_project_inspect_qc",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Read-only local InSAR project inspection; never modifies manifests, recipes, or interferogram outputs."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating or editing InSAR project recipes or parameters",
+      "redirect_to": "insar_project_create_or_configure"
+     },
+     {
+      "scenario": "running local L2 interferometry or MintPy inversion",
+      "redirect_to": "insar_run_local_sbas_and_mintpy"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "insar_preflight_local_dinsar",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Read-only single-pair / multi-burst local D-InSAR preflight; reserves optional subswaths field for IW1/IW2/IW3 multi-subswath support."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "writing interferogram or unwrapped GeoTIFF files to disk",
+      "redirect_to": "insar_run_local_dinsar"
+     },
+     {
+      "scenario": "multi-subswath IW1/IW2/IW3 stitching before Phase 3A ships",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "insar_preflight_local_sbas",
+   "primitive_group": "geo_inspect",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "local",
+   "known_limitations": [
+    "Read-only multi-epoch SBAS baseline and co-pol VV/HH preflight; cross-pol VH/HV is rejected for MintPy prep_hyp3 compatibility."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "running SBAS interferogram generation or MintPy inversion",
+      "redirect_to": "insar_run_local_sbas_and_mintpy"
+     },
+     {
+      "scenario": "cross-pol VH/HV HyP3-compatible SBAS stacks",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "insar_project_create_or_configure",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [
+    "Creates or updates a standardized InSAR project manifest within approved local roots only; requires persisted user approval."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "bypassing desktop approval or writing outside authorized project roots",
+      "redirect_to": "unsupported",
+      "code": "INSAR_PROJECT_OUTSIDE_ROOT"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "insar_run_local_dinsar",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "Runs local pure-Rust SOP-01 burst D-InSAR interferometry after persisted approval; multi-subswath merging is reserved for Phase 3A."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "running local D-InSAR without persisted plan approval",
+      "redirect_to": "propose_plan",
+      "code": "INSAR_LOCAL_L2_APPROVAL_REQUIRED"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "insar_run_local_sbas_and_mintpy",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "heavy",
+   "known_limitations": [
+    "Runs local pure-Rust SOP-02 SBAS stack generation (co-pol VV/HH only) and optional MintPy L3 inversion after persisted approval."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "running local SBAS or MintPy without persisted plan approval",
+      "redirect_to": "propose_plan",
+      "code": "INSAR_LOCAL_L2_APPROVAL_REQUIRED"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "insar_push_result_to_map",
+   "primitive_group": "geo_compute",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "local",
+   "known_limitations": [
+    "Emits a desktop map overlay notification for an existing validated InSAR product after persisted approval."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "pushing unapproved or outside-root raster paths to the map",
+      "redirect_to": "unsupported",
+      "code": "INSAR_LOCAL_L2_APPROVAL_REQUIRED"
+     }
+    ]
+   }
+  },
+  {
    "tool_id": "geo_compute",
    "primitive_group": "geo_compute",
    "lifecycle": {

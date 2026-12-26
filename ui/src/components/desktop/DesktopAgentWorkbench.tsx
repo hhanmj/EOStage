@@ -4553,7 +4553,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
               (e.payload as any)?.run_id === activeRunId
           );
           if (terminalEvent) {
-            const sessionKey = activeSessionId || "__global__";
             const currentSel = resolveEffectiveModelSelection(
               channels,
               readSessionModelSelection(activeSessionId) ?? modelSelectionRef.current

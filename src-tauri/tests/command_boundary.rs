@@ -100,6 +100,30 @@ fn blocking_search_commands_are_dispatched_off_the_tauri_main_thread() {
 }
 
 #[test]
+fn burst_safe_commands_are_typed_async_registered_and_argument_aligned() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    for command in [
+        "insar_burst_safe_probe",
+        "insar_burst_safe_export",
+        "insar_burst_safe_validate",
+        "insar_burst_safe_cancel",
+    ] {
+        let function_start = commands
+            .find(&format!("pub async fn {command}"))
+            .unwrap_or_else(|| panic!("{command} is async"));
+        let body = &commands[function_start..];
+        let next_command = body.find("#[tauri::command]").unwrap_or(body.len());
+        let body = &body[..next_command];
+        assert!(body.contains("validate_application_window(&window)?"));
+        assert!(body.contains("tauri::async_runtime::spawn_blocking("));
+        assert!(shell.contains(&format!("commands::{command}")));
+    }
+    assert!(commands.contains("extract_cdp_arg(args, \"run_key\", \"runKey\")"));
+    assert!(commands.contains("serde_json::json!({ \"cancelled\": cancelled })"));
+}
+
+#[test]
 fn task_historical_context_commands_are_typed_and_registered() {
     let commands = include_str!("../src/commands.rs");
     let shell = include_str!("../src/lib.rs");
@@ -374,6 +398,29 @@ fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity(
     let hooks = include_str!("../windows/nsis-hooks.nsh");
     assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
     assert!(hooks.contains("!macroend"));
+}
+
+#[test]
+fn local_burst_l2_commands_are_typed_async_registered_and_spawn_blocking() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    for command in [
+        "insar_preflight_local_burst_ifg",
+        "insar_run_local_burst_ifg",
+        "insar_preflight_local_sbas_stack",
+        "insar_run_local_sbas_stack",
+        "insar_cancel_local_sbas_stack",
+    ] {
+        let function_start = commands
+            .find(&format!("pub async fn {command}"))
+            .unwrap_or_else(|| panic!("{command} is async"));
+        let body = &commands[function_start..];
+        let next_command = body.find("#[tauri::command]").unwrap_or(body.len());
+        let body = &body[..next_command];
+        assert!(body.contains("validate_application_window(&window)?"));
+        assert!(body.contains("tauri::async_runtime::spawn_blocking("));
+        assert!(shell.contains(&format!("commands::{command}")));
+    }
 }
 
 #[test]

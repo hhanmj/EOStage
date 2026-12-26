@@ -1531,10 +1531,10 @@ select optgroup {
     font-weight: 400;
   }
 
-  .eo-settings-input:focus,
-  textarea.eo-settings-input:focus {
-    border-color: var(--sp-accent);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--sp-accent) 16%, transparent);
+  .eo-settings-input:focus-visible,
+  textarea.eo-settings-input:focus-visible {
+    border-color: color-mix(in srgb, var(--sp-text) 40%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--sp-text) 14%, transparent);
   }
 
   .eo-settings-input:disabled,

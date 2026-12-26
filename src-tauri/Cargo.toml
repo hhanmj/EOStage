@@ -21,10 +21,12 @@ tauri-build = { version = "=2.6.3", features = [] }
 base64 = "0.22"
 cfb = "0.7"
 chrono = "0.4"
+crc32fast = "1"
 flate2 = "1.1"
 insar-agent = { path = "../crates/insar-agent" }
 insar-agent-model = { path = "../crates/insar-agent-model" }
 insar-application-service = { path = "../crates/insar-application-service" }
+insar-burst-l2 = { path = "../crates/insar-burst-l2" }
 insar-core = { path = "../crates/insar-core" }
 insar-download = { path = "../crates/insar-download" }
 insar-gis = { path = "../crates/insar-gis" }
@@ -79,6 +81,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Tests never pause on a nearly full development drive (W2d test isolation).
 insar-download = { path = "../crates/insar-download", features = ["test-plenty-disk-space", "offline-nisar-subset-test-support"] }
+tokio = { version = "1", features = ["rt", "time"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tao = "=0.35.3"

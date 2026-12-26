@@ -17,6 +17,8 @@ import {
   Eye,
   EyeOff,
   Scissors,
+  Cloud,
+  Layers,
   Clock,
   Globe,
   RefreshCw,
@@ -43,6 +45,7 @@ import {
   buildWaybackTimelineItems,
 } from "@/lib/mapTimelineLogic";
 import type { WaybackSyncedResultsPayload, WaybackTimelineContext } from "./WaybackPanel";
+import type { InsarMapOverlayBinding } from "./InsarMapOverlay";
 import { MapTimelineBar } from "./MapTimelineBar";
 import { buildIdentityIndex } from "@/shell/api/mapLinkLogic";
 import { useSceneResultGrouping } from "@/hooks/useSceneResultGrouping";
@@ -327,6 +330,8 @@ export interface ManualWorkbenchProps {
   canBatchOpticalAoiClip?: boolean;
   opticalAoiClipDisabledReason?: string | null;
   onOpenBatchOpticalAoiClip?: () => void;
+  onOpenHyp3Processing?: () => void;
+  hyp3DisabledReason?: string | null;
   canRowOpticalAoiClip?: (scene: SceneRow) => boolean;
   onOpenRowOpticalAoiClip?: (sceneId: string) => void;
 
@@ -386,6 +391,8 @@ export interface ManualWorkbenchProps {
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
   /** Explicit one-shot fitBounds request keyed by nonce (e.g., Agent → Workbench sync). */
   focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
+  insarMapStageNonce?: number;
+  insarMapBinding?: InsarMapOverlayBinding | null;
   /** Unified layer-store workspace id; agent conversations pass their own bucket for strict isolation. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Clears the DEM / geodata raster overlay from the unified layer manager. */
@@ -508,6 +515,8 @@ export function ManualWorkbench({
   canBatchOpticalAoiClip = false,
   opticalAoiClipDisabledReason = null,
   onOpenBatchOpticalAoiClip,
+  onOpenHyp3Processing,
+  hyp3DisabledReason = null,
   canRowOpticalAoiClip,
   onOpenRowOpticalAoiClip,
   drawMode,
@@ -558,6 +567,8 @@ export function ManualWorkbench({
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
   focusBoundsRequest = null,
+  insarMapStageNonce = 0,
+  insarMapBinding = null,
   mapWorkspaceId = "manual",
   onClearGeodataOverlay,
   onSendToAgent,
@@ -721,6 +732,49 @@ export function ManualWorkbench({
   const autoCollapsedResultsForXyzRef = React.useRef(false);
   const autoCollapsedNarrowSearchRef = React.useRef(false);
   const autoCollapsedNarrowResultsRef = React.useRef(false);
+  const autoCollapsedForInsarRef = React.useRef<{ search: boolean; results: boolean } | null>(null);
+  const handledInsarStageKeyRef = React.useRef<string | null>(null);
+
+  React.useLayoutEffect(() => {
+    const insarLayer = insarMapBinding?.layer ?? null;
+    if (insarLayer) {
+      const stageKey = `${insarLayer.id}:${insarMapStageNonce}`;
+      if (handledInsarStageKeyRef.current === stageKey) return;
+      handledInsarStageKeyRef.current = stageKey;
+      setColumns((current) => {
+        const prevAuto = autoCollapsedForInsarRef.current;
+        autoCollapsedForInsarRef.current = {
+          search: Boolean(prevAuto?.search) || !current.collapsed.search,
+          results: Boolean(prevAuto?.results) || !current.collapsed.results,
+        };
+        if (current.collapsed.search && current.collapsed.results) {
+          return current;
+        }
+        return {
+          ...current,
+          collapsed: {
+            ...current.collapsed,
+            search: true,
+            map: false,
+            results: true,
+          },
+        };
+      });
+      return;
+    }
+    handledInsarStageKeyRef.current = null;
+    const prevAuto = autoCollapsedForInsarRef.current;
+    if (!prevAuto) return;
+    autoCollapsedForInsarRef.current = null;
+    setColumns((current) => ({
+      ...current,
+      collapsed: {
+        ...current.collapsed,
+        search: prevAuto.search ? false : current.collapsed.search,
+        results: prevAuto.results ? false : current.collapsed.results,
+      },
+    }));
+  }, [insarMapBinding?.layer?.id, insarMapStageNonce]);
 
   const collapseColumn = useCallback((column: ManualColumn) => {
     if (column === "results") {
@@ -1634,7 +1688,13 @@ export function ManualWorkbench({
       aoiBbox={workingAoi}
       aoiGeometry={workingGeometry}
       aoiName={aoiLabel}
-      focusBoundsRequest={sceneFocusBoundsRequest}
+      focusBoundsRequest={
+        focusBoundsRequest && sceneFocusBoundsRequest
+          ? focusBoundsRequest.nonce >= sceneFocusBoundsRequest.nonce
+            ? focusBoundsRequest
+            : sceneFocusBoundsRequest
+          : (focusBoundsRequest ?? sceneFocusBoundsRequest)
+      }
       adminPreviewGeometry={adminPreviewGeometry}
       geodataRasterOverlay={geodataRasterOverlay}
       swipeLeftLayer={swipeLeftLayer}
@@ -1689,6 +1749,7 @@ export function ManualWorkbench({
       placeLabelMode={mapPlaceLabelMode}
       onPlaceLabelModeChange={onMapPlaceLabelModeChange}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
+      insarMapBinding={insarMapBinding}
       extraFootprintLayers={syncedAgentLayers}
       onToggleAgentLayer={onToggleSyncedAgentLayer}
       onRemoveAgentLayer={onRemoveSyncedAgentLayer}
@@ -2125,6 +2186,23 @@ export function ManualWorkbench({
                   <span>{t("panels.opticalAoiClip.actionBatch")}</span>
                 </button>
               )}
+            {isSentinel1 && onOpenHyp3Processing && (
+              <button
+                type="button"
+                data-testid="btn-hyp3-cloud-processing"
+                onClick={onOpenHyp3Processing}
+                disabled={summary.count === 0 || Boolean(hyp3DisabledReason)}
+                title={
+                  summary.count === 0
+                    ? t("panels.hyp3.actionBtnNeedSelection")
+                    : hyp3DisabledReason || t("panels.hyp3.actionBtnTitle")
+                }
+                className="h-8 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <Cloud className="w-3.5 h-3.5 text-sp-accent shrink-0" />
+                <span>{t("panels.hyp3.actionBtn")}</span>
+              </button>
+            )}
             {onSendToAgent && (
               <button
                 type="button"

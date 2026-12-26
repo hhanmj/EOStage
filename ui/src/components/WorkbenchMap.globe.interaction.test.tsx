@@ -35,6 +35,8 @@ import type { Bbox } from "../lib/bridge";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import { WorkbenchMap, resolveEffectiveFocusRequest, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
+import type { InsarMapOverlayBinding } from "./desktop/InsarMapOverlay";
+import type { InsarMapOverlayLayer } from "../lib/insarMapOverlay";
 import { WorkbenchGlobeMap, GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
 import { GLOBE_MAP_BEARING_SNAP_DEG, GLOBE_ZOOM_CONFIG } from "../lib/spatial/globeCamera";
 import { MAP_RESIZE_SETTLE_EVENT } from "../lib/deferredMapResize";
@@ -73,7 +75,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,BB==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, aoiGeometry = aoi, focusBoundsRequest = null, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, swipeRightLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; aoiGeometry?: Record<string, unknown>; focusBoundsRequest?: { bbox: Bbox; nonce: number } | null; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; swipeRightLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, aoiGeometry = aoi, focusBoundsRequest = null, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, swipeRightLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true, insarMapBinding = null }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; aoiGeometry?: Record<string, unknown>; focusBoundsRequest?: { bbox: Bbox; nonce: number } | null; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; swipeRightLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean; insarMapBinding?: InsarMapOverlayBinding | null }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -97,6 +99,7 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
       globeRuntimeLoader={async () => globe.runtime}
       globeImageLoader={imageLoader}
       globeToggleEnabled
+      insarMapBinding={insarMapBinding}
       resizeSuspended={resizeSuspended}
     />
     <output data-testid="drawn-aoi" data-draw-active={drawActive}>{JSON.stringify(drawnAoi)}</output>
@@ -3490,6 +3493,118 @@ test("consecutive image overlay rejections across hover resync while getPreviewA
   }
 });
 
+test("InSAR reference star and queried pixel render with distinct point styles and a persistent Ref ★ label", async () => {
+  const insarLayer = {
+    id: "insar-vel:hefei",
+    stackId: "hyp3:basic:eostage-sbas-hefei",
+    title: "eostage-sbas-hefei",
+    workspaceDir: "/tmp/mintpy_hefei",
+    condaEnvPath: null,
+    pngDataUrl: "data:image/png;base64,AAAA",
+    boundsWgs84: bbox,
+    nativeCrsEpsg: null,
+    overlayCrs: "EPSG:3857",
+    alignmentMode: "gdal_warp_epsg3857",
+    alignmentError: null,
+    visible: true,
+    opacity: 0.85,
+    unit: "mm/yr",
+    p98AbsMmYr: 45,
+    minMmYr: -42,
+    maxMmYr: 39,
+    meanMmYr: 0,
+    validPixelCount: 5000,
+    referenceLat: 30.4,
+    referenceLon: 110.4,
+    referenceDate: "20260913",
+    dates: ["20260913", "20260925"],
+    provenance: {
+      stackName: "eostage-sbas-hefei",
+      sourceKind: "hyp3",
+      engine: "MintPy",
+      engineVersion: "1.6.1",
+      gdalVersion: "3.9.2",
+      algorithm: "SBAS",
+      deramp: "linear",
+      troposphere: "no",
+      topographicResidual: "true",
+      activeVelocityFile: "velocity_corrected.h5",
+      timeseriesBaseSha8: "3d4a1f74",
+      createdAt: "2026-11-28T00:00:00Z",
+    },
+  } as unknown as InsarMapOverlayLayer;
+  const binding: InsarMapOverlayBinding = {
+    layer: insarLayer,
+    inspectMode: "query",
+    pixelData: {
+      status: "ok",
+      lat: 30.7,
+      lon: 110.7,
+      compare_reference_applied: false,
+      velocity_mm_yr: 12.5,
+    },
+    queryingPixel: false,
+    inspectError: null,
+    compareReferenceLalo: null,
+    fitModel: "linear",
+    applyingFullRef: false,
+  };
+  const globe = fakeRuntime();
+  render(<Harness globe={globe} insarMapBinding={binding} />);
+
+  const sourceId = "globe-external-vector:insar-markers-insar-vel:hefei";
+  await waitFor(() => assert.ok(globe.sources.has(sourceId), "insar marker source must mount"));
+  const source = globe.sources.get(sourceId) as any;
+  const features = source.data.features as Array<Record<string, any>>;
+  assert.deepEqual(
+    features.map((feature) => feature.properties.kind),
+    ["insar_reference", "insar_pixel"],
+  );
+  assert.equal(features[0]!.properties.label, "Ref ★");
+
+  const pointLayer = globe.layers.get(`${sourceId}-point`) as any;
+  assert.equal(pointLayer.type, "circle");
+  assert.deepEqual(pointLayer.paint["circle-color"], [
+    "match",
+    ["get", "kind"],
+    "insar_reference",
+    "#d97706",
+    "insar_pixel",
+    "#111827",
+    "#111827",
+  ]);
+  assert.deepEqual(pointLayer.paint["circle-radius"], [
+    "match",
+    ["get", "kind"],
+    "insar_reference",
+    6,
+    "insar_pixel",
+    5,
+    5,
+  ]);
+  assert.deepEqual(pointLayer.paint["circle-stroke-color"], [
+    "match",
+    ["get", "kind"],
+    "insar_reference",
+    "#ffffff",
+    "insar_pixel",
+    "#ffffff",
+    "#ffffff",
+  ]);
+
+  const labelLayer = globe.layers.get(`${sourceId}-label`) as any;
+  assert.ok(labelLayer, "persistent Ref ★ label layer must mount");
+  assert.equal(labelLayer.type, "symbol");
+  assert.deepEqual(labelLayer.layout["text-field"], ["to-string", ["get", "label"]]);
+  assert.equal(labelLayer.layout["text-allow-overlap"], true);
+  assert.deepEqual(labelLayer.filter, [
+    "all",
+    ["==", ["geometry-type"], "Point"],
+    ["in", ["get", "kind"], ["literal", ["insar_reference"]]],
+  ]);
+  assert.equal(labelLayer.paint["text-color"], "#d97706");
+});
+
 test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTemplate changes on the same layer id", async () => {
   const globe = fakeRuntime(true);
   resetGeeLayerStoreForTest();
@@ -4099,6 +4214,69 @@ test("hidden-to-visible sync transition resizes real-canvas map BEFORE fitBounds
     if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
     if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
   }
+});
+
+test("WorkbenchMap forwards onChangeDisplayOptions for MintPy overlays and hides controls for local_burst_dinsar", async () => {
+  const patches: Array<Record<string, unknown>> = [];
+  const makeLayer = (sourceKind: "hyp3" | "local_burst_dinsar") =>
+    ({
+      id: `insar-vel:${sourceKind}`,
+      title: `Test ${sourceKind}`,
+      visible: true,
+      opacity: 0.85,
+      colormap: "turbo_r",
+      unit: sourceKind === "local_burst_dinsar" ? "mm" : "mm/yr",
+      boundsWgs84: [110, 30, 111, 31],
+      pngDataUrl: "data:image/png;base64,AA==",
+      workspaceDir: "/tmp/ws",
+      condaEnvPath: null,
+      stackId: "s1",
+      p98AbsMmYr: 20,
+      referenceLat: 30.4,
+      referenceLon: 110.4,
+      referenceDate: "20260913",
+      dates: ["20260913", "20260925"],
+      provenance: {
+        stackName: "test-stack",
+        sourceKind,
+        engine: "MintPy",
+        engineVersion: "1.6.1",
+        gdalVersion: "3.9.2",
+        algorithm: "SBAS",
+        deramp: "linear",
+        troposphere: "no",
+        topographicResidual: "true",
+        activeVelocityFile: "velocity_corrected.h5",
+        timeseriesBaseSha8: "3d4a1f74",
+        createdAt: "2026-11-28T00:00:00Z",
+      },
+    }) as unknown as InsarMapOverlayLayer;
+
+  const makeBinding = (sourceKind: "hyp3" | "local_burst_dinsar"): InsarMapOverlayBinding => ({
+    layer: makeLayer(sourceKind),
+    inspectMode: "query",
+    pixelData: null,
+    queryingPixel: false,
+    inspectError: null,
+    compareReferenceLalo: null,
+    fitModel: "linear",
+    applyingFullRef: false,
+    onChangeDisplayOptions: (patch) => patches.push(patch as Record<string, unknown>),
+  });
+
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} insarMapBinding={makeBinding("hyp3")} />);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-map-display-controls"));
+  });
+  fireEvent.click(view.getByTestId("insar-map-cmap-jet_r"));
+  assert.deepEqual(patches, [{ colormap: "jet_r" }]);
+
+  // local_burst_dinsar must hide display controls even when onChangeDisplayOptions is wired.
+  view.rerender(<Harness globe={globe} insarMapBinding={makeBinding("local_burst_dinsar")} />);
+  await waitFor(() => {
+    assert.equal(view.queryByTestId("insar-map-display-controls"), null);
+  });
 });
 
 test("SWOT geodataRasterOverlay fallback is blocked and continental-pass dblclick keeps active AOI camera", async () => {

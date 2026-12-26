@@ -69,7 +69,10 @@ import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentContextHud } from "./AgentContextHud";
 import { resolveActiveModelMeta } from "@/shell/api/channelModels";
-import { readSessionModelSelection } from "@/shell/api/agentModelSelectionMemory";
+import {
+  readSessionModelSelection,
+  SESSION_MODEL_SELECTIONS_STORAGE_KEY,
+} from "@/shell/api/agentModelSelectionMemory";
 import {
   getPerformanceAndUsagePrefs,
   subscribePerformanceAndUsagePrefs,
@@ -285,6 +288,35 @@ export function AgentComposer({
       return null;
     }
   });
+  useEffect(() => {
+    setSelectedModel(readSessionModelSelection(sessionId));
+    const onModelSync = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          sessionKey?: string;
+          selection?: AgentModelSelection | null;
+          updateGlobal?: boolean;
+        }>
+      ).detail;
+      if (!detail) return;
+      const syncKey = detail.sessionKey || "__global__";
+      const curKey = sessionId || "__global__";
+      if (syncKey === curKey || (!sessionId && detail.updateGlobal !== false)) {
+        setSelectedModel(detail.selection ?? null);
+      }
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (!sessionId && ev.key === SESSION_MODEL_SELECTIONS_STORAGE_KEY) {
+        setSelectedModel(readSessionModelSelection(null));
+      }
+    };
+    window.addEventListener("eostage:agent-model-selection-sync", onModelSync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("eostage:agent-model-selection-sync", onModelSync);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [sessionId]);
   const hasImageAttachments = sessionHasImages || effectiveAttachments.some(
     (attachment) => attachment.kind === "image"
   );

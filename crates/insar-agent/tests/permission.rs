@@ -430,6 +430,32 @@ fn modes_are_three_plain_names_and_stored_w3e_modes_read_under_the_new_names() {
     }
 }
 
+#[test]
+fn hyp3_paid_submission_and_download_require_confirmation_in_every_mode() {
+    use insar_agent::permission::{is_plannable_extension_side_effect_tool, Tier};
+    for tool in ["hyp3_submit_jobs", "hyp3_download_job"] {
+        assert!(is_plannable_extension_side_effect_tool(tool));
+        assert_eq!(Tier::of_tool(tool), Tier::Confirm);
+        for mode in MODES {
+            assert_eq!(
+                decide(mode, Tier::Confirm, &[Step::Unmapped]),
+                Verdict::Card {
+                    reasons: vec![CardReason::ToolRequiresConfirm]
+                },
+                "{mode:?} must not bypass {tool} approval"
+            );
+        }
+    }
+    for mode in MODES {
+        assert_eq!(
+            decide(mode, Tier::Confirm, &[Step::Unmapped]),
+            Verdict::Card {
+                reasons: vec![CardReason::ToolRequiresConfirm]
+            }
+        );
+    }
+}
+
 /// Review ruling 2026-10-26: only local drive-letter paths on Windows.
 #[cfg(windows)]
 #[test]
@@ -545,4 +571,31 @@ fn web_taint_forces_confirmation_card_even_under_auto_approve_and_full_access() 
         ),
         expected
     );
+}
+
+#[test]
+fn phase3b_insar_side_effect_tools_require_confirm_tier() {
+    for tool_id in [
+        "insar_project_create_or_configure",
+        "insar_run_local_dinsar",
+        "insar_run_local_sbas_and_mintpy",
+        "insar_push_result_to_map",
+    ] {
+        assert_eq!(
+            Tier::of_tool(tool_id),
+            Tier::Confirm,
+            "{tool_id} must require Tier::Confirm approval"
+        );
+    }
+    for ro_tool in [
+        "insar_project_inspect_qc",
+        "insar_preflight_local_dinsar",
+        "insar_preflight_local_sbas",
+    ] {
+        assert_ne!(
+            Tier::of_tool(ro_tool),
+            Tier::Confirm,
+            "{ro_tool} must not be classified as a side-effect confirm tool"
+        );
+    }
 }

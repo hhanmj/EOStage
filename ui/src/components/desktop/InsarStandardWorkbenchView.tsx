@@ -1,0 +1,1809 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
+import { isTauriDesktopHost, type SceneRow } from "@/lib/bridge";
+import { emitTopToast } from "@/components/ui/TopCenterToast";
+import type { IfgStackSummary } from "@/shell/api/ifgManifest";
+import {
+  computePipelineNodeStaleSet,
+  createInsarProject,
+  hasInsarProjectTestAdapterForTests,
+  insarCancelLocalSbasStack,
+  insarPreflightLocalBurstIfg,
+  insarPreflightLocalSbasStack,
+  insarRunLocalBurstIfg,
+  insarRunLocalSbasStack,
+  inspectInsarProject,
+  isCompleteLocalSbasEpoch,
+  listInsarProjects,
+  openInsarProject,
+  openInsarProjectDir,
+  subscribeLocalBurstProgress,
+  subscribeLocalSbasProgress,
+  subscribeInsarProjectUpdated,
+  subscribeInsarMapOverlayReady,
+  updateInsarProjectRecipe,
+  type InsarAssetNode,
+  type InsarL2EngineKind,
+  type InsarProjectCreateRequest,
+  type InsarProjectIndexEntry,
+  type InsarProjectInspection,
+  type InsarSopRecipeId,
+  type LocalBurstPairInputs,
+  type LocalBurstPreflightResponse,
+  type LocalSbasPreflightResponse,
+  type LocalSbasStackInputs,
+  type SbasNetworkPlan,
+} from "@/shell/api/insarProject";
+import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
+import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
+import { InsarWorkbenchTopbar } from "./InsarWorkbenchTopbar";
+import { InsarAssetExplorer } from "./InsarAssetExplorer";
+import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
+import { InsarNodeInspector } from "./InsarNodeInspector";
+import { InsarSyncedViewport, type InsarVelocityDisplayPatch } from "./InsarSyncedViewport";
+import type { InsarVelocityColormap } from "@/lib/insarMintpyPlot";
+import {
+  buildInsarMapOverlayFromLocalBurst,
+  type InsarMapOverlayLayer,
+} from "@/lib/insarMapOverlay";
+
+export interface InsarStandardWorkbenchViewProps {
+  active: boolean;
+  onSwitchToClassicStep: (step?: "01" | "02" | "03" | "04" | "05") => void;
+  earthdataReady: boolean;
+  creditsSummary: string;
+  mintpyReady: boolean;
+  mintpyLabel: string;
+  assistantOpen: boolean;
+  onToggleAssistant: () => void;
+  onOpenAccountSettings: () => void;
+  onOpenRuntimeSettings?: () => void;
+  scenes: readonly SceneRow[];
+  pairingNetwork: InsarBaselineNetwork | null;
+  availableStacks: readonly IfgStackSummary[];
+  jobsPanelNode: React.ReactNode;
+  pipelineState: string | null;
+  hasResults: boolean;
+  resultMeta: string | null;
+  modeQuality: InsarModeQualityVerdict | null;
+  workspaceDir: string | null;
+  overviewPreviewDataUrl?: string | null;
+  overviewStats?: {
+    min_mm_yr?: number | null;
+    max_mm_yr?: number | null;
+    mean_mm_yr?: number | null;
+    p95_abs_mm_yr?: number | null;
+    p98_abs_mm_yr?: number | null;
+    vabs_applied_mm_yr?: number | null;
+    vabs_override_mm_yr?: number | null;
+    full_valid_pixels?: number | null;
+    valid_sampled_pixels?: number | null;
+    applied_min_spatial_coh?: number | null;
+    applied_max_velocity_std_mm_yr?: number | null;
+    filter_relaxed?: boolean;
+  } | null;
+  velocityColormap?: InsarVelocityColormap;
+  velocityMinSpatialCoh?: number;
+  velocityVabsOverride?: number | null;
+  onChangeVelocityDisplay?: (patch: InsarVelocityDisplayPatch) => void;
+  logsTail: readonly string[];
+  logsByStep: ReadonlyArray<{ step: string; line: string }>;
+  onDiagnoseError?: (summary?: string | null) => void;
+  onInterpretResults?: () => void;
+  onTriggerLocalQcDiagnose?: () => void;
+  onTriggerLocalL2Orchestrate?: () => void;
+  /** External refresh counter incremented when persistent parent records a run or binding. */
+  projectRefreshNonce?: number;
+  /** Notifies persistent parent of active project inspection so run recording survives view switches. */
+  onActiveProjectChange?: (inspection: InsarProjectInspection | null) => void;
+  /** Real IPC actions delegated straight to the persistent InsarInversionTab controller. */
+  onRequestRunPipeline?: (
+    effectiveParams: Record<string, unknown>,
+    linkedWorkspaceDir: string | null,
+    linkedManifestId: string | null,
+  ) => void;
+  onRequestCancelPipeline?: (linkedWorkspaceDir: string | null) => void;
+  onHydrateWorkspace?: (workspaceDir: string | null) => void;
+  onSyncEffectiveParams?: (effectiveParams: Record<string, unknown>) => void;
+  onRequestImportLocalDir?: () => void;
+  onRequestVerifyStack?: (stackId: string) => void;
+  onRequestPrepareWorkspace?: (stackId: string) => void;
+  onRequestPushToMap?: (workspaceDir?: string | null) => Promise<void> | void;
+  onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
+}
+
+const DEFAULT_FALLBACK_NODE_ID = "l2_stack_prepare";
+
+/**
+ * Standardized InSAR Studio Workbench orchestrator (Phase 1 UI skeleton wired
+ * to Phase 0 `insar_project` contracts, live HyP3/MintPy runtime state, and
+ * embedded MapLibre previews).
+ */
+export function InsarStandardWorkbenchView({
+  active,
+  onSwitchToClassicStep,
+  earthdataReady,
+  creditsSummary,
+  mintpyReady,
+  mintpyLabel,
+  assistantOpen,
+  onToggleAssistant,
+  onOpenAccountSettings,
+  onOpenRuntimeSettings,
+  scenes,
+  pairingNetwork,
+  availableStacks,
+  jobsPanelNode,
+  pipelineState,
+  hasResults,
+  resultMeta,
+  modeQuality,
+  workspaceDir,
+  overviewPreviewDataUrl = null,
+  overviewStats = null,
+  velocityColormap = "turbo_r",
+  velocityMinSpatialCoh = 0.4,
+  velocityVabsOverride = null,
+  onChangeVelocityDisplay,
+  logsTail,
+  logsByStep,
+  onDiagnoseError,
+  onInterpretResults,
+  onTriggerLocalQcDiagnose,
+  onTriggerLocalL2Orchestrate,
+  projectRefreshNonce = 0,
+  onActiveProjectChange,
+  onRequestRunPipeline,
+  onRequestCancelPipeline,
+  onHydrateWorkspace,
+  onSyncEffectiveParams,
+  onRequestImportLocalDir,
+  onRequestVerifyStack,
+  onRequestPrepareWorkspace,
+  onRequestPushToMap,
+  onPushLocalBurstToMap,
+}: InsarStandardWorkbenchViewProps) {
+  const { t } = useI18n();
+  const [projects, setProjects] = useState<InsarProjectIndexEntry[]>([]);
+  const [inspection, setInspection] = useState<InsarProjectInspection | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(DEFAULT_FALLBACK_NODE_ID);
+  const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
+  const [assetExplorerOpen, setAssetExplorerOpen] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
+  );
+
+  // [P2 #7] Auto-collapse Asset Explorer on live resize below 1024px so backdrop never traps viewport.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleResize = () => {
+      setAssetExplorerOpen(window.innerWidth >= 1024);
+    };
+    window.addEventListener("resize", handleResize);
+    if (typeof window.matchMedia === "function") {
+      const mql = window.matchMedia("(min-width: 1024px)");
+      const handleMedia = (e: MediaQueryListEvent) => setAssetExplorerOpen(e.matches);
+      mql.addEventListener?.("change", handleMedia);
+      return () => {
+        window.removeEventListener("resize", handleResize);
+        mql.removeEventListener?.("change", handleMedia);
+      };
+    }
+    return () => {
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
+  const [mobilePane, setMobilePane] = useState<"inspector" | "viewport">("inspector");
+  const [compareMode, setCompareMode] = useState(false);
+  const [selectedCompareRunIds, setSelectedCompareRunIds] = useState<string[]>([]);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [createProjectError, setCreateProjectError] = useState<string | null>(null);
+  const [burstPreflightBusyByProject, setBurstPreflightBusyByProject] = useState<
+    Record<string, boolean>
+  >({});
+  const [sbasPreflightBusyByProject, setSbasPreflightBusyByProject] = useState<
+    Record<string, boolean>
+  >({});
+  const [sbasPreflightResultByProject, setSbasPreflightResultByProject] = useState<
+    Record<string, LocalSbasPreflightResponse | null>
+  >({});
+  const [sbasPreflightErrorByProject, setSbasPreflightErrorByProject] = useState<
+    Record<string, string | null>
+  >({});
+  const [sbasRunningByProject, setSbasRunningByProject] = useState<Record<string, boolean>>({});
+  const [sbasLogsByProject, setSbasLogsByProject] = useState<Record<string, string[]>>({});
+  const [burstPreflightResultByProject, setBurstPreflightResultByProject] = useState<
+    Record<string, LocalBurstPreflightResponse | null>
+  >({});
+  const [burstPreflightErrorByProject, setBurstPreflightErrorByProject] = useState<
+    Record<string, string | null>
+  >({});
+  const [burstRunningByProject, setBurstRunningByProject] = useState<Record<string, boolean>>({});
+  const [burstLogsByProject, setBurstLogsByProject] = useState<Record<string, string[]>>({});
+  const activeProjectIdRef = useRef<string | null>(null);
+  const sbasSaveReqIdByProjectRef = useRef<Record<string, number>>({});
+  const sbasPreflightReqIdByProjectRef = useRef<Record<string, number>>({});
+  const sbasPreflightGenByProjectRef = useRef<Record<string, number>>({});
+  const lastHydratedKeyRef = useRef<string | null>(null);
+
+  const invalidateSbasPreflight = useCallback((projectId: string) => {
+    sbasPreflightGenByProjectRef.current[projectId] =
+      (sbasPreflightGenByProjectRef.current[projectId] ?? 0) + 1;
+    setSbasPreflightResultByProject((prev) => ({ ...prev, [projectId]: null }));
+    setSbasPreflightErrorByProject((prev) => ({ ...prev, [projectId]: null }));
+  }, []);
+
+  const canCallProjectApi = isTauriDesktopHost() || hasInsarProjectTestAdapterForTests();
+
+  const applyInspection = useCallback(
+    (next: InsarProjectInspection | null, resetNode = false) => {
+      activeProjectIdRef.current = next?.manifest.project_id ?? null;
+      setInspection(next);
+      onActiveProjectChange?.(next);
+      if (next) {
+        onSyncEffectiveParams?.(next.effective_params);
+        if (resetNode) {
+          setSelectedNodeId(next.recipe.nodes[0]?.node_id ?? null);
+        } else {
+          setSelectedNodeId((prev) =>
+            prev && next.recipe.nodes.some((n) => n.node_id === prev)
+              ? prev
+              : (next.recipe.nodes[0]?.node_id ?? null),
+          );
+        }
+        const ws = next.manifest.linked_mintpy_workspace_dir?.trim() || null;
+        // [R4-1] manifest.runs is appended chronologically; pick the newest run
+        // by max finished_at (falling back to the last entry), NEVER runs[0].
+        const latestRun =
+          next.manifest.runs.length > 0
+            ? next.manifest.runs.reduce((best, cur) => {
+                const bTs = best.finished_at ?? best.created_at ?? "";
+                const cTs = cur.finished_at ?? cur.created_at ?? "";
+                return cTs >= bTs ? cur : best;
+              })
+            : null;
+        const latestRunId = latestRun?.run_id ?? "";
+        const hydrateKey = `${next.manifest.project_id}::${ws ?? ""}::${latestRunId}`;
+        if (hydrateKey !== lastHydratedKeyRef.current) {
+          lastHydratedKeyRef.current = hydrateKey;
+          onHydrateWorkspace?.(ws);
+        }
+      } else if (lastHydratedKeyRef.current !== null) {
+        lastHydratedKeyRef.current = null;
+        onHydrateWorkspace?.(null);
+      }
+    },
+    [onActiveProjectChange, onHydrateWorkspace, onSyncEffectiveParams],
+  );
+
+  // Mutual exclusion with right assistant drawer on <1440px viewports (including 1080x760),
+  // both when opening the assistant drawer and on live window resizes.
+  useEffect(() => {
+    if (!assistantOpen || typeof window === "undefined") return;
+    if (window.innerWidth < 1440) {
+      setAssetExplorerOpen(false);
+    }
+    const handleResize = () => {
+      if (window.innerWidth < 1440) {
+        setAssetExplorerOpen(false);
+      }
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [assistantOpen]);
+
+  const refreshProjectListAndActive = useCallback(
+    async (preferProjectId?: string | null) => {
+      if (!canCallProjectApi) return;
+      try {
+        const list = await listInsarProjects();
+        setProjects(list);
+        const targetId =
+          preferProjectId ??
+          inspection?.manifest.project_id ??
+          list.find((p) => p.exists_on_disk)?.project_id ??
+          null;
+        if (targetId) {
+          const next = await inspectInsarProject({ project_id: targetId });
+          if (
+            activeProjectIdRef.current !== null &&
+            activeProjectIdRef.current !== targetId
+          ) {
+            return;
+          }
+          applyInspection(next);
+        }
+      } catch {
+        // Non-fatal; empty state remains visible.
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection?.manifest.project_id],
+  );
+
+  useEffect(() => {
+    if (!active) return;
+    void refreshProjectListAndActive();
+  }, [active, projectRefreshNonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleSelectProject = useCallback(
+    async (projectId: string) => {
+      if (!canCallProjectApi) return;
+      try {
+        activeProjectIdRef.current = projectId;
+        await openInsarProject({ project_id: projectId });
+        const next = await inspectInsarProject({ project_id: projectId });
+        if (activeProjectIdRef.current !== projectId) return;
+        lastHydratedKeyRef.current = null;
+        setSelectedAssetId(null);
+        setSelectedCompareRunIds([]);
+        setCompareMode(false);
+        applyInspection(next, true);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text:
+            err instanceof Error
+              ? err.message
+              : t("panels.insarWorkbench.openProjectError"),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, t],
+  );
+
+  const handleCreateProject = useCallback(
+    async (request: InsarProjectCreateRequest) => {
+      if (!canCallProjectApi) {
+        setCreateProjectError(t("panels.insarWorkbench.createProjectError"));
+        return;
+      }
+      setCreatingProject(true);
+      setCreateProjectError(null);
+      try {
+        const manifest = await createInsarProject(request);
+        const list = await listInsarProjects();
+        const next = await inspectInsarProject({ project_id: manifest.project_id });
+        setProjects(list);
+        lastHydratedKeyRef.current = null;
+        applyInspection(next, true);
+        setCreateDialogOpen(false);
+        emitTopToast({
+          tone: "success",
+          text: t("panels.insarWorkbench.projectCreatedToast", {
+            name: manifest.name,
+          }),
+        });
+      } catch (err) {
+        setCreateProjectError(
+          err instanceof Error
+            ? err.message
+            : t("panels.insarWorkbench.createProjectError"),
+        );
+      } finally {
+        setCreatingProject(false);
+      }
+    },
+    [applyInspection, canCallProjectApi, t],
+  );
+
+  const handleAdoptProject = useCallback(
+    async (rootDir: string) => {
+      if (!canCallProjectApi) {
+        setCreateProjectError(t("panels.insarWorkbench.openProjectError"));
+        return;
+      }
+      setCreatingProject(true);
+      setCreateProjectError(null);
+      try {
+        const manifest = await openInsarProject({ root_dir: rootDir });
+        const list = await listInsarProjects();
+        const next = await inspectInsarProject({ project_id: manifest.project_id });
+        setProjects(list);
+        lastHydratedKeyRef.current = null;
+        setSelectedAssetId(null);
+        setSelectedCompareRunIds([]);
+        setCompareMode(false);
+        applyInspection(next, true);
+        setCreateDialogOpen(false);
+        emitTopToast({
+          tone: "success",
+          text: t("panels.insarWorkbench.projectOpenedToast", {
+            name: manifest.name,
+          }),
+        });
+      } catch (err) {
+        setCreateProjectError(
+          err instanceof Error
+            ? err.message
+            : t("panels.insarWorkbench.openProjectError"),
+        );
+      } finally {
+        setCreatingProject(false);
+      }
+    },
+    [applyInspection, canCallProjectApi, t],
+  );
+
+  const handleSelectRecipe = useCallback(
+    async (recipeId: InsarSopRecipeId) => {
+      if (!canCallProjectApi || !inspection) return;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          active_recipe_id: recipeId,
+        });
+        applyInspection(next, true);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, t],
+  );
+
+  const handleSelectL2Engine = useCallback(
+    async (engine: InsarL2EngineKind) => {
+      if (!canCallProjectApi || !inspection) return;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          active_l2_engine: engine,
+        });
+        applyInspection(next);
+      } catch {
+        // Preserve previous engine on backend rejection.
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection],
+  );
+
+  const handleUpdateParam = useCallback(
+    async (key: string, value: unknown) => {
+      if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      const merged = { ...inspection.manifest.param_overrides, [key]: value };
+      if (
+        key === "max_temporal_baseline_days" ||
+        key === "max_perp_baseline_m" ||
+        key === "k_nearest" ||
+        key === "unwrap_method" ||
+        key === "coherence_threshold" ||
+        key === "multilook_range" ||
+        key === "multilook_azimuth"
+      ) {
+        invalidateSbasPreflight(targetProjectId);
+      }
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          param_overrides: merged,
+        });
+        applyInspection(next);
+      } catch {
+        // Locked parameter rejections keep state truthful.
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, invalidateSbasPreflight],
+  );
+
+  const handleResetSopDefaults = useCallback(async () => {
+    if (!canCallProjectApi || !inspection) return;
+    const targetProjectId = inspection.manifest.project_id;
+    invalidateSbasPreflight(targetProjectId);
+    try {
+      const next = await updateInsarProjectRecipe({
+        project_id: targetProjectId,
+        param_overrides: {},
+      });
+      applyInspection(next);
+    } catch {
+      // Preserve previous overrides on failure.
+    }
+  }, [applyInspection, canCallProjectApi, inspection, invalidateSbasPreflight]);
+
+  const handleBindStack = useCallback(
+    async (manifestId: string | null) => {
+      if (!canCallProjectApi || !inspection) return;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          linked_manifest_id: manifestId,
+        });
+        applyInspection(next);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, t],
+  );
+
+  const handleBindWorkspace = useCallback(
+    async (nextWs: string | null) => {
+      if (!canCallProjectApi || !inspection) return;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: inspection.manifest.project_id,
+          linked_mintpy_workspace_dir: nextWs,
+        });
+        lastHydratedKeyRef.current = null;
+        applyInspection(next);
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, t],
+  );
+
+  const handleSelectAsset = useCallback((asset: InsarAssetNode) => {
+    setSelectedAssetId(asset.asset_id);
+    if (asset.producer_node_id) {
+      setSelectedNodeId(asset.producer_node_id);
+    }
+    setMobilePane("viewport");
+  }, []);
+
+  const handleToggleCompareMode = useCallback(() => {
+    setCompareMode((prev) => {
+      if (prev) setSelectedCompareRunIds([]);
+      return !prev;
+    });
+  }, []);
+
+  const handleToggleCompareRunId = useCallback((targetRunId: string) => {
+    setSelectedCompareRunIds((prev) => {
+      if (prev.includes(targetRunId)) {
+        return prev.filter((id) => id !== targetRunId);
+      }
+      if (prev.length >= 2) return prev;
+      return [...prev, targetRunId];
+    });
+  }, []);
+
+  // Listen for live progress events from local pure-Rust single-burst D-InSAR runs,
+  // routed strictly into the matching project bucket with an unmount race guard.
+  useEffect(() => {
+    if (!canCallProjectApi) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void subscribeLocalBurstProgress((p) => {
+      const pid = p.project_id?.trim();
+      if (!pid) return;
+      const line = `[${p.progress_pct.toFixed(0)}%] ${p.stage}: ${p.message}`;
+      setBurstLogsByProject((prevMap) => {
+        const prev = prevMap[pid] ?? [];
+        if (
+          prev.length > 0 &&
+          (prev[prev.length - 1] === line ||
+            (p.stage === "done" && prev[prev.length - 1].startsWith("[100%] done:")))
+        ) {
+          return prevMap;
+        }
+        return { ...prevMap, [pid]: [...prev.slice(-199), line] };
+      });
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [canCallProjectApi]);
+
+  const burstSaveReqIdRef = useRef(0);
+  const handleUpdateLocalBurstInputs = useCallback(
+    async (inputs: LocalBurstPairInputs): Promise<boolean> => {
+      if (!canCallProjectApi || !inspection) return false;
+      const groups = inputs.subswath_groups ?? [];
+      if (
+        groups.length === 1 ||
+        groups.some(
+          (g) =>
+            g.pairs.length === 0 ||
+            g.pairs.some(
+              (p) =>
+                !p.master_tiff.trim() ||
+                !p.master_xml.trim() ||
+                !p.secondary_tiff.trim() ||
+                !p.secondary_xml.trim(),
+            ),
+        )
+      ) {
+        return false;
+      }
+      const targetProjectId = inspection.manifest.project_id;
+      const reqId = ++burstSaveReqIdRef.current;
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_burst_inputs: inputs,
+        });
+        if (
+          activeProjectIdRef.current === targetProjectId &&
+          burstSaveReqIdRef.current === reqId
+        ) {
+          applyInspection(next);
+        }
+        return true;
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : t("panels.insarWorkbench.openProjectError"),
+        });
+        return false;
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, t],
+  );
+
+  const handlePreflightLocalBurst = useCallback(
+    async (inputs: LocalBurstPairInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      if (
+        !inputs.master_tiff?.trim() ||
+        !inputs.master_xml?.trim() ||
+        !inputs.secondary_tiff?.trim() ||
+        !inputs.secondary_xml?.trim()
+      ) {
+        return;
+      }
+      const targetProjectId = inspection.manifest.project_id;
+      const rawExtra = inputs.extra_burst_pairs ?? [];
+      if (rawExtra.length > 8) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.burstExtraPairLimitErr"),
+        }));
+        return;
+      }
+      const normalizedExtra: Array<{
+        master_tiff: string;
+        master_xml: string;
+        secondary_tiff: string;
+        secondary_xml: string;
+      }> = [];
+      for (let idx = 0; idx < rawExtra.length; idx += 1) {
+        const p = rawExtra[idx];
+        const norm = {
+          master_tiff: p.master_tiff.trim(),
+          master_xml: p.master_xml.trim(),
+          secondary_tiff: p.secondary_tiff.trim(),
+          secondary_xml: p.secondary_xml.trim(),
+        };
+        if (!norm.master_tiff || !norm.master_xml || !norm.secondary_tiff || !norm.secondary_xml) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.burstExtraPairIncompleteErr", {
+              n: String(idx + 2),
+            }),
+          }));
+          return;
+        }
+        normalizedExtra.push(norm);
+      }
+      const rawSwGroups = inputs.subswath_groups ?? [];
+      if (rawSwGroups.length === 1) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.subswathGroupsMinHint"),
+        }));
+        return;
+      }
+      for (const grp of rawSwGroups) {
+        if (grp.pairs.length === 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: "1",
+            }),
+          }));
+          return;
+        }
+        const badIdx = grp.pairs.findIndex(
+          (p) =>
+            !p.master_tiff.trim() ||
+            !p.master_xml.trim() ||
+            !p.secondary_tiff.trim() ||
+            !p.secondary_xml.trim(),
+        );
+        if (badIdx >= 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: String(badIdx + 1),
+            }),
+          }));
+          return;
+        }
+      }
+      setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      try {
+        const resp = await insarPreflightLocalBurstIfg({
+          project_id: targetProjectId,
+          master_tiff: inputs.master_tiff.trim(),
+          master_xml: inputs.master_xml.trim(),
+          secondary_tiff: inputs.secondary_tiff.trim(),
+          secondary_xml: inputs.secondary_xml.trim(),
+          dem_path: inputs.dem_path?.trim() || null,
+          master_eof: inputs.master_eof?.trim() || null,
+          secondary_eof: inputs.secondary_eof?.trim() || null,
+          multilook_range: Number(inspection.effective_params.multilook_range ?? 10),
+          multilook_azimuth: Number(inspection.effective_params.multilook_azimuth ?? 2),
+          write_rslc: Boolean(inspection.effective_params.write_rslc ?? true),
+          goldstein_enabled: Boolean(inspection.effective_params.goldstein_enabled ?? true),
+          goldstein_alpha_mode: String(
+            inspection.effective_params.goldstein_alpha_mode ?? "adaptive",
+          ),
+          goldstein_alpha: Number(inspection.effective_params.goldstein_alpha ?? 0.5),
+          unwrap_method: String(inspection.effective_params.unwrap_method ?? "mcf"),
+          unwrap_coherence_threshold: Number(
+            inspection.effective_params.unwrap_coherence_threshold ?? 0.25,
+          ),
+          unwrap_min_component_pixels: Number(
+            inspection.effective_params.unwrap_min_component_pixels ?? 64,
+          ),
+          geocode_enabled:
+            (inputs.subswath_groups?.length ?? 0) >= 2
+              ? true
+              : Boolean(inspection.effective_params.geocode_enabled ?? true),
+          geocode_resolution_deg:
+            (inputs.subswath_groups?.length ?? 0) >= 2 &&
+            !Object.prototype.hasOwnProperty.call(
+              inspection.manifest.param_overrides,
+              "geocode_resolution_deg",
+            )
+              ? 0.00036
+              : Number(
+                  inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778,
+                ),
+          extra_burst_pairs: normalizedExtra,
+          subswath_groups: inputs.subswath_groups ?? [],
+          esd_enabled: inputs.esd_enabled ?? true,
+        });
+        setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+      } finally {
+        setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+      }
+    },
+    [canCallProjectApi, inspection],
+  );
+
+  const handleRunLocalBurst = useCallback(
+    async (inputs: LocalBurstPairInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      if (
+        !inputs.master_tiff?.trim() ||
+        !inputs.master_xml?.trim() ||
+        !inputs.secondary_tiff?.trim() ||
+        !inputs.secondary_xml?.trim()
+      ) {
+        return;
+      }
+      const targetProjectId = inspection.manifest.project_id;
+      const rawExtra = inputs.extra_burst_pairs ?? [];
+      if (rawExtra.length > 8) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.burstExtraPairLimitErr"),
+        }));
+        return;
+      }
+      const normalizedExtra: Array<{
+        master_tiff: string;
+        master_xml: string;
+        secondary_tiff: string;
+        secondary_xml: string;
+      }> = [];
+      for (let idx = 0; idx < rawExtra.length; idx += 1) {
+        const p = rawExtra[idx];
+        const norm = {
+          master_tiff: p.master_tiff.trim(),
+          master_xml: p.master_xml.trim(),
+          secondary_tiff: p.secondary_tiff.trim(),
+          secondary_xml: p.secondary_xml.trim(),
+        };
+        if (!norm.master_tiff || !norm.master_xml || !norm.secondary_tiff || !norm.secondary_xml) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.burstExtraPairIncompleteErr", {
+              n: String(idx + 2),
+            }),
+          }));
+          return;
+        }
+        normalizedExtra.push(norm);
+      }
+      const rawSwGroups = inputs.subswath_groups ?? [];
+      if (rawSwGroups.length === 1) {
+        setBurstPreflightErrorByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: t("panels.insarWorkbench.subswathGroupsMinHint"),
+        }));
+        return;
+      }
+      for (const grp of rawSwGroups) {
+        if (grp.pairs.length === 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: "1",
+            }),
+          }));
+          return;
+        }
+        const badIdx = grp.pairs.findIndex(
+          (p) =>
+            !p.master_tiff.trim() ||
+            !p.master_xml.trim() ||
+            !p.secondary_tiff.trim() ||
+            !p.secondary_xml.trim(),
+        );
+        if (badIdx >= 0) {
+          setBurstPreflightErrorByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: t("panels.insarWorkbench.subswathGroupPairIncompleteErr", {
+              subswath: grp.subswath,
+              n: String(badIdx + 1),
+            }),
+          }));
+          return;
+        }
+      }
+      const normalizedInputs: LocalBurstPairInputs = {
+        master_tiff: inputs.master_tiff.trim(),
+        master_xml: inputs.master_xml.trim(),
+        secondary_tiff: inputs.secondary_tiff.trim(),
+        secondary_xml: inputs.secondary_xml.trim(),
+        dem_path: inputs.dem_path?.trim() || null,
+        master_eof: inputs.master_eof?.trim() || null,
+        secondary_eof: inputs.secondary_eof?.trim() || null,
+        extra_burst_pairs: normalizedExtra,
+        subswath_groups: inputs.subswath_groups ?? [],
+        esd_enabled: inputs.esd_enabled ?? true,
+      };
+      const mlRange = Number(inspection.effective_params.multilook_range ?? 10);
+      const mlAzimuth = Number(inspection.effective_params.multilook_azimuth ?? 2);
+      const writeRslc = Boolean(inspection.effective_params.write_rslc ?? true);
+      const goldsteinEnabled = Boolean(inspection.effective_params.goldstein_enabled ?? true);
+      const goldsteinAlphaMode = String(
+        inspection.effective_params.goldstein_alpha_mode ?? "adaptive",
+      );
+      const goldsteinAlpha = Number(inspection.effective_params.goldstein_alpha ?? 0.5);
+      const unwrapMethod = String(inspection.effective_params.unwrap_method ?? "mcf");
+      const unwrapCohThresh = Number(
+        inspection.effective_params.unwrap_coherence_threshold ?? 0.25,
+      );
+      const unwrapMinPx = Number(
+        inspection.effective_params.unwrap_min_component_pixels ?? 64,
+      );
+      const isMultiSw = (inputs.subswath_groups?.length ?? 0) >= 2;
+      const hasExplicitGeoRes = Object.prototype.hasOwnProperty.call(
+        inspection.manifest.param_overrides,
+        "geocode_resolution_deg",
+      );
+      const geocodeEnabled = isMultiSw
+        ? true
+        : Boolean(inspection.effective_params.geocode_enabled ?? true);
+      const geocodeResDeg =
+        isMultiSw && !hasExplicitGeoRes
+          ? 0.00036
+          : Number(inspection.effective_params.geocode_resolution_deg ?? 0.0002777777777777778);
+      const totalBursts = 1 + normalizedExtra.length;
+      setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      setBurstLogsByProject((prev) => ({
+        ...prev,
+        [targetProjectId]: [
+          totalBursts > 1
+            ? `[0%] start: Starting local multi-burst D-InSAR (${totalBursts} bursts)`
+            : "[0%] start: Starting local single-burst D-InSAR",
+        ],
+      }));
+      try {
+        // Persist inputs first so reloading project keeps them bound, and immediately sync React state.
+        const updated = await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_burst_inputs: normalizedInputs,
+        });
+        if (activeProjectIdRef.current === targetProjectId) {
+          applyInspection(updated);
+        }
+        const runResp = await insarRunLocalBurstIfg({
+          project_id: targetProjectId,
+          master_tiff: inputs.master_tiff.trim(),
+          master_xml: inputs.master_xml.trim(),
+          secondary_tiff: inputs.secondary_tiff.trim(),
+          secondary_xml: inputs.secondary_xml.trim(),
+          dem_path: inputs.dem_path?.trim() || null,
+          master_eof: inputs.master_eof?.trim() || null,
+          secondary_eof: inputs.secondary_eof?.trim() || null,
+          multilook_range: mlRange,
+          multilook_azimuth: mlAzimuth,
+          write_rslc: writeRslc,
+          goldstein_enabled: goldsteinEnabled,
+          goldstein_alpha_mode: goldsteinAlphaMode,
+          goldstein_alpha: goldsteinAlpha,
+          unwrap_method: unwrapMethod,
+          unwrap_coherence_threshold: unwrapCohThresh,
+          unwrap_min_component_pixels: unwrapMinPx,
+          geocode_enabled: geocodeEnabled,
+          geocode_resolution_deg: geocodeResDeg,
+          extra_burst_pairs: normalizedExtra,
+          subswath_groups: normalizedInputs.subswath_groups ?? [],
+          esd_enabled: normalizedInputs.esd_enabled,
+          overwrite: true,
+        });
+        const doneLine = `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} Bperp=${runResp.qc_report.perp_baseline_m.toFixed(1)}m (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`;
+        setBurstLogsByProject((prevMap) => {
+          const prev = prevMap[targetProjectId] ?? [];
+          const next = prev.slice();
+          if (next.length > 0 && next[next.length - 1].startsWith("[100%] done:")) {
+            next[next.length - 1] = doneLine;
+            return { ...prevMap, [targetProjectId]: next };
+          }
+          return { ...prevMap, [targetProjectId]: [...next, doneLine] };
+        });
+        if (activeProjectIdRef.current === targetProjectId) {
+          const refreshed = await inspectInsarProject({
+            project_id: targetProjectId,
+          });
+          if (activeProjectIdRef.current === targetProjectId) {
+            applyInspection(refreshed);
+            setSelectedNodeId("l2_local_coreg_ifg");
+            setMobilePane("viewport");
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        setBurstLogsByProject((prevMap) => ({
+          ...prevMap,
+          [targetProjectId]: [...(prevMap[targetProjectId] ?? []), `[error] ${msg}`],
+        }));
+        if (activeProjectIdRef.current === targetProjectId) {
+          emitTopToast({ tone: "danger", text: msg });
+        }
+      } finally {
+        setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection],
+  );
+
+  useEffect(() => {
+    if (!canCallProjectApi) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeLocalSbasProgress((evt) => {
+      if (disposed || !evt.project_id) return;
+      const line = `[${Math.round(evt.pct)}%] [${evt.pair_index + 1}/${evt.total_pairs}] ${evt.pair_slug} ${evt.stage}: ${evt.message}`;
+      setSbasLogsByProject((prev) => ({
+        ...prev,
+        [evt.project_id]: [...(prev[evt.project_id] ?? []), line].slice(-300),
+      }));
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [canCallProjectApi]);
+
+  const handleUpdateLocalSbasInputs = useCallback(
+    async (inputs: LocalSbasStackInputs): Promise<boolean> => {
+      if (!canCallProjectApi || !inspection) return false;
+      const targetProjectId = inspection.manifest.project_id;
+      const myReqId = (sbasSaveReqIdByProjectRef.current[targetProjectId] ?? 0) + 1;
+      sbasSaveReqIdByProjectRef.current[targetProjectId] = myReqId;
+      invalidateSbasPreflight(targetProjectId);
+      try {
+        const next = await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_sbas_inputs: inputs,
+        });
+        if (
+          activeProjectIdRef.current === targetProjectId &&
+          sbasSaveReqIdByProjectRef.current[targetProjectId] === myReqId
+        ) {
+          applyInspection(next);
+        }
+        return true;
+      } catch (err) {
+        emitTopToast({
+          tone: "danger",
+          text: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection, invalidateSbasPreflight],
+  );
+
+  const handlePreflightLocalSbas = useCallback(
+    async (inputs: LocalSbasStackInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      const myReqId = (sbasPreflightReqIdByProjectRef.current[targetProjectId] ?? 0) + 1;
+      sbasPreflightReqIdByProjectRef.current[targetProjectId] = myReqId;
+      const myGen = sbasPreflightGenByProjectRef.current[targetProjectId] ?? 0;
+      const ep = inspection.effective_params;
+      setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      try {
+        await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_sbas_inputs: inputs,
+        });
+        const resp = await insarPreflightLocalSbasStack({
+          project_id: targetProjectId,
+          epochs: inputs.epochs.filter(isCompleteLocalSbasEpoch),
+          dem_path: inputs.dem_path?.trim() || null,
+          max_temporal_baseline_days:
+            typeof ep.max_temporal_baseline_days === "number" ? ep.max_temporal_baseline_days : 60,
+          max_perp_baseline_m:
+            typeof ep.max_perp_baseline_m === "number" ? ep.max_perp_baseline_m : 200,
+          k_nearest: typeof ep.k_nearest === "number" ? ep.k_nearest : 3,
+          unwrap_method: typeof ep.unwrap_method === "string" ? ep.unwrap_method : "mcf",
+          coherence_threshold:
+            typeof ep.coherence_threshold === "number" ? ep.coherence_threshold : 0.25,
+          multilook_range: typeof ep.multilook_range === "number" ? ep.multilook_range : 10,
+          multilook_azimuth: typeof ep.multilook_azimuth === "number" ? ep.multilook_azimuth : 2,
+          geocode_resolution_deg:
+            typeof ep.geocode_resolution_deg === "number" ? ep.geocode_resolution_deg : undefined,
+          esd_enabled: inputs.esd_enabled ?? undefined,
+          seam_blend_mode: inputs.seam_blend_mode ?? undefined,
+          seam_feather_half_width_px: inputs.seam_feather_half_width_px ?? undefined,
+        });
+        if (
+          activeProjectIdRef.current !== targetProjectId ||
+          (sbasPreflightGenByProjectRef.current[targetProjectId] ?? 0) !== myGen ||
+          sbasPreflightReqIdByProjectRef.current[targetProjectId] !== myReqId
+        ) {
+          return;
+        }
+        setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
+        setSelectedNodeId("l1_baseline_plan");
+        setMobilePane("viewport");
+      } catch (err) {
+        if (
+          activeProjectIdRef.current !== targetProjectId ||
+          (sbasPreflightGenByProjectRef.current[targetProjectId] ?? 0) !== myGen ||
+          sbasPreflightReqIdByProjectRef.current[targetProjectId] !== myReqId
+        ) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        emitTopToast({ tone: "danger", text: msg });
+      } finally {
+        if (sbasPreflightReqIdByProjectRef.current[targetProjectId] === myReqId) {
+          setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+        }
+      }
+    },
+    [canCallProjectApi, inspection],
+  );
+
+  const handleRunLocalSbas = useCallback(
+    async (inputs: LocalSbasStackInputs) => {
+      if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      const ep = inspection.effective_params;
+      setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+      setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+      setSbasLogsByProject((prev) => ({
+        ...prev,
+        [targetProjectId]: ["[0%] start: Starting local multi-epoch SBAS stack"],
+      }));
+      try {
+        await updateInsarProjectRecipe({
+          project_id: targetProjectId,
+          local_sbas_inputs: inputs,
+        });
+        const resp = await insarRunLocalSbasStack({
+          project_id: targetProjectId,
+          epochs: inputs.epochs.filter(isCompleteLocalSbasEpoch),
+          dem_path: inputs.dem_path?.trim() || null,
+          max_temporal_baseline_days:
+            typeof ep.max_temporal_baseline_days === "number" ? ep.max_temporal_baseline_days : 60,
+          max_perp_baseline_m:
+            typeof ep.max_perp_baseline_m === "number" ? ep.max_perp_baseline_m : 200,
+          k_nearest: typeof ep.k_nearest === "number" ? ep.k_nearest : 3,
+          unwrap_method: typeof ep.unwrap_method === "string" ? ep.unwrap_method : "mcf",
+          coherence_threshold:
+            typeof ep.coherence_threshold === "number" ? ep.coherence_threshold : 0.25,
+          multilook_range: typeof ep.multilook_range === "number" ? ep.multilook_range : 10,
+          multilook_azimuth: typeof ep.multilook_azimuth === "number" ? ep.multilook_azimuth : 2,
+          geocode_resolution_deg:
+            typeof ep.geocode_resolution_deg === "number" ? ep.geocode_resolution_deg : undefined,
+          esd_enabled: inputs.esd_enabled ?? undefined,
+          seam_blend_mode: inputs.seam_blend_mode ?? undefined,
+          seam_feather_half_width_px: inputs.seam_feather_half_width_px ?? undefined,
+          resume_skip_valid: true,
+        });
+        setSbasLogsByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: [
+            ...(prev[targetProjectId] ?? []),
+            `[100%] done: ${resp.report.pair_count} pairs (completed=${resp.report.completed_pairs}, resumed=${resp.report.resumed_pairs}) in ${(resp.report.total_elapsed_ms / 1000).toFixed(2)}s`,
+          ],
+        }));
+        if (activeProjectIdRef.current === targetProjectId) {
+          const refreshed = await inspectInsarProject({ project_id: targetProjectId });
+          if (activeProjectIdRef.current === targetProjectId) {
+            applyInspection(refreshed);
+            setSelectedNodeId("l2_local_ifg_stack");
+            setMobilePane("viewport");
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        setSbasLogsByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: [...(prev[targetProjectId] ?? []), `[error] ${msg}`],
+        }));
+        if (activeProjectIdRef.current === targetProjectId) {
+          emitTopToast({ tone: "danger", text: msg });
+        }
+      } finally {
+        setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+      }
+    },
+    [applyInspection, canCallProjectApi, inspection],
+  );
+
+  const handleCancelLocalSbas = useCallback(async () => {
+    if (!canCallProjectApi || !inspection) return;
+    try {
+      await insarCancelLocalSbasStack({ project_id: inspection.manifest.project_id });
+    } catch {
+      // Cooperative cancel; ignore race if run already ended.
+    }
+  }, [canCallProjectApi, inspection]);
+
+  const handleOpenDir = useCallback(
+    (targetPath: string) => {
+      if (!canCallProjectApi || !inspection) return;
+      void openInsarProjectDir({
+        project_id: inspection.manifest.project_id,
+        target_path: targetPath || null,
+      }).catch((err) => {
+        emitTopToast({
+          tone: "danger",
+          text:
+            err instanceof Error
+              ? err.message
+              : t("panels.insarWorkbench.openDirError"),
+        });
+      });
+    },
+    [canCallProjectApi, inspection, t],
+  );
+
+  const activeRecipe = inspection?.recipe ?? null;
+  const activeNode = useMemo(() => {
+    if (!activeRecipe) return null;
+    return (
+      activeRecipe.nodes.find((n) => n.node_id === selectedNodeId) ??
+      activeRecipe.nodes[0] ??
+      null
+    );
+  }, [activeRecipe, selectedNodeId]);
+
+  const staleNodeIds = useMemo(() => {
+    if (!activeRecipe || !inspection) return new Set<string>();
+    return computePipelineNodeStaleSet(
+      activeRecipe,
+      inspection.manifest.param_overrides,
+      inspection.qc_reports,
+    );
+  }, [activeRecipe, inspection]);
+
+  const activeQcReport = useMemo(() => {
+    if (!inspection || !activeNode) return null;
+    return inspection.qc_reports.find((r) => r.node_id === activeNode.node_id) ?? null;
+  }, [activeNode, inspection]);
+
+  // STRICTLY bound to manifest.linked_manifest_id — never silently fall back to availableStacks[0].
+  const linkedStack = useMemo(() => {
+    const mid = inspection?.manifest.linked_manifest_id;
+    if (!mid) return null;
+    return availableStacks.find((st) => st.stack_id === mid) ?? null;
+  }, [availableStacks, inspection?.manifest.linked_manifest_id]);
+
+  const handleSwitchToHyp3Cloud = useCallback(() => {
+    if (!inspection) return;
+    if (
+      inspection.recipe.allowed_l2_engines.some((o) => o.engine === "hyp3_cloud")
+    ) {
+      void handleSelectL2Engine("hyp3_cloud");
+    } else {
+      void handleSelectRecipe("sop_03_hyp3_mintpy_sbas");
+    }
+  }, [handleSelectL2Engine, handleSelectRecipe, inspection]);
+
+  const activeProjectId = inspection?.manifest.project_id ?? null;
+  const activeBurstRunning = activeProjectId ? Boolean(burstRunningByProject[activeProjectId]) : false;
+  const activeBurstPreflightBusy = activeProjectId
+    ? Boolean(burstPreflightBusyByProject[activeProjectId])
+    : false;
+  const activeBurstPreflightResult = activeProjectId
+    ? (burstPreflightResultByProject[activeProjectId] ?? null)
+    : null;
+  const activeBurstPreflightError = activeProjectId
+    ? (burstPreflightErrorByProject[activeProjectId] ?? null)
+    : null;
+  const activeBurstLogs = activeProjectId ? (burstLogsByProject[activeProjectId] ?? []) : [];
+  const activeSbasRunning = activeProjectId ? Boolean(sbasRunningByProject[activeProjectId]) : false;
+  const activeSbasPreflightBusy = activeProjectId
+    ? Boolean(sbasPreflightBusyByProject[activeProjectId])
+    : false;
+  const activeSbasPreflightResult = activeProjectId
+    ? (sbasPreflightResultByProject[activeProjectId] ?? null)
+    : null;
+  const activeSbasPreflightError = activeProjectId
+    ? (sbasPreflightErrorByProject[activeProjectId] ?? null)
+    : null;
+  const activeSbasLogs = activeProjectId ? (sbasLogsByProject[activeProjectId] ?? []) : [];
+
+  const isSop01Local = inspection?.manifest.active_recipe_id === "sop_01_local_dinsar";
+  const isSop02Local = inspection?.manifest.active_recipe_id === "sop_02_local_sbas";
+  const hasBoundBurstInputs = Boolean(
+    inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
+      inspection?.manifest.local_burst_inputs?.master_xml?.trim() &&
+      inspection?.manifest.local_burst_inputs?.secondary_tiff?.trim() &&
+      inspection?.manifest.local_burst_inputs?.secondary_xml?.trim(),
+  );
+  const hasBoundSbasInputs =
+    (inspection?.manifest.local_sbas_inputs?.epochs ?? []).filter(isCompleteLocalSbasEpoch)
+      .length >= 2;
+
+  const hasBoundSource = Boolean(
+    inspection?.manifest.linked_manifest_id?.trim() ||
+      inspection?.manifest.linked_mintpy_workspace_dir?.trim(),
+  );
+
+  const sbasStackQc = useMemo(() => {
+    if (!isSop02Local || !inspection) return null;
+    return inspection.qc_reports.find((r) => r.node_id === "l2_local_ifg_stack") ?? null;
+  }, [inspection, isSop02Local]);
+  const sbasStackPairCount =
+    typeof sbasStackQc?.metrics?.pair_count === "number" ? sbasStackQc.metrics.pair_count : 0;
+  const sbasStackReady = Boolean(
+    sbasStackQc &&
+      (sbasStackQc.status === "pass" || sbasStackQc.status === "warn" || sbasStackQc.status === "cached") &&
+      !sbasStackQc.stale_due_to_override &&
+      sbasStackPairCount > 0,
+  );
+  const canRunSop02L3Mintpy = Boolean(
+    isSop02Local &&
+      inspection &&
+      mintpyReady &&
+      hasBoundSource &&
+      pipelineState !== "running",
+  );
+  const prefersSop02MintpyRun = Boolean(
+    isSop02Local &&
+      activeNode?.layer === "L3" &&
+      sbasStackReady &&
+      canRunSop02L3Mintpy,
+  );
+
+  const canRunCurrentPipeline = isSop01Local
+    ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
+    : isSop02Local
+      ? Boolean(inspection) &&
+        !activeSbasRunning &&
+        pipelineState !== "running" &&
+        (prefersSop02MintpyRun || hasBoundSbasInputs || (sbasStackReady && canRunSop02L3Mintpy))
+      : Boolean(inspection) &&
+        inspection?.recipe.engine_support_state === "executable" &&
+        mintpyReady &&
+        hasBoundSource &&
+        pipelineState !== "running";
+
+  const selectedEngineOption = activeRecipe?.allowed_l2_engines.find(
+    (o) => o.engine === (inspection?.manifest.active_l2_engine ?? activeRecipe.default_l2_engine),
+  );
+  const isPlannedEngine = Boolean(
+    !isSop01Local &&
+      !isSop02Local &&
+      (selectedEngineOption?.support_state === "planned_l2" ||
+        activeRecipe?.engine_support_state === "planned_l2"),
+  );
+
+  const activeSbasNetworkPlan = useMemo<SbasNetworkPlan | null>(() => {
+    if (activeSbasPreflightResult?.plan) return activeSbasPreflightResult.plan;
+    if (!isSop02Local || !inspection) return null;
+    const nodeQc =
+      inspection.qc_reports.find((r) => r.node_id === "l1_baseline_plan") ??
+      inspection.qc_reports.find((r) => r.node_id === "l2_local_ifg_stack");
+    const raw = nodeQc?.metrics?.sbas_network;
+    if (raw && typeof raw === "object" && "epochs" in raw && "pairs" in raw) {
+      return raw as SbasNetworkPlan;
+    }
+    return null;
+  }, [activeSbasPreflightResult, inspection, isSop02Local]);
+
+  const isCurrentNodePlanned = Boolean(
+    activeNode && (isPlannedEngine || activeQcReport?.status === "planned"),
+  );
+
+  const localBurstCoregQc = useMemo(() => {
+    if (!isSop01Local || !inspection) return null;
+    return inspection.qc_reports.find((r) => r.node_id === "l2_local_coreg_ifg") ?? null;
+  }, [inspection, isSop01Local]);
+
+  const buildLocalBurstOverlayFromInspection = useCallback(
+    (
+      targetInsp: InsarProjectInspection | null,
+      layerKind: "los_displacement" | "wrapped_phase" | "coherence" = "los_displacement",
+    ): InsarMapOverlayLayer | null => {
+      if (!targetInsp) return null;
+      const coregQc = targetInsp.qc_reports.find((r) => r.node_id === "l2_local_coreg_ifg") ?? null;
+      if (!coregQc) return null;
+      const m = coregQc.metrics;
+      const pngKey =
+        layerKind === "wrapped_phase"
+          ? "map_overlay_phase_3857_data_url"
+          : layerKind === "coherence"
+            ? "map_overlay_coh_3857_data_url"
+            : "map_overlay_los_3857_data_url";
+      const png = typeof m[pngKey] === "string" ? (m[pngKey] as string) : null;
+      const bbox = Array.isArray(m.geocoded_wgs84_bbox)
+        ? (m.geocoded_wgs84_bbox as number[])
+        : null;
+      if (!png || !bbox) return null;
+      const refLl = Array.isArray(m.reference_latlon) ? (m.reference_latlon as number[]) : null;
+      const suffix =
+        layerKind === "wrapped_phase"
+          ? "Wrapped Phase (rad)"
+          : layerKind === "coherence"
+            ? "Coherence"
+            : "LOS (mm)";
+      return buildInsarMapOverlayFromLocalBurst({
+        projectId: targetInsp.manifest.project_id,
+        title: `${targetInsp.manifest.name} · ${suffix}`,
+        workspaceDir: targetInsp.manifest.root_dir,
+        pngDataUrl: png,
+        wgs84Bbox: bbox,
+        layerKind,
+        p98AbsMm:
+          layerKind === "los_displacement" && typeof m.los_p98_abs_mm === "number"
+            ? m.los_p98_abs_mm
+            : null,
+        minMm:
+          layerKind === "los_displacement" && typeof m.los_min_mm === "number"
+            ? m.los_min_mm
+            : null,
+        maxMm:
+          layerKind === "los_displacement" && typeof m.los_max_mm === "number"
+            ? m.los_max_mm
+            : null,
+        meanMm:
+          layerKind === "los_displacement" && typeof m.los_mean_mm === "number"
+            ? m.los_mean_mm
+            : null,
+        referenceLat: refLl ? refLl[0] : null,
+        referenceLon: refLl ? refLl[1] : null,
+      });
+    },
+    [],
+  );
+
+  const handlePushLocalBurstOverlay = useMemo(() => {
+    if (!isSop01Local || !onPushLocalBurstToMap || !inspection || !localBurstCoregQc) {
+      return undefined;
+    }
+    const previewLayer = buildLocalBurstOverlayFromInspection(inspection, "los_displacement");
+    if (!previewLayer) return undefined;
+    return () => {
+      onPushLocalBurstToMap(previewLayer);
+    };
+  }, [
+    buildLocalBurstOverlayFromInspection,
+    inspection,
+    isSop01Local,
+    localBurstCoregQc,
+    onPushLocalBurstToMap,
+  ]);
+
+  useEffect(() => {
+    if (!canCallProjectApi) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeInsarProjectUpdated((evt) => {
+      if (disposed || !evt.project_id) return;
+      if (evt.reason === "created") {
+        void refreshProjectListAndActive(evt.project_id);
+        return;
+      }
+      if (activeProjectIdRef.current !== evt.project_id) return;
+      void inspectInsarProject({ project_id: evt.project_id })
+        .then((next) => {
+          if (!disposed && activeProjectIdRef.current === evt.project_id) {
+            applyInspection(next);
+          }
+        })
+        .catch(() => undefined);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyInspection, canCallProjectApi, refreshProjectListAndActive]);
+
+  useEffect(() => {
+    if (!canCallProjectApi) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeInsarMapOverlayReady((evt) => {
+      if (disposed || !evt.project_id) return;
+      if (activeProjectIdRef.current !== evt.project_id) return;
+      if (evt.source_kind === "local_burst_dinsar") {
+        if (!onPushLocalBurstToMap) return;
+        const requestedLayer =
+          evt.layer_kind === "wrapped_phase" || evt.layer_kind === "coherence"
+            ? evt.layer_kind
+            : "los_displacement";
+        // Always fetch fresh inspection on overlay-ready to avoid stale closure race
+        // right after a local D-InSAR run finishes, and NEVER fall back to MintPy.
+        void inspectInsarProject({ project_id: evt.project_id })
+          .then((fresh) => {
+            if (disposed || activeProjectIdRef.current !== evt.project_id) return;
+            applyInspection(fresh);
+            const layer = buildLocalBurstOverlayFromInspection(fresh, requestedLayer);
+            if (layer) {
+              onPushLocalBurstToMap(layer);
+            }
+          })
+          .catch(() => undefined);
+        return;
+      }
+      if (evt.source_kind === "local_sbas_mintpy") {
+        // [R3-3 / R4-1] Refresh project inspection and await fresh MintPy overview
+        // hydration before pushing; NEVER push if inspectInsarProject fails or returns null.
+        void inspectInsarProject({ project_id: evt.project_id })
+          .then(async (fresh) => {
+            if (disposed || activeProjectIdRef.current !== evt.project_id || !fresh) return;
+            applyInspection(fresh);
+            await onRequestPushToMap?.(fresh.manifest.linked_mintpy_workspace_dir ?? null);
+          })
+          .catch(() => undefined);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [
+    applyInspection,
+    buildLocalBurstOverlayFromInspection,
+    canCallProjectApi,
+    onPushLocalBurstToMap,
+    onRequestPushToMap,
+  ]);
+
+  const totalOverridesCount = Object.keys(inspection?.manifest.param_overrides ?? {}).length;
+
+  return (
+    <div
+      data-testid="insar-standard-workbench"
+      className="flex flex-1 min-w-0 flex-col h-full overflow-hidden bg-sp-surface text-sp-text"
+    >
+      {/* Single 44px Unified Topbar */}
+      <InsarWorkbenchTopbar
+        assetExplorerOpen={assetExplorerOpen}
+        onToggleAssetExplorer={() => setAssetExplorerOpen((prev) => !prev)}
+        projects={projects}
+        activeProjectId={inspection?.manifest.project_id ?? null}
+        onSelectProject={(id) => void handleSelectProject(id)}
+        onRequestCreateProject={() => {
+          setCreateProjectError(null);
+          setCreateDialogOpen(true);
+        }}
+        availableRecipes={inspection?.available_recipes ?? []}
+        activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
+        onSelectRecipe={(id) => void handleSelectRecipe(id)}
+        activeL2Engine={inspection?.manifest.active_l2_engine ?? null}
+        activeRecipeEngineState={
+          selectedEngineOption?.support_state ?? activeRecipe?.engine_support_state ?? null
+        }
+        viewMode="workbench"
+        onChangeViewMode={(mode) => {
+          if (mode === "classic_steps") onSwitchToClassicStep();
+        }}
+        earthdataReady={earthdataReady}
+        creditsSummary={creditsSummary}
+        mintpyReady={mintpyReady}
+        mintpyLabel={mintpyLabel}
+        assistantOpen={assistantOpen}
+        onToggleAssistant={onToggleAssistant}
+        onOpenAccountSettings={onOpenAccountSettings}
+        onOpenRuntimeSettings={onOpenRuntimeSettings}
+      />
+
+      {/* L1 -> L2 -> L3 Flat Segmented Pipeline Strip */}
+      <InsarStructuredPipeline
+        recipe={activeRecipe}
+        activeL2Engine={inspection?.manifest.active_l2_engine ?? null}
+        onSelectL2Engine={(eng) => void handleSelectL2Engine(eng)}
+        qcReports={inspection?.qc_reports ?? []}
+        staleNodeIds={staleNodeIds}
+        selectedNodeId={activeNode?.node_id ?? null}
+        onSelectNode={(nid) => setSelectedNodeId(nid)}
+        runningPipeline={
+          isSop01Local
+            ? activeBurstRunning
+            : isSop02Local
+              ? activeSbasRunning || pipelineState === "running"
+              : pipelineState === "running"
+        }
+        canCancelPipeline={!isSop01Local}
+        onRunPipeline={() => {
+          if (!inspection) return;
+          if (isSop01Local && inspection.manifest.local_burst_inputs) {
+            void handleRunLocalBurst(inspection.manifest.local_burst_inputs);
+            return;
+          }
+          if (isSop02Local) {
+            if ((prefersSop02MintpyRun || (sbasStackReady && !hasBoundSbasInputs)) && onRequestRunPipeline) {
+              onRequestRunPipeline(
+                inspection.effective_params,
+                inspection.manifest.linked_mintpy_workspace_dir ?? null,
+                inspection.manifest.linked_manifest_id ?? null,
+              );
+              return;
+            }
+            if (inspection.manifest.local_sbas_inputs) {
+              void handleRunLocalSbas(inspection.manifest.local_sbas_inputs);
+              return;
+            }
+          }
+          if (!onRequestRunPipeline) return;
+          onRequestRunPipeline(
+            inspection.effective_params,
+            inspection.manifest.linked_mintpy_workspace_dir ?? null,
+            inspection.manifest.linked_manifest_id ?? null,
+          );
+        }}
+        onCancelPipeline={() => {
+          if (isSop01Local) return;
+          if (isSop02Local && activeSbasRunning) {
+            void handleCancelLocalSbas();
+            return;
+          }
+          if (!onRequestCancelPipeline) return;
+          onRequestCancelPipeline(
+            inspection?.manifest.linked_mintpy_workspace_dir ?? workspaceDir,
+          );
+        }}
+        canRunPipeline={canRunCurrentPipeline}
+        totalOverridesCount={totalOverridesCount}
+      />
+
+      {/* Compact <1080px Inspector | Viewport Switch */}
+      <div className="min-[1080px]:hidden shrink-0 border-b border-sp-divider bg-sp-canvas/50 px-3 py-1 flex items-center gap-2 text-xs">
+        <button
+          type="button"
+          data-testid="insar-mobile-tab-inspector"
+          onClick={() => setMobilePane("inspector")}
+          className={cn(
+            "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
+            mobilePane === "inspector"
+              ? "bg-sp-surface text-sp-text border border-sp-line"
+              : "text-sp-text-secondary",
+          )}
+        >
+          {t("panels.insarWorkbench.mobileTabInspector")}
+        </button>
+        <button
+          type="button"
+          data-testid="insar-mobile-tab-viewport"
+          onClick={() => setMobilePane("viewport")}
+          className={cn(
+            "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
+            mobilePane === "viewport"
+              ? "bg-sp-surface text-sp-text border border-sp-line"
+              : "text-sp-text-secondary",
+          )}
+        >
+          {t("panels.insarWorkbench.mobileTabViewport")}
+        </button>
+      </div>
+
+      {/* Main 3-Pane Split Body */}
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        <InsarAssetExplorer
+          open={assetExplorerOpen}
+          onClose={() => setAssetExplorerOpen(false)}
+          manifest={inspection?.manifest ?? null}
+          assets={inspection?.assets ?? null}
+          availableRecipes={inspection?.available_recipes ?? []}
+          availableStacks={availableStacks}
+          selectedAssetId={selectedAssetId}
+          onSelectAsset={handleSelectAsset}
+          compareMode={compareMode}
+          onToggleCompareMode={handleToggleCompareMode}
+          selectedCompareRunIds={selectedCompareRunIds}
+          onToggleCompareRunId={handleToggleCompareRunId}
+          onOpenProjectDir={handleOpenDir}
+          onCreateProject={handleCreateProject}
+          onAdoptProject={handleAdoptProject}
+          createDialogOpen={createDialogOpen}
+          onSetCreateDialogOpen={setCreateDialogOpen}
+          creatingProject={creatingProject}
+          createProjectError={createProjectError}
+        />
+
+        {/* Desktop >=1080px shows Inspector + Viewport side by side; <1080px switches cleanly */}
+        <div
+          className={cn(
+            "min-[1080px]:flex h-full shrink-0",
+            mobilePane === "inspector" ? "flex flex-1 min-[1080px]:flex-none" : "hidden",
+          )}
+        >
+          <InsarNodeInspector
+            projectId={activeProjectId}
+            recipe={activeRecipe}
+            node={activeNode}
+            activeL2Engine={inspection?.manifest.active_l2_engine ?? null}
+            qcReport={activeQcReport}
+            isStale={activeNode ? staleNodeIds.has(activeNode.node_id) : false}
+            paramOverrides={inspection?.manifest.param_overrides ?? {}}
+            effectiveParams={inspection?.effective_params ?? {}}
+            onUpdateParam={(k, v) => void handleUpdateParam(k, v)}
+            onResetSopDefaults={() => void handleResetSopDefaults()}
+            onSwitchToHyp3Cloud={handleSwitchToHyp3Cloud}
+            onOpenClassicStep={(step) => onSwitchToClassicStep(step)}
+            onOpenEvidenceDir={handleOpenDir}
+            onDiagnoseError={onDiagnoseError}
+            onInterpretResults={onInterpretResults}
+            onLocalQcDiagnose={onTriggerLocalQcDiagnose}
+            onLocalL2Orchestrate={onTriggerLocalL2Orchestrate}
+            modeQuality={modeQuality}
+            availableStacks={availableStacks}
+            linkedManifestId={inspection?.manifest.linked_manifest_id ?? null}
+            linkedWorkspaceDir={inspection?.manifest.linked_mintpy_workspace_dir ?? null}
+            onBindStack={(mid) => void handleBindStack(mid)}
+            onBindWorkspace={(ws) => void handleBindWorkspace(ws)}
+            onImportLocalDir={onRequestImportLocalDir}
+            onVerifyBoundStack={
+              linkedStack && onRequestVerifyStack
+                ? () => onRequestVerifyStack(linkedStack.stack_id)
+                : undefined
+            }
+            onPrepareBoundWorkspace={
+              linkedStack && onRequestPrepareWorkspace
+                ? () => onRequestPrepareWorkspace(linkedStack.stack_id)
+                : undefined
+            }
+            localBurstInputs={inspection?.manifest.local_burst_inputs ?? null}
+            onUpdateLocalBurstInputs={(inp) => handleUpdateLocalBurstInputs(inp)}
+            onPreflightLocalBurst={handlePreflightLocalBurst}
+            localBurstPreflightResult={activeBurstPreflightResult}
+            localBurstPreflightError={activeBurstPreflightError}
+            localBurstPreflightBusy={activeBurstPreflightBusy}
+            onRunLocalBurst={handleRunLocalBurst}
+            localBurstRunning={activeBurstRunning}
+            localSbasInputs={inspection?.manifest.local_sbas_inputs ?? null}
+            onUpdateLocalSbasInputs={(inp) => handleUpdateLocalSbasInputs(inp)}
+            onPreflightLocalSbas={handlePreflightLocalSbas}
+            localSbasPreflightResult={activeSbasPreflightResult}
+            localSbasPreflightError={activeSbasPreflightError}
+            localSbasPreflightBusy={activeSbasPreflightBusy}
+            onRunLocalSbas={handleRunLocalSbas}
+            onCancelLocalSbas={handleCancelLocalSbas}
+            localSbasRunning={activeSbasRunning}
+            mintpyRunning={pipelineState === "running"}
+          />
+        </div>
+
+        <div
+          className={cn(
+            "min-[1080px]:flex flex-1 min-w-0 h-full flex-col overflow-hidden",
+            mobilePane === "viewport" ? "flex" : "hidden",
+          )}
+        >
+          <InsarSyncedViewport
+            activeNodeId={activeNode?.node_id ?? null}
+            activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
+            localBurstQcReport={localBurstCoregQc}
+            sbasNetworkPlan={activeSbasNetworkPlan}
+            isPlannedNode={isCurrentNodePlanned}
+            onSwitchToHyp3Cloud={handleSwitchToHyp3Cloud}
+            compareMode={compareMode}
+            runs={inspection?.manifest.runs ?? []}
+            selectedCompareRunIds={selectedCompareRunIds}
+            scenes={scenes}
+            pairingNetwork={pairingNetwork}
+            linkedStack={linkedStack}
+            linkedWorkspaceDir={inspection?.manifest.linked_mintpy_workspace_dir ?? null}
+            jobsPanelNode={jobsPanelNode}
+            modeQuality={modeQuality}
+            hasResults={hasResults}
+            resultMeta={resultMeta}
+            overviewPreviewDataUrl={overviewPreviewDataUrl}
+            overviewStats={overviewStats}
+            velocityColormap={velocityColormap}
+            velocityMinSpatialCoh={velocityMinSpatialCoh}
+            velocityVabsOverride={velocityVabsOverride}
+            onChangeVelocityDisplay={onChangeVelocityDisplay}
+            logs={
+              isSop01Local
+                ? activeBurstLogs
+                : isSop02Local && activeNode?.layer !== "L3" && activeSbasLogs.length > 0
+                  ? activeSbasLogs
+                  : isSop02Local && logsTail.length === 0 && activeSbasLogs.length > 0
+                    ? activeSbasLogs
+                    : isPlannedEngine
+                      ? []
+                      : logsTail
+            }
+            logsByStep={isSop01Local ? [] : isPlannedEngine ? [] : logsByStep}
+            logEmptyLabel={
+              isPlannedEngine
+                ? t("panels.insarWorkbench.plannedLogEmpty")
+                : isSop01Local && activeBurstLogs.length === 0
+                  ? localBurstCoregQc &&
+                    (localBurstCoregQc.status === "pass" ||
+                      localBurstCoregQc.status === "warn" ||
+                      localBurstCoregQc.status === "cached")
+                    ? t("panels.insarWorkbench.localLoadedNoLiveLog")
+                    : t("panels.insarWorkbench.plannedLogEmpty")
+                  : isSop02Local && activeSbasLogs.length === 0 && logsTail.length === 0
+                    ? sbasStackReady
+                      ? t("panels.insarWorkbench.sbasCompletedLogSummary", {
+                          pairs: String(sbasStackPairCount),
+                        })
+                      : t("panels.insarWorkbench.sbasIdleLogEmpty")
+                    : undefined
+            }
+            workspaceDir={isPlannedEngine ? null : workspaceDir}
+            onOpenClassicStep={(step) => onSwitchToClassicStep(step)}
+            onInterpretResults={onInterpretResults}
+            onPushToMap={isSop01Local ? handlePushLocalBurstOverlay : onRequestPushToMap}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}

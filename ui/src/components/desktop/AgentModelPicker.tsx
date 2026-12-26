@@ -54,10 +54,11 @@ import {
 import {
   saveSessionModelSelection,
   readSessionModelSelection,
+  loadSessionModelSelections,
+  SESSION_MODEL_SELECTIONS_STORAGE_KEY,
   GLOBAL_MODEL_SESSION_KEY,
 } from "@/shell/api/agentModelSelectionMemory";
 import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
-
 const GLOBAL_SESSION = GLOBAL_MODEL_SESSION_KEY;
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
 const HOVER_OPEN_DELAY_MS = 250;
@@ -94,6 +95,10 @@ export interface AgentModelPickerProps {
   onChange?: (selection: AgentModelSelection | null) => void;
   /** Keep the badge on the same vision-capable guest model Rust will send. */
   preferVision?: boolean;
+  /** When true, never overwrite GLOBAL_MODEL_SESSION_KEY (__global__) on selection changes. */
+  isolateGlobal?: boolean;
+  /** Optional width constraint override for the trigger wrapper. */
+  maxWidthClassName?: string;
 }
 
 export function AgentModelPicker({
@@ -105,6 +110,8 @@ export function AgentModelPicker({
   onGoSettings,
   onChange,
   preferVision = false,
+  isolateGlobal = false,
+  maxWidthClassName,
 }: AgentModelPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -324,21 +331,40 @@ export function AgentModelPicker({
   useEffect(() => {
     const bump = () => setPrefRevision((prev) => prev + 1);
     const onExternalSync = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ sessionKey?: string; selection?: AgentModelSelection | null }>).detail;
+      const detail = (
+        ev as CustomEvent<{
+          sessionKey?: string;
+          selection?: AgentModelSelection | null;
+          updateGlobal?: boolean;
+        }>
+      ).detail;
       if (!detail) return;
       const syncKey = detail.sessionKey || GLOBAL_SESSION;
       const sel = detail.selection ?? null;
-      const next = { ...memoryRef.current, [syncKey]: sel, [GLOBAL_SESSION]: sel };
+      const updateGlobal = detail.updateGlobal !== false;
+      const next = {
+        ...memoryRef.current,
+        [syncKey]: sel,
+        ...(updateGlobal ? { [GLOBAL_SESSION]: sel } : {}),
+      };
       memoryRef.current = next;
       setMemory(next);
-      saveSessionModelSelection(syncKey, sel);
+      saveSessionModelSelection(syncKey === GLOBAL_SESSION ? null : syncKey, sel, { updateGlobal });
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== SESSION_MODEL_SELECTIONS_STORAGE_KEY) return;
+      const next = { ...memoryRef.current, ...loadSessionModelSelections() };
+      memoryRef.current = next;
+      setMemory(next);
     };
     window.addEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, bump);
     window.addEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+    window.addEventListener("storage", onStorage);
     void hydrateDisabledPreferencesFromBackend();
     return () => {
       window.removeEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, bump);
       window.removeEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+      window.removeEventListener("storage", onStorage);
     };
   }, []);
 
@@ -506,9 +532,14 @@ export function AgentModelPicker({
       const updated = { ...memoryRef.current, [sessionKey]: next };
       memoryRef.current = updated;
       setMemory(updated);
-      saveSessionModelSelection(sessionKey, next);
+      if (isolateGlobal && sessionKey === GLOBAL_SESSION) {
+        return;
+      }
+      saveSessionModelSelection(sessionKey, next, {
+        updateGlobal: !isolateGlobal,
+      });
     },
-    [sessionKey]
+    [isolateGlobal, sessionKey]
   );
 
   const choose = useCallback(
@@ -550,7 +581,10 @@ export function AgentModelPicker({
       prevSessionKeyRef.current = sessionKey;
       hoverArmedRef.current = false;
       cancelHoverOpen();
-      if (!Object.prototype.hasOwnProperty.call(memoryRef.current, sessionKey)) {
+      if (
+        !Object.prototype.hasOwnProperty.call(memoryRef.current, sessionKey) ||
+        (isolateGlobal && sessionKey === GLOBAL_SESSION)
+      ) {
         const stored = readSessionModelSelection(sessionKey);
         memoryRef.current = { ...memoryRef.current, [sessionKey]: stored };
         setMemory(memoryRef.current);
@@ -567,7 +601,7 @@ export function AgentModelPicker({
         onChange?.(hydratedHealth.selection);
       }
     }
-  }, [cancelHoverOpen, onChange, preferVision, sessionKey]);
+  }, [cancelHoverOpen, isolateGlobal, onChange, preferVision, sessionKey]);
 
   const previewChannel = useCallback(
     (channelId: string) => {
@@ -1168,9 +1202,10 @@ export function AgentModelPicker({
       ref={containerRef}
       className={cn(
         "relative min-w-0 shrink",
-        compact
-          ? "max-w-[104px] @min-[620px]:max-w-[132px] @min-[760px]:max-w-[168px]"
-          : "max-w-[130px] @min-[480px]:max-w-[180px] @min-[680px]:max-w-[220px]"
+        maxWidthClassName ??
+          (compact
+            ? "max-w-[104px] @min-[620px]:max-w-[132px] @min-[760px]:max-w-[168px]"
+            : "max-w-[130px] @min-[480px]:max-w-[180px] @min-[680px]:max-w-[220px]")
       )}
     >
       <button

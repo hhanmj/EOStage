@@ -11,6 +11,7 @@ export type ShellRoute =
   | "agent"
   | "history"
   | "workbench"
+  | "insar"
   | "downloads"
   | "plugins"
   | "settings";
@@ -19,6 +20,7 @@ export const SHELL_PAGE_ROUTES: readonly ShellRoute[] = [
   "agent",
   "history",
   "workbench",
+  "insar",
   "downloads",
   "plugins",
 ] as const;
@@ -33,6 +35,7 @@ export const ROUTE_METADATA: Record<ShellRoute, RouteMeta> = {
   agent: { get label() { return t("shared.shellRoutes.agent"); } },
   history: { get label() { return t("shared.shellRoutes.history"); } },
   workbench: { get label() { return t("shared.shellRoutes.workbench"); } },
+  insar: { get label() { return t("shell.nav.insar"); } },
   downloads: { get label() { return t("shared.shellRoutes.downloads"); } },
   plugins: { get label() { return t("shared.shellRoutes.plugins"); } },
   settings: { get label() { return t("shared.shellRoutes.settings"); } },
@@ -51,6 +54,8 @@ export function parseShellRoute(hash: string): ShellRoute | null {
       return "history";
     case "#/workbench":
       return "workbench";
+    case "#/insar":
+      return "insar";
     case "#/downloads":
       return "downloads";
     case "#/plugins":
@@ -88,6 +93,7 @@ export function resolveInitialRoute(
     stored === "agent" ||
     stored === "history" ||
     stored === "workbench" ||
+    stored === "insar" ||
     stored === "downloads" ||
     stored === "plugins"
   ) {
@@ -131,6 +137,7 @@ export function readLastRoute(storage?: SimpleStorage | null): ShellRoute | null
       val === "agent" ||
       val === "history" ||
       val === "workbench" ||
+      val === "insar" ||
       val === "downloads" ||
       val === "plugins"
     ) {
@@ -156,6 +163,7 @@ export function writeLastRoute(
     route === "agent" ||
     route === "history" ||
     route === "workbench" ||
+    route === "insar" ||
     route === "downloads" ||
     route === "plugins"
   ) {

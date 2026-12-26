@@ -1,0 +1,109 @@
+{
+  "contract_version": 2,
+  "schema_version": 2,
+  "base_mode": "no",
+  "corrected_mode": "no",
+  "mode": "no",
+  "comparison_scope": "no_vs_corrected_mintpy_products",
+  "status": "PASS",
+  "provenance": {
+    "base_mode": "no",
+    "corrected_mode": "no",
+    "base_observed_modes": ["no"],
+    "corrected_observed_modes": ["no"],
+    "corrected_inputs_distinct": false,
+    "signal_mask": "/tmp/fault.h5",
+    "base_timeseries_mode": "no",
+    "base_velocity_mode": "no",
+    "corrected_timeseries_mode": "no",
+    "corrected_velocity_mode": "no"
+  },
+  "reasons": [],
+  "metrics": {
+    "stable_rms": {
+      "pixel_count": 100,
+      "no_median_mm": 2.0,
+      "corrected_median_mm": 2.0,
+      "no_p95_mm": 3.0,
+      "corrected_p95_mm": 3.0,
+      "median_ratio": 1.0,
+      "p95_ratio": 1.0
+    },
+    "dem_correlation": {
+      "method": "pearson_velocity_vs_height_on_shared_paired_mask",
+      "pixel_count": 100,
+      "no": 0.1,
+      "corrected": 0.1,
+      "signed_delta": 0.0,
+      "magnitude_delta": 0.0,
+      "absolute_change": 0.0
+    },
+    "valid_pixels": {
+      "no": 100,
+      "corrected": 100,
+      "paired": 100,
+      "retention_ratio": 1.0
+    },
+    "high_signal_retention": {
+      "method": "provided_fault_or_high_signal_mask",
+      "verification_status": "VERIFIED",
+      "mask_path": "/tmp/fault.h5",
+      "paired_pixel_count": 100,
+      "pixel_count": 100,
+      "no_median_abs_mm_yr": 100.0,
+      "corrected_median_abs_mm_yr": 100.0,
+      "retention_ratio": 1.0,
+      "field_correlation": 0.99
+    },
+    "temporal_coherence": {
+      "count": 100,
+      "p05": 0.8,
+      "p50": 0.9,
+      "p95": 0.95,
+      "mask": "shared_finite_paired_velocity_mask",
+      "pixel_count": 100
+    },
+    "velocity": {
+      "mask": "shared_finite_paired_velocity_mask",
+      "pixel_count": 100,
+      "no": {
+        "signed_mm_yr": {"count": 100, "p05": -1.0, "p50": 0.0, "p95": 1.0},
+        "abs_mm_yr": {"count": 100, "p05": 0.1, "p50": 0.5, "p95": 1.0}
+      },
+      "corrected": {
+        "signed_mm_yr": {"count": 100, "p05": -1.0, "p50": 0.0, "p95": 1.0},
+        "abs_mm_yr": {"count": 100, "p05": 0.1, "p50": 0.5, "p95": 1.0}
+      }
+    }
+  },
+  "thresholds": {
+    "stable_coherence_min": 0.8,
+    "stable_velocity_max_mm_yr": 1.0,
+    "minimum_stable_pixels": 16.0,
+    "stable_rms_warn_ratio": 1.1,
+    "stable_rms_zero_floor_mm": 0.1,
+    "stable_rms_fail_median_ratio": 1.5,
+    "stable_rms_fail_p95_ratio": 2.0,
+    "dem_correlation_min_magnitude_increase": 0.2,
+    "dem_correlation_min_abs": 0.5,
+    "dem_correlation_fail_magnitude_increase": 0.5,
+    "dem_correlation_fail_abs": 0.85,
+    "retention_min": 0.8,
+    "retention_max": 1.2,
+    "retention_fail_min": 0.5,
+    "retention_fail_max": 1.5,
+    "high_signal_min_pixels": 16.0,
+    "high_signal_field_correlation_min": 0.5
+  },
+  "inputs": {
+    "no_timeseries": "/tmp/no_ts.h5",
+    "no_velocity": "/tmp/no_vel.h5",
+    "corrected_timeseries": "/tmp/no_ts.h5",
+    "corrected_velocity": "/tmp/no_vel.h5",
+    "geometry": "/tmp/geometry.h5",
+    "temporal_coherence": "/tmp/temporalCoherence.h5",
+    "mask": "/tmp/mask.h5",
+    "signal_mask": "/tmp/fault.h5"
+  },
+  "verdict_id": "5fb81cde1d48297e1ddf7235160cbb0ca1779a6b986a840924045083e133a370"
+}

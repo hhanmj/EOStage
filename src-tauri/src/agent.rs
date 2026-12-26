@@ -50,6 +50,8 @@ GEE 云端计算与分块下载套件（内置算子免 Python；若已设置工
 #[derive(Clone)]
 pub struct DesktopGeeAgentService {
     pub inner: AgentApplication,
+    pub hyp3_runtime: Option<crate::hyp3::Hyp3RuntimeState>,
+    pub insar_runtime: Option<crate::insar_assistant_tools::InsarAssistantRuntime>,
 }
 
 fn nisar_subset_error_class(code: &str) -> ErrorClass {
@@ -975,10 +977,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "toolsets": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 4,
+                            "maxItems": 5,
                             "items": {
                                 "type": "string",
-                                "enum": ["gee", "nisar", "local_gis", "mcp"]
+                                "enum": ["gee", "nisar", "local_gis", "mcp", "hyp3"]
                             },
                             "description": "要解锁的专域工具包名称列表"
                         }
@@ -1054,6 +1056,8 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }),
             });
         }
+        tools.extend(crate::hyp3_agent::extension_tools());
+        tools.extend(crate::insar_assistant_tools::extension_tools());
         if std::env::var_os(insar_agent::geo_compute::DISABLE_GEO_COMPUTE_ENV)
             .is_none_or(|v| v != "1")
         {
@@ -1468,7 +1472,47 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
         tools
     }
+    fn application_call_extension_tool_for_session(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        session_id: &str,
+        run_id: &str,
+    ) -> Option<Result<Value, ErrorClass>> {
+        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+            let Some(plan_id) = input
+                .get("_eostage_approval_plan_id")
+                .and_then(Value::as_str)
+            else {
+                return self.application_call_extension_tool(tool_id, input);
+            };
+            let bound = self.with_store(|store| {
+                store
+                    .agent_plan(plan_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.session_id == session_id && row.run_id == run_id)
+            });
+            if !matches!(bound, Ok(true)) {
+                return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                    &json!({
+                        "ok": false,
+                        "code": "AGENT_APPROVAL_REQUIRED",
+                        "error": "AGENT_APPROVAL_REQUIRED: approval session mismatch",
+                    }),
+                )));
+            }
+        }
+        self.application_call_extension_tool(tool_id, input)
+    }
+
     fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {
+        if let Some(denied) = crate::hyp3_agent::validate_input(tool_id, input) {
+            return Some(denied);
+        }
+        if let Some(denied) = crate::insar_assistant_tools::validate_input(tool_id, input) {
+            return Some(denied);
+        }
         let host_session_id = host_session_scope_from_input(input);
         let mut clean = input.clone();
         if let Some(obj) = clean.as_object_mut() {
@@ -1610,11 +1654,66 @@ impl UnifiedApplication for DesktopGeeAgentService {
             _ => None,
         }
     }
+    fn application_extension_plan_snapshot(
+        &self,
+        tool_id: &str,
+        input: &Value,
+    ) -> Result<Option<Value>, HostError> {
+        if !matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+            return Ok(None);
+        }
+        let Some(data_dir) = self.inner.data_root() else {
+            return Err(HostError::StoreUnavailable);
+        };
+        let Some(runtime) = self.hyp3_runtime.as_ref() else {
+            return Err(HostError::StoreUnavailable);
+        };
+        crate::hyp3_agent::plan_snapshot(tool_id, input, &data_dir, runtime)
+            .map_err(|error| HostError::Io(std::io::Error::other(error.code)))
+    }
+
     fn application_annotate_extension_plan_step(
         &self,
         tool_id: &str,
         host_input: &Value,
     ) -> Result<Option<serde_json::Map<String, Value>>, Value> {
+        if crate::insar_assistant_tools::is_insar_tool(tool_id) {
+            return crate::insar_assistant_tools::annotate_plan_step(tool_id, host_input);
+        }
+        if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+            let Some(data_dir) = self.inner.data_root() else {
+                return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "MISSING_APP_DATA_DIR: 无法定位应用数据目录",
+                })));
+            };
+            let Some(runtime) = self.hyp3_runtime.as_ref() else {
+                return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "HYP3_RUNTIME_UNAVAILABLE",
+                    "error": "HYP3_RUNTIME_UNAVAILABLE",
+                })));
+            };
+            let deployment =
+                crate::hyp3_agent::resolve_plan_deployment(tool_id, host_input, &data_dir, runtime)
+                    .map_err(|error| {
+                        crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": error.code,
+                            "error": error.context.unwrap_or(error.message_key),
+                        }))
+                    })?;
+            let mut annotation = serde_json::Map::new();
+            annotation.insert(
+                "deployment".to_owned(),
+                Value::String(deployment.as_str().to_owned()),
+            );
+            return Ok(Some(annotation));
+        }
         if tool_id != "geo_vector_prepare" {
             return Ok(None);
         }
@@ -1657,6 +1756,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
     }
     fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
+        if crate::insar_assistant_tools::is_read_only(tool_id) {
+            return true;
+        }
         if tool_id.starts_with("mcp__") {
             let Some(dir) = self.inner.data_root() else {
                 return false;
@@ -1675,6 +1777,82 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tool_id: &str,
         input: &Value,
     ) -> Option<Result<Value, ErrorClass>> {
+        if tool_id.starts_with("insar_") && crate::insar_assistant_tools::is_insar_tool(tool_id) {
+            if let Some(denied) =
+                crate::insar_assistant_tools::validate_execution_input(tool_id, input)
+            {
+                return Some(Ok(denied));
+            }
+            let clean = if crate::insar_assistant_tools::is_side_effect(tool_id) {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(value) => value,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                    obj.remove(crate::insar_assistant_tools::PLAN_DIGEST_FIELD);
+                }
+                clean
+            };
+            let Some(data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let Some(runtime) = self.insar_runtime.clone() else {
+                return Some(Ok(crate::insar_assistant_tools::sanitize(
+                    &json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "INSAR_ASSISTANT_RUNTIME_UNAVAILABLE",
+                        "error": "INSAR_ASSISTANT_RUNTIME_UNAVAILABLE",
+                    }),
+                    crate::insar_assistant_tools::MAX_SANITIZED_OUTPUT_BYTES,
+                )));
+            };
+            return Some(Ok(crate::insar_assistant_tools::execute(
+                tool_id, &clean, &data_dir, &runtime,
+            )));
+        }
+        if tool_id.starts_with("hyp3_") {
+            // Typed validation precedes state access, approval lookup, disk,
+            // and provider work. The approval token is stripped only after the
+            // persisted plan's tool and argument digest have been verified.
+            if let Some(denied) = crate::hyp3_agent::validate_execution_input(tool_id, input) {
+                return Some(Ok(denied));
+            }
+            let clean = if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(value) => value,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                }
+                clean
+            };
+            let Some(data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let Some(runtime) = self.hyp3_runtime.clone() else {
+                return Some(Ok(json!({"ok": false, "code": "HYP3_RUNTIME_UNAVAILABLE"})));
+            };
+            let application = self.inner.0.clone();
+            let recorder: Option<crate::hyp3::ExternalTaskRecorder> =
+                Some(std::sync::Arc::new(move |request| {
+                    application.record_external_download_task(&request)
+                }));
+            return Some(Ok(crate::hyp3_agent::execute(
+                tool_id,
+                &clean,
+                &data_dir,
+                &runtime,
+                self.inner.0.ordinary_proxy_policy(),
+                recorder,
+            )));
+        }
         if tool_id.starts_with("mcp__") {
             let dir = self.inner.data_root()?;
             let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() else {
@@ -2161,6 +2339,10 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     let gee_active = is_gee_plugin_active(app_data_dir);
     let gdal_stream_active = is_plugin_active(app_data_dir, "eostage-gdal-stream-plugin");
     let open_geodata_active = is_plugin_active(app_data_dir, "eostage-open-geodata-plugin");
+    prompt.push_str(crate::hyp3_agent::HYP3_AGENT_SYSTEM_PROMPT);
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::insar_assistant_tools::INSAR_ASSISTANT_SYSTEM_PROMPT);
+    prompt.push_str("\n\n");
     if gee_active {
         prompt.push_str(GEE_AGENT_SYSTEM_PROMPT);
         prompt.push_str("\n\n");
@@ -2172,10 +2354,11 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(
         "<available_toolsets>\n\
-         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee`）：\n\
+         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee` / `hyp3`）：\n\
          - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`\n",
     );
     prompt.push_str(local_gis_summary);
+    prompt.push_str("- `hyp3`: `hyp3_account_status` / `hyp3_plan_jobs` / `hyp3_submit_jobs` / `hyp3_list_jobs` / `hyp3_download_job`\n");
     prompt.push_str("- `mcp`: `mcp__*`\n");
     if gee_active {
         prompt.push_str("- `gee`: GEE 算子已就绪\n");
@@ -5953,6 +6136,8 @@ type GuestCacheCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct AgentHostState {
     application: AgentApplication,
+    hyp3_runtime: crate::hyp3::Hyp3RuntimeState,
+    insar_runtime: crate::insar_assistant_tools::InsarAssistantRuntime,
     root: Option<PathBuf>,
     host: Mutex<Option<Arc<DesktopAgentHost>>>,
     notifier: Mutex<Option<AgentHostNotifier>>,
@@ -5965,10 +6150,16 @@ pub struct AgentHostState {
 }
 
 impl AgentHostState {
-    pub fn new(application: AgentApplication) -> Self {
+    pub fn new(
+        application: AgentApplication,
+        hyp3_runtime: crate::hyp3::Hyp3RuntimeState,
+        insar_runtime: crate::insar_assistant_tools::InsarAssistantRuntime,
+    ) -> Self {
         let root = application.data_root();
         Self {
             application,
+            hyp3_runtime,
+            insar_runtime,
             root,
             host: Mutex::new(None),
             notifier: Mutex::new(None),
@@ -5977,6 +6168,10 @@ impl AgentHostState {
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn set_insar_emitter(&self, emitter: crate::insar_assistant_tools::InsarEventEmitter) {
+        self.insar_runtime.set_emitter(emitter);
     }
 
     pub fn set_notifier(&self, notifier: AgentHostNotifier) {
@@ -6040,6 +6235,8 @@ impl AgentHostState {
             root.clone(),
             DesktopGeeAgentService {
                 inner: self.application.clone(),
+                hyp3_runtime: Some(self.hyp3_runtime.clone()),
+                insar_runtime: Some(self.insar_runtime.clone()),
             },
             DesktopModels {
                 root,
@@ -8815,13 +9012,17 @@ mod tests {
     }
 
     fn test_host_state(root: &Path) -> AgentHostState {
-        AgentHostState::new(AgentApplication(Arc::new(
-            insar_application_service::ApplicationService::new(
-                insar_application_service::ApplicationServiceConfig::store(
-                    root.join("fixture.sqlite"),
+        AgentHostState::new(
+            AgentApplication(Arc::new(
+                insar_application_service::ApplicationService::new(
+                    insar_application_service::ApplicationServiceConfig::store(
+                        root.join("fixture.sqlite"),
+                    ),
                 ),
-            ),
-        )))
+            )),
+            Default::default(),
+            Default::default(),
+        )
     }
 
     fn seed_host_guest_cache(state: &AgentHostState) {
@@ -9083,7 +9284,8 @@ mod tests {
                 ),
             ),
         ));
-        let state = AgentHostState::new(application.clone());
+        let state =
+            AgentHostState::new(application.clone(), Default::default(), Default::default());
         let notifications = Arc::new(AtomicUsize::new(0));
         let callback_notifications = Arc::clone(&notifications);
         state
@@ -9209,6 +9411,167 @@ mod tests {
         input: Value,
     ) -> Value {
         approve_test_extension_call_with_expiry(svc, tool_id, input, "2099-01-01T00:00:00Z")
+    }
+
+    fn hyp3_test_service() -> (PathBuf, DesktopGeeAgentService) {
+        let root = std::env::temp_dir().join(format!(
+            "hyp3-agent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        service.startup().unwrap();
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(service)),
+            hyp3_runtime: Some(crate::hyp3::Hyp3RuntimeState::new()),
+            insar_runtime: None,
+        };
+        (root, svc)
+    }
+
+    #[test]
+    fn hyp3_outer_entry_rejects_invalid_args_and_approvals_without_side_effects() {
+        let (root, svc) = hyp3_test_service();
+        for (tool, input) in [
+            (
+                "hyp3_plan_jobs",
+                json!({"jobs": [], "output_dir": "/tmp/forbidden"}),
+            ),
+            ("hyp3_list_jobs", json!({"limit": 51})),
+            (
+                "hyp3_download_job",
+                json!({"job_id":"job","filename":"../bad.zip"}),
+            ),
+            (
+                "hyp3_submit_jobs",
+                json!({"jobs":[],"confirm_credit_spend":true}),
+            ),
+        ] {
+            let result = svc
+                .application_call_extension_tool(tool, &input)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result["ok"], false, "{tool}");
+        }
+        for tool in ["hyp3_submit_jobs", "hyp3_download_job"] {
+            let input = if tool == "hyp3_submit_jobs" {
+                json!({"jobs":[{"job_type":"RTC_GAMMA","job_parameters":{"granules":["S1A_IW_GRDH_1SDV_20210214T154837_20210214T154901_036588_044C54_032E-GRD_HD"]}}],"confirm_credit_spend":true,"deployment":"basic"})
+            } else {
+                json!({"job_id":"job","filename":"product.zip","deployment":"basic"})
+            };
+            let denied = svc
+                .application_call_extension_tool(tool, &input)
+                .unwrap()
+                .unwrap();
+            assert_eq!(denied["code"], "AGENT_APPROVAL_REQUIRED");
+        }
+        assert!(!root.join("hyp3_jobs.v1.json").exists());
+        assert!(!root.join("hyp3_prefs.v1.json").exists());
+        assert!(!root.join("hyp3_jobs.v1.json").exists());
+        assert!(!root.join("hyp3_prefs.v1.json").exists());
+        assert!(!root.join("downloads").exists());
+        svc.inner.0.shutdown().ok();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hyp3_approval_rejects_mutated_args_wrong_session_and_expiry() {
+        let (root, svc) = hyp3_test_service();
+        let input = json!({"job_id":"job","filename":"product.zip","deployment":"basic"});
+        let approved = approve_test_extension_call(&svc, "hyp3_download_job", input.clone());
+        let wrong_session = svc
+            .application_call_extension_tool_for_session(
+                "hyp3_download_job",
+                &approved,
+                "other-session",
+                "other-run",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(wrong_session["code"], "AGENT_APPROVAL_REQUIRED");
+        let authorized = svc
+            .application_call_extension_tool_for_session(
+                "hyp3_download_job",
+                &approved,
+                "test-sess",
+                "test-run",
+            )
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            authorized["code"], "AGENT_APPROVAL_REQUIRED",
+            "valid approval reaches the runtime"
+        );
+        assert_eq!(authorized["ok"], false);
+        assert!(authorized["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()));
+        let mut mutated = approved.clone();
+        mutated["filename"] = json!("other.zip");
+        let denied = svc
+            .application_call_extension_tool("hyp3_download_job", &mutated)
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied["code"], "AGENT_APPROVAL_REQUIRED");
+        let (_expired_root, expired_svc) = hyp3_test_service();
+        let expired = approve_test_extension_call_with_expiry(
+            &expired_svc,
+            "hyp3_download_job",
+            input,
+            "2026-12-01T00:00:01Z",
+        );
+        let denied = expired_svc
+            .application_call_extension_tool("hyp3_download_job", &expired)
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied["code"], "AGENT_APPROVAL_REQUIRED");
+        expired_svc.inner.0.shutdown().ok();
+        std::fs::remove_dir_all(_expired_root).unwrap();
+        svc.inner.0.shutdown().ok();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hyp3_blocking_client_path_is_safe_inside_current_thread_runtime() {
+        let (root, svc) = hyp3_test_service();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let result = svc.application_call_extension_tool("hyp3_list_jobs", &json!({"limit":1}));
+            assert!(result.is_some(), "handled inside Tokio without panic");
+        });
+        svc.inner.0.shutdown().ok();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hyp3_toolset_registers_five_tools_and_localized_prompt() {
+        let (_root, svc) = hyp3_test_service();
+        let tools = svc.application_extension_tools();
+        for name in [
+            "hyp3_account_status",
+            "hyp3_plan_jobs",
+            "hyp3_submit_jobs",
+            "hyp3_list_jobs",
+            "hyp3_download_job",
+        ] {
+            assert!(tools.iter().any(|tool| tool.name == name));
+        }
+        assert!(svc
+            .application_extension_system_prompt()
+            .unwrap()
+            .contains("`hyp3`"));
+        svc.inner.0.shutdown().ok();
     }
 
     fn save(id: &str, reasoning_mode: Option<ReasoningMode>) -> AgentChannelSave {
@@ -9489,6 +9852,8 @@ data: [DONE]
             ),
         ));
         let state = AgentHostState {
+            hyp3_runtime: Default::default(),
+            insar_runtime: Default::default(),
             application,
             root: Some(root.clone()),
             host: Mutex::new(None),
@@ -9562,6 +9927,8 @@ data: [DONE]
             ),
         ));
         let state = AgentHostState {
+            hyp3_runtime: Default::default(),
+            insar_runtime: Default::default(),
             application,
             root: Some(root.clone()),
             host: Mutex::new(None),
@@ -9613,6 +9980,8 @@ data: [DONE]
             ),
         ));
         let state = AgentHostState {
+            hyp3_runtime: Default::default(),
+            insar_runtime: Default::default(),
             application,
             root: Some(root.clone()),
             host: Mutex::new(None),
@@ -10053,12 +10422,17 @@ data: [DONE]
         );
         svc_inner.startup().expect("business_store startup");
         let application = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: application };
+        let svc = DesktopGeeAgentService {
+            inner: application,
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let tools = svc.application_extension_tools();
         // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 2 local Burst->.SAFE tools
         // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
-        // + 1 open_geodata_query + 2 controlled web tools (web_search, web_fetch) + 1 geo_compute
-        assert_eq!(tools.len(), 26);
+        // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
+        // + 7 InSAR assistant tools (Phase 3B) + 1 geo_compute
+        assert_eq!(tools.len(), 38);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
@@ -10226,6 +10600,8 @@ data: [DONE]
         );
         let stubbed_svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(stubbed_app)),
+            hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
         let admin_only = stubbed_svc
             .application_call_extension_tool(
@@ -10524,6 +10900,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("business_store startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -10596,7 +10974,11 @@ data: [DONE]
         );
         svc_inner.startup().expect("business_store startup");
         let application = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: application };
+        let svc = DesktopGeeAgentService {
+            inner: application,
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -10840,7 +11222,11 @@ data: [DONE]
             .expect("save default_output_root");
 
         let application = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: application };
+        let svc = DesktopGeeAgentService {
+            inner: application,
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
 
         // 1. Verify all advertised GEE extension schemas enforce additionalProperties: false
         //    and neither gee_script_preview nor gee_script_execute is exposed to the LLM.
@@ -11226,6 +11612,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -11411,6 +11799,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("business_store startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -11553,12 +11943,14 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 16 base non-plugin tools (including geo_compute, web_search + web_fetch + local S1 burst SAFE tools; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 28 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 16, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 28, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -11622,7 +12014,7 @@ data: [DONE]
             .expect("ok envelope");
         assert_eq!(call_gated_preflight["error"], "AGENT_PLUGIN_DISABLED");
 
-        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 19), and each functional module unlocks independently
+        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 24), and each functional module unlocks independently
         let plugin_dir = root.join("plugins").join("eostage-gee-plugin");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(
@@ -11630,7 +12022,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 24);
+        assert_eq!(svc.application_extension_tools().len(), 36);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -11639,7 +12031,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 25);
+        assert_eq!(svc.application_extension_tools().len(), 37);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -11652,7 +12044,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 26);
+        assert_eq!(svc.application_extension_tools().len(), 38);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -11692,7 +12084,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 18);
+        assert_eq!(svc.application_extension_tools().len(), 30);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -11712,7 +12104,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 16);
+        assert_eq!(svc.application_extension_tools().len(), 28);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -11724,7 +12116,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 14);
+        assert_eq!(tools_web_disabled.len(), 26);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -11742,7 +12134,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 16);
+        assert_eq!(tools_web_reenabled.len(), 28);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -11776,6 +12168,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -12356,6 +12750,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
         let tools = svc.application_extension_tools();
@@ -12407,7 +12803,7 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 26);
+        assert_eq!(gee_tools.len(), 38);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
         assert!(gee_tools
@@ -12529,8 +12925,8 @@ data: [DONE]
         let insar_textbook_files = embedded_builtin_skill_files("sar-insar-textbook");
         assert_eq!(
             insar_textbook_files.len(),
-            7,
-            "expected SKILL.md + 6 reference guides in sar-insar-textbook, got {}",
+            8,
+            "expected SKILL.md + 7 reference guides in sar-insar-textbook, got {}",
             insar_textbook_files.len()
         );
         for (sid, rel_files) in [
@@ -12557,6 +12953,44 @@ data: [DONE]
             }
         }
 
+        let asf_burst_compat = read_embedded_builtin_skill_file(
+            "sar-insar-textbook",
+            "references/asf-burst-safe-compatibility.md",
+        )
+        .expect("embedded ASF burst compatibility reference present");
+        for keyword in [
+            "burst2safe",
+            "numberOfSamples",
+            "sliceList",
+            "local2safe",
+            "post-conversion",
+            "immutable",
+        ] {
+            assert!(
+                asf_burst_compat.contains(keyword),
+                "ASF burst compatibility reference missing {keyword}"
+            );
+        }
+        let asf_burst_served = execute_skill_read(
+            None,
+            &json!({
+                "skill_id": "sar-insar-textbook",
+                "file_path": "references/asf-burst-safe-compatibility.md"
+            }),
+        );
+        assert_eq!(asf_burst_served["ok"], true, "{asf_burst_served}");
+        let asf_burst_content = asf_burst_served["content"].as_str().unwrap_or_default();
+        assert!(!asf_burst_content.trim().is_empty());
+        assert!(
+            !asf_burst_content.contains("[local-reference]"),
+            "served ASF burst compatibility reference contains [local-reference] redactions"
+        );
+        assert_ne!(
+            insar_agent::outbound::nested_value(&json!(asf_burst_content)),
+            json!("[local]"),
+            "nested_value collapsed served ASF burst compatibility reference to [local]"
+        );
+
         let core_rule_probe =
             execute_skill_read(None, &json!({ "skill_id": "builtin-insar-copilot-core" }));
         assert_eq!(
@@ -12579,6 +13013,7 @@ data: [DONE]
             ("radar-satellite-analysis", "Bperp"),
             ("sar-insar-textbook", "connCompMinArea"),
             ("sar-insar-textbook", "EGMS"),
+            ("sar-insar-textbook", "local2safe"),
         ] {
             let query_res = execute_skill_read(
                 None,
@@ -12848,6 +13283,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13082,6 +13519,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13296,6 +13735,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13589,6 +14030,8 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
+            hyp3_runtime: None,
+            insar_runtime: None,
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
@@ -13846,7 +14289,11 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let app = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
 
@@ -14146,7 +14593,11 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let app = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
 
@@ -14502,7 +14953,11 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let app = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
 
@@ -14755,7 +15210,11 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let app = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
         let session_id = host
@@ -15026,7 +15485,11 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let app = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
         let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
@@ -15233,7 +15696,11 @@ data: [DONE]
         );
         svc_inner.startup().expect("startup");
         let app = AgentApplication(Arc::new(svc_inner));
-        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
         let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
@@ -15422,7 +15889,11 @@ data: [DONE]
             .save_sar_download_policy_settings(&policy)
             .unwrap();
         let app = AgentApplication(Arc::new(svc_inner));
-        let service = DesktopGeeAgentService { inner: app.clone() };
+        let service = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host =
             AgentHost::open(root.clone(), service, ScriptedSource(Arc::clone(&queue))).unwrap();
@@ -15602,6 +16073,8 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: None,
+            insar_runtime: None,
         };
 
         let batch_id = "nisar-subset-flag-batch";
@@ -15822,6 +16295,8 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: None,
+            insar_runtime: None,
         };
         let batch_id = "nisar-no-aoi-batch";
         let item_id =
@@ -16001,6 +16476,8 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let batch_id = "nisar-freqnorm-batch";
@@ -16231,6 +16708,8 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let tools = svc.application_extension_tools();
@@ -16579,6 +17058,8 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         // 1. Dry-run plan tool runs read-only without approval
@@ -16679,6 +17160,8 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let batch_id = "nisar-explicit-subset-batch";
@@ -16863,6 +17346,8 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
             inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: Default::default(),
+            insar_runtime: None,
         };
 
         let fp = json!({
@@ -17012,6 +17497,325 @@ data: [DONE]
         );
 
         let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase3b_insar_side_effect_tools_reject_unapproved_without_side_effects() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_phase3b_unapproved_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let proj_root = root.join("never_created_proj");
+        let rt = crate::insar_assistant_tools::InsarAssistantRuntime::new(
+            crate::insar_project::InsarProjectRuntimeState::new(),
+            crate::ifg_manifest::IfgManifestRuntimeState::new(),
+            crate::insar_mintpy::InsarMintpyRuntimeState::new(),
+        );
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+            hyp3_runtime: None,
+            insar_runtime: Some(rt),
+        };
+        assert!(svc.application_extension_tool_is_read_only("insar_project_inspect_qc"));
+        assert!(svc.application_extension_tool_is_read_only("insar_preflight_local_dinsar"));
+        assert!(svc.application_extension_tool_is_read_only("insar_preflight_local_sbas"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_project_create_or_configure"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_run_local_dinsar"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_run_local_sbas_and_mintpy"));
+        assert!(!svc.application_extension_tool_is_read_only("insar_push_result_to_map"));
+
+        let cases = [
+            (
+                "insar_project_create_or_configure",
+                json!({ "name": "blocked", "root_dir": proj_root.to_string_lossy() }),
+            ),
+            (
+                "insar_run_local_dinsar",
+                json!({
+                    "root_dir": proj_root.to_string_lossy(),
+                    "master_tiff": root.join("m.tiff").to_string_lossy(),
+                    "master_xml": root.join("m.xml").to_string_lossy(),
+                    "secondary_tiff": root.join("s.tiff").to_string_lossy(),
+                    "secondary_xml": root.join("s.xml").to_string_lossy()
+                }),
+            ),
+            (
+                "insar_run_local_sbas_and_mintpy",
+                json!({
+                    "root_dir": proj_root.to_string_lossy(),
+                    "epochs": [
+                        { "tiff_path": root.join("e1.tiff").to_string_lossy(), "xml_path": root.join("e1.xml").to_string_lossy() },
+                        { "tiff_path": root.join("e2.tiff").to_string_lossy(), "xml_path": root.join("e2.xml").to_string_lossy() }
+                    ]
+                }),
+            ),
+            (
+                "insar_push_result_to_map",
+                json!({
+                    "root_dir": proj_root.to_string_lossy(),
+                    "source_kind": "local_burst_dinsar",
+                    "layer_kind": "los_displacement"
+                }),
+            ),
+        ];
+        for (tool_id, payload) in cases {
+            let res = svc
+                .application_call_extension_tool(tool_id, &payload)
+                .expect("insar tool must be handled")
+                .expect("returns structured denial");
+            assert_eq!(
+                res["ok"], false,
+                "{tool_id} must be rejected without approval"
+            );
+            assert_eq!(res["code"], "AGENT_APPROVAL_REQUIRED", "{tool_id}: {res}");
+        }
+        assert!(!proj_root.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase3b_insar_propose_plan_approve_and_tamper_end_to_end() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage_phase3b_e2e_plan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let proj_root = root.join("approved_proj");
+        let rt = crate::insar_assistant_tools::InsarAssistantRuntime::new(
+            crate::insar_project::InsarProjectRuntimeState::new(),
+            crate::ifg_manifest::IfgManifestRuntimeState::new(),
+            crate::insar_mintpy::InsarMintpyRuntimeState::new(),
+        );
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: None,
+            insar_runtime: Some(rt.clone()),
+        };
+        let svc_direct = DesktopGeeAgentService {
+            inner: app,
+            hyp3_runtime: None,
+            insar_runtime: Some(rt),
+        };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+        let session_id = host
+            .session_create(Some("phase3b-e2e".to_owned()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&session_id, Some(PermissionMode::ConfirmChanges))
+            .unwrap();
+
+        let step_input = json!({
+            "name": "ZhiweiApproved",
+            "root_dir": proj_root.to_string_lossy(),
+            "active_recipe_id": "sop_01_local_dinsar",
+            "param_overrides": { "unwrap_method": "quality_guided" }
+        });
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "propose-insar-1".to_owned(),
+                name: "propose_plan".to_owned(),
+                arguments: json!({
+                    "steps": [{
+                        "tool_id": "insar_project_create_or_configure",
+                        "label_zh": "创建标准化本地 D-InSAR 工程",
+                        "input": step_input
+                    }]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"project created","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+
+        let run_id = host
+            .send(
+                &session_id,
+                "create local dinsar project",
+                SendContext::default(),
+            )
+            .unwrap();
+
+        let mut parked = false;
+        for _ in 0..300 {
+            let awaiting = host
+                .sessions_list()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|s| s.session_id == session_id)
+                        .and_then(|s| s.last_run_status)
+                })
+                .as_deref()
+                == Some("awaiting_approval");
+            if awaiting {
+                parked = true;
+                break;
+            }
+            if let Ok(detail) = host.run_open(&run_id) {
+                if matches!(
+                    detail.run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    panic!(
+                        "propose_plan unexpectedly ended as {} events={:?}",
+                        detail.run.status, detail.events
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(parked, "propose_plan must park in awaiting_approval");
+
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+        let (plan_id, plan_json): (String, String) = conn
+            .query_row(
+                "SELECT plan_id, plan_json FROM agent_plans ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&plan_json).unwrap();
+        let card_snapshot = intent
+            .get("card_snapshot")
+            .cloned()
+            .expect("card_snapshot must be populated");
+        assert_eq!(card_snapshot["kind"], "extension_insar");
+        assert_eq!(
+            card_snapshot["tool_id"],
+            "insar_project_create_or_configure"
+        );
+
+        let frozen_digest = intent["steps"][0]["host_annotations"]
+            [crate::insar_assistant_tools::PLAN_DIGEST_FIELD]
+            .as_str()
+            .expect("plan step must carry frozen digest in host_annotations")
+            .to_owned();
+
+        // 1. Missing approval MUST fail closed even with a valid digest.
+        let mut unapproved_args = step_input.clone();
+        unapproved_args[crate::insar_assistant_tools::PLAN_DIGEST_FIELD] =
+            Value::String(frozen_digest.clone());
+        let unapproved_res = svc_direct
+            .application_call_extension_tool("insar_project_create_or_configure", &unapproved_args)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unapproved_res["ok"], false);
+        assert_eq!(unapproved_res["code"], "AGENT_APPROVAL_REQUIRED");
+        assert!(!proj_root.exists());
+
+        // 2. Approve via real host.plan_approve (persisting SQLite AgentApprovalRow) -> executes!
+        host.plan_approve(&plan_id, card_snapshot, None)
+            .expect("plan_approve must succeed");
+
+        let mut completed = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&run_id) {
+                if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                    assert_eq!(
+                        detail.run.status, "completed",
+                        "approved execution failed: {:?}",
+                        detail.events
+                    );
+                    completed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(completed, "approved plan must complete");
+        assert!(proj_root.join("project.eostage.json").is_file());
+
+        // 3. Post-approval tampering with ANY argument MUST fail with AGENT_APPROVAL_REQUIRED.
+        let mut tampered = step_input;
+        tampered["name"] = json!("TamperedName");
+        tampered["_eostage_approval_plan_id"] = json!(plan_id);
+        tampered[crate::insar_assistant_tools::PLAN_DIGEST_FIELD] = json!(frozen_digest);
+        let tampered_res = svc_direct
+            .application_call_extension_tool("insar_project_create_or_configure", &tampered)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tampered_res["ok"], false);
+        assert_eq!(tampered_res["code"], "AGENT_APPROVAL_REQUIRED");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

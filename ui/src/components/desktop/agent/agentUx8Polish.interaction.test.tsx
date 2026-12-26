@@ -1531,6 +1531,15 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
     }
   );
 
+  test("HyP3 tools have explicit monochrome semantics and delivery category", () => {
+    for (const toolId of ["hyp3_account_status", "hyp3_plan_jobs", "hyp3_submit_jobs", "hyp3_list_jobs"]) {
+      const meta = resolveToolSemanticMeta(toolId);
+      assert.equal(meta.category, "sensing");
+      assert.equal(meta.iconToneClass, EO_MONOCHROME_ICON_CLASS);
+      assert.ok(meta.defaultBriefZh.length > 0);
+    }
+    assert.equal(resolveToolSemanticMeta("hyp3_download_job").category, "delivery");
+  });
   await suite.test(
     "AgentTaskProgressCard renders nothing on empty/single-step state and keeps collapsed pill visible without backdrop-blur or stale opacity",
     () => {

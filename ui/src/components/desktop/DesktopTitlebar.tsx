@@ -27,6 +27,7 @@ import {
   Folder,
   FolderPlus,
 } from "lucide-react";
+import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import { cn } from "@/lib/utils";
 import { useI18n, type MessageKey } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -132,6 +133,7 @@ const ROUTE_META: Record<
 > = {
   agent: { labelKey: "shell.titlebar.routes.agent", shortcutKey: "1", icon: MessageSquare },
   workbench: { labelKey: "shell.titlebar.routes.workbench", shortcutKey: "2", icon: MapIcon },
+  insar: { labelKey: "shell.titlebar.routes.insar", shortcutKey: "6", icon: InsarFringesIcon },
   downloads: { labelKey: "shell.titlebar.routes.downloads", shortcutKey: "3", icon: Download },
   history: { labelKey: "shell.titlebar.routes.history", shortcutKey: "4", icon: History },
   plugins: { labelKey: "shell.titlebar.routes.plugins", shortcutKey: "5", icon: Blocks },
@@ -747,6 +749,7 @@ export function DesktopTitlebar({
           {contextSubtitle && (
             <span
               data-tauri-drag-region
+              data-testid="titlebar-context-subtitle"
               className="max-w-[120px] lg:max-w-[280px] truncate text-[12px] font-medium text-[#52525b] dark:text-[#a1a1aa]"
               title={contextSubtitle}
             >

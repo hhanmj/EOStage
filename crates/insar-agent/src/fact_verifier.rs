@@ -163,8 +163,18 @@ impl RunFactLedger {
                     // Created download task IDs observed from extension/direct task tools
                     if matches!(
                         tool_id,
-                        "create_task" | "nisar_create_subset_task" | "gee_chunked_download"
+                        "create_task"
+                            | "nisar_create_subset_task"
+                            | "gee_chunked_download"
+                            | "hyp3_download_job"
                     ) {
+                        // A cloud job ID is not a download task. Only the host's
+                        // persisted task record can establish this fact.
+                        if tool_id == "hyp3_download_job"
+                            && summary.get("task_recorded").and_then(Value::as_bool) != Some(true)
+                        {
+                            continue;
+                        }
                         if let Some(tid) = summary.get("task_id").and_then(Value::as_str) {
                             if !tid.trim().is_empty() {
                                 ledger.created_task_ids.insert(tid.trim().to_owned());
@@ -207,7 +217,11 @@ impl RunFactLedger {
                             ledger.active_aoi_bbox = next_bbox;
                         }
                     }
-                    if tool_id == "create_task" {
+                    if tool_id == "create_task"
+                        || (tool_id == "hyp3_download_job"
+                            && event.payload.get("task_recorded").and_then(Value::as_bool)
+                                == Some(true))
+                    {
                         if let Some(tid) = event.payload.get("task_id").and_then(Value::as_str) {
                             if !tid.trim().is_empty() {
                                 ledger.created_task_ids.insert(tid.trim().to_owned());
@@ -756,6 +770,37 @@ mod tests {
         assert!(suffix.contains("0 景"));
         assert!(suffix.contains("37.5%"));
         assert!(!suffix.contains("batch-1"));
+    }
+
+    #[test]
+    fn hyp3_cloud_job_id_is_not_a_task_and_unrecorded_task_ids_are_rejected() {
+        for recorded in [false, true] {
+            let events = vec![trace(
+                0,
+                "tool_result",
+                json!({
+                    "tool_id": "hyp3_download_job",
+                    "summary": {"job_id":"cloud-job", "task_id":"synthetic-task", "task_recorded": recorded}
+                }),
+            )];
+            let ledger = RunFactLedger::from_trace_events(&events);
+            assert_eq!(ledger.created_task_count(), u64::from(recorded));
+            assert!(!ledger.created_task_ids.contains("cloud-job"));
+            let report = verify_reply(&ledger, "已创建 1 个下载任务");
+            assert_eq!(report.is_clean(), recorded);
+        }
+        let events = vec![trace(
+            0,
+            "tool_result",
+            json!({
+                "tool_id": "hyp3_download_job",
+                "summary": {"job_id":"cloud-job", "task_recorded":true}
+            }),
+        )];
+        assert_eq!(
+            RunFactLedger::from_trace_events(&events).created_task_count(),
+            0
+        );
     }
 
     #[test]

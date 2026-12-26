@@ -140,6 +140,13 @@ import {
 } from "./desktop/GeeLayerStackAndSwipe";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
+import {
+  buildInsarOverlayMarkerGeoJson,
+  INSAR_MARKER_LABEL_STYLE,
+  INSAR_MARKER_POINT_STYLES,
+  InsarMapHudAndInspector,
+  type InsarMapOverlayBinding,
+} from "./desktop/InsarMapOverlay";
 import { GlobeCompassButton } from "./map/GlobeCompassButton";
 import {
   buildGlobeLayers,
@@ -147,6 +154,7 @@ import {
   isSafeQuicklookOverlayBbox,
   rasterSourceId,
   unwrapDatelineGeometry,
+  type GlobeExternalVectorLayer,
   type GlobeRasterOverlay,
 } from "@/lib/spatial/globeLayers";
 import { shouldShow3dCompass } from "@/lib/spatial/maplibreGuardrails";
@@ -248,7 +256,7 @@ import {
 
 export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
 
-export type { MapSwipeLayerSpec };
+export type { MapSwipeLayerSpec, InsarMapOverlayBinding };
 
 export type WorkbenchDrawMode = "rect" | "polygon" | "point";
 export type MapLayerKey = MapProviderKey;
@@ -1802,6 +1810,8 @@ export interface WorkbenchMapProps {
   resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
+  /** Declarative InSAR velocity raster overlay & interactive pixel/reference binding. */
+  insarMapBinding?: InsarMapOverlayBinding | null;
   /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Optional key that resets ephemeral map state and camera fit lock on Agent session switch. */
@@ -1994,6 +2004,7 @@ function WorkbenchMapComponent({
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
+  insarMapBinding = null,
   mapWorkspaceId = "manual",
   sessionResetKey,
   onToggleAgentLayer,
@@ -4373,7 +4384,7 @@ function WorkbenchMapComponent({
     // Store-ordered 3D overlays: external rasters, geodata and previews follow
     // the live mapLayerStore z-order instead of a hardcoded array.
     const images: GlobeRasterOverlay[] = [];
-    const externalVectors: { id: string; geojson: unknown; opacity: number }[] = [];
+    const externalVectors: GlobeExternalVectorLayer[] = [];
     const storeOverlayIds = new Set<string>();
     for (const layer of gisRenderable) {
       if (layer.kind === "external_raster") {
@@ -4454,6 +4465,32 @@ function WorkbenchMapComponent({
           opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
         });
       }
+    }
+    const insarLayer = insarMapBinding?.layer ?? null;
+    if (insarLayer && insarLayer.visible && insarLayer.pngDataUrl && isValidBbox(insarLayer.boundsWgs84)) {
+      images.push({
+        id: `insar-velocity-${insarLayer.id}`,
+        bbox: insarLayer.boundsWgs84,
+        url: insarLayer.pngDataUrl,
+        opacity: insarLayer.opacity,
+      });
+      const insarMarkers = buildInsarOverlayMarkerGeoJson(insarLayer, insarMapBinding?.pixelData ?? null);
+      if (insarMarkers) {
+        externalVectors.push({
+          id: `insar-markers-${insarLayer.id}`,
+          geojson: insarMarkers,
+          opacity: 1,
+          points: INSAR_MARKER_POINT_STYLES,
+          label: INSAR_MARKER_LABEL_STYLE,
+        });
+      }
+    }
+    if (adminPreviewGeometry) {
+      externalVectors.push({
+        id: "admin-boundary-preview",
+        geojson: adminPreviewGeometry,
+        opacity: 0.9,
+      });
     }
     const hasControlledPair = Boolean(
       swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
@@ -4797,7 +4834,10 @@ function WorkbenchMapComponent({
     geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
     renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
-    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer]);
+    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition,
+    insarMapBinding?.layer,
+    insarMapBinding?.pixelData,
+  ]);
 
   const registryRenderLayers = useMemo<RegistryMapLayerRecord[]>(() => {
     const activeSwipeLeftId = swipeLeftLayer?.id ?? (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.leftLayerId : null);
@@ -4945,6 +4985,14 @@ function WorkbenchMapComponent({
             : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50)
         }
         onSceneSelect={handleSceneSelect}
+        onMapClick={
+          insarMapBinding &&
+          insarMapBinding.inspectMode !== "off" &&
+          !drawActive &&
+          insarMapBinding.onMapInspectClick
+            ? insarMapBinding.onMapInspectClick
+            : undefined
+        }
         onSceneDoubleClick={handleSceneDoubleClick}
         onSceneHover={(sceneId, point) => {
           setLocalHoveredSceneId(sceneId);
@@ -5027,6 +5075,13 @@ function WorkbenchMapComponent({
         loadImage={globeImageLoader}
         resizeSuspended={resizeSuspended}
         focusBoundsRequest={effectiveFocusBoundsRequest}
+        focusPadding={
+          insarMapBinding
+            ? { top: 200, bottom: 72, left: 96, right: 96 }
+            : undefined
+        }
+        focusMaxZoom={insarMapBinding ? 11 : undefined}
+        focusDurationMs={insarMapBinding ? 500 : undefined}
       />
 
 
@@ -5071,6 +5126,31 @@ function WorkbenchMapComponent({
           declutter ? (geodataOverlayToggleChip || topControls ? 120 : 84) : 36,
         )}
       />
+      )}
+
+      {insarMapBinding && (
+        <InsarMapHudAndInspector
+          layer={insarMapBinding.layer}
+          providerCrs={providerCrs}
+          inspectMode={insarMapBinding.inspectMode}
+          pixelData={insarMapBinding.pixelData}
+          queryingPixel={insarMapBinding.queryingPixel}
+          inspectError={insarMapBinding.inspectError}
+          compareReferenceLalo={insarMapBinding.compareReferenceLalo}
+          fitModel={insarMapBinding.fitModel}
+          applyingFullRef={insarMapBinding.applyingFullRef}
+          onLocateLayer={insarMapBinding.onLocateLayer}
+          onToggleVisibility={insarMapBinding.onToggleVisibility}
+          onChangeOpacity={insarMapBinding.onChangeOpacity}
+          onChangeInspectMode={insarMapBinding.onChangeInspectMode}
+          onRemoveLayer={insarMapBinding.onRemoveLayer}
+          onChangeFitModel={insarMapBinding.onChangeFitModel}
+          onChangeDisplayOptions={insarMapBinding.onChangeDisplayOptions}
+          onSetCompareReference={insarMapBinding.onSetCompareReference}
+          onApplyReferenceToFullMap={insarMapBinding.onApplyReferenceToFullMap}
+          onResetReference={insarMapBinding.onResetReference}
+          onCloseInspector={insarMapBinding.onCloseInspector}
+        />
       )}
 
       {geeProbeState && (

@@ -27,6 +27,14 @@ pub mod gee_cloud_suite;
     allow(clippy::unnecessary_cast, clippy::needless_bool)
 )]
 pub mod geodata_tools;
+mod hyp3;
+mod hyp3_agent;
+mod ifg_manifest;
+mod insar_assistant_tools;
+mod insar_burst_l2_cmd;
+mod insar_burst_safe;
+mod insar_mintpy;
+mod insar_project;
 mod local_file_actions;
 mod local_gis_drop;
 pub mod log_dehydrator;
@@ -2163,10 +2171,29 @@ fn run_desktop_with_application_service(
     ui_smoke_state: ui_smoke::UiSmokeState,
     startup_warmup: StartupRuntimeWarmup,
 ) -> tauri::Result<()> {
-    let agent_state = agent::AgentHostState::new(state.agent_application());
+    let ifg_manifest_state = ifg_manifest::IfgManifestRuntimeState::new();
+    let hyp3_state = hyp3::Hyp3RuntimeState::new_with_manifest(ifg_manifest_state.clone());
+    let insar_mintpy_runtime = insar_mintpy::InsarMintpyRuntimeState::new();
+    let insar_project_state = insar_project::InsarProjectRuntimeState::new();
+    let insar_assistant_runtime = insar_assistant_tools::InsarAssistantRuntime::new(
+        insar_project_state.clone(),
+        ifg_manifest_state.clone(),
+        insar_mintpy_runtime.clone(),
+    );
+    let agent_state = agent::AgentHostState::new(
+        state.agent_application(),
+        hyp3_state.clone(),
+        insar_assistant_runtime,
+    );
+    let insar_burst_safe_runtime = insar_burst_safe::InsarBurstSafeRuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
+        .manage(hyp3_state)
+        .manage(ifg_manifest_state)
+        .manage(insar_mintpy_runtime)
+        .manage(insar_project_state)
+        .manage(insar_burst_safe_runtime)
         .manage(startup_warmup)
         .manage(commands::SavedWindowBounds::default())
         .manage(local_file_actions::VerifiedLocalOutputDirectories::default())
@@ -2310,6 +2337,11 @@ fn run_desktop_with_application_service(
                 );
             }
             let agent_emit_handle = app.handle().clone();
+            let insar_emit_handle = app.handle().clone();
+            app.state::<agent::AgentHostState>()
+                .set_insar_emitter(std::sync::Arc::new(move |event, payload| {
+                    emit_host_event(&insar_emit_handle, event, payload);
+                }));
             app.state::<agent::AgentHostState>()
                 .set_notifier(std::sync::Arc::new(
                     move |note: agent::AgentHostNotification| match note {
@@ -2426,6 +2458,13 @@ fn run_desktop_with_application_service(
                         }
                     },
                 ));
+            // WS1: leftover ephemeral sessions are swept off the startup path
+            // so a previous run's scratch work never looks like history.
+            if let Ok(gc_host) = app.state::<agent::AgentHostState>().host() {
+                std::thread::spawn(move || {
+                    let _ = gc_host.purge_stale_ephemeral_sessions();
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2479,6 +2518,24 @@ fn run_desktop_with_application_service(
                                 .shutdown_with_timeout(std::time::Duration::from_millis(500));
                         }
                         fallback_handle.exit(0);
+                    }
+                    if let Some(hyp3_state) = window
+                        .app_handle()
+                        .try_state::<hyp3::Hyp3RuntimeState>()
+                    {
+                        hyp3_state.cancel_all_downloads();
+                    }
+                    if let Some(insar_state) = window
+                        .app_handle()
+                        .try_state::<insar_mintpy::InsarMintpyRuntimeState>()
+                    {
+                        insar_state.cancel_all_runs();
+                    }
+                    if let Some(burst_safe_state) = window
+                        .app_handle()
+                        .try_state::<insar_burst_safe::InsarBurstSafeRuntimeState>()
+                    {
+                        burst_safe_state.cancel_all_runs();
                     }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
@@ -2783,6 +2840,7 @@ fn run_desktop_with_application_service(
             commands::check_existing_downloaded_scenes,
             commands::agent_sessions_list,
             commands::agent_sessions_create,
+            commands::agent_sessions_promote,
             commands::agent_sessions_delete,
             commands::agent_sessions_rename,
             commands::agent_sessions_set_pinned,
@@ -2880,6 +2938,51 @@ fn run_desktop_with_application_service(
             commands::eostage_usage_list,
             commands::desktop_onboarding_state_get,
             commands::desktop_onboarding_state_set,
+            commands::hyp3_get_state,
+            commands::hyp3_save_prefs,
+            commands::hyp3_refresh_account_and_costs,
+            commands::hyp3_validate_jobs,
+            commands::hyp3_submit_jobs,
+            commands::hyp3_sync_jobs,
+            commands::hyp3_download_file,
+            commands::hyp3_cancel_download,
+            commands::hyp3_open_output_dir,
+            commands::hyp3_resolve_baselines,
+            commands::hyp3_inspect_local_product,
+            commands::hyp3_prepare_mintpy_workspace,
+            commands::insar_mintpy_list_operators,
+            commands::insar_mintpy_probe,
+            commands::insar_mintpy_clip_align,
+            commands::insar_mintpy_run_pipeline,
+            commands::insar_mintpy_get_run_status,
+            commands::insar_mintpy_cancel_run,
+            commands::insar_mintpy_apply_corrections,
+            commands::insar_mintpy_query_result,
+            commands::insar_mintpy_query_pixel,
+            commands::insar_mintpy_export,
+            commands::insar_burst_safe_probe,
+            commands::insar_burst_safe_export,
+            commands::insar_burst_safe_validate,
+            commands::insar_burst_safe_cancel,
+            commands::insar_check_transit_weather,
+            commands::ifg_manifest_list,
+            commands::ifg_manifest_import_local_dir,
+            commands::ifg_manifest_verify_stack,
+            commands::ifg_manifest_remove_stack,
+            commands::ifg_manifest_prepare_workspace,
+            commands::ifg_manifest_open_dir,
+            commands::insar_project_list,
+            commands::insar_project_create,
+            commands::insar_project_open,
+            commands::insar_project_inspect,
+            commands::insar_project_update_recipe,
+            commands::insar_project_record_run,
+            commands::insar_project_open_dir,
+            commands::insar_preflight_local_burst_ifg,
+            commands::insar_run_local_burst_ifg,
+            commands::insar_preflight_local_sbas_stack,
+            commands::insar_run_local_sbas_stack,
+            commands::insar_cancel_local_sbas_stack,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::desktop_last_download_dir_get,
