@@ -702,8 +702,11 @@ interface TurnWorkProcessTreeProps {
   latestActionSummary?: string | null;
   liveSummaryPreview?: string | null;
   liveReasoningText?: string | null;
+  liveThinkingStatus?: "idle" | "thinking" | "done";
   liveDeltaStore?: LiveDeltaStore;
   hasEmbeddedLiveLeaf?: boolean;
+  hasEmbeddedLiveThinking?: boolean;
+  classifiedItems?: readonly StreamItem[];
   isContinuation?: boolean;
   children: React.ReactNode;
 }
@@ -769,6 +772,20 @@ const ActiveTurnLiveHeader = React.memo(function ActiveTurnLiveHeader({
 
 const FALSE_LIVE_DELTA_SNAPSHOT = () => false;
 
+function hasClassifiedThinkingStep(
+  classifiedItems: readonly StreamItem[] | undefined,
+  runId: string,
+  stepIndex: number
+): boolean {
+  if (!classifiedItems || classifiedItems.length === 0) return false;
+  return classifiedItems.some(
+    (it) =>
+      it.kind === "thinking" &&
+      it.run_id === runId &&
+      it.step_index === stepIndex
+  );
+}
+
 const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
   liveDeltaStore,
   turnRunId,
@@ -778,6 +795,8 @@ const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
   isCancelling,
   isExpanded = false,
   hasEmbeddedLiveLeaf = false,
+  hasEmbeddedLiveThinking = false,
+  classifiedItems,
 }: {
   liveDeltaStore: LiveDeltaStore;
   turnRunId?: string | null;
@@ -787,6 +806,8 @@ const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
   isCancelling?: boolean;
   isExpanded?: boolean;
   hasEmbeddedLiveLeaf?: boolean;
+  hasEmbeddedLiveThinking?: boolean;
+  classifiedItems?: readonly StreamItem[];
 }) {
   const effectiveActive = isActive && !isPaused && !isCancelling;
   const getLiveThinking = useCallback(() => {
@@ -797,29 +818,44 @@ const ActiveTurnLiveFooter = React.memo(function ActiveTurnLiveFooter({
     if (activeSessionId && snap.sessionId && snap.sessionId !== activeSessionId) return null;
     return snap.thinkingText.trim().length > 0 ? snap.thinkingText : null;
   }, [effectiveActive, liveDeltaStore, turnRunId, activeSessionId]);
-  const getEmbeddedLiveVisible = useCallback(() => {
+  const getEmbeddedLiveThinkingVisible = useCallback(() => {
     if (!effectiveActive || !isExpanded || !hasEmbeddedLiveLeaf) return false;
     const snap = liveDeltaStore.getSnapshot();
     if (!snap) return false;
     if (turnRunId && snap.runId !== turnRunId) return false;
     if (activeSessionId && snap.sessionId && snap.sessionId !== activeSessionId) return false;
-    return snap.thinkingStatus === "thinking" || snap.thinkingText.trim().length > 0;
-  }, [effectiveActive, isExpanded, hasEmbeddedLiveLeaf, liveDeltaStore, turnRunId, activeSessionId]);
+    if (snap.thinkingStatus !== "thinking") return false;
+    if (hasClassifiedThinkingStep(classifiedItems, snap.runId, snap.stepIndex)) return false;
+    return true;
+  }, [
+    effectiveActive,
+    isExpanded,
+    hasEmbeddedLiveLeaf,
+    liveDeltaStore,
+    turnRunId,
+    activeSessionId,
+    classifiedItems,
+  ]);
   const liveReasoningText = React.useSyncExternalStore(
     effectiveActive ? liveDeltaStore.subscribe : NOOP_LIVE_DELTA_SUBSCRIBE,
     effectiveActive ? getLiveThinking : NULL_LIVE_DELTA_SNAPSHOT,
     NULL_LIVE_DELTA_SNAPSHOT
   );
-  const isEmbeddedLiveVisible = React.useSyncExternalStore(
-    effectiveActive && isExpanded && hasEmbeddedLiveLeaf
+  const shouldSubscribeEmbeddedLive =
+    effectiveActive && isExpanded && hasEmbeddedLiveLeaf && !hasEmbeddedLiveThinking;
+  const isEmbeddedLiveThinkingVisible = React.useSyncExternalStore(
+    shouldSubscribeEmbeddedLive
       ? liveDeltaStore.subscribe
       : NOOP_LIVE_DELTA_SUBSCRIBE,
-    effectiveActive && isExpanded && hasEmbeddedLiveLeaf
-      ? getEmbeddedLiveVisible
+    shouldSubscribeEmbeddedLive
+      ? getEmbeddedLiveThinkingVisible
       : FALSE_LIVE_DELTA_SNAPSHOT,
     FALSE_LIVE_DELTA_SNAPSHOT
   );
-  if (isEmbeddedLiveVisible) {
+  if (
+    (effectiveActive && isExpanded && hasEmbeddedLiveThinking) ||
+    isEmbeddedLiveThinkingVisible
+  ) {
     return null;
   }
   return (
@@ -852,8 +888,11 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
   latestActionSummary = null,
   liveSummaryPreview = null,
   liveReasoningText = null,
+  liveThinkingStatus,
   liveDeltaStore,
   hasEmbeddedLiveLeaf = false,
+  hasEmbeddedLiveThinking = false,
+  classifiedItems,
   isContinuation = false,
   children,
 }: TurnWorkProcessTreeProps) {
@@ -934,8 +973,14 @@ export const TurnWorkProcessTree = React.memo(function TurnWorkProcessTree({
           isCancelling={isCancelling}
           isExpanded={isExpanded}
           hasEmbeddedLiveLeaf={hasEmbeddedLiveLeaf}
+          hasEmbeddedLiveThinking={hasEmbeddedLiveThinking}
+          classifiedItems={classifiedItems}
         />
-      ) : !(isExpanded && hasEmbeddedLiveLeaf && Boolean(liveReasoningText?.trim())) ? (
+      ) : !(
+          isExpanded &&
+          (hasEmbeddedLiveThinking ||
+            (hasEmbeddedLiveLeaf && liveThinkingStatus === "thinking"))
+        ) ? (
         <TurnLiveStatusFooter
           isActive={isActive}
           isPaused={isPaused}
@@ -964,7 +1009,7 @@ interface ActiveEmbeddedLiveDeltaLeafProps {
   stepDetailMode: "concise" | "detailed";
 }
 
-const ActiveEmbeddedLiveDeltaLeaf = React.memo(function ActiveEmbeddedLiveDeltaLeaf({
+export const ActiveEmbeddedLiveDeltaLeaf = React.memo(function ActiveEmbeddedLiveDeltaLeaf({
   liveDeltaStore,
   activeRunId,
   activeSessionId,
@@ -1024,12 +1069,7 @@ const ActiveEmbeddedLiveDeltaLeaf = React.memo(function ActiveEmbeddedLiveDeltaL
         ref={innerRef}
         className="flex-1 min-w-0 flex flex-col gap-1.5 select-text"
       >
-        {!classifiedItems.some(
-          (it) =>
-            it.kind === "thinking" &&
-            it.run_id === liveDelta.runId &&
-            it.step_index === liveDelta.stepIndex
-        ) && (
+        {!hasClassifiedThinkingStep(classifiedItems, liveDelta.runId, liveDelta.stepIndex) && (
           <AgentThinkingCard
             status={liveDelta.thinkingStatus}
             thinkingText={liveDelta.thinkingText}
@@ -4993,6 +5033,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         leadingInlineThinking: { text: string; durationMs: number | null } | null;
         trailingInlineThinking: { text: string; durationMs: number | null } | null;
         ownsActiveLiveDelta: boolean;
+        hasLiveClassifiedThinking: boolean;
         activeTurnRunId: string | null;
         isContinuation: boolean;
       }
@@ -5644,6 +5685,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           leadingInlineThinking: isLastSegment ? effectiveLeadingInlineThinking : null,
           trailingInlineThinking: isLastSegment ? effectiveTrailingInlineThinking : null,
           ownsActiveLiveDelta,
+          hasLiveClassifiedThinking: segIndices.some((sIdx) => {
+            const sit = classifiedItems[sIdx];
+            return sit.kind === "thinking" && sit.status === "thinking";
+          }),
           activeTurnRunId: ownsActiveLiveDelta ? activeRunId : null,
           isContinuation: segIsContinuation,
         });
@@ -9015,6 +9060,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               latestActionSummary={processGroup.latestActionSummary}
                               liveDeltaStore={liveDeltaStore}
                               hasEmbeddedLiveLeaf={processGroup.ownsActiveLiveDelta}
+                              hasEmbeddedLiveThinking={processGroup.hasLiveClassifiedThinking}
+                              classifiedItems={classifiedItems}
                               isContinuation={processGroup.isContinuation}
                             >
                               {processGroup.leadingInlineThinking && (

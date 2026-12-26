@@ -10,7 +10,7 @@
 import "../../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
-import React, { useState } from "react";
+import React, { act, useState } from "react";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
 import {
   I18nProvider,
@@ -29,13 +29,14 @@ import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
-import type { StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
+import type { StreamItem, StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
   AgentThinkingCard,
   TurnLiveStatusFooter,
   UnifiedTurnProcessHeader,
 } from "./AgentThinkingCard";
+import { createLiveDeltaStore } from "./liveDeltaStore";
 import {
   AgentToolGroupCard,
   computeSubagentGroupWallClockMs,
@@ -64,7 +65,9 @@ const desktopWorkbenchHooks = registerHooks({
   },
 });
 
-const { TurnWorkProcessTree } = await import("../DesktopAgentWorkbench");
+const { ActiveEmbeddedLiveDeltaLeaf, TurnWorkProcessTree } = await import(
+  "../DesktopAgentWorkbench"
+);
 desktopWorkbenchHooks.deregister();
 
 if (typeof window !== "undefined") {
@@ -591,6 +594,7 @@ test("7. [P2-1] TurnLiveStatusFooter omits dead chevron when liveReasoningText i
         toolStepCount={1}
         runningToolHint={null}
         liveReasoningText="Inspecting track geometry..."
+        liveThinkingStatus="thinking"
         hasEmbeddedLiveLeaf
       >
         <AgentThinkingCard
@@ -689,4 +693,179 @@ test("8. [P2-2] Mixed tool+subagent group collapses contiguous subagents and use
   const expandedText = view.getByTestId("agent-tool-drawer").textContent || "";
   assert.ok(expandedText.includes("Subagent A"));
   assert.ok(expandedText.includes("Subagent B"));
+});
+
+test("9. [Codex P2] Expanded active timeline preserves live footer after reasoning finishes (thinkingStatus=done) and suppresses only when a live thinking row is rendered", () => {
+  setLocale("zh-CN");
+  const store = createLiveDeltaStore();
+  const runId = "run-live-transition";
+  const sessionId = "sess-live-transition";
+  const startedAtMs = Date.now() - 1500;
+  const ensureStart = (_rid: string, candidate: number | null) => candidate ?? startedAtMs;
+
+  function renderExpandedTree(classifiedItems: StreamItem[], hasEmbeddedLiveThinking = false) {
+    return (
+      <I18nProvider>
+        <TurnWorkProcessTree
+          turnKey="t-live-transition"
+          turnRunId={runId}
+          activeSessionId={sessionId}
+          isActive
+          isExpanded
+          onToggle={() => {}}
+          startedAtMs={startedAtMs}
+          durationMs={0}
+          toolStepCount={1}
+          runningToolHint={null}
+          liveDeltaStore={store}
+          hasEmbeddedLiveLeaf
+          hasEmbeddedLiveThinking={hasEmbeddedLiveThinking}
+          classifiedItems={classifiedItems}
+        >
+          {classifiedItems.map((it, idx) =>
+            it.kind === "thinking" ? (
+              <AgentThinkingCard
+                key={idx}
+                status={it.status}
+                thinkingText={it.text}
+                outerActive
+                embeddedInTurn
+              />
+            ) : null
+          )}
+          <ActiveEmbeddedLiveDeltaLeaf
+            liveDeltaStore={store}
+            activeRunId={runId}
+            activeSessionId={sessionId}
+            activeRunStartedAtMs={startedAtMs}
+            classifiedItems={classifiedItems}
+            outerActive
+            stepDetailMode="concise"
+          />
+        </TurnWorkProcessTree>
+      </I18nProvider>
+    );
+  }
+
+  try {
+    // Phase 1: reasoning is actively streaming (thinkingStatus="thinking") -> embedded live thinking row renders, outer footer suppressed (zero duplicate)
+    store.applyDelta(
+      {
+        session_id: sessionId,
+        run_id: runId,
+        step_index: 0,
+        kind: "thinking",
+        delta: "Analyzing ascending Sentinel-1 burst overlap...",
+        started_at_ms: startedAtMs,
+      },
+      ensureStart
+    );
+    store.flush();
+
+    const view = render(renderExpandedTree([]));
+    const liveCard = view.getByTestId("agent-thinking-card");
+    assert.strictEqual(liveCard.getAttribute("data-thinking-status"), "thinking");
+    assert.strictEqual(
+      view.queryByTestId("agent-turn-live-status-footer"),
+      null,
+      "Footer must be suppressed while an actual live thinking row is rendered"
+    );
+
+    // Phase 2: reasoning ends and turn continues streaming text/tools -> reduceLiveDelta retains thinkingText with thinkingStatus="done"
+    act(() => {
+      store.applyDelta(
+        {
+          session_id: sessionId,
+          run_id: runId,
+          step_index: 0,
+          kind: "thinking_end",
+          duration_ms: 1200,
+        },
+        ensureStart
+      );
+      store.applyDelta(
+        {
+          session_id: sessionId,
+          run_id: runId,
+          step_index: 0,
+          kind: "text",
+          delta: "Preparing download plan...",
+        },
+        ensureStart
+      );
+      store.flush();
+    });
+
+    const doneCard = view.getByTestId("agent-thinking-card");
+    assert.strictEqual(doneCard.getAttribute("data-thinking-status"), "done");
+    const footerAfterDone = view.getByTestId("agent-turn-live-status-footer");
+    assert.ok(footerAfterDone, "Live footer must remain visible after reasoning finishes during an active turn");
+    assert.strictEqual(
+      view.getByTestId("agent-turn-live-status-toggle").textContent,
+      "思考中"
+    );
+
+    // Phase 3: ActiveEmbeddedLiveDeltaLeaf suppresses its card because classifiedItems already has the same step as static "done"
+    act(() => {
+      store.setImmediate({
+        sessionId,
+        runId,
+        stepIndex: 0,
+        thinkingStatus: "thinking",
+        thinkingText: "Analyzing ascending Sentinel-1 burst overlap...",
+        startedAtMs,
+        durationMs: null,
+        assistantText: "",
+      });
+    });
+    const doneClassifiedItems: StreamItem[] = [
+      {
+        kind: "thinking",
+        seq: 1,
+        run_id: runId,
+        step_index: 0,
+        status: "done",
+        text: "Analyzing ascending Sentinel-1 burst overlap...",
+        started_at_ms: startedAtMs,
+        thinking_ms: 1200,
+      },
+    ];
+    view.rerender(renderExpandedTree(doneClassifiedItems, false));
+    assert.strictEqual(view.queryAllByTestId("agent-thinking-card").length, 1);
+    assert.strictEqual(
+      view.getByTestId("agent-thinking-card").getAttribute("data-thinking-status"),
+      "done"
+    );
+    assert.ok(
+      view.getByTestId("agent-turn-live-status-footer"),
+      "Live footer must remain visible when embedded leaf suppresses its card and classified item is static done"
+    );
+
+    // Phase 4: classifiedItems itself has an active live thinking row -> outer footer suppressed (zero duplicate)
+    const liveClassifiedItems: StreamItem[] = [
+      {
+        kind: "thinking",
+        seq: 1,
+        run_id: runId,
+        step_index: 0,
+        status: "thinking",
+        text: "Analyzing ascending Sentinel-1 burst overlap...",
+        started_at_ms: startedAtMs,
+        thinking_ms: null,
+      },
+    ];
+    view.rerender(renderExpandedTree(liveClassifiedItems, true));
+    assert.strictEqual(view.queryAllByTestId("agent-thinking-card").length, 1);
+    assert.strictEqual(
+      view.getByTestId("agent-thinking-card").getAttribute("data-thinking-status"),
+      "thinking"
+    );
+    assert.strictEqual(
+      view.queryByTestId("agent-turn-live-status-footer"),
+      null,
+      "Footer must be suppressed when a classified live thinking row is rendered inside the expanded timeline"
+    );
+  } finally {
+    store.dispose();
+  }
 });
