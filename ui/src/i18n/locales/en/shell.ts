@@ -73,6 +73,7 @@ export const shell: Messages["shell"] = {
     removeFromQueue: "Remove",
     installCancelled: "Cancelled installation of {id}",
     installQueuedNotice: "Queued {id} for installation (#{pos})",
+    installDequeuedNotice: "Removed {id} from installation queue",
     localSourcePlaceholder: "Enter local .zip / .tif / .exe path…",
     expectedSha256Placeholder: "Optional: 64-hex SHA-256 digest",
     expectedSha256RequiredPlaceholder: "Required: 64-hex SHA-256 digest",

@@ -593,7 +593,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       datumEgm96Bare: "EGM96 裸地正高",
       datumEgm96Surface: "EGM96 地表正高",
       datumWgs84Ellipsoid: "WGS84 椭球高",
-      datumWgs84EllipsoidNativeNoConvert: "WGS84 椭球高（原生，无需转换）",
+      datumWgs84EllipsoidNativeNoConvert: "原生 WGS84 椭球高",
       channelAws: "AWS 公开桶 · 免账号直连",
       channelOt: "OpenTopography · 需 API Key",
       channelFabdem: "公开 COG（CC BY-NC-SA 4.0 非商用）",

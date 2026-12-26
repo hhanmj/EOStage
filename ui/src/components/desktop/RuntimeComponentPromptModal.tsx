@@ -293,7 +293,7 @@ export function RuntimeComponentPromptModal({
         const resolvedPkg = entry ? resolveRegistryPackageForHost(entry, platform) : null;
         if (!resolvedPkg) {
           throw new Error(
-            t("shell.runtimeComponentPrompt.errorNoRegistryEntry", { id: componentId }),
+            t("shell.runtimeComponentPrompt.errorNoRegistryEntry", { id: meta.name }),
           );
         }
         const installRes = await runInstall({

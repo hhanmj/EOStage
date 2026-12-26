@@ -71,6 +71,7 @@ export const shell = {
     removeFromQueue: "移出队列",
     installCancelled: "已取消安装组件 {id}",
     installQueuedNotice: "已将组件 {id} 加入安装队列 (#{pos})",
+    installDequeuedNotice: "已将组件 {id} 移出安装队列",
     localSourcePlaceholder: "输入本地 .zip / .tif / .exe 绝对路径…",
     expectedSha256Placeholder: "可选：64 位 SHA-256 校验值",
     expectedSha256RequiredPlaceholder: "必填：64 位 SHA-256 校验值",

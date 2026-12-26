@@ -73,6 +73,7 @@ export const shell: Messages["shell"] = {
     removeFromQueue: "キューから削除",
     installCancelled: "コンポーネント {id} の導入をキャンセルしました",
     installQueuedNotice: "コンポーネント {id} を導入キューに追加しました (#{pos})",
+    installDequeuedNotice: "コンポーネント {id} を導入キューから削除しました",
     localSourcePlaceholder: "ローカル .zip / .tif / .exe パスを入力…",
     expectedSha256Placeholder: "任意: 64桁 SHA-256 ハッシュ",
     expectedSha256RequiredPlaceholder: "必須: 64桁 SHA-256 ハッシュ",

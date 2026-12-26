@@ -550,7 +550,7 @@ test("Fix 4a: NISAR_DEM and *_ELLIPSOIDAL omit redundant ellipsoid checkbox, sho
     await waitFor(() => {
       const summary = view.getByTestId("dem-preview-plan-summary");
       const text = summary.textContent || "";
-      assert.ok(text.includes("WGS84 椭球高（原生，无需转换）"));
+      assert.ok(text.includes("原生 WGS84 椭球高"));
       assert.equal(text.includes("WGS84 椭球高 → WGS84 椭球高"), false);
       assert.equal(text.includes("_ellipsoid.tif"), false);
     });
@@ -1399,4 +1399,152 @@ test("R1 P2-2: geo-vector local layers carry sourceKind local_vector and never d
   const text = view.container.textContent || "";
   assert.equal(text.includes("GEE 云端"), false, "geo-vector local layer must NEVER display as GEE 云端");
   assert.ok(text.includes("本地矢量") || text.includes("本地"), `expected local label, got: ${text}`);
+});
+
+test("Visual QA R1 P1-1: component queue/dequeue/cancel/complete/fail banners show localized display names across zh-CN/en/ja and never raw IDs", async () => {
+  const localeCases: Array<{
+    locale: "zh-CN" | "en" | "ja";
+    nativeGisName: string;
+    egm96Name: string;
+    egm2008Name: string;
+  }> = [
+    {
+      locale: "zh-CN",
+      nativeGisName: "Native GIS 高级地理信息引擎",
+      egm96Name: "EGM96 大地水准面高程基准数据",
+      egm2008Name: "EGM2008 2.5分高精度全球大地水准面",
+    },
+    {
+      locale: "en",
+      nativeGisName: "Native GIS Engine",
+      egm96Name: "EGM96 Geoid Vertical Datum Grid",
+      egm2008Name: "EGM2008 2.5' Global High-Precision Geoid Grid",
+    },
+    {
+      locale: "ja",
+      nativeGisName: "Native GIS エンジン",
+      egm96Name: "EGM96 ジオイド鉛直基準グリッド",
+      egm2008Name: "EGM2008 2.5分高精度グローバルジオイド",
+    },
+  ];
+
+  const assertNoRawIds = (text: string, stage: string) => {
+    assert.equal(text.includes("vertical-grid-egm96"), false, `${stage} leaked vertical-grid-egm96: ${text}`);
+    assert.equal(text.includes("vertical-grid-egm2008"), false, `${stage} leaked vertical-grid-egm2008: ${text}`);
+    assert.equal(text.includes("native-gis-runtime"), false, `${stage} leaked native-gis-runtime: ${text}`);
+  };
+
+  for (const cfg of localeCases) {
+    cleanup();
+    clearRuntimeRegistryReportCacheForTests();
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, cfg.locale);
+
+    const resolvers = new Map<
+      string,
+      {
+        resolve: (res: RuntimeComponentInstallResult) => void;
+        reject: (err: unknown) => void;
+      }
+    >();
+
+    const view = render(
+      <I18nProvider>
+        <RuntimeToolsSettingsSection
+          fetchRegistryOverride={async () => mockRegistryReport}
+          getRuntimeComponentsOverride={async () => mockRuntimeComponentsReport}
+          installRuntimeComponentOverride={(req: RuntimeComponentInstallRequest) =>
+            new Promise<RuntimeComponentInstallResult>((resolve, reject) => {
+              resolvers.set(req.component_id, { resolve, reject });
+            })
+          }
+          cancelRuntimeComponentInstallOverride={async (componentId) => {
+            if (componentId) {
+              resolvers.get(componentId)?.reject({
+                code: "E_COMPONENT_INSTALL_CANCELLED",
+                context: "E_COMPONENT_INSTALL_CANCELLED",
+              });
+            }
+            return { ok: true, cancelled: true, cancelled_count: 1, component_id: componentId ?? null };
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("mirror-install-btn-native-gis-runtime") !== null);
+      assert.ok(view.queryByTestId("mirror-install-btn-vertical-grid-egm96") !== null);
+      assert.ok(view.queryByTestId("mirror-install-btn-vertical-grid-egm2008") !== null);
+    });
+
+    // 1. Start native-gis-runtime, then enqueue egm96 (#1) -> enqueued banner uses localized name
+    fireEvent.click(view.getByTestId("mirror-install-btn-native-gis-runtime"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("cancel-install-btn-native-gis-runtime") !== null);
+    });
+
+    fireEvent.click(view.getByTestId("mirror-install-btn-vertical-grid-egm96"));
+    await waitFor(() => {
+      const banner = view.getByTestId("runtime-install-banner").textContent || "";
+      assert.ok(banner.includes(cfg.egm96Name), `[${cfg.locale}] enqueued banner missing ${cfg.egm96Name}: ${banner}`);
+      assert.ok(banner.includes("#1"), `[${cfg.locale}] enqueued banner missing #1: ${banner}`);
+      assertNoRawIds(banner, `${cfg.locale} enqueued #1`);
+    });
+
+    // 2. Enqueue egm2008 (#2) and remove it -> dequeued banner uses localized name
+    fireEvent.click(view.getByTestId("mirror-install-btn-vertical-grid-egm2008"));
+    await waitFor(() => {
+      const banner = view.getByTestId("runtime-install-banner").textContent || "";
+      assert.ok(banner.includes(cfg.egm2008Name), `[${cfg.locale}] enqueued #2 banner missing ${cfg.egm2008Name}: ${banner}`);
+      assertNoRawIds(banner, `${cfg.locale} enqueued #2`);
+    });
+
+    fireEvent.click(view.getByTestId("remove-queued-install-btn-vertical-grid-egm2008"));
+    await waitFor(() => {
+      const banner = view.getByTestId("runtime-install-banner").textContent || "";
+      assert.ok(banner.includes(cfg.egm2008Name), `[${cfg.locale}] dequeued banner missing ${cfg.egm2008Name}: ${banner}`);
+      assertNoRawIds(banner, `${cfg.locale} dequeued`);
+    });
+
+    // 3. Cancel active native-gis-runtime -> cancelled banner uses localized name
+    fireEvent.click(view.getByTestId("cancel-install-btn-native-gis-runtime"));
+    await waitFor(() => {
+      const banner = view.getByTestId("runtime-install-banner").textContent || "";
+      assert.ok(banner.includes(cfg.nativeGisName), `[${cfg.locale}] cancelled banner missing ${cfg.nativeGisName}: ${banner}`);
+      assertNoRawIds(banner, `${cfg.locale} cancelled`);
+      assert.ok(view.queryByTestId("cancel-install-btn-vertical-grid-egm96") !== null);
+    });
+
+    // 4. Complete egm96 -> success banner uses localized name
+    resolvers.get("vertical-grid-egm96")?.resolve({
+      ok: true,
+      component_id: "vertical-grid-egm96",
+      version: "1.0.0",
+      sha256: "b".repeat(64),
+      bytes_installed: 2_700_000,
+      install_path: "runtime/vertical-grids",
+      status: "ready",
+      detail: "verified",
+    });
+    await waitFor(() => {
+      const banner = view.getByTestId("runtime-install-banner").textContent || "";
+      assert.ok(banner.includes(cfg.egm96Name), `[${cfg.locale}] completed banner missing ${cfg.egm96Name}: ${banner}`);
+      assertNoRawIds(banner, `${cfg.locale} completed`);
+    });
+
+    // 5. Fail egm2008 (even if backend error mentions raw id) -> failed banner uses localized name and strips raw id
+    fireEvent.click(view.getByTestId("mirror-install-btn-vertical-grid-egm2008"));
+    await waitFor(() => {
+      assert.ok(resolvers.has("vertical-grid-egm2008"));
+    });
+    resolvers.get("vertical-grid-egm2008")?.reject(
+      new Error("network timeout for vertical-grid-egm2008"),
+    );
+    await waitFor(() => {
+      const banner = view.getByTestId("runtime-install-banner").textContent || "";
+      assert.ok(banner.includes(cfg.egm2008Name), `[${cfg.locale}] failed banner missing ${cfg.egm2008Name}: ${banner}`);
+      assertNoRawIds(banner, `${cfg.locale} failed`);
+    });
+
+    view.unmount();
+  }
 });
