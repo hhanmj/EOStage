@@ -451,3 +451,145 @@ test("geo_compute resolves localized display names, accurate subtitle, clean sys
     );
   });
 });
+
+test("GeoLineageDrawer uses independent operation generations and never strands busy flags on run switch or reopen", async () => {
+  const secondEntry: LineageEntry = {
+    ...SAMPLE_ENTRY,
+    lineage_entry_id: "lin-02",
+    run_id: "run-geo-02",
+    script: { rel_path: "scripts/slope.py", sha256: "fedcba0987654321" },
+  };
+
+  let resolveVerify1: ((v: { workspace_id: string; verified: boolean; entry_count: number; error: null }) => void) | null = null;
+  let resolveVerify2: ((v: { workspace_id: string; verified: boolean; entry_count: number; error: null }) => void) | null = null;
+  let verifyCallCount = 0;
+  let resolveExport1:
+    | ((v: {
+        workspace_id: string;
+        run_id: string;
+        filename: string;
+        python_script: string;
+        script_sha256: string;
+        embedded_source: boolean;
+      }) => void)
+    | null = null;
+
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-geo",
+        entries: [SAMPLE_ENTRY, secondEntry],
+        total_entries: 2,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async (_wsId, runId) => ({
+        workspace_id: "ws-geo",
+        run_id: runId,
+        manifest: { run_id: runId },
+        lineage_entry: runId === "run-geo-02" ? secondEntry : SAMPLE_ENTRY,
+        chain_verified: true,
+        repro_script: `#!/usr/bin/env python3\nprint('manifest ${runId}')\n`,
+      }),
+      computeVerifyLineageChain: async () => {
+        verifyCallCount += 1;
+        if (verifyCallCount === 1) {
+          return new Promise((resolve) => {
+            resolveVerify1 = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveVerify2 = resolve;
+        });
+      },
+      computeExportReproScript: async (_wsId, runId) => {
+        if (runId === "run-geo-01") {
+          return new Promise((resolve) => {
+            resolveExport1 = resolve;
+          });
+        }
+        return {
+          workspace_id: "ws-geo",
+          run_id: runId,
+          filename: `repro_${runId}.py`,
+          python_script: `#!/usr/bin/env python3\nprint('exported ${runId}')\n`,
+          script_sha256: "fedcba0987654321",
+          embedded_source: true,
+        };
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  const { getByTestId, getByRole, rerender } = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-geo" initialRunId="run-geo-01" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.match(getByTestId("geo-lineage-repro-code").textContent ?? "", /manifest run-geo-01/);
+  });
+
+  // 1. Start chain verification AND run-01 export, then switch to run-geo-02 before either resolves
+  const verifyBtn = getByTestId("geo-lineage-verify-btn") as HTMLButtonElement;
+  const exportBtn = getByTestId("geo-lineage-export-repro-btn") as HTMLButtonElement;
+  fireEvent.click(verifyBtn);
+  fireEvent.click(exportBtn);
+  assert.equal(verifyBtn.disabled, true);
+  assert.equal(exportBtn.disabled, true);
+
+  fireEvent.click(getByRole("button", { name: "run-geo-02" }));
+
+  // Switching run immediately supersedes run-scoped export (button re-enabled) and loads run-geo-02
+  await waitFor(() => {
+    assert.match(getByTestId("geo-lineage-repro-code").textContent ?? "", /manifest run-geo-02/);
+    assert.equal((getByTestId("geo-lineage-export-repro-btn") as HTMLButtonElement).disabled, false);
+  });
+
+  // Resolving stale run-01 export must NOT overwrite run-geo-02 script
+  assert.ok(resolveExport1);
+  resolveExport1!({
+    workspace_id: "ws-geo",
+    run_id: "run-geo-01",
+    filename: "repro_run-geo-01.py",
+    python_script: "#!/usr/bin/env python3\nprint('STALE run-geo-01')\n",
+    script_sha256: "abcdef1234567890",
+    embedded_source: true,
+  });
+  await Promise.resolve();
+  assert.match(getByTestId("geo-lineage-repro-code").textContent ?? "", /manifest run-geo-02/);
+
+  // Resolving verification after run switch MUST clear verifying and re-enable verify button
+  assert.ok(resolveVerify1);
+  resolveVerify1!({ workspace_id: "ws-geo", verified: true, entry_count: 2, error: null });
+  await waitFor(() => {
+    assert.equal((getByTestId("geo-lineage-verify-btn") as HTMLButtonElement).disabled, false);
+  });
+
+  // 2. Start a second verification, then close and reopen the drawer before it resolves:
+  //    reopened drawer must reset verifying cleanly and keep the button functional
+  fireEvent.click(getByTestId("geo-lineage-verify-btn"));
+  assert.equal((getByTestId("geo-lineage-verify-btn") as HTMLButtonElement).disabled, true);
+
+  rerender(
+    <I18nProvider>
+      <GeoLineageDrawer open={false} workspaceId="ws-geo" initialRunId="run-geo-02" onClose={() => {}} />
+    </I18nProvider>,
+  );
+  rerender(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-geo" initialRunId="run-geo-02" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal((getByTestId("geo-lineage-verify-btn") as HTMLButtonElement).disabled, false);
+  });
+
+  // Settling the superseded verification from before close must not break state
+  assert.ok(resolveVerify2);
+  resolveVerify2!({ workspace_id: "ws-geo", verified: false, entry_count: 2, error: null });
+  await Promise.resolve();
+  assert.match(getByTestId("geo-lineage-chain-badge").textContent ?? "", /Verified|已验证|検証済み/i);
+});

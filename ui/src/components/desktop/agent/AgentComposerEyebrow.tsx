@@ -289,6 +289,7 @@ export function AgentComposerEyebrow({
                 <input
                   type="text"
                   data-testid="input-steer-queue"
+                  aria-label={t("agent.steerQueue.inputPlaceholder")}
                   value={steerDraft}
                   onChange={(e) => setSteerDraft(e.target.value)}
                   placeholder={t("agent.steerQueue.inputPlaceholder")}

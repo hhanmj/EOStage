@@ -153,18 +153,108 @@ export function formatPythonEnvLabel(env: PythonEnvLabelInput): string {
   return rawVersion ? `${identity} (Python ${rawVersion})` : identity;
 }
 
+/**
+ * Builds a `WorkspaceSpatialUpdatePayload` for renaming the AOI while preserving
+ * all existing spatial fields (`bbox_wgs84`, `aoi_geometry_json`, `preferred_crs`,
+ * `time_range`, `active_basemap`, `viewport_json`) from the current context.
+ */
+export function buildSpatialRenamePayload(
+  existing: WorkspaceSpatialContext | null | undefined,
+  nextAoiName: string,
+): WorkspaceSpatialUpdatePayload {
+  const payload: WorkspaceSpatialUpdatePayload = {
+    aoi_name: nextAoiName.trim(),
+  };
+  if (!existing) return payload;
+
+  if (existing.aoi_bbox_json) {
+    try {
+      const parsed = JSON.parse(existing.aoi_bbox_json) as unknown;
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 4 &&
+        parsed.every((v) => typeof v === "number" && Number.isFinite(v))
+      ) {
+        payload.bbox_wgs84 = [parsed[0], parsed[1], parsed[2], parsed[3]];
+      } else if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        const nums = [obj.west, obj.south, obj.east, obj.north];
+        if (nums.every((v) => typeof v === "number" && Number.isFinite(v))) {
+          payload.bbox_wgs84 = nums as [number, number, number, number];
+        }
+      }
+    } catch {
+      // leave omitted so backend preserves raw stored bbox_json
+    }
+  }
+
+  if (existing.aoi_geometry_json) {
+    payload.aoi_geometry_json = existing.aoi_geometry_json;
+  }
+
+  if (existing.time_range_json) {
+    try {
+      const parsed = JSON.parse(existing.time_range_json) as unknown;
+      if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        if (typeof obj.start === "string" && typeof obj.end === "string") {
+          payload.time_range = [obj.start, obj.end];
+        }
+      }
+    } catch {
+      // leave omitted so backend preserves raw stored time_range_json
+    }
+  }
+
+  if (existing.extra_context_json) {
+    try {
+      const parsed = JSON.parse(existing.extra_context_json) as unknown;
+      if (parsed && typeof parsed === "object") {
+        const crs = (parsed as Record<string, unknown>).preferred_crs;
+        if (typeof crs === "string" && crs.trim()) {
+          payload.preferred_crs = crs.trim();
+        }
+      }
+    } catch {
+      // leave omitted so backend preserves raw stored extra_context_json
+    }
+  }
+
+  if (existing.active_basemap && existing.active_basemap.trim()) {
+    payload.active_basemap = existing.active_basemap.trim();
+  }
+
+  if (existing.viewport_json) {
+    payload.viewport_json = existing.viewport_json;
+  }
+
+  return payload;
+}
+
 function buildMockSpatialContext(
   workspaceId: string,
   spatial: WorkspaceSpatialUpdatePayload,
   now: string,
+  existing?: WorkspaceSpatialContext | null,
 ): WorkspaceSpatialContext {
-  const extra: Record<string, unknown> = {};
+  let extra: Record<string, unknown> = {};
+  if (existing?.extra_context_json) {
+    try {
+      const parsed = JSON.parse(existing.extra_context_json) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        extra = { ...(parsed as Record<string, unknown>) };
+      }
+    } catch {
+      extra = {};
+    }
+  }
   if (spatial.preferred_crs && spatial.preferred_crs.trim()) {
     extra.preferred_crs = spatial.preferred_crs.trim();
   }
+  const trimmedName = spatial.aoi_name.trim();
   return {
     workspace_id: workspaceId,
-    aoi_name: spatial.aoi_name,
+    aoi_name: trimmedName || existing?.aoi_name || "",
     aoi_bbox_json: spatial.bbox_wgs84
       ? JSON.stringify({
           west: spatial.bbox_wgs84[0],
@@ -173,16 +263,19 @@ function buildMockSpatialContext(
           north: spatial.bbox_wgs84[3],
           crs: "EPSG:4326",
         })
-      : null,
-    aoi_geometry_json: spatial.aoi_geometry_json ?? null,
+      : (existing?.aoi_bbox_json ?? null),
+    aoi_geometry_json: spatial.aoi_geometry_json ?? existing?.aoi_geometry_json ?? null,
     time_range_json: spatial.time_range
       ? JSON.stringify({
           start: spatial.time_range[0].trim(),
           end: spatial.time_range[1].trim(),
         })
-      : null,
-    active_basemap: spatial.active_basemap ?? "osm",
-    viewport_json: spatial.viewport_json ?? null,
+      : (existing?.time_range_json ?? null),
+    active_basemap:
+      (spatial.active_basemap && spatial.active_basemap.trim()) ||
+      (existing?.active_basemap && existing.active_basemap.trim()) ||
+      "osm",
+    viewport_json: spatial.viewport_json ?? existing?.viewport_json ?? null,
     extra_context_json: JSON.stringify(extra),
     updated_at: now,
   };
@@ -576,7 +669,12 @@ export async function workspaceV2SpatialSave(
   assertNotTauriFallback(isTauri, "workspaceV2SpatialSave");
   const existing = mockStore.workspaces.get(workspaceId);
   if (!existing) throw new Error(`Workspace not found: ${workspaceId}`);
-  const ctx = buildMockSpatialContext(workspaceId, spatial, new Date().toISOString());
+  const ctx = buildMockSpatialContext(
+    workspaceId,
+    spatial,
+    new Date().toISOString(),
+    existing.spatial_context,
+  );
   mockStore.workspaces.set(workspaceId, { ...existing, spatial_context: ctx });
   cachedWorkspaceDetails.delete(workspaceId);
   cachedWorkspaceList = null;

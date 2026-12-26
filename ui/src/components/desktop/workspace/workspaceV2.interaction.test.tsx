@@ -321,3 +321,116 @@ test("WorkspaceMountManager uses dedicated env save button i18n and formats syst
     );
   });
 });
+
+test("WorkspaceMountManager preserves existing spatial context fields when renaming AOI", async () => {
+  const existingGeometry = JSON.stringify({
+    type: "Polygon",
+    coordinates: [[[102.5, 30.1], [104.2, 30.1], [104.2, 31.8], [102.5, 31.8], [102.5, 30.1]]],
+  });
+  const existingViewport = JSON.stringify({ center: [103.35, 30.95], zoom: 9.5 });
+  const existingBboxJson = JSON.stringify({
+    west: 102.5,
+    south: 30.1,
+    east: 104.2,
+    north: 31.8,
+    crs: "EPSG:4326",
+  });
+  const existingTimeRangeJson = JSON.stringify({ start: "2025-01-01", end: "2026-01-01" });
+  const existingExtraJson = JSON.stringify({ preferred_crs: "EPSG:32648", custom_track: 128 });
+
+  const created = await workspaceV2Create({
+    name: "Spatial Rename Preserve",
+    root_dir: "/tmp/spatial-rename-preserve",
+  });
+  const seededDetail = {
+    ...created,
+    spatial_context: {
+      workspace_id: created.workspace.workspace_id,
+      aoi_name: "Original Valley AOI",
+      aoi_bbox_json: existingBboxJson,
+      aoi_geometry_json: existingGeometry,
+      time_range_json: existingTimeRangeJson,
+      active_basemap: "esri_world_imagery",
+      viewport_json: existingViewport,
+      extra_context_json: existingExtraJson,
+      updated_at: "2026-04-01T00:00:00Z",
+    },
+  };
+
+  let capturedPayload: Record<string, unknown> | null = null;
+  let updatedDetail = seededDetail;
+
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      workspaceV2ListPythonEnvs: async () => seededDetail.detected_python_envs,
+      workspaceV2SpatialSave: async (wsId, spatial) => {
+        capturedPayload = spatial as unknown as Record<string, unknown>;
+        updatedDetail = {
+          ...updatedDetail,
+          spatial_context: {
+            workspace_id: wsId,
+            aoi_name: spatial.aoi_name,
+            aoi_bbox_json: spatial.bbox_wgs84
+              ? JSON.stringify({
+                  west: spatial.bbox_wgs84[0],
+                  south: spatial.bbox_wgs84[1],
+                  east: spatial.bbox_wgs84[2],
+                  north: spatial.bbox_wgs84[3],
+                  crs: "EPSG:4326",
+                })
+              : null,
+            aoi_geometry_json: spatial.aoi_geometry_json ?? null,
+            time_range_json: spatial.time_range
+              ? JSON.stringify({ start: spatial.time_range[0], end: spatial.time_range[1] })
+              : null,
+            active_basemap: spatial.active_basemap ?? "osm",
+            viewport_json: spatial.viewport_json ?? null,
+            extra_context_json: existingExtraJson,
+            updated_at: "2026-04-02T00:00:00Z",
+          },
+        };
+        return updatedDetail.spatial_context!;
+      },
+      workspaceV2GetDetail: async () => updatedDetail,
+    },
+  } as unknown as DesktopShellBridge);
+
+  let latestFromCallback = seededDetail;
+  const { getByTestId } = render(
+    <I18nProvider>
+      <WorkspaceMountManager
+        open={true}
+        detail={seededDetail}
+        onClose={() => {}}
+        onUpdated={(d) => {
+          latestFromCallback = d;
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  fireEvent.change(getByTestId("workspace-v2-edit-aoi-input"), {
+    target: { value: "Renamed Valley AOI" },
+  });
+  fireEvent.click(getByTestId("workspace-v2-save-aoi-btn"));
+
+  await waitFor(() => {
+    assert.equal(latestFromCallback.spatial_context?.aoi_name, "Renamed Valley AOI");
+  });
+
+  assert.ok(capturedPayload, "expected workspaceV2SpatialSave to be called");
+  assert.equal(capturedPayload!.aoi_name, "Renamed Valley AOI");
+  assert.deepEqual(capturedPayload!.bbox_wgs84, [102.5, 30.1, 104.2, 31.8]);
+  assert.equal(capturedPayload!.aoi_geometry_json, existingGeometry);
+  assert.deepEqual(capturedPayload!.time_range, ["2025-01-01", "2026-01-01"]);
+  assert.equal(capturedPayload!.active_basemap, "esri_world_imagery");
+  assert.equal(capturedPayload!.viewport_json, existingViewport);
+  assert.equal(capturedPayload!.preferred_crs, "EPSG:32648");
+
+  assert.equal(latestFromCallback.spatial_context?.aoi_geometry_json, existingGeometry);
+  assert.equal(latestFromCallback.spatial_context?.aoi_bbox_json, existingBboxJson);
+  assert.equal(latestFromCallback.spatial_context?.time_range_json, existingTimeRangeJson);
+  assert.equal(latestFromCallback.spatial_context?.active_basemap, "esri_world_imagery");
+  assert.equal(latestFromCallback.spatial_context?.viewport_json, existingViewport);
+});

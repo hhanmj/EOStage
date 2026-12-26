@@ -52,17 +52,34 @@ export function GeoLineageDrawer({
   const [savedPath, setSavedPath] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const reqSeqRef = useRef(0);
+  const lineageSeqRef = useRef(0);
+  const manifestSeqRef = useRef(0);
+  const verifySeqRef = useRef(0);
+  const exportSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+
+  const resetTransientOperations = useCallback(() => {
+    lineageSeqRef.current += 1;
+    manifestSeqRef.current += 1;
+    verifySeqRef.current += 1;
+    exportSeqRef.current += 1;
+    saveSeqRef.current += 1;
+    setLoading(false);
+    setVerifying(false);
+    setExporting(false);
+    setSaving(false);
+  }, []);
 
   const loadLineage = useCallback(
     async (preferredRunId: string | null) => {
       if (!workspaceId) return;
-      const reqId = ++reqSeqRef.current;
+      const lineageReqId = ++lineageSeqRef.current;
+      const manifestReqId = ++manifestSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const view = await computeReadWorkspaceLineage(workspaceId, 50);
-        if (reqId !== reqSeqRef.current) return;
+        if (lineageReqId !== lineageSeqRef.current) return;
         setLineage(view);
         const targetRun =
           preferredRunId ||
@@ -70,21 +87,28 @@ export function GeoLineageDrawer({
         setSelectedRunId(targetRun);
         if (targetRun) {
           const man = await computeReadRunManifest(workspaceId, targetRun);
-          if (reqId !== reqSeqRef.current) return;
+          if (
+            lineageReqId !== lineageSeqRef.current ||
+            manifestReqId !== manifestSeqRef.current
+          ) {
+            return;
+          }
           setManifest(man);
-        } else {
+        } else if (manifestReqId === manifestSeqRef.current) {
           setManifest(null);
         }
       } catch (err) {
-        if (reqId !== reqSeqRef.current) return;
+        if (lineageReqId !== lineageSeqRef.current) return;
         setError(
           t("agent.geoCompute.failClosedError", {
             error: err instanceof Error ? err.message : String(err),
           }),
         );
-        setManifest(null);
+        if (manifestReqId === manifestSeqRef.current) {
+          setManifest(null);
+        }
       } finally {
-        if (reqId === reqSeqRef.current) {
+        if (lineageReqId === lineageSeqRef.current) {
           setLoading(false);
         }
       }
@@ -93,15 +117,24 @@ export function GeoLineageDrawer({
   );
 
   useEffect(() => {
-    if (!open || !workspaceId) return;
+    resetTransientOperations();
+    if (!open || !workspaceId) {
+      return () => {
+        resetTransientOperations();
+      };
+    }
     setLineage(null);
     setManifest(null);
     setRepro(null);
     setVerifyView(null);
     setSavedPath(null);
+    setError(null);
     setSelectedRunId(initialRunId ?? null);
     void loadLineage(initialRunId ?? null);
-  }, [open, workspaceId, initialRunId, loadLineage]);
+    return () => {
+      resetTransientOperations();
+    };
+  }, [open, workspaceId, initialRunId, loadLineage, resetTransientOperations]);
 
   useEffect(() => {
     if (!open) return;
@@ -119,17 +152,23 @@ export function GeoLineageDrawer({
 
   const handleSelectRun = async (runId: string) => {
     if (!workspaceId) return;
-    const reqId = ++reqSeqRef.current;
+    const reqId = ++manifestSeqRef.current;
+    // Supersede run-scoped export/save operations and immediately clear their busy flags,
+    // without cancelling workspace-scoped chain verification.
+    exportSeqRef.current += 1;
+    saveSeqRef.current += 1;
+    setExporting(false);
+    setSaving(false);
     setSelectedRunId(runId);
     setRepro(null);
     setSavedPath(null);
     setError(null);
     try {
       const man = await computeReadRunManifest(workspaceId, runId);
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== manifestSeqRef.current) return;
       setManifest(man);
     } catch (err) {
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== manifestSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
@@ -141,44 +180,44 @@ export function GeoLineageDrawer({
 
   const handleVerifyChain = async () => {
     if (!workspaceId) return;
-    const reqId = ++reqSeqRef.current;
+    const reqId = ++verifySeqRef.current;
     setVerifying(true);
     setError(null);
     try {
       const res = await computeVerifyLineageChain(workspaceId);
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== verifySeqRef.current) return;
       setVerifyView(res);
     } catch (err) {
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== verifySeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
     } finally {
-      if (reqId === reqSeqRef.current) setVerifying(false);
+      if (reqId === verifySeqRef.current) setVerifying(false);
     }
   };
 
   const handleExportRepro = async () => {
     if (!workspaceId || !selectedRunId) return;
-    const reqId = ++reqSeqRef.current;
+    const reqId = ++exportSeqRef.current;
     setExporting(true);
     setSavedPath(null);
     setError(null);
     try {
       const exported = await computeExportReproScript(workspaceId, selectedRunId);
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== exportSeqRef.current) return;
       setRepro(exported);
     } catch (err) {
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== exportSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
     } finally {
-      if (reqId === reqSeqRef.current) setExporting(false);
+      if (reqId === exportSeqRef.current) setExporting(false);
     }
   };
 
@@ -197,24 +236,24 @@ export function GeoLineageDrawer({
 
   const handleSaveScriptNative = async () => {
     if (!workspaceId || !selectedRunId) return;
-    const reqId = ++reqSeqRef.current;
+    const reqId = ++saveSeqRef.current;
     setSaving(true);
     setError(null);
     try {
       const res = await computeSaveReproScript(workspaceId, selectedRunId);
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== saveSeqRef.current) return;
       if (!res.cancelled && res.destination) {
         setSavedPath(res.destination);
       }
     } catch (err) {
-      if (reqId !== reqSeqRef.current) return;
+      if (reqId !== saveSeqRef.current) return;
       setError(
         t("agent.geoCompute.failClosedError", {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
     } finally {
-      if (reqId === reqSeqRef.current) setSaving(false);
+      if (reqId === saveSeqRef.current) setSaving(false);
     }
   };
 
@@ -299,6 +338,7 @@ export function GeoLineageDrawer({
                   type="button"
                   onClick={() => void handleVerifyChain()}
                   disabled={verifying || loading}
+                  data-testid="geo-lineage-verify-btn"
                   className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3 w-3 ${verifying ? "animate-spin" : ""}`} />

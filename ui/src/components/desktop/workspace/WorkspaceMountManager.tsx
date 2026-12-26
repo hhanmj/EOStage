@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
 import {
+  buildSpatialRenamePayload,
   formatPythonEnvIdentity,
   formatPythonEnvLabel,
   middleTruncatePath,
@@ -276,9 +277,10 @@ export function WorkspaceMountManager({
     setBusy(true);
     setError(null);
     try {
-      await workspaceV2SpatialSave(detail.workspace.workspace_id, {
-        aoi_name: trimmed,
-      });
+      await workspaceV2SpatialSave(
+        detail.workspace.workspace_id,
+        buildSpatialRenamePayload(detail.spatial_context, trimmed),
+      );
       const refreshed = await workspaceV2GetDetail(detail.workspace.workspace_id);
       onUpdated(refreshed);
     } catch (err) {

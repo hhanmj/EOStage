@@ -164,6 +164,8 @@ export function useSessionOrganizer({
   sessionsRef.current = sessions;
   const workspacesRef = useRef(workspaces);
   workspacesRef.current = workspaces;
+  const v2WorkspaceIdsRef = useRef<Set<string>>(new Set());
+  const legacyWorkspaceIdsRef = useRef<Set<string>>(new Set());
   const fixtureRef = useRef(fixtureSessions);
   fixtureRef.current = fixtureSessions;
   const mounted = useRef(true);
@@ -198,18 +200,22 @@ export function useSessionOrganizer({
         setLoadError(false);
       }
       try {
-        const [list, spacesV2] = await Promise.all([
+        const [list, spacesV2, legacySpaces] = await Promise.all([
           agent.sessionsList(includeArchived ? { includeArchived: true } : undefined),
           workspaceV2List(false).catch(() => null),
+          agent.workspacesList ? agent.workspacesList().catch(() => null) : Promise.resolve(null),
         ]);
         if (!mounted.current) return;
         setSessions(list);
-        if (spacesV2) {
-          setWorkspaces(
-            spacesV2
-              .filter((item) => !item.workspace.is_default)
-              .map(mapWorkspaceV2Summary)
-          );
+        if (spacesV2 !== null || legacySpaces !== null) {
+          const v2Ids = new Set((spacesV2 ?? []).map((item) => item.workspace.workspace_id));
+          const v2Mapped = (spacesV2 ?? [])
+            .filter((item) => !item.workspace.is_default)
+            .map(mapWorkspaceV2Summary);
+          const legacyOnly = (legacySpaces ?? []).filter((w) => !v2Ids.has(w.workspace_id));
+          v2WorkspaceIdsRef.current = v2Ids;
+          legacyWorkspaceIdsRef.current = new Set(legacyOnly.map((w) => w.workspace_id));
+          setWorkspaces([...v2Mapped, ...legacyOnly]);
         }
         setLoadError(false);
       } catch {
@@ -464,6 +470,8 @@ export function useSessionOrganizer({
         return mapWorkspaceV2Detail(detail);
       });
       if (!res.ok) return null;
+      v2WorkspaceIdsRef.current.add(res.value.workspace_id);
+      legacyWorkspaceIdsRef.current.delete(res.value.workspace_id);
       replaceWorkspace(res.value);
       changed();
       dispatchWorkspaceSync();
@@ -481,7 +489,13 @@ export function useSessionOrganizer({
       if (prevWorkspace) {
         replaceWorkspace({ ...prevWorkspace, name });
       }
-      const res = await run<AgentWorkspace>(SESSION_ORGANIZE_ERRORS.workspaceUpdate, async () => {
+      const isLegacyOnly =
+        legacyWorkspaceIdsRef.current.has(workspaceId) &&
+        !v2WorkspaceIdsRef.current.has(workspaceId);
+      const res = await run<AgentWorkspace>(SESSION_ORGANIZE_ERRORS.workspaceUpdate, async (agent) => {
+        if (isLegacyOnly && agent.workspacesUpdate) {
+          return agent.workspacesUpdate(workspaceId, { name });
+        }
         const detail = await workspaceV2Update({ workspace_id: workspaceId, name });
         return mapWorkspaceV2Detail(detail);
       });
@@ -517,8 +531,27 @@ export function useSessionOrganizer({
 
   const pickWorkspaceFolder = useCallback(
     async (workspaceId: string) => {
-      if (!shellBridge()?.agent) return false;
+      const bridge = shellBridge();
+      if (!bridge?.agent) return false;
+      const isLegacyOnly =
+        legacyWorkspaceIdsRef.current.has(workspaceId) &&
+        !v2WorkspaceIdsRef.current.has(workspaceId);
       try {
+        if (isLegacyOnly && bridge.agent.workspacesUpdate) {
+          const picked = await bridge.dialog.pickDirectory("选择工作区文件夹");
+          const dir =
+            picked && picked.ok && picked.path && picked.path.trim().length > 0
+              ? picked.path.trim()
+              : null;
+          if (!dir) return false;
+          const updated = await bridge.agent.workspacesUpdate(workspaceId, { folder: dir });
+          if (!mounted.current) return true;
+          replaceWorkspace(updated);
+          changed();
+          dispatchWorkspaceSync();
+          markMutationSaved();
+          return true;
+        }
         const pickedDir = await workspaceV2PickDirectory("选择数据挂载目录");
         if (!pickedDir || pickedDir.trim().length === 0) return false;
         const trimmed = pickedDir.trim();
@@ -540,20 +573,42 @@ export function useSessionOrganizer({
         return false;
       }
     },
-    [changed, markMutationSaved, showNote]
+    [changed, markMutationSaved, replaceWorkspace, showNote]
   );
 
   const unbindWorkspaceFolder = useCallback(
-    async (_workspaceId: string) => {
+    async (workspaceId: string) => {
+      const isLegacyOnly =
+        legacyWorkspaceIdsRef.current.has(workspaceId) &&
+        !v2WorkspaceIdsRef.current.has(workspaceId);
+      if (isLegacyOnly) {
+        const res = await run<AgentWorkspace>(SESSION_ORGANIZE_ERRORS.workspaceUpdate, (agent) =>
+          agent.workspacesUpdate(workspaceId, { folder: null })
+        );
+        if (!res.ok) return false;
+        if (!mounted.current) return true;
+        replaceWorkspace(res.value);
+        changed();
+        dispatchWorkspaceSync();
+        markMutationSaved();
+        return true;
+      }
       showNote("ok", "请在工作区挂载管理中调整只读数据挂载");
       return false;
     },
-    [showNote]
+    [changed, markMutationSaved, replaceWorkspace, run, showNote]
   );
 
   const deleteWorkspace = useCallback(
     async (workspaceId: string) => {
+      const isLegacyOnly =
+        legacyWorkspaceIdsRef.current.has(workspaceId) &&
+        !v2WorkspaceIdsRef.current.has(workspaceId);
       const res = await run<void>(SESSION_ORGANIZE_ERRORS.workspaceDelete, async (agent) => {
+        if (isLegacyOnly && agent.workspacesDelete) {
+          await agent.workspacesDelete(workspaceId);
+          return;
+        }
         // 先收集隶属于该工作区的全部会话（含已归档会话），归档后同步解绑避免重载刷回旧 workspace_id。
         const affectedIds = new Set<string>(
           sessionsRef.current
@@ -580,6 +635,8 @@ export function useSessionOrganizer({
         }
       });
       if (!res.ok) return false;
+      v2WorkspaceIdsRef.current.delete(workspaceId);
+      legacyWorkspaceIdsRef.current.delete(workspaceId);
       setWorkspaces((prev) => prev.filter((w) => w.workspace_id !== workspaceId));
       setSessions((prev) => detachWorkspaceSessions(prev, workspaceId));
       changed();

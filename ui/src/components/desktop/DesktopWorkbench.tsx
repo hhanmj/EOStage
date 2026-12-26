@@ -14441,23 +14441,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setDataCatalogOpen(true);
   }, []);
 
+  const paletteV2WorkspaceIdsRef = useRef<Set<string>>(new Set());
+
   const refreshPaletteSessions = useCallback(async () => {
     if (isFixtureBackend()) return;
     const agent = getDesktopShellBridge()?.agent;
     try {
-      const [list, wsV2List] = await Promise.all([
+      const [list, wsV2List, legacyWsList] = await Promise.all([
         agent?.sessionsList ? agent.sessionsList().catch(() => []) : Promise.resolve([]),
         workspaceV2List(false).catch(() => []),
+        agent?.workspacesList ? agent.workspacesList().catch(() => []) : Promise.resolve([]),
       ]);
       setPaletteSessions(list);
-      setPaletteWorkspaces(
-        wsV2List.map((item) => ({
-          workspace_id: item.workspace.workspace_id,
-          name: item.workspace.name,
-          folder: item.workspace.root_dir ?? item.workspace.scratch_root ?? null,
-          created_at: item.workspace.created_at,
-        })),
-      );
+      const v2Mapped = wsV2List.map((item) => ({
+        workspace_id: item.workspace.workspace_id,
+        name: item.workspace.name,
+        folder: item.workspace.root_dir ?? item.workspace.scratch_root ?? null,
+        created_at: item.workspace.created_at,
+      }));
+      const v2Ids = new Set(v2Mapped.map((w) => w.workspace_id));
+      paletteV2WorkspaceIdsRef.current = v2Ids;
+      const legacyOnly = legacyWsList.filter((w) => !v2Ids.has(w.workspace_id));
+      setPaletteWorkspaces([...v2Mapped, ...legacyOnly]);
       const activeV2 = wsV2List.find((item) => item.active)?.workspace.workspace_id ?? null;
       setActiveWorkspaceV2Id(activeV2);
     } catch {
@@ -14596,18 +14601,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleSelectWorkspace = useCallback(
     async (workspaceId: string) => {
       const agent = getDesktopShellBridge()?.agent;
-      try {
-        await workspaceV2SelectActive(workspaceId);
-        setActiveWorkspaceV2Id(workspaceId);
-        if (typeof window !== "undefined") {
-          window.dispatchEvent(new Event("agent:workspace-sync"));
+      if (paletteV2WorkspaceIdsRef.current.has(workspaceId)) {
+        try {
+          await workspaceV2SelectActive(workspaceId);
+          setActiveWorkspaceV2Id(workspaceId);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event("agent:workspace-sync"));
+          }
+        } catch {
+          setTaskOutcomeNotice({
+            tone: "danger",
+            text: translate("shell.sessions.workspaceCreateFailed"),
+          });
+          return;
         }
-      } catch {
-        setTaskOutcomeNotice({
-          tone: "danger",
-          text: translate("shell.sessions.workspaceCreateFailed"),
-        });
-        return;
       }
       const wsSessions = paletteSessions.filter((s) => s.workspace_id === workspaceId);
       if (wsSessions.length > 0) {

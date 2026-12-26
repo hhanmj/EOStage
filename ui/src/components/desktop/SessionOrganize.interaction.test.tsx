@@ -847,4 +847,157 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
       "detached session must not retain stale 移出工作区 item after workspace-sync reload"
     );
   });
+
+  await suite.test("兼容迁移回归：保留 legacy workspaces.json 工作区与既有会话分组，并与 V2 工作区共存", async () => {
+    cleanup();
+    const calls: string[] = [];
+    let legacyWorkspaces: AgentWorkspace[] = [
+      {
+        workspace_id: "ws-legacy-1",
+        name: "旧版龙门山项目",
+        folder: "D:\\legacy\\longmenshan",
+        created_at: at(300),
+      },
+    ];
+    let sessions: AgentSessionSummary[] = [
+      {
+        session_id: "s-legacy-1",
+        title: "旧版龙门山 Sentinel-1",
+        created_at: at(120),
+        updated_at: at(120),
+        run_ids: [],
+        workspace_id: "ws-legacy-1",
+      },
+      {
+        session_id: "s-v2-1",
+        title: "新版岷江 NISAR",
+        created_at: at(40),
+        updated_at: at(40),
+        run_ids: [],
+        workspace_id: "ws-v2-1",
+      },
+      {
+        session_id: "s-unfiled-1",
+        title: "零散查询",
+        created_at: at(10),
+        updated_at: at(10),
+        run_ids: [],
+        workspace_id: null,
+      },
+    ];
+
+    const v2Record: WorkspaceRecord = {
+      workspace_id: "ws-v2-1",
+      name: "新版岷江工作区",
+      slug: "minjiang-v2",
+      root_dir: "D:\\v2\\minjiang",
+      scratch_root: "D:\\v2\\minjiang\\.eostage\\scratch",
+      default_target_id: "local",
+      manifest_sha256: null,
+      is_default: false,
+      archived: false,
+      created_at: at(50),
+      updated_at: at(50),
+    };
+    const defaultRecord: WorkspaceRecord = {
+      workspace_id: "workspace-default",
+      name: "Default Workspace",
+      slug: "default-workspace",
+      root_dir: "D:\\v2\\default",
+      scratch_root: "D:\\v2\\default\\.eostage\\scratch",
+      default_target_id: "local",
+      manifest_sha256: null,
+      is_default: true,
+      archived: false,
+      created_at: at(1000),
+      updated_at: at(1000),
+    };
+
+    registerTestDesktopShellBridge({
+      kind: "tauri",
+      agent: {
+        sessionsList: async () => sessions.map((s) => ({ ...s })),
+        sessionsMove: async (id: string, workspaceId: string | null) => {
+          calls.push(`move:${id}:${workspaceId}`);
+          const found = sessions.find((s) => s.session_id === id)!;
+          found.workspace_id = workspaceId;
+          return { ...found };
+        },
+        workspacesList: async () => legacyWorkspaces.map((w) => ({ ...w })),
+        workspacesUpdate: async (id: string, change: { name?: string; folder?: string | null }) => {
+          calls.push(`legacy-update:${id}:${JSON.stringify(change)}`);
+          const ws = legacyWorkspaces.find((w) => w.workspace_id === id);
+          if (!ws) throw new Error("legacy workspace not found");
+          if (change.name !== undefined) ws.name = change.name;
+          if (change.folder !== undefined) ws.folder = change.folder;
+          return { ...ws };
+        },
+        workspacesDelete: async (id: string) => {
+          calls.push(`legacy-delete:${id}`);
+          legacyWorkspaces = legacyWorkspaces.filter((w) => w.workspace_id !== id);
+          sessions = sessions.map((s) => (s.workspace_id === id ? { ...s, workspace_id: null } : s));
+        },
+        workspaceV2List: async (): Promise<WorkspaceSummaryView[]> => [
+          {
+            workspace: defaultRecord,
+            mount_count: 0,
+            ro_mount_count: 0,
+            has_spatial_context: false,
+            manifest_in_sync: true,
+            active: true,
+          },
+          {
+            workspace: v2Record,
+            mount_count: 0,
+            ro_mount_count: 0,
+            has_spatial_context: false,
+            manifest_in_sync: true,
+            active: false,
+          },
+        ],
+        workspaceV2Update: async () => {
+          throw new Error("workspaceV2Update must not be called for legacy-only workspace");
+        },
+        workspaceV2Archive: async () => {
+          throw new Error("workspaceV2Archive must not be called for legacy-only workspace");
+        },
+      },
+      dialog: {
+        pickDirectory: async () => ({ ok: true, path: "D:\\legacy\\rebound" }),
+        pickOpenFile: async () => ({ ok: true, path: "" }),
+      },
+    } as unknown as DesktopShellBridge);
+
+    const { view } = renderSidebar();
+
+    // 1. V2 工作区与 legacy 工作区同时可见，且既有会话保持归属在其 legacy 工作区下，而非落入未分组
+    await waitFor(() => {
+      const legacyGroup = view.container.querySelector('[data-workspace="ws-legacy-1"]') as HTMLElement | null;
+      const v2Group = view.container.querySelector('[data-workspace="ws-v2-1"]') as HTMLElement | null;
+      assert.ok(legacyGroup, "legacy workspace group must stay visible in sidebar");
+      assert.ok(v2Group, "V2 workspace group must also be visible in sidebar");
+      assert.ok(legacyGroup.querySelector('[data-session-row="s-legacy-1"]'), "legacy session must remain grouped");
+      assert.ok(v2Group.querySelector('[data-session-row="s-v2-1"]'), "V2 session must remain grouped");
+    });
+    assert.deepEqual(unfiledTitles(view.container), ["零散查询"]);
+
+    // 2. 重命名 legacy 工作区走 agent.workspacesUpdate，不报错也不误调 V2
+    const legacyGroup = view.container.querySelector('[data-workspace="ws-legacy-1"]') as HTMLElement;
+    await openMenuAndPick(within(legacyGroup).getByRole("button", { name: "工作区操作" }), "重命名");
+    const renameInput = await waitFor(() => legacyGroup.querySelector("input") as HTMLInputElement);
+    fireEvent.change(renameInput, { target: { value: "旧版龙门山项目-已保留" } });
+    fireEvent.keyDown(renameInput, { key: "Enter" });
+    await waitFor(() => assert.ok(legacyGroup.textContent?.includes("旧版龙门山项目-已保留")));
+    assert.ok(calls.some((c) => c.startsWith("legacy-update:ws-legacy-1:")));
+
+    // 3. 删除 legacy 工作区走 agent.workspacesDelete 并解绑其会话
+    await openMenuAndPick(within(legacyGroup).getByRole("button", { name: "工作区操作" }), "删除工作区");
+    const dialog = await view.findByRole("alertdialog", { name: "删除这个工作区？" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "删除" }));
+    await waitFor(() => {
+      assert.equal(view.container.querySelector('[data-workspace="ws-legacy-1"]'), null);
+      assert.ok(unfiledTitles(view.container).includes("旧版龙门山 Sentinel-1"));
+    });
+    assert.ok(calls.includes("legacy-delete:ws-legacy-1"));
+  });
 });

@@ -1058,7 +1058,9 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
       await waitFor(() => {
         assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
       });
-      const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+      const textarea = view.getByRole("textbox", {
+        name: /科学需求输入框|Scientific request input/i,
+      }) as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: "排队发送的提问" } });
       fireEvent.keyDown(textarea, { key: "Enter" });
       await waitFor(() => {
@@ -1078,7 +1080,14 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
         },
         { timeout: 3000 }
       );
-      assert.equal((view.getByRole("textbox") as HTMLTextAreaElement).value, "排队发送的提问");
+      assert.equal(
+        (
+          view.getByRole("textbox", {
+            name: /科学需求输入框|Scientific request input/i,
+          }) as HTMLTextAreaElement
+        ).value,
+        "排队发送的提问"
+      );
 
       // Second check: if a newer Batch B is attached while a queued Batch A fails, Batch B MUST NOT be overwritten
       runningStatus = "running";
@@ -1190,7 +1199,9 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
       });
       fireEvent.click(view.getByTestId("captured-attach-a"));
       await waitFor(() => assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null));
-      const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+      const textarea = view.getByRole("textbox", {
+        name: /科学需求输入框|Scientific request input/i,
+      }) as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: "分析队首批次" } });
       fireEvent.keyDown(textarea, { key: "Enter" });
       await waitFor(() => assert.ok(view.queryByTestId("agent-queued-messages-eyebrow") !== null));
