@@ -42,7 +42,7 @@ function seedLayers(): DerivedMapLayerInput[] {
       kind: "scene_footprint",
       group: "vector",
       origin: "workbench",
-      title: "工作台检索足迹",
+      title: "工作台检索范围",
       persistence: "system",
       visible: true,
       opacity: 1,
