@@ -557,7 +557,8 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       await new Promise((r) => setTimeout(r, 15));
     });
 
-    // 打开 JSON 导入面板并导入一条技能
+    // 打开导入/导出菜单并进入 JSON 导入面板，导入一条技能
+    fireEvent.click(getByTestId("skills-import-export-menu-btn"));
     fireEvent.click(getByTestId("import-skills-btn"));
     const textarea = getByTestId("import-skills-textarea") as HTMLTextAreaElement;
     fireEvent.change(textarea, {
@@ -675,6 +676,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     try {
       (globalThis as any).fetch = async () =>
         new Response("<html>not a skill</html>", { status: 200 });
+      fireEvent.click(getByTestId("skills-import-export-menu-btn"));
       fireEvent.click(getByTestId("add-skill-by-url-btn"));
       const urlInput = getByTestId("add-skill-by-url-input") as HTMLInputElement;
       fireEvent.change(urlInput, {
@@ -705,6 +707,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     }
 
     // 4) 直接导入标准 SKILL.md (含 YAML Frontmatter)
+    fireEvent.click(getByTestId("skills-import-export-menu-btn"));
     fireEvent.click(getByTestId("import-skills-btn"));
     const textarea = getByTestId("import-skills-textarea") as HTMLTextAreaElement;
     fireEvent.change(textarea, {
@@ -757,7 +760,8 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     fireEvent.click(pluginSwitch);
     assert.equal(pluginSwitch.getAttribute("aria-checked"), "true");
 
-    // 测试右上角「本地导入 .zip」按钮，确认弹窗圆角与蒙版保护，并导入自定义 plugin.json 持久化到统一模块网格
+    // 测试导入/导出菜单中的「本地导入 .zip」按钮，确认弹窗圆角与蒙版保护，并导入自定义 plugin.json 持久化到统一模块网格
+    fireEvent.click(getByTestId("skills-import-export-menu-btn"));
     fireEvent.click(getByTestId("import-plugin-bundle-btn"));
     const importModal = getByTestId("import-plugin-bundle-modal");
     assert.ok(importModal.className.includes("rounded-[16px]"));
@@ -847,6 +851,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       workspaceView.getByTestId("browse-install-plugin-btn-eostage-gdal-stream-plugin")
     );
     assert.ok(workspaceView.getByTestId("plugin-suite-card-eostage-gdal-stream-plugin"));
+    fireEvent.click(workspaceView.getByTestId("skills-import-export-menu-btn"));
     fireEvent.click(workspaceView.getByTestId("import-plugin-bundle-btn"));
     fireEvent.change(workspaceView.getByTestId("import-plugin-textarea"), {
       target: {

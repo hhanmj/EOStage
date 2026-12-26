@@ -45,6 +45,7 @@ export interface SharedMapLibreViewProps {
   resizeSuspended?: boolean;
   loadRuntime?: () => Promise<MapLibreRuntime>;
   onMapReady?: (map: MapLibreMap) => void;
+  onBeforeStyleReload?: (map: MapLibreMap) => void;
   onStyleReady?: (map: MapLibreMap, styleVersion: number) => void;
   onMapDispose?: () => void;
   onError?: () => void;
@@ -73,6 +74,7 @@ export function SharedMapLibreView({
   resizeSuspended = false,
   loadRuntime = loadMapLibreRuntime,
   onMapReady,
+  onBeforeStyleReload,
   onStyleReady,
   onMapDispose,
   onError,
@@ -92,6 +94,7 @@ export function SharedMapLibreView({
   const placeLabelModeRef = useRef<PlaceLabelMode>(placeLabelMode);
   const basemapKeyRef = useRef(basemapKey);
   const onMapReadyRef = useRef(onMapReady);
+  const onBeforeStyleReloadRef = useRef(onBeforeStyleReload);
   const onStyleReadyRef = useRef(onStyleReady);
   const onMapDisposeRef = useRef(onMapDispose);
   const onErrorRef = useRef(onError);
@@ -105,6 +108,7 @@ export function SharedMapLibreView({
   placeLabelModeRef.current = placeLabelMode;
   basemapKeyRef.current = basemapKey;
   onMapReadyRef.current = onMapReady;
+  onBeforeStyleReloadRef.current = onBeforeStyleReload;
   onStyleReadyRef.current = onStyleReady;
   onMapDisposeRef.current = onMapDispose;
   onErrorRef.current = onError;
@@ -295,6 +299,7 @@ export function SharedMapLibreView({
     styleReadyRef.current = false;
     appliedTerrainActiveRef.current = null;
     appliedSkyProjectionRef.current = null;
+    onBeforeStyleReloadRef.current?.(mapApi);
     mapApi.setStyle(
       buildGlobeMapStyle({
         basemapKey,

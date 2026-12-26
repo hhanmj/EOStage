@@ -1760,6 +1760,13 @@ export type AgentExportCard = {
   renamed_from_existing?: boolean | null;
 };
 
+export type AgentMcpUiCard = {
+  connector_id: string;
+  resource_uri: string;
+  tool_name: string;
+  display_mode: "inline" | "aux_pane";
+};
+
 export type AgentToolRoundStatus = "running" | "done" | "failed" | "cancelled" | "interrupted";
 
 export type AgentToolRoundPayload = {
@@ -1779,6 +1786,7 @@ export type AgentToolRoundPayload = {
   preview_provider?: string | null;
   preview_display_name?: string | null;
   export_card?: AgentExportCard | null;
+  ui_card?: AgentMcpUiCard | null;
 };
 
 export type AgentStepStatus = "pending" | "running" | "done" | "failed" | "expired" | "approved" | "rejected";

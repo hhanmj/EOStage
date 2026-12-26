@@ -1175,7 +1175,10 @@ export function DesktopActivityRail({
     }
     setSpringSettingsReady(true);
 
-    const targetKey = hoveredSettingsKey ?? normalizedSettingsKey;
+    const targetKey =
+      hoveredSettingsKey && hoveredSettingsKey !== normalizedSettingsKey
+        ? hoveredSettingsKey
+        : null;
     const targetBtn = targetKey ? settingsBtnRefs.current[targetKey] : null;
     if (targetBtn && container) {
       const rect = measureRelativeLayoutRect(container, targetBtn);
@@ -1358,7 +1361,7 @@ export function DesktopActivityRail({
               data-testid="rail-settings-spring-highlight"
               aria-hidden="true"
               className={cn(
-                "pointer-events-none absolute top-0 left-0 bg-sp-selected opacity-0",
+                "pointer-events-none absolute top-0 left-0 eo-settings-nav-hover-pill opacity-0",
                 targetExpanded ? "rounded-[9px]" : "rounded-[8px]"
               )}
             />
@@ -1408,13 +1411,10 @@ export function DesktopActivityRail({
                           ? "w-full gap-2.5 rounded-[9px] px-[8.5px]"
                           : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                         isActive
-                          ? cn(
-                              "font-medium text-sp-text",
-                              !springSettingsReady && "bg-sp-selected"
-                            )
+                          ? "eo-settings-nav-item font-semibold text-sp-text"
                           : cn(
-                              "text-sp-text/90 hover:text-sp-text",
-                              !springSettingsReady && "hover:bg-sp-hover"
+                              "font-normal text-sp-text-secondary hover:text-sp-text",
+                              !springSettingsReady && "eo-settings-nav-item"
                             )
                       )}
                     >

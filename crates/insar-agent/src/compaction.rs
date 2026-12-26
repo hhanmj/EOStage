@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::artifact_spill::{ArtifactHandle, ArtifactSpiller};
 use crate::geo_compute::enforce_truncation_receipt_parity;
 use crate::history::{self, PinnedConstraint};
 use insar_agent_model::Message;
@@ -23,6 +24,14 @@ pub const COMPACT_TARGET_KEEP_RATIO: f64 = 0.65;
 pub const COLD_REPLAY_WINDOW_SHARE: f64 = 0.25;
 /// Default circuit-breaker cap preventing infinite compaction loops.
 pub const DEFAULT_MAX_COMPACTION_ATTEMPTS: u32 = 3;
+/// Default consecutive Stage-2 LLM compaction failure cap for the circuit breaker.
+pub const DEFAULT_MAX_CONSECUTIVE_STAGE2_FAILURES: u8 = 2;
+/// Default recent-tail token budget protected from Stage-1 tool output pruning.
+pub const DEFAULT_PROTECT_RECENT_TOKENS: u64 = 40_000;
+/// Default minimum token savings required before Stage-1 pruning mutates history.
+pub const DEFAULT_MIN_PRUNE_SAVINGS_TOKENS: u64 = 20_000;
+/// Default minimum character length for a tool output to be eligible for pruning.
+pub const DEFAULT_MIN_TOOL_OUTPUT_CHARS_TO_PRUNE: usize = 4_096;
 
 /// Maximum serialized character budget for the rendered pinned envelope.
 pub const MAX_ENVELOPE_CHARS: usize = 6_000;
@@ -802,6 +811,527 @@ fn clip_json_tool_payload_70_30(payload: &mut Value, target_chars: usize) -> boo
     changed
 }
 
+/// Policy controlling Stage-1 zero-LLM pruning of older tool outputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneToolOutputsPolicy {
+    pub protect_recent_tokens: u64,
+    pub min_prune_savings_tokens: u64,
+    pub min_tool_output_chars_to_prune: usize,
+    pub exempt_tool_names: Vec<String>,
+}
+
+impl Default for PruneToolOutputsPolicy {
+    fn default() -> Self {
+        Self {
+            protect_recent_tokens: DEFAULT_PROTECT_RECENT_TOKENS,
+            min_prune_savings_tokens: DEFAULT_MIN_PRUNE_SAVINGS_TOKENS,
+            min_tool_output_chars_to_prune: DEFAULT_MIN_TOOL_OUTPUT_CHARS_TO_PRUNE,
+            exempt_tool_names: vec![
+                "skill_read".to_owned(),
+                "goal_manifest".to_owned(),
+                "workspace_instructions".to_owned(),
+                "eostage_md".to_owned(),
+                "read_eostage_md".to_owned(),
+            ],
+        }
+    }
+}
+
+/// Outcome metrics returned by [`prune_tool_outputs`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PruneToolOutputsReport {
+    pub pruned_count: usize,
+    pub exempt_count: usize,
+    pub saved_chars: usize,
+    pub saved_tokens_est: u64,
+    pub applied: bool,
+    pub spilled_handles: Vec<ArtifactHandle>,
+    #[serde(default)]
+    pub spill_failures: usize,
+}
+
+/// Result of running Stage-1 pruning inside [`ContextCompactionGuard`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stage1PruneEvaluation {
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub triggered: bool,
+    pub stage2_needed: bool,
+    pub stage2_circuit_open: bool,
+    pub report: PruneToolOutputsReport,
+}
+
+fn has_spilled_flag_in_object(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("spilled").and_then(Value::as_bool) == Some(true)
+        || map.get("pruned").and_then(Value::as_bool) == Some(true)
+        || map.get("archived").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_already_spilled_tool_message(content: &str, parsed: Option<&Value>) -> bool {
+    let trimmed = content.trim_start();
+    if trimmed.starts_with("[spilled artifact ") || trimmed.starts_with("[pruned tool output ") {
+        return true;
+    }
+    if let Some(Value::Object(map)) = parsed {
+        if has_spilled_flag_in_object(map) {
+            return true;
+        }
+        if let Some(res) = map.get("result") {
+            match res {
+                Value::Object(res_map) if has_spilled_flag_in_object(res_map) => {
+                    return true;
+                }
+                Value::String(s) => {
+                    let s_trimmed = s.trim_start();
+                    if s_trimmed.starts_with("[spilled artifact ")
+                        || s_trimmed.starts_with("[pruned tool output ")
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn has_error_flag_in_object(map: &serde_json::Map<String, Value>) -> bool {
+    if map.get("is_error").and_then(Value::as_bool) == Some(true)
+        || map.get("isError").and_then(Value::as_bool) == Some(true)
+        || map.get("partial_failure").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if map.get("ok").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    if let Some(code) = map.get("exit_code").and_then(Value::as_i64) {
+        if code != 0 {
+            return true;
+        }
+    }
+    if let Some(status) = map.get("status").and_then(Value::as_str) {
+        if matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "failed" | "error" | "timed_out" | "cancelled" | "rejected" | "denied"
+        ) {
+            return true;
+        }
+    }
+    if let Some(err_val) = map.get("error") {
+        match err_val {
+            Value::Null => {}
+            Value::Bool(false) => {}
+            Value::String(s) if s.trim().is_empty() => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn is_error_tool_message(parsed: Option<&Value>) -> bool {
+    let Some(Value::Object(map)) = parsed else {
+        return false;
+    };
+    if has_error_flag_in_object(map) {
+        return true;
+    }
+    if let Some(Value::Object(res)) = map.get("result") {
+        if has_error_flag_in_object(res) {
+            return true;
+        }
+    }
+    false
+}
+
+struct ToolCallMeta {
+    name: String,
+    arguments: Option<Value>,
+}
+
+fn index_assistant_tool_calls(
+    messages: &[Message],
+) -> std::collections::HashMap<String, ToolCallMeta> {
+    let mut index = std::collections::HashMap::new();
+    for msg in messages {
+        if msg.role != "assistant_tool_calls" {
+            continue;
+        }
+        let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(&msg.content) else {
+            continue;
+        };
+        let calls = payload
+            .get("tool_calls")
+            .or_else(|| payload.get("calls"))
+            .and_then(Value::as_array);
+        let Some(calls) = calls else {
+            continue;
+        };
+        for call in calls {
+            let Some(id) = call.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = call
+                .get("name")
+                .or_else(|| call.pointer("/function/name"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let raw_args = call
+                .get("arguments")
+                .or_else(|| call.get("input"))
+                .or_else(|| call.pointer("/function/arguments"));
+            let arguments = raw_args.map(|v| match v {
+                Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| v.clone()),
+                other => other.clone(),
+            });
+            index.insert(
+                id.to_owned(),
+                ToolCallMeta {
+                    name: name.to_owned(),
+                    arguments,
+                },
+            );
+        }
+    }
+    index
+}
+
+fn is_protected_instruction_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        leaf.as_str(),
+        "eostage.md"
+            | "agents.md"
+            | "claude.md"
+            | "goal_manifest"
+            | "goal_manifest.json"
+            | "goal_manifest.md"
+            | "goal_manifest.yaml"
+            | "goal_manifest.yml"
+    )
+}
+
+fn object_targets_protected_instruction_path(map: &serde_json::Map<String, Value>) -> bool {
+    for key in [
+        "path",
+        "file_path",
+        "filepath",
+        "file",
+        "target",
+        "rel_path",
+        "filename",
+    ] {
+        if let Some(val) = map.get(key).and_then(Value::as_str) {
+            if is_protected_instruction_path(val) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_tool_name_and_args<'a>(
+    parsed: Option<&'a Value>,
+    call_index: &'a std::collections::HashMap<String, ToolCallMeta>,
+) -> (Option<&'a str>, Option<&'a Value>) {
+    let Some(Value::Object(map)) = parsed else {
+        return (None, None);
+    };
+    if let Some(call_id) = map
+        .get("id")
+        .or_else(|| map.get("tool_call_id"))
+        .and_then(Value::as_str)
+    {
+        if let Some(meta) = call_index.get(call_id) {
+            return (Some(meta.name.as_str()), meta.arguments.as_ref());
+        }
+    }
+    for key in ["name", "tool_name", "tool_id"] {
+        if let Some(tool_name) = map.get(key).and_then(Value::as_str) {
+            return (Some(tool_name), None);
+        }
+    }
+    if let Some(Value::Object(res)) = map.get("result") {
+        for key in ["name", "tool_name", "tool_id"] {
+            if let Some(tool_name) = res.get(key).and_then(Value::as_str) {
+                return (Some(tool_name), None);
+            }
+        }
+        if res
+            .get("skill_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return (Some("skill_read"), None);
+        }
+    }
+    (None, None)
+}
+
+fn is_exempt_tool_message(
+    parsed: Option<&Value>,
+    call_index: &std::collections::HashMap<String, ToolCallMeta>,
+    policy: &PruneToolOutputsPolicy,
+) -> bool {
+    let (resolved_name, call_args) = resolve_tool_name_and_args(parsed, call_index);
+    if let Some(tool_name) = resolved_name {
+        if policy
+            .exempt_tool_names
+            .iter()
+            .any(|exempt| exempt.eq_ignore_ascii_case(tool_name))
+        {
+            return true;
+        }
+    }
+    if let Some(Value::Object(args_map)) = call_args {
+        if object_targets_protected_instruction_path(args_map) {
+            return true;
+        }
+    }
+    if let Some(Value::Object(map)) = parsed {
+        if object_targets_protected_instruction_path(map) {
+            return true;
+        }
+        if let Some(Value::Object(res)) = map.get("result") {
+            if object_targets_protected_instruction_path(res) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_pruned_tool_replacement(
+    parsed: Option<&Value>,
+    artifact_uri: Option<&str>,
+    original_bytes: usize,
+) -> String {
+    let note = match artifact_uri {
+        Some(uri) => format!(
+            "[pruned tool output spilled to {uri} ({original_bytes} bytes); use bounded handle read-back if needed]"
+        ),
+        None => format!(
+            "[pruned tool output archived ({original_bytes} bytes omitted to preserve context budget)]"
+        ),
+    };
+    if let Some(Value::Object(map)) = parsed {
+        let mut envelope = serde_json::Map::new();
+        if let Some(id) = map.get("id") {
+            envelope.insert("id".to_owned(), id.clone());
+        }
+        if let Some(name) = map.get("name") {
+            envelope.insert("name".to_owned(), name.clone());
+        }
+        let mut result_obj = serde_json::Map::new();
+        result_obj.insert("pruned".to_owned(), Value::Bool(true));
+        result_obj.insert(
+            "original_bytes".to_owned(),
+            serde_json::json!(original_bytes),
+        );
+        if let Some(uri) = artifact_uri {
+            result_obj.insert("spilled".to_owned(), Value::Bool(true));
+            result_obj.insert("artifact_uri".to_owned(), Value::String(uri.to_owned()));
+        } else {
+            result_obj.insert("archived".to_owned(), Value::Bool(true));
+        }
+        result_obj.insert("note".to_owned(), Value::String(note));
+        envelope.insert("result".to_owned(), Value::Object(result_obj));
+        return Value::Object(envelope).to_string();
+    }
+    note
+}
+
+/// Stage-1 zero-LLM pruning of older tool-result messages outside the recent
+/// protected token tail.
+///
+/// Performs a dry-run savings calculation first: if estimated token savings
+/// fall below `policy.min_prune_savings_tokens`, returns `applied: false` with
+/// zero mutation to `messages` so the upstream KV prompt cache stays intact.
+pub fn prune_tool_outputs(
+    messages: &mut [Message],
+    spiller: Option<&ArtifactSpiller>,
+    run_id: &str,
+    policy: &PruneToolOutputsPolicy,
+) -> PruneToolOutputsReport {
+    prune_tool_outputs_with_calibration(messages, spiller, run_id, policy, 1.0)
+}
+
+fn prune_tool_outputs_with_calibration(
+    messages: &mut [Message],
+    spiller: Option<&ArtifactSpiller>,
+    run_id: &str,
+    policy: &PruneToolOutputsPolicy,
+    calibration_ratio: f64,
+) -> PruneToolOutputsReport {
+    if spiller.is_some() && crate::artifact_spill::validate_run_id(run_id).is_err() {
+        return PruneToolOutputsReport {
+            pruned_count: 0,
+            exempt_count: 0,
+            saved_chars: 0,
+            saved_tokens_est: 0,
+            applied: false,
+            spilled_handles: Vec::new(),
+            spill_failures: 1,
+        };
+    }
+
+    let ratio = if calibration_ratio.is_finite() {
+        calibration_ratio.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
+    let calibrated_tokens =
+        |msg: &Message| -> u64 { ((estimate_message_tokens(msg) as f64) * ratio).ceil() as u64 };
+
+    let call_index = index_assistant_tool_calls(messages);
+
+    let mut recent_tokens: u64 = 0;
+    let mut protected_from: usize = messages.len();
+    for idx in (0..messages.len()).rev() {
+        if recent_tokens < policy.protect_recent_tokens {
+            recent_tokens = recent_tokens.saturating_add(calibrated_tokens(&messages[idx]));
+            protected_from = idx;
+        } else {
+            break;
+        }
+    }
+
+    struct Candidate {
+        idx: usize,
+        parsed: Option<Value>,
+        orig_chars: usize,
+        orig_bytes: usize,
+        orig_tokens: u64,
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut exempt_count = 0usize;
+
+    for (idx, msg) in messages.iter().enumerate().take(protected_from) {
+        if msg.role != "tool" {
+            continue;
+        }
+        let parsed = serde_json::from_str::<Value>(&msg.content).ok();
+        if is_already_spilled_tool_message(&msg.content, parsed.as_ref())
+            || is_error_tool_message(parsed.as_ref())
+            || is_exempt_tool_message(parsed.as_ref(), &call_index, policy)
+        {
+            exempt_count += 1;
+            continue;
+        }
+        let orig_chars = msg.content.chars().count();
+        if orig_chars < policy.min_tool_output_chars_to_prune {
+            continue;
+        }
+        let orig_tokens = calibrated_tokens(msg);
+        candidates.push(Candidate {
+            idx,
+            parsed,
+            orig_chars,
+            orig_bytes: msg.content.len(),
+            orig_tokens,
+        });
+    }
+
+    // Dry-run savings check before mutating any message or writing to disk.
+    let mut estimated_savings_tokens: u64 = 0;
+    for (order, cand) in candidates.iter().enumerate() {
+        let seq = (order as u64) + 1;
+        let dry_uri = spiller.map(|_| format!("local://{run_id}/{seq}.log"));
+        let replacement = build_pruned_tool_replacement(
+            cand.parsed.as_ref(),
+            dry_uri.as_deref(),
+            cand.orig_bytes,
+        );
+        let after_tokens = calibrated_tokens(&Message {
+            role: "tool".to_owned(),
+            content: replacement,
+        });
+        estimated_savings_tokens =
+            estimated_savings_tokens.saturating_add(cand.orig_tokens.saturating_sub(after_tokens));
+    }
+
+    if candidates.is_empty() || estimated_savings_tokens < policy.min_prune_savings_tokens {
+        return PruneToolOutputsReport {
+            pruned_count: 0,
+            exempt_count,
+            saved_chars: 0,
+            saved_tokens_est: 0,
+            applied: false,
+            spilled_handles: Vec::new(),
+            spill_failures: 0,
+        };
+    }
+
+    let mut pruned_count = 0usize;
+    let mut saved_chars = 0usize;
+    let mut saved_tokens_est: u64 = 0;
+    let mut spilled_handles = Vec::new();
+    let mut spill_failures = 0usize;
+
+    for cand in candidates {
+        let mut artifact_uri: Option<String> = None;
+        if let Some(sp) = spiller {
+            match sp.spill_text_next(run_id, &messages[cand.idx].content) {
+                Ok((handle, _compact_ref)) => {
+                    artifact_uri = Some(handle.uri());
+                    spilled_handles.push(handle);
+                }
+                Err(err) => {
+                    // Fail-safe: NEVER overwrite in-memory tool output when spilling fails.
+                    spill_failures = spill_failures.saturating_add(1);
+                    if matches!(
+                        err,
+                        crate::artifact_spill::ArtifactSpillError::SymlinkViolation(_)
+                            | crate::artifact_spill::ArtifactSpillError::InvalidRunId(_)
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let replacement = build_pruned_tool_replacement(
+            cand.parsed.as_ref(),
+            artifact_uri.as_deref(),
+            cand.orig_bytes,
+        );
+        let after_chars = replacement.chars().count();
+        let after_tokens = calibrated_tokens(&Message {
+            role: "tool".to_owned(),
+            content: replacement.clone(),
+        });
+
+        messages[cand.idx].content = replacement;
+        pruned_count += 1;
+        saved_chars = saved_chars.saturating_add(cand.orig_chars.saturating_sub(after_chars));
+        saved_tokens_est =
+            saved_tokens_est.saturating_add(cand.orig_tokens.saturating_sub(after_tokens));
+    }
+
+    PruneToolOutputsReport {
+        pruned_count,
+        exempt_count,
+        saved_chars,
+        saved_tokens_est,
+        applied: pruned_count > 0,
+        spilled_handles,
+        spill_failures,
+    }
+}
+
 /// Two-stage hysteresis compaction controller with circuit-breaker protection
 /// and a 25% cold-replay budget cap.
 #[derive(Debug, Clone)]
@@ -811,6 +1341,10 @@ pub struct ContextCompactionGuard {
     attempts_in_window: u32,
     /// Calibration ratio (provider_input_tokens / heuristic_tokens) when reported.
     calibration_ratio: Option<f64>,
+    /// Consecutive Stage-2 LLM compaction failures for the circuit breaker.
+    consecutive_stage2_failures: u8,
+    /// Maximum consecutive Stage-2 failures before tripping the circuit breaker.
+    max_consecutive_failures: u8,
 }
 
 impl ContextCompactionGuard {
@@ -820,12 +1354,89 @@ impl ContextCompactionGuard {
             max_attempts: DEFAULT_MAX_COMPACTION_ATTEMPTS,
             attempts_in_window: 0,
             calibration_ratio: None,
+            consecutive_stage2_failures: 0,
+            max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_STAGE2_FAILURES,
         }
     }
 
     pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
         self.max_attempts = max_attempts.max(1);
         self
+    }
+
+    pub fn with_max_consecutive_stage2_failures(mut self, max_failures: u8) -> Self {
+        self.max_consecutive_failures = max_failures.max(1);
+        self
+    }
+
+    pub fn consecutive_stage2_failures(&self) -> u8 {
+        self.consecutive_stage2_failures
+    }
+
+    pub fn stage2_circuit_open(&self) -> bool {
+        self.consecutive_stage2_failures >= self.max_consecutive_failures
+    }
+
+    /// Records a Stage-2 LLM compaction failure and returns `true` when the
+    /// consecutive-failure circuit breaker is now open.
+    pub fn record_stage2_failure(&mut self) -> bool {
+        self.consecutive_stage2_failures = self.consecutive_stage2_failures.saturating_add(1);
+        self.stage2_circuit_open()
+    }
+
+    pub fn reset_stage2_failures(&mut self) {
+        self.consecutive_stage2_failures = 0;
+    }
+
+    /// Evaluates wire token pressure and runs Stage-1 zero-LLM tool-output
+    /// pruning when the soft trigger ratio (0.85) is reached or exceeded.
+    pub fn evaluate_and_prune_stage1(
+        &mut self,
+        system_prompt: &str,
+        envelope: Option<&PinnedContextEnvelope>,
+        messages: &mut [Message],
+        spiller: Option<&ArtifactSpiller>,
+        run_id: &str,
+        policy: &PruneToolOutputsPolicy,
+    ) -> Stage1PruneEvaluation {
+        let before_tokens = self.estimate_wire_tokens(system_prompt, envelope, messages);
+        let soft_trigger = self.soft_trigger_tokens();
+        if before_tokens < soft_trigger {
+            return Stage1PruneEvaluation {
+                before_tokens,
+                after_tokens: before_tokens,
+                triggered: false,
+                stage2_needed: false,
+                stage2_circuit_open: self.stage2_circuit_open(),
+                report: PruneToolOutputsReport {
+                    pruned_count: 0,
+                    exempt_count: 0,
+                    saved_chars: 0,
+                    saved_tokens_est: 0,
+                    applied: false,
+                    spilled_handles: Vec::new(),
+                    spill_failures: 0,
+                },
+            };
+        }
+
+        let report = prune_tool_outputs_with_calibration(
+            messages,
+            spiller,
+            run_id,
+            policy,
+            self.calibration_ratio.unwrap_or(1.0),
+        );
+        let after_tokens = self.estimate_wire_tokens(system_prompt, envelope, messages);
+        let stage2_needed = after_tokens >= soft_trigger;
+        Stage1PruneEvaluation {
+            before_tokens,
+            after_tokens,
+            triggered: true,
+            stage2_needed,
+            stage2_circuit_open: self.stage2_circuit_open(),
+            report,
+        }
     }
 
     pub fn context_window_tokens(&self) -> usize {
@@ -854,6 +1465,7 @@ impl ContextCompactionGuard {
 
     pub fn reset_circuit_breaker(&mut self) {
         self.attempts_in_window = 0;
+        self.consecutive_stage2_failures = 0;
     }
 
     /// Calibrates future heuristic estimates against actual provider `usage.input_tokens`.
@@ -920,15 +1532,24 @@ impl ContextCompactionGuard {
 
         if estimated_tokens < soft_trigger {
             self.attempts_in_window = 0;
+            self.consecutive_stage2_failures = 0;
             return CompactionDecision::NoAction { estimated_tokens };
         }
 
         let hard_ceiling_hit = estimated_tokens >= hard_ceiling;
-        if self.attempts_in_window >= self.max_attempts {
+        if self.attempts_in_window >= self.max_attempts || self.stage2_circuit_open() {
+            let (attempts, max_attempts) = if self.stage2_circuit_open() {
+                (
+                    u32::from(self.consecutive_stage2_failures),
+                    u32::from(self.max_consecutive_failures),
+                )
+            } else {
+                (self.attempts_in_window, self.max_attempts)
+            };
             return CompactionDecision::CircuitOpen {
                 estimated_tokens,
-                attempts: self.attempts_in_window,
-                max_attempts: self.max_attempts,
+                attempts,
+                max_attempts,
             };
         }
 
@@ -1384,5 +2005,516 @@ mod tests {
         assert!(total_tokens <= cap);
         // Must retain the newest turn verbatim.
         assert!(replayed.last().unwrap()[0].content.starts_with("turn-19:"));
+    }
+
+    fn make_tool_msg(id: &str, name: &str, body: &str) -> Message {
+        Message {
+            role: "tool".into(),
+            content: json!({
+                "id": id,
+                "name": name,
+                "result": { "ok": true, "stdout": body }
+            })
+            .to_string(),
+        }
+    }
+
+    #[test]
+    fn stage1_prune_protects_recent_40k_tail_and_respects_20k_kv_threshold() {
+        let policy = PruneToolOutputsPolicy::default();
+        assert_eq!(policy.protect_recent_tokens, 40_000);
+        assert_eq!(policy.min_prune_savings_tokens, 20_000);
+
+        // Case 1: Recent tail (~42k tokens) protects a large tool output inside the tail,
+        // and the single older tool output only saves ~10k tokens (< 20k threshold) -> NO-OP.
+        let old_small = make_tool_msg("c-old", "geo_compute", &"a".repeat(28_000));
+        let recent_tool = make_tool_msg("c-new", "geo_compute", &"b".repeat(120_000));
+        let mut msgs_below = vec![old_small.clone(), recent_tool.clone()];
+        let snapshot_below = msgs_below.clone();
+
+        let report_below = prune_tool_outputs(&mut msgs_below, None, "run-noop", &policy);
+        assert!(!report_below.applied);
+        assert_eq!(report_below.pruned_count, 0);
+        assert_eq!(report_below.saved_tokens_est, 0);
+        // Zero mutation preserves upstream KV prompt cache.
+        assert_eq!(msgs_below[0].content, snapshot_below[0].content);
+        assert_eq!(msgs_below[1].content, snapshot_below[1].content);
+    }
+
+    #[test]
+    fn stage1_prune_spills_above_threshold_preserves_exempt_and_errors_and_is_idempotent() {
+        let seq_dir =
+            std::env::temp_dir().join(format!("eostage-compaction-stage1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&seq_dir);
+        std::fs::create_dir_all(&seq_dir).unwrap();
+        let spiller = ArtifactSpiller::with_default_policy(seq_dir.clone());
+        let policy = PruneToolOutputsPolicy::default();
+
+        // Older prunable tool outputs (~70k chars => ~24.5k tokens > 20k savings threshold).
+        let old_prunable_1 = make_tool_msg("c-1", "geo_compute", &"x".repeat(40_000));
+        let old_prunable_2 = make_tool_msg("c-2", "raster_stats", &"y".repeat(40_000));
+        // Exempt tool by name.
+        let exempt_skill = make_tool_msg("c-skill", "skill_read", &"s".repeat(30_000));
+        // Exempt tool reading EOSTAGE.md via structured path field.
+        let exempt_md = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "c-md",
+                "name": "read_file",
+                "result": {
+                    "ok": true,
+                    "path": "EOSTAGE.md",
+                    "stdout": format!("EOSTAGE.md policy: {}", "m".repeat(10_000))
+                }
+            })
+            .to_string(),
+        };
+        // Exempt error tool result.
+        let exempt_err = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "c-err",
+                "name": "geo_compute",
+                "is_error": true,
+                "result": { "ok": false, "error": format!("boom {}", "e".repeat(10_000)) }
+            })
+            .to_string(),
+        };
+        // Recent tail exceeding 40k tokens so everything before it is outside the protected tail.
+        let recent_tail = Message {
+            role: "assistant".into(),
+            content: "t".repeat(160_000),
+        };
+
+        let mut messages = vec![
+            old_prunable_1,
+            old_prunable_2,
+            exempt_skill.clone(),
+            exempt_md.clone(),
+            exempt_err.clone(),
+            recent_tail.clone(),
+        ];
+
+        let report = prune_tool_outputs(&mut messages, Some(&spiller), "run-s1", &policy);
+        assert!(report.applied);
+        assert_eq!(report.pruned_count, 2);
+        assert_eq!(report.exempt_count, 3);
+        assert_eq!(report.spill_failures, 0);
+        assert!(report.saved_tokens_est >= policy.min_prune_savings_tokens);
+        assert!(report.saved_chars > 70_000);
+        assert_eq!(report.spilled_handles.len(), 2);
+        assert!(messages[0].content.contains("local://run-s1/1.log"));
+        assert!(messages[1].content.contains("local://run-s1/2.log"));
+
+        // Exempt tools, error results, and recent tail remain verbatim.
+        assert_eq!(messages[2].content, exempt_skill.content);
+        assert_eq!(messages[3].content, exempt_md.content);
+        assert_eq!(messages[4].content, exempt_err.content);
+        assert_eq!(messages[5].content, recent_tail.content);
+
+        // Idempotency: running Stage-1 pruning a second time is a no-op.
+        let after_first = messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>();
+        let report2 = prune_tool_outputs(&mut messages, Some(&spiller), "run-s1", &policy);
+        assert!(!report2.applied);
+        assert_eq!(report2.pruned_count, 0);
+        assert_eq!(report2.spilled_handles.len(), 0);
+        let after_second = messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(after_first, after_second);
+
+        let _ = std::fs::remove_dir_all(&seq_dir);
+    }
+
+    #[test]
+    fn compaction_guard_stage1_integration_and_stage2_failure_circuit_breaker() {
+        let mut guard = ContextCompactionGuard::new(60_000);
+        assert!(!guard.stage2_circuit_open());
+        assert!(!guard.record_stage2_failure());
+        assert_eq!(guard.consecutive_stage2_failures(), 1);
+        assert!(guard.record_stage2_failure());
+        assert!(guard.stage2_circuit_open());
+        guard.reset_stage2_failures();
+        assert!(!guard.stage2_circuit_open());
+
+        // Trigger Stage-1 pruning at >= 85% of 60k window (51k tokens).
+        let policy = PruneToolOutputsPolicy {
+            protect_recent_tokens: 15_000,
+            min_prune_savings_tokens: 10_000,
+            min_tool_output_chars_to_prune: 4_096,
+            ..PruneToolOutputsPolicy::default()
+        };
+        let mut messages = vec![
+            make_tool_msg("c-old", "geo_compute", &"z".repeat(100_000)),
+            Message {
+                role: "assistant".into(),
+                content: "r".repeat(70_000),
+            },
+        ];
+        let eval = guard.evaluate_and_prune_stage1(
+            "Base prompt",
+            None,
+            &mut messages,
+            None,
+            "run-guard",
+            &policy,
+        );
+        assert!(eval.triggered);
+        assert!(eval.report.applied);
+        assert_eq!(eval.report.pruned_count, 1);
+        assert!(eval.after_tokens < eval.before_tokens);
+        assert!(!eval.stage2_needed);
+    }
+
+    #[test]
+    fn pruned_tool_messages_survive_outbound_and_safe_value() {
+        let ws =
+            std::env::temp_dir().join(format!("eostage-compaction-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+        let policy = PruneToolOutputsPolicy {
+            protect_recent_tokens: 1_000,
+            min_prune_savings_tokens: 1_000,
+            min_tool_output_chars_to_prune: 4_096,
+            ..PruneToolOutputsPolicy::default()
+        };
+
+        let mut msgs = vec![
+            make_tool_msg("c-wire", "geo_compute", &"q".repeat(40_000)),
+            Message {
+                role: "assistant".into(),
+                content: "r".repeat(6_000),
+            },
+        ];
+        let report = prune_tool_outputs(&mut msgs, Some(&spiller), "run-wire-p1", &policy);
+        assert!(report.applied);
+        assert_eq!(report.pruned_count, 1);
+        assert!(msgs[0].content.contains("local://run-wire-p1/1.log"));
+
+        let outbound_msgs = crate::outbound::messages(&msgs);
+        assert!(outbound_msgs[0]
+            .content
+            .contains("local://run-wire-p1/1.log"));
+        assert!(!outbound_msgs[0]
+            .content
+            .contains(crate::outbound::VALUE_MARKER));
+        assert!(!outbound_msgs[0]
+            .content
+            .contains(crate::outbound::TEXT_MARKER));
+        assert_eq!(
+            crate::run::safe_value(&json!(outbound_msgs[0].content)).expect("safe_value"),
+            json!(outbound_msgs[0].content)
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn stage1_prune_preserves_prior_online_and_compaction_logs_across_passes() {
+        let ws =
+            std::env::temp_dir().join(format!("eostage-compaction-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+        let policy = PruneToolOutputsPolicy {
+            protect_recent_tokens: 1_000,
+            min_prune_savings_tokens: 1_000,
+            min_tool_output_chars_to_prune: 4_096,
+            ..PruneToolOutputsPolicy::default()
+        };
+
+        // Online spillover already occupied seq=1.
+        let (online_h, _) = spiller
+            .spill_text_always("run-multi", 1, "ONLINE-LOG-1")
+            .unwrap();
+        assert_eq!(online_h.uri(), "local://run-multi/1.log");
+
+        // Stage-1 pass 1 spills to seq=2.
+        let mut msgs = vec![
+            make_tool_msg("c-p1", "geo_compute", &"A".repeat(12_000)),
+            Message {
+                role: "assistant".into(),
+                content: "tail".repeat(1_500),
+            },
+        ];
+        let r1 = prune_tool_outputs(&mut msgs, Some(&spiller), "run-multi", &policy);
+        assert!(r1.applied);
+        assert_eq!(r1.spilled_handles[0].uri(), "local://run-multi/2.log");
+
+        // Stage-1 pass 2 with a new older tool message spills to seq=3.
+        msgs.insert(1, make_tool_msg("c-p2", "geo_compute", &"B".repeat(12_000)));
+        let r2 = prune_tool_outputs(&mut msgs, Some(&spiller), "run-multi", &policy);
+        assert!(r2.applied);
+        assert_eq!(r2.spilled_handles[0].uri(), "local://run-multi/3.log");
+
+        // All 3 distinct log files remain intact on disk.
+        assert_eq!(
+            spiller
+                .read_handle_range("local://run-multi/1.log", 0, 1024)
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("ONLINE-LOG-1")
+        );
+        assert!(spiller
+            .read_handle_range("local://run-multi/2.log", 0, 1024)
+            .unwrap()
+            .text
+            .unwrap()
+            .contains("AAAA"));
+        assert!(spiller
+            .read_handle_range("local://run-multi/3.log", 0, 1024)
+            .unwrap()
+            .text
+            .unwrap()
+            .contains("BBBB"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn stage1_prune_is_fail_safe_on_invalid_run_id_and_symlink_violation() {
+        let ws = std::env::temp_dir().join(format!(
+            "eostage-compaction-failsafe-{}",
+            std::process::id()
+        ));
+        let outside =
+            std::env::temp_dir().join(format!("eostage-compaction-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let spiller = ArtifactSpiller::with_default_policy(ws.clone());
+        let policy = PruneToolOutputsPolicy {
+            protect_recent_tokens: 1_000,
+            min_prune_savings_tokens: 1_000,
+            min_tool_output_chars_to_prune: 4_096,
+            ..PruneToolOutputsPolicy::default()
+        };
+
+        let original = make_tool_msg("c-keep", "geo_compute", &"K".repeat(12_000));
+        let tail = Message {
+            role: "assistant".into(),
+            content: "t".repeat(6_000),
+        };
+
+        // Invalid run_id fails closed without mutating in-memory messages.
+        let mut msgs_bad_id = vec![original.clone(), tail.clone()];
+        let rep_bad = prune_tool_outputs(&mut msgs_bad_id, Some(&spiller), "../escape", &policy);
+        assert!(!rep_bad.applied);
+        assert_eq!(rep_bad.pruned_count, 0);
+        assert_eq!(rep_bad.spill_failures, 1);
+        assert_eq!(msgs_bad_id[0].content, original.content);
+
+        // SymlinkViolation inside cache logs leaves in-memory messages unmutated.
+        #[cfg(unix)]
+        {
+            let logs_dir = ws.join(".eostage/cache/logs");
+            std::fs::create_dir_all(&logs_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, logs_dir.join("evil-run")).unwrap();
+            let mut msgs_sym = vec![original.clone(), tail.clone()];
+            let rep_sym = prune_tool_outputs(&mut msgs_sym, Some(&spiller), "evil-run", &policy);
+            assert!(!rep_sym.applied);
+            assert_eq!(rep_sym.pruned_count, 0);
+            assert_eq!(rep_sym.spill_failures, 1);
+            assert_eq!(msgs_sym[0].content, original.content);
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn stage1_prune_production_envelopes_resolve_tool_names_errors_exemptions_and_embedded_blobs() {
+        let policy = PruneToolOutputsPolicy {
+            protect_recent_tokens: 1_000,
+            min_prune_savings_tokens: 1_000,
+            min_tool_output_chars_to_prune: 4_096,
+            ..PruneToolOutputsPolicy::default()
+        };
+        let valid_blob = format!("blob:sha256:{}", "0123456789abcdef".repeat(4));
+
+        // Production assistant_tool_calls + {"id", "result"} envelopes (NO top-level "name").
+        let assistant_calls = Message {
+            role: "assistant_tool_calls".into(),
+            content: json!({
+                "text": "",
+                "tool_calls": [
+                    { "id": "call-skill", "name": "skill_read", "arguments": { "skill_id": "insar-basics" } },
+                    { "id": "call-md", "name": "local_read_file", "arguments": { "path": "docs/AGENTS.md" } },
+                    { "id": "call-ls", "name": "local_list_dir", "arguments": { "path": "workspace" } },
+                    { "id": "call-geo-fail", "name": "geo_compute", "arguments": {} },
+                    { "id": "call-mcp-err", "name": "mcp_query", "arguments": {} },
+                    { "id": "call-thumb", "name": "quicklook_stats", "arguments": {} }
+                ]
+            })
+            .to_string(),
+        };
+
+        let skill_res = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call-skill",
+                "result": { "skill_id": "insar-basics", "body": "S".repeat(10_000) }
+            })
+            .to_string(),
+        };
+        let md_res = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call-md",
+                "result": { "content": "M".repeat(10_000) }
+            })
+            .to_string(),
+        };
+        // Directory listing mentioning EOSTAGE.md in text MUST still be pruned!
+        let ls_res = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call-ls",
+                "result": { "entries": format!("EOSTAGE.md README.md {}", "L".repeat(10_000)) }
+            })
+            .to_string(),
+        };
+        // Failed geo_compute with status="failed" and exit_code=1 MUST be preserved!
+        let geo_fail_res = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call-geo-fail",
+                "result": { "status": "failed", "exit_code": 1, "stderr": "E".repeat(10_000) }
+            })
+            .to_string(),
+        };
+        // MCP camelCase isError=true MUST be preserved!
+        let mcp_err_res = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call-mcp-err",
+                "result": { "isError": true, "detail": "X".repeat(10_000) }
+            })
+            .to_string(),
+        };
+        // Large JSON with one embedded blob:sha256: thumbnail MUST still be pruned!
+        let thumb_res = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call-thumb",
+                "result": { "thumbnail": valid_blob, "table": "T".repeat(12_000) }
+            })
+            .to_string(),
+        };
+        let recent_tail = Message {
+            role: "assistant".into(),
+            content: "r".repeat(6_000),
+        };
+
+        let mut msgs = vec![
+            assistant_calls,
+            skill_res.clone(),
+            md_res.clone(),
+            ls_res,
+            geo_fail_res.clone(),
+            mcp_err_res.clone(),
+            thumb_res,
+            recent_tail.clone(),
+        ];
+
+        let report = prune_tool_outputs(&mut msgs, None, "run-prod-env", &policy);
+        assert!(report.applied);
+        assert_eq!(report.pruned_count, 2);
+        assert_eq!(report.exempt_count, 4);
+        // Exempt items stay verbatim.
+        assert_eq!(msgs[1].content, skill_res.content);
+        assert_eq!(msgs[2].content, md_res.content);
+        assert_eq!(msgs[4].content, geo_fail_res.content);
+        assert_eq!(msgs[5].content, mcp_err_res.content);
+        // Directory listing mentioning EOSTAGE.md and large JSON with blob thumbnail were pruned.
+        assert!(msgs[3].content.contains("\"pruned\":true"));
+        assert!(msgs[6].content.contains("\"pruned\":true"));
+    }
+
+    #[test]
+    fn stage2_circuit_open_gates_evaluate_resets_properly_and_calibration_scales_stage1() {
+        let mut guard = ContextCompactionGuard::new(4_000).with_max_consecutive_stage2_failures(2);
+        let big_turns: Vec<Vec<Message>> = (0..10)
+            .map(|i| {
+                vec![Message {
+                    role: "user".into(),
+                    content: format!("t{i} {}", "x".repeat(2_000)),
+                }]
+            })
+            .collect();
+
+        assert!(!guard.record_stage2_failure());
+        assert!(guard.record_stage2_failure());
+        assert!(guard.stage2_circuit_open());
+
+        // Tripped Stage-2 circuit breaker returns CircuitOpen from evaluate().
+        assert!(matches!(
+            guard.evaluate("sys", None, &[], &big_turns),
+            CompactionDecision::CircuitOpen {
+                attempts: 2,
+                max_attempts: 2,
+                ..
+            }
+        ));
+
+        // reset_circuit_breaker() clears consecutive_stage2_failures too.
+        guard.reset_circuit_breaker();
+        assert!(!guard.stage2_circuit_open());
+        assert_eq!(guard.consecutive_stage2_failures(), 0);
+        assert!(matches!(
+            guard.evaluate("sys", None, &[], &big_turns),
+            CompactionDecision::Compact { .. }
+        ));
+
+        // Sub-threshold hysteresis recovery also resets consecutive_stage2_failures.
+        guard.record_stage2_failure();
+        guard.record_stage2_failure();
+        assert!(guard.stage2_circuit_open());
+        let small_turns = vec![vec![Message {
+            role: "user".into(),
+            content: "ok".into(),
+        }]];
+        assert!(matches!(
+            guard.evaluate("sys", None, &[], &small_turns),
+            CompactionDecision::NoAction { .. }
+        ));
+        assert!(!guard.stage2_circuit_open());
+        assert_eq!(guard.consecutive_stage2_failures(), 0);
+
+        // Calibration ratio scales Stage-1 protect_recent_tokens and min_prune_savings_tokens.
+        let mut cal_guard = ContextCompactionGuard::new(20_000);
+        cal_guard.calibrate_from_provider_usage(1_000, 2_000); // ratio = 2.0
+        let policy = PruneToolOutputsPolicy {
+            protect_recent_tokens: 10_000,
+            min_prune_savings_tokens: 6_000,
+            min_tool_output_chars_to_prune: 4_096,
+            ..PruneToolOutputsPolicy::default()
+        };
+        // Raw tool output ~3,500 tokens -> calibrated ~7,000 tokens (>= 6,000 threshold).
+        // Raw recent tail ~5,300 tokens -> calibrated ~10,600 tokens (>= 10,000 protect).
+        let mut msgs = vec![
+            make_tool_msg("c-cal", "geo_compute", &"c".repeat(10_000)),
+            Message {
+                role: "assistant".into(),
+                content: "r".repeat(20_000),
+            },
+        ];
+        // Without calibration (ratio 1.0), savings (~3,400) < 6,000 -> NOT applied.
+        let uncalibrated = prune_tool_outputs(&mut msgs.clone(), None, "run-uncal", &policy);
+        assert!(!uncalibrated.applied);
+
+        // With calibration (ratio 2.0) via evaluate_and_prune_stage1, savings >= 6,000 -> APPLIED.
+        let eval =
+            cal_guard.evaluate_and_prune_stage1("sys", None, &mut msgs, None, "run-cal", &policy);
+        assert!(eval.triggered);
+        assert!(eval.report.applied);
+        assert_eq!(eval.report.pruned_count, 1);
     }
 }

@@ -704,7 +704,7 @@ export const settings = {
     statusTlsError: "握手失败",
     statusProxyRejected: "代理被拒",
     tiandituTitle: "天地图密钥（Tianditu Token）",
-    tiandituDescription: "用于天地图地形、影像/矢量注记预览及批量下载（个人开发者免费 Key 每日约 10,000 次瓦片额度）。",
+    tiandituDescription: "用于天地图地形、影像/矢量注记预览及批量下载（个人开发者免费 Key 每日约 10,000 次瓦片额度）",
     tiandituFieldLabel: "个人天地图 Token",
     tiandituPlaceholder: "粘贴个人 Tianditu tk 密钥（留空则仅预览使用公开共享 Key）",
     tiandituSaveBtn: "保存 Token",

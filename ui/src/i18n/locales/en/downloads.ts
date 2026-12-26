@@ -2,7 +2,7 @@ import type { Messages } from "../../types.ts";
 
 export const downloads: Messages["downloads"] = {
   drawer: {
-    title: "Downloads & tasks",
+    title: "Download Center",
     detailTitle: "Task details",
     taskCount_one: "{total} item",
     taskCount_other: "{total} items",
@@ -14,6 +14,9 @@ export const downloads: Messages["downloads"] = {
     openFullPageShort: "Full view",
     missingTask: "This task is no longer in the latest records",
     staleTask: "This task is no longer in the latest records or its status has changed. Close this view and select the task again.",
+    emptyCenterTitle: "No download tasks yet",
+    emptyCenterDescription: "Search satellite imagery or auxiliary datasets in the Map Workbench to manage your download queue and history here.",
+    goToWorkbench: "Go to Map Workbench",
     queue: "Active queue",
     emptyQueueTitle: "No queued tasks",
     emptyQueueDescription: "There are no tasks queued or transferring.",

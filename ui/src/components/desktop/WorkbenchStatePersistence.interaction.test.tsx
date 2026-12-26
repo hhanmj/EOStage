@@ -274,7 +274,7 @@ test("Map Workbench keeps checked scenes and result filter/sort/group state acro
   assert.equal(rendered.container.querySelectorAll('[data-scene-id="s1-item-2"]').length, 0);
 
   fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
   fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
   await waitFor(() => assert.ok(rendered.getByTestId("manual-workbench")));
 
@@ -358,7 +358,7 @@ test("a slow route-return source-view read cannot overwrite a newer completed se
   const bridge = installBridge();
   const rendered = await renderWorkbench();
   fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
 
   bridge.deferNextSourceViews();
   fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
@@ -389,7 +389,7 @@ test("an Agent search on the same resource never replaces Map Workbench results 
   const sourceViewReads = bridge.getSourceViewReads();
 
   fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
   bridge.simulateAgentSearchOnSameResource();
   assert.equal(bridge.getAgentBatchId(), "batch-agent");
   fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
@@ -407,7 +407,7 @@ test("returning to Map Workbench loads a newer completed source view and intenti
   fireEvent.click(row(rendered, "s1-item-1").getByRole("button", { name: "勾选" }));
 
   fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
   bridge.setViews([view("batch-2", new Date().toISOString())]);
   fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
 
@@ -573,7 +573,7 @@ for (const trigger of ["search", "refresh"] as const) {
 
       // Tab switch round-trip must NOT revert to the 14-day-old batch or banner.
       fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-      await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+      await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
       fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
       await waitFor(() => assert.ok(rendered.getByTestId("manual-workbench")));
       assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_001"]'));
@@ -668,7 +668,7 @@ test("stale pre-terminal sourceViews response resolving after same-run settlemen
   // Switch away and back during pre-terminal polling so route-sync starts an
   // in-flight sourceViews({ fresh: true }) snapshot read BEFORE settlement.
   fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
   deferPreTerminal = true;
   fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
   await waitFor(() => assert.equal(deferredCalls, 1));
@@ -908,7 +908,7 @@ test("retireSourceView persistence failure logs structured error and surfaces wa
 
     // Client-side clearedSourceBatches guard stays active across tab switch despite DB failure.
     fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-    await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+    await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
     fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
     await waitFor(() => assert.ok(rendered.getByTestId("manual-workbench")));
     assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_ERR_001"]'));
@@ -1095,7 +1095,7 @@ test("declined retirement during pending search reconciles via guarded fresh rea
       },
     ];
     fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
-    await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+    await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载中心" })));
     fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
     await waitFor(() => assert.ok(rendered.getByTestId("manual-workbench")));
     assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_RACE_001"]'));

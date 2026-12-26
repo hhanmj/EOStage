@@ -411,9 +411,9 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
 
       const toggles = await waitFor(() => view.getAllByTestId("agent-turn-process-toggle"));
       assert.equal(toggles.length, 1, "整轮应只有唯一一个工作过程开关");
-      const toggleText = toggles[0].textContent || "";
-      assert.ok(toggleText.includes("已工作"), `开关应展示总工作时长，实际：${toggleText}`);
-      assert.ok(toggleText.includes("3 个步骤"), `开关应展示 3 个工具步骤，实际：${toggleText}`);
+      const elapsedText = view.getByTestId("agent-turn-elapsed-header").textContent || "";
+      assert.ok(elapsedText.includes("已工作"), `顶栏应展示总工作时长，实际：${elapsedText}`);
+      assert.ok(!(view.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
       assert.equal(
         toggles[0].getAttribute("aria-expanded"),
         "false",
@@ -1083,7 +1083,8 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
           toggle.compareDocumentPosition(finalNode) & Node.DOCUMENT_POSITION_FOLLOWING,
           `${finalKinds[0]} 终态应在工作过程之后`
         );
-        assert.match(toggle.textContent || "", /2 个步骤/);
+        assert.match(view.getByTestId("agent-turn-elapsed-header").textContent || "", /已工作 /);
+        assert.ok(!(view.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
         assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
         assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
         assert.equal(
@@ -1241,7 +1242,8 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
         toggle.compareDocumentPosition(finalNode) & Node.DOCUMENT_POSITION_FOLLOWING,
         "迟到工具步骤不能把工作过程开关挤到最终回答之后"
       );
-      assert.match(toggle.textContent || "", /3 个步骤/);
+      assert.match(view.getByTestId("agent-turn-elapsed-header").textContent || "", /已工作 /);
+      assert.ok(!(view.getByTestId("agent-turn-process-header").textContent || "").includes("步"));
       assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
       assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
 

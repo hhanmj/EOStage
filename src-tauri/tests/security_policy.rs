@@ -19,6 +19,9 @@ const WAYBACK_TILE_ORIGIN: &str = "https://wayback-a.maptiles.arcgis.com";
 const ONBOARDING_ATLAS_CDN_ORIGIN: &str = "https://earth.eostage.org";
 // Public zero-key DEM tiles used only by the 3D globe terrain source.
 const TERRAIN_DEM_ORIGIN: &str = "https://s3.amazonaws.com";
+// Reviewed loopback dynamic-port origin for isolated MCP App iframe sandboxes;
+// scoped strictly to `frame-src` and `child-src`.
+const MCP_APP_SANDBOX_LOOPBACK_ORIGIN: &str = "http://127.0.0.1:*";
 // Result-row Browse/Thumbnail hosts emitted by the provider mappers (including
 // PR #32 ECOSTRESS/EMIT LPDAAC public browse PNGs and Earth Search S2 COG
 // thumbnails); the insar-provider browse_image_policy test keeps this aligned.
@@ -308,9 +311,16 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
     assert!(sources["img-src"].is_superset(&gcj_sources));
     assert!(sources["connect-src"].is_superset(&gcj_sources));
 
-    for directive_sources in sources.values() {
+    for (directive, directive_sources) in sources {
         assert!(directive_sources.iter().all(|source| source != "https://*"));
-        assert!(directive_sources.iter().all(|source| !source.contains("*")));
+        let allow_mcp_sandbox_loopback = matches!(directive.as_str(), "frame-src" | "child-src");
+        assert!(
+            directive_sources.iter().all(|source| {
+                !source.contains('*')
+                    || (allow_mcp_sandbox_loopback && source == MCP_APP_SANDBOX_LOOPBACK_ORIGIN)
+            }),
+            "unexpected wildcard source in CSP directive `{directive}`: {directive_sources:?}"
+        );
     }
     let map_origins = enabled_map_external_origins();
     for (directive, directive_sources) in sources {
@@ -361,6 +371,20 @@ fn assert_reviewed_image_policy(
     assert_eq!(
         sources.get("worker-src"),
         Some(&expected_strings(&["'self'", "blob:"]))
+    );
+    assert_eq!(
+        sources.get("frame-src"),
+        Some(&expected_strings(&[
+            "'self'",
+            MCP_APP_SANDBOX_LOOPBACK_ORIGIN,
+        ]))
+    );
+    assert_eq!(
+        sources.get("child-src"),
+        Some(&expected_strings(&[
+            "'self'",
+            MCP_APP_SANDBOX_LOOPBACK_ORIGIN,
+        ]))
     );
     assert_eq!(
         sources.get("connect-src"),

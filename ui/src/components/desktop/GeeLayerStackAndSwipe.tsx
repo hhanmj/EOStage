@@ -17,6 +17,7 @@ import {
 import type { Bbox } from "@/lib/bridge";
 import { getCurrentLocale, translate, useI18n } from "@/i18n";
 import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import { getLayerSourceBadgeKind } from "@/lib/mapLayers/legacyAdapters";
 import { cn } from "@/lib/utils";
 import {
   GEE_PALETTE_PRESETS,
@@ -148,6 +149,8 @@ export function GeeLayerStackHud({
   onToggleProbeMode,
   bottomOffsetPx = 44,
   bottomOffsetClassName,
+  suppressExpandedStack = false,
+  onRequestExpandStack,
 }: {
   workspaceId?: MapWorkspaceId;
   swipeLeftLayer?: MapSwipeLayerSpec | null;
@@ -160,6 +163,8 @@ export function GeeLayerStackHud({
   onToggleProbeMode?: () => void;
   bottomOffsetPx?: number;
   bottomOffsetClassName?: string;
+  suppressExpandedStack?: boolean;
+  onRequestExpandStack?: () => void;
 } = {}) {
   const { t } = useI18n();
   const { layers, swipe } = useGeeLayerStore(workspaceId);
@@ -320,10 +325,11 @@ export function GeeLayerStackHud({
     (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
   );
   const hasLocalLayers = layers.some(
-    (l) => l.sourceKind === "local_raster" || l.sourceKind === "local_vector"
+    (l) => getLayerSourceBadgeKind(l) !== "gee_cloud"
   );
   const swipeBadgesTopClass =
     hasTopSplitHeader && hasControlledPin && onClearSwipe ? "top-24" : "top-14";
+  const effectivePanelOpen = panelOpen && !suppressExpandedStack;
 
   return (
     <div
@@ -458,7 +464,7 @@ export function GeeLayerStackHud({
               data-testid="scene-swipe-clear"
               onClick={onClearSwipe}
               aria-label={t("mapWorkbench.gee.exitSwipeAria")}
-              className="h-4 w-4 rounded-full inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+              className="h-4 w-4 rounded-full inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
             >
               <X className="h-3 w-3" />
             </button>
@@ -480,7 +486,7 @@ export function GeeLayerStackHud({
         onDoubleClick={(e) => e.stopPropagation()}
         onWheel={(e) => e.stopPropagation()}
       >
-        {panelOpen && (
+        {effectivePanelOpen && (
           <div
             data-testid="gee-layer-stack-panel"
             className="w-[328px] max-h-[min(360px,calc(100vh-14rem))] overflow-y-auto rounded-sp-modal border border-sp-line bg-sp-surface/95 p-3 shadow-overlay backdrop-blur-xl flex flex-col gap-2"
@@ -543,7 +549,7 @@ export function GeeLayerStackHud({
                   type="button"
                   aria-label={t("mapWorkbench.gee.collapseLayerStackAria")}
                   onClick={() => setPanelOpen(false)}
-                  className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+                  className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -555,6 +561,25 @@ export function GeeLayerStackHud({
                 const isPeriodLayer = layer.operation === "before" || layer.operation === "after";
                 const isLeft = swipe.enabled && swipe.leftLayerId === layer.id;
                 const isRight = swipe.enabled && swipe.rightLayerId === layer.id;
+                const sourceBadgeKind = getLayerSourceBadgeKind(layer);
+                const sourceBadgeLabel =
+                  sourceBadgeKind === "local_file"
+                    ? t("mapWorkbench.gee.sourceBadgeLocalFile")
+                    : sourceBadgeKind === "geo_compute"
+                      ? t("mapWorkbench.gee.sourceBadgeGeoCompute")
+                      : sourceBadgeKind === "catalog_overlay"
+                        ? t("mapWorkbench.gee.sourceBadgeCatalogOverlay")
+                        : sourceBadgeKind === "insar_deck"
+                          ? t("mapWorkbench.gee.sourceBadgeInsarDeck")
+                          : t("mapWorkbench.gee.sourceBadgeGeeCloud");
+                const sourceBadgeToneClass =
+                  sourceBadgeKind === "gee_cloud"
+                    ? "border-sp-accent/35 bg-sp-accent/15 text-sp-accent"
+                    : sourceBadgeKind === "geo_compute"
+                      ? "border-sp-token-skill-border bg-sp-token-skill-bg text-sp-token-skill-ink"
+                      : sourceBadgeKind === "local_file"
+                        ? "border-sp-token-aoi-border bg-sp-token-aoi-bg text-sp-token-aoi-ink"
+                        : "border-sp-token-dataset-border bg-sp-token-dataset-bg text-sp-token-dataset-ink";
                 const gradientCss =
                   layer.palette && layer.palette.length >= 2
                     ? `linear-gradient(to right, ${layer.palette.join(", ")})`
@@ -577,7 +602,7 @@ export function GeeLayerStackHud({
                         onClick={() =>
                           updateGeeMapLayer(layer.id, { visible: !layer.visible }, workspaceId)
                         }
-                        className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+                        className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                       >
                         {layer.visible ? (
                           <Eye className="h-3.5 w-3.5 text-sp-accent" />
@@ -591,6 +616,15 @@ export function GeeLayerStackHud({
                       >
                         {formatCleanSwipeLayerTitle(layer.title)}
                       </span>
+                      <span
+                        data-testid={`gee-layer-source-badge-${layer.id}`}
+                        className={cn(
+                          "shrink-0 rounded-full border px-2 py-1 text-xs font-semibold leading-none",
+                          sourceBadgeToneClass
+                        )}
+                      >
+                        {sourceBadgeLabel}
+                      </span>
                       {layer.artifactId && layer.tileUrlTemplate && !isPeriodLayer && (
                         <button
                           type="button"
@@ -600,7 +634,7 @@ export function GeeLayerStackHud({
                           aria-expanded={restyleOpenId === layer.id}
                           onClick={() => openRestyleFor(layer)}
                           className={cn(
-                            "h-5 w-5 rounded-sp-sm inline-flex items-center justify-center hover:bg-sp-hover cursor-pointer shrink-0",
+                            "h-5 w-5 rounded-sp-sm inline-flex items-center justify-center hover:bg-sp-hover cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                             restyleOpenId === layer.id ? "text-sp-accent" : "text-sp-text-muted"
                           )}
                         >
@@ -623,7 +657,7 @@ export function GeeLayerStackHud({
                           updateGeeMapLayer(layer.id, { pinned: !layer.pinned }, workspaceId)
                         }
                         className={cn(
-                          "h-5 w-5 rounded-sp-sm inline-flex items-center justify-center hover:bg-sp-hover cursor-pointer shrink-0",
+                          "h-5 w-5 rounded-sp-sm inline-flex items-center justify-center hover:bg-sp-hover cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                           layer.pinned ? "text-sp-accent" : "text-sp-text-muted"
                         )}
                       >
@@ -641,7 +675,7 @@ export function GeeLayerStackHud({
                           title={t("mapWorkbench.gee.setLayerAsAoiTitle")}
                           aria-label={t("mapWorkbench.gee.setLayerAsAoiAria", { title: layer.title })}
                           onClick={() => onSetLayerAsAoi(layer)}
-                          className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-accent hover:bg-sp-hover cursor-pointer shrink-0"
+                          className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-accent hover:bg-sp-hover cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                         >
                           <MapPinned className="h-3 w-3" />
                         </button>
@@ -651,7 +685,7 @@ export function GeeLayerStackHud({
                         title={t("mapWorkbench.gee.zoomToLayerTitle")}
                         aria-label={t("mapWorkbench.gee.zoomToLayerAria", { title: layer.title })}
                         onClick={() => zoomToGeeBbox(layer.bbox, workspaceId)}
-                        className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0"
+                        className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                       >
                         <LocateFixed className="h-3 w-3" />
                       </button>
@@ -660,7 +694,7 @@ export function GeeLayerStackHud({
                         title={t("mapWorkbench.gee.removeLayerTitle")}
                         aria-label={t("mapWorkbench.gee.removeLayerAria", { title: layer.title })}
                         onClick={() => removeGeeMapLayer(layer.id, workspaceId)}
-                        className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-danger-text hover:bg-sp-hover cursor-pointer shrink-0"
+                        className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-danger-text hover:bg-sp-hover cursor-pointer shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -684,7 +718,7 @@ export function GeeLayerStackHud({
                         }
                         className="flex-1 accent-sp-accent cursor-pointer h-1.5"
                       />
-                      <span className="w-8 text-right font-mono">
+                      <span className="w-8 text-right font-mono tabular-nums">
                         {Math.round(layer.opacity * 100)}%
                       </span>
                     </div>
@@ -750,7 +784,7 @@ export function GeeLayerStackHud({
                           className="h-2 w-full rounded-full border border-sp-line"
                           style={{ background: gradientCss }}
                         />
-                        <div className="flex items-center justify-between text-xs font-mono text-sp-text-muted">
+                        <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
                           <span>{Number(layer.visMin).toFixed(2)}</span>
                           {layer.unit && <span>{layer.unit}</span>}
                           <span>{Number(layer.visMax).toFixed(2)}</span>
@@ -845,15 +879,18 @@ export function GeeLayerStackHud({
           </div>
         )}
 
-        {!panelOpen && (
+        {!effectivePanelOpen && (
           <button
             type="button"
             data-testid="gee-layer-stack-pill"
-            onClick={() => setPanelOpen(true)}
-            className="h-7 rounded-full border border-sp-line bg-sp-surface/92 px-3 text-[13px] font-semibold text-sp-text shadow-overlay hover:bg-sp-surface inline-flex items-center gap-2 cursor-pointer"
+            onClick={() => {
+              setPanelOpen(true);
+              onRequestExpandStack?.();
+            }}
+            className="h-7 rounded-full border border-sp-line bg-sp-surface/92 px-3 text-[13px] font-semibold text-sp-text shadow-overlay hover:bg-sp-surface inline-flex items-center gap-2 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
           >
             <Layers className="h-3.5 w-3.5 text-sp-accent" />
-            <span>{t("mapWorkbench.gee.layerPillLabel", { count: layers.length })}</span>
+            <span className="tabular-nums">{t("mapWorkbench.gee.layerPillLabel", { count: layers.length })}</span>
             {activeSwipePair && (
               <span className="text-sp-accent">{t("mapWorkbench.gee.swipingTag")}</span>
             )}

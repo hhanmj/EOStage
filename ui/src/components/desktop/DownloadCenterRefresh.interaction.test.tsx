@@ -111,7 +111,7 @@ test("W5-8 R1 - 下载中心外部任务刷新与修订冲突单次重试交互�
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
 
-      assert.ok(view.queryByText("暂无排队任务"), "第 1 次轮询后队列为空");
+      assert.ok(view.queryByText("暂无下载任务"), "第 1 次轮询后队列为空");
       assert.strictEqual(
         intervals.size,
         1,
@@ -135,7 +135,7 @@ test("W5-8 R1 - 下载中心外部任务刷新与修订冲突单次重试交互�
       await tick();
 
       assert.strictEqual(
-        view.queryByText("暂无排队任务"),
+        view.queryByText("暂无下载任务"),
         null,
         "第 2 次轮询后空态提示应消失"
       );

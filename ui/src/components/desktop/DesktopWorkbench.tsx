@@ -13877,6 +13877,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [dataCatalogGeeOnly, setDataCatalogGeeOnly] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [guidedTourOpen, setGuidedTourOpen] = useState(false);
+  const prevCatalogRouteRef = useRef<ShellRoute>(route);
+  const guidedTourOpenRef = useRef(guidedTourOpen);
+  guidedTourOpenRef.current = guidedTourOpen;
+  useEffect(() => {
+    if (prevCatalogRouteRef.current !== route) {
+      prevCatalogRouteRef.current = route;
+      if (!guidedTourOpenRef.current) {
+        setDataCatalogOpen(false);
+        setDataCatalogGeeOnly(false);
+      }
+    }
+  }, [route]);
   const [guidedTourPromptOpen, setGuidedTourPromptOpen] = useState(false);
   const [tourExpandSearchSignal, setTourExpandSearchSignal] = useState(0);
   const [tourOpenAddProviderSignal, setTourOpenAddProviderSignal] = useState(0);
@@ -15121,6 +15133,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       navigate("settings");
                     }}
                     onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
+                    onNavigateToWorkbench={() => navigate("workbench")}
                   />
                 </Suspense>
               </LazyChunkErrorBoundary>
@@ -15616,6 +15629,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 <DataSourceCatalogModal
                   isOpen={dataCatalogOpen}
                   lockedToGee={dataCatalogGeeOnly}
+                  closeOnHashChange={!guidedTourOpen}
                   onClose={() => {
                     setDataCatalogOpen(false);
                     setDataCatalogGeeOnly(false);
@@ -17409,6 +17423,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onOpenFullPage={() => {
                 setDownloadDrawerOpen(false);
                 navigate("downloads");
+              }}
+              onNavigateToWorkbench={() => {
+                setDownloadDrawerOpen(false);
+                navigate("workbench");
               }}
             />
           </Suspense>

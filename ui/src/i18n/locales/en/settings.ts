@@ -575,7 +575,7 @@ export const settings: Messages["settings"] = {
     statusTlsError: "TLS failed",
     statusProxyRejected: "Proxy rejected",
     tiandituTitle: "Tianditu Token",
-    tiandituDescription: "Used for Tianditu terrain, label overlays, and bulk tile downloads (free personal developer keys include ~10,000 tile requests/day).",
+    tiandituDescription: "Used for Tianditu terrain, label overlays, and bulk tile downloads (free personal developer keys include ~10,000 tile requests/day)",
     tiandituFieldLabel: "Personal Tianditu Token",
     tiandituPlaceholder: "Paste personal Tianditu tk token (leave empty for shared preview key)",
     tiandituSaveBtn: "Save Token",

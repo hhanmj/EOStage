@@ -314,11 +314,11 @@ test("GeoLineageDrawer verifies chain, saves repro natively (zero <a download>),
 
 test("geo_compute resolves localized display names, accurate subtitle, clean system env badge, and z-[1200] lineage drawer", async () => {
   setCurrentLocale("zh-CN");
-  assert.equal(resolveAgentToolDisplayName("geo_compute"), "本地地理计算");
+  assert.equal(resolveAgentToolDisplayName("geo_compute"), "空间计算与分析");
   setCurrentLocale("en");
-  assert.equal(resolveAgentToolDisplayName("geo_compute"), "Local Geo Compute");
+  assert.equal(resolveAgentToolDisplayName("geo_compute"), "Spatial computation");
   setCurrentLocale("ja");
-  assert.equal(resolveAgentToolDisplayName("geo_compute"), "ローカル地理計算");
+  assert.equal(resolveAgentToolDisplayName("geo_compute"), "空間演算・解析");
   setCurrentLocale("zh-CN");
 
   const sem = resolveToolSemanticMeta("geo_compute");
@@ -347,7 +347,7 @@ test("geo_compute resolves localized display names, accurate subtitle, clean sys
     </I18nProvider>,
   );
   const runningRowText = runningRender.getByTestId("agent-tool-row-trigger").textContent ?? "";
-  assert.ok(runningRowText.includes("本地地理计算"));
+  assert.ok(runningRowText.includes("空间计算与分析"));
   assert.ok(runningRowText.includes("运行受控 Python 地理计算"));
   assert.ok(!runningRowText.includes("geo_compute"));
   assert.ok(!runningRowText.includes("执行辅助诊断与上下文读取"));
@@ -383,7 +383,7 @@ test("geo_compute resolves localized display names, accurate subtitle, clean sys
     </I18nProvider>,
   );
   const doneRowText = doneRender.getByTestId("agent-tool-row-trigger").textContent ?? "";
-  assert.ok(doneRowText.includes("本地地理计算"));
+  assert.ok(doneRowText.includes("空间计算与分析"));
   assert.ok(doneRowText.includes("scripts/insar_coherence_qa.py"));
   assert.ok(!doneRowText.includes("geo_compute"));
   assert.ok(!doneRowText.includes("执行辅助诊断与上下文读取"));
