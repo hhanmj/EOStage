@@ -710,56 +710,109 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
 
           {/* Line 2: compact category-aware scientific metadata */}
           {(() => {
-            const line2Items: React.ReactNode[] = [];
-            if (acqDate) {
-              line2Items.push(<span key="date" className="tabular-nums">{acqDate}</span>);
-            }
-            if (metaDisplay.category === "optical") {
-              if (metaDisplay.platform) line2Items.push(<span key="plat">{metaDisplay.platform}</span>);
-              if (opticalTile) line2Items.push(<span key="tile" className="font-mono">{opticalTile}</span>);
-              for (const badge of opticalBadges) {
-                line2Items.push(
-                  <span key={badge.key} className={badge.key === "size" ? "font-mono tabular-nums" : undefined}>
-                    {badge.value}
+            const renderDotSeparated = (items: React.ReactNode[], testId?: string) => (
+              <div
+                data-testid={testId}
+                className="flex flex-wrap items-center gap-x-1.5 text-xs leading-5 text-sp-text-muted"
+              >
+                {items.map((item, idx) => (
+                  <span key={idx} className="inline-flex items-center gap-x-1.5">
+                    {idx > 0 && (
+                      <span aria-hidden="true" className="select-none text-sp-text-muted/60">
+                        ·
+                      </span>
+                    )}
+                    {item}
+                  </span>
+                ))}
+              </div>
+            );
+
+            const swotScaleBadge = rowSwotScaleKind ? (
+              (() => {
+                const isPassVector = rowSwotScaleKind === "continental_pass_vector";
+                return (
+                  <span
+                    key="swot-scale"
+                    data-testid="row-swot-scale-badge"
+                    title={
+                      isPassVector
+                        ? t("mapWorkbench.results.swotContinentalPassSelectedHint")
+                        : t("mapWorkbench.results.swotScaleTile128km")
+                    }
+                    className={cn(
+                      "inline-flex items-center px-1.5 py-0 rounded text-xs font-medium whitespace-nowrap",
+                      isPassVector
+                        ? "bg-sp-warning-bg text-sp-warning-text"
+                        : "bg-sp-surface-muted text-sp-text-secondary ring-1 ring-sp-line",
+                    )}
+                  >
+                    {isPassVector
+                      ? t("mapWorkbench.results.swotScaleContinentalPassVector")
+                      : t("mapWorkbench.results.swotScaleTile128km")}
                   </span>
                 );
-              }
-            } else if (metaDisplay.category === "sar") {
-              if (metaDisplay.orbitDotKind) {
-                const isAsc = metaDisplay.orbitDotKind === "asc";
-                line2Items.push(
-                  <span key="dir" className="inline-flex items-center gap-1">
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ backgroundColor: isAsc ? MAP_ASC_COLOR : MAP_DESC_COLOR }}
-                    />
-                    <span>{isAsc ? t("mapWorkbench.row.ascending") : t("mapWorkbench.row.descending")}</span>
+              })()
+            ) : null;
+
+            if (metaDisplay.category === "sar") {
+              const orbitNode = metaDisplay.orbitDotKind ? (
+                <span key="dir" className="inline-flex items-center gap-1">
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{
+                      backgroundColor:
+                        metaDisplay.orbitDotKind === "asc" ? MAP_ASC_COLOR : MAP_DESC_COLOR,
+                    }}
+                  />
+                  <span>
+                    {metaDisplay.orbitDotKind === "asc"
+                      ? t("mapWorkbench.row.ascending")
+                      : t("mapWorkbench.row.descending")}
                   </span>
-                );
-              }
-              if (metaDisplay.orbitTrackText) {
-                const sp = metaDisplay.orbitTrackText.indexOf(" ");
-                const labelPart = sp > 0 ? metaDisplay.orbitTrackText.slice(0, sp) : "Track";
-                const numPart = sp > 0 ? metaDisplay.orbitTrackText.slice(sp + 1) : metaDisplay.orbitTrackText;
-                line2Items.push(<span key="track">{labelPart} <span className="font-mono">{numPart}</span></span>);
-              }
+                </span>
+              ) : null;
+
+              const trackNode = metaDisplay.orbitTrackText ? (
+                (() => {
+                  const sp = metaDisplay.orbitTrackText.indexOf(" ");
+                  const labelPart = sp > 0 ? metaDisplay.orbitTrackText.slice(0, sp) : "Track";
+                  const numPart =
+                    sp > 0 ? metaDisplay.orbitTrackText.slice(sp + 1) : metaDisplay.orbitTrackText;
+                  return (
+                    <span key="track">
+                      {labelPart} <span className="font-mono">{numPart}</span>
+                    </span>
+                  );
+                })()
+              ) : null;
+
+              const secondaryItems: React.ReactNode[] = [];
               if (metaDisplay.frameText) {
                 const sp = metaDisplay.frameText.indexOf(" ");
                 const numPart = sp > 0 ? metaDisplay.frameText.slice(sp + 1) : metaDisplay.frameText;
-                line2Items.push(<span key="frame">Frame <span className="font-mono">{numPart}</span></span>);
+                secondaryItems.push(
+                  <span key="frame">
+                    Frame <span className="font-mono">{numPart}</span>
+                  </span>
+                );
               }
               if (metaDisplay.polarization) {
-                line2Items.push(<span key="pol">{metaDisplay.polarization}</span>);
+                secondaryItems.push(<span key="pol">{metaDisplay.polarization}</span>);
               }
               if (metaDisplay.levelOrType) {
-                line2Items.push(<span key="level">{metaDisplay.levelOrType}</span>);
+                secondaryItems.push(<span key="level">{metaDisplay.levelOrType}</span>);
               }
               if (metaDisplay.sizeLabel) {
-                line2Items.push(<span key="size" className="font-mono tabular-nums">{metaDisplay.sizeLabel}</span>);
+                secondaryItems.push(
+                  <span key="size" className="font-mono tabular-nums">
+                    {metaDisplay.sizeLabel}
+                  </span>
+                );
               }
               const tier = detectNisarSceneReleaseTier(scene) ?? metaDisplay.tier;
               if (tier) {
-                line2Items.push(
+                secondaryItems.push(
                   <span
                     key="tier"
                     data-testid="row-nisar-tier-badge"
@@ -779,6 +832,55 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   </span>
                 );
               }
+              if (swotScaleBadge) {
+                secondaryItems.push(swotScaleBadge);
+              }
+
+              return (
+                <div className="space-y-0.5 text-xs leading-5 text-sp-text-muted">
+                  {(acqDate || orbitNode || trackNode) && (
+                    <div
+                      data-testid="row-meta-sar-primary"
+                      className="flex flex-wrap items-center gap-x-2"
+                    >
+                      {acqDate && (
+                        <span key="date" className="tabular-nums">
+                          {acqDate}
+                        </span>
+                      )}
+                      {(orbitNode || trackNode) && (
+                        <span className="inline-flex items-center gap-x-1.5">
+                          {orbitNode}
+                          {orbitNode && trackNode && (
+                            <span aria-hidden="true" className="select-none text-sp-text-muted/60">
+                              ·
+                            </span>
+                          )}
+                          {trackNode}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {secondaryItems.length > 0 &&
+                    renderDotSeparated(secondaryItems, "row-meta-sar-secondary")}
+                </div>
+              );
+            }
+
+            const line2Items: React.ReactNode[] = [];
+            if (acqDate) {
+              line2Items.push(<span key="date" className="tabular-nums">{acqDate}</span>);
+            }
+            if (metaDisplay.category === "optical") {
+              if (metaDisplay.platform) line2Items.push(<span key="plat">{metaDisplay.platform}</span>);
+              if (opticalTile) line2Items.push(<span key="tile" className="font-mono">{opticalTile}</span>);
+              for (const badge of opticalBadges) {
+                line2Items.push(
+                  <span key={badge.key} className={badge.key === "size" ? "font-mono tabular-nums" : undefined}>
+                    {badge.value}
+                  </span>
+                );
+              }
             } else {
               if (metaDisplay.platform) line2Items.push(<span key="plat">{metaDisplay.platform}</span>);
               if (metaDisplay.placeOrStation) line2Items.push(<span key="loc">{metaDisplay.placeOrStation}</span>);
@@ -788,44 +890,10 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
               if (metaDisplay.cloudText) line2Items.push(<span key="cloud">{metaDisplay.cloudText}</span>);
               if (metaDisplay.sizeLabel) line2Items.push(<span key="size" className="font-mono tabular-nums">{metaDisplay.sizeLabel}</span>);
             }
-            if (rowSwotScaleKind) {
-              const isPassVector = rowSwotScaleKind === "continental_pass_vector";
-              line2Items.push(
-                <span
-                  key="swot-scale"
-                  data-testid="row-swot-scale-badge"
-                  title={
-                    isPassVector
-                      ? t("mapWorkbench.results.swotContinentalPassSelectedHint")
-                      : t("mapWorkbench.results.swotScaleTile128km")
-                  }
-                  className={cn(
-                    "inline-flex items-center px-1.5 py-0 rounded text-xs font-medium whitespace-nowrap",
-                    isPassVector
-                      ? "bg-sp-warning-bg text-sp-warning-text"
-                      : "bg-sp-surface-muted text-sp-text-secondary ring-1 ring-sp-line",
-                  )}
-                >
-                  {isPassVector
-                    ? t("mapWorkbench.results.swotScaleContinentalPassVector")
-                    : t("mapWorkbench.results.swotScaleTile128km")}
-                </span>
-              );
+            if (swotScaleBadge) {
+              line2Items.push(swotScaleBadge);
             }
-            return (
-              <div className="flex flex-wrap items-center gap-x-1.5 text-xs leading-5 text-sp-text-muted">
-                {line2Items.map((item, idx) => (
-                  <span key={idx} className="inline-flex items-center gap-x-1.5">
-                    {idx > 0 && (
-                      <span aria-hidden="true" className="select-none text-sp-text-muted/60">
-                        ·
-                      </span>
-                    )}
-                    {item}
-                  </span>
-                ))}
-              </div>
-            );
+            return renderDotSeparated(line2Items);
           })()}
 
           {/* 失败首句及展开切换 */}
