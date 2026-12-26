@@ -147,6 +147,8 @@ function baseWorkbenchProps(overrides: Partial<ManualWorkbenchProps> = {}): Manu
 
 test.afterEach(() => {
   cleanup();
+  window.localStorage.clear();
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
 });
 
 test("Left panel localizes Ascending/Descending in zh-CN, renders non-truncated AOI area badge, soft platform pills, and bottom scroll fade", () => {
@@ -223,6 +225,8 @@ test("Right panel 0-scene empty state hides batch toolbars & non-SAR footer, whi
   assert.equal(opticalEmpty.queryByLabelText("本次条件"), null);
   assert.ok(opticalEmpty.getByText("当前条件下未找到匹配影像"));
   cleanup();
+  window.localStorage.clear();
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
 
   // SAR 0-scene keeps minimal companion-only footer so standalone 30m DEM AOI download & Jump-to-GACOS remain accessible
   const sarProps = baseWorkbenchProps({
@@ -323,6 +327,8 @@ test("Select-all deduplicates 全选本页 when all results are already loaded (
   assert.ok(fullView.getByTestId("select-all-matching"));
   assert.equal(fullView.queryByTestId("select-current-page"), null);
   cleanup();
+  window.localStorage.clear();
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
 
   // Partial 260/380 loaded (hasMoreResults = true) -> both select-current-page and select-all-matching render
   const partialView = render(
@@ -369,7 +375,7 @@ test("MiddleTruncateText preserves extensions, ignores decimal titles, and keeps
   assert.equal(view.container.textContent, filename);
 });
 
-test("Notice deduplication hides inlineToolResult when results column is expanded, but preserves it when results column is collapsed", () => {
+test("Notice deduplication hides inlineToolResult when results column is expanded and message matches, but preserves distinct messages and collapsed fallback", () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
   const msg = "当前区域无可用归档（归档起始于 2024-01）";
   const view = render(
@@ -383,12 +389,33 @@ test("Notice deduplication hides inlineToolResult when results column is expande
       />
     </I18nProvider>,
   );
-  // Expanded 2-column layout: notice appears exactly once (in right panel, not duplicated in left panel)
+  // Expanded 2-column layout: duplicate notice appears exactly once (in right panel, not duplicated in left panel)
   assert.equal(view.getAllByText(msg).length, 1);
 
   // Collapse results column: left panel fallback shows inlineToolResult so feedback is never lost
   fireEvent.click(view.getByRole("button", { name: "收起结果" }));
   assert.equal(view.getAllByText(msg).length, 1);
+
+  cleanup();
+  window.localStorage.clear();
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+
+  // Distinct messages must both stay visible when results column is expanded
+  const distinctNotice = "已创建 Sentinel-1 下载任务";
+  const distinctDemError = "DEM 下载失败：请先配置凭据";
+  const distinctView = render(
+    <I18nProvider>
+      <ManualWorkbench
+        {...baseWorkbenchProps({
+          layoutWidth: 1440,
+          inlineToolResult: { ok: false, message: distinctDemError },
+          taskOutcomeNotice: { tone: "neutral", text: distinctNotice },
+        })}
+      />
+    </I18nProvider>,
+  );
+  assert.equal(distinctView.getAllByText(distinctNotice).length, 1);
+  assert.equal(distinctView.getAllByText(distinctDemError).length, 1);
 });
 
 test("ThumbnailSlot renders calm Radar glyph for SAR scenes without quicklooks", () => {
@@ -406,8 +433,8 @@ test("ThumbnailSlot renders calm Radar glyph for SAR scenes without quicklooks",
 test("Static hygiene: notice deduplication in ManualWorkbench, dark-mode disabled button uses muted zinc, and map legend spacing refined", () => {
   const manualSrc = fs.readFileSync(path.join(uiSrcDir, "components/desktop/ManualWorkbench.tsx"), "utf8");
   assert.ok(
-    manualSrc.includes("!columnLayout.collapsed.results && Boolean(taskOutcomeNotice) ? null : inlineToolResult"),
-    "ManualWorkbench must suppress duplicate inlineToolResult only while results column is expanded and taskOutcomeNotice is set",
+    manualSrc.includes("inlineToolResult.message.trim() === taskOutcomeNotice.text.trim()"),
+    "ManualWorkbench must suppress duplicate inlineToolResult only when its message matches taskOutcomeNotice while results column is expanded",
   );
 
   const cssSrc = fs.readFileSync(path.join(uiSrcDir, "index.css"), "utf8");

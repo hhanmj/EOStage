@@ -1830,7 +1830,14 @@ export function ManualWorkbench({
         localDemPath={localDemPath}
         onChangeLocalDemPath={onChangeLocalDemPath}
         onPickLocalDemPath={onPickLocalDemPath}
-        inlineToolResult={!columnLayout.collapsed.results && Boolean(taskOutcomeNotice) ? null : inlineToolResult}
+        inlineToolResult={
+          !columnLayout.collapsed.results &&
+          inlineToolResult &&
+          taskOutcomeNotice &&
+          inlineToolResult.message.trim() === taskOutcomeNotice.text.trim()
+            ? null
+            : inlineToolResult
+        }
         onDismissToolResult={onDismissToolResult}
         onSyncGeeResults={handleSyncedGeeResults}
         onSyncWaybackResults={handleSyncedWaybackResults}
