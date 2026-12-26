@@ -888,31 +888,41 @@ export function WorkspaceMountManager({
                     >
                       <span>{t("agent.workspaceV2.pythonEnvDefault")}</span>
                     </button>
-                    {envs.map((env) => {
-                      const version = env.python_version.trim().replace(/^python\s+/i, "").trim();
-                      return (
-                        <button
-                          key={`${env.kind}:${env.name}`}
-                          type="button"
-                          onClick={() => {
-                            setSelectedEnv(env.name);
-                            setEnvMenuOpen(false);
-                          }}
-                          className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer ${
-                            selectedEnv === env.name
-                              ? "bg-sp-hover font-medium text-sp-text"
-                              : "text-sp-text-secondary"
-                          }`}
-                        >
-                          <span className="truncate">{formatPythonEnvIdentity(env)}</span>
-                          {version && (
-                            <span className="shrink-0 font-mono text-xs text-sp-text-muted">
-                              Python {version}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
+                    {(() => {
+                      const dedupedEnvs: typeof envs = [];
+                      const seenNames = new Set<string>();
+                      for (const candidate of envs) {
+                        const keyName = `${candidate.kind}:${candidate.name}`.toLowerCase();
+                        if (seenNames.has(keyName)) continue;
+                        seenNames.add(keyName);
+                        dedupedEnvs.push(candidate);
+                      }
+                      return dedupedEnvs.map((env, idx) => {
+                        const version = env.python_version.trim().replace(/^python\s+/i, "").trim();
+                        return (
+                          <button
+                            key={`${env.kind}:${env.name}:${idx}`}
+                            type="button"
+                            onClick={() => {
+                              setSelectedEnv(env.name);
+                              setEnvMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer ${
+                              selectedEnv === env.name
+                                ? "bg-sp-hover font-medium text-sp-text"
+                                : "text-sp-text-secondary"
+                            }`}
+                          >
+                            <span className="truncate">{formatPythonEnvIdentity(env)}</span>
+                            {version && (
+                              <span className="shrink-0 font-mono text-xs text-sp-text-muted">
+                                Python {version}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      });
+                    })()}
                   </div>
                 )}
               </div>

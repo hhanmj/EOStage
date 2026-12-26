@@ -376,6 +376,7 @@ export const agent: Messages["agent"] = {
     toolsetActivate: "拡張ツールセットを有効化",
     openGeodataQuery: "オープン地理データを検索",
     geoCompute: "空間演算・解析",
+    geoInspect: "ローカル地理データを検査",
     invokeSubagent: "サブエージェントを起動",
     readFile: "ファイルを読み取り",
     skillReadResource: "スキルリソースを読み取り",

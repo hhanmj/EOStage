@@ -377,6 +377,7 @@ export const agent: Messages["agent"] = {
     toolsetActivate: "Activate extension toolset",
     openGeodataQuery: "Query open geodata",
     geoCompute: "Spatial computation",
+    geoInspect: "Inspect geospatial data",
     invokeSubagent: "Invoke subagent",
     readFile: "Read file",
     skillReadResource: "Read skill resource",

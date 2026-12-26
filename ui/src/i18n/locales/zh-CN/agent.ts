@@ -374,6 +374,7 @@ export const agent = {
     toolsetActivate: "激活扩展工具集",
     openGeodataQuery: "查询开放地理数据",
     geoCompute: "空间计算与分析",
+    geoInspect: "检查本地地理数据",
     invokeSubagent: "调用子智能体",
     readFile: "读取文件",
     skillReadResource: "读取技能资源",
