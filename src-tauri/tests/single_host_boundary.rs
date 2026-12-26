@@ -280,6 +280,11 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_custom_connector_save",
         "application_custom_connector_delete",
         "application_custom_connector_probe_tools",
+        "application_mcp_list_resources",
+        "application_mcp_read_ui_resource",
+        "application_mcp_app_call_tool",
+        "application_mcp_app_approve_tool",
+        "application_mcp_app_unmount",
         "application_custom_skill_save",
         "application_custom_skill_delete",
         "application_install_custom_skill_from_url",
@@ -1321,5 +1326,35 @@ fn p1e1_workspace_and_compute_commands_are_registered_and_guarded() {
                 "{command} must run off the window thread"
             );
         }
+    }
+}
+
+#[test]
+fn open_science_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let open_science_cmds = include_str!("../src/open_science_commands.rs");
+
+    for command in ["open_science_search", "open_science_resolve_files"] {
+        assert!(
+            shell.contains(&format!("open_science_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(open_science_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("state.ordinary_proxy_policy()"),
+            "{command} must respect app network proxy policy"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking(move ||"),
+            "{command} must run off the window thread"
+        );
     }
 }

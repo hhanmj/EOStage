@@ -7322,6 +7322,22 @@
         "renamed_from_existing": {"type": ["boolean", "null"], "default": null}
       }
     },
+    "AgentMcpUiCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "connector_id",
+        "resource_uri",
+        "tool_name",
+        "display_mode"
+      ],
+      "properties": {
+        "connector_id": {"type": "string", "minLength": 1},
+        "resource_uri": {"type": "string", "minLength": 1},
+        "tool_name": {"type": "string", "minLength": 1},
+        "display_mode": {"type": "string", "enum": ["inline", "aux_pane"]}
+      }
+    },
     "AgentToolRoundStatus": {
       "type": "string",
       "enum": [
@@ -7456,6 +7472,12 @@
           "x-insar-nullable": true,
           "default": null,
           "description": "Facts for a completed local file export, used by the host to render open and reveal actions."
+        },
+        "ui_card": {
+          "$ref": "#/$defs/AgentMcpUiCard",
+          "x-insar-nullable": true,
+          "default": null,
+          "description": "Optional MCP Apps ui:// resource card metadata emitted when an mcp__* tool returns _meta.ui.resourceUri."
         }
       }
     },

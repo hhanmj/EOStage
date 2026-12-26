@@ -1163,3 +1163,155 @@ fn loopback_redirect_short_circuit_and_segmented_resume_preserves_metadata() {
     );
     assert_eq!(sha256_file_hex(&seg_dest), sha256_hex(&payload_big));
 }
+
+#[test]
+fn truncated_unknown_size_transfer_does_not_fabricate_100_percent_total_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = parse_http_headers(&stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            // First chunk triggers initial reported_once=true callback.
+            let chunk1 = vec![0x41u8; 32 * 1024];
+            let _ = stream.write_all(format!("{:x}\r\n", chunk1.len()).as_bytes());
+            let _ = stream.write_all(&chunk1);
+            let _ = stream.write_all(b"\r\n");
+            let _ = stream.flush();
+            // Second chunk arrives within < 200ms so it accumulates in pending_delta,
+            // then connection closes mid-chunked-stream (no terminating 0\r\n\r\n).
+            thread::sleep(Duration::from_millis(20));
+            let chunk2 = vec![0x42u8; 16 * 1024];
+            let _ = stream.write_all(format!("{:x}\r\n", chunk2.len()).as_bytes());
+            let _ = stream.write_all(&chunk2);
+            let _ = stream.write_all(b"\r\n");
+            let _ = stream.flush();
+            // Abruptly drop without final 0\r\n\r\n chunk terminator -> truncated/failed transfer.
+        }
+    });
+
+    let tmp = TempDir::new("truncated_unknown_size");
+    let dest = tmp.path().join("unknown_size.bin");
+    let facade = DirectTransferFacade::new()
+        .with_host_concurrency_tracker(Arc::new(HostConcurrencyTracker::default()))
+        .with_presigned_cache(Arc::new(PresignedUrlCache::new()));
+    let req = DirectTransferRequest::new(
+        "trunc-unknown",
+        "item-1",
+        format!("http://{addr}/chunked.bin"),
+        dest,
+    )
+    .with_expected_size(None)
+    .with_probe_unknown_size_for_segmented(false)
+    .with_options(Some(TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::from_millis(10),
+        timeout: Duration::from_secs(5),
+        chunk_size: 16 * 1024,
+        max_accepted_polls: 2,
+        accepted_poll_timeout: Duration::from_secs(5),
+    }))
+    .with_allow_loopback(true);
+
+    let mut progress_events = Vec::new();
+    let err = facade
+        .transfer_to_dest(&req, &TransferAuth::None, &|| false, &|| false, &mut |p| {
+            progress_events.push(p)
+        })
+        .expect_err("truncated chunked transfer must fail");
+    server.join().unwrap();
+    assert!(!err.code.is_empty());
+    assert!(
+        progress_events.iter().any(|p| p.bytes_completed > 0),
+        "expected at least one non-zero progress event"
+    );
+    for ev in &progress_events {
+        assert_eq!(
+            ev.total_bytes, None,
+            "truncated unknown-size transfer must never fabricate total_bytes == Some(prev_bytes): {ev:?}"
+        );
+    }
+}
+
+#[test]
+fn validated_strict_transfer_cleans_up_staging_sha256_sidecar_on_promote_and_failure() {
+    let payload = Arc::new(make_deterministic_payload(64 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let server = spawn_range_server(
+        Arc::clone(&payload),
+        "\"sidecar-clean-v1\"",
+        32 * 1024,
+        Duration::ZERO,
+        None,
+        None,
+    );
+    let tmp = TempDir::new("sidecar_cleanup");
+    let facade = DirectTransferFacade::new()
+        .with_host_concurrency_tracker(Arc::new(HostConcurrencyTracker::default()))
+        .with_presigned_cache(Arc::new(PresignedUrlCache::new()));
+
+    // Case 1: Promotion cleans up `<staging>.sha256`.
+    let ok_dest = tmp.path().join("promoted.tif");
+    let ok_req = DirectTransferRequest::new(
+        "sidecar-ok",
+        "tile-1",
+        format!("{}/ok.tif", server.url),
+        ok_dest.clone(),
+    )
+    .with_strict_part_context(true)
+    .with_allow_loopback(true);
+    let ok_staging =
+        insar_download::deterministic_staging_path_for(&ok_dest, "sidecar-ok", "tile-1");
+    let done = facade
+        .transfer_validated(
+            &ok_req,
+            &TransferAuth::None,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+            |_| Ok(()),
+        )
+        .expect("validated strict transfer must succeed");
+    assert_eq!(sha256_file_hex(&done.destination), expected_sha);
+    assert!(!ok_staging.exists());
+    let ok_sidecar = PathBuf::from(format!("{}.sha256", ok_staging.display()));
+    assert!(
+        !ok_sidecar.exists(),
+        "staging .sha256 sidecar must be removed after promotion: {}",
+        ok_sidecar.display()
+    );
+
+    // Case 2: Validation failure cleans up `<staging>.sha256`.
+    let fail_dest = tmp.path().join("rejected.tif");
+    let fail_req = DirectTransferRequest::new(
+        "sidecar-fail",
+        "tile-2",
+        format!("{}/bad.tif", server.url),
+        fail_dest.clone(),
+    )
+    .with_strict_part_context(true)
+    .with_allow_loopback(true);
+    let fail_staging =
+        insar_download::deterministic_staging_path_for(&fail_dest, "sidecar-fail", "tile-2");
+    let err = facade
+        .transfer_validated(
+            &fail_req,
+            &TransferAuth::None,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+            |_| Err("invalid raster".to_owned()),
+        )
+        .expect_err("validation failure must return error");
+    assert_eq!(err.code, "VALIDATION_FAILED");
+    assert!(!fail_dest.exists());
+    assert!(!fail_staging.exists());
+    let fail_sidecar = PathBuf::from(format!("{}.sha256", fail_staging.display()));
+    assert!(
+        !fail_sidecar.exists(),
+        "staging .sha256 sidecar must be removed on validation failure: {}",
+        fail_sidecar.display()
+    );
+}

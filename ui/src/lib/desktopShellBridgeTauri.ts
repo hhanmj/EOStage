@@ -2637,6 +2637,19 @@ export function createTauriDesktopShellBridge(
         updateDownloadTaskView: async () => applicationFailed(),
         archiveDownloadTask: async () => applicationFailed(),
         deleteDownloadHistory: async () => applicationFailed(),
+        mcpListResources: async () => {
+          throw new Error("Tauri shell origin is unavailable");
+        },
+        mcpReadUiResource: async () => {
+          throw new Error("Tauri shell origin is unavailable");
+        },
+        mcpAppCallTool: async () => {
+          throw new Error("Tauri shell origin is unavailable");
+        },
+        mcpAppApproveTool: async () => {
+          throw new Error("Tauri shell origin is unavailable");
+        },
+        mcpAppUnmount: async () => false,
       },
       compatibility: {
         capabilities: async () => ({
@@ -4583,6 +4596,43 @@ export function createTauriDesktopShellBridge(
       },
       probeCustomConnectorTools: async (connectorId: string): Promise<any> => {
         return tauriInvoke("application_custom_connector_probe_tools", { connectorId });
+      },
+      mcpListResources: async (connectorId: string): Promise<any> => {
+        return dependencies.invoke("application_mcp_list_resources", { connectorId });
+      },
+      mcpReadUiResource: async (
+        connectorId: string,
+        resourceUri: string,
+        sessionId?: string | null,
+      ): Promise<any> => {
+        return dependencies.invoke("application_mcp_read_ui_resource", {
+          connectorId,
+          resourceUri,
+          sessionId: sessionId ?? null,
+        });
+      },
+      mcpAppCallTool: async (
+        mountToken: string,
+        connectorId: string,
+        toolName: string,
+        args: Record<string, unknown>,
+        sessionId?: string | null,
+      ): Promise<any> => {
+        return dependencies.invoke("application_mcp_app_call_tool", {
+          mountToken,
+          connectorId,
+          toolName,
+          arguments: args,
+          sessionId: sessionId ?? null,
+        });
+      },
+      mcpAppApproveTool: async (approvalId: string, approved: boolean): Promise<any> => {
+        return dependencies.invoke("application_mcp_app_approve_tool", { approvalId, approved });
+      },
+      mcpAppUnmount: async (mountToken: string): Promise<boolean> => {
+        return Boolean(
+          await dependencies.invoke("application_mcp_app_unmount", { mountToken }),
+        );
       },
       saveCustomSkill: async (skill: any): Promise<any> => {
         return tauriInvoke("application_custom_skill_save", { skill });

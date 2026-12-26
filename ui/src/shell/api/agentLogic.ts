@@ -335,6 +335,28 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.webFetch");
     case "propose_plan":
       return t("agent.tools.proposePlan");
+    case "goal_manifest":
+      return t("agent.tools.goalManifest");
+    case "toolset_activate":
+      return t("agent.tools.toolsetActivate");
+    case "open_geodata_query":
+      return t("agent.tools.openGeodataQuery");
+    case "geo_compute":
+      return t("agent.tools.geoCompute");
+    case "invoke_subagent":
+    case "spawn_agent":
+    case "delegate_task":
+    case "agent_delegate":
+    case "task_delegate":
+      return t("agent.tools.invokeSubagent");
+    case "read_file":
+    case "file_read":
+    case "view_file":
+    case "inspect_file":
+    case "read_document":
+      return t("agent.tools.readFile");
+    case "skill_read_resource":
+      return t("agent.tools.skillReadResource");
     case "resolve_aoi":
       return t("agent.tools.workingAoiSet");
     case "global_disaster_search":
@@ -349,7 +371,7 @@ export function resolveAgentToolDisplayName(toolId: string): string {
           .replace(/^mcp_+/, "")
           .replace(/_+/g, " ")
           .trim();
-        return cleaned ? `MCP · ${cleaned}` : "MCP 外部连接器";
+        return cleaned ? `MCP · ${cleaned}` : t("agent.tools.mcpExternalConnector");
       }
       return toolId;
     }

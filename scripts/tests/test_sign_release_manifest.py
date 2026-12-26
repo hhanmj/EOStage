@@ -312,6 +312,129 @@ class TestManifestBuildSignVerify(unittest.TestCase):
         dedented = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in lines)
         compile(dedented, str(workflow_path), "exec")
 
+    def test_linux_appimage_and_deb_manifest_build_sign_verify(self) -> None:
+        seed = bytes.fromhex(
+            "2222222222222222222222222222222222222222222222222222222222222222"
+        )
+        pub = srm.ed25519_public_key_from_seed(seed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            appimage = root / "EOStage_0.2.0_amd64.AppImage"
+            deb = root / "EOStage_0.2.0_amd64.deb"
+            appimage.write_bytes(b"\x7fELF" + b"A" * 128)
+            deb.write_bytes(b"!<arch>\n" + b"D" * 128)
+
+            manifest_path = root / "release-manifest.v1.json"
+            sig_path = root / "release-manifest.v1.json.sig"
+            key_file = root / "linux-test.pem"
+            key_file.write_text(srm.encode_pkcs8_pem(seed), encoding="utf-8")
+
+            rc = srm.main(
+                [
+                    "build",
+                    "--version",
+                    "0.2.0",
+                    "--tag",
+                    "v0.2.0",
+                    "--published-at",
+                    "2026-05-01T00:00:00Z",
+                    "--linux-appimage",
+                    str(appimage),
+                    "--linux-deb",
+                    str(deb),
+                    "--output",
+                    str(manifest_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertIn("linux-x86_64-appimage", parsed["artifacts"])
+            self.assertIn("linux-x86_64-deb", parsed["artifacts"])
+            self.assertEqual(
+                parsed["artifacts"]["linux-x86_64-appimage"]["install_kind"],
+                "linux_appimage",
+            )
+            self.assertEqual(
+                parsed["artifacts"]["linux-x86_64-deb"]["install_kind"],
+                "linux_deb",
+            )
+            self.assertEqual(
+                parsed["artifacts"]["linux-x86_64-appimage"]["filename"],
+                "EOStage_0.2.0_amd64.AppImage",
+            )
+            self.assertEqual(
+                parsed["artifacts"]["linux-x86_64-deb"]["filename"],
+                "EOStage_0.2.0_amd64.deb",
+            )
+
+            self.assertEqual(
+                srm.main(
+                    [
+                        "sign",
+                        "--manifest",
+                        str(manifest_path),
+                        "--output",
+                        str(sig_path),
+                        "--private-key-file",
+                        str(key_file),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                srm.main(
+                    [
+                        "verify",
+                        "--manifest",
+                        str(manifest_path),
+                        "--signature",
+                        str(sig_path),
+                        "--public-key",
+                        pub.hex(),
+                    ]
+                ),
+                0,
+            )
+
+    def test_release_workflow_includes_linux_packaging_and_valid_python(self) -> None:
+        workflow_path = (
+            Path(__file__).resolve().parents[2]
+            / ".github"
+            / "workflows"
+            / "release.yml"
+        )
+        content = workflow_path.read_text(encoding="utf-8")
+        self.assertIn("build-linux-installer:", content)
+        self.assertIn("eostage-linux-installer", content)
+        self.assertIn("--bundles deb,appimage -- --locked", content)
+        self.assertIn('linux_appimage_name = f"EOStage_{version}_amd64.AppImage"', content)
+        self.assertIn('linux_deb_name = f"EOStage_{version}_amd64.deb"', content)
+        self.assertIn('"linux_x86_64_appimage":', content)
+        self.assertIn('"linux_x86_64_deb":', content)
+        self.assertIn('--linux-appimage "$EOSTAGE_LINUX_APPIMAGE"', content)
+        self.assertIn('--linux-deb "$EOSTAGE_LINUX_DEB"', content)
+
+        # Ensure every embedded python3 - <<'PY' block in release.yml compiles cleanly.
+        idx = 0
+        block_count = 0
+        marker = "python3 - <<'PY'\n"
+        while True:
+            pos = content.find(marker, idx)
+            if pos == -1:
+                break
+            start = pos + len(marker)
+            end = content.index("\n          PY", start)
+            lines = content[start:end].splitlines()
+            dedented = "\n".join(
+                line[10:] if line.startswith(" " * 10) else line for line in lines
+            )
+            compile(dedented, f"{workflow_path}#block-{block_count}", "exec")
+            block_count += 1
+            idx = end + 1
+        self.assertGreaterEqual(block_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

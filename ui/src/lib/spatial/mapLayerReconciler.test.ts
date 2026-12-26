@@ -1,0 +1,603 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { buildGlobeMapStyle } from "./globeProtocol.ts";
+import {
+  ANCHOR_AOI_TOP,
+  ANCHOR_BASEMAP,
+  ANCHOR_CATALOG_FOOTPRINTS,
+  ANCHOR_DECK_TOP,
+  ANCHOR_PLACE_LABELS,
+  ANCHOR_RASTER_BOTTOM,
+  ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
+  ANCHOR_VECTOR_TOP,
+  ensureMapLayerAnchors,
+  MAP_LAYER_ANCHOR_IDS,
+  resolveBeforeAnchorId,
+} from "./mapLayerAnchors.ts";
+import {
+  computeOrderedRasterLayerIds,
+  makeReconcilerBaseLayerId,
+  makeReconcilerSourceId,
+  MapLayerReconciler,
+  type MapReconcilerTarget,
+} from "./mapLayerReconciler.ts";
+import { rasterSourceId } from "./globeLayers.ts";
+import type { MapLayerRecord } from "../mapLayers/types.ts";
+
+class FakeMapLibreMap implements MapReconcilerTarget {
+  sources = new Map<string, Record<string, unknown>>();
+  layers: Array<{ id: string; spec: Record<string, unknown> }> = [];
+  moveCalls: Array<{ id: string; beforeId?: string }> = [];
+
+  constructor(initialLayers: ReadonlyArray<string | { id: string; type: string }> = []) {
+    for (const item of initialLayers) {
+      if (typeof item === "string") {
+        this.layers.push({ id: item, spec: { id: item, type: "background" } });
+      } else {
+        this.layers.push({ id: item.id, spec: { id: item.id, type: item.type } });
+      }
+    }
+  }
+
+  getStyle(): { layers: Array<{ id: string; type?: string }> } {
+    return {
+      layers: this.layers.map((l) => ({ id: l.id, type: String(l.spec.type ?? "background") })),
+    };
+  }
+
+  layerIds(): string[] {
+    return this.layers.map((l) => l.id);
+  }
+
+  getSource(id: string): unknown {
+    return this.sources.get(id);
+  }
+
+  addSource(id: string, source: Record<string, unknown>): void {
+    if (this.sources.has(id)) {
+      throw new Error(`Duplicate source ${id}`);
+    }
+    const stored: Record<string, unknown> = {
+      ...source,
+      setData: (nextData: unknown) => {
+        stored.data = nextData;
+      },
+    };
+    this.sources.set(id, stored);
+  }
+
+  removeSource(id: string): void {
+    this.sources.delete(id);
+  }
+
+  getLayer(id: string): unknown {
+    return this.layers.find((l) => l.id === id)?.spec;
+  }
+
+  addLayer(layer: Record<string, unknown>, beforeId?: string): void {
+    const id = String(layer.id);
+    if (this.layers.some((l) => l.id === id)) {
+      throw new Error(`Duplicate layer ${id}`);
+    }
+    const entry = { id, spec: structuredClone(layer) };
+    if (beforeId) {
+      const idx = this.layers.findIndex((l) => l.id === beforeId);
+      if (idx >= 0) {
+        this.layers.splice(idx, 0, entry);
+        return;
+      }
+    }
+    this.layers.push(entry);
+  }
+
+  removeLayer(id: string): void {
+    const idx = this.layers.findIndex((l) => l.id === id);
+    if (idx >= 0) this.layers.splice(idx, 1);
+  }
+
+  moveLayer(id: string, beforeId?: string): void {
+    this.moveCalls.push({ id, beforeId });
+    const idx = this.layers.findIndex((l) => l.id === id);
+    if (idx < 0) return;
+    const [entry] = this.layers.splice(idx, 1);
+    if (beforeId) {
+      const targetIdx = this.layers.findIndex((l) => l.id === beforeId);
+      if (targetIdx >= 0) {
+        this.layers.splice(targetIdx, 0, entry);
+        return;
+      }
+    }
+    this.layers.push(entry);
+  }
+
+  setPaintProperty(layerId: string, name: string, value: unknown): void {
+    const entry = this.layers.find((l) => l.id === layerId);
+    if (!entry) return;
+    const paint = (entry.spec.paint ?? {}) as Record<string, unknown>;
+    paint[name] = value;
+    entry.spec.paint = paint;
+  }
+
+  setLayoutProperty(layerId: string, name: string, value: unknown): void {
+    const entry = this.layers.find((l) => l.id === layerId);
+    if (!entry) return;
+    const layout = (entry.spec.layout ?? {}) as Record<string, unknown>;
+    layout[name] = value;
+    entry.spec.layout = layout;
+  }
+
+  simulateSetStyle(nextLayerIds: readonly string[]): void {
+    this.sources.clear();
+    this.layers = nextLayerIds.map((id) => ({ id, spec: { id, type: "background" } }));
+    this.moveCalls = [];
+  }
+}
+
+function makeRasterRecord(id: string, zIndex: number): MapLayerRecord {
+  return {
+    id,
+    workspaceId: "manual",
+    title: id,
+    sourceKind: "gee_cloud",
+    renderKind: "raster_tiles",
+    anchorSlot: "raster_top",
+    visible: true,
+    opacity: 0.9,
+    pinned: false,
+    removable: true,
+    reorderable: true,
+    swipeEligible: true,
+    zIndex,
+    status: "ready",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    legend: {},
+    provenance: { createdAt: 1000 + zIndex },
+    renderSpec: {
+      renderKind: "raster_tiles",
+      tileUrlTemplate: `/mock-tiles/${id}/{z}/{x}/{y}.png`,
+    },
+    style: { opacity: 0.9, visible: true },
+    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+    operation: "index_ndvi",
+    unit: "",
+  };
+}
+
+function makeVectorRecord(
+  id: string,
+  zIndex: number,
+  overrides?: {
+    opacity?: number;
+    data?: Record<string, unknown>;
+    style?: Partial<MapLayerRecord["style"]>;
+  },
+): MapLayerRecord {
+  const opacity = overrides?.opacity ?? 0.85;
+  return {
+    id,
+    workspaceId: "manual",
+    title: id,
+    sourceKind: "local_file",
+    renderKind: "vector_geojson",
+    anchorSlot: "vector_top",
+    visible: true,
+    opacity,
+    pinned: true,
+    removable: true,
+    reorderable: true,
+    swipeEligible: false,
+    zIndex,
+    status: "ready",
+    bbox: [116.8, 31.5, 117.6, 32.1],
+    legend: {},
+    provenance: { createdAt: 2000 + zIndex, localPath: `/tmp/${id}.geojson` },
+    renderSpec: {
+      renderKind: "vector_geojson",
+      data: overrides?.data ?? { type: "FeatureCollection", features: [] },
+    },
+    style: {
+      opacity,
+      visible: true,
+      vectorFillColor: "#38bdf8",
+      vectorStrokeColor: "#0284c7",
+      ...(overrides?.style ?? {}),
+    },
+    localSubkind: "local_vector",
+    localPath: `/tmp/${id}.geojson`,
+  };
+}
+
+describe("Canonical Anchor Stack & MapLayerReconciler", () => {
+  it("buildGlobeMapStyle injects all canonical eostage-anchor-* layers including ANCHOR_SWIPE_CLIP in strict bottom-to-top order", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const ids = style.layers.map((l) => l.id);
+
+    for (const anchorId of MAP_LAYER_ANCHOR_IDS) {
+      assert.ok(ids.includes(anchorId), `Missing anchor ${anchorId}`);
+    }
+
+    assert.ok(ids.indexOf("globe-basemap") < ids.indexOf(ANCHOR_BASEMAP));
+    assert.ok(ids.indexOf(ANCHOR_BASEMAP) < ids.indexOf(ANCHOR_RASTER_BOTTOM));
+    assert.ok(ids.indexOf(ANCHOR_RASTER_BOTTOM) < ids.indexOf(ANCHOR_RASTER_TOP));
+    assert.ok(ids.indexOf(ANCHOR_RASTER_TOP) < ids.indexOf(ANCHOR_SWIPE_CLIP));
+    assert.ok(ids.indexOf(ANCHOR_SWIPE_CLIP) < ids.indexOf("globe-place-labels"));
+    assert.ok(ids.indexOf("globe-place-labels") < ids.indexOf(ANCHOR_PLACE_LABELS));
+    assert.ok(ids.indexOf(ANCHOR_PLACE_LABELS) < ids.indexOf(ANCHOR_CATALOG_FOOTPRINTS));
+    assert.ok(ids.indexOf(ANCHOR_CATALOG_FOOTPRINTS) < ids.indexOf(ANCHOR_VECTOR_TOP));
+    assert.ok(ids.indexOf(ANCHOR_VECTOR_TOP) < ids.indexOf(ANCHOR_DECK_TOP));
+    assert.ok(ids.indexOf(ANCHOR_DECK_TOP) < ids.indexOf(ANCHOR_AOI_TOP));
+    assert.equal(resolveBeforeAnchorId("raster_bottom"), ANCHOR_RASTER_BOTTOM);
+    assert.equal(resolveBeforeAnchorId("swipe_clip"), ANCHOR_SWIPE_CLIP);
+  });
+
+  it("[P1-2] ensureMapLayerAnchors places raster & swipe anchors below existing symbol layers on custom styles", () => {
+    const customMap = new FakeMapLibreMap([
+      { id: "custom-water", type: "fill" },
+      { id: "custom-road-labels", type: "symbol" },
+      { id: "custom-city-labels", type: "symbol" },
+    ]);
+    ensureMapLayerAnchors(customMap as never);
+    const ids = customMap.layerIds();
+    const firstSymbolIdx = ids.indexOf("custom-road-labels");
+    assert.ok(ids.indexOf(ANCHOR_BASEMAP) < firstSymbolIdx);
+    assert.ok(ids.indexOf(ANCHOR_RASTER_BOTTOM) < firstSymbolIdx);
+    assert.ok(ids.indexOf(ANCHOR_RASTER_TOP) < firstSymbolIdx);
+    assert.ok(ids.indexOf(ANCHOR_SWIPE_CLIP) < firstSymbolIdx);
+    assert.ok(firstSymbolIdx < ids.indexOf(ANCHOR_PLACE_LABELS));
+    assert.ok(ids.indexOf(ANCHOR_PLACE_LABELS) < ids.indexOf(ANCHOR_CATALOG_FOOTPRINTS));
+    assert.ok(ids.indexOf(ANCHOR_CATALOG_FOOTPRINTS) < ids.indexOf(ANCHOR_VECTOR_TOP));
+    assert.ok(ids.indexOf(ANCHOR_VECTOR_TOP) < ids.indexOf(ANCHOR_DECK_TOP));
+    assert.ok(ids.indexOf(ANCHOR_DECK_TOP) < ids.indexOf(ANCHOR_AOI_TOP));
+  });
+
+  it("mounts rasters strictly below place labels and vectors strictly above place labels", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style.layers.map((l) => l.id));
+    const reconciler = new MapLayerReconciler();
+
+    reconciler.reconcile(map, [makeRasterRecord("r1", 0), makeVectorRecord("v1", 1)]);
+
+    const ids = map.layerIds();
+    const rasterIdx = ids.indexOf(makeReconcilerBaseLayerId("r1"));
+    const placeLabelsIdx = ids.indexOf("globe-place-labels");
+    const vectorFillIdx = ids.indexOf(`${makeReconcilerBaseLayerId("v1")}-fill`);
+    const aoiTopIdx = ids.indexOf(ANCHOR_AOI_TOP);
+
+    assert.ok(rasterIdx >= 0, "raster layer mounted");
+    assert.ok(placeLabelsIdx >= 0, "place labels present");
+    assert.ok(vectorFillIdx >= 0, "vector layer mounted");
+    assert.ok(rasterIdx < ids.indexOf(ANCHOR_RASTER_TOP));
+    assert.ok(rasterIdx < placeLabelsIdx, "raster must stay below place labels");
+    assert.ok(placeLabelsIdx < vectorFillIdx, "vector must stay above place labels");
+    assert.ok(vectorFillIdx < ids.indexOf(ANCHOR_VECTOR_TOP));
+    assert.ok(vectorFillIdx < aoiTopIdx);
+  });
+
+  it("[P0-1] never collides on CJK/Unicode or punctuated IDs and never tears down sibling layers", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style.layers.map((l) => l.id));
+    const reconciler = new MapLayerReconciler();
+
+    const busanId = "local-gis:/data/釜山影像.tif";
+    const seoulId = "local-gis:/data/首尔地形.tif";
+    const underscoreId = "local-gis:a_b.tif";
+    const dotId = "local-gis:a.b.tif";
+
+    assert.notEqual(makeReconcilerSourceId(busanId), makeReconcilerSourceId(seoulId));
+    assert.notEqual(makeReconcilerBaseLayerId(busanId), makeReconcilerBaseLayerId(seoulId));
+    assert.notEqual(makeReconcilerSourceId(underscoreId), makeReconcilerSourceId(dotId));
+    assert.notEqual(makeReconcilerBaseLayerId(underscoreId), makeReconcilerBaseLayerId(dotId));
+
+    const busan = makeRasterRecord(busanId, 0);
+    const seoul = makeRasterRecord(seoulId, 1);
+    const under = makeRasterRecord(underscoreId, 2);
+    const dot = makeRasterRecord(dotId, 3);
+
+    reconciler.reconcile(map, [busan, seoul, under, dot]);
+    assert.equal(map.sources.size, 4);
+    assert.ok(map.getLayer(makeReconcilerBaseLayerId(busanId)));
+    assert.ok(map.getLayer(makeReconcilerBaseLayerId(seoulId)));
+    assert.ok(map.getLayer(makeReconcilerBaseLayerId(underscoreId)));
+    assert.ok(map.getLayer(makeReconcilerBaseLayerId(dotId)));
+
+    // Remove Busan and underscoreId -> Seoul and dotId MUST remain completely intact
+    reconciler.reconcile(map, [seoul, dot]);
+    assert.equal(map.sources.size, 2);
+    assert.equal(map.getSource(makeReconcilerSourceId(busanId)), undefined);
+    assert.equal(map.getLayer(makeReconcilerBaseLayerId(busanId)), undefined);
+    assert.ok(map.getSource(makeReconcilerSourceId(seoulId)));
+    assert.ok(map.getLayer(makeReconcilerBaseLayerId(seoulId)));
+    assert.ok(map.getSource(makeReconcilerSourceId(dotId)));
+    assert.ok(map.getLayer(makeReconcilerBaseLayerId(dotId)));
+  });
+
+  it("reorders rasters deterministically via moveLayer without recreating sources", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style.layers.map((l) => l.id));
+    const reconciler = new MapLayerReconciler();
+
+    const rA = makeRasterRecord("rA", 0);
+    const rB = makeRasterRecord("rB", 1);
+    reconciler.reconcile(map, [rA, rB]);
+
+    const lyrA = makeReconcilerBaseLayerId("rA");
+    const lyrB = makeReconcilerBaseLayerId("rB");
+    let ids = map.layerIds();
+    assert.ok(ids.indexOf(lyrA) < ids.indexOf(lyrB));
+
+    // Drag-reorder: swap rB below rA -> bottom-up [rB, rA]
+    map.moveCalls = [];
+    reconciler.reconcile(map, [rB, rA]);
+
+    ids = map.layerIds();
+    assert.ok(ids.indexOf(lyrB) < ids.indexOf(lyrA));
+    assert.ok(map.moveCalls.length >= 2);
+  });
+
+  it("[P2-1] updates vector paint styles in-place, suppresses point stroke at 0% opacity, and unwraps antimeridian geometry", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style.layers.map((l) => l.id));
+    const reconciler = new MapLayerReconciler();
+
+    const crossingLine = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {},
+          geometry: {
+            type: "LineString",
+            coordinates: [
+              [170, 0],
+              [-170, 1],
+            ],
+          },
+        },
+      ],
+    };
+
+    reconciler.reconcile(map, [
+      makeVectorRecord("v-style", 0, {
+        opacity: 0,
+        data: crossingLine,
+        style: {
+          vectorFillColor: "#111111",
+          vectorStrokeColor: "#222222",
+          vectorStrokeWidth: 2,
+          vectorPointRadius: 4,
+        },
+      }),
+    ]);
+
+    const srcId = makeReconcilerSourceId("v-style");
+    const baseLyr = makeReconcilerBaseLayerId("v-style");
+    const storedSrc = map.getSource(srcId) as { data: { features: Array<{ geometry: { coordinates: number[][] } }> } };
+    // Antimeridian unwrapped: -170 becomes 190
+    assert.equal(storedSrc.data.features[0].geometry.coordinates[1][0], 190);
+    // 0% opacity suppresses circle-stroke-opacity on initial mount
+    const pointSpec = map.getLayer(`${baseLyr}-point`) as { paint: Record<string, unknown> };
+    assert.equal(pointSpec.paint["circle-opacity"], 0);
+    assert.equal(pointSpec.paint["circle-stroke-opacity"], 0);
+
+    // Update vector colors/widths/radius & opacity in-place without recreating source
+    const prevSourceRef = map.getSource(srcId);
+    reconciler.reconcile(map, [
+      makeVectorRecord("v-style", 0, {
+        opacity: 0.75,
+        data: crossingLine,
+        style: {
+          vectorFillColor: "#ff0000",
+          vectorStrokeColor: "#00ff00",
+          vectorStrokeWidth: 5,
+          vectorPointRadius: 9,
+        },
+      }),
+    ]);
+    assert.equal(map.getSource(srcId), prevSourceRef, "source must be updated in-place");
+    const fillSpec = map.getLayer(`${baseLyr}-fill`) as { paint: Record<string, unknown> };
+    const lineSpec = map.getLayer(`${baseLyr}-line`) as { paint: Record<string, unknown> };
+    assert.equal(fillSpec.paint["fill-color"], "#ff0000");
+    assert.equal(lineSpec.paint["line-color"], "#00ff00");
+    assert.equal(lineSpec.paint["line-width"], 5);
+    assert.equal(pointSpec.paint["circle-radius"], 9);
+    assert.equal(pointSpec.paint["circle-color"], "#ff0000");
+    assert.equal(pointSpec.paint["circle-stroke-color"], "#00ff00");
+    assert.equal(pointSpec.paint["circle-stroke-opacity"], 0.75);
+  });
+
+  it("survives setStyle() via onBeforeStyleReload() with ZERO orphan sources or layers", () => {
+    const style1 = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style1.layers.map((l) => l.id));
+    const reconciler = new MapLayerReconciler();
+
+    const records = [makeRasterRecord("r1", 0), makeVectorRecord("v1", 1)];
+    reconciler.reconcile(map, records);
+    assert.equal(map.sources.size, 2);
+
+    // Basemap switch triggers onBeforeStyleReload() + map.setStyle(style2) + reconcile()
+    const style2 = buildGlobeMapStyle({
+      basemapKey: "carto-dark",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    reconciler.onBeforeStyleReload();
+    map.simulateSetStyle(style2.layers.map((l) => l.id));
+    reconciler.reconcile(map, records);
+
+    const r1Lyr = makeReconcilerBaseLayerId("r1");
+    const v1Lyr = makeReconcilerBaseLayerId("v1");
+    assert.equal(map.sources.size, 2);
+    assert.ok(map.getLayer(r1Lyr));
+    assert.ok(map.getLayer(`${v1Lyr}-fill`));
+    assert.ok(map.getLayer(`${v1Lyr}-line`));
+    assert.ok(map.getLayer(`${v1Lyr}-point`));
+
+    // Removing all layers leaves ZERO orphan sources or layers
+    reconciler.reconcile(map, []);
+    assert.equal(map.sources.size, 0);
+    assert.equal(reconciler.getOwnedSourceIds().length, 0);
+    assert.equal(reconciler.getOwnedLayerIds().length, 0);
+    assert.equal(map.getLayer(r1Lyr), undefined);
+    assert.equal(map.getLayer(`${v1Lyr}-fill`), undefined);
+  });
+
+  it("forwards deck_layer records to DeckOverlayBridge anchored at ANCHOR_DECK_TOP", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style.layers.map((l) => l.id));
+    const pushed: unknown[][] = [];
+    const reconciler = new MapLayerReconciler({
+      deckSink: {
+        setLayers: (layers) => {
+          pushed.push(layers);
+        },
+      },
+    });
+
+    const deckRecord: MapLayerRecord = {
+      id: "insar-vel",
+      workspaceId: "insar:p1",
+      title: "Velocity",
+      sourceKind: "insar_deck",
+      renderKind: "deck_layer",
+      anchorSlot: "deck_top",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      zIndex: 1,
+      status: "ready",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      legend: {},
+      provenance: { createdAt: 3000 },
+      renderSpec: {
+        renderKind: "deck_layer",
+        deckLayerId: "los-scatter-1",
+        deckLayerType: "ScatterplotLayer",
+        deckProps: { radiusMinPixels: 3 },
+      },
+      style: { opacity: 0.9, visible: true },
+      insarProjectId: "p1",
+      productKind: "velocity_points",
+    };
+
+    reconciler.reconcile(map, [deckRecord]);
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0].length, 1);
+    assert.equal((pushed[0][0] as { beforeId: string }).beforeId, ANCHOR_DECK_TOP);
+    assert.equal(map.sources.size, 0, "deck_layer must not create MapLibre sources");
+  });
+
+  it("orders local GeoTIFF registry rasters above legacy catalog previews and honors shared zIndex reordering", () => {
+    const style = buildGlobeMapStyle({
+      basemapKey: "satellite",
+      projection: "mercator",
+      placeLabelMode: "image",
+    });
+    const map = new FakeMapLibreMap(style.layers.map((l) => l.id));
+    const reconciler = new MapLayerReconciler();
+
+    const localGeoTiff: MapLayerRecord = {
+      id: "local-gis:/data/dem_clip.tif",
+      workspaceId: "manual",
+      title: "dem_clip.tif",
+      sourceKind: "local_file",
+      renderKind: "raster_image",
+      anchorSlot: "raster_top",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      zIndex: 2,
+      status: "ready",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      legend: {},
+      provenance: { createdAt: 4000, localPath: "/data/dem_clip.tif" },
+      renderSpec: {
+        renderKind: "raster_image",
+        imageUrl: "data:image/png;base64,AA==",
+        bounds: [116.8, 31.5, 117.6, 32.1],
+      },
+      style: { opacity: 0.9, visible: true },
+      localSubkind: "local_raster",
+      localPath: "/data/dem_clip.tif",
+    };
+
+    const untrackedQuicklook = {
+      id: "catalog-preview",
+      url: "https://example.invalid/quicklook.png",
+    };
+    const pinnedQuicklook = {
+      id: "preview:scene-1",
+      url: "https://example.invalid/pinned.png",
+      zIndex: 1,
+    };
+
+    const untrackedId = rasterSourceId(untrackedQuicklook);
+    const pinnedId = rasterSourceId(pinnedQuicklook);
+    const localLayerId = makeReconcilerBaseLayerId(localGeoTiff.id);
+
+    // Mount legacy quicklooks + registry GeoTIFF under ANCHOR_RASTER_TOP
+    map.addLayer({ id: untrackedId, type: "raster", source: untrackedId }, ANCHOR_RASTER_TOP);
+    map.addLayer({ id: pinnedId, type: "raster", source: pinnedId }, ANCHOR_RASTER_TOP);
+    reconciler.reconcile(map, [localGeoTiff]);
+
+    const applyUnifiedOrder = (
+      images: readonly typeof untrackedQuicklook[],
+      registry: readonly MapLayerRecord[],
+    ) => {
+      for (const id of computeOrderedRasterLayerIds(images, registry)) {
+        if (map.getLayer(id)) map.moveLayer(id, ANCHOR_RASTER_TOP);
+      }
+    };
+
+    // 1. Default shared ordering: untracked catalog quicklook < pinned quicklook (z=1) < local GeoTIFF (z=2) < ANCHOR_RASTER_TOP
+    applyUnifiedOrder([untrackedQuicklook, pinnedQuicklook], [localGeoTiff]);
+    let ids = map.layerIds();
+    assert.ok(ids.indexOf(untrackedId) < ids.indexOf(pinnedId), "untracked quicklook below pinned quicklook");
+    assert.ok(ids.indexOf(pinnedId) < ids.indexOf(localLayerId), "local GeoTIFF must render above catalog quicklook");
+    assert.ok(ids.indexOf(localLayerId) < ids.indexOf(ANCHOR_RASTER_TOP), "local GeoTIFF stays below ANCHOR_RASTER_TOP");
+
+    // 2. User moves pinned quicklook above local GeoTIFF (z=3 vs z=2) -> shared ordering swaps them cleanly
+    applyUnifiedOrder(
+      [untrackedQuicklook, { ...pinnedQuicklook, zIndex: 3 }],
+      [localGeoTiff],
+    );
+    ids = map.layerIds();
+    assert.ok(ids.indexOf(untrackedId) < ids.indexOf(localLayerId), "untracked quicklook still stays below store rasters");
+    assert.ok(ids.indexOf(localLayerId) < ids.indexOf(pinnedId), "reordered pinned quicklook renders above local GeoTIFF");
+    assert.ok(ids.indexOf(pinnedId) < ids.indexOf(ANCHOR_RASTER_TOP));
+  });
+});

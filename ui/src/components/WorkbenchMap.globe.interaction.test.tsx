@@ -30,6 +30,7 @@ import {
 } from "../lib/geeCloudSuiteClient";
 import { configureUiSmoke, isUiSmokeMode, uiSmokeReportForTest } from "../lib/uiSmoke";
 import { SWIPE_LEFT_LAYER_ID, SWIPE_RIGHT_LAYER_ID } from "../lib/spatial/maplibreSwipeLayers";
+import { makeReconcilerBaseLayerId, makeReconcilerSourceId } from "../lib/spatial/mapLayerReconciler";
 import type { Bbox } from "../lib/bridge";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
@@ -1815,23 +1816,37 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
         globeImageLoader={fakeImageLoader}
       />,
     );
+    const agentLocalSrcId = makeReconcilerSourceId("local-tif-agent-1");
+    const agentCloudSrcId = makeReconcilerSourceId("agent-cloud-gee-1");
+    const manualLocalSrcId = makeReconcilerSourceId("local-tif-1");
+    const manualCloudSrcId = makeReconcilerSourceId("cloud-gee-1");
     await waitFor(() => {
       assert.ok(
-        [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-agent-1-")),
-        "Agent local_raster previewDataUrl must render in Agent Map",
+        agentGlobe.sources.has(agentLocalSrcId),
+        "Agent local_raster previewDataUrl must render via MapLayerReconciler in Agent Map",
       );
       assert.ok(
-        agentGlobe.sources.has("globe-gee-raster-agent-cloud-gee-1"),
-        "Agent workspace-scoped cloud GEE layer must render in Agent Map",
+        agentGlobe.sources.has(agentCloudSrcId),
+        "Agent workspace-scoped cloud GEE layer must render via MapLayerReconciler in Agent Map",
       );
     });
     assert.equal(
-      agentGlobe.sources.has("globe-gee-raster-cloud-gee-1"),
+      agentGlobe.sources.has("globe-gee-raster-agent-cloud-gee-1"),
+      false,
+      "Legacy globe-gee-raster must NOT double-mount alongside MapLayerReconciler",
+    );
+    assert.equal(
+      [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-agent-1-")),
+      false,
+      "Legacy globe-image-gee-preview must NOT double-mount alongside MapLayerReconciler",
+    );
+    assert.equal(
+      agentGlobe.sources.has(manualCloudSrcId),
       false,
       "Manual cloud GEE layers must NOT leak into Agent Map",
     );
     assert.equal(
-      [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
+      agentGlobe.sources.has(manualLocalSrcId),
       false,
       "Manual local_raster layers must NOT leak into Agent Map",
     );
@@ -1861,12 +1876,12 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
         globeImageLoader={fakeImageLoader}
       />,
     );
-    await waitFor(() => assert.ok(manualGlobe.sources.has("globe-gee-raster-cloud-gee-1")));
+    await waitFor(() => assert.ok(manualGlobe.sources.has(manualCloudSrcId)));
     act(() => setGroupVisibility("manual", "overlay", false));
     await waitFor(() => {
-      assert.equal(manualGlobe.sources.has("globe-gee-raster-cloud-gee-1"), false, "overlay group hide must remove cloud GEE raster");
+      assert.equal(manualGlobe.sources.has(manualCloudSrcId), false, "overlay group hide must remove cloud GEE raster");
       assert.equal(
-        [...manualGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
+        manualGlobe.sources.has(manualLocalSrcId),
         false,
         "overlay group hide must remove local raster preview",
       );
@@ -1930,12 +1945,14 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
       assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "left swipe custom layer must mount");
       assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "right swipe custom layer must mount");
     });
-    assert.equal(globe.sources.has("globe-gee-raster-swipe-left-id"), false, "swiped left layer must not double-render unclipped");
+    assert.equal(globe.sources.has("globe-gee-raster-swipe-left-id"), false, "swiped left layer must not double-render unclipped via legacy");
+    assert.equal(globe.sources.has(makeReconcilerSourceId("swipe-left-id")), false, "swiped left layer must not double-render unclipped via reconciler");
     assert.equal(
       [...globe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-swipe-right-id-")),
       false,
-      "swiped right preview layer must not double-render unclipped",
+      "swiped right preview layer must not double-render unclipped via legacy",
     );
+    assert.equal(globe.sources.has(makeReconcilerSourceId("swipe-right-id")), false, "swiped right preview layer must not double-render unclipped via reconciler");
   } finally {
     resetGeeLayerStoreForTest();
     resetMapLayerStoreForTest();
@@ -3610,12 +3627,14 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
       "manual",
     );
     render(<Harness globe={globe} />);
+    const restyleSrcId = makeReconcilerSourceId("restyle-map-1");
     await waitFor(() => {
-      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
-      assert.ok(src, "initial GEE raster source must mount");
+      const src = globe.sources.get(restyleSrcId);
+      assert.ok(src, "initial GEE raster source must mount via MapLayerReconciler");
       assert.deepEqual(src.tiles, [
         "https://earthengine.googleapis.com/v1/projects/p/maps/old/tiles/{z}/{x}/{y}",
       ]);
+      assert.equal(globe.sources.has("globe-gee-raster-restyle-map-1"), false, "legacy raster must not double-mount");
     });
 
     await act(async () => {
@@ -3629,8 +3648,8 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
       );
     });
     await waitFor(() => {
-      const src = globe.sources.get("globe-gee-raster-restyle-map-1");
-      assert.ok(src, "restyled GEE raster source must stay mounted");
+      const src = globe.sources.get(restyleSrcId);
+      assert.ok(src, "restyled GEE raster source must stay mounted via MapLayerReconciler");
       assert.deepEqual(src.tiles, [
         "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}",
       ]);
@@ -4345,4 +4364,178 @@ test("SWOT geodataRasterOverlay fallback is blocked and continental-pass dblclic
   assert.equal(dblClickedId, lakeSpScene.scene_id, "dblclick must still invoke onSceneSelect");
   assert.equal(globe.state.fits.length, fitsBefore, "continental-pass dblclick must not fitBounds over active AOI");
   assert.equal(globe.state.flies.length, fliesBefore, "continental-pass dblclick must not flyTo over active AOI");
+});
+
+test("opening top-left GisLayerManagerPanel collapses bottom-left GeeLayerStackHud (zero dual panels), localizes local_vector, and tames Set-as-AOI focus ring", async () => {
+  const globe = fakeRuntime();
+  resetGeeLayerStoreForTest();
+  pushGeeMapLayer(
+    {
+      id: "local-vec-mutual-excl",
+      title: "study_boundary.geojson",
+      datasetId: "local_vector",
+      sourceKind: "local_vector",
+      operation: "local_vector",
+      tileUrlTemplate: "",
+      bbox: [110.2, 30.2, 110.8, 30.8],
+      visMin: 0,
+      visMax: 1,
+      palette: [],
+      unit: "",
+      visible: true,
+      opacity: 0.95,
+      pinned: false,
+      createdAt: Date.now(),
+    },
+    "manual",
+  );
+
+  try {
+    const view = render(
+      <div style={{ width: 960, height: 640 }}>
+        <WorkbenchMap
+          aoi={null}
+          scenes={[]}
+          selectedId={null}
+          onSceneSelect={() => {}}
+          drawMode="none"
+          drawActive={false}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={fakeImageLoader}
+        />
+      </div>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("gee-layer-stack-panel"), "bottom-left stack panel starts expanded");
+    });
+
+    // Tamed focus ring on Set as AOI button
+    const setAoiBtn = view.getByTestId("gee-layer-set-aoi-local-vec-mutual-excl");
+    assert.ok(setAoiBtn.className.includes("outline-none"));
+    assert.ok(setAoiBtn.className.includes("focus-visible:ring-1"));
+    assert.ok(setAoiBtn.className.includes("focus-visible:ring-sp-text-secondary"));
+
+    // Open top-left GisLayerManagerPanel -> bottom-left stack panel must automatically collapse
+    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("map-layers-popover"), "top-left GisLayerManagerPanel popover must open");
+      assert.equal(
+        view.queryByTestId("gee-layer-stack-panel"),
+        null,
+        "bottom-left expanded GeeLayerStackHud must collapse while top-left GisLayerManagerPanel is open",
+      );
+      assert.ok(
+        view.getByTestId("gee-layer-stack-pill"),
+        "bottom-left stack should collapse cleanly to its compact pill",
+      );
+    });
+
+    // Expand the local_vector layer row in GisLayerManagerPanel: zero raw `local_vector` and unified `不透明度`
+    const row = view.getByTestId("gis-layer-row-gee:local-vec-mutual-excl");
+    fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+    const subtitle = view.getByTestId("gis-layer-subtitle-gee:local-vec-mutual-excl");
+    assert.equal(subtitle.textContent?.trim(), "本地矢量文件");
+    assert.equal((row.textContent ?? "").includes("local_vector"), false);
+    assert.ok((row.textContent ?? "").includes("不透明度"));
+    assert.equal(
+      view.getByTestId("gis-layer-origin-badge-gee:local-vec-mutual-excl").textContent?.trim(),
+      "本地文件",
+    );
+
+    // Clicking the bottom-left pill closes top-left popover and restores the bottom-left panel
+    fireEvent.click(view.getByTestId("gee-layer-stack-pill"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("map-layers-popover"), null);
+      assert.ok(view.getByTestId("gee-layer-stack-panel"));
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+  }
+});
+
+test("local GeoTIFF registry raster renders above legacy catalog quicklook and honors layer manager reorder", async () => {
+  const globe = fakeRuntime();
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  pushGeeMapLayer(
+    {
+      id: "local-gis:/data/sample_dem.tif",
+      title: "sample_dem.tif",
+      datasetId: "local_raster",
+      sourceKind: "local_raster",
+      operation: "local_raster",
+      tileUrlTemplate: null,
+      previewDataUrl: "data:image/png;base64,CC==",
+      bbox: [110, 30, 111, 31],
+      visMin: 0,
+      visMax: 1000,
+      palette: [],
+      unit: "m",
+      visible: true,
+      opacity: 0.92,
+      pinned: false,
+      localPath: "/data/sample_dem.tif",
+    },
+    "manual",
+  );
+
+  try {
+    render(
+      <Harness
+        globe={globe}
+        overlayEnabled={false}
+        pinnedPreviews={[
+          {
+            sceneId: "scene-one",
+            identity: "quicklook-1",
+            productKey: "S1A-QL",
+            url: "data:image/png;base64,AA==",
+            tileLayer: null,
+            bbox,
+            footprintGeojson: null,
+            message: "",
+          },
+        ]}
+      />,
+    );
+
+    const localLayerId = makeReconcilerBaseLayerId("local-gis:/data/sample_dem.tif");
+    const previewLayerId = "globe-image-preview:quicklook-1-data:image/png;base64,AA==";
+
+    await waitFor(() => {
+      assert.ok(globe.layers.has(localLayerId), "local GeoTIFF registry layer must mount");
+      assert.ok(globe.layers.has(previewLayerId), "legacy catalog quicklook layer must mount");
+    });
+
+    // Local GeoTIFF must render above the legacy catalog quicklook, both under ANCHOR_RASTER_TOP
+    const orderBefore = [...globe.state.layerOrder];
+    assert.ok(
+      orderBefore.indexOf(previewLayerId) < orderBefore.indexOf(localLayerId),
+      `expected local GeoTIFF (${localLayerId}) above quicklook (${previewLayerId}), got: ${JSON.stringify(orderBefore)}`,
+    );
+    assert.ok(orderBefore.indexOf(localLayerId) < orderBefore.indexOf("eostage-anchor-raster-top"));
+
+    // Move quicklook above local GeoTIFF via unified store -> live MapLibre order swaps cleanly
+    await act(async () => {
+      moveLayerByDelta("manual", "preview:quicklook-1", -1);
+    });
+    await waitFor(() => {
+      const orderAfter = globe.state.layerOrder;
+      assert.ok(
+        orderAfter.indexOf(localLayerId) < orderAfter.indexOf(previewLayerId),
+        `expected reordered quicklook above local GeoTIFF, got: ${JSON.stringify(orderAfter)}`,
+      );
+      assert.ok(orderAfter.indexOf(previewLayerId) < orderAfter.indexOf("eostage-anchor-raster-top"));
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+  }
 });

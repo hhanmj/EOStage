@@ -15,6 +15,8 @@ export type GlobeRasterOverlay = {
   maxZoom?: number;
   attribution?: string;
   opacity?: number;
+  /** Optional bottom-to-top unified store rank shared with registry rasters. */
+  zIndex?: number;
 };
 
 export function rasterSourceId(image: Pick<GlobeRasterOverlay, "id" | "tileUrlTemplate" | "url">) {

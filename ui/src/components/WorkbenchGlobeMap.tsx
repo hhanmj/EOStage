@@ -52,6 +52,16 @@ import {
   type MapLibreRuntime,
 } from "@/lib/spatial/maplibreRuntime";
 import { SharedMapLibreView } from "@/components/map/SharedMapLibreView";
+import type { MapLayerRecord } from "@/lib/mapLayers";
+import {
+  ANCHOR_AOI_TOP,
+  ANCHOR_CATALOG_FOOTPRINTS,
+  ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
+  ANCHOR_VECTOR_TOP,
+  ensureMapLayerAnchors,
+} from "@/lib/spatial/mapLayerAnchors";
+import { computeOrderedRasterLayerIds, MapLayerReconciler } from "@/lib/spatial/mapLayerReconciler";
 
 export type GlobeRuntime = MapLibreRuntime;
 
@@ -548,7 +558,11 @@ function syncExternalVectors(
   colors = { fill: "#8b5cf6", line: "#8b5cf6", point: "#8b5cf6" },
 ) {
   const nextIds = new Set<string>();
-  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+  const anchor = map.getLayer(ANCHOR_VECTOR_TOP)
+    ? ANCHOR_VECTOR_TOP
+    : map.getLayer("globe-aoi-fill")
+      ? "globe-aoi-fill"
+      : undefined;
 
   for (const vec of vectors) {
     const sourceId = `${prefix}${vec.id}`;
@@ -680,7 +694,11 @@ function syncExtraVectorLayers(
   activeIds: Set<string>,
 ) {
   const nextIds = new Set<string>();
-  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+  const anchor = map.getLayer(ANCHOR_VECTOR_TOP)
+    ? ANCHOR_VECTOR_TOP
+    : map.getLayer("globe-aoi-fill")
+      ? "globe-aoi-fill"
+      : undefined;
 
   for (const layer of layers) {
     const sourceId = `globe-extra-${layer.id}`;
@@ -753,7 +771,11 @@ function syncGeeRasterLayers(
   activeUrls: Map<string, string>,
 ) {
   const nextIds = new Set<string>();
-  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+  const anchor = map.getLayer(ANCHOR_RASTER_TOP)
+    ? ANCHOR_RASTER_TOP
+    : map.getLayer("globe-aoi-fill")
+      ? "globe-aoi-fill"
+      : undefined;
 
   for (const layer of layers) {
     const sourceId = `globe-gee-raster-${layer.id}`;
@@ -834,7 +856,11 @@ function syncLocalPmTilesLayer(
   }
   const archiveId = pmtiles.archiveId || pmtiles.id;
   const sig = `${pmtiles.id}\u0000${archiveId}\u0000${pmtiles.path}`;
-  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+  const anchor = map.getLayer(ANCHOR_RASTER_TOP)
+    ? ANCHOR_RASTER_TOP
+    : map.getLayer("globe-aoi-fill")
+      ? "globe-aoi-fill"
+      : undefined;
   const opacity = Math.max(0, Math.min(1, pmtiles.opacity ?? 0.95));
 
   if (activeSignatureRef.current !== sig || !map.getSource(sourceId)) {
@@ -866,30 +892,39 @@ function syncLocalPmTilesLayer(
   }
 }
 
-function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
+function orderRasterLayers(
+  map: MapLibreMap,
+  layers: GlobeLayers,
+  registryLayers?: readonly MapLayerRecord[],
+) {
   // Keep the transparent scene click/hit fill below raster quicklook previews,
-  // external vectors, and the hollow AOI outline so preview tiles render above
-  // `globe-scene-fill` while visible scene outlines remain above the AOI.
-  const anchor = layers.externalVectors?.map(vector => `globe-external-vector:${vector.id}`)
-    .find(id => map.getLayer(id)) ?? (map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined);
+  // registry rasters, external vectors, and the hollow AOI outline so preview
+  // tiles and registry rasters share one reconciled bottom-to-top order under
+  // `ANCHOR_RASTER_TOP` while visible scene outlines remain above the AOI.
+  const anchor = map.getLayer(ANCHOR_RASTER_TOP)
+    ? ANCHOR_RASTER_TOP
+    : (layers.externalVectors?.map(vector => `globe-external-vector:${vector.id}`)
+      .find(id => map.getLayer(id)) ?? (map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined));
   if (map.getLayer("globe-scene-fill") && anchor) {
     map.moveLayer("globe-scene-fill", anchor);
   }
-  for (const image of layers.images) {
-    const id = rasterSourceId(image);
+  for (const id of computeOrderedRasterLayerIds(layers.images, registryLayers)) {
     if (map.getLayer(id)) map.moveLayer(id, anchor);
   }
 }
 
 function ensureAoiOnTop(map: MapLibreMap): void {
   // Authoritative bottom -> top Z-order across 2D, 3D, and Agent split maps:
-  //   1. Basemap tiles
-  //   2. Transparent scene click-target fill ("globe-scene-fill")
-  //   3. Raster overlays / quicklook previews & external vectors (anchored before "globe-aoi-fill")
-  //   4. Hollow AOI outline ("globe-aoi-fill" [opacity 0], "globe-aoi-fill-outline")
-  //   5. Visible retrieved data footprint outlines & hover/selected overlays
-  //   6. Active AOI draw/edit handles (AOI_* layers)
-  const topOrder = [
+  //   1. Basemap & rasters (<= ANCHOR_RASTER_TOP) & Swipe (<= ANCHOR_SWIPE_CLIP)
+  //   2. Place labels (<= ANCHOR_PLACE_LABELS)
+  //   3. Hollow AOI outline + catalog footprint outlines & hover/selected halos
+  //      (<= ANCHOR_CATALOG_FOOTPRINTS, strictly below user vectors, deck, and edit handles)
+  //   4. User vectors (<= ANCHOR_VECTOR_TOP) & deck.gl overlays (<= ANCHOR_DECK_TOP)
+  //   5. Active AOI draw/edit handles (<= ANCHOR_AOI_TOP)
+  const footprintBeforeId = map.getLayer(ANCHOR_CATALOG_FOOTPRINTS)
+    ? ANCHOR_CATALOG_FOOTPRINTS
+    : undefined;
+  const footprintOrder = [
     "globe-aoi-fill",
     "globe-aoi-fill-outline",
     "globe-hovered-halo",
@@ -899,15 +934,36 @@ function ensureAoiOnTop(map: MapLibreMap): void {
     "globe-selected-halo",
     "globe-selected-fill-outline",
     "globe-selected-fill-outline-dashed",
+  ];
+  for (const id of footprintOrder) {
+    if (map.getLayer(id)) {
+      try {
+        if (footprintBeforeId) {
+          map.moveLayer(id, footprintBeforeId);
+        } else {
+          map.moveLayer(id);
+        }
+      } catch {
+        // Ignore ordering errors during style transitions.
+      }
+    }
+  }
+
+  const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
+  const aoiEditOrder = [
     AOI_FILL_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
     AOI_VERTICES_LAYER_ID,
   ];
-  for (const id of topOrder) {
+  for (const id of aoiEditOrder) {
     if (map.getLayer(id)) {
       try {
-        map.moveLayer(id);
+        if (aoiBeforeId) {
+          map.moveLayer(id, aoiBeforeId);
+        } else {
+          map.moveLayer(id);
+        }
       } catch {
         // Ignore ordering errors during style transitions.
       }
@@ -936,6 +992,7 @@ export function WorkbenchGlobeMap({
   fitBbox,
   fitResetEpoch = 0,
   layers,
+  registryLayers,
   selectedSceneId = null,
   hoveredSceneId = null,
   hoverStore = null,
@@ -982,6 +1039,7 @@ export function WorkbenchGlobeMap({
   fitBbox?: Bbox | null;
   fitResetEpoch?: number;
   layers: GlobeLayers;
+  registryLayers?: readonly MapLayerRecord[];
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
   hoverStore?: SceneHoverStore | null;
@@ -1094,6 +1152,7 @@ export function WorkbenchGlobeMap({
   const projectionRef = useRef<MapLibreProjectionType>(projection);
   const isVisibleRef = useRef(isVisible);
   const layersRef = useRef(layers);
+  const registryLayersRef = useRef<readonly MapLayerRecord[] | undefined>(registryLayers);
   const drawModeRef = useRef(drawMode);
   const drawActiveRef = useRef(drawActive);
   const pointerRef = useRef<[number, number] | null | undefined>(undefined);
@@ -1118,6 +1177,8 @@ export function WorkbenchGlobeMap({
   const machineRef = useRef<AoiDrawStateMachine>(new AoiDrawStateMachine());
   const aoiControllerRef = useRef<AttachedAoiController | null>(null);
   const swipeControllerRef = useRef<MapLibreSwipeController | null>(null);
+  const reconcilerRef = useRef<MapLayerReconciler>(new MapLayerReconciler({ loadImage }));
+  reconcilerRef.current.setImageLoader(loadImage);
 
   const activeImageIdsRef = useRef<Map<string, string>>(new Map());
   const activeImageCoordsRef = useRef<Map<string, string>>(new Map());
@@ -1142,6 +1203,7 @@ export function WorkbenchGlobeMap({
   projectionRef.current = projection;
   isVisibleRef.current = isVisible;
   layersRef.current = layers;
+  registryLayersRef.current = registryLayers;
   drawModeRef.current = drawMode;
   drawActiveRef.current = drawActive;
   onSceneSelectRef.current = onSceneSelect;
@@ -1270,7 +1332,11 @@ export function WorkbenchGlobeMap({
         inflightImageLoadsRef.current.delete(sourceId);
       }
 
-      const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+      const anchor = map.getLayer(ANCHOR_RASTER_TOP)
+        ? ANCHOR_RASTER_TOP
+        : map.getLayer("globe-aoi-fill")
+          ? "globe-aoi-fill"
+          : undefined;
       const clampTileBounds = (bbox: Bbox): [number, number, number, number] => {
         const south = Math.max(-85.051129, Math.min(85.051129, bbox.south));
         const north = Math.max(-85.051129, Math.min(85.051129, bbox.north));
@@ -1375,7 +1441,11 @@ export function WorkbenchGlobeMap({
             const liveCoords = imageCoordinates(liveImg.bbox)[0]!.slice(0, 4);
             const liveCoordsSig = liveCoords.map((pt) => `${pt[0]},${pt[1]}`).join(";");
             const live = mapRef.current;
-            const liveAnchor = live.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+            const liveAnchor = live.getLayer(ANCHOR_RASTER_TOP)
+              ? ANCHOR_RASTER_TOP
+              : live.getLayer("globe-aoi-fill")
+                ? "globe-aoi-fill"
+                : undefined;
             const existing = live.getSource(sourceId);
             if (existing?.type === "image") {
               (existing as ImageSource).updateImage({ image: loaded, coordinates: liveCoords as never });
@@ -1401,8 +1471,9 @@ export function WorkbenchGlobeMap({
               live.setPaintProperty(sourceId, "raster-opacity", liveOpacity);
             }
             // Loading order is independent of the store. Re-stack every
-            // mounted raster (including tiles) in this generation's order.
-            orderRasterLayers(live, layersRef.current);
+            // mounted raster (legacy previews, tiles, and registry rasters) in
+            // this generation's unified bottom-to-top order.
+            orderRasterLayers(live, layersRef.current, registryLayersRef.current);
             ensureAoiOnTop(live);
             live.triggerRepaint?.();
           })
@@ -1431,6 +1502,7 @@ export function WorkbenchGlobeMap({
   const syncAllLayers = useCallback(
     (map: MapLibreMap) => {
       if (!styleReadyRef.current) return;
+      ensureMapLayerAnchors(map as never);
       const cur = layersRef.current;
       const aoiOpacity = Math.max(0, Math.min(1, cur.aoiOpacity ?? 1));
       const hasEditableAoiPolygon = Boolean(machineRef.current.snapshot().activePolygon);
@@ -1460,13 +1532,34 @@ export function WorkbenchGlobeMap({
       appliedHoveredIdRef.current = null;
       applySelectedInteractionState(map, selectedSceneIdRef.current);
       applyHoveredInteractionState(map, hoveredSceneIdRef.current);
-      syncRasterImages(map, cur.images);
-      syncGeeRasterLayers(map, cur.geeRasterLayers ?? [], activeGeeRasterIdsRef.current);
+      const ownedRegistryRasterIds = new Set<string>();
+      const ownedRegistryVectorIds = new Set<string>();
+      if (registryLayersRef.current) {
+        for (const rec of registryLayersRef.current) {
+          if (rec.renderKind === "vector_geojson") {
+            ownedRegistryVectorIds.add(rec.id);
+          } else if (rec.renderKind === "raster_tiles" || rec.renderKind === "raster_image") {
+            ownedRegistryRasterIds.add(rec.id);
+          }
+        }
+      }
+      const dedupedImages = ownedRegistryRasterIds.size > 0
+        ? cur.images.filter((img) => !img.id.startsWith("gee-preview-") || !ownedRegistryRasterIds.has(img.id.slice("gee-preview-".length)))
+        : cur.images;
+      const dedupedGeeRasters = ownedRegistryRasterIds.size > 0
+        ? (cur.geeRasterLayers ?? []).filter((layer) => !ownedRegistryRasterIds.has(layer.id))
+        : (cur.geeRasterLayers ?? []);
+      const dedupedGeeVectors = ownedRegistryVectorIds.size > 0
+        ? (cur.geeVectorLayers ?? []).filter((layer) => !ownedRegistryVectorIds.has(layer.id))
+        : (cur.geeVectorLayers ?? []);
+
+      syncRasterImages(map, dedupedImages);
+      syncGeeRasterLayers(map, dedupedGeeRasters, activeGeeRasterIdsRef.current);
       syncLocalPmTilesLayer(map, cur.localPmTiles, activePmTilesSigRef);
       syncExternalVectors(map, cur.externalVectors ?? [], activeExtVectorIdsRef.current);
       syncExternalVectors(
         map,
-        cur.geeVectorLayers ?? [],
+        dedupedGeeVectors,
         activeGeeVectorIdsRef.current,
         "globe-gee-vec-",
         { fill: "#38bdf8", line: "#0284c7", point: "#0ea5e9" },
@@ -1475,13 +1568,22 @@ export function WorkbenchGlobeMap({
 
       if (swipeControllerRef.current) {
         const swipe = cur.swipe;
+        const swipeBeforeLayerId = map.getLayer(ANCHOR_SWIPE_CLIP)
+          ? ANCHOR_SWIPE_CLIP
+          : map.getLayer(ANCHOR_RASTER_TOP)
+            ? ANCHOR_RASTER_TOP
+            : "globe-aoi-fill";
         swipeControllerRef.current.sync({
           enabled: Boolean(swipe?.enabled),
           leftLayer: swipe?.leftLayer ?? null,
           rightLayer: swipe?.rightLayer ?? null,
           positionPct: typeof swipePositionRef.current === "number" ? swipePositionRef.current : (swipe?.positionPct ?? 50),
-          beforeLayerId: "globe-aoi-fill",
+          beforeLayerId: swipeBeforeLayerId,
         });
+      }
+
+      if (registryLayersRef.current) {
+        reconcilerRef.current.reconcile(map as never, registryLayersRef.current);
       }
 
       if (isUiSmokeMode()) {
@@ -1514,7 +1616,7 @@ export function WorkbenchGlobeMap({
       if (drawActiveRef.current) {
         aoiControllerRef.current?.syncVisuals();
       }
-      orderRasterLayers(map, cur);
+      orderRasterLayers(map, { ...cur, images: dedupedImages }, registryLayersRef.current);
       ensureAoiOnTop(map);
       markUiSmoke("aoi_overlay_rendered", cur.aoi.features.length > 0);
     },
@@ -1947,6 +2049,10 @@ export function WorkbenchGlobeMap({
     [applyCameraFocus, emitStatus, loadImage],
   );
 
+  const handleBeforeStyleReload = useCallback(() => {
+    reconcilerRef.current.onBeforeStyleReload();
+  }, []);
+
   const handleStyleReady = useCallback(
     (map: MapLibreMap, nextStyleVersion: number) => {
       styleReadyRef.current = true;
@@ -1960,6 +2066,7 @@ export function WorkbenchGlobeMap({
       activeExtraVectorIdsRef.current.clear();
       activeGeeRasterIdsRef.current.clear();
       activePmTilesSigRef.current = "";
+      reconcilerRef.current.onBeforeStyleReload();
       syncAllLayers(map);
       emitStatus(map);
       setStyleVersion(nextStyleVersion);
@@ -1977,6 +2084,7 @@ export function WorkbenchGlobeMap({
     activeImageCoordsRef.current.clear();
     inflightImageLoadsRef.current.clear();
     imageLoadTokenRef.current.clear();
+    reconcilerRef.current.dispose(mapRef.current as never);
     cleanupListenersRef.current?.();
     cleanupListenersRef.current = null;
     aoiControllerRef.current?.detach();
@@ -1996,12 +2104,12 @@ export function WorkbenchGlobeMap({
     }
   }, []);
 
-  // Re-sync layers whenever `layers` or `styleVersion` changes.
+  // Re-sync layers whenever `layers`, `registryLayers`, or `styleVersion` changes.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReadyRef.current) return;
     syncAllLayers(map);
-  }, [layers, styleVersion, syncAllLayers]);
+  }, [layers, registryLayers, styleVersion, syncAllLayers]);
 
   // O(1) selected scene highlight via feature-state + tiny 1-feature overlay (zero setData on globe-scenes).
   useEffect(() => {
@@ -2238,6 +2346,7 @@ export function WorkbenchGlobeMap({
       resizeSuspended={resizeSuspended}
       loadRuntime={wrappedLoadRuntime}
       onMapReady={handleMapReady}
+      onBeforeStyleReload={handleBeforeStyleReload}
       onStyleReady={handleStyleReady}
       onMapDispose={handleMapDispose}
       onError={onError}

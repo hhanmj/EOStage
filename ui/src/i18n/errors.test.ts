@@ -59,11 +59,22 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     explainActionError({ code: "guest_vision_unavailable" }, "FALLBACK"),
     guest_vision_unavailable,
   );
-  const { ASF_QUERY_INVALID, ...bridge } = zh.bridge;
+  const {
+    ASF_QUERY_INVALID,
+    OPEN_SCIENCE_INVALID_REQUEST,
+    OPEN_SCIENCE_UNSUPPORTED_REPO,
+    OPEN_SCIENCE_BLOCKED_URL,
+    OPEN_SCIENCE_UPSTREAM_ERROR,
+    ...bridge
+  } = zh.bridge;
   assert.deepEqual(bridge, fixture.bridge);
   assert.equal(ASF_QUERY_INVALID, "当前 SAR 检索条件无效，请检查当前数据集的筛选条件。");
+  assert.equal(OPEN_SCIENCE_INVALID_REQUEST, "开放科学检索条件或参数无效，请检查关键词、时间范围、空间范围或标识符后重试。");
+  assert.equal(OPEN_SCIENCE_UNSUPPORTED_REPO, "当前 DOI 或数据集链接暂不支持自动解析文件清单（目前支持 Zenodo 与 Figshare）。");
+  assert.equal(OPEN_SCIENCE_BLOCKED_URL, "开放科学数据源或文件链接未通过安全校验，请求已安全停止。");
+  assert.equal(OPEN_SCIENCE_UPSTREAM_ERROR, "开放科学数据源服务暂时不可用或返回了异常响应，请检查网络与代理设置后稍后重试。");
   assert.equal(Object.keys(zh.explanations).length, 35);
-  assert.equal(Object.keys(zh.bridge).length, 258);
+  assert.equal(Object.keys(zh.bridge).length, 262);
 });
 
 test("zh-CN explainErrorCode, formatErrorWithCode and explainActionError match previous output for every code", () => {
@@ -150,6 +161,10 @@ test("shell message_key maps to its zh-CN text; unknown keys stay unmapped", () 
   assert.equal(explainMessageKey("application_service.gacos_task_failed"), fixture.bridge.GACOS_TASK_FAILED);
   assert.equal(explainMessageKey("shell.origin_not_allowed"), "当前页面来源未获准调用桌面功能，请重新打开 EOStage 窗口。");
   assert.equal(explainMessageKey("compat_worker.operation_failed"), "兼容组件操作失败，请重试；若持续出现，请修复或重新安装 EOStage 组件。");
+  assert.equal(explainMessageKey("open_science.invalid_request"), zh.bridge.OPEN_SCIENCE_INVALID_REQUEST);
+  assert.equal(explainMessageKey("open_science.unsupported_repository"), zh.bridge.OPEN_SCIENCE_UNSUPPORTED_REPO);
+  assert.equal(explainMessageKey("open_science.blocked_url"), zh.bridge.OPEN_SCIENCE_BLOCKED_URL);
+  assert.equal(explainMessageKey("open_science.upstream_error"), zh.bridge.OPEN_SCIENCE_UPSTREAM_ERROR);
   for (const key of ["fixture-sensitive", "disk_low", "shell.unknown", "shell.origin_not_allowed.extra", "toString.call", "", "ASF 认证不可用"]) {
     assert.equal(explainMessageKey(key), null, key);
   }

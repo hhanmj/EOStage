@@ -30,6 +30,7 @@ import type {
   AgentQuestionStatus,
   AgentWorkspaceSyncAction,
   AgentExportCard,
+  AgentMcpUiCard,
 } from "../../lib/generated/v3-contracts.ts";
 import { t } from "../../i18n/index.ts";
 import { normalizeCardApproval } from "./approvalLogic.ts";
@@ -474,6 +475,24 @@ export function classifyStreamEvents(
           typeof (candidate as Record<string, unknown>).format === "string"
             ? (candidate as AgentExportCard)
             : null;
+        const uiCandidate = payload.ui_card;
+        const ui_card: AgentMcpUiCard | null =
+          uiCandidate &&
+          typeof uiCandidate === "object" &&
+          !Array.isArray(uiCandidate) &&
+          typeof (uiCandidate as Record<string, unknown>).connector_id === "string" &&
+          typeof (uiCandidate as Record<string, unknown>).resource_uri === "string" &&
+          typeof (uiCandidate as Record<string, unknown>).tool_name === "string"
+            ? {
+                connector_id: String((uiCandidate as Record<string, unknown>).connector_id),
+                resource_uri: String((uiCandidate as Record<string, unknown>).resource_uri),
+                tool_name: String((uiCandidate as Record<string, unknown>).tool_name),
+                display_mode:
+                  (uiCandidate as Record<string, unknown>).display_mode === "aux_pane"
+                    ? "aux_pane"
+                    : "inline",
+              }
+            : null;
         const web_sources = parseVerifiedWebSources(payload.web_sources);
 
         const roundPayload: StreamToolRoundPayload = {
@@ -493,6 +512,7 @@ export function classifyStreamEvents(
           ...(preview_provider !== undefined ? { preview_provider } : {}),
           ...(preview_display_name !== undefined ? { preview_display_name } : {}),
           ...(export_card ? { export_card } : {}),
+          ...(ui_card ? { ui_card } : {}),
           ...(web_sources ? { web_sources } : {}),
         };
 
@@ -547,6 +567,7 @@ export function classifyStreamEvents(
                 ? { preview_display_name: prevRound.preview_display_name }
                 : {}),
               ...(roundPayload.export_card ? { export_card: roundPayload.export_card } : {}),
+              ...(roundPayload.ui_card ? { ui_card: roundPayload.ui_card } : {}),
             };
           }
           recomputeGroupStatus(existingGroupForCall);

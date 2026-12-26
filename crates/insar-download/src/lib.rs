@@ -382,6 +382,7 @@ pub use production_worker::{
     nisar_subset_v2_recovery_workspace_root_for, BurstPrewarmStats, EarthdataSessionOwner,
     ProductionDownloadWorker, ProductionWorkerError,
 };
+pub use redirect_policy::default_redirect_target_allowed;
 pub use resolver_execution::{
     classify_frozen_execution, route_frozen_execution, FrozenExecution, ResolverExecutionError,
     ResolverExecutionRuntime,
