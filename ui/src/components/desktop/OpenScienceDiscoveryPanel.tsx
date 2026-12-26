@@ -518,8 +518,24 @@ export function OpenScienceDiscoveryPanel({
                 </span>
               ))}
             </div>
-            <span className="tabular-nums font-medium text-sp-text-secondary">
-              {t("panels.catalogModal.openScienceHitsCount", { count: response.hits.length })}
+            <span
+              data-testid="open-science-hits-summary"
+              className="tabular-nums font-medium text-sp-text-secondary"
+            >
+              {(() => {
+                const totalSourceHits = response.per_source_status.reduce(
+                  (sum, st) => sum + (st.ok ? st.hit_count : 0),
+                  0
+                );
+                return totalSourceHits > response.hits.length
+                  ? t("panels.catalogModal.openScienceHitsCountCapped", {
+                      shown: response.hits.length,
+                      total: totalSourceHits,
+                    })
+                  : t("panels.catalogModal.openScienceHitsCount", {
+                      count: response.hits.length,
+                    });
+              })()}
             </span>
           </div>
         )}
@@ -597,6 +613,18 @@ export function OpenScienceDiscoveryPanel({
               ? t("panels.catalogModal.openScienceCopiedDoi")
               : t("panels.catalogModal.openScienceCopyDoi");
 
+            const sourceLabel = SOURCE_LABELS[hit.source];
+            const trimmedPublisher = hit.publisher?.trim() ?? "";
+            const showPublisher =
+              trimmedPublisher.length > 0 &&
+              trimmedPublisher.toLowerCase() !== sourceLabel.toLowerCase() &&
+              trimmedPublisher.toLowerCase() !== hit.source.toLowerCase();
+            const rawLicense = hit.license?.trim() ?? "";
+            const displayLicense =
+              rawLicense.length > 0 && /^(cc|mit|gpl|lgpl|agpl|bsd|mpl|isc|ogl|odc|pddl|apache)[-0-9a-z.+]*$/i.test(rawLicense)
+                ? rawLicense.toUpperCase()
+                : rawLicense;
+
             return (
               <div
                 key={`${hit.source}-${hit.id}`}
@@ -607,21 +635,21 @@ export function OpenScienceDiscoveryPanel({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5 mb-1">
                       <span className="px-2 py-0.5 rounded-full border border-sp-line bg-sp-surface-muted text-xs font-medium text-sp-text-secondary">
-                        {SOURCE_LABELS[hit.source]}
+                        {sourceLabel}
                       </span>
                       {hit.publication_year && (
                         <span className="text-xs text-sp-text-muted tabular-nums">
                           {hit.publication_year}
                         </span>
                       )}
-                      {hit.publisher && (
+                      {showPublisher && (
                         <span className="text-xs text-sp-text-muted truncate max-w-[200px]">
-                          · {hit.publisher}
+                          · {trimmedPublisher}
                         </span>
                       )}
-                      {hit.license && (
+                      {displayLicense && (
                         <span className="px-1.5 py-0.5 rounded border border-sp-line bg-sp-surface text-xs text-sp-text-secondary">
-                          {hit.license}
+                          {displayLicense}
                         </span>
                       )}
                       {hit.vertical_datum && (

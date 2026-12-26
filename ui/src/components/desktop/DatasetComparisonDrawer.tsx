@@ -117,29 +117,19 @@ export function DatasetComparisonDrawer({
       data-testid="catalog-comparison-drawer"
       className="flex-1 min-w-0 flex flex-col bg-sp-surface overflow-hidden"
     >
-      <div className="shrink-0 h-11 px-4 border-b border-sp-line bg-sp-surface-muted/70 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="catalog-comparison-back-btn"
-            onClick={onClose}
-            className="h-7 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>{t("panels.catalogModal.compareDrawerClose")}</span>
-          </button>
-          <h3 className="text-sm font-semibold text-sp-text m-0">
-            {t("panels.catalogModal.compareDrawerTitle")}
-          </h3>
-        </div>
+      <div className="shrink-0 h-11 px-4 border-b border-sp-line bg-sp-surface-muted/70 flex items-center gap-2">
         <button
           type="button"
+          data-testid="catalog-comparison-back-btn"
           onClick={onClose}
-          aria-label={t("panels.catalogModal.close")}
-          className="p-1 rounded text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+          className="h-7 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
         >
-          <X className="h-4 w-4" />
+          <ArrowLeft className="h-3.5 w-3.5" />
+          <span>{t("panels.catalogModal.compareDrawerClose")}</span>
         </button>
+        <h3 className="text-sm font-semibold text-sp-text m-0">
+          {t("panels.catalogModal.compareDrawerTitle")}
+        </h3>
       </div>
 
       <div className="flex-1 min-h-0 overflow-auto p-4">

@@ -676,3 +676,94 @@ test("[P1-5][P2-1][P2-2] DataSourceCatalogModal enforces category scoping, radar
   fireEvent.click(view.getByTestId("catalog-facet-datum-egm2008"));
   assert.equal(view.queryByRole("button", { name: "C-Band" }), null);
 });
+
+test("Visual QC R1 fixes: comparison drawer removes duplicate header close button, federated summary reconciles capped count, and duplicate Zenodo publisher is hidden", async () => {
+  window.localStorage.setItem("eostage.locale", "zh-CN");
+  const modalView = render(
+    <DataSourceCatalogModal
+      isOpen
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="dem.cop30.v1"
+      onClose={() => {}}
+      onSelectSource={() => {}}
+    />
+  );
+
+  // Select 2 DEMs and open comparison drawer
+  fireEvent.click(modalView.getByTestId("catalog-nav-primary-dem"));
+  fireEvent.click(modalView.getByTestId("catalog-compare-btn-dem.cop30.v1"));
+  fireEvent.click(modalView.getByTestId("catalog-compare-btn-dem.nisar-dem.v1"));
+  fireEvent.click(modalView.getByTestId("catalog-open-comparison-btn"));
+
+  const drawer = modalView.getByTestId("catalog-comparison-drawer");
+  assert.ok(drawer.querySelector('[data-testid="catalog-comparison-back-btn"]'));
+  // Only the outer modal header has a close button; drawer header must not render a duplicate close ×
+  assert.equal(drawer.querySelector('button[aria-label="关闭"]'), null);
+  cleanup();
+
+  // Open Science panel: 20 + 20 + 20 = 60 across sources while merged hits shows 1
+  const mockInvoker: OpenScienceInvoker = async (command) => {
+    if (command === "open_science_search") {
+      const resp: OpenScienceSearchResponse = {
+        total: 1,
+        warnings: [],
+        per_source_status: [
+          { source: "datacite", ok: true, hit_count: 20, total_available: 20, elapsed_ms: 20, error: null },
+          { source: "zenodo", ok: true, hit_count: 20, total_available: 20, elapsed_ms: 20, error: null },
+          { source: "figshare", ok: true, hit_count: 20, total_available: 20, elapsed_ms: 20, error: null },
+          { source: "stac_index", ok: true, hit_count: 0, total_available: 0, elapsed_ms: 10, error: null },
+        ],
+        hits: [
+          {
+            source: "zenodo",
+            id: "z-dup-pub",
+            title: "InSAR Velocity Field",
+            description: "Interferometric velocity field.",
+            authors: ["A. Researcher"],
+            publication_year: 2016,
+            publisher: "Zenodo",
+            license: "cc-by-4.0",
+            doi: "10.5281/zenodo.9999",
+            landing_url: ["https", "//zenodo.org/records/9999"].join(":"),
+            bbox: null,
+            vertical_datum: null,
+            file_count: 1,
+            total_size_bytes: 1024,
+            files_loaded: false,
+            files: [],
+            tags: ["insar"],
+          },
+        ],
+      };
+      return resp;
+    }
+    throw new Error(`unexpected command: ${command}`);
+  };
+
+  const panelView = render(
+    <DataSourceCatalogModal
+      isOpen
+      initialCategory="open-science"
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="dem.cop30.v1"
+      openScienceInvoker={mockInvoker}
+      onClose={() => {}}
+      onSelectSource={() => {}}
+    />
+  );
+
+  fireEvent.change(panelView.getByTestId("open-science-query-input"), {
+    target: { value: "insar" },
+  });
+  await act(async () => {
+    fireEvent.click(panelView.getByTestId("open-science-search-submit-btn"));
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
+  const summaryText = panelView.getByTestId("open-science-hits-summary").textContent ?? "";
+  assert.ok(summaryText.includes("1") && summaryText.includes("60"), `expected capped summary 1/60, got: ${summaryText}`);
+
+  const cardText = panelView.getByTestId("open-science-hit-z-dup-pub").textContent ?? "";
+  assert.equal(cardText.includes("· Zenodo"), false, `duplicate Zenodo publisher should be hidden: ${cardText}`);
+  assert.ok(cardText.includes("CC-BY-4.0"), `license should be normalized to uppercase CC-BY-4.0: ${cardText}`);
+});
