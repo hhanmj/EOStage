@@ -130,28 +130,50 @@ export function formatOpenScienceError(err: unknown): string {
   return formatBridgeErrorValue(err);
 }
 
+function isRepoLandingUrl(safeUrl: string | null): boolean {
+  if (!safeUrl) return false;
+  try {
+    const host = new URL(safeUrl).hostname.toLowerCase();
+    return (
+      host === "zenodo.org" ||
+      host.endsWith(".zenodo.org") ||
+      host === "figshare.com" ||
+      host.endsWith(".figshare.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isResolvableDataCiteHit(hit: OpenScienceDatasetHit): boolean {
   const doi = (hit.doi ?? "").trim().toLowerCase();
   if (doi.startsWith("10.5281/zenodo.") || doi.startsWith("10.6084/m9.figshare.")) {
     return true;
   }
+  return isRepoLandingUrl(sanitizeOpenScienceHttpsUrl(hit.landing_url));
+}
+
+export function normalizeOpenScienceResolveTarget(hit: OpenScienceDatasetHit): string {
+  const doi = (hit.doi ?? "").trim();
+  const doiLower = doi.toLowerCase();
   const safeUrl = sanitizeOpenScienceHttpsUrl(hit.landing_url);
-  if (safeUrl) {
-    try {
-      const host = new URL(safeUrl).hostname.toLowerCase();
-      if (
-        host === "zenodo.org" ||
-        host.endsWith(".zenodo.org") ||
-        host === "figshare.com" ||
-        host.endsWith(".figshare.com")
-      ) {
-        return true;
-      }
-    } catch {
-      // ignore invalid URL
+  if (hit.source === "datacite") {
+    if (doiLower.startsWith("10.5281/zenodo.") || doiLower.startsWith("10.6084/m9.figshare.")) {
+      return doi;
+    }
+    if (safeUrl && isRepoLandingUrl(safeUrl)) {
+      return safeUrl;
+    }
+    if (doi) return doi;
+  } else {
+    if (doi) return doi;
+    if (safeUrl && isRepoLandingUrl(safeUrl)) {
+      return safeUrl;
     }
   }
-  return false;
+  const rawId = (hit.id ?? "").trim();
+  const stripped = rawId.replace(/^(?:zenodo|figshare|datacite|stac_index):/i, "").trim();
+  return stripped || safeUrl || rawId;
 }
 
 function toOpenScienceBbox(bbox?: Bbox | null): OpenScienceBbox | undefined {
@@ -325,7 +347,7 @@ export function OpenScienceDiscoveryPanel({
       return;
     }
 
-    const doiOrId = (hit.doi || hit.id).trim();
+    const doiOrId = normalizeOpenScienceResolveTarget(hit);
     if (!doiOrId) return;
 
     const gen = fileResolveGenRef.current;

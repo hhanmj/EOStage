@@ -1707,6 +1707,7 @@ export function DataSourceCatalogModal({
                       if (!item.disabled) handleConfirmSelect(item);
                     }}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === " ") {
                         e.preventDefault();
                         setHighlightedId(item.resourceId);
@@ -1780,6 +1781,11 @@ export function DataSourceCatalogModal({
                               e.stopPropagation();
                               handleTogglePin(item.resourceId);
                             }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.stopPropagation();
+                              }
+                            }}
                             className={cn(
                               "h-6 w-6 rounded-[6px] inline-flex items-center justify-center border transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                               isPinned
@@ -1811,6 +1817,11 @@ export function DataSourceCatalogModal({
                             onClick={(e) => {
                               e.stopPropagation();
                               handleToggleCompare(item.resourceId);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.stopPropagation();
+                              }
                             }}
                             className={cn(
                               "h-6 w-6 rounded-[6px] inline-flex items-center justify-center border transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",

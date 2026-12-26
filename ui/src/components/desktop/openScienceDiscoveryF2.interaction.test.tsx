@@ -767,3 +767,132 @@ test("Visual QC R1 fixes: comparison drawer removes duplicate header close butto
   assert.equal(cardText.includes("· Zenodo"), false, `duplicate Zenodo publisher should be hidden: ${cardText}`);
   assert.ok(cardText.includes("CC-BY-4.0"), `license should be normalized to uppercase CC-BY-4.0: ${cardText}`);
 });
+
+test("Codex P2 fixes: Enter/Space on pin/compare buttons never triggers row selection, and file resolution normalizes namespaced IDs and DataCite repo URLs", async () => {
+  let selectedCount = 0;
+  let closedCount = 0;
+  const view = render(
+    <DataSourceCatalogModal
+      isOpen
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="science.sentinel-1.slc.v1"
+      onClose={() => {
+        closedCount += 1;
+      }}
+      onSelectSource={() => {
+        selectedCount += 1;
+      }}
+    />
+  );
+
+  fireEvent.click(view.getByTestId("catalog-nav-primary-dem"));
+  const pinBtn = view.getByTestId("catalog-pin-btn-dem.cop30.v1");
+  const compareBtn = view.getByTestId("catalog-compare-btn-dem.cop30.v1");
+
+  // Pressing Enter or Space while focused on nested pin/compare buttons must NOT bubble into row confirm/select
+  fireEvent.keyDown(pinBtn, { key: "Enter", bubbles: true });
+  fireEvent.keyDown(pinBtn, { key: " ", bubbles: true });
+  fireEvent.keyDown(compareBtn, { key: "Enter", bubbles: true });
+  fireEvent.keyDown(compareBtn, { key: " ", bubbles: true });
+  assert.equal(selectedCount, 0, "Enter/Space on nested pin/compare buttons must not select row");
+  assert.equal(closedCount, 0, "Enter/Space on nested pin/compare buttons must not close modal");
+  cleanup();
+
+  // File resolution normalizes namespaced IDs (`figshare:45678`) and DataCite Zenodo landing URLs
+  const resolveCalls: Array<{ doi_or_id: string; source?: string }> = [];
+  const zenodoUrl = ["https", "//zenodo.org/records/778899"].join(":");
+  const mockInvoker: OpenScienceInvoker = async (command, args) => {
+    if (command === "open_science_search") {
+      const resp: OpenScienceSearchResponse = {
+        total: 2,
+        warnings: [],
+        per_source_status: [
+          { source: "figshare", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 10, error: null },
+          { source: "datacite", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 10, error: null },
+        ],
+        hits: [
+          {
+            source: "figshare",
+            id: "figshare:45678",
+            title: "Figshare Hit Without DOI",
+            description: "No DOI and no landing URL.",
+            authors: [],
+            publication_year: 2024,
+            publisher: "Figshare",
+            license: null,
+            doi: null,
+            landing_url: null,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 1,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            tags: [],
+          },
+          {
+            source: "datacite",
+            id: "datacite:non-zenodo-doi",
+            title: "DataCite Hit Resolvable Via Zenodo URL",
+            description: "Institutional DOI pointing to Zenodo record.",
+            authors: [],
+            publication_year: 2025,
+            publisher: "Institute",
+            license: null,
+            doi: "10.9999/inst.1234",
+            landing_url: zenodoUrl,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 0,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            tags: [],
+          },
+        ],
+      };
+      return resp;
+    }
+    if (command === "open_science_resolve_files") {
+      const req = ((args as Record<string, unknown>)?.request ?? args) as Record<string, unknown>;
+      resolveCalls.push({
+        doi_or_id: String(req?.doi_or_id ?? ""),
+        source: String(req?.source ?? ""),
+      });
+      return {
+        doi_or_id: String(req?.doi_or_id ?? ""),
+        source: "zenodo",
+        files: [],
+      } as OpenScienceFilesResponse;
+    }
+    throw new Error(`unexpected command: ${command}`);
+  };
+
+  const panelView = render(
+    <DataSourceCatalogModal
+      isOpen
+      initialCategory="open-science"
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="dem.cop30.v1"
+      openScienceInvoker={mockInvoker}
+      onClose={() => {}}
+      onSelectSource={() => {}}
+    />
+  );
+
+  fireEvent.change(panelView.getByTestId("open-science-query-input"), { target: { value: "dem" } });
+  await act(async () => {
+    fireEvent.click(panelView.getByTestId("open-science-search-submit-btn"));
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
+  await act(async () => {
+    fireEvent.click(panelView.getByTestId("open-science-files-toggle-figshare:45678"));
+    fireEvent.click(panelView.getByTestId("open-science-files-toggle-datacite:non-zenodo-doi"));
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
+  assert.equal(resolveCalls.length, 2);
+  assert.equal(resolveCalls[0].doi_or_id, "45678", "figshare:45678 must strip namespaced prefix");
+  assert.equal(resolveCalls[1].doi_or_id, zenodoUrl, "DataCite hit resolvable via Zenodo URL must pass landing URL");
+});
