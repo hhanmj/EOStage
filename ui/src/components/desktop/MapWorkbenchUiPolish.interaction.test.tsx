@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import React from "react";
 import { JSDOM } from "jsdom";
-import { cleanup, render, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "http://localhost/",
@@ -174,8 +174,11 @@ test("Left panel localizes Ascending/Descending in zh-CN, renders non-truncated 
   const extentInput = view.getByLabelText("空间范围") as HTMLInputElement;
   assert.equal(extentInput.value.includes("km²"), false, "AOI input must not stuff km² inside input value");
 
-  // 1c: Bottom fade overlay & Chinese+number spacing on date presets
-  assert.ok(view.getByTestId("conditions-bottom-fade"));
+  // 1c: Bottom fade overlay matches panel surface (#fafafa / #141416) & Chinese+number spacing on date presets
+  const bottomFade = view.getByTestId("conditions-bottom-fade");
+  assert.ok(bottomFade.className.includes("from-[#fafafa]"));
+  assert.ok(bottomFade.className.includes("dark:from-[#141416]"));
+  assert.equal(bottomFade.className.includes("from-sp-canvas"), false);
   assert.ok(view.getByRole("button", { name: "近 3 月" }));
   assert.ok(view.getByRole("button", { name: "近 1 年" }));
 
@@ -186,17 +189,25 @@ test("Left panel localizes Ascending/Descending in zh-CN, renders non-truncated 
   assert.equal(s1aBtn.className.includes("bg-sp-selected"), true);
 });
 
-test("Right panel 0-scene empty state hides disabled batch toolbars, sort/filter bars, footer bar, and redundant currentConditions header", () => {
+test("Right panel 0-scene empty state hides batch toolbars & non-SAR footer, while keeping SAR companion trigger accessible and resetting stale popover", () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
-  const view = render(
+  const opticalEmpty = render(
     <I18nProvider>
       <ManualWorkbench
         {...baseWorkbenchProps({
+          activeResourceId: "science.sentinel-2.l2a.v1",
+          availableSources: [
+            {
+              resource_id: "science.sentinel-2.l2a.v1",
+              display_name_zh: "Sentinel-2 L2A",
+              family: "optical",
+            } as ManualWorkbenchProps["availableSources"][number],
+          ],
           scenes: [],
           resultTotalCount: 0,
           activeSourceView: {
-            resource_id: "sar.sentinel-1.slc.v1",
-            batch_id: "batch-empty-1",
+            resource_id: "science.sentinel-2.l2a.v1",
+            batch_id: "batch-empty-opt",
             searched_at: new Date().toISOString(),
             item_count: 0,
             last_error: null,
@@ -205,14 +216,53 @@ test("Right panel 0-scene empty state hides disabled batch toolbars, sort/filter
       />
     </I18nProvider>,
   );
+  assert.equal(opticalEmpty.queryByTestId("btn-send-workbench-to-agent"), null);
+  assert.equal(opticalEmpty.queryByTestId("select-current-page"), null);
+  assert.equal(opticalEmpty.queryByTestId("result-quick-filter-bar"), null);
+  assert.equal(opticalEmpty.queryByTestId("results-footer-bar"), null);
+  assert.equal(opticalEmpty.queryByLabelText("本次条件"), null);
+  assert.ok(opticalEmpty.getByText("当前条件下未找到匹配影像"));
+  cleanup();
 
-  // 2a: Zero-scene state de-noised
-  assert.equal(view.queryByTestId("btn-send-workbench-to-agent"), null);
-  assert.equal(view.queryByTestId("select-current-page"), null);
-  assert.equal(view.queryByTestId("result-quick-filter-bar"), null);
-  assert.equal(view.queryByTestId("results-footer-bar"), null);
-  assert.equal(view.queryByLabelText("本次条件"), null);
-  assert.ok(view.getByText("当前条件下未找到匹配影像"));
+  // SAR 0-scene keeps minimal companion-only footer so standalone 30m DEM AOI download & Jump-to-GACOS remain accessible
+  const sarProps = baseWorkbenchProps({
+    scenes: [makeSarScene(1)],
+    resultTotalCount: 1,
+    onTriggerStandaloneCompanion: () => {},
+    onJumpToGacos: () => {},
+  });
+  const sarView = render(
+    <I18nProvider>
+      <ManualWorkbench {...sarProps} />
+    </I18nProvider>,
+  );
+  fireEvent.click(sarView.getByTestId("btn-companion-download"));
+  assert.ok(sarView.getByTestId("companion-download-popover"));
+
+  // Transitioning to 0 scenes resets stale companionPopoverOpen to false while keeping btn-companion-download accessible
+  sarView.rerender(
+    <I18nProvider>
+      <ManualWorkbench
+        {...sarProps}
+        scenes={[]}
+        resultTotalCount={0}
+        activeSourceView={{
+          resource_id: "science.sentinel-1.standard.v1",
+          batch_id: "batch-empty-sar",
+          searched_at: new Date().toISOString(),
+          item_count: 0,
+          last_error: null,
+        } as ManualWorkbenchProps["activeSourceView"]}
+      />
+    </I18nProvider>,
+  );
+  assert.equal(sarView.queryByTestId("companion-download-popover"), null, "stale popover resets when scenes drop to 0");
+  assert.equal(sarView.queryByTestId("btn-send-workbench-to-agent"), null);
+  const companionFooter = sarView.getByTestId("results-footer-bar");
+  assert.equal(companionFooter.getAttribute("data-companion-only"), "true");
+  fireEvent.click(sarView.getByTestId("btn-companion-download"));
+  assert.ok(sarView.getByTestId("companion-download-popover"), "0-scene SAR companion popover still opens on click");
+  assert.ok(sarView.getByTestId("btn-jump-to-gacos"));
 });
 
 test("Single-scene SAR card eliminates batch orbit copy & duplicate blue dot, uses Radar placeholder, and softens companion button border", () => {
@@ -291,7 +341,7 @@ test("Select-all deduplicates 全选本页 when all results are already loaded (
   assert.ok(partialView.getByTestId("select-current-page"));
 });
 
-test("MiddleTruncateText preserves extensions via filenameTruncate without stray leading space in tail", () => {
+test("MiddleTruncateText preserves extensions, ignores decimal titles, and keeps NFD grapheme clusters intact", () => {
   const filename = "S1A_IW_SLC__1SDV_20261223T101112_062000_07A1B2_9F1C.SAFE.zip";
   const [head, tail] = splitMiddleEllipsis(filename, 12);
   assert.ok(head.length > 0 && tail.endsWith(".zip"));
@@ -303,8 +353,42 @@ test("MiddleTruncateText preserves extensions via filenameTruncate without stray
   assert.equal(/^\s/.test(t2), false, "tail must strip/shift past leading whitespace");
   assert.equal(h2 + t2, spaced);
 
+  // Decimal earthquake title must NOT be misclassified as a file extension
+  const quakeTitle = "M 5.8 - 14.5 km NNW of Ridgecrest";
+  const [qHead, qTail] = splitMiddleEllipsis(quakeTitle, 10);
+  assert.equal(qHead + qTail, quakeTitle);
+  assert.equal(qTail.length <= 10, true, `decimal title tail should stay within suffixLength, got: ${qTail}`);
+
+  // macOS NFD combining dakuten (\u3099) must never be orphaned at the start of tail
+  const nfdJapanese = "データ_か\u3099き\u3099く\u3099け\u3099こ\u3099_さ\u3099し\u3099す\u3099せ\u3099そ\u3099_2026.tif";
+  const [jHead, jTail] = splitMiddleEllipsis(nfdJapanese, 10);
+  assert.equal(jHead + jTail, nfdJapanese);
+  assert.equal(/^[\u3099\u309A]/.test(jTail), false, "tail must never start with a stray combining mark");
+
   const view = render(<MiddleTruncateText text={filename} />);
   assert.equal(view.container.textContent, filename);
+});
+
+test("Notice deduplication hides inlineToolResult when results column is expanded, but preserves it when results column is collapsed", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  const msg = "当前区域无可用归档（归档起始于 2024-01）";
+  const view = render(
+    <I18nProvider>
+      <ManualWorkbench
+        {...baseWorkbenchProps({
+          layoutWidth: 1440,
+          inlineToolResult: { ok: true, message: msg },
+          taskOutcomeNotice: { tone: "neutral", text: msg },
+        })}
+      />
+    </I18nProvider>,
+  );
+  // Expanded 2-column layout: notice appears exactly once (in right panel, not duplicated in left panel)
+  assert.equal(view.getAllByText(msg).length, 1);
+
+  // Collapse results column: left panel fallback shows inlineToolResult so feedback is never lost
+  fireEvent.click(view.getByRole("button", { name: "收起结果" }));
+  assert.equal(view.getAllByText(msg).length, 1);
 });
 
 test("ThumbnailSlot renders calm Radar glyph for SAR scenes without quicklooks", () => {
@@ -319,11 +403,11 @@ test("ThumbnailSlot renders calm Radar glyph for SAR scenes without quicklooks",
   assert.equal(slot.querySelector(".lucide-image-off"), null);
 });
 
-test("Static hygiene: SWOT L2 banner deduplicated, dark-mode disabled button uses muted zinc, and map legend spacing refined", () => {
-  const desktopSrc = fs.readFileSync(path.join(uiSrcDir, "components/desktop/DesktopWorkbench.tsx"), "utf8");
+test("Static hygiene: notice deduplication in ManualWorkbench, dark-mode disabled button uses muted zinc, and map legend spacing refined", () => {
+  const manualSrc = fs.readFileSync(path.join(uiSrcDir, "components/desktop/ManualWorkbench.tsx"), "utf8");
   assert.ok(
-    desktopSrc.includes("if (showRightNotice)") && desktopSrc.includes("setInlineToolResult(null)"),
-    "DesktopWorkbench must clear inlineToolResult when showing right-panel taskOutcomeNotice",
+    manualSrc.includes("!columnLayout.collapsed.results && Boolean(taskOutcomeNotice) ? null : inlineToolResult"),
+    "ManualWorkbench must suppress duplicate inlineToolResult only while results column is expanded and taskOutcomeNotice is set",
   );
 
   const cssSrc = fs.readFileSync(path.join(uiSrcDir, "index.css"), "utf8");

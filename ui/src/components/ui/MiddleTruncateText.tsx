@@ -1,6 +1,8 @@
 import React from "react";
 import { cn } from "@/lib/utils";
-import { splitFilenameMiddle } from "@/lib/filenameTruncate";
+import { segmentGraphemes, splitFilenameMiddle } from "@/lib/filenameTruncate";
+
+const FILE_EXTENSION_RE = /\.[A-Za-z0-9]{1,10}(?:\.[A-Za-z0-9]{1,6})?$/;
 
 /**
  * Splits a long filename or identifier into `[head, tail]` so CSS `truncate`
@@ -13,14 +15,14 @@ export function splitMiddleEllipsis(
   suffixLength = 12
 ): [string, string] {
   if (!value) return ["", ""];
-  const chars = Array.from(value);
+  const chars = segmentGraphemes(value);
   if (chars.length <= suffixLength + 6) {
     return [value, ""];
   }
-  const dotIdx = chars.lastIndexOf(".");
-  const hasExt = dotIdx > 0 && chars.length - dotIdx >= 2 && chars.length - dotIdx <= 12;
-  if (hasExt) {
-    const extLen = chars.length - dotIdx;
+  const extMatch = FILE_EXTENSION_RE.exec(value);
+  const hasExt = Boolean(extMatch && extMatch.index > 0);
+  if (hasExt && extMatch) {
+    const extLen = segmentGraphemes(extMatch[0]).length;
     const extraStem = Math.max(4, suffixLength - extLen);
     const [rawHead, rawTail] = splitFilenameMiddle(value, extraStem);
     if (rawTail) {

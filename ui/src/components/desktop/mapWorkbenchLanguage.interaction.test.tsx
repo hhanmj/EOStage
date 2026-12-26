@@ -222,9 +222,12 @@ test("Switching locale live from zh-CN to ja updates mounted ManualWorkbench mem
   assert.equal(bodyText.includes("已缓存"), false);
   assert.equal(bodyText.includes("今回の条件"), false);
   assert.ok(bodyText.includes("0 件選択済み"));
-  // 0-scene empty state hides disabled batch action toolbar and sort header
+  // 0-scene empty state hides disabled batch action toolbar and sort header, while keeping SAR companion trigger accessible
   assert.equal(view.queryByTestId("btn-nisar-subset-download"), null);
-  assert.equal(view.queryByTestId("results-footer-bar"), null);
+  assert.equal(view.getByTestId("results-footer-bar").getAttribute("data-companion-only"), "true");
+  assert.equal(view.queryByTestId("btn-download-selected"), null);
+  assert.equal(view.queryByTestId("btn-export-links"), null);
+  assert.ok(view.getByTestId("btn-companion-download"));
   assert.ok(bodyText.includes("条件に一致する画像が見つかりませんでした"));
   assert.ok(bodyText.includes("条件をリセット"));
   assert.ok(bodyText.includes("NISAR Sバンド SAR"));

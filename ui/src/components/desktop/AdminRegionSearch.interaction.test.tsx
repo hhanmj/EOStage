@@ -143,7 +143,8 @@ test("click replaces AOI and undo restores previous geometry, label, and bbox", 
       resolve: async (value) => ({ ...value, geometry: newGeometry }),
     }}
   />);
-  assert.equal((view.getByRole("textbox", { name: "空间范围" }) as HTMLInputElement).value, "武汉市 · 8,569 km²");
+  assert.equal((view.getByRole("textbox", { name: "空间范围" }) as HTMLInputElement).value, "武汉市");
+  assert.equal(view.getByTestId("aoi-area-badge").textContent?.trim(), "8,569 km²");
   const input = view.getByRole("textbox", { name: "空间范围" });
   fireEvent.focus(input);
   fireEvent.change(input, { target: { value: "朝阳区" } });

@@ -6570,7 +6570,7 @@ export function ManualConditionsPanel({
       <div
         aria-hidden="true"
         data-testid="conditions-bottom-fade"
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-sp-canvas via-sp-canvas/75 to-transparent z-[1]"
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-[#fafafa] via-[#fafafa]/75 dark:from-[#141416] dark:via-[#141416]/75 to-transparent z-[1]"
       />
       </div>
 
@@ -6731,7 +6731,7 @@ export function ManualConditionsPanel({
                 })() : (
                   <span>{searchButtonLabel}</span>
                 )}
-                {conditionsChanged && !searching && scientificMode === "sar" && (
+                {conditionsChanged && !searching && (
                   <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
                 )}
               </button>

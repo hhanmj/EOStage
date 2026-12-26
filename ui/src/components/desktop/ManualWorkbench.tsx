@@ -117,8 +117,8 @@ import {
 import { isSourceSearchOnly } from "@/shell/api/sourceConditions";
 import type { SearchFilterDraft } from "@/lib/searchFilterSchema";
 import type { UnifiedSearchRequest } from "@/lib/generated/v3-contracts";
-import { buildManualConditionTags, manualConditionsChanged } from "./manualSearchConditions";
-import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
+import { manualConditionsChanged } from "./manualSearchConditions";
+import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel } from "@/shell/api/manualConditionsLogic";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
@@ -358,7 +358,6 @@ export interface ManualWorkbenchProps {
   onTriggerStandaloneCompanion?: () => void | Promise<void>;
   standaloneCompanionBusy?: boolean;
   hideMultiProviderSelector?: boolean;
-  onConditionRemoved?: (removedId: string) => void;
   onSyncGeeResults?: (payload: GeeSyncedResultsPayload) => void;
   onSyncWaybackResults?: (payload: WaybackSyncedResultsPayload) => void;
   onPreviewGeeScene?: (scene: SceneRow) => void;
@@ -535,7 +534,6 @@ export function ManualWorkbench({
   onTriggerStandaloneCompanion,
   standaloneCompanionBusy = false,
   hideMultiProviderSelector = false,
-  onConditionRemoved,
   onSyncGeeResults,
   onSyncWaybackResults,
   onPreviewGeeScene,
@@ -1061,9 +1059,6 @@ export function ManualWorkbench({
     frame,
     opticalDraft,
   };
-  const conditionTags = useMemo(() => frozenSearchRequest
-    ? buildManualConditionTags(frozenSearchRequest)
-    : [], [frozenSearchRequest, locale]);
   const conditionsChanged = manualConditionsChanged(frozenSearchRequest, conditionDraft);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogGeeOnly, setCatalogGeeOnly] = useState(false);
@@ -1128,6 +1123,13 @@ export function ManualWorkbench({
     areScenesEligibleForSentinel1Orbit(scenes, activeResourceId);
   const isSarCompanion =
     scientificMode !== "gee" && isSarCompanionResource(activeResourceId, activeSourceFamily);
+  const showCompanionPopover =
+    isSarCompanion && activeResourceId !== "atmospheric.gacos.ztd.v1";
+  useEffect(() => {
+    if (!showCompanionPopover || scenes.length === 0) {
+      setCompanionPopoverOpen(false);
+    }
+  }, [showCompanionPopover, scenes.length]);
   // A newly shown batch starts on its first page, and its live batchId drives map/row quicklooks before sourceViews hydrates.
   const shownBatchId = batchDelivery?.batchId ?? activeSourceView?.batch_id ?? null;
 
@@ -1154,47 +1156,6 @@ export function ManualWorkbench({
     return () => window.removeEventListener("keydown", handleGlobalCatalogKey);
   }, [onOpenCatalog, scientificMode]);
 
-  const [focusedCondition, setFocusedCondition] = useState<{
-    group: ManualConditionsGroup;
-    field?: string;
-    requestId: string;
-  } | null>(null);
-  const focusCondition = useCallback((group: ManualConditionsGroup, field?: string) => {
-    if (frozenSearchRequest) {
-      setFocusedCondition({ group, field, requestId: frozenSearchRequest.request_id });
-    }
-    expandColumn("search");
-  }, [expandColumn, frozenSearchRequest]);
-  const removeCondition = useCallback((id: string) => {
-    const item = conditionTags.find((candidate) => candidate.id === id);
-    if (!item?.removable) return;
-    switch (id) {
-      case "aoi":
-        void Promise.resolve(onReplaceAoi(null, "", null)).catch(() => {});
-        break;
-      case "time":
-        onStartDateChange("");
-        onEndDateChange("");
-        break;
-      case "platforms": onPlatformsChange?.([]); break;
-      case "productType": onProductTypeChange(""); break;
-      case "polarizations": onPolarizationsChange?.([]); break;
-      case "beamModes": onBeamModesChange?.([]); break;
-      case "lookDirection": onLookDirectionChange?.(null); break;
-      case "orbitDirection": onOrbitDirectionChange("all"); break;
-      case "relativeOrbit": onRelativeOrbitChange(""); break;
-      case "path": onPathChange?.(""); break;
-      case "frame": onFrameChange(""); break;
-      default:
-        if (id.startsWith("optical:")) {
-          const filterId = id.slice("optical:".length);
-          onOpticalDraftChange?.({ ...(opticalDraft ?? {}), [filterId]: undefined });
-        }
-    }
-    onConditionRemoved?.(id);
-  }, [conditionTags, onReplaceAoi, onStartDateChange, onEndDateChange, onPlatformsChange,
-    onProductTypeChange, onPolarizationsChange, onBeamModesChange, onLookDirectionChange, onOrbitDirectionChange, onRelativeOrbitChange,
-    onPathChange, onFrameChange, opticalDraft, onOpticalDraftChange, onConditionRemoved]);
   const isSearchOnly = useMemo(
     () => isSourceSearchOnly(activeResourceId),
     [activeResourceId]
@@ -1644,7 +1605,7 @@ export function ManualWorkbench({
       localPmTiles={localPmTiles}
       onLocalPmTilesChange={onLocalPmTilesChange}
       strictWorkspaceAoi={true}
-      orbitLabels={{ ...ORBIT_LEGEND_LABELS_EN, heading: "Orbit direction" }}
+      orbitLabels={{ ...ORBIT_LEGEND_LABELS_EN, heading: t("mapWorkbench.conditions.orbitDirection") }}
       scenes={mapVisibleScenes}
       selectedSceneId={
         selectedSceneId ? (identityIndex.toIdentity.get(selectedSceneId) ?? selectedSceneId) : null
@@ -1797,7 +1758,6 @@ export function ManualWorkbench({
         expandedColumnCount={expandedColumnCount}
         width={columnLayout.widths.search}
         widthTransition={!draggingSplitter}
-        focusCondition={focusedCondition}
         conditionsChanged={conditionsChanged}
         scientificMode={scientificMode}
         onScientificModeChange={onScientificModeChange}
@@ -1870,7 +1830,7 @@ export function ManualWorkbench({
         localDemPath={localDemPath}
         onChangeLocalDemPath={onChangeLocalDemPath}
         onPickLocalDemPath={onPickLocalDemPath}
-        inlineToolResult={inlineToolResult}
+        inlineToolResult={!columnLayout.collapsed.results && Boolean(taskOutcomeNotice) ? null : inlineToolResult}
         onDismissToolResult={onDismissToolResult}
         onSyncGeeResults={handleSyncedGeeResults}
         onSyncWaybackResults={handleSyncedWaybackResults}
@@ -2973,11 +2933,16 @@ export function ManualWorkbench({
         )}
 
         {/* 结果栏底部操作条 (改版第 7 步) */}
-        {activeResourceId !== "atmospheric.gacos.ztd.v1" && scenes.length > 0 && (
+        {activeResourceId !== "atmospheric.gacos.ztd.v1" && (scenes.length > 0 || showCompanionPopover) && (
         <div
           data-testid="results-footer-bar"
-          className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 border-t border-sp-line bg-sp-card"
+          data-companion-only={scenes.length === 0 ? "true" : undefined}
+          className={cn(
+            "shrink-0 flex items-center gap-2 px-3 py-2 border-t border-sp-line bg-sp-card",
+            scenes.length > 0 ? "justify-between" : "justify-end",
+          )}
         >
+          {scenes.length > 0 && (
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-xs text-sp-text-secondary truncate">
               {summary.count > 0 ? (
@@ -3019,8 +2984,9 @@ export function ManualWorkbench({
               )}
             </span>
           </div>
+          )}
 
-          {isSarCompanion && scientificMode !== "gee" && (
+          {showCompanionPopover && (
             <div className="relative flex items-center gap-2 shrink-0">
               {/* 配套下载按钮 */}
               <button
