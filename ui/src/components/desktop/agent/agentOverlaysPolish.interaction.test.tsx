@@ -4,13 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import React from "react";
-import { cleanup, fireEvent, render, waitFor } from "../../../test-utils/render-harness";
+import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
 import { AgentConfirmCard } from "../AgentConfirmCard";
 import { AgentConclusionCard } from "../AgentConclusionCard";
 import { AgentModelPicker } from "../AgentModelPicker";
 import { buildSessionTaskCardLedger } from "./taskCardLedger";
 import { MESSAGES } from "../../../i18n/locales";
-import { AGENT_REGISTERED_TOOLS } from "../../../lib/agentRegisteredTools";
+import { REGISTERED_AGENT_TOOLS } from "../../../lib/agentRegisteredTools";
 import {
   classifyStreamEvents,
   type StreamConfirmCardItem,
@@ -122,7 +122,7 @@ test("(c) AgentModelPicker widens model name container to 220px-260px with clean
 
   // Switch to second model and verify full tooltip updates cleanly
   fireEvent.click(compactTrigger);
-  fireEvent.click(await waitFor(() => compactView.getByRole("menuitemradio", { name: secondPreviewModel })));
+  fireEvent.click(compactView.getByRole("menuitemradio", { name: secondPreviewModel }));
   const updatedLabel = compactView.getByTestId("agent-model-picker-label");
   assert.equal(updatedLabel.textContent, secondPreviewModel);
   assert.equal(updatedLabel.getAttribute("title"), secondPreviewModel);
@@ -222,8 +222,8 @@ test("(e) zero banned footprint wording regression across Agent UI locales and t
   const zhAgentSerialized = JSON.stringify(MESSAGES["zh-CN"].agent);
   assert.equal(/脚印|足迹/.test(zhAgentSerialized), false, "zh-CN agent locale must not contain 足迹/脚印");
 
-  const toolsSerialized = JSON.stringify(AGENT_REGISTERED_TOOLS);
-  assert.equal(/脚印|足迹/.test(toolsSerialized), false, "AGENT_REGISTERED_TOOLS must not contain 足迹/脚印");
+  const toolsSerialized = JSON.stringify(REGISTERED_AGENT_TOOLS);
+  assert.equal(/脚印|足迹/.test(toolsSerialized), false, "REGISTERED_AGENT_TOOLS must not contain 足迹/脚印");
 
   const syncedLegend = MESSAGES["zh-CN"].panels.map.layerManagerLegendAgentSynced;
   assert.equal(/脚印|足迹/.test(syncedLegend), false, "layerManagerLegendAgentSynced must use 范围 instead of 足迹");
