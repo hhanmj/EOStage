@@ -2789,35 +2789,74 @@ impl RegisteredComputeTarget {
         }
     }
 
-    fn satisfies_requirements(&self, req: &ComputeJobRequirements) -> bool {
+    pub fn satisfies_requirements(&self, req: &ComputeJobRequirements) -> bool {
+        self.check_requirements(req).is_ok()
+    }
+
+    pub fn check_requirements(
+        &self,
+        req: &ComputeJobRequirements,
+    ) -> Result<(), ComputeTargetError> {
         let caps = self.capabilities();
         if req.requires_gpu && !caps.supports_gpu {
-            return false;
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "target '{}' does not support GPU requirement",
+                caps.target_id
+            )));
         }
         if req.require_network_isolation && !caps.supports_network_isolation {
-            return false;
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "target '{}' does not support mandatory network isolation",
+                caps.target_id
+            )));
         }
         if req.require_read_only_mounts && !caps.supports_read_only_mounts {
-            return false;
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "target '{}' does not support read-only mounts",
+                caps.target_id
+            )));
         }
         if req.estimated_walltime_sec > caps.max_walltime_sec {
-            return false;
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "target '{}' max_walltime_sec {} is below required {}",
+                caps.target_id, caps.max_walltime_sec, req.estimated_walltime_sec
+            )));
         }
         if req.min_cpus > 0 {
             match caps.max_cpus {
-                Some(max_cpus) if req.min_cpus > max_cpus => return false,
-                None if req.min_cpus > 1 => return false,
+                Some(max_cpus) if req.min_cpus > max_cpus => {
+                    return Err(ComputeTargetError::InvalidRequest(format!(
+                        "target '{}' max_cpus {max_cpus} is below required {}",
+                        caps.target_id, req.min_cpus
+                    )));
+                }
+                None if req.min_cpus > 1 => {
+                    return Err(ComputeTargetError::InvalidRequest(format!(
+                        "target '{}' does not advertise capacity for {} CPUs",
+                        caps.target_id, req.min_cpus
+                    )));
+                }
                 _ => {}
             }
         }
         if req.min_memory_mb > 0 {
             match caps.max_memory_mb {
-                Some(max_memory_mb) if req.min_memory_mb > max_memory_mb => return false,
-                None => return false,
+                Some(max_memory_mb) if req.min_memory_mb > max_memory_mb => {
+                    return Err(ComputeTargetError::InvalidRequest(format!(
+                        "target '{}' max_memory_mb {max_memory_mb} is below required {}",
+                        caps.target_id, req.min_memory_mb
+                    )));
+                }
+                None => {
+                    return Err(ComputeTargetError::InvalidRequest(format!(
+                        "target '{}' does not advertise memory capacity for {} MB",
+                        caps.target_id, req.min_memory_mb
+                    )));
+                }
                 _ => {}
             }
         }
-        true
+        Ok(())
     }
 }
 

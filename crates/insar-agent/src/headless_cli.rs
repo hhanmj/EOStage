@@ -1051,31 +1051,34 @@ pub fn execute_plan_compute(
         }
     };
 
-    let recommendation =
-        match explicit_target_id {
-            Some(_) => registry.recommend_target(&uris, effective_reqs).ok(),
-            None => Some(registry.recommend_target(&uris, effective_reqs).map_err(
-                |e| match e {
+    let (selected_target_id, recommendation) = match explicit_target_id {
+        Some(tid) => {
+            let selected = registry.get(tid).ok_or_else(|| {
+                PlanComputeError::TargetNotFound(format!(
+                    "compute target '{tid}' is not registered"
+                ))
+            })?;
+            selected.check_requirements(effective_reqs).map_err(|e| {
+                PlanComputeError::ValidationFailed(format!(
+                    "selected target '{tid}' does not satisfy requirements: {e}"
+                ))
+            })?;
+            let rec = registry.recommend_target(&uris, effective_reqs).ok();
+            (tid.to_owned(), rec)
+        }
+        None => {
+            let rec = registry
+                .recommend_target(&uris, effective_reqs)
+                .map_err(|e| match e {
                     ComputeTargetError::TargetUnavailable(msg) => PlanComputeError::TargetNotFound(
                         format!("target recommendation failed: {msg}"),
                     ),
                     other => PlanComputeError::ValidationFailed(format!(
                         "target recommendation failed: {other}"
                     )),
-                },
-            )?),
-        };
-
-    let selected_target_id = match explicit_target_id {
-        Some(tid) => tid.to_owned(),
-        None => match &recommendation {
-            Some(rec) => rec.target_id.clone(),
-            None => {
-                return Err(PlanComputeError::ValidationFailed(
-                    "unable to select a compute target".to_owned(),
-                ));
-            }
-        },
+                })?;
+            (rec.target_id.clone(), Some(rec))
+        }
     };
 
     let plan = registry
@@ -1208,6 +1211,17 @@ fn check_relative_no_symlinks(
     Ok(Some(canon_path))
 }
 
+enum LatestArtifactKind {
+    Script,
+    Output(FingerprintStrategy),
+}
+
+struct LatestRecordedArtifact {
+    rel_path: String,
+    digest: String,
+    kind: LatestArtifactKind,
+}
+
 fn verify_lineage_entries_and_artifacts(
     canon_ws: &Path,
     lineage_path: &Path,
@@ -1216,6 +1230,7 @@ fn verify_lineage_entries_and_artifacts(
         .map_err(|e| format!("failed to open '{}': {e}", lineage_path.display()))?;
     let reader = BufReader::new(file);
     let mut count = 0usize;
+    let mut latest_artifacts: BTreeMap<PathBuf, LatestRecordedArtifact> = BTreeMap::new();
 
     for (idx, line_res) in reader.lines().enumerate() {
         let line = line_res.map_err(|e| format!("failed reading lineage line {}: {e}", idx + 1))?;
@@ -1239,26 +1254,14 @@ fn verify_lineage_entries_and_artifacts(
                 entry.lineage_entry_id
             ));
         }
-        if let Some(script_abs) =
-            check_relative_no_symlinks(canon_ws, &script_rel, "lineage script")?
-        {
-            let meta = fs::symlink_metadata(&script_abs)
-                .map_err(|e| format!("cannot inspect script '{}': {e}", script_abs.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "lineage script '{}' must be a regular file (not symlink)",
-                    entry.script.rel_path
-                ));
-            }
-            let actual = geo_compute::sha256_file(&script_abs)
-                .map_err(|e| format!("failed hashing script '{}': {e}", entry.script.rel_path))?;
-            if !actual.eq_ignore_ascii_case(&entry.script.sha256) {
-                return Err(format!(
-                    "on-disk script digest mismatch for '{}' (expected {}, got {actual})",
-                    entry.script.rel_path, entry.script.sha256
-                ));
-            }
-        }
+        latest_artifacts.insert(
+            script_rel,
+            LatestRecordedArtifact {
+                rel_path: entry.script.rel_path.clone(),
+                digest: entry.script.sha256.clone(),
+                kind: LatestArtifactKind::Script,
+            },
+        );
 
         for out in &entry.outputs {
             let out_rel = validate_confined_rel_path(&out.rel_path, "lineage output.rel_path")?;
@@ -1280,50 +1283,95 @@ fn verify_lineage_entries_and_artifacts(
                     entry.lineage_entry_id, out.rel_path
                 ));
             }
-            if let Some(out_abs) = check_relative_no_symlinks(canon_ws, &out_rel, "lineage output")?
-            {
-                let actual = match strategy {
-                    FingerprintStrategy::Sha256Full => {
-                        let meta = fs::symlink_metadata(&out_abs).map_err(|e| {
-                            format!("cannot inspect output '{}': {e}", out_abs.display())
-                        })?;
-                        if meta.file_type().is_symlink() || !meta.is_file() {
-                            return Err(format!(
-                                "lineage output '{}' must be a regular file",
-                                out.rel_path
-                            ));
+            latest_artifacts.insert(
+                out_rel,
+                LatestRecordedArtifact {
+                    rel_path: out.rel_path.clone(),
+                    digest: out.sha256.clone(),
+                    kind: LatestArtifactKind::Output(strategy),
+                },
+            );
+        }
+    }
+
+    for (rel_path, expected) in &latest_artifacts {
+        match expected.kind {
+            LatestArtifactKind::Script => {
+                if let Some(script_abs) =
+                    check_relative_no_symlinks(canon_ws, rel_path, "lineage script")?
+                {
+                    let meta = fs::symlink_metadata(&script_abs).map_err(|e| {
+                        format!("cannot inspect script '{}': {e}", script_abs.display())
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(format!(
+                            "lineage script '{}' must be a regular file (not symlink)",
+                            expected.rel_path
+                        ));
+                    }
+                    let actual = geo_compute::sha256_file(&script_abs).map_err(|e| {
+                        format!("failed hashing script '{}': {e}", expected.rel_path)
+                    })?;
+                    if !actual.eq_ignore_ascii_case(&expected.digest) {
+                        return Err(format!(
+                            "on-disk script digest mismatch for '{}' (expected {}, got {actual})",
+                            expected.rel_path, expected.digest
+                        ));
+                    }
+                }
+            }
+            LatestArtifactKind::Output(strategy) => {
+                if let Some(out_abs) =
+                    check_relative_no_symlinks(canon_ws, rel_path, "lineage output")?
+                {
+                    let actual = match strategy {
+                        FingerprintStrategy::Sha256Full => {
+                            let meta = fs::symlink_metadata(&out_abs).map_err(|e| {
+                                format!("cannot inspect output '{}': {e}", out_abs.display())
+                            })?;
+                            if meta.file_type().is_symlink() || !meta.is_file() {
+                                return Err(format!(
+                                    "lineage output '{}' must be a regular file",
+                                    expected.rel_path
+                                ));
+                            }
+                            geo_compute::sha256_file(&out_abs).map_err(|e| {
+                                format!("failed hashing output '{}': {e}", expected.rel_path)
+                            })?
                         }
-                        geo_compute::sha256_file(&out_abs)
-                            .map_err(|e| format!("failed hashing output '{}': {e}", out.rel_path))?
+                        FingerprintStrategy::SampledSha256V1 => {
+                            lineage_fingerprint::fingerprint_file_sampled(&out_abs, None)
+                                .map_err(|e| {
+                                    format!(
+                                        "failed sampled fingerprint for '{}': {e}",
+                                        expected.rel_path
+                                    )
+                                })?
+                                .digest
+                        }
+                        FingerprintStrategy::SafeManifestSha256V1 => {
+                            lineage_fingerprint::fingerprint_safe_directory(&out_abs, None)
+                                .map_err(|e| {
+                                    format!(
+                                        "failed SAFE manifest fingerprint for '{}': {e}",
+                                        expected.rel_path
+                                    )
+                                })?
+                                .digest
+                        }
+                        FingerprintStrategy::RemoteEtag => continue,
+                    };
+                    if !actual.eq_ignore_ascii_case(&expected.digest) {
+                        return Err(format!(
+                            "on-disk output digest mismatch for '{}' (expected {}, got {actual})",
+                            expected.rel_path, expected.digest
+                        ));
                     }
-                    FingerprintStrategy::SampledSha256V1 => {
-                        lineage_fingerprint::fingerprint_file_sampled(&out_abs, None)
-                            .map_err(|e| {
-                                format!("failed sampled fingerprint for '{}': {e}", out.rel_path)
-                            })?
-                            .digest
-                    }
-                    FingerprintStrategy::SafeManifestSha256V1 => {
-                        lineage_fingerprint::fingerprint_safe_directory(&out_abs, None)
-                            .map_err(|e| {
-                                format!(
-                                    "failed SAFE manifest fingerprint for '{}': {e}",
-                                    out.rel_path
-                                )
-                            })?
-                            .digest
-                    }
-                    FingerprintStrategy::RemoteEtag => continue,
-                };
-                if !actual.eq_ignore_ascii_case(&out.sha256) {
-                    return Err(format!(
-                        "on-disk output digest mismatch for '{}' (expected {}, got {actual})",
-                        out.rel_path, out.sha256
-                    ));
                 }
             }
         }
     }
+
     Ok(count)
 }
 

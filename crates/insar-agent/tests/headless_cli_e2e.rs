@@ -1748,3 +1748,350 @@ fn workspace_list_ignores_symlinked_markers_and_detects_real_manifest() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn lineage_verify_checks_present_artifacts_against_latest_recorded_version() {
+    let ws = make_temp_dir("lineage_iterative");
+    let script_path = ws.join("scripts").join("run.py");
+    fs::create_dir_all(script_path.parent().unwrap()).expect("mkdir scripts");
+    let out_path = ws.join("outputs").join("out.txt");
+    fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir outputs");
+
+    let lineage_path = ws.join(".eostage").join("lineage.jsonl");
+
+    // Run 1: initial script and output
+    fs::write(&script_path, b"print('run 1')\n").expect("write script v1");
+    fs::write(&out_path, b"RESULT-V1\n").expect("write output v1");
+    let script_sha_v1 = sha256_file(&script_path).expect("hash script v1");
+    let out_sha_v1 = sha256_file(&out_path).expect("hash output v1");
+
+    append_lineage_entry(
+        &lineage_path,
+        LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin-iter-1".to_owned(),
+            run_id: "run-iter-1".to_owned(),
+            workspace_id: "ws-iter".to_owned(),
+            session_id: Some("sess-iter".to_owned()),
+            timestamp_utc: "2026-12-26T00:00:00Z".to_owned(),
+            target_id: "local-laptop".to_owned(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/run.py".to_owned(),
+                sha256: script_sha_v1,
+            },
+            args: vec!["--step".to_owned(), "1".to_owned()],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".to_owned(),
+                name: "insar".to_owned(),
+                python_version: "3.11.9".to_owned(),
+                key_packages: BTreeMap::new(),
+            },
+            exit_code: 0,
+            duration_ms: 25,
+            outputs: vec![LineageOutput {
+                rel_path: "outputs/out.txt".to_owned(),
+                sha256: out_sha_v1,
+                size_bytes: 10,
+                fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                valid_fraction: None,
+                crs: None,
+            }],
+            prev_entry_sha256: String::new(),
+        },
+    )
+    .expect("append run 1");
+
+    // Run 2: user edits scripts/run.py and overwrites outputs/out.txt
+    fs::write(&script_path, b"print('run 2 updated')\n").expect("write script v2");
+    fs::write(&out_path, b"RESULT-V2-UPDATED\n").expect("write output v2");
+    let script_sha_v2 = sha256_file(&script_path).expect("hash script v2");
+    let out_sha_v2 = sha256_file(&out_path).expect("hash output v2");
+
+    append_lineage_entry(
+        &lineage_path,
+        LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin-iter-2".to_owned(),
+            run_id: "run-iter-2".to_owned(),
+            workspace_id: "ws-iter".to_owned(),
+            session_id: Some("sess-iter".to_owned()),
+            timestamp_utc: "2026-12-26T00:05:00Z".to_owned(),
+            target_id: "local-laptop".to_owned(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/run.py".to_owned(),
+                sha256: script_sha_v2,
+            },
+            args: vec!["--step".to_owned(), "2".to_owned()],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".to_owned(),
+                name: "insar".to_owned(),
+                python_version: "3.11.9".to_owned(),
+                key_packages: BTreeMap::new(),
+            },
+            exit_code: 0,
+            duration_ms: 30,
+            outputs: vec![LineageOutput {
+                rel_path: "outputs/out.txt".to_owned(),
+                sha256: out_sha_v2,
+                size_bytes: 18,
+                fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                valid_fraction: None,
+                crs: None,
+            }],
+            prev_entry_sha256: String::new(),
+        },
+    )
+    .expect("append run 2");
+
+    let ws_str = ws.to_str().expect("utf8 ws");
+
+    // 1. Both CLI lineage verify and export succeed when on-disk files match run 2 (latest)
+    let (ok_code, ok_out, ok_err) =
+        run_cmd(&["lineage", "verify", "--workspace", ws_str, "--json"], b"");
+    assert_eq!(ok_code, EXIT_OK, "stderr: {ok_err}");
+    let ok_val: Value = serde_json::from_str(&ok_out).expect("verify JSON");
+    assert_eq!(ok_val["valid"], json!(true));
+    assert_eq!(ok_val["entry_count"], json!(2));
+
+    let (exp_code, exp_out, exp_err) = run_cmd(
+        &[
+            "lineage",
+            "export",
+            "--workspace",
+            ws_str,
+            "--format",
+            "provo",
+        ],
+        b"",
+    );
+    assert_eq!(exp_code, EXIT_OK, "stderr: {exp_err}");
+    let exp_val: Value = serde_json::from_str(&exp_out).expect("export provo JSON");
+    assert!(exp_val.get("@context").is_some());
+
+    // 2. Tampering on-disk script away from run 2 fails closed
+    fs::write(&script_path, b"print('tampered after run 2')\n").expect("tamper script");
+    let (tamper_script_code, tamper_script_out, _) =
+        run_cmd(&["lineage", "verify", "--workspace", ws_str, "--json"], b"");
+    assert_eq!(tamper_script_code, EXIT_RUNTIME_ERROR);
+    let ts_val: Value = serde_json::from_str(&tamper_script_out).expect("tamper script JSON");
+    assert_eq!(ts_val["valid"], json!(false));
+    assert!(ts_val["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("script digest mismatch"));
+    fs::write(&script_path, b"print('run 2 updated')\n").expect("restore script v2");
+
+    // 3. Tampering on-disk output away from run 2 fails closed (even reverting to run 1 bytes)
+    fs::write(&out_path, b"RESULT-V1\n").expect("revert output to stale v1");
+    let (tamper_out_code, tamper_out_json, _) =
+        run_cmd(&["lineage", "verify", "--workspace", ws_str, "--json"], b"");
+    assert_eq!(tamper_out_code, EXIT_RUNTIME_ERROR);
+    let to_val: Value = serde_json::from_str(&tamper_out_json).expect("tamper output JSON");
+    assert_eq!(to_val["valid"], json!(false));
+    assert!(to_val["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("output digest mismatch"));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn explicit_compute_target_enforces_mandatory_requirements_across_cli_rpc_and_mcp() {
+    let dir = make_temp_dir("explicit_target_reqs");
+    let targets_path = dir.join("targets.json");
+    let conflict_spec_path = dir.join("spec_conflict.json");
+    let ok_spec_path = dir.join("spec_ok.json");
+
+    let targets = vec![sample_local_target(), sample_slurm_target()];
+    fs::write(
+        &targets_path,
+        serde_json::to_string_pretty(&targets).expect("serialize targets"),
+    )
+    .expect("write targets");
+
+    let conflicting_reqs = ComputeJobRequirements {
+        requires_gpu: true,
+        min_cpus: 16,
+        min_memory_mb: 65_536,
+        estimated_walltime_sec: 7_200,
+        require_network_isolation: true,
+        require_read_only_mounts: true,
+        estimated_data_bytes: Some(2 * 1024 * 1024 * 1024 * 1024),
+    };
+    let compatible_reqs = ComputeJobRequirements {
+        require_network_isolation: false,
+        ..conflicting_reqs.clone()
+    };
+
+    let conflict_envelope = PlanComputeEnvelope {
+        spec: sample_tb_slurm_job_spec(),
+        target_id: Some("hpc-slurm".to_owned()),
+        requirements: Some(conflicting_reqs.clone()),
+    };
+    let ok_envelope = PlanComputeEnvelope {
+        spec: sample_tb_slurm_job_spec(),
+        target_id: Some("hpc-slurm".to_owned()),
+        requirements: Some(compatible_reqs.clone()),
+    };
+    fs::write(
+        &conflict_spec_path,
+        serde_json::to_string_pretty(&conflict_envelope).expect("serialize conflict envelope"),
+    )
+    .expect("write conflict spec");
+    fs::write(
+        &ok_spec_path,
+        serde_json::to_string_pretty(&ok_envelope).expect("serialize ok envelope"),
+    )
+    .expect("write ok spec");
+
+    let targets_str = targets_path.to_str().expect("utf8 targets path");
+    let conflict_str = conflict_spec_path
+        .to_str()
+        .expect("utf8 conflict spec path");
+    let ok_str = ok_spec_path.to_str().expect("utf8 ok spec path");
+
+    // 1. CLI fails with exit 1 when SlurmHpc is explicitly selected with require_network_isolation=true
+    let (cli_fail_code, _, cli_fail_err) = run_cmd(
+        &[
+            "plan-compute",
+            "--spec",
+            conflict_str,
+            "--targets",
+            targets_str,
+            "--json",
+        ],
+        b"",
+    );
+    assert_eq!(cli_fail_code, EXIT_RUNTIME_ERROR);
+    assert!(cli_fail_err.contains("network isolation"));
+
+    // CLI succeeds when conflicting requirement is removed
+    let (cli_ok_code, cli_ok_out, cli_ok_err) = run_cmd(
+        &[
+            "plan-compute",
+            "--spec",
+            ok_str,
+            "--targets",
+            targets_str,
+            "--json",
+        ],
+        b"",
+    );
+    assert_eq!(cli_ok_code, EXIT_OK, "stderr: {cli_ok_err}");
+    let cli_ok_val: Value = serde_json::from_str(&cli_ok_out).expect("cli ok JSON");
+    assert_eq!(cli_ok_val["selected_target_id"], json!("hpc-slurm"));
+
+    // 2. Control-Plane JSON-RPC returns -32003 (CONTROL_PLANE_VALIDATION_FAILED) for both methods
+    let mut registry = ComputeTargetRegistry::new();
+    registry.register(sample_local_target()).expect("reg local");
+    registry.register(sample_slurm_target()).expect("reg slurm");
+    let serve_cfg = ServeStdioConfig {
+        auth: None,
+        workspace_root: None,
+        registry,
+    };
+
+    for method in ["compute.plan", "plan_compute_job"] {
+        let rpc_fail = dispatch_control_plane_line_optional(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": {
+                    "spec": sample_tb_slurm_job_spec(),
+                    "target_id": "hpc-slurm",
+                    "requirements": conflicting_reqs
+                }
+            })
+            .to_string(),
+            &serve_cfg,
+        )
+        .expect("rpc fail resp");
+        assert_eq!(
+            rpc_fail.error.as_ref().unwrap().code,
+            CONTROL_PLANE_VALIDATION_FAILED,
+            "method {method} must reject unsatisfied explicit target requirements with -32003"
+        );
+
+        let rpc_ok = dispatch_control_plane_line_optional(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": method,
+                "params": {
+                    "spec": sample_tb_slurm_job_spec(),
+                    "target_id": "hpc-slurm",
+                    "requirements": compatible_reqs
+                }
+            })
+            .to_string(),
+            &serve_cfg,
+        )
+        .expect("rpc ok resp");
+        assert!(
+            rpc_ok.error.is_none(),
+            "method {method} must succeed without conflicting requirement: {rpc_ok:?}"
+        );
+    }
+
+    // 3. MCP eo_compute_plan returns isError: true / validation_failed on conflict, isError: false when compatible
+    let mcp_cfg = McpStdioConfig::default();
+    let mcp_fail = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_compute_plan",
+                "arguments": {
+                    "targets": targets,
+                    "spec": sample_tb_slurm_job_spec(),
+                    "target_id": "hpc-slurm",
+                    "requirements": conflicting_reqs
+                }
+            }
+        })
+        .to_string(),
+        &mcp_cfg,
+    )
+    .expect("mcp fail resp");
+    assert!(mcp_fail.error.is_none());
+    let mcp_fail_res = mcp_fail.result.as_ref().unwrap();
+    assert_eq!(mcp_fail_res["isError"], json!(true));
+    assert_eq!(
+        mcp_fail_res["structuredContent"]["code"],
+        json!("validation_failed")
+    );
+
+    let mcp_ok = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_compute_plan",
+                "arguments": {
+                    "targets": targets,
+                    "spec": sample_tb_slurm_job_spec(),
+                    "target_id": "hpc-slurm",
+                    "requirements": compatible_reqs
+                }
+            }
+        })
+        .to_string(),
+        &mcp_cfg,
+    )
+    .expect("mcp ok resp");
+    assert!(mcp_ok.error.is_none());
+    let mcp_ok_res = mcp_ok.result.as_ref().unwrap();
+    assert_eq!(mcp_ok_res["isError"], json!(false));
+    assert_eq!(
+        mcp_ok_res["structuredContent"]["selected_target_id"],
+        json!("hpc-slurm")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
