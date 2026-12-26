@@ -1416,14 +1416,10 @@ mod tests {
 
     #[test]
     fn workbench_export_directory_falls_back_to_authorized_root_and_rejects_escape() {
-        let configured = std::env::temp_dir().join(format!(
-            "eostage-wb-export-root-{}",
-            std::process::id()
-        ));
-        let outside = std::env::temp_dir().join(format!(
-            "eostage-wb-export-outside-{}",
-            std::process::id()
-        ));
+        let configured =
+            std::env::temp_dir().join(format!("eostage-wb-export-root-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("eostage-wb-export-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&configured);
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&configured).unwrap();
@@ -1437,17 +1433,14 @@ mod tests {
         }
 
         // 2. Omitted output_dir uses configured_root when present
-        let default_dir =
-            resolve_workbench_export_directory(None, Some(&configured_str)).unwrap();
+        let default_dir = resolve_workbench_export_directory(None, Some(&configured_str)).unwrap();
         assert_eq!(default_dir, configured);
 
         // 3. Subdirectory inside configured_root is allowed (even if not yet created)
         let sub = configured.join("aoi_exports");
-        let sub_resolved = resolve_workbench_export_directory(
-            Some(&sub.to_string_lossy()),
-            Some(&configured_str),
-        )
-        .unwrap();
+        let sub_resolved =
+            resolve_workbench_export_directory(Some(&sub.to_string_lossy()), Some(&configured_str))
+                .unwrap();
         assert!(sub_resolved.ends_with("aoi_exports"));
 
         // 4. Arbitrary directory outside authorized roots is rejected
@@ -1471,7 +1464,11 @@ mod tests {
 
         // 6. Exported file inside configured_root passes reveal validation
         let sample_file = configured.join("honghe.geojson");
-        std::fs::write(&sample_file, b"{\"type\":\"FeatureCollection\",\"features\":[]}").unwrap();
+        std::fs::write(
+            &sample_file,
+            b"{\"type\":\"FeatureCollection\",\"features\":[]}",
+        )
+        .unwrap();
         let validated = validate_local_file_action_target(
             &sample_file.to_string_lossy(),
             false,

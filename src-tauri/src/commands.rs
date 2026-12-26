@@ -12711,7 +12711,8 @@ pub async fn application_export_workbench_vector(
         if request.use_working_aoi == Some(true) {
             return Err(ShellError::application_service_with_context(
                 "V3_EXPORT_VECTOR_FAILED",
-                "use_working_aoi: workbench export requires explicit features for the active workspace",
+                "use_working_aoi: workbench export requires explicit features for the active workspace"
+                    .to_string(),
             ));
         }
         if request
@@ -12721,7 +12722,8 @@ pub async fn application_export_workbench_vector(
         {
             return Err(ShellError::application_service_with_context(
                 "V3_EXPORT_VECTOR_FAILED",
-                "batch_id: workbench export requires explicit features for the active workspace",
+                "batch_id: workbench export requires explicit features for the active workspace"
+                    .to_string(),
             ));
         }
         insar_agent::local_files::validate_vector_export_source_exclusivity(&request).map_err(

@@ -379,7 +379,9 @@ pub fn sanitize_export_filename(
         Some(idx) if idx > 0 => {
             let ext = trimmed[idx + 1..].to_ascii_lowercase();
             let is_known_format_ext = ext.eq_ignore_ascii_case(format)
-                || allowed.iter().any(|candidate| candidate.eq_ignore_ascii_case(&ext))
+                || allowed
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(&ext))
                 || KNOWN_EXPORT_EXTENSIONS.contains(&ext.as_str());
             if is_known_format_ext {
                 trimmed[..idx].to_owned()

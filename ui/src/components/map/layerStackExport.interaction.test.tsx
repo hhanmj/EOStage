@@ -476,12 +476,14 @@ test("P1-3: export menu renders in document.body portal with fixed positioning, 
     };
     window.addEventListener("keydown", outerEscapeListener);
     try {
-      const escEvent = new KeyboardEvent("keydown", {
+      const escEvent = new window.KeyboardEvent("keydown", {
         key: "Escape",
         bubbles: true,
         cancelable: true,
       });
-      window.dispatchEvent(escEvent);
+      act(() => {
+        window.dispatchEvent(escEvent);
+      });
       assert.equal(escEvent.defaultPrevented, true, "Escape on open menu must call preventDefault()");
       assert.equal(outerPanelClosed, false, "Escape on open menu must NOT close outer layer panel");
       assert.equal(view.queryByTestId("gis-layer-export-menu-aoi:active"), null);
@@ -589,36 +591,40 @@ test("P2-2: per-layer busy state is independent, stale workspace completions are
   const view = render(
     <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
   );
-  expandLayerRow(view, "aoi:active");
-  expandLayerRow(view, "gee:local-vec-1");
 
-  // Start export on both layers concurrently
+  // Start export on AOI layer first (accordion shows one expanded row at a time)
+  expandLayerRow(view, "aoi:active");
   fireEvent.click(view.getByTestId("gis-layer-export-trigger-aoi:active"));
   fireEvent.click(view.getByTestId("gis-layer-export-format-aoi:active-geojson"));
-
-  fireEvent.click(view.getByTestId("gis-layer-export-trigger-gee:local-vec-1"));
-  fireEvent.click(view.getByTestId("gis-layer-export-format-gee:local-vec-1-kml"));
-
-  // Both triggers must be independently disabled while in flight
   assert.equal(
     (view.getByTestId("gis-layer-export-trigger-aoi:active") as HTMLButtonElement).disabled,
     true,
   );
+
+  // Switch expanded row to local vector layer and start a concurrent export; it must NOT be blocked by AOI
+  expandLayerRow(view, "gee:local-vec-1");
+  assert.equal(
+    (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
+    false,
+  );
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-gee:local-vec-1"));
+  fireEvent.click(view.getByTestId("gis-layer-export-format-gee:local-vec-1-kml"));
   assert.equal(
     (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
     true,
   );
 
-  // Finish only AOI export; local vector layer must remain busy
+  // Finish only AOI export; local vector layer must remain busy while AOI clears busy and shows feedback
   resolvers["aoi:active"](makeExportOk("/tmp/aoi.geojson", "geojson"));
   await flushAsync();
   assert.equal(
-    (view.getByTestId("gis-layer-export-trigger-aoi:active") as HTMLButtonElement).disabled,
-    false,
-  );
-  assert.equal(
     (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
     true,
+  );
+  expandLayerRow(view, "aoi:active");
+  assert.equal(
+    (view.getByTestId("gis-layer-export-trigger-aoi:active") as HTMLButtonElement).disabled,
+    false,
   );
   assert.ok(view.getByTestId("gis-layer-export-feedback-aoi:active"));
 
