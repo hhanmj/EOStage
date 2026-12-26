@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
-import { LOCALE_STORAGE_KEY } from "../../i18n";
+import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
 import {
   getMapLayerStoreSnapshot,
   registerExternalMapLayer,
@@ -132,6 +132,7 @@ function seedLayers(): DerivedMapLayerInput[] {
 
 beforeEach(() => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
   resetMapLayerStoreForTest();
   syncDerivedMapLayers("manual", seedLayers());
 });
@@ -404,4 +405,317 @@ test("auto-hydrated cloud dual swipe is visible in GisLayerManagerPanel L/R slot
   const rightRow = view.getByTestId("gis-layer-row-gee:ndvi2");
   fireEvent.click(rightRow.querySelector("button[aria-expanded]") as HTMLElement);
   assert.equal(rowButton(rightRow, "卷帘 R").getAttribute("aria-pressed"), "true");
+});
+
+test("expanded layer detail localizes raw snake_case kinds across zh-CN, en, and ja with unified opacity and source badges", () => {
+  const kindLayers: DerivedMapLayerInput[] = [
+    {
+      id: "gee:local-vec",
+      kind: "local_artifact",
+      group: "overlay",
+      origin: "local",
+      title: "study_area.geojson",
+      subtitle: "local_vector",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.95,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "Vector", color: "#22c55e" }] },
+      source: { bbox: BBOX, geeLayerId: "local-vec" },
+    },
+    {
+      id: "gee:local-ras",
+      kind: "local_artifact",
+      group: "overlay",
+      origin: "local",
+      title: "dem_clip.tif",
+      subtitle: "local_raster",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "local-ras" },
+    },
+    {
+      id: "gee:compute-1",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "geo_compute",
+      title: "Buffer Zone",
+      subtitle: "geo_compute",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "compute-1" },
+    },
+    {
+      id: "gee:cloud-1",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "Sentinel-2 NDVI",
+      subtitle: "gee_cloud",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.8,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "cloud-1" },
+    },
+    {
+      id: "gee:unknown-snake",
+      kind: "local_artifact",
+      group: "overlay",
+      origin: "local",
+      title: "custom.gpkg",
+      subtitle: "future_internal_kind",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "unknown-snake" },
+    },
+  ];
+
+  const cases = [
+    {
+      locale: "zh-CN",
+      expectedSubtitles: {
+        "gee:local-vec": "本地矢量文件",
+        "gee:local-ras": "本地栅格",
+        "gee:compute-1": "空间计算",
+        "gee:cloud-1": "GEE 云端",
+        "gee:unknown-snake": "本地文件",
+      },
+      expectedBadges: {
+        "gee:local-vec": { label: "本地文件", tone: "text-sp-token-aoi-ink" },
+        "gee:compute-1": { label: "空间计算", tone: "text-sp-token-skill-ink" },
+        "gee:cloud-1": { label: "GEE 云端", tone: "text-sp-accent" },
+      },
+      opacityLabel: "不透明度",
+    },
+    {
+      locale: "en",
+      expectedSubtitles: {
+        "gee:local-vec": "Local vector",
+        "gee:local-ras": "Local raster",
+        "gee:compute-1": "Spatial compute",
+        "gee:cloud-1": "GEE Cloud",
+        "gee:unknown-snake": "Local file",
+      },
+      expectedBadges: {
+        "gee:local-vec": { label: "Local File", tone: "text-sp-token-aoi-ink" },
+        "gee:compute-1": { label: "GeoCompute", tone: "text-sp-token-skill-ink" },
+        "gee:cloud-1": { label: "GEE Cloud", tone: "text-sp-accent" },
+      },
+      opacityLabel: "Opacity",
+    },
+    {
+      locale: "ja",
+      expectedSubtitles: {
+        "gee:local-vec": "ローカルベクター",
+        "gee:local-ras": "ローカルラスター",
+        "gee:compute-1": "空間計算",
+        "gee:cloud-1": "GEE クラウド",
+        "gee:unknown-snake": "ローカルファイル",
+      },
+      expectedBadges: {
+        "gee:local-vec": { label: "ローカルファイル", tone: "text-sp-token-aoi-ink" },
+        "gee:compute-1": { label: "空間計算", tone: "text-sp-token-skill-ink" },
+        "gee:cloud-1": { label: "GEE クラウド", tone: "text-sp-accent" },
+      },
+      opacityLabel: "不透明度",
+    },
+  ] as const;
+
+  for (const spec of cases) {
+    cleanup();
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, spec.locale);
+    setCurrentLocale(spec.locale);
+    resetMapLayerStoreForTest();
+    syncDerivedMapLayers("manual", kindLayers);
+    const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+
+    for (const [layerId, expectedBadge] of Object.entries(spec.expectedBadges)) {
+      const badge = view.getByTestId(`gis-layer-origin-badge-${layerId}`);
+      assert.equal(badge.textContent?.trim(), expectedBadge.label);
+      assert.ok(badge.className.includes(expectedBadge.tone), `${spec.locale} ${layerId} missing tone ${expectedBadge.tone}`);
+    }
+
+    for (const [layerId, expectedSubtitle] of Object.entries(spec.expectedSubtitles)) {
+      const row = view.getByTestId(`gis-layer-row-${layerId}`);
+      fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+      const subtitleEl = view.getByTestId(`gis-layer-subtitle-${layerId}`);
+      assert.equal(subtitleEl.textContent?.trim(), expectedSubtitle);
+      assert.equal(subtitleEl.getAttribute("title"), expectedSubtitle);
+      const rowText = row.textContent ?? "";
+      for (const rawEnum of ["local_vector", "local_raster", "geo_compute", "gee_cloud", "future_internal_kind"]) {
+        assert.equal(rowText.includes(rawEnum), false, `raw enum ${rawEnum} leaked in ${spec.locale}`);
+      }
+      assert.ok(rowText.includes(spec.opacityLabel), `expected opacity label ${spec.opacityLabel} in ${spec.locale}`);
+      if (spec.locale === "zh-CN") {
+        assert.equal(rowText.includes("透明度") && !rowText.includes("不透明度"), false);
+      }
+    }
+
+    // Verify icon buttons apply tamed focus-visible ring styling instead of harsh browser focus outlines
+    const vecRow = view.getByTestId("gis-layer-row-gee:local-vec");
+    const zoomBtn = vecRow.querySelector('button[aria-label*="study_area.geojson"]') as HTMLElement;
+    assert.ok(zoomBtn.className.includes("outline-none"));
+    assert.ok(zoomBtn.className.includes("focus-visible:ring-1"));
+    assert.ok(zoomBtn.className.includes("focus-visible:ring-sp-text-secondary"));
+  }
+});
+
+test("reclassified local_raster and geo_compute rasters retain L/R swipe controls while vectors and non-backed previews do not", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:local-dem",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "local",
+      title: "local_dem.tif",
+      subtitle: "local_raster",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,AA==", geeLayerId: "local-dem" },
+    },
+    {
+      id: "gee:compute-ndwi",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "geo_compute",
+      title: "Computed NDWI",
+      subtitle: "geo_compute",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,BB==", geeLayerId: "compute-ndwi" },
+    },
+    {
+      id: "gee:local-vec",
+      kind: "gee_vector",
+      group: "vector",
+      origin: "local",
+      title: "boundary.geojson",
+      subtitle: "local_vector",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "local-vec" },
+    },
+    {
+      id: "preview:quicklook-1",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Catalog Quicklook",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: false,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "https://example.invalid/ql.png", sceneId: "ql-1" },
+    },
+  ]);
+
+  const swipeCalls: any[] = [];
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      swipeSupported
+      onSwipeGeeChange={(patch) => swipeCalls.push(patch)}
+    />,
+  );
+
+  // Reclassified local_raster (origin="local") keeps L/R swipe controls
+  const localRow = view.getByTestId("gis-layer-row-gee:local-dem");
+  assert.equal(localRow.getAttribute("data-origin"), "local");
+  fireEvent.click(localRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(localRow, "卷帘 L"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.swipe.leftLayerId, "gee:local-dem");
+
+  // Reclassified geo_compute raster (origin="geo_compute") keeps L/R swipe controls
+  const computeRow = view.getByTestId("gis-layer-row-gee:compute-ndwi");
+  assert.equal(computeRow.getAttribute("data-origin"), "geo_compute");
+  fireEvent.click(computeRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(computeRow, "卷帘 R"));
+  const ws = getMapLayerStoreSnapshot().workspaces.manual;
+  assert.equal(ws.swipe.enabled, true);
+  assert.equal(ws.swipe.leftLayerId, "gee:local-dem");
+  assert.equal(ws.swipe.rightLayerId, "gee:compute-ndwi");
+  assert.deepEqual(swipeCalls.at(-1), {
+    enabled: true,
+    leftLayerId: "local-dem",
+    rightLayerId: "compute-ndwi",
+    positionPct: 50,
+  });
+
+  // local_vector (swipeEligible=false) and unbacked preview (no geeLayerId) must not render dead swipe controls
+  const vecRow = view.getByTestId("gis-layer-row-gee:local-vec");
+  fireEvent.click(vecRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(vecRow.querySelector('button[aria-label*="卷帘"]'), null);
+
+  const previewRow = view.getByTestId("gis-layer-row-preview:quicklook-1");
+  fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
+  assert.equal(previewRow.querySelector('button[aria-label*="卷帘"]'), null);
 });
