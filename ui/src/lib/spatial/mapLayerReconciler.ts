@@ -23,6 +23,7 @@ import {
 } from "./mapLayerAnchors.ts";
 import { DeckOverlayBridge, type DeckOverlaySink } from "./deckOverlayBridge.ts";
 import { rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "./globeLayers.ts";
+import { VECTOR_FEATURE_INDEX_PROP } from "./vectorHitResolver.ts";
 
 export interface MapReconcilerTarget {
   getSource(id: string): unknown;
@@ -143,6 +144,20 @@ export function computeOrderedRasterLayerIds(
   return entries.map((entry) => entry.layerId);
 }
 
+function withFeatureIndex(feature: any, idx: number): any {
+  const baseProps =
+    feature?.properties && typeof feature.properties === "object" && !Array.isArray(feature.properties)
+      ? feature.properties
+      : {};
+  return {
+    ...feature,
+    properties: {
+      ...baseProps,
+      [VECTOR_FEATURE_INDEX_PROP]: idx,
+    },
+  };
+}
+
 function normalizeVectorGeoJson(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== "object") {
     return { type: "FeatureCollection", features: [] };
@@ -152,21 +167,27 @@ function normalizeVectorGeoJson(raw: unknown): Record<string, unknown> {
     return {
       ...obj,
       type: "FeatureCollection",
-      features: obj.features.map((f: any) =>
-        f?.geometry ? { ...f, geometry: unwrapDatelineGeometry(f.geometry) } : f,
+      features: obj.features.map((f: any, idx: number) =>
+        f?.geometry ? withFeatureIndex({ ...f, geometry: unwrapDatelineGeometry(f.geometry) }, idx) : f,
       ),
     };
   }
   if (obj.type === "Feature" && obj.geometry) {
     return {
       type: "FeatureCollection",
-      features: [{ ...obj, geometry: unwrapDatelineGeometry(obj.geometry as any) }],
+      features: [withFeatureIndex({ ...obj, geometry: unwrapDatelineGeometry(obj.geometry as any) }, 0)],
     };
   }
   if (typeof obj.type === "string" && ("coordinates" in obj || "geometries" in obj)) {
     return {
       type: "FeatureCollection",
-      features: [{ type: "Feature", properties: {}, geometry: unwrapDatelineGeometry(obj as any) }],
+      features: [
+        {
+          type: "Feature",
+          properties: { [VECTOR_FEATURE_INDEX_PROP]: 0 },
+          geometry: unwrapDatelineGeometry(obj as any),
+        },
+      ],
     };
   }
   return { type: "FeatureCollection", features: [] };

@@ -118,7 +118,7 @@ test("Layers button opens the production Variant A manager backed by the unified
   // Toggle footprints visibility through the production panel -> store record hides
   const footprintsRow = view.getByTestId("gis-layer-row-workbench:scene-footprints");
   const toggle = Array.from(footprintsRow.querySelectorAll("button"))
-    .find((button) => (button.getAttribute("aria-label") ?? "").includes("工作台检索足迹"));
+    .find((button) => (button.getAttribute("aria-label") ?? "").includes("工作台检索范围"));
   assert.ok(toggle, "footprint visibility toggle must render");
   fireEvent.click(toggle!);
   const record = getMapLayerStoreSnapshot().workspaces.manual.layersById["workbench:scene-footprints"];

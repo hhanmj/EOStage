@@ -64,6 +64,13 @@ import {
   makeReconcilerBaseLayerId,
   MapLayerReconciler,
 } from "@/lib/spatial/mapLayerReconciler";
+import {
+  findMatchingVectorLayerSource,
+  normalizeVectorFeatureProps,
+  resolveOriginalVectorFeature,
+  stripInternalVectorFeatureProps,
+  VECTOR_FEATURE_INDEX_PROP,
+} from "@/lib/spatial/vectorHitResolver";
 
 export type GlobeRuntime = MapLibreRuntime;
 
@@ -526,27 +533,47 @@ function syncSelectedSceneCollection(
   }
 }
 
+function withVectorFeatureIndex(feature: any, idx: number): any {
+  const baseProps =
+    feature?.properties && typeof feature.properties === "object" && !Array.isArray(feature.properties)
+      ? feature.properties
+      : {};
+  return {
+    ...feature,
+    properties: {
+      ...baseProps,
+      [VECTOR_FEATURE_INDEX_PROP]: idx,
+    },
+  };
+}
+
 function normalizeVectorGeoJson(raw: unknown): FeatureCollection {
   if (!raw || typeof raw !== "object") return { type: "FeatureCollection", features: [] };
   const obj = raw as Record<string, unknown>;
   if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
     return {
       type: "FeatureCollection",
-      features: obj.features.map((f: any) => (
-        f?.geometry ? { ...f, geometry: unwrapDatelineGeometry(f.geometry) } : f
+      features: obj.features.map((f: any, idx: number) => (
+        f?.geometry ? withVectorFeatureIndex({ ...f, geometry: unwrapDatelineGeometry(f.geometry) }, idx) : f
       )),
     };
   }
   if (obj.type === "Feature" && obj.geometry) {
     return {
       type: "FeatureCollection",
-      features: [{ ...(obj as any), geometry: unwrapDatelineGeometry(obj.geometry as any) }],
+      features: [withVectorFeatureIndex({ ...(obj as any), geometry: unwrapDatelineGeometry(obj.geometry as any) }, 0)],
     };
   }
-  if (typeof obj.type === "string" && "coordinates" in obj) {
+  if (typeof obj.type === "string" && ("coordinates" in obj || "geometries" in obj)) {
     return {
       type: "FeatureCollection",
-      features: [{ type: "Feature", properties: {}, geometry: unwrapDatelineGeometry(obj as any) }],
+      features: [
+        {
+          type: "Feature",
+          properties: { [VECTOR_FEATURE_INDEX_PROP]: 0 },
+          geometry: unwrapDatelineGeometry(obj as any),
+        },
+      ],
     };
   }
   return { type: "FeatureCollection", features: [] };
@@ -1748,7 +1775,11 @@ export function WorkbenchGlobeMap({
           if (!id) continue;
           if (
             id.startsWith("eostage-reg-lyr-") &&
-            (id.endsWith("-fill") || id.endsWith("-line") || id.endsWith("-point"))
+            (id.endsWith("-fill") ||
+              id.endsWith("-line") ||
+              id.endsWith("-outline") ||
+              id.endsWith("-point") ||
+              id.endsWith("-circle"))
           ) {
             candidateIds.add(id);
           } else if (id.startsWith("globe-gee-vec-") || id.startsWith("globe-external-vector:")) {
@@ -1761,41 +1792,49 @@ export function WorkbenchGlobeMap({
         return ids;
       };
 
-      const resolveVectorLayerTitle = (mapLayerId: string): { layerId: string; title: string } => {
+      const resolveVectorLayerMatch = (
+        mapLayerId: string,
+      ): { layerId: string; title: string; rawGeoJson?: unknown } => {
         const regs = registryLayersRef.current ?? [];
         for (const rec of regs) {
           const base = makeReconcilerBaseLayerId(rec.id);
           if (
             mapLayerId === `${base}-fill` ||
             mapLayerId === `${base}-line` ||
-            mapLayerId === `${base}-point`
+            mapLayerId === `${base}-outline` ||
+            mapLayerId === `${base}-point` ||
+            mapLayerId === `${base}-circle` ||
+            mapLayerId === base
           ) {
-            return { layerId: rec.id, title: rec.title || "" };
+            return {
+              layerId: rec.id,
+              title: rec.title || "",
+              rawGeoJson:
+                rec.renderSpec.renderKind === "vector_geojson" ? rec.renderSpec.data : undefined,
+            };
           }
         }
-        const geeVec = layersRef.current.geeVectorLayers?.find(
-          (v) =>
-            mapLayerId === `globe-gee-vec-${v.id}-fill` ||
-            mapLayerId === `globe-gee-vec-${v.id}-line` ||
-            mapLayerId === `globe-gee-vec-${v.id}-point` ||
-            mapLayerId === `globe-gee-vec-${v.id}`,
+        const geeVec = findMatchingVectorLayerSource(
+          mapLayerId,
+          "globe-gee-vec-",
+          layersRef.current.geeVectorLayers,
         );
-        if (geeVec) return { layerId: geeVec.id, title: geeVec.title || "" };
-        const extVec = layersRef.current.externalVectors?.find(
-          (v) =>
-            mapLayerId === `globe-external-vector:${v.id}-fill` ||
-            mapLayerId === `globe-external-vector:${v.id}-line` ||
-            mapLayerId === `globe-external-vector:${v.id}-point` ||
-            mapLayerId === `globe-external-vector:${v.id}`,
+        if (geeVec) {
+          return { layerId: geeVec.id, title: geeVec.title || "", rawGeoJson: geeVec.geojson };
+        }
+        const extVec = findMatchingVectorLayerSource(
+          mapLayerId,
+          "globe-external-vector:",
+          layersRef.current.externalVectors,
         );
-        if (extVec) return { layerId: extVec.id, title: extVec.title || "" };
+        if (extVec) {
+          return { layerId: extVec.id, title: extVec.title || "", rawGeoJson: extVec.geojson };
+        }
         return { layerId: mapLayerId, title: "" };
       };
 
       const normalizeFeatureProps = (raw: unknown): Record<string, unknown> =>
-        raw && typeof raw === "object" && !Array.isArray(raw)
-          ? (raw as Record<string, unknown>)
-          : {};
+        stripInternalVectorFeatureProps(normalizeVectorFeatureProps(raw));
 
       const onClick = (event: { point: { x: number; y: number }; originalEvent?: { detail?: number } }) => {
         if ((event.originalEvent?.detail ?? 1) >= 2) return;
@@ -1840,15 +1879,36 @@ export function WorkbenchGlobeMap({
               const topHit = vecHits[0] as any;
               if (topHit) {
                 const rawMapLayerId = String(topHit?.layer?.id ?? vectorLayerIds[0] ?? "");
-                const resolved = resolveVectorLayerTitle(rawMapLayerId);
+                const resolved = resolveVectorLayerMatch(rawMapLayerId);
+                const originalFeature = resolveOriginalVectorFeature(
+                  resolved.rawGeoJson,
+                  topHit,
+                  [coord[0], coord[1]],
+                );
+                const resolvedGeometry =
+                  originalFeature?.geometry ??
+                  (topHit?.geometry && typeof topHit.geometry === "object" ? topHit.geometry : null);
+                const resolvedGeometryType =
+                  typeof resolvedGeometry?.type === "string"
+                    ? resolvedGeometry.type
+                    : typeof topHit?.geometry?.type === "string"
+                      ? topHit.geometry.type
+                      : undefined;
+                const cleanHitProps = normalizeFeatureProps(topHit?.properties);
+                const resolvedProps = originalFeature
+                  ? {
+                      ...cleanHitProps,
+                      ...stripInternalVectorFeatureProps(originalFeature.properties),
+                    }
+                  : cleanHitProps;
                 onVectorFeatureClickRef.current({
                   layerId: resolved.layerId,
                   layerTitle: resolved.title,
-                  geometryType: typeof topHit?.geometry?.type === "string" ? topHit.geometry.type : undefined,
-                  properties: normalizeFeatureProps(topHit?.properties),
+                  geometryType: resolvedGeometryType,
+                  properties: resolvedProps,
                   lon: coord[0],
                   lat: coord[1],
-                  geometry: topHit?.geometry && typeof topHit.geometry === "object" ? topHit.geometry : null,
+                  geometry: resolvedGeometry,
                 });
                 return;
               }
