@@ -212,7 +212,7 @@ export const accounts = {
     providerSummaries: {
       cdse: "Sentinel-2 (L2A / L1C)、Sentinel-3 多载荷与 Copernicus POD 轨道官方直连",
       earthdata: "Sentinel-1 全系列（含 SLC Burst）、NISAR L（9 级产品）、OPERA DISP / RTC-S1、ARIA GUNW、ALOS-1/2、SEASAT、ASTER/NISAR DEM、IGS GIM",
-      bhoonidhi: "NISAR S-Band（8 级）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学",
+      bhoonidhi: "NISAR S-Band（8 级产品）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学",
       usgs_m2m: "Landsat Collection 2 Level-2 官方原始 .tar 归档包",
       opentopography: "NASADEM、AW3D30（正高/椭球高）、SRTM GL1（正高/椭球高）、SRTM GL3（需 API Key）",
       gacos: "全球对流层天顶总延迟 ZTD 大气相位屏改正产品（需通知邮箱）",

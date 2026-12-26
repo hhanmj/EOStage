@@ -1,6 +1,6 @@
 export const downloads = {
   drawer: {
-    title: "下载与任务中心",
+    title: "下载中心",
     detailTitle: "任务详情",
     taskCount_other: "{total} 项",
     backToTasks: "返回任务列表",
@@ -11,6 +11,9 @@ export const downloads = {
     openFullPageShort: "完整页面",
     missingTask: "任务已不在最新记录中",
     staleTask: "任务已不在最新记录中或状态已变化，请关闭并重新选择任务",
+    emptyCenterTitle: "暂无下载任务",
+    emptyCenterDescription: "在地图工作台检索卫星影像或辅助数据后，下载队列与历史记录将在此统一管理。",
+    goToWorkbench: "前往地图工作台",
     queue: "执行队列",
     emptyQueueTitle: "暂无排队任务",
     emptyQueueDescription: "当前暂无排队或传输中的任务。",

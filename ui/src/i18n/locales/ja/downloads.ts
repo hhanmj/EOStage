@@ -2,7 +2,7 @@ import type { Messages } from "../../types.ts";
 
 export const downloads: Messages["downloads"] = {
   drawer: {
-    title: "ダウンロード・タスクセンター",
+    title: "ダウンロードセンター",
     detailTitle: "タスク詳細",
     taskCount_other: "{total} 件",
     backToTasks: "タスク一覧に戻る",
@@ -13,6 +13,9 @@ export const downloads: Messages["downloads"] = {
     openFullPageShort: "全画面表示",
     missingTask: "このタスクは最新の記録にありません",
     staleTask: "このタスクは最新の記録にないか、状態が変わりました。閉じてタスクを選び直してください",
+    emptyCenterTitle: "ダウンロードタスクはまだありません",
+    emptyCenterDescription: "マップワークベンチで衛星データや補助データを検索すると、ダウンロードキューと履歴をここでまとめて管理できます。",
+    goToWorkbench: "マップワークベンチへ",
     queue: "実行キュー",
     emptyQueueTitle: "待機中のタスクはありません",
     emptyQueueDescription: "待機中または転送中のタスクはありません。",

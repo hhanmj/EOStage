@@ -75,7 +75,7 @@ test("W5-1a Shell Navigation & Titlebar Specification", async (t) => {
     assert.deepStrictEqual(routeMeta("workbench"), { label: "地图工作台" });
     assert.deepStrictEqual(routeMeta("insar"), { label: "InSAR 处理" });
     assert.deepStrictEqual(routeMeta("downloads"), { label: "下载中心" });
-    assert.deepStrictEqual(routeMeta("settings"), { label: "设置" });
+    assert.deepStrictEqual(routeMeta("settings"), { label: "偏好设置" });
   });
 
   // ==========================================================================

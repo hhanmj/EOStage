@@ -479,7 +479,7 @@ export const shared: Messages["shared"] = {
     workbench: "マップワークベンチ",
     downloads: "ダウンロードセンター",
     plugins: "プラグインとスキル",
-    settings: "設定",
+    settings: "環境設定",
   },
   statusState: {
     emptyTitle: "データなし",

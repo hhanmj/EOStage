@@ -110,7 +110,7 @@ test("W4 Slice 12-5a - Owner Feedback (a) Window Controls, (b) Unified Settings 
     const railPath = path.join(desktopDir, "DesktopActivityRail.tsx");
     const content = fs.readFileSync(railPath, "utf8");
 
-    assertLocalizedSource(content, "shell.nav.settings", "设置");
+    assertLocalizedSource(content, "shell.nav.settings", "偏好设置");
   });
 
   // Owner 2026-10-29: 应用没有用户账号，左下角改为直达设置页，外观与字号移入设置

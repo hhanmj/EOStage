@@ -450,16 +450,12 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     fireEvent.click(card);
     await waitFor(() => assert.ok(getByTestId("data-source-catalog-modal")));
 
-    // 等待弹窗 50ms 自动聚焦搜索框完成后再验证 Escape：空搜索框时第一次 Esc 失焦，第二次 Esc 关闭弹窗
-    // （避免 CI 负载波动导致 50ms setTimeout 随机落在第一次 Esc 前后）
+    // 等待弹窗 50ms 自动聚焦搜索框完成后再验证 Escape：即使焦点在搜索框内，按 Esc 也必须立即关闭弹窗
     await waitFor(() => {
       const modal = getByTestId("data-source-catalog-modal");
       const searchInput = modal.querySelector("input");
       assert.ok(searchInput && document.activeElement === searchInput);
     });
-    fireEvent.keyDown(window, { key: "Escape" });
-    assert.ok(getByTestId("data-source-catalog-modal"));
-    assert.notStrictEqual(document.activeElement, getByTestId("data-source-catalog-modal").querySelector("input"));
     fireEvent.keyDown(window, { key: "Escape" });
     assert.strictEqual(queryByTestId("data-source-catalog-modal"), null);
 
@@ -616,7 +612,7 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     assert.ok(!geeIntro.includes("CC BY"), "science.gee.gem-15.v1 顶部介绍不应重复堆砌许可证");
   });
 
-  await suite.test("12. Item 9: 无暗色蒙版 (bg-transparent)、点击外部不误关、搜索框聚焦时 Esc 先清空再失焦", () => {
+  await suite.test("12. Item 9: 无暗色蒙版 (bg-transparent)、点击外部不误关、Esc 在输入聚焦时立即可靠关闭（IME 组字时让位）", () => {
     let closeCount = 0;
     const { container, getByPlaceholderText } = render(
       <DataSourceCatalogModal
@@ -642,30 +638,11 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     fireEvent.change(searchInput, { target: { value: "Landsat" } });
     assert.equal(searchInput.value, "Landsat");
 
-    // First Escape clears non-empty input instead of closing
-    fireEvent.keyDown(document, { key: "Escape" });
+    // IME composing Escape must not close the dialog
+    fireEvent.keyDown(document, { key: "Escape", isComposing: true });
     assert.equal(closeCount, 0);
-    assert.equal(searchInput.value, "");
 
-    // Second Escape while focused but empty blurs input instead of closing
-    fireEvent.keyDown(document, { key: "Escape" });
-    assert.equal(closeCount, 0);
-    assert.notEqual(document.activeElement, searchInput);
-
-    // Controlled GEE custom Asset ID input also clears React state cleanly on Escape
-    fireEvent.click(container.querySelector("[data-testid='catalog-nav-gee']") as HTMLElement);
-    const geeInput = container.querySelector("[data-testid='gee-custom-asset-id-input']") as HTMLInputElement;
-    geeInput.focus();
-    fireEvent.change(geeInput, { target: { value: "COPERNICUS/S2" } });
-    assert.equal(geeInput.value, "COPERNICUS/S2");
-    fireEvent.keyDown(document, { key: "Escape" });
-    assert.equal(closeCount, 0);
-    assert.equal(geeInput.value, "");
-    fireEvent.keyDown(document, { key: "Escape" });
-    assert.equal(closeCount, 0);
-    assert.notEqual(document.activeElement, geeInput);
-
-    // Final Escape with no input focused closes catalog
+    // Pressing Escape while focused immediately closes catalog
     fireEvent.keyDown(document, { key: "Escape" });
     assert.equal(closeCount, 1);
   });

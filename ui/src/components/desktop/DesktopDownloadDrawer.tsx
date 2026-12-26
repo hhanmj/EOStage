@@ -205,6 +205,8 @@ export interface DesktopDownloadDrawerProps {
   ) => void;
   /** 抽屉右上角「进入完整下载中心」入口；未提供时不渲染。 */
   onOpenFullPage?: () => void;
+  /** 空态主操作：跳转到地图工作台；未提供时不渲染跳转按钮。 */
+  onNavigateToWorkbench?: () => void;
   /** 当前地图工作区（manual 或当前 Agent 分屏），「加载至地图」写入该工作区。 */
   mapWorkspaceId?: MapWorkspaceId;
 }
@@ -253,6 +255,7 @@ export function DesktopDownloadDrawer({
   onConfigureAccount,
   onInstallRuntimeComponents,
   onOpenFullPage,
+  onNavigateToWorkbench,
   mapWorkspaceId = "manual",
 }: DesktopDownloadDrawerProps) {
   const { t } = useI18n();
@@ -586,6 +589,27 @@ export function DesktopDownloadDrawer({
 
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<DownloadStatusFilter>("all");
+
+  const availableTypeKeys = useMemo(
+    () => new Set(groupedAllTasks.map((entry) => taskDataTypeKey(entry.task))),
+    [groupedAllTasks]
+  );
+  const effectiveTypeFilter =
+    typeFilter !== "all" && availableTypeKeys.size >= 2 && availableTypeKeys.has(typeFilter)
+      ? typeFilter
+      : "all";
+
+  useEffect(() => {
+    if (typeFilter !== effectiveTypeFilter) {
+      setTypeFilter(effectiveTypeFilter);
+    }
+  }, [typeFilter, effectiveTypeFilter]);
+
+  useEffect(() => {
+    if (groupedAllTasks.length === 0 && statusFilter !== "all") {
+      setStatusFilter("all");
+    }
+  }, [groupedAllTasks.length, statusFilter]);
   const [prioritizedTaskIds, setPrioritizedTaskIds] = useState<string[]>(() => {
     if (typeof window === "undefined") return [];
     try {
@@ -732,7 +756,7 @@ export function DesktopDownloadDrawer({
     (source: OrbitTaskGroup[], applyPinSort: boolean) => {
       const grouped = source.filter(
         (group) =>
-          (typeFilter === "all" || taskDataTypeKey(group.task) === typeFilter) &&
+          (effectiveTypeFilter === "all" || taskDataTypeKey(group.task) === effectiveTypeFilter) &&
           taskMatchesStatusFilter(effectiveGroupStatus(group), statusFilter)
       );
       const byTaskId = new Map(grouped.map((group) => [group.task.task_id, group]));
@@ -744,7 +768,7 @@ export function DesktopDownloadDrawer({
         .map((task) => byTaskId.get(task.task_id))
         .filter((group): group is NonNullable<typeof group> => Boolean(group));
     },
-    [typeFilter, statusFilter, prioritizedTaskIds]
+    [effectiveTypeFilter, statusFilter, prioritizedTaskIds]
   );
 
   const queueRows = useMemo(
@@ -1080,6 +1104,14 @@ export function DesktopDownloadDrawer({
 
   if (!open) return null;
 
+  const isEmptyCenter =
+    !selectedTaskDetail && groupedAllTasks.length === 0 && pendingPreparations.length === 0;
+  const isFilteredEmptyAll =
+    groupedAllTasks.length > 0 &&
+    queueRows.length === 0 &&
+    historyRows.length === 0 &&
+    (effectiveTypeFilter !== "all" || statusFilter !== "all");
+
   const panelBody = (
     <div
       ref={panelElementRef}
@@ -1110,7 +1142,7 @@ export function DesktopDownloadDrawer({
                   <ArrowLeft className="h-4 w-4" />
                 </button>
               ) : (
-                <Download className="h-4 w-4 text-sp-accent shrink-0" />
+                <Download className="h-4 w-4 text-sp-text-secondary shrink-0" aria-hidden="true" />
               )}
               <h2 className="text-[14px] font-semibold text-sp-text tracking-tight truncate">
                 {t(selectedTaskDetail ? "downloads.drawer.detailTitle" : "downloads.drawer.title")}
@@ -1153,13 +1185,23 @@ export function DesktopDownloadDrawer({
         </div>
 
         {/* 内容区：列表视图 vs 详情二级视图 */}
-        <div className="flex-1 overflow-y-auto sp-scroll-gutter px-6 py-5">
-          <div className="max-w-5xl w-full mx-auto space-y-6">
-          {!selectedTaskDetail && (
+        <div
+          className={cn(
+            "flex-1 overflow-y-auto sp-scroll-gutter px-6 py-5",
+            isEmptyCenter && "flex flex-col"
+          )}
+        >
+          <div
+            className={cn(
+              "max-w-5xl w-full mx-auto",
+              isEmptyCenter ? "flex-1 flex flex-col items-center justify-center" : "space-y-6"
+            )}
+          >
+          {!selectedTaskDetail && groupedAllTasks.length > 0 && (
             <div className="w-full space-y-2">
               <DownloadFilterBar
                 tasks={allTasks}
-                selectedType={typeFilter}
+                selectedType={effectiveTypeFilter}
                 onSelectType={setTypeFilter}
                 selectedStatus={statusFilter}
                 onSelectStatus={setStatusFilter}
@@ -1196,6 +1238,34 @@ export function DesktopDownloadDrawer({
                 }
               }}
             />
+          ) : isEmptyCenter ? (
+            <div
+              data-testid="download-center-empty-state"
+              className="sp-empty-enter flex w-full max-w-md flex-col items-center justify-center px-6 py-10 text-center -mt-6"
+            >
+              <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-card border border-sp-line bg-sp-surface-muted text-sp-text-muted">
+                <Download className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <h3 className="text-[15px] font-semibold tracking-tight text-sp-text">
+                {t("downloads.drawer.emptyCenterTitle")}
+              </h3>
+              <p className="mt-2 max-w-sm text-[13px] leading-relaxed text-sp-text-muted">
+                {t("downloads.drawer.emptyCenterDescription")}
+              </p>
+              {onNavigateToWorkbench && (
+                <div className="mt-5">
+                  <button
+                    type="button"
+                    data-testid="download-center-empty-cta"
+                    onClick={onNavigateToWorkbench}
+                    className="eo-settings-btn-secondary"
+                  >
+                    <span>{t("downloads.drawer.goToWorkbench")}</span>
+                    <ChevronRight className="h-3.5 w-3.5 text-sp-text-muted" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
           ) : (
             <>
               {/* 分区 1：执行队列 */}
@@ -1215,7 +1285,7 @@ export function DesktopDownloadDrawer({
                 </div>
 
                 {queueRows.length === 0 && pendingPreparations.length === 0 ? (
-                  queue.length > 0 && (typeFilter !== "all" || statusFilter !== "all") ? (
+                  (queue.length > 0 || isFilteredEmptyAll) && (effectiveTypeFilter !== "all" || statusFilter !== "all") ? (
                     <EmptyState
                       kind="no-results"
                       size="card"
@@ -1422,7 +1492,7 @@ export function DesktopDownloadDrawer({
                 </div>
 
                 {historyRows.length === 0 ? (
-                  history.length > 0 && (typeFilter !== "all" || statusFilter !== "all") ? (
+                  (history.length > 0 || isFilteredEmptyAll) && (effectiveTypeFilter !== "all" || statusFilter !== "all") ? (
                     <EmptyState
                       kind="no-results"
                       size="card"

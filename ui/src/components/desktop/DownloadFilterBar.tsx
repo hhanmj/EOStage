@@ -105,14 +105,20 @@ export function DownloadFilterBar({
     return map;
   }, [tasksMatchingStatus]);
 
+  if (groupedTasks.length === 0) {
+    return null;
+  }
+
+  const showDatasetFilter = types.length >= 2;
+
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col items-start gap-2">
       {onSelectStatus && (
         <div
           role="toolbar"
           data-testid="download-status-filter-bar"
           aria-label={t("downloads.filter.statusAria")}
-          className="eo-segmented-track eo-segmented-track-wrap flex-wrap gap-1 rounded-[12px]"
+          className="eo-segmented-track eo-segmented-track-wrap w-fit max-w-full flex-wrap gap-1 rounded-[12px]"
         >
           {STATUS_FILTER_OPTIONS.map((opt) => {
             const count = statusCounts[opt.key];
@@ -122,12 +128,13 @@ export function DownloadFilterBar({
                 key={opt.key}
                 type="button"
                 data-testid={`download-status-filter-${opt.key}`}
+                data-active={isSelected ? "true" : "false"}
                 aria-pressed={isSelected}
                 onClick={() => onSelectStatus(opt.key)}
                 className={cn(
                   "eo-segmented-pill",
                   isSelected
-                    ? "eo-segmented-pill-active"
+                    ? "eo-segmented-pill-active dark:border-white/10"
                     : "text-sp-text-secondary hover:text-sp-text"
                 )}
               >
@@ -141,51 +148,57 @@ export function DownloadFilterBar({
         </div>
       )}
 
-      <div
-        role="toolbar"
-        data-testid="download-dataset-filter-bar"
-        aria-label={t("downloads.filter.aria")}
-        className="eo-segmented-track eo-segmented-track-wrap flex-wrap gap-1 rounded-[12px]"
-      >
-        <button
-          type="button"
-          onClick={() => onSelectType("all")}
-          className={cn(
-            "eo-segmented-pill",
-            selectedType === "all"
-              ? "eo-segmented-pill-active"
-              : "text-sp-text-secondary hover:text-sp-text"
-          )}
+      {showDatasetFilter && (
+        <div
+          role="toolbar"
+          data-testid="download-dataset-filter-bar"
+          aria-label={t("downloads.filter.aria")}
+          className="eo-segmented-track eo-segmented-track-wrap w-fit max-w-full flex-wrap gap-1 rounded-[12px]"
         >
-          <span className="eo-bold-reserve" data-label={t("downloads.filter.all")}>
-            <span>{t("downloads.filter.all")}</span>
-          </span>
-          <span className="text-xs font-mono tabular-nums opacity-75">{tasksMatchingStatus.length}</span>
-        </button>
+          <button
+            type="button"
+            data-active={selectedType === "all" ? "true" : "false"}
+            aria-pressed={selectedType === "all"}
+            onClick={() => onSelectType("all")}
+            className={cn(
+              "eo-segmented-pill",
+              selectedType === "all"
+                ? "eo-segmented-pill-active dark:border-white/10"
+                : "text-sp-text-secondary hover:text-sp-text"
+            )}
+          >
+            <span className="eo-bold-reserve" data-label={t("downloads.filter.all")}>
+              <span>{t("downloads.filter.all")}</span>
+            </span>
+            <span className="text-xs font-mono tabular-nums opacity-75">{tasksMatchingStatus.length}</span>
+          </button>
 
-        {types.map((typeKey) => {
-          const count = typeCounts.get(typeKey) || 0;
-          const isSelected = selectedType === typeKey;
-          return (
-            <button
-              key={typeKey}
-              type="button"
-              onClick={() => onSelectType(typeKey)}
-              className={cn(
-                "eo-segmented-pill",
-                isSelected
-                  ? "eo-segmented-pill-active"
-                  : "text-sp-text-secondary hover:text-sp-text"
-              )}
-            >
-              <span className="eo-bold-reserve" data-label={taskDataTypeLabel(typeKey)}>
-                <span>{taskDataTypeLabel(typeKey)}</span>
-              </span>
-              <span className="text-xs font-mono tabular-nums opacity-75">{count}</span>
-            </button>
-          );
-        })}
-      </div>
+          {types.map((typeKey) => {
+            const count = typeCounts.get(typeKey) || 0;
+            const isSelected = selectedType === typeKey;
+            return (
+              <button
+                key={typeKey}
+                type="button"
+                data-active={isSelected ? "true" : "false"}
+                aria-pressed={isSelected}
+                onClick={() => onSelectType(typeKey)}
+                className={cn(
+                  "eo-segmented-pill",
+                  isSelected
+                    ? "eo-segmented-pill-active dark:border-white/10"
+                    : "text-sp-text-secondary hover:text-sp-text"
+                )}
+              >
+                <span className="eo-bold-reserve" data-label={taskDataTypeLabel(typeKey)}>
+                  <span>{taskDataTypeLabel(typeKey)}</span>
+                </span>
+                <span className="text-xs font-mono tabular-nums opacity-75">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
