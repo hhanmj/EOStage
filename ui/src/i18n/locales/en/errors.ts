@@ -297,6 +297,10 @@ export const errors: Messages["errors"] = {
     SCENE_IMPORT_INVALID: "The local scene import result is invalid. Check the file contents and try again.",
     ORBIT_MATCH_INVALID: "The orbit folder matching result is invalid. Check the folder contents and try again.",
     ASF_QUERY_INVALID: "The SAR search conditions are invalid. Check the filters for the current dataset.",
+    OPEN_SCIENCE_INVALID_REQUEST: "The Open Science search query or parameters are invalid. Check the keywords, year range, bounding box, or identifier and try again.",
+    OPEN_SCIENCE_UNSUPPORTED_REPO: "Automatic file manifest resolution is not supported for this DOI or dataset link yet (currently supports Zenodo and Figshare).",
+    OPEN_SCIENCE_BLOCKED_URL: "The Open Science endpoint or file link failed the safety check, so the request was stopped safely.",
+    OPEN_SCIENCE_UPSTREAM_ERROR: "The Open Science upstream service is temporarily unavailable or returned an unexpected response. Check your network or proxy settings and try again later.",
   },
   bridgeText: {
     asfQueryInvalidBurst: "The Burst search conditions are invalid. Check the time range, AOI and filters, then try again.",
@@ -358,6 +362,12 @@ export const errors: Messages["errors"] = {
     },
     compat_worker: {
       operation_failed: "The compatibility component operation failed. Try again; if it persists, repair or reinstall the EOStage components.",
+    },
+    open_science: {
+      invalid_request: "The Open Science search query or parameters are invalid. Check the keywords, year range, bounding box, or identifier and try again.",
+      unsupported_repository: "Automatic file manifest resolution is not supported for this DOI or dataset link yet (currently supports Zenodo and Figshare).",
+      blocked_url: "The Open Science endpoint or file link failed the safety check, so the request was stopped safely.",
+      upstream_error: "The Open Science upstream service is temporarily unavailable or returned an unexpected response. Check your network or proxy settings and try again later.",
     },
   },
 };

@@ -10,6 +10,7 @@ pub mod gdacs;
 pub mod geoboundaries;
 pub mod network_proxy;
 pub mod open_eo_catalog;
+pub mod open_science;
 pub mod orbit_download;
 pub mod planetary_computer;
 pub mod planetary_computer_asset;

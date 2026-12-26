@@ -297,6 +297,10 @@ export const errors: Messages["errors"] = {
     SCENE_IMPORT_INVALID: "ローカルシーンのインポート結果が無効です。ファイルの内容を確認して再試行してください。",
     ORBIT_MATCH_INVALID: "軌道フォルダーの照合結果が無効です。フォルダーの内容を確認して再試行してください。",
     ASF_QUERY_INVALID: "SAR の検索条件が無効です。現在のデータセットのフィルター条件を確認してください。",
+    OPEN_SCIENCE_INVALID_REQUEST: "オープンサイエンスの検索条件またはパラメーターが無効です。キーワード、年範囲、空間範囲、または識別子を確認して再試行してください。",
+    OPEN_SCIENCE_UNSUPPORTED_REPO: "この DOI またはデータセットリンクのファイル一覧の自動取得にはまだ対応していません（現在は Zenodo と Figshare に対応しています）。",
+    OPEN_SCIENCE_BLOCKED_URL: "オープンサイエンスのエンドポイントまたはファイルリンクが安全性検証に通らなかったため、リクエストを安全に停止しました。",
+    OPEN_SCIENCE_UPSTREAM_ERROR: "オープンサイエンスの外部サービスが一時的に利用できないか、予期しない応答を返しました。ネットワークやプロキシ設定を確認してしばらくしてから再試行してください。",
   },
   bridgeText: {
     asfQueryInvalidBurst: "Burst の検索条件が無効です。期間、AOI、フィルターを確認して再試行してください。",
@@ -358,6 +362,12 @@ export const errors: Messages["errors"] = {
     },
     compat_worker: {
       operation_failed: "互換コンポーネントの操作に失敗しました。再試行し、続く場合は EOStage のコンポーネントを修復または再インストールしてください。",
+    },
+    open_science: {
+      invalid_request: "オープンサイエンスの検索条件またはパラメーターが無効です。キーワード、年範囲、空間範囲、または識別子を確認して再試行してください。",
+      unsupported_repository: "この DOI またはデータセットリンクのファイル一覧の自動取得にはまだ対応していません（現在は Zenodo と Figshare に対応しています）。",
+      blocked_url: "オープンサイエンスのエンドポイントまたはファイルリンクが安全性検証に通らなかったため、リクエストを安全に停止しました。",
+      upstream_error: "オープンサイエンスの外部サービスが一時的に利用できないか、予期しない応答を返しました。ネットワークやプロキシ設定を確認してしばらくしてから再試行してください。",
     },
   },
 };

@@ -1209,3 +1209,33 @@ fn p1e1_workspace_and_compute_commands_are_registered_and_guarded() {
         }
     }
 }
+
+#[test]
+fn open_science_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let open_science_cmds = include_str!("../src/open_science_commands.rs");
+
+    for command in ["open_science_search", "open_science_resolve_files"] {
+        assert!(
+            shell.contains(&format!("open_science_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(open_science_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("state.ordinary_proxy_policy()"),
+            "{command} must respect app network proxy policy"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking(move ||"),
+            "{command} must run off the window thread"
+        );
+    }
+}
