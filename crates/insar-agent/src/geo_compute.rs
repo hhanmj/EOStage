@@ -70,6 +70,8 @@ pub struct GeoComputeInput {
     pub timeout_sec: u64,
     #[serde(default = "default_auto_inspect")]
     pub auto_inspect: bool,
+    #[serde(default)]
+    pub allow_constant_mask: bool,
 }
 
 fn default_timeout_sec() -> u64 {
@@ -156,6 +158,8 @@ pub struct GeoComputeArtifact {
     pub size_bytes: u64,
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_strategy: Option<crate::lineage_fingerprint::FingerprintStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<GeoComputeHealthCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quicklook: Option<GeoComputeQuicklook>,
@@ -174,6 +178,8 @@ pub struct GeoComputeOutput {
     pub logs: GeoComputeLogs,
     pub artifacts: Vec<GeoComputeArtifact>,
     pub lineage_entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_guard: Option<crate::physics_guard::PhysicsGuardReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +194,8 @@ pub struct LineageOutput {
     pub rel_path: String,
     pub sha256: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_strategy: Option<crate::lineage_fingerprint::FingerprintStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +267,11 @@ pub fn geo_compute_tool_schema() -> Value {
                 "type": "boolean",
                 "default": true,
                 "description": "Run numeric health checks and quicklook inspection for new or modified outputs."
+            },
+            "allow_constant_mask": {
+                "type": "boolean",
+                "default": false,
+                "description": "Set true when a uniform constant mask or single-class discrete raster output is scientifically expected (exempts CONSTANT_ARRAY from PHY-OPT-003 while still blocking ALL_NODATA and MISSING_CRS)."
             }
         }
     })
@@ -459,6 +472,124 @@ pub fn validate_geo_compute_input(input: &GeoComputeInput) -> Result<String, Geo
         }
     }
     Ok(normalized_script)
+}
+
+/// Runs deterministic 4-domain physics guard pre-flight checks on a
+/// `geo_compute` input (combining inline `script_content` with optional caller
+/// metadata such as AOI centroid, DEM vertical datum, SAR stack metadata, or
+/// optical calibration flags).
+pub fn preflight_geo_compute(
+    input: &GeoComputeInput,
+    extra_ctx: Option<&crate::physics_guard::PhysicsPreflightContext>,
+) -> crate::physics_guard::PhysicsGuardReport {
+    let mut ctx = extra_ctx.cloned().unwrap_or_default();
+    if ctx.script_rel_path.is_none() {
+        ctx.script_rel_path = Some(input.script_rel_path.clone());
+    }
+    if ctx.script_content.is_none() {
+        ctx.script_content = input.script_content.clone();
+    }
+    crate::physics_guard::evaluate_preflight(&ctx)
+}
+
+fn is_discrete_mask_dtype(dtype: Option<&str>) -> bool {
+    match dtype.map(|d| d.trim().to_ascii_lowercase()).as_deref() {
+        None => true,
+        Some(
+            "bool" | "boolean" | "uint8" | "int8" | "uint16" | "int16" | "uint32" | "int32"
+            | "byte",
+        ) => true,
+        Some(_) => false,
+    }
+}
+
+/// Returns `true` when an artifact filename stem follows canonical binary,
+/// QA, or discrete classification mask naming conventions where a uniform
+/// constant raster (e.g. an all-clear cloud mask or single-class landcover
+/// tile) is scientifically valid. Continuous science rasters such as
+/// `ndvi.tif`, `ndvi_masked.tif`, or `dem.tif` return `false` so
+/// `PHY-OPT-003` continues to block accidental constant outputs.
+pub fn is_expected_constant_mask_artifact(art: &GeoComputeArtifact) -> bool {
+    let Some(stem) = Path::new(&art.rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+    else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let has_canonical_mask_token = tokens.iter().any(|&tok| {
+        matches!(
+            tok,
+            "mask"
+                | "qa"
+                | "qc"
+                | "bqa"
+                | "scl"
+                | "class"
+                | "classes"
+                | "classification"
+                | "landcover"
+                | "worldcover"
+                | "label"
+                | "labels"
+                | "binary"
+        ) || (tok.ends_with("mask") && tok.len() > 4)
+    });
+    if has_canonical_mask_token {
+        return true;
+    }
+    let has_valid_token = tokens
+        .iter()
+        .any(|&tok| matches!(tok, "valid" | "validity"));
+    if has_valid_token {
+        let dtype = art.health_check.as_ref().and_then(|hc| hc.dtype.as_deref());
+        return tokens.len() == 1 || is_discrete_mask_dtype(dtype);
+    }
+    false
+}
+
+/// Runs deterministic post-flight physics guard checks across all produced
+/// `geo_compute` artifacts that have numeric health summaries.
+pub fn postflight_geo_compute(
+    artifacts: &[GeoComputeArtifact],
+) -> crate::physics_guard::PhysicsGuardReport {
+    postflight_geo_compute_with_options(artifacts, false)
+}
+
+/// Runs deterministic post-flight physics guard checks across all produced
+/// `geo_compute` artifacts, honoring both explicit `allow_constant_mask`
+/// opt-in and canonical mask/classification artifact filename semantics.
+pub fn postflight_geo_compute_with_options(
+    artifacts: &[GeoComputeArtifact],
+    allow_constant_mask: bool,
+) -> crate::physics_guard::PhysicsGuardReport {
+    let contexts: Vec<crate::physics_guard::PostflightArtifactContext> = artifacts
+        .iter()
+        .filter_map(|art| {
+            art.health_check
+                .as_ref()
+                .map(|hc| crate::physics_guard::PostflightArtifactContext {
+                    rel_path: art.rel_path.clone(),
+                    health_check: hc.clone(),
+                    vertical_datum: None,
+                    is_cross_source_dem_diff: false,
+                    is_constant_mask_expected: allow_constant_mask
+                        || is_expected_constant_mask_artifact(art),
+                    physical_quantity: None,
+                    sar_mean_coherence: None,
+                    sar_phase_closure_median_rad: None,
+                    sar_phase_closure_valid_pixels: None,
+                })
+        })
+        .collect();
+    crate::physics_guard::evaluate_postflight(&contexts)
 }
 
 /// Validates a zip archive against zip-bomb limits (1 GiB uncompressed total,
@@ -890,6 +1021,7 @@ mod tests {
             input_mounts: vec![],
             timeout_sec: 60,
             auto_inspect: true,
+            allow_constant_mask: false,
         };
         assert!(validate_geo_compute_input(&bad_input).is_err());
     }
@@ -1085,5 +1217,157 @@ mod tests {
         assert!(sha256_file_cancellable(&sample_file, Some(&cancelled)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_compute_preflight_and_postflight_physics_guard_wire_cleanly() {
+        let blocked_input = GeoComputeInput {
+            workspace_id: "ws-phy".into(),
+            script_rel_path: "scripts/bad.py".into(),
+            script_content: Some("import pickle\n".into()),
+            env_name: None,
+            args: vec![],
+            input_mounts: vec![],
+            timeout_sec: 60,
+            auto_inspect: true,
+            allow_constant_mask: false,
+        };
+        let pre = preflight_geo_compute(&blocked_input, None);
+        assert!(pre.has_blocking());
+        assert!(pre.rule_ids().contains(&"PHY-OPT-004".to_owned()));
+
+        let clean_input = GeoComputeInput {
+            workspace_id: "ws-phy".into(),
+            script_rel_path: "scripts/good.py".into(),
+            script_content: Some("print('ok')\n".into()),
+            env_name: None,
+            args: vec![],
+            input_mounts: vec![],
+            timeout_sec: 60,
+            auto_inspect: true,
+            allow_constant_mask: false,
+        };
+        let pre_ok = preflight_geo_compute(&clean_input, None);
+        assert!(pre_ok.passed);
+
+        let bad_artifact = GeoComputeArtifact {
+            rel_path: "scratch/outputs/empty.tif".into(),
+            uri: "file:///ws/scratch/outputs/empty.tif".into(),
+            kind: "geotiff".into(),
+            size_bytes: 128,
+            sha256: "a".repeat(64),
+            fingerprint_strategy: Some(crate::lineage_fingerprint::FingerprintStrategy::Sha256Full),
+            health_check: Some(summarize_numeric_samples(
+                &[-9999.0, -9999.0],
+                Some(-9999.0),
+                None,
+                vec![1, 1, 2],
+                Some("float32".into()),
+            )),
+            quicklook: None,
+        };
+        let post = postflight_geo_compute(&[bad_artifact]);
+        assert!(post.has_blocking());
+        assert!(post.rule_ids().contains(&"PHY-CRS-003".to_owned()));
+        assert!(post.rule_ids().contains(&"PHY-OPT-003".to_owned()));
+    }
+
+    #[test]
+    fn postflight_allows_constant_mask_and_opt_in_while_blocking_constant_science_rasters() {
+        let make_constant = |rel_path: &str, val: f64, dtype: &str| GeoComputeArtifact {
+            rel_path: rel_path.to_owned(),
+            uri: format!("file:///ws/{rel_path}"),
+            kind: "geotiff".into(),
+            size_bytes: 256,
+            sha256: "c".repeat(64),
+            fingerprint_strategy: Some(crate::lineage_fingerprint::FingerprintStrategy::Sha256Full),
+            health_check: Some(summarize_numeric_samples(
+                &[val, val, val, val],
+                Some(255.0),
+                Some("EPSG:32649".into()),
+                vec![1, 2, 2],
+                Some(dtype.to_owned()),
+            )),
+            quicklook: None,
+        };
+
+        // Canonical mask/classification/QA rasters pass postflight when uniform.
+        for path in [
+            "scratch/outputs/cloud_mask.tif",
+            "scratch/outputs/water_mask.tif",
+            "scratch/outputs/qa_pixel.tif",
+            "scratch/outputs/landcover_class.tif",
+            "scratch/outputs/valid_pixels.tif",
+            "scratch/outputs/flood_binary.tif",
+        ] {
+            let mask_art = make_constant(path, 0.0, "uint8");
+            let rep = postflight_geo_compute(&[mask_art]);
+            assert!(
+                rep.passed && rep.findings.is_empty(),
+                "expected mask {path} to pass postflight, got {rep:?}"
+            );
+        }
+
+        // Non-mask science rasters (including masked continuous products) are still blocked by PHY-OPT-003.
+        for path in [
+            "scratch/outputs/ndvi.tif",
+            "scratch/outputs/ndvi_masked.tif",
+            "scratch/outputs/dem.tif",
+        ] {
+            let sci_art = make_constant(path, 0.42, "float32");
+            let rep = postflight_geo_compute(&[sci_art]);
+            assert!(
+                rep.has_blocking() && rep.rule_ids().contains(&"PHY-OPT-003".to_owned()),
+                "expected constant science raster {path} to be blocked by PHY-OPT-003, got {rep:?}"
+            );
+        }
+
+        // Explicit opt-in allows a custom-named uniform raster through postflight...
+        let custom_art = make_constant("scratch/outputs/region_id.tif", 1.0, "uint8");
+        assert!(postflight_geo_compute(std::slice::from_ref(&custom_art)).has_blocking());
+        let opt_in_rep =
+            postflight_geo_compute_with_options(std::slice::from_ref(&custom_art), true);
+        assert!(opt_in_rep.passed, "{opt_in_rep:?}");
+
+        // ...while ALL_NODATA and MISSING_CRS remain blocked even with opt-in.
+        let all_nodata_mask = GeoComputeArtifact {
+            rel_path: "scratch/outputs/cloud_mask.tif".into(),
+            uri: "file:///ws/scratch/outputs/cloud_mask.tif".into(),
+            kind: "geotiff".into(),
+            size_bytes: 128,
+            sha256: "d".repeat(64),
+            fingerprint_strategy: Some(crate::lineage_fingerprint::FingerprintStrategy::Sha256Full),
+            health_check: Some(summarize_numeric_samples(
+                &[255.0, 255.0],
+                Some(255.0),
+                None,
+                vec![1, 1, 2],
+                Some("uint8".into()),
+            )),
+            quicklook: None,
+        };
+        let blocked_nodata = postflight_geo_compute_with_options(&[all_nodata_mask], true);
+        assert!(blocked_nodata.has_blocking());
+        assert!(blocked_nodata
+            .rule_ids()
+            .contains(&"PHY-CRS-003".to_owned()));
+        assert!(blocked_nodata
+            .rule_ids()
+            .contains(&"PHY-OPT-003".to_owned()));
+
+        // Verify optional JSON deserialization backwards compatibility.
+        let default_parsed: GeoComputeInput = serde_json::from_value(json!({
+            "workspace_id": "ws-1",
+            "script_rel_path": "scripts/mask.py"
+        }))
+        .unwrap();
+        assert!(!default_parsed.allow_constant_mask);
+        let opt_in_parsed: GeoComputeInput = serde_json::from_value(json!({
+            "workspace_id": "ws-1",
+            "script_rel_path": "scripts/mask.py",
+            "allow_constant_mask": true
+        }))
+        .unwrap();
+        assert!(opt_in_parsed.allow_constant_mask);
     }
 }
