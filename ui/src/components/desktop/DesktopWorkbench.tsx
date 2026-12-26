@@ -15056,6 +15056,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       navigate("settings");
                     }}
                     onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
+                    onNavigateToWorkbench={() => navigate("workbench")}
                   />
                 </Suspense>
               </LazyChunkErrorBoundary>
@@ -17345,6 +17346,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onOpenFullPage={() => {
                 setDownloadDrawerOpen(false);
                 navigate("downloads");
+              }}
+              onNavigateToWorkbench={() => {
+                setDownloadDrawerOpen(false);
+                navigate("workbench");
               }}
             />
           </Suspense>
