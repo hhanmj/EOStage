@@ -24,6 +24,7 @@ mod cdse_quicklook;
 mod checksum;
 mod credentials;
 mod destination_lease;
+pub mod direct_transfer;
 pub mod disk_guard;
 mod execution_policy;
 mod execution_policy_registry;
@@ -60,6 +61,7 @@ mod nisar_planning_v2;
 pub mod nisar_rslc_concat;
 mod nisar_science_root;
 mod nisar_ssar_hdf5_validation;
+pub mod presigned_cache;
 mod redirect_policy;
 mod resolved_part_checkpoint;
 // Task 2 intentionally stops before the production execution route consumes this layer.
@@ -223,6 +225,11 @@ pub use destination_lease::{
     destination_lease_key_for_qualification_test, DestinationLeaseController,
     DestinationLeaseError, DestinationLeaseGuard, DestinationLeaseSnapshot, OpaqueDestinationKey,
 };
+pub use direct_transfer::{
+    cleanup_part_artifacts, cleanup_staging_artifacts, deterministic_staging_path_for,
+    DirectTransferError, DirectTransferFacade, DirectTransferProgress, DirectTransferRequest,
+    DirectTransferResult,
+};
 pub(crate) use execution_policy::evaluate_resolver_cutover_eligibility_with_artifact_validators;
 pub use execution_policy::{
     apply_nisar_overlay_policies, build_burst_frozen_asset_access, commit_nisar_overlay_policies,
@@ -256,10 +263,13 @@ pub use execution_policy_registry::{
     USGS_LANDSAT_C2_L2_RESOLVER_ID_V2,
 };
 pub use file_core::{
-    finalize_part, inspect_destination, inspect_destination_verified, inspect_resolved_destination,
-    open_part_for_transfer, part_completed_bytes, part_path, plan_download_target,
-    plan_sar_catalog_target, read_exact_at, DownloadFileError, FilePreparation,
-    PartVerificationContext, ResolvedPartContext,
+    cleanup_segment_temp_files, finalize_part, inspect_destination, inspect_destination_verified,
+    inspect_resolved_destination, open_part_for_transfer, open_part_preallocated_for_segmented,
+    open_part_preallocated_for_segmented_with_caps, part_completed_bytes, part_path,
+    plan_download_target, plan_sar_catalog_target, probe_volume_capabilities, read_exact_at,
+    required_ssd_staging_bytes, DiskStagingMode, DownloadFileError, FilePreparation,
+    FilesystemKind, PartVerificationContext, ResolvedPartContext, VolumeCapabilities,
+    EXFAT_STAGING_HEADROOM_FLOOR_BYTES,
 };
 // The canonical read-only structural probe (local-reuse D3), reused by the
 // application-service download precheck so integrity has one source of truth.
@@ -297,10 +307,10 @@ pub use hdf5_range_transfer::{
 };
 pub use http_transfer::{
     AcceptedPollBudget, AcceptedPollBudgetError, AuthRejection, BurstAuthEndpoints,
-    BurstPrewarmOutcome, BurstSessionError, EarthdataAuthProbeOutcome, HttpTransfer,
-    RedirectBudget, ResolvedTransferResult, ResolvedTransferSession, ResponseHostClass,
-    TransferAttemptLedger, TransferAuth, TransferOptions, TransferProgress, TransferRequest,
-    TransferRequestError, TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
+    BurstPrewarmOutcome, BurstSessionError, EarthdataAuthProbeOutcome, HostAllowlistFn,
+    HttpTransfer, RedirectBudget, ResolvedTransferResult, ResolvedTransferSession,
+    ResponseHostClass, TransferAttemptLedger, TransferAuth, TransferOptions, TransferProgress,
+    TransferRequest, TransferRequestError, TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
 };
 #[cfg(feature = "nisar-subset-live-acceptance")]
 #[doc(hidden)]
@@ -359,6 +369,12 @@ pub use nisar_subset_writer::{
     NisarSubsetVerifiedSelectedScienceV2, NisarSubsetWriteError, NisarSubsetWriteResultV1,
     OfflineNisarSubsetWriter,
 };
+pub use presigned_cache::{
+    is_third_party_object_storage_host, parse_presigned_url_expiry,
+    should_strip_credentials_on_redirect, CachedPresignedUrl, PresignedCacheKey, PresignedUrlCache,
+    ResignResolveResult, ResignWaveOutcome, CONSERVATIVE_DEFAULT_TTL, EARLY_EXPIRY_MARGIN,
+    MAX_PRESIGNED_TTL,
+};
 #[cfg(feature = "nisar-subset-live-acceptance")]
 #[doc(hidden)]
 pub use production_worker::NisarSubsetV2BodyInterruptionHook;
@@ -366,6 +382,7 @@ pub use production_worker::{
     nisar_subset_v2_recovery_workspace_root_for, BurstPrewarmStats, EarthdataSessionOwner,
     ProductionDownloadWorker, ProductionWorkerError,
 };
+pub use redirect_policy::default_redirect_target_allowed;
 pub use resolver_execution::{
     classify_frozen_execution, route_frozen_execution, FrozenExecution, ResolverExecutionError,
     ResolverExecutionRuntime,
@@ -408,7 +425,9 @@ pub use transfer_engine_prefs::{
     MAX_DOWNLOAD_SPEED_KIB_S_LIMIT, TRANSFER_ENGINE_PREFS_FILENAME,
 };
 pub use transfer_tuning::{
-    global_bandwidth_limiter, global_host_concurrency_tracker, AcquireOutcome, BandwidthLimiter,
-    HostConcurrencyTracker, RelativeSpeedConfig, DEFAULT_MIN_SPLIT_CHUNK_BYTES,
+    full_jitter_exponential_backoff, global_bandwidth_limiter, global_host_concurrency_tracker,
+    parse_retry_after_or_reset_headers, AcquireOutcome, BandwidthLimiter, CooldownWaitOutcome,
+    DomainConcurrencyConfig, DomainConnectionPermit, DomainProfile, HostConcurrencyTracker,
+    PermitWaitOutcome, RelativeSpeedConfig, DEFAULT_MIN_SPLIT_CHUNK_BYTES,
     DEFAULT_RESUME_OVERLAP_BYTES,
 };

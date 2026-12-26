@@ -1319,17 +1319,29 @@ pub(crate) fn execute_mpc_s1_rtc_query_with_hooks(
             }
         })?
     } else {
-        download_ssrf_guarded_resumable_to_validated_dest(
-            app_data_dir,
-            &signed_url,
-            None,
-            Some(is_trusted_mpc_blob_host),
-            allow_debug_loopback,
-            600,
-            &dest,
-            MAX_SCIENCE_DOWNLOAD_BYTES,
-            &format!("MPC_S1_RTC_DOWNLOAD ({}/{item_id})", parsed.polarization.upper()),
-            |f| {
+        let context_tag = format!(
+            "MPC_S1_RTC_DOWNLOAD ({}/{item_id})",
+            parsed.polarization.upper()
+        );
+        let done = crate::direct_download_bridge::download_direct_validated_with_resign(
+            crate::direct_download_bridge::DirectBridgeParams {
+                app_data_dir,
+                url: &signed_url,
+                dest: &dest,
+                domain_profile: insar_download::DomainProfile::MpcAzureBlob,
+                max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
+                expected_size: None,
+                checksum: None,
+                strict_part_context: false,
+                allow_loopback: allow_debug_loopback,
+                timeout_secs: 600,
+                context_tag: &context_tag,
+                host_allowlist_fn: Some(is_trusted_mpc_blob_host),
+                cancel_flag: None,
+            },
+            &insar_download::TransferAuth::None,
+            || sign_mpc_blob_href(app_data_dir, api_base, raw_href, allow_debug_loopback),
+            |f, _| {
                 validate_tiff_ifd_structure_from_file(f).map(|_| ()).map_err(|err| {
                     format!(
                         "MPC_S1_RTC_INVALID_TIFF: 下载文件 {item_id} 未通过 GeoTIFF IFD 结构校验 ({err})"
@@ -1337,7 +1349,13 @@ pub(crate) fn execute_mpc_s1_rtc_query_with_hooks(
                 })
             },
         )
-        .map_err(|e| sanitize_mpc_error_text(&e))?
+        .map_err(|e| {
+            sanitize_mpc_error_text(&crate::direct_download_bridge::format_direct_error(
+                &context_tag,
+                e,
+            ))
+        })?;
+        done.bytes_written
     };
 
     let path_str = dest.to_string_lossy().to_string();
