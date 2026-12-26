@@ -3980,25 +3980,41 @@ impl HttpTransfer {
                             &current_url,
                         )
                     {
-                        let expected_host = current_url.host_str().unwrap_or("");
-                        let expected_port = current_url.port_or_known_default().unwrap_or(443);
-                        let (guard, local_bridge_url) =
-                            crate::redirect_policy::IpPinnedConnectProxyGuard::spawn(
+                        if upstream_proxy_url
+                            .trim()
+                            .to_ascii_lowercase()
+                            .starts_with("https://")
+                        {
+                            // Validate the HTTPS proxy host against private/non-loopback
+                            // SSRF addresses, then let reqwest's rustls HTTPS proxy
+                            // transport carry the request (target host/IPs already validated).
+                            crate::redirect_policy::validate_upstream_proxy_url(
                                 &upstream_proxy_url,
-                                expected_host,
-                                expected_port,
-                                &pinned_addrs,
-                                self.options.timeout.as_secs().clamp(5, 1800),
                             )
                             .map_err(|_| {
                                 AttemptError::redirect_rejected(initial_url, Some(&current_url))
                             })?;
-                        let with_cookies = !strip_on_hop
-                            && (current_url == *initial_url
-                                || can_carry_credentials(initial_url, &current_url));
-                        let pinned_client =
-                            self.build_pinned_proxy_hop_client(&local_bridge_url, with_cookies)?;
-                        pinned_proxy_dispatch = Some((guard, pinned_client));
+                        } else {
+                            let expected_host = current_url.host_str().unwrap_or("");
+                            let expected_port = current_url.port_or_known_default().unwrap_or(443);
+                            let (guard, local_bridge_url) =
+                                crate::redirect_policy::IpPinnedConnectProxyGuard::spawn(
+                                    &upstream_proxy_url,
+                                    expected_host,
+                                    expected_port,
+                                    &pinned_addrs,
+                                    self.options.timeout.as_secs().clamp(5, 1800),
+                                )
+                                .map_err(|_| {
+                                    AttemptError::redirect_rejected(initial_url, Some(&current_url))
+                                })?;
+                            let with_cookies = !strip_on_hop
+                                && (current_url == *initial_url
+                                    || can_carry_credentials(initial_url, &current_url));
+                            let pinned_client = self
+                                .build_pinned_proxy_hop_client(&local_bridge_url, with_cookies)?;
+                            pinned_proxy_dispatch = Some((guard, pinned_client));
+                        }
                     }
                 }
             }

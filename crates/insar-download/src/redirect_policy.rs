@@ -620,6 +620,41 @@ impl Drop for IpPinnedConnectProxyGuard {
     }
 }
 
+pub(crate) fn validate_upstream_proxy_url(
+    upstream_proxy_url: &str,
+) -> Result<(Url, Vec<SocketAddr>), String> {
+    let parsed_proxy = Url::parse(upstream_proxy_url.trim())
+        .map_err(|e| format!("INVALID_PROXY_URL ({upstream_proxy_url}): {e}"))?;
+    let up_host = parsed_proxy
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if up_host.is_empty() {
+        return Err("INVALID_PROXY_HOST".to_owned());
+    }
+    let up_port = parsed_proxy.port_or_known_default().unwrap_or(8080);
+    let up_addrs: Vec<SocketAddr> = if let Ok(ip) = up_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, up_port)]
+    } else if up_host == "localhost" {
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port)]
+    } else {
+        system_resolve_host_bounded(&up_host, up_port, Duration::from_secs(3))
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("SSRF_REJECTED_UNRESOLVED_PROXY_HOST: {up_host}"))?
+    };
+    if up_addrs
+        .iter()
+        .any(|sa| !sa.ip().is_loopback() && !is_ip_public(sa.ip()))
+    {
+        return Err(format!(
+            "SSRF_REJECTED_FORBIDDEN_PROXY_IP: proxy host '{up_host}' resolves to internal address"
+        ));
+    }
+    Ok((parsed_proxy, up_addrs))
+}
+
 impl IpPinnedConnectProxyGuard {
     pub(crate) fn spawn(
         upstream_proxy_url: &str,
@@ -631,39 +666,11 @@ impl IpPinnedConnectProxyGuard {
         if pinned_addrs.is_empty() {
             return Err("SSRF_REJECTED_EMPTY_PINNED_ADDRS".to_owned());
         }
-        let parsed_proxy = Url::parse(upstream_proxy_url.trim())
-            .map_err(|e| format!("INVALID_PROXY_URL ({upstream_proxy_url}): {e}"))?;
+        let (parsed_proxy, up_addrs) = validate_upstream_proxy_url(upstream_proxy_url)?;
         let scheme = parsed_proxy.scheme().to_ascii_lowercase();
         if scheme != "http" {
             return Err(format!(
                 "SSRF_REJECTED_UNPINNABLE_PROXY_SCHEME: HTTP CONNECT IP-pinning requires an http:// proxy, got {scheme}"
-            ));
-        }
-        let up_host = parsed_proxy
-            .host_str()
-            .unwrap_or("")
-            .trim_matches(['[', ']'])
-            .to_ascii_lowercase();
-        if up_host.is_empty() {
-            return Err("INVALID_PROXY_HOST".to_owned());
-        }
-        let up_port = parsed_proxy.port_or_known_default().unwrap_or(8080);
-        let up_addrs: Vec<SocketAddr> = if let Ok(ip) = up_host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, up_port)]
-        } else if up_host == "localhost" {
-            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port)]
-        } else {
-            system_resolve_host_bounded(&up_host, up_port, Duration::from_secs(3))
-                .ok()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("SSRF_REJECTED_UNRESOLVED_PROXY_HOST: {up_host}"))?
-        };
-        if up_addrs
-            .iter()
-            .any(|sa| !sa.ip().is_loopback() && !is_ip_public(sa.ip()))
-        {
-            return Err(format!(
-                "SSRF_REJECTED_FORBIDDEN_PROXY_IP: proxy host '{up_host}' resolves to internal address"
             ));
         }
         let upstream_auth_header =

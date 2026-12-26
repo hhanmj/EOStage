@@ -448,24 +448,23 @@ where
             accepted_poll_timeout: Duration::from_secs(600),
         }));
 
-    let ext_for_cancel = ext_snapshot.clone();
-    let ext_for_pause = ext_snapshot.clone();
-    let cancelled = move || {
+    let ext_for_stop = ext_snapshot.clone();
+    let stop_on_cancel_or_pause = move || {
         if params
             .cancel_flag
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
             return true;
         }
-        ext_for_cancel
-            .as_ref()
-            .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Cancelled)
+        ext_for_stop.as_ref().is_some_and(|s| {
+            matches!(
+                s.control_state(),
+                ExternalDownloadTaskControlState::Cancelled
+                    | ExternalDownloadTaskControlState::Paused
+            )
+        })
     };
-    let paused = move || {
-        ext_for_pause
-            .as_ref()
-            .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Paused)
-    };
+    let never_spin_paused = || false;
 
     let mut last_progress_push = Instant::now() - Duration::from_secs(1);
     let mut progress_cb = |p: insar_download::DirectTransferProgress| {
@@ -487,25 +486,42 @@ where
     };
 
     let facade = DirectTransferFacade::global();
-    let res = match resign_url {
+    let mut res = match resign_url {
         Some(resign_fn) => facade.transfer_validated_with_resign(
             &req,
             auth,
             resign_fn,
-            &cancelled,
-            &paused,
+            &stop_on_cancel_or_pause,
+            &never_spin_paused,
             &mut progress_cb,
             wrapped_validator,
         ),
         None => facade.transfer_validated(
             &req,
             auth,
-            &cancelled,
-            &paused,
+            &stop_on_cancel_or_pause,
+            &never_spin_paused,
             &mut progress_cb,
             wrapped_validator,
         ),
     };
+    if let Err(ref mut err) = res {
+        let hard_cancelled = params
+            .cancel_flag
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || ext_snapshot
+                .as_ref()
+                .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Cancelled);
+        let item_paused = ext_snapshot
+            .as_ref()
+            .is_some_and(|s| s.control_state() == ExternalDownloadTaskControlState::Paused);
+        if err.cancelled && !hard_cancelled && item_paused {
+            err.paused = true;
+            err.cancelled = false;
+            err.code = "TRANSFER_PAUSED".to_owned();
+            err.reason_zh = "下载已暂停".to_owned();
+        }
+    }
     match &res {
         Ok(done) => {
             if let Some(ref snap) = ext_snapshot {
