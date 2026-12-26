@@ -1055,7 +1055,14 @@ fn multitile_dem_concurrent_pipeline_avoids_inter_tile_body_stopped_and_preserve
         max_in_flight.load(Ordering::Acquire)
     );
     assert_eq!(events.first(), Some(&DemTransferEvent::BodyStarted));
-    assert_eq!(events.last(), Some(&DemTransferEvent::BodyStopped));
+    assert_eq!(
+        events.last(),
+        Some(&DemTransferEvent::TransferPhaseFinished)
+    );
+    assert_eq!(
+        events.get(events.len().saturating_sub(2)),
+        Some(&DemTransferEvent::BodyStopped)
+    );
     let body_started_count = events
         .iter()
         .filter(|ev| matches!(ev, DemTransferEvent::BodyStarted))
