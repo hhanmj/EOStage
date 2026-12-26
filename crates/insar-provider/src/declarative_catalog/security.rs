@@ -118,10 +118,7 @@ pub fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return is_public_ipv4(embedded);
     }
     // 6bone (3ffe::/16, RFC 3701)
-    if segments[0] == 0x3ffe {
-        return false;
-    }
-    true
+    segments[0] != 0x3ffe
 }
 
 pub fn is_public_ip(ip: IpAddr) -> bool {

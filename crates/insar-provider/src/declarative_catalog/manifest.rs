@@ -72,6 +72,17 @@ pub struct EndpointSpec {
     pub headers: BTreeMap<String, String>,
 }
 
+impl EndpointSpec {
+    /// Returns the template actually executed for `http_json_template` requests:
+    /// non-empty `query_template` when present, otherwise non-empty `search_path`.
+    pub fn active_http_template(&self) -> Option<&str> {
+        self.query_template
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.search_path.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthSpec {
@@ -284,7 +295,7 @@ impl DeclarativeCatalogManifest {
         validate_static_headers(&self.endpoint.headers)?;
         validate_auth_spec(&self.auth)?;
 
-        let mut found_placeholders = BTreeSet::new();
+        let mut search_path_placeholders = BTreeSet::new();
         if let Some(search_path) = &self.endpoint.search_path {
             if search_path.chars().count() > MAX_SEARCH_PATH_LEN {
                 return Err(DeclarativeCatalogError::InvalidManifest(format!(
@@ -292,8 +303,9 @@ impl DeclarativeCatalogManifest {
                 )));
             }
             validate_endpoint_relative_path(search_path, "endpoint.search_path")?;
-            validate_template_placeholders(search_path, &mut found_placeholders)?;
+            validate_template_placeholders(search_path, &mut search_path_placeholders)?;
         }
+        let mut query_template_placeholders = BTreeSet::new();
         if let Some(query_template) = &self.endpoint.query_template {
             if query_template.chars().count() > MAX_QUERY_TEMPLATE_LEN {
                 return Err(DeclarativeCatalogError::InvalidManifest(format!(
@@ -301,28 +313,32 @@ impl DeclarativeCatalogManifest {
                 )));
             }
             validate_endpoint_relative_path(query_template, "endpoint.query_template")?;
-            validate_template_placeholders(query_template, &mut found_placeholders)?;
+            validate_template_placeholders(query_template, &mut query_template_placeholders)?;
         }
 
         if self.protocol == CatalogProtocol::HttpJsonTemplate {
-            let has_template = self
+            let active_placeholders = if self
                 .endpoint
                 .query_template
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
-                || self
-                    .endpoint
-                    .search_path
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-            if !has_template {
+            {
+                &query_template_placeholders
+            } else if self
+                .endpoint
+                .search_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                &search_path_placeholders
+            } else {
                 return Err(DeclarativeCatalogError::InvalidManifest(
                     "http_json_template protocol requires endpoint.query_template or endpoint.search_path"
                         .to_owned(),
                 ));
-            }
+            };
             for required in ["west", "south", "east", "north"] {
-                if !found_placeholders.contains(required) {
+                if !active_placeholders.contains(required) {
                     return Err(DeclarativeCatalogError::InvalidManifest(format!(
                         "http_json_template must include bbox placeholder '{{{required}}}'"
                     )));

@@ -622,22 +622,11 @@ fn segments_intersect(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) ->
     let o3 = orientation(b1, b2, a1);
     let o4 = orientation(b1, b2, a2);
 
-    if o1 != o2 && o3 != o4 {
-        return true;
-    }
-    if o1 == 0 && point_on_segment(b1, a1, a2) {
-        return true;
-    }
-    if o2 == 0 && point_on_segment(b2, a1, a2) {
-        return true;
-    }
-    if o3 == 0 && point_on_segment(a1, b1, b2) {
-        return true;
-    }
-    if o4 == 0 && point_on_segment(a2, b1, b2) {
-        return true;
-    }
-    false
+    (o1 != o2 && o3 != o4)
+        || (o1 == 0 && point_on_segment(b1, a1, a2))
+        || (o2 == 0 && point_on_segment(b2, a1, a2))
+        || (o3 == 0 && point_on_segment(a1, b1, b2))
+        || (o4 == 0 && point_on_segment(a2, b1, b2))
 }
 
 fn line_intersects_polygon(line: &[[f64; 2]], aoi: &SimplePolygon) -> bool {

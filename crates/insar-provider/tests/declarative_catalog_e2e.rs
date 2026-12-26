@@ -1709,3 +1709,308 @@ fn p2_3_manifest_loader_rejects_parent_dir_traversal_components() {
         .expect_err("load_dir with '..' component must be rejected");
     assert!(matches!(err, DeclarativeCatalogError::SecurityViolation(_)));
 }
+
+// ==========================================================================
+// Codex P2 Review Regression Tests
+// ==========================================================================
+
+#[test]
+fn codex_p2_1_http_template_validates_bbox_placeholders_on_executed_template_only() {
+    let mut base = builtin_catalog_manifests().expect("builtins")[0].clone();
+    base.protocol = CatalogProtocol::HttpJsonTemplate;
+    base.endpoint.method = Some(HttpMethod::Get);
+
+    // 1. search_path has bbox placeholders, but executed query_template omits them -> MUST FAIL
+    let mut bypassed = base.clone();
+    bypassed.endpoint.search_path = Some("/legacy?bbox={west},{south},{east},{north}".to_owned());
+    bypassed.endpoint.query_template = Some("/catalog?limit={limit}".to_owned());
+    let err = bypassed.validate().expect_err(
+        "query_template without bbox placeholders must fail even if search_path has them",
+    );
+    assert!(matches!(err, DeclarativeCatalogError::InvalidManifest(_)));
+
+    // 2. query_template has bbox placeholders, search_path has none -> MUST PASS
+    let mut valid_qt = base.clone();
+    valid_qt.endpoint.search_path = Some("/legacy".to_owned());
+    valid_qt.endpoint.query_template =
+        Some("/catalog?bbox={west},{south},{east},{north}&limit={limit}".to_owned());
+    valid_qt
+        .validate()
+        .expect("valid query_template with bbox placeholders should pass");
+
+    // 3. query_template omitted, search_path has bbox placeholders -> MUST PASS
+    let mut valid_sp = base.clone();
+    valid_sp.endpoint.search_path =
+        Some("/catalog?bbox={west},{south},{east},{north}&limit={limit}".to_owned());
+    valid_sp.endpoint.query_template = None;
+    valid_sp
+        .validate()
+        .expect("search_path fallback with bbox placeholders should pass");
+
+    // 4. Unsafe search_path still rejected even when query_template is valid
+    let mut unsafe_sp = base;
+    unsafe_sp.endpoint.search_path = Some("/../escape".to_owned());
+    unsafe_sp.endpoint.query_template =
+        Some("/catalog?bbox={west},{south},{east},{north}".to_owned());
+    let err = unsafe_sp
+        .validate()
+        .expect_err("path traversal in search_path must still be rejected");
+    assert!(matches!(err, DeclarativeCatalogError::InvalidManifest(_)));
+}
+
+#[test]
+fn codex_p2_2_stac_deduplicates_by_collection_and_id_after_intersection_filter() {
+    // AOI covers [0..2, 0..2].
+    let aoi = AoiPolygon::from_exterior(vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]])
+        .expect("valid AOI");
+
+    let stac_response = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                // Non-intersecting item in col-a sharing id "shared-01" MUST NOT suppress col-b
+                "id": "shared-01",
+                "collection": "col-a",
+                "bbox": [5.0, 5.0, 6.0, 6.0],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[5.0, 5.0], [6.0, 5.0], [6.0, 6.0], [5.0, 6.0], [5.0, 5.0]]]
+                }
+            },
+            {
+                // Intersecting item in col-b with the same id "shared-01" MUST be kept
+                "id": "shared-01",
+                "collection": "col-b",
+                "bbox": [0.5, 0.5, 1.5, 1.5],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0.5, 0.5], [1.5, 0.5], [1.5, 1.5], [0.5, 1.5], [0.5, 0.5]]]
+                }
+            },
+            {
+                // Intersecting item in col-a with id "shared-02"
+                "id": "shared-02",
+                "collection": "col-a",
+                "bbox": [0.2, 0.2, 1.0, 1.0],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0.2, 0.2], [1.0, 0.2], [1.0, 1.0], [0.2, 1.0], [0.2, 0.2]]]
+                }
+            },
+            {
+                // Distinct collection col-b sharing id "shared-02" MUST also be kept
+                "id": "shared-02",
+                "collection": "col-b",
+                "bbox": [1.0, 1.0, 1.8, 1.8],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[1.0, 1.0], [1.8, 1.0], [1.8, 1.8], [1.0, 1.8], [1.0, 1.0]]]
+                }
+            },
+            {
+                // Exact duplicate (col-b, "shared-02") MUST be deduplicated
+                "id": "shared-02",
+                "collection": "col-b",
+                "bbox": [1.0, 1.0, 1.8, 1.8],
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[1.0, 1.0], [1.8, 1.0], [1.8, 1.8], [1.0, 1.8], [1.0, 1.0]]]
+                }
+            }
+        ]
+    });
+
+    let (addr, server_handle) =
+        spawn_tokio_loopback_server(vec![http_json_response(&stac_response.to_string())]);
+
+    let mut manifest = loopback_stac_manifest("multi-col-dedup", format!("http://{addr}"));
+    manifest.collections = vec!["col-a".to_owned(), "col-b".to_owned()];
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(manifest, true)
+        .expect("register multi-col plugin");
+
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+
+    let result = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "multi-col-dedup".to_owned(),
+            aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec!["col-a".to_owned(), "col-b".to_owned()],
+            limit: Some(10),
+            cursor: None,
+            strict_local_intersection: true,
+        })
+        .expect("execute multi-collection search");
+    let _ = server_handle.join();
+
+    assert_eq!(result.filtered_out_count, 1);
+    let pairs: Vec<(Option<&str>, &str)> = result
+        .items
+        .iter()
+        .map(|i| (i.collection.as_deref(), i.id.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (Some("col-b"), "shared-01"),
+            (Some("col-a"), "shared-02"),
+            (Some("col-b"), "shared-02"),
+        ]
+    );
+}
+
+#[test]
+fn codex_p2_3_omitted_pagination_disables_cursor_extraction_and_transmission() {
+    let next_href = mk_url(
+        "https",
+        "planetarycomputer.microsoft.com",
+        "/api/stac/v1/search?token=should_not_emit",
+    );
+    let stac_response = json!({
+        "type": "FeatureCollection",
+        "features": [],
+        "context": {
+            "next": "context_tok_2"
+        },
+        "links": [
+            {
+                "rel": "next",
+                "href": next_href,
+                "body": {
+                    "token": "body_tok_2"
+                }
+            }
+        ]
+    });
+    let http_response = json!({
+        "results": [],
+        "pagination": {
+            "next_cursor": "http_tok_2"
+        }
+    });
+
+    let (addr, server_handle) = spawn_tokio_loopback_server(vec![
+        http_json_response(&stac_response.to_string()),
+        http_json_response(&http_response.to_string()),
+    ]);
+
+    let mut stac_manifest = loopback_stac_manifest("no-pag-stac", format!("http://{addr}"));
+    stac_manifest.pagination = None;
+
+    let http_manifest = DeclarativeCatalogManifest {
+        schema_version: DECLARATIVE_CATALOG_SCHEMA_VERSION.to_owned(),
+        id: "no-pag-http".to_owned(),
+        name: "No Pagination HTTP Template".to_owned(),
+        provider: "TestHttp".to_owned(),
+        domain: "elevation".to_owned(),
+        vertical_datum: None,
+        license: "CC-BY-4.0".to_owned(),
+        description: None,
+        protocol: CatalogProtocol::HttpJsonTemplate,
+        endpoint: EndpointSpec {
+            base_url: format!("http://{addr}"),
+            search_path: None,
+            method: Some(HttpMethod::Get),
+            allowed_hosts: vec!["127.0.0.1".to_owned()],
+            query_template: Some(
+                "/catalog?bbox={west},{south},{east},{north}&cursor={cursor}".to_owned(),
+            ),
+            headers: BTreeMap::new(),
+        },
+        auth: AuthSpec::None,
+        query_policy: QueryPolicy {
+            bbox_first: true,
+            max_limit: 25,
+            supports_datetime: false,
+            supports_collections: false,
+        },
+        result_mapping: ResultMapping {
+            items_path: "results".to_owned(),
+            id: "id".to_owned(),
+            collection: None,
+            datetime: None,
+            bbox: None,
+            geometry: None,
+            assets_path: None,
+            download_asset_keys: vec![],
+            cloud_cover: None,
+            next_cursor_path: Some("pagination.next_cursor".to_owned()),
+        },
+        pagination: None,
+        collections: vec!["dem".to_owned()],
+    };
+
+    let mut registry = CatalogPluginRegistry::new();
+    registry
+        .register_with_options(stac_manifest, true)
+        .expect("reg stac");
+    registry
+        .register_with_options(http_manifest, true)
+        .expect("reg http");
+
+    let engine = DeclarativeCatalogEngine::new(
+        registry,
+        SecurityConfig {
+            allow_loopback_http: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        },
+    );
+    let aoi = AoiPolygon::from_exterior(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        .expect("aoi");
+
+    let stac_res = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "no-pag-stac".to_owned(),
+            aoi: aoi.clone(),
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: Some("ignored_tok".to_owned()),
+            strict_local_intersection: true,
+        })
+        .expect("stac search with omitted pagination");
+    assert!(
+        stac_res.next_cursor.is_none(),
+        "omitted pagination must not advertise next_cursor even when links[rel=next] and context.next exist"
+    );
+
+    let http_res = engine
+        .search(&DeclarativeCatalogQuery {
+            plugin_id: "no-pag-http".to_owned(),
+            aoi,
+            start_datetime: None,
+            end_datetime: None,
+            collections: vec![],
+            limit: Some(5),
+            cursor: Some("ignored_tok".to_owned()),
+            strict_local_intersection: true,
+        })
+        .expect("http search with omitted pagination");
+    assert!(
+        http_res.next_cursor.is_none(),
+        "omitted pagination must not advertise next_cursor for http_json_template"
+    );
+
+    let captured = server_handle.join().expect("join server");
+    assert_eq!(captured.len(), 2);
+    let stac_body: Value = serde_json::from_str(&captured[0].body).expect("stac body");
+    assert!(stac_body.get("token").is_none());
+    assert!(
+        !captured[1].request_line.contains("ignored_tok"),
+        "omitted pagination must not serialize cursor into http_json_template request: {}",
+        captured[1].request_line
+    );
+}

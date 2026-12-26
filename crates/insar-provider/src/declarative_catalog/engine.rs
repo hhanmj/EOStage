@@ -320,7 +320,7 @@ impl DeclarativeCatalogEngine {
         let limit_cap = effective_limit as usize;
 
         let mut items = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_keys: HashSet<(String, String)> = HashSet::new();
         let mut filtered_out_count = 0usize;
 
         if remote_bboxes.len() == 2 {
@@ -344,7 +344,7 @@ impl DeclarativeCatalogEngine {
                     &query.aoi,
                     query.strict_local_intersection,
                     limit_cap,
-                    &mut seen_ids,
+                    &mut seen_keys,
                     &mut items,
                     &mut filtered_out_count,
                 )?;
@@ -374,7 +374,7 @@ impl DeclarativeCatalogEngine {
                     &query.aoi,
                     query.strict_local_intersection,
                     limit_cap,
-                    &mut seen_ids,
+                    &mut seen_keys,
                     &mut items,
                     &mut filtered_out_count,
                 )?;
@@ -422,7 +422,7 @@ impl DeclarativeCatalogEngine {
                 &query.aoi,
                 query.strict_local_intersection,
                 limit_cap,
-                &mut seen_ids,
+                &mut seen_keys,
                 &mut items,
                 &mut filtered_out_count,
             )?;
@@ -636,7 +636,7 @@ fn collect_filtered_items(
     aoi: &AoiPolygon,
     strict_local_intersection: bool,
     limit_cap: usize,
-    seen_ids: &mut HashSet<String>,
+    seen_keys: &mut HashSet<(String, String)>,
     items: &mut Vec<DeclarativeCatalogItem>,
     filtered_out_count: &mut usize,
 ) -> Result<(), DeclarativeCatalogError> {
@@ -654,9 +654,6 @@ fn collect_filtered_items(
             break;
         }
         let mut item = map_catalog_item(manifest, raw_item)?;
-        if !seen_ids.insert(item.id.clone()) {
-            continue;
-        }
         let intersection =
             spatial::local_polygon_intersects_item(aoi, item.bbox, item.geometry.as_ref());
         item.intersects_aoi = intersection.intersects;
@@ -664,6 +661,10 @@ fn collect_filtered_items(
 
         if strict_local_intersection && !item.intersects_aoi {
             *filtered_out_count += 1;
+            continue;
+        }
+        let dedup_key = (item.collection.clone().unwrap_or_default(), item.id.clone());
+        if !seen_keys.insert(dedup_key) {
             continue;
         }
         items.push(item);
@@ -737,17 +738,21 @@ fn build_initial_request(
             }
         }
         CatalogProtocol::HttpJsonTemplate => {
-            let template = manifest
-                .endpoint
-                .query_template
-                .as_deref()
-                .or(manifest.endpoint.search_path.as_deref())
-                .ok_or_else(|| {
-                    DeclarativeCatalogError::InvalidManifest(
-                        "http_json_template missing query_template".to_owned(),
-                    )
-                })?;
+            let template = manifest.endpoint.active_http_template().ok_or_else(|| {
+                DeclarativeCatalogError::InvalidManifest(
+                    "http_json_template missing query_template".to_owned(),
+                )
+            })?;
             validate_endpoint_relative_path(template, "endpoint.query_template")?;
+            let effective_cursor = if manifest
+                .pagination
+                .as_ref()
+                .is_some_and(|p| p.style != PaginationStyle::None)
+            {
+                cursor
+            } else {
+                None
+            };
             let rendered = render_http_template(
                 template,
                 bbox,
@@ -755,7 +760,7 @@ fn build_initial_request(
                 limit,
                 start_datetime,
                 end_datetime,
-                cursor,
+                effective_cursor,
             )?;
             let url = join_base_and_path(base_url, &rendered)?;
             let method = manifest.endpoint.method.unwrap_or(HttpMethod::Get);
@@ -1134,7 +1139,7 @@ fn extract_next_cursor(manifest: &DeclarativeCatalogManifest, payload: &Value) -
     let pagination_style = manifest
         .pagination
         .as_ref()
-        .map_or(PaginationStyle::StacToken, |p| p.style);
+        .map_or(PaginationStyle::None, |p| p.style);
     if pagination_style == PaginationStyle::None {
         return None;
     }
