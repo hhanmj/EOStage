@@ -16,17 +16,24 @@ use insar_agent::compute_target::{
 };
 use insar_agent::control_plane_protocol::{
     BearerTokenAuth, ControlPlaneResponse, JsonRpcId, CONTROL_PLANE_PROTOCOL_VERSION,
-    CONTROL_PLANE_UNAUTHORIZED, JSON_RPC_INVALID_PARAMS, JSON_RPC_INVALID_REQUEST,
-    JSON_RPC_METHOD_NOT_FOUND, JSON_RPC_PARSE_ERROR, MAX_JSON_RPC_MESSAGE_BYTES,
+    CONTROL_PLANE_TARGET_NOT_FOUND, CONTROL_PLANE_UNAUTHORIZED, CONTROL_PLANE_VALIDATION_FAILED,
+    JSON_RPC_INVALID_PARAMS, JSON_RPC_INVALID_REQUEST, JSON_RPC_METHOD_NOT_FOUND,
+    JSON_RPC_PARSE_ERROR, MAX_JSON_RPC_MESSAGE_BYTES,
 };
 use insar_agent::geo_compute::{
-    append_lineage_entry, GeoComputeScriptInfo, LineageEntry, LineageInput, LineageOutput,
+    append_lineage_entry, sha256_file, GeoComputeScriptInfo, LineageEntry, LineageInput,
+    LineageOutput,
 };
 use insar_agent::headless_cli::{
-    parse_cli_args, run_cli_with_io, run_mcp_stdio_loop, run_serve_stdio_loop, CliCommand,
-    PlanComputeEnvelope, ServeStdioConfig, EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR,
+    dispatch_control_plane_line_optional, dispatch_mcp_line_with_config, execute_plan_compute,
+    parse_cli_args, parse_cli_os_args, resolve_confined_workspace_path, run_cli_from_os_args,
+    run_cli_with_io, run_mcp_stdio_loop, run_mcp_stdio_loop_with_config, run_serve_stdio_loop,
+    verify_workspace_lineage, CliCommand, McpStdioConfig, PlanComputeEnvelope, PlanComputeError,
+    ServeStdioConfig, EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR,
     MCP_PROTOCOL_VERSION_FALLBACK, MCP_PROTOCOL_VERSION_LATEST,
 };
+use insar_agent::lineage_fingerprint::{fingerprint_safe_directory, FingerprintStrategy};
+use insar_agent::WORKSPACE_MANIFEST_REL_PATH;
 use serde_json::{json, Value};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -826,4 +833,901 @@ fn mcp_stdio_initialize_tools_list_physics_guard_and_unknown_tool() {
     );
 
     let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn workspace_root_confinement_validated_at_startup_and_enforced_in_serve_and_mcp() {
+    let root = make_temp_dir("confinement_root");
+    let outside = make_temp_dir("confinement_outside");
+    let inside_ws = root.join("ws_inside");
+    fs::create_dir_all(inside_ws.join(".eostage")).expect("create inside ws");
+
+    // Seed valid lineage inside confined workspace
+    let lineage_path = inside_ws.join(".eostage").join("lineage.jsonl");
+    append_lineage_entry(
+        &lineage_path,
+        LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin-conf-1".to_owned(),
+            run_id: "run-conf-1".to_owned(),
+            workspace_id: "ws-conf".to_owned(),
+            session_id: None,
+            timestamp_utc: "2026-12-26T00:00:00Z".to_owned(),
+            target_id: "local-laptop".to_owned(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/run.py".to_owned(),
+                sha256: "a".repeat(64),
+            },
+            args: vec![],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".to_owned(),
+                name: "insar".to_owned(),
+                python_version: "3.11.9".to_owned(),
+                key_packages: BTreeMap::new(),
+            },
+            exit_code: 0,
+            duration_ms: 10,
+            outputs: vec![],
+            prev_entry_sha256: String::new(),
+        },
+    )
+    .expect("append lineage");
+
+    // 1. Startup rejects missing --workspace-root in both serve-stdio and mcp-stdio
+    let missing = root.join("does_not_exist");
+    let missing_str = missing.to_str().expect("utf8 missing");
+    let (s_code, _, s_err) = run_cmd(&["serve-stdio", "--workspace-root", missing_str], b"");
+    assert_eq!(s_code, EXIT_RUNTIME_ERROR);
+    assert!(s_err.contains("workspace-root"));
+
+    let (m_code, _, m_err) = run_cmd(&["mcp-stdio", "--workspace-root", missing_str], b"");
+    assert_eq!(m_code, EXIT_RUNTIME_ERROR);
+    assert!(m_err.contains("workspace-root"));
+
+    // 2. Direct helper rejects traversal and outside absolute paths with generic message
+    assert!(resolve_confined_workspace_path(Some(&root), std::path::Path::new("ws_inside")).is_ok());
+    assert!(resolve_confined_workspace_path(Some(&root), &inside_ws).is_ok());
+    let trav_err = resolve_confined_workspace_path(
+        Some(&root),
+        std::path::Path::new("../confinement_outside"),
+    )
+    .expect_err("traversal must fail");
+    assert_eq!(trav_err, "workspace path escapes configured workspace_root");
+    let abs_err = resolve_confined_workspace_path(Some(&root), &outside)
+        .expect_err("outside abs path must fail");
+    assert_eq!(abs_err, "workspace path escapes configured workspace_root");
+
+    // 3. serve-stdio enforces confinement in workspace.list and lineage.verify
+    let serve_cfg = ServeStdioConfig {
+        auth: None,
+        workspace_root: Some(root.clone()),
+        registry: ComputeTargetRegistry::new(),
+    };
+    let escape_list = dispatch_control_plane_line_optional(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "workspace.list",
+            "params": { "root": outside.to_str().expect("utf8 outside") }
+        })
+        .to_string(),
+        &serve_cfg,
+    )
+    .expect("response");
+    assert_eq!(
+        escape_list.error.as_ref().unwrap().code,
+        CONTROL_PLANE_VALIDATION_FAILED
+    );
+    assert_eq!(
+        escape_list.error.as_ref().unwrap().message,
+        "workspace path escapes configured workspace_root"
+    );
+
+    let escape_verify = dispatch_control_plane_line_optional(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "lineage.verify",
+            "params": { "workspace": outside.to_str().expect("utf8 outside") }
+        })
+        .to_string(),
+        &serve_cfg,
+    )
+    .expect("response");
+    assert_eq!(
+        escape_verify.error.as_ref().unwrap().code,
+        CONTROL_PLANE_VALIDATION_FAILED
+    );
+    assert_eq!(
+        escape_verify.error.as_ref().unwrap().message,
+        "workspace path escapes configured workspace_root"
+    );
+
+    let ok_verify = dispatch_control_plane_line_optional(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "lineage.verify",
+            "params": { "workspace": "ws_inside" }
+        })
+        .to_string(),
+        &serve_cfg,
+    )
+    .expect("response");
+    assert_eq!(ok_verify.result.as_ref().unwrap()["valid"], json!(true));
+
+    // 4. mcp-stdio enforces confinement in eo_lineage_verify
+    let mcp_cfg = McpStdioConfig {
+        workspace_root: Some(root.clone()),
+    };
+    let mcp_escape = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_lineage_verify",
+                "arguments": { "workspace": outside.to_str().expect("utf8 outside") }
+            }
+        })
+        .to_string(),
+        &mcp_cfg,
+    )
+    .expect("mcp response");
+    let mcp_res = mcp_escape.result.as_ref().expect("CallToolResult");
+    assert_eq!(mcp_res["isError"], json!(true));
+    assert_eq!(mcp_res["structuredContent"]["valid"], json!(false));
+    assert_eq!(
+        mcp_res["structuredContent"]["error"],
+        json!("workspace path escapes configured workspace_root")
+    );
+
+    let mcp_ok = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_lineage_verify",
+                "arguments": { "workspace": "ws_inside" }
+            }
+        })
+        .to_string(),
+        &mcp_cfg,
+    )
+    .expect("mcp response");
+    assert_eq!(mcp_ok.result.as_ref().unwrap()["isError"], json!(false));
+    assert_eq!(
+        mcp_ok.result.as_ref().unwrap()["structuredContent"]["valid"],
+        json!(true)
+    );
+
+    // 5. Unix symlink escape rejected at startup and inside workspace_root
+    #[cfg(unix)]
+    {
+        let sym_root = root.join("sym_escape");
+        std::os::unix::fs::symlink(&outside, &sym_root).expect("create symlink");
+        let sym_str = sym_root.to_str().expect("utf8 sym");
+
+        let (sym_s, _, _) = run_cmd(&["serve-stdio", "--workspace-root", sym_str], b"");
+        assert_eq!(sym_s, EXIT_RUNTIME_ERROR);
+        let (sym_m, _, _) = run_cmd(&["mcp-stdio", "--workspace-root", sym_str], b"");
+        assert_eq!(sym_m, EXIT_RUNTIME_ERROR);
+
+        let sym_err =
+            resolve_confined_workspace_path(Some(&root), std::path::Path::new("sym_escape"))
+                .expect_err("symlink escape must fail");
+        assert_eq!(sym_err, "workspace path escapes configured workspace_root");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn mcp_physics_guard_merges_preflight_and_shorthand_and_rejects_conflicts() {
+    let cfg = McpStdioConfig::default();
+
+    // 1. Merge preflight + non-conflicting top-level sar_mean_coherence -> triggers PHY-SAR-005
+    let merged_coh = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_physics_guard_check",
+                "arguments": {
+                    "preflight": { "input_crs": "EPSG:4326" },
+                    "sar_mean_coherence": 1.25
+                }
+            }
+        })
+        .to_string(),
+        &cfg,
+    )
+    .expect("resp");
+    let structured = &merged_coh.result.as_ref().unwrap()["structuredContent"];
+    assert_eq!(structured["passed"], json!(false));
+    assert!(structured["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == json!("PHY-SAR-005")));
+
+    // 2. Merge preflight + non-conflicting top-level script_content -> triggers unsafe pickle check
+    let merged_script = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_physics_guard_check",
+                "arguments": {
+                    "preflight": { "input_crs": "EPSG:32650" },
+                    "script_rel_path": "scripts/load.py",
+                    "script_content": "import pickle\nobj = pickle.loads(raw_bytes)\n"
+                }
+            }
+        })
+        .to_string(),
+        &cfg,
+    )
+    .expect("resp");
+    let script_struct = &merged_script.result.as_ref().unwrap()["structuredContent"];
+    assert_eq!(script_struct["passed"], json!(false));
+    assert!(!script_struct["findings"].as_array().unwrap().is_empty());
+
+    // 3. Conflicting duplicate script_content / script_rel_path / input_crs -> -32602
+    for conflict_args in [
+        json!({
+            "preflight": { "script_content": "a = 1" },
+            "script_content": "a = 2"
+        }),
+        json!({
+            "preflight": { "script_rel_path": "scripts/a.py" },
+            "script_rel_path": "scripts/b.py"
+        }),
+        json!({
+            "preflight": { "input_crs": "EPSG:4326" },
+            "input_crs": "EPSG:32650"
+        }),
+    ] {
+        let conflict = dispatch_mcp_line_with_config(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "eo_physics_guard_check",
+                    "arguments": conflict_args
+                }
+            })
+            .to_string(),
+            &cfg,
+        )
+        .expect("resp");
+        assert_eq!(
+            conflict.error.as_ref().unwrap().code,
+            JSON_RPC_INVALID_PARAMS
+        );
+    }
+}
+
+#[test]
+fn non_utf8_os_args_return_usage_error_without_panicking() {
+    use std::ffi::OsString;
+
+    assert_eq!(
+        parse_cli_os_args([OsString::from("--version")]),
+        Ok(CliCommand::Version)
+    );
+    assert_eq!(
+        run_cli_from_os_args([OsString::from("unknown-subcmd")]),
+        EXIT_USAGE_ERROR
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let bad_arg = OsString::from_vec(vec![0xff, 0xfe, b'x']);
+        let err = parse_cli_os_args([OsString::from("bench"), bad_arg.clone()])
+            .expect_err("non-UTF-8 arg must return CliParseError");
+        assert!(err.message.contains("UTF-8"));
+        assert_eq!(
+            run_cli_from_os_args([OsString::from("bench"), bad_arg]),
+            EXIT_USAGE_ERROR
+        );
+    }
+}
+
+struct FaultyBufReader {
+    steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>,
+    idx: usize,
+    cur_buf: Vec<u8>,
+    cur_pos: usize,
+}
+
+impl FaultyBufReader {
+    fn new(steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>) -> Self {
+        Self {
+            steps,
+            idx: 0,
+            cur_buf: Vec::new(),
+            cur_pos: 0,
+        }
+    }
+}
+
+impl std::io::Read for FaultyBufReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = std::io::BufRead::fill_buf(self)?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for FaultyBufReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.cur_pos < self.cur_buf.len() {
+            return Ok(&self.cur_buf[self.cur_pos..]);
+        }
+        if self.idx >= self.steps.len() {
+            return Ok(&[]);
+        }
+        let step = self.steps[self.idx].clone();
+        self.idx += 1;
+        match step {
+            Ok(bytes) => {
+                self.cur_buf = bytes;
+                self.cur_pos = 0;
+                Ok(&self.cur_buf[..])
+            }
+            Err(kind) => Err(std::io::Error::new(kind, "injected io error")),
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.cur_pos = (self.cur_pos + amt).min(self.cur_buf.len());
+    }
+}
+
+#[test]
+fn stdio_loops_retry_eintr_recover_invalid_utf8_and_exit_on_fatal_io_error() {
+    // 1. serve-stdio: EINTR -> valid ping -> invalid UTF-8 -> valid ping -> fatal BrokenPipe
+    let mut serve_reader = FaultyBufReader::new(vec![
+        Err(std::io::ErrorKind::Interrupted),
+        Ok(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"health.ping\",\"params\":{}}\n".to_vec()),
+        Ok(vec![0xff, 0xfe, b'\n']),
+        Ok(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"health.ping\",\"params\":{}}\n".to_vec()),
+        Err(std::io::ErrorKind::BrokenPipe),
+    ]);
+    let mut serve_out = Vec::new();
+    let serve_res =
+        run_serve_stdio_loop(&mut serve_reader, &mut serve_out, &ServeStdioConfig::default());
+    assert!(serve_res.is_err(), "fatal IO error must exit with Err");
+
+    let serve_lines: Vec<ControlPlaneResponse> = String::from_utf8(serve_out)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
+        .collect();
+    assert_eq!(serve_lines.len(), 3);
+    assert_eq!(serve_lines[0].result.as_ref().unwrap()["status"], json!("ok"));
+    assert_eq!(
+        serve_lines[1].error.as_ref().unwrap().code,
+        JSON_RPC_PARSE_ERROR
+    );
+    assert_eq!(serve_lines[2].result.as_ref().unwrap()["status"], json!("ok"));
+
+    // 2. mcp-stdio: EINTR -> valid ping -> invalid UTF-8 -> valid ping -> fatal BrokenPipe
+    let mut mcp_reader = FaultyBufReader::new(vec![
+        Err(std::io::ErrorKind::Interrupted),
+        Ok(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n".to_vec()),
+        Ok(vec![0xff, 0xfe, b'\n']),
+        Ok(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n".to_vec()),
+        Err(std::io::ErrorKind::BrokenPipe),
+    ]);
+    let mut mcp_out = Vec::new();
+    let mcp_res =
+        run_mcp_stdio_loop_with_config(&mut mcp_reader, &mut mcp_out, &McpStdioConfig::default());
+    assert!(mcp_res.is_err(), "fatal IO error must exit with Err");
+
+    let mcp_lines: Vec<ControlPlaneResponse> = String::from_utf8(mcp_out)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
+        .collect();
+    assert_eq!(mcp_lines.len(), 3);
+    assert!(mcp_lines[0].error.is_none());
+    assert_eq!(
+        mcp_lines[1].error.as_ref().unwrap().code,
+        JSON_RPC_PARSE_ERROR
+    );
+    assert!(mcp_lines[2].error.is_none());
+}
+
+#[test]
+fn strict_json_rpc_envelope_arrays_null_id_notifications_and_typed_params() {
+    let serve_cfg = ServeStdioConfig::default();
+    let mcp_cfg = McpStdioConfig::default();
+
+    // 1. Non-object JSON frames (arrays & primitives) -> -32600
+    for frame in [
+        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
+        "42",
+        "null",
+    ] {
+        let s = dispatch_control_plane_line_optional(frame, &serve_cfg).expect("serve err");
+        assert_eq!(s.error.as_ref().unwrap().code, JSON_RPC_INVALID_REQUEST);
+        assert!(s.validate().is_ok());
+
+        let m = dispatch_mcp_line_with_config(frame, &mcp_cfg).expect("mcp err");
+        assert_eq!(m.error.as_ref().unwrap().code, JSON_RPC_INVALID_REQUEST);
+        assert!(m.validate().is_ok());
+    }
+
+    // 2. Explicit `id: null` -> -32600 with id: 0
+    let null_id_line = r#"{"jsonrpc":"2.0","id":null,"method":"health.ping","params":{}}"#;
+    let s_null = dispatch_control_plane_line_optional(null_id_line, &serve_cfg).expect("serve err");
+    assert_eq!(s_null.id, JsonRpcId::Number(0));
+    assert_eq!(
+        s_null.error.as_ref().unwrap().code,
+        JSON_RPC_INVALID_REQUEST
+    );
+    assert!(s_null.validate().is_ok());
+
+    let m_null = dispatch_mcp_line_with_config(null_id_line, &mcp_cfg).expect("mcp err");
+    assert_eq!(m_null.id, JsonRpcId::Number(0));
+    assert_eq!(
+        m_null.error.as_ref().unwrap().code,
+        JSON_RPC_INVALID_REQUEST
+    );
+    assert!(m_null.validate().is_ok());
+
+    // 3. Invalid string id before jsonrpc version check -> fallback id 0 (validates cleanly)
+    let bad_id_ver = r#"{"jsonrpc":"1.0","id":"","method":"ping","params":{}}"#;
+    let s_bad = dispatch_control_plane_line_optional(bad_id_ver, &serve_cfg).expect("serve err");
+    assert_eq!(s_bad.id, JsonRpcId::Number(0));
+    assert_eq!(s_bad.error.as_ref().unwrap().code, JSON_RPC_INVALID_REQUEST);
+    assert!(s_bad.validate().is_ok());
+
+    let m_bad = dispatch_mcp_line_with_config(bad_id_ver, &mcp_cfg).expect("mcp err");
+    assert_eq!(m_bad.id, JsonRpcId::Number(0));
+    assert_eq!(m_bad.error.as_ref().unwrap().code, JSON_RPC_INVALID_REQUEST);
+    assert!(m_bad.validate().is_ok());
+
+    // 4. Absent `id` notifications emit NO response in BOTH serve-stdio and mcp-stdio
+    assert!(dispatch_control_plane_line_optional(
+        r#"{"jsonrpc":"2.0","method":"health.ping","params":{}}"#,
+        &serve_cfg,
+    )
+    .is_none());
+    assert!(dispatch_mcp_line_with_config(
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        &mcp_cfg,
+    )
+    .is_none());
+
+    // 5. Non-object `params` -> -32602
+    let array_params = r#"{"jsonrpc":"2.0","id":5,"method":"health.ping","params":[1,2]}"#;
+    let s_par = dispatch_control_plane_line_optional(array_params, &serve_cfg).expect("serve err");
+    assert_eq!(s_par.error.as_ref().unwrap().code, JSON_RPC_INVALID_PARAMS);
+    let m_par = dispatch_mcp_line_with_config(
+        r#"{"jsonrpc":"2.0","id":5,"method":"ping","params":[1,2]}"#,
+        &mcp_cfg,
+    )
+    .expect("mcp err");
+    assert_eq!(m_par.error.as_ref().unwrap().code, JSON_RPC_INVALID_PARAMS);
+
+    // 6. Non-object MCP tools/call `arguments` and unknown fields in initialize/ping/tools/list -> -32602
+    for bad_mcp in [
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"eo_bench_pilot20","arguments":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-03-26","extra":1}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"ping","params":{"extra":1}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"extra":1}}"#,
+    ] {
+        let resp = dispatch_mcp_line_with_config(bad_mcp, &mcp_cfg).expect("mcp err");
+        assert_eq!(resp.error.as_ref().unwrap().code, JSON_RPC_INVALID_PARAMS);
+        assert!(resp.validate().is_ok());
+    }
+}
+
+#[test]
+fn mcp_tools_call_returns_is_error_true_for_domain_failures() {
+    let cfg = McpStdioConfig::default();
+
+    // 1. eo_compute_plan domain failure (unknown target_id) -> CallToolResult { isError: true }
+    let plan_err = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_compute_plan",
+                "arguments": {
+                    "targets": [sample_local_target()],
+                    "spec": sample_tb_slurm_job_spec(),
+                    "target_id": "nonexistent-target"
+                }
+            }
+        })
+        .to_string(),
+        &cfg,
+    )
+    .expect("mcp resp");
+    assert!(
+        plan_err.error.is_none(),
+        "domain failure must not be JSON-RPC error"
+    );
+    let res = plan_err.result.as_ref().unwrap();
+    assert_eq!(res["isError"], json!(true));
+    assert_eq!(res["structuredContent"]["code"], json!("target_not_found"));
+
+    // 2. eo_lineage_verify domain failure (missing workspace) -> CallToolResult { isError: true }
+    let lin_err = dispatch_mcp_line_with_config(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "eo_lineage_verify",
+                "arguments": { "workspace": "/nonexistent/eostage/workspace/xyz" }
+            }
+        })
+        .to_string(),
+        &cfg,
+    )
+    .expect("mcp resp");
+    assert!(lin_err.error.is_none());
+    let lin_res = lin_err.result.as_ref().unwrap();
+    assert_eq!(lin_res["isError"], json!(true));
+    assert_eq!(lin_res["structuredContent"]["valid"], json!(false));
+}
+
+#[test]
+fn lineage_verify_fails_closed_on_empty_ledger_tampered_artifacts_and_symlink_export() {
+    // 1. 0-entry empty ledger fails closed
+    let empty_ws = make_temp_dir("empty_lineage");
+    fs::create_dir_all(empty_ws.join(".eostage")).expect("mkdir .eostage");
+    fs::write(empty_ws.join(".eostage").join("lineage.jsonl"), b"").expect("write empty");
+    let empty_report = verify_workspace_lineage(&empty_ws);
+    assert!(!empty_report.valid);
+    assert_eq!(empty_report.entry_count, 0);
+    assert!(empty_report
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("empty"));
+    let _ = fs::remove_dir_all(&empty_ws);
+
+    // 2. On-disk script + Sha256Full output + SafeManifestSha256V1 output verification
+    let ws = make_temp_dir("artifact_verify");
+    let script_path = ws.join("scripts").join("run.py");
+    fs::create_dir_all(script_path.parent().unwrap()).expect("mkdir scripts");
+    fs::write(&script_path, b"print('ok')\n").expect("write script");
+    let script_sha = sha256_file(&script_path).expect("hash script");
+
+    let out_path = ws.join("outputs").join("coh.tif");
+    fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir outputs");
+    fs::write(&out_path, b"COHERENCE-V1").expect("write output");
+    let out_sha = sha256_file(&out_path).expect("hash output");
+
+    let safe_dir = ws.join("outputs").join("S1A_TEST.SAFE");
+    fs::create_dir_all(safe_dir.join("measurement")).expect("mkdir safe");
+    fs::write(safe_dir.join("manifest.safe"), b"<xfdu>v1</xfdu>").expect("write manifest");
+    fs::write(safe_dir.join("measurement").join("band.tif"), b"BAND-V1").expect("write band");
+    let safe_fp = fingerprint_safe_directory(&safe_dir, None).expect("fp safe");
+
+    let lineage_path = ws.join(".eostage").join("lineage.jsonl");
+    append_lineage_entry(
+        &lineage_path,
+        LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: "lin-art-1".to_owned(),
+            run_id: "run-art-1".to_owned(),
+            workspace_id: "ws-art".to_owned(),
+            session_id: None,
+            timestamp_utc: "2026-12-26T00:00:00Z".to_owned(),
+            target_id: "local-laptop".to_owned(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/run.py".to_owned(),
+                sha256: script_sha,
+            },
+            args: vec!["--fast".to_owned()],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".to_owned(),
+                name: "insar".to_owned(),
+                python_version: "3.11.9".to_owned(),
+                key_packages: BTreeMap::new(),
+            },
+            exit_code: 0,
+            duration_ms: 50,
+            outputs: vec![
+                LineageOutput {
+                    rel_path: "outputs/coh.tif".to_owned(),
+                    sha256: out_sha,
+                    size_bytes: 12,
+                    fingerprint_strategy: Some(FingerprintStrategy::Sha256Full),
+                    valid_fraction: Some(1.0),
+                    crs: Some("EPSG:32650".to_owned()),
+                },
+                LineageOutput {
+                    rel_path: "outputs/S1A_TEST.SAFE".to_owned(),
+                    sha256: safe_fp.digest,
+                    size_bytes: safe_fp.size_bytes,
+                    fingerprint_strategy: Some(FingerprintStrategy::SafeManifestSha256V1),
+                    valid_fraction: None,
+                    crs: None,
+                },
+            ],
+            prev_entry_sha256: String::new(),
+        },
+    )
+    .expect("append entry");
+
+    assert!(verify_workspace_lineage(&ws).valid);
+
+    // Tamper on-disk script -> fails closed
+    fs::write(&script_path, b"print('tampered')\n").expect("tamper script");
+    let rep_script = verify_workspace_lineage(&ws);
+    assert!(!rep_script.valid);
+    assert!(rep_script
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("script digest mismatch"));
+    fs::write(&script_path, b"print('ok')\n").expect("restore script");
+
+    // Tamper on-disk Sha256Full output -> fails closed
+    fs::write(&out_path, b"COHERENCE-TAMPERED").expect("tamper output");
+    let rep_out = verify_workspace_lineage(&ws);
+    assert!(!rep_out.valid);
+    assert!(rep_out
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("output digest mismatch"));
+    fs::write(&out_path, b"COHERENCE-V1").expect("restore output");
+
+    // Tamper .SAFE manifest -> fails closed
+    fs::write(safe_dir.join("manifest.safe"), b"<xfdu>v2</xfdu>").expect("tamper manifest");
+    let rep_safe = verify_workspace_lineage(&ws);
+    assert!(!rep_safe.valid);
+    assert!(rep_safe
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("output digest mismatch"));
+    fs::write(safe_dir.join("manifest.safe"), b"<xfdu>v1</xfdu>").expect("restore manifest");
+
+    // 3. Atomic lineage export --output --json prints receipt on stdout
+    let export_file = ws.join("export_provo.json");
+    let (exp_code, exp_out, exp_err) = run_cmd(
+        &[
+            "lineage",
+            "export",
+            "--workspace",
+            ws.to_str().expect("utf8 ws"),
+            "--format",
+            "provo",
+            "--output",
+            export_file.to_str().expect("utf8 export"),
+            "--json",
+        ],
+        b"",
+    );
+    assert_eq!(exp_code, EXIT_OK, "stderr: {exp_err}");
+    let receipt: Value = serde_json::from_str(&exp_out).expect("receipt JSON");
+    assert_eq!(receipt["exported"], json!(true));
+    assert_eq!(receipt["format"], json!("provo"));
+    assert!(export_file.is_file());
+
+    // 4. Unix symlink ancestor rejected on lineage export --output
+    #[cfg(unix)]
+    {
+        let target_dir = make_temp_dir("export_sym_target");
+        let sym_dir = ws.join("sym_out_dir");
+        std::os::unix::fs::symlink(&target_dir, &sym_dir).expect("symlink dir");
+        let sym_out_file = sym_dir.join("provo.json");
+        let (sym_code, _, _) = run_cmd(
+            &[
+                "lineage",
+                "export",
+                "--workspace",
+                ws.to_str().expect("utf8 ws"),
+                "--format",
+                "provo",
+                "--output",
+                sym_out_file.to_str().expect("utf8 sym out"),
+            ],
+            b"",
+        );
+        assert_eq!(sym_code, EXIT_RUNTIME_ERROR);
+        let _ = fs::remove_dir_all(&target_dir);
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn cli_flag_parsing_rejects_flag_like_values_and_fork_branch_without_new_branch() {
+    // Flag-like token consumed as missing value -> exit 2
+    assert!(parse_cli_args(["plan-compute", "--spec", "--targets", "t.json"]).is_err());
+    assert!(parse_cli_args(["lineage", "verify", "--workspace", "--json"]).is_err());
+    // Literal '-' still allowed for stdin
+    assert!(parse_cli_args(["plan-compute", "--spec", "-", "--targets", "t.json"]).is_ok());
+
+    // `--checkpoint` alias reports actual flag token
+    let cp_err = parse_cli_args(["checkpoint", "rewind", "--workspace", "/tmp", "--checkpoint"])
+        .expect_err("missing value for --checkpoint");
+    assert!(cp_err.message.contains("--checkpoint"));
+
+    // `--mode fork_branch` without `--new-branch` returns usage error (exit 2)
+    let (code, _, stderr) = run_cmd(
+        &[
+            "checkpoint",
+            "rewind",
+            "--workspace",
+            "/tmp",
+            "--to",
+            "cp-001",
+            "--mode",
+            "fork_branch",
+        ],
+        b"",
+    );
+    assert_eq!(code, EXIT_USAGE_ERROR);
+    assert!(stderr.contains("--new-branch"));
+}
+
+#[test]
+fn compute_plan_maps_typed_target_not_found_to_32002_in_both_methods() {
+    let mut registry = ComputeTargetRegistry::new();
+    registry.register(sample_local_target()).expect("reg local");
+
+    let err = execute_plan_compute(
+        &registry,
+        &sample_tb_slurm_job_spec(),
+        Some("does-not-exist"),
+        None,
+    )
+    .expect_err("missing target must error");
+    assert!(matches!(err, PlanComputeError::TargetNotFound(_)));
+    assert_eq!(err.rpc_code(), CONTROL_PLANE_TARGET_NOT_FOUND);
+
+    let cfg = ServeStdioConfig {
+        auth: None,
+        workspace_root: None,
+        registry,
+    };
+
+    for method in ["compute.plan", "plan_compute_job"] {
+        let resp = dispatch_control_plane_line_optional(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": {
+                    "spec": sample_tb_slurm_job_spec(),
+                    "target_id": "does-not-exist"
+                }
+            })
+            .to_string(),
+            &cfg,
+        )
+        .expect("resp");
+        assert_eq!(
+            resp.error.as_ref().unwrap().code,
+            CONTROL_PLANE_TARGET_NOT_FOUND,
+            "method {method} must return -32002"
+        );
+    }
+}
+
+#[test]
+fn workspace_list_ignores_symlinked_markers_and_detects_real_manifest() {
+    let root = make_temp_dir("ws_list_markers");
+
+    // Real workspace with .eostage/workspace.toml
+    let ws_manifest = root.join("ws_manifest");
+    let manifest_path = ws_manifest.join(WORKSPACE_MANIFEST_REL_PATH);
+    fs::create_dir_all(manifest_path.parent().unwrap()).expect("mkdir .eostage");
+    fs::write(&manifest_path, b"name = \"test\"\n").expect("write manifest");
+
+    // Real workspace with project.eostage.json
+    let ws_proj = root.join("ws_proj");
+    fs::create_dir_all(&ws_proj).expect("mkdir ws_proj");
+    fs::write(ws_proj.join("project.eostage.json"), b"{}").expect("write proj");
+
+    #[cfg(unix)]
+    {
+        let outside = make_temp_dir("ws_list_outside");
+        let outside_file = outside.join("marker.json");
+        fs::write(&outside_file, b"{}").expect("write outside marker");
+
+        // Directory with ONLY a symlinked workspace.json must be ignored
+        let ws_sym_marker = root.join("ws_sym_marker");
+        fs::create_dir_all(&ws_sym_marker).expect("mkdir sym marker");
+        std::os::unix::fs::symlink(&outside_file, ws_sym_marker.join("workspace.json"))
+            .expect("symlink marker");
+
+        // Directory with real .eostage but symlinked lineage.jsonl -> has_lineage: false
+        let ws_sym_lin = root.join("ws_sym_lin");
+        fs::create_dir_all(ws_sym_lin.join(".eostage")).expect("mkdir .eostage");
+        std::os::unix::fs::symlink(
+            &outside_file,
+            ws_sym_lin.join(".eostage").join("lineage.jsonl"),
+        )
+        .expect("symlink lineage");
+
+        let cfg = ServeStdioConfig {
+            auth: None,
+            workspace_root: Some(root.clone()),
+            registry: ComputeTargetRegistry::new(),
+        };
+        let resp = dispatch_control_plane_line_optional(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "workspace.list",
+                "params": {}
+            })
+            .to_string(),
+            &cfg,
+        )
+        .expect("resp");
+        let workspaces = resp.result.as_ref().unwrap()["workspaces"]
+            .as_array()
+            .unwrap();
+        let names: Vec<&str> = workspaces
+            .iter()
+            .filter_map(|w| w.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"ws_manifest"));
+        assert!(names.contains(&"ws_proj"));
+        assert!(!names.contains(&"ws_sym_marker"));
+
+        let sym_lin_entry = workspaces
+            .iter()
+            .find(|w| w.get("name") == Some(&json!("ws_sym_lin")))
+            .expect("ws_sym_lin present");
+        assert_eq!(sym_lin_entry["has_lineage"], json!(false));
+
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let cfg = ServeStdioConfig {
+            auth: None,
+            workspace_root: Some(root.clone()),
+            registry: ComputeTargetRegistry::new(),
+        };
+        let resp = dispatch_control_plane_line_optional(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "workspace.list",
+                "params": {}
+            })
+            .to_string(),
+            &cfg,
+        )
+        .expect("resp");
+        let workspaces = resp.result.as_ref().unwrap()["workspaces"]
+            .as_array()
+            .unwrap();
+        let names: Vec<&str> = workspaces
+            .iter()
+            .filter_map(|w| w.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"ws_manifest"));
+        assert!(names.contains(&"ws_proj"));
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }

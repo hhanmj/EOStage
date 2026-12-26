@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
-use std::fs;
-use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,8 +21,8 @@ use crate::checkpoint::{
     RewindRequest, SnapshotPolicy,
 };
 use crate::compute_target::{
-    ComputeExecutionPlan, ComputeJobRequirements, ComputeJobSpec, ComputeTargetRegistry, DataUri,
-    RegisteredComputeTarget, TargetRecommendation,
+    ComputeExecutionPlan, ComputeJobRequirements, ComputeJobSpec, ComputeTargetError,
+    ComputeTargetRegistry, DataUri, RegisteredComputeTarget, TargetRecommendation,
 };
 use crate::control_plane_protocol::{
     BearerTokenAuth, ControlPlaneMethod, ControlPlaneRequest, ControlPlaneResponse,
@@ -31,8 +32,9 @@ use crate::control_plane_protocol::{
     JSON_RPC_INVALID_PARAMS, JSON_RPC_INVALID_REQUEST, JSON_RPC_METHOD_NOT_FOUND,
     JSON_RPC_PARSE_ERROR, JSON_RPC_VERSION, MAX_JSON_RPC_MESSAGE_BYTES,
 };
-use crate::geo_compute;
+use crate::geo_compute::{self, LineageEntry};
 use crate::lineage_export::{self, LineageExportOptions};
+use crate::lineage_fingerprint::{self, FingerprintStrategy};
 use crate::physics_guard::{
     self, PhysicsGuardReport, PhysicsPreflightContext, PostflightArtifactContext, SarSceneMeta,
 };
@@ -172,11 +174,36 @@ Options:\n\
 fn take_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, CliParseError> {
     *idx += 1;
     match args.get(*idx) {
-        Some(val) if !val.is_empty() => Ok(val.clone()),
+        Some(val) if !val.is_empty() => {
+            if val.starts_with("--") || (val.starts_with('-') && val != "-") {
+                return Err(CliParseError::new(format!(
+                    "missing required value for {flag} (found flag-like token '{val}')"
+                )));
+            }
+            Ok(val.clone())
+        }
         _ => Err(CliParseError::new(format!(
             "missing required value for {flag}"
         ))),
     }
+}
+
+/// Parses OS-native CLI arguments (excluding argv[0]), rejecting non-UTF-8
+/// arguments cleanly with `CliParseError` instead of panicking.
+pub fn parse_cli_os_args<I, S>(args: I) -> Result<CliCommand, CliParseError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut utf8_args = Vec::new();
+    for raw in args {
+        let s = raw
+            .into()
+            .into_string()
+            .map_err(|_| CliParseError::new("argument is not valid UTF-8"))?;
+        utf8_args.push(s);
+    }
+    parse_cli_args(utf8_args)
 }
 
 /// Parses CLI arguments (excluding argv[0]) without any third-party parser crate.
@@ -469,7 +496,8 @@ fn parse_checkpoint_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                     }
                     "--session" => session_id = take_flag_value(args, &mut i, "--session")?,
                     "--to" | "--checkpoint" => {
-                        target_checkpoint_id = Some(take_flag_value(args, &mut i, "--to")?)
+                        let flag = args[i].as_str();
+                        target_checkpoint_id = Some(take_flag_value(args, &mut i, flag)?)
                     }
                     "--mode" => {
                         let raw = take_flag_value(args, &mut i, "--mode")?;
@@ -495,6 +523,11 @@ fn parse_checkpoint_args(args: &[String]) -> Result<CliCommand, CliParseError> {
             let target_checkpoint_id = target_checkpoint_id.ok_or_else(|| {
                 CliParseError::new("'checkpoint rewind' requires --to <checkpoint-id>")
             })?;
+            if mode == RewindMode::ForkBranch && new_branch.is_none() {
+                return Err(CliParseError::new(
+                    "'checkpoint rewind --mode fork_branch' requires --new-branch <name>",
+                ));
+            }
             Ok(CliCommand::Checkpoint(CheckpointSubcommand::Rewind {
                 workspace,
                 session_id,
@@ -656,42 +689,295 @@ pub fn run_bench_pilot20_isolated() -> Result<PilotScorecard, String> {
     Ok(scorecard)
 }
 
+const CONFINEMENT_ERROR: &str = "workspace path escapes configured workspace_root";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanComputeError {
+    TargetNotFound(String),
+    ValidationFailed(String),
+}
+
+impl PlanComputeError {
+    pub fn rpc_code(&self) -> i32 {
+        match self {
+            Self::TargetNotFound(_) => CONTROL_PLANE_TARGET_NOT_FOUND,
+            Self::ValidationFailed(_) => CONTROL_PLANE_VALIDATION_FAILED,
+        }
+    }
+
+    fn code_str(&self) -> &'static str {
+        match self {
+            Self::TargetNotFound(_) => "target_not_found",
+            Self::ValidationFailed(_) => "validation_failed",
+        }
+    }
+}
+
+impl fmt::Display for PlanComputeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TargetNotFound(msg) | Self::ValidationFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PlanComputeError {}
+
+fn is_os_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn ensure_no_symlink_ancestors(path: &Path, label: &str) -> Result<(), String> {
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.len() <= 1 {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in &components[..components.len() - 1] {
+        cur.push(comp.as_os_str());
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
+        }
+        if is_os_root_symlink(&cur) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{label} ancestor '{}' is a symlink; failing closed",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_components(path: &Path, label: &str) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
+        }
+        if is_os_root_symlink(&cur) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{label} component '{}' is a symlink; failing closed",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_canonicalize_workspace_root(root: &Path) -> Result<PathBuf, String> {
+    ensure_no_symlink_ancestors(root, "workspace_root")?;
+    ensure_safe_workspace_dir(root)?;
+    fs::canonicalize(root).map_err(|e| {
+        format!(
+            "failed to canonicalize workspace_root '{}': {e}",
+            root.display()
+        )
+    })
+}
+
+/// Resolves `requested` against an optional `configured_root`, rejecting
+/// symlink escapes and path traversal outside `configured_root` with a generic
+/// confinement error that does not leak external filesystem metadata.
+pub fn resolve_confined_workspace_path(
+    configured_root: Option<&Path>,
+    requested: &Path,
+) -> Result<PathBuf, String> {
+    let Some(root) = configured_root else {
+        return Ok(requested.to_path_buf());
+    };
+    let canon_root =
+        validate_and_canonicalize_workspace_root(root).map_err(|_| CONFINEMENT_ERROR.to_owned())?;
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canon_root.join(requested)
+    };
+    ensure_no_symlink_components(&candidate, "workspace")
+        .map_err(|_| CONFINEMENT_ERROR.to_owned())?;
+    let canon_target = fs::canonicalize(&candidate).map_err(|_| CONFINEMENT_ERROR.to_owned())?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(CONFINEMENT_ERROR.to_owned());
+    }
+    Ok(canon_target)
+}
+
+fn write_atomic_no_symlink(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_no_symlink_ancestors(target_path, "output path")?;
+    if let Ok(meta) = fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write to symlink '{}'",
+                target_path.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!(
+                "refusing to overwrite directory '{}'",
+                target_path.display()
+            ));
+        }
+    }
+
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_no_symlink_components(parent, "output parent")?;
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+            return Err(format!(
+                "output parent '{}' must be a real directory",
+                parent.display()
+            ));
+        }
+    } else {
+        return Err(format!(
+            "output parent directory '{}' does not exist",
+            parent.display()
+        ));
+    }
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp file '{}': {e}", tmp_path.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp file '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+
+    if fs::symlink_metadata(target_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "refusing to write to symlink '{}'",
+            target_path.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace '{}': {err}",
+            target_path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path)
+    ensure_no_symlink_ancestors(path, "input file")?;
+    let path_meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
+    if path_meta.file_type().is_symlink() {
         return Err(format!("refusing to read symlink '{}'", path.display()));
     }
-    if !meta.is_file() {
+    if !path_meta.is_file() {
         return Err(format!("'{}' is not a regular file", path.display()));
     }
-    if meta.len() > max_bytes as u64 {
+    if path_meta.len() > max_bytes as u64 {
         return Err(format!(
             "file '{}' exceeds maximum size of {max_bytes} bytes",
             path.display()
         ));
     }
-    fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
+
+    let file =
+        File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect opened file '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+            return Err(format!(
+                "refusing to read '{}': file changed between inspection and open",
+                path.display()
+            ));
+        }
+    }
+    if !fd_meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if fd_meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "file '{}' exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    let mut reader = BufReader::new(file);
+    read_bounded_reader(&mut reader, max_bytes)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))
 }
 
 fn read_bounded_reader<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        let n = match reader.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to read input stream: {e}")),
+        };
         if n == 0 {
             break;
         }
         if buf.len().saturating_add(n) > max_bytes {
             return Err(format!(
-                "stdin input exceeds maximum size of {max_bytes} bytes"
+                "input exceeds maximum size of {max_bytes} bytes"
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    String::from_utf8(buf).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
+    String::from_utf8(buf).map_err(|e| format!("input is not valid UTF-8: {e}"))
 }
 
 fn load_registry_from_targets(
@@ -753,7 +1039,7 @@ pub fn execute_plan_compute(
     spec: &ComputeJobSpec,
     explicit_target_id: Option<&str>,
     requirements: Option<&ComputeJobRequirements>,
-) -> Result<PlanComputeOutput, String> {
+) -> Result<PlanComputeOutput, PlanComputeError> {
     let mut uris: Vec<DataUri> = spec.input_mounts.iter().map(|m| m.uri.clone()).collect();
     if uris.is_empty() {
         uris.push(spec.script_uri.clone());
@@ -773,7 +1059,16 @@ pub fn execute_plan_compute(
         None => Some(
             registry
                 .recommend_target(&uris, effective_reqs)
-                .map_err(|e| format!("target recommendation failed: {e}"))?,
+                .map_err(|e| match e {
+                    ComputeTargetError::TargetUnavailable(msg) => {
+                        PlanComputeError::TargetNotFound(format!(
+                            "target recommendation failed: {msg}"
+                        ))
+                    }
+                    other => PlanComputeError::ValidationFailed(format!(
+                        "target recommendation failed: {other}"
+                    )),
+                })?,
         ),
     };
 
@@ -782,14 +1077,23 @@ pub fn execute_plan_compute(
         None => match &recommendation {
             Some(rec) => rec.target_id.clone(),
             None => {
-                return Err("unable to select a compute target".to_owned());
+                return Err(PlanComputeError::ValidationFailed(
+                    "unable to select a compute target".to_owned(),
+                ));
             }
         },
     };
 
     let plan = registry
         .plan_job(&selected_target_id, spec)
-        .map_err(|e| format!("plan_job failed for target '{selected_target_id}': {e}"))?;
+        .map_err(|e| match e {
+            ComputeTargetError::TargetUnavailable(msg) => PlanComputeError::TargetNotFound(format!(
+                "plan_job failed for target '{selected_target_id}': {msg}"
+            )),
+            other => PlanComputeError::ValidationFailed(format!(
+                "plan_job failed for target '{selected_target_id}': {other}"
+            )),
+        })?;
 
     let warnings = plan.warnings.clone();
     Ok(PlanComputeOutput {
@@ -800,7 +1104,228 @@ pub fn execute_plan_compute(
     })
 }
 
-fn resolve_safe_lineage_path(workspace: &Path) -> Result<PathBuf, String> {
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_confined_rel_path(rel_path: &str, label: &str) -> Result<PathBuf, String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(format!("{label} must be 1..=512 bytes"));
+    }
+    if trimmed.chars().any(char::is_control) || trimmed.contains('\\') || trimmed.starts_with('/') {
+        return Err(format!(
+            "{label} '{rel_path}' must be a confined relative POSIX path"
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    let mut segment_count = 0usize;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("{label} contains non-UTF-8 segment"))?;
+                if s.is_empty() {
+                    return Err(format!("{label} contains empty path segment"));
+                }
+                normalized.push(s);
+                segment_count += 1;
+            }
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(format!(
+                    "{label} '{rel_path}' contains forbidden traversal or root component"
+                ));
+            }
+        }
+    }
+    if segment_count == 0 {
+        return Err(format!("{label} must not be empty"));
+    }
+    Ok(normalized)
+}
+
+fn validate_mount_alias(alias: &str) -> Result<(), String> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || matches!(trimmed, "." | "..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("invalid lineage input mount alias '{alias}'"));
+    }
+    Ok(())
+}
+
+fn validate_step_args(args: &[String]) -> Result<(), String> {
+    for arg in args {
+        if arg.contains('\0') {
+            return Err("lineage step argument contains NUL byte".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn check_relative_no_symlinks(canon_ws: &Path, rel: &Path, label: &str) -> Result<Option<PathBuf>, String> {
+    let mut cur = canon_ws.to_path_buf();
+    let comps: Vec<Component<'_>> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{label} '{}' is a symlink; failing closed",
+                        cur.display()
+                    ));
+                }
+                if idx + 1 < comps.len() && !meta.is_dir() {
+                    return Err(format!(
+                        "{label} ancestor '{}' is not a directory",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect {label} '{}': {err}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    let canon_path = fs::canonicalize(&cur)
+        .map_err(|e| format!("failed to canonicalize {label} '{}': {e}", cur.display()))?;
+    if !canon_path.starts_with(canon_ws) {
+        return Err(format!(
+            "{label} '{}' escapes workspace root",
+            rel.display()
+        ));
+    }
+    Ok(Some(canon_path))
+}
+
+fn verify_lineage_entries_and_artifacts(
+    canon_ws: &Path,
+    lineage_path: &Path,
+) -> Result<usize, String> {
+    let file = File::open(lineage_path)
+        .map_err(|e| format!("failed to open '{}': {e}", lineage_path.display()))?;
+    let reader = BufReader::new(file);
+    let mut count = 0usize;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("failed reading lineage line {}: {e}", idx + 1))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: LineageEntry = serde_json::from_str(&line)
+            .map_err(|e| format!("lineage line {} invalid JSON: {e}", idx + 1))?;
+        count += 1;
+
+        for inp in &entry.inputs {
+            validate_mount_alias(&inp.alias)?;
+        }
+        validate_step_args(&entry.args)?;
+
+        let script_rel = validate_confined_rel_path(&entry.script.rel_path, "lineage script.rel_path")?;
+        if !is_valid_sha256_hex(&entry.script.sha256) {
+            return Err(format!(
+                "lineage entry '{}' has invalid script.sha256 digest",
+                entry.lineage_entry_id
+            ));
+        }
+        if let Some(script_abs) = check_relative_no_symlinks(canon_ws, &script_rel, "lineage script")? {
+            let meta = fs::symlink_metadata(&script_abs)
+                .map_err(|e| format!("cannot inspect script '{}': {e}", script_abs.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "lineage script '{}' must be a regular file (not symlink)",
+                    entry.script.rel_path
+                ));
+            }
+            let actual = geo_compute::sha256_file(&script_abs)
+                .map_err(|e| format!("failed hashing script '{}': {e}", entry.script.rel_path))?;
+            if !actual.eq_ignore_ascii_case(&entry.script.sha256) {
+                return Err(format!(
+                    "on-disk script digest mismatch for '{}' (expected {}, got {actual})",
+                    entry.script.rel_path, entry.script.sha256
+                ));
+            }
+        }
+
+        for out in &entry.outputs {
+            let out_rel = validate_confined_rel_path(&out.rel_path, "lineage output.rel_path")?;
+            let strategy = out.fingerprint_strategy.unwrap_or(FingerprintStrategy::Sha256Full);
+            if strategy == FingerprintStrategy::RemoteEtag {
+                if out.sha256.trim().is_empty() || out.sha256.chars().any(char::is_control) {
+                    return Err(format!(
+                        "lineage entry '{}' has invalid remote ETag for '{}'",
+                        entry.lineage_entry_id, out.rel_path
+                    ));
+                }
+                continue;
+            }
+            if !is_valid_sha256_hex(&out.sha256) {
+                return Err(format!(
+                    "lineage entry '{}' has invalid SHA-256 digest for output '{}'",
+                    entry.lineage_entry_id, out.rel_path
+                ));
+            }
+            if let Some(out_abs) = check_relative_no_symlinks(canon_ws, &out_rel, "lineage output")? {
+                let actual = match strategy {
+                    FingerprintStrategy::Sha256Full => {
+                        let meta = fs::symlink_metadata(&out_abs).map_err(|e| {
+                            format!("cannot inspect output '{}': {e}", out_abs.display())
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return Err(format!(
+                                "lineage output '{}' must be a regular file",
+                                out.rel_path
+                            ));
+                        }
+                        geo_compute::sha256_file(&out_abs).map_err(|e| {
+                            format!("failed hashing output '{}': {e}", out.rel_path)
+                        })?
+                    }
+                    FingerprintStrategy::SampledSha256V1 => {
+                        lineage_fingerprint::fingerprint_file_sampled(&out_abs, None)
+                            .map_err(|e| {
+                                format!("failed sampled fingerprint for '{}': {e}", out.rel_path)
+                            })?
+                            .digest
+                    }
+                    FingerprintStrategy::SafeManifestSha256V1 => {
+                        lineage_fingerprint::fingerprint_safe_directory(&out_abs, None)
+                            .map_err(|e| {
+                                format!("failed SAFE manifest fingerprint for '{}': {e}", out.rel_path)
+                            })?
+                            .digest
+                    }
+                    FingerprintStrategy::RemoteEtag => continue,
+                };
+                if !actual.eq_ignore_ascii_case(&out.sha256) {
+                    return Err(format!(
+                        "on-disk output digest mismatch for '{}' (expected {}, got {actual})",
+                        out.rel_path, out.sha256
+                    ));
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn resolve_safe_lineage_path(workspace: &Path) -> Result<(PathBuf, PathBuf), String> {
+    ensure_no_symlink_ancestors(workspace, "workspace")?;
     let ws_meta = fs::symlink_metadata(workspace)
         .map_err(|e| format!("cannot inspect workspace '{}': {e}", workspace.display()))?;
     if ws_meta.file_type().is_symlink() {
@@ -861,15 +1386,16 @@ fn resolve_safe_lineage_path(workspace: &Path) -> Result<PathBuf, String> {
         ));
     }
 
-    Ok(canon_lineage)
+    Ok((canon_ws, canon_lineage))
 }
 
-/// Verifies `.eostage/lineage.jsonl` SHA-256 hash chain, failing closed on
-/// broken hashes, tampering, or symlinks.
+/// Verifies `.eostage/lineage.jsonl` SHA-256 hash chain and on-disk digests
+/// for present workspace scripts and local outputs, failing closed on empty
+/// ledgers, broken hashes, tampering, or symlinks.
 pub fn verify_workspace_lineage(workspace: &Path) -> LineageVerifyReport {
     let default_lineage = workspace.join(".eostage").join("lineage.jsonl");
-    let lineage_path = match resolve_safe_lineage_path(workspace) {
-        Ok(p) => p,
+    let (canon_ws, lineage_path) = match resolve_safe_lineage_path(workspace) {
+        Ok(pair) => pair,
         Err(err) => {
             return LineageVerifyReport {
                 valid: false,
@@ -881,21 +1407,45 @@ pub fn verify_workspace_lineage(workspace: &Path) -> LineageVerifyReport {
         }
     };
 
-    match geo_compute::verify_lineage_chain(&lineage_path) {
-        Ok(entry_count) => LineageVerifyReport {
-            valid: true,
-            workspace: workspace.display().to_string(),
-            lineage_path: lineage_path.display().to_string(),
-            entry_count,
-            error: None,
-        },
-        Err(err) => LineageVerifyReport {
+    let entry_count = match geo_compute::verify_lineage_chain(&lineage_path) {
+        Ok(count) => count,
+        Err(err) => {
+            return LineageVerifyReport {
+                valid: false,
+                workspace: workspace.display().to_string(),
+                lineage_path: lineage_path.display().to_string(),
+                entry_count: 0,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    if entry_count == 0 {
+        return LineageVerifyReport {
             valid: false,
             workspace: workspace.display().to_string(),
             lineage_path: lineage_path.display().to_string(),
             entry_count: 0,
-            error: Some(err.to_string()),
-        },
+            error: Some("lineage ledger is empty (0 entries); failing closed".to_owned()),
+        };
+    }
+
+    if let Err(err) = verify_lineage_entries_and_artifacts(&canon_ws, &lineage_path) {
+        return LineageVerifyReport {
+            valid: false,
+            workspace: workspace.display().to_string(),
+            lineage_path: lineage_path.display().to_string(),
+            entry_count,
+            error: Some(err),
+        };
+    }
+
+    LineageVerifyReport {
+        valid: true,
+        workspace: workspace.display().to_string(),
+        lineage_path: lineage_path.display().to_string(),
+        entry_count,
+        error: None,
     }
 }
 
@@ -945,6 +1495,7 @@ enum BoundedLineRead {
     Eof,
     Line(String),
     Oversized,
+    InvalidUtf8,
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -955,7 +1506,11 @@ fn read_bounded_line<R: BufRead>(
     let mut oversized = false;
 
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if available.is_empty() {
             if collected.is_empty() && !oversized {
                 return Ok(BoundedLineRead::Eof);
@@ -993,9 +1548,10 @@ fn read_bounded_line<R: BufRead>(
     if collected.ends_with(b"\r") {
         collected.pop();
     }
-    let line = String::from_utf8(collected)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(BoundedLineRead::Line(line))
+    match String::from_utf8(collected) {
+        Ok(line) => Ok(BoundedLineRead::Line(line)),
+        Err(_) => Ok(BoundedLineRead::InvalidUtf8),
+    }
 }
 
 fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), String> {
@@ -1023,7 +1579,8 @@ pub struct ServeStdioConfig {
 #[serde(deny_unknown_fields)]
 struct StdioRpcEnvelope {
     jsonrpc: String,
-    id: JsonRpcId,
+    #[serde(default)]
+    id: Option<JsonRpcId>,
     method: String,
     #[serde(default)]
     params: Value,
@@ -1091,15 +1648,38 @@ fn validate_stdio_id(id: &JsonRpcId) -> Result<(), JsonRpcError> {
     Ok(())
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn is_real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+}
+
+fn has_workspace_markers(dir: &Path) -> bool {
+    is_real_dir(&dir.join(".eostage"))
+        || is_real_file(&dir.join(crate::WORKSPACE_MANIFEST_REL_PATH))
+        || is_real_file(&dir.join("project.eostage.json"))
+        || is_real_file(&dir.join("workspace.json"))
+}
+
+fn has_real_lineage_file(dir: &Path) -> bool {
+    is_real_dir(&dir.join(".eostage"))
+        && is_real_file(&dir.join(".eostage").join("lineage.jsonl"))
+}
+
 fn list_workspaces_under(root: &Path) -> Result<Vec<Value>, String> {
+    ensure_no_symlink_ancestors(root, "workspace root")?;
     ensure_safe_workspace_dir(root)?;
     let mut entries = Vec::new();
 
-    if root.join(".eostage").is_dir() || root.join("workspace.json").is_file() {
+    if has_workspace_markers(root) {
         entries.push(json!({
             "name": root.file_name().and_then(|n| n.to_str()).unwrap_or("workspace"),
             "path": root.display().to_string(),
-            "has_lineage": root.join(".eostage").join("lineage.jsonl").is_file(),
+            "has_lineage": has_real_lineage_file(root),
         }));
     }
 
@@ -1116,13 +1696,11 @@ fn list_workspaces_under(root: &Path) -> Result<Vec<Value>, String> {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        let has_eostage = path.join(".eostage").is_dir();
-        let has_manifest = path.join("workspace.json").is_file();
-        if has_eostage || has_manifest {
+        if has_workspace_markers(&path) {
             entries.push(json!({
                 "name": entry.file_name().to_string_lossy().into_owned(),
                 "path": path.display().to_string(),
-                "has_lineage": path.join(".eostage").join("lineage.jsonl").is_file(),
+                "has_lineage": has_real_lineage_file(&path),
             }));
         }
     }
@@ -1136,10 +1714,14 @@ fn list_workspaces_under(root: &Path) -> Result<Vec<Value>, String> {
 }
 
 /// Processes a single JSON-RPC 2.0 request line for `serve-stdio` and returns
-/// a validated `ControlPlaneResponse`.
-pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> ControlPlaneResponse {
+/// `None` for valid JSON-RPC 2.0 notifications (omitted `id`), or `Some`
+/// validated `ControlPlaneResponse`.
+pub fn dispatch_control_plane_line_optional(
+    line: &str,
+    config: &ServeStdioConfig,
+) -> Option<ControlPlaneResponse> {
     if line.len() > MAX_JSON_RPC_MESSAGE_BYTES {
-        return ControlPlaneResponse::err(
+        return Some(ControlPlaneResponse::err(
             JsonRpcId::Number(0),
             JsonRpcError::new(
                 JSON_RPC_INVALID_REQUEST,
@@ -1148,40 +1730,78 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
                     line.len()
                 ),
             ),
-        );
+        ));
     }
 
     let raw_val: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(err) => {
-            return ControlPlaneResponse::err(
+            return Some(ControlPlaneResponse::err(
                 JsonRpcId::Number(0),
                 JsonRpcError::new(JSON_RPC_PARSE_ERROR, format!("parse error: {err}")),
-            );
+            ));
         }
     };
 
-    let fallback_id = raw_val
-        .get("id")
+    let Some(raw_obj) = raw_val.as_object() else {
+        return Some(ControlPlaneResponse::err(
+            JsonRpcId::Number(0),
+            JsonRpcError::new(
+                JSON_RPC_INVALID_REQUEST,
+                "JSON-RPC request must be a JSON object",
+            ),
+        ));
+    };
+
+    let id_field = raw_obj.get("id");
+    let fallback_id = id_field
         .and_then(|v| serde_json::from_value::<JsonRpcId>(v.clone()).ok())
+        .filter(|id| validate_stdio_id(id).is_ok())
         .unwrap_or(JsonRpcId::Number(0));
+
+    if let Some(raw_id) = id_field {
+        if raw_id.is_null() {
+            return Some(ControlPlaneResponse::err(
+                JsonRpcId::Number(0),
+                JsonRpcError::new(
+                    JSON_RPC_INVALID_REQUEST,
+                    "JSON-RPC 'id' must be a string or integer, not null",
+                ),
+            ));
+        }
+        let parsed_id = match serde_json::from_value::<JsonRpcId>(raw_id.clone()) {
+            Ok(id) => id,
+            Err(err) => {
+                return Some(ControlPlaneResponse::err(
+                    JsonRpcId::Number(0),
+                    JsonRpcError::new(
+                        JSON_RPC_INVALID_REQUEST,
+                        format!("invalid JSON-RPC 'id': {err}"),
+                    ),
+                ));
+            }
+        };
+        if let Err(err) = validate_stdio_id(&parsed_id) {
+            return Some(ControlPlaneResponse::err(JsonRpcId::Number(0), err));
+        }
+    }
 
     let envelope: StdioRpcEnvelope = match serde_json::from_value(raw_val) {
         Ok(env) => env,
         Err(err) => {
-            return ControlPlaneResponse::err(
+            return Some(ControlPlaneResponse::err(
                 fallback_id,
                 JsonRpcError::new(
                     JSON_RPC_INVALID_REQUEST,
                     format!("invalid JSON-RPC request envelope: {err}"),
                 ),
-            );
+            ));
         }
     };
 
     if envelope.jsonrpc != JSON_RPC_VERSION {
-        return ControlPlaneResponse::err(
-            envelope.id,
+        return Some(ControlPlaneResponse::err(
+            fallback_id,
             JsonRpcError::new(
                 JSON_RPC_INVALID_REQUEST,
                 format!(
@@ -1189,12 +1809,13 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
                     envelope.jsonrpc
                 ),
             ),
-        );
+        ));
     }
 
-    if let Err(err) = validate_stdio_id(&envelope.id) {
-        return ControlPlaneResponse::err(JsonRpcId::Number(0), err);
-    }
+    // Valid JSON-RPC 2.0 notifications omit `id` and emit no response.
+    let Some(id) = envelope.id.clone() else {
+        return None;
+    };
 
     if let Some(auth) = config.auth.as_ref() {
         let auth_res = if let Some(header) = envelope.authorization.as_deref() {
@@ -1205,15 +1826,25 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
             auth.verify_authorization_header(None)
         };
         if auth_res.is_err() {
-            return ControlPlaneResponse::err(
-                envelope.id,
+            return Some(ControlPlaneResponse::err(
+                id,
                 JsonRpcError::new(CONTROL_PLANE_UNAUTHORIZED, "unauthorized"),
-            );
+            ));
         }
     }
 
+    if !envelope.params.is_null() && !envelope.params.is_object() {
+        return Some(ControlPlaneResponse::err(
+            id,
+            JsonRpcError::new(
+                JSON_RPC_INVALID_PARAMS,
+                "JSON-RPC 'params' must be a JSON object",
+            ),
+        ));
+    }
+
     if is_control_plane_v1_method(&envelope.method) {
-        return dispatch_v1_protocol_request(envelope, config);
+        return Some(dispatch_v1_protocol_request(envelope, id, config));
     }
 
     let params_obj = if envelope.params.is_null() {
@@ -1222,13 +1853,13 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
         envelope.params
     };
 
-    match envelope.method.as_str() {
+    let resp = match envelope.method.as_str() {
         "health.ping" => {
             if let Err(err) = serde_json::from_value::<EmptyRpcParams>(params_obj) {
-                return ControlPlaneResponse::err(
-                    envelope.id,
+                return Some(ControlPlaneResponse::err(
+                    id,
                     JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
-                );
+                ));
             }
             let payload = json!({
                 "protocol_version": CONTROL_PLANE_PROTOCOL_VERSION,
@@ -1236,35 +1867,47 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
                 "cli_version": CLI_VERSION,
                 "registered_targets": config.registry.list_capabilities().len(),
             });
-            response_ok_or_internal(envelope.id, &payload)
+            response_ok_or_internal(id, &payload)
         }
         "workspace.list" => {
             let params: WorkspaceListParams = match serde_json::from_value(params_obj) {
                 Ok(p) => p,
                 Err(err) => {
-                    return ControlPlaneResponse::err(
-                        envelope.id,
+                    return Some(ControlPlaneResponse::err(
+                        id,
                         JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
-                    );
+                    ));
                 }
             };
-            let root = match params.root {
+            let requested_root = match params.root {
                 Some(r) => PathBuf::from(r),
                 None => match config.workspace_root.clone() {
                     Some(r) => r,
                     None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 },
             };
+            let root = match resolve_confined_workspace_path(
+                config.workspace_root.as_deref(),
+                &requested_root,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return Some(ControlPlaneResponse::err(
+                        id,
+                        JsonRpcError::new(CONTROL_PLANE_VALIDATION_FAILED, err),
+                    ));
+                }
+            };
             match list_workspaces_under(&root) {
                 Ok(workspaces) => response_ok_or_internal(
-                    envelope.id,
+                    id,
                     &json!({
                         "root": root.display().to_string(),
                         "workspaces": workspaces,
                     }),
                 ),
                 Err(err) => ControlPlaneResponse::err(
-                    envelope.id,
+                    id,
                     JsonRpcError::new(CONTROL_PLANE_VALIDATION_FAILED, err),
                 ),
             }
@@ -1273,10 +1916,10 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
             let params: ComputePlanRpcParams = match serde_json::from_value(params_obj) {
                 Ok(p) => p,
                 Err(err) => {
-                    return ControlPlaneResponse::err(
-                        envelope.id,
+                    return Some(ControlPlaneResponse::err(
+                        id,
                         JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
-                    );
+                    ));
                 }
             };
             let local_registry;
@@ -1287,10 +1930,10 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
                         &local_registry
                     }
                     Err(err) => {
-                        return ControlPlaneResponse::err(
-                            envelope.id,
+                        return Some(ControlPlaneResponse::err(
+                            id,
                             JsonRpcError::new(CONTROL_PLANE_VALIDATION_FAILED, err),
-                        );
+                        ));
                     }
                 },
                 None => &config.registry,
@@ -1301,10 +1944,10 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
                 params.target_id.as_deref(),
                 params.requirements.as_ref(),
             ) {
-                Ok(out) => response_ok_or_internal(envelope.id, &out),
+                Ok(out) => response_ok_or_internal(id, &out),
                 Err(err) => ControlPlaneResponse::err(
-                    envelope.id,
-                    JsonRpcError::new(CONTROL_PLANE_VALIDATION_FAILED, err),
+                    id,
+                    JsonRpcError::new(err.rpc_code(), err.to_string()),
                 ),
             }
         }
@@ -1312,54 +1955,82 @@ pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> Con
             let params: LineageVerifyRpcParams = match serde_json::from_value(params_obj) {
                 Ok(p) => p,
                 Err(err) => {
-                    return ControlPlaneResponse::err(
-                        envelope.id,
+                    return Some(ControlPlaneResponse::err(
+                        id,
                         JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
-                    );
+                    ));
                 }
             };
-            let report = verify_workspace_lineage(Path::new(&params.workspace));
-            response_ok_or_internal(envelope.id, &report)
+            let workspace = match resolve_confined_workspace_path(
+                config.workspace_root.as_deref(),
+                Path::new(&params.workspace),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return Some(ControlPlaneResponse::err(
+                        id,
+                        JsonRpcError::new(CONTROL_PLANE_VALIDATION_FAILED, err),
+                    ));
+                }
+            };
+            let report = verify_workspace_lineage(&workspace);
+            response_ok_or_internal(id, &report)
         }
         "bench.run" => {
             if let Err(err) = serde_json::from_value::<EmptyRpcParams>(params_obj) {
-                return ControlPlaneResponse::err(
-                    envelope.id,
+                return Some(ControlPlaneResponse::err(
+                    id,
                     JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
-                );
+                ));
             }
             match run_bench_pilot20_isolated() {
-                Ok(scorecard) => response_ok_or_internal(envelope.id, &scorecard),
-                Err(err) => ControlPlaneResponse::err(
-                    envelope.id,
-                    JsonRpcError::new(JSON_RPC_INTERNAL_ERROR, err),
-                ),
+                Ok(scorecard) => response_ok_or_internal(id, &scorecard),
+                Err(err) => {
+                    ControlPlaneResponse::err(id, JsonRpcError::new(JSON_RPC_INTERNAL_ERROR, err))
+                }
             }
         }
         other => ControlPlaneResponse::err(
-            envelope.id,
+            id,
             JsonRpcError::new(
                 JSON_RPC_METHOD_NOT_FOUND,
                 format!("method not found: {other}"),
             ),
         ),
-    }
+    };
+    Some(resp)
+}
+
+/// Processes a single JSON-RPC 2.0 request line for `serve-stdio` and returns
+/// a validated `ControlPlaneResponse`. For notification-aware dispatch, use
+/// [`dispatch_control_plane_line_optional`].
+pub fn dispatch_control_plane_line(line: &str, config: &ServeStdioConfig) -> ControlPlaneResponse {
+    dispatch_control_plane_line_optional(line, config).unwrap_or_else(|| {
+        ControlPlaneResponse::err(
+            JsonRpcId::Number(0),
+            JsonRpcError::new(
+                JSON_RPC_INVALID_REQUEST,
+                "JSON-RPC notification produces no response",
+            ),
+        )
+    })
 }
 
 fn dispatch_v1_protocol_request(
     envelope: StdioRpcEnvelope,
+    id: JsonRpcId,
     config: &ServeStdioConfig,
 ) -> ControlPlaneResponse {
     let clean_json = match serde_json::to_string(&json!({
         "jsonrpc": envelope.jsonrpc,
-        "id": envelope.id,
+        "id": id,
         "method": envelope.method,
         "params": envelope.params,
     })) {
         Ok(s) => s,
         Err(err) => {
             return ControlPlaneResponse::err(
-                envelope.id,
+                id,
                 JsonRpcError::new(JSON_RPC_INTERNAL_ERROR, err.to_string()),
             );
         }
@@ -1369,7 +2040,7 @@ fn dispatch_v1_protocol_request(
         Ok(req) => req,
         Err(err) => {
             return ControlPlaneResponse::err(
-                envelope.id,
+                id,
                 JsonRpcError::new(JSON_RPC_INVALID_REQUEST, err.to_string()),
             );
         }
@@ -1410,14 +2081,10 @@ fn dispatch_v1_protocol_request(
                     };
                     response_ok_or_internal(cp_req.id, &res)
                 }
-                Err(err) => {
-                    let code = if err.contains("unavailable") {
-                        CONTROL_PLANE_TARGET_NOT_FOUND
-                    } else {
-                        CONTROL_PLANE_VALIDATION_FAILED
-                    };
-                    ControlPlaneResponse::err(cp_req.id, JsonRpcError::new(code, err))
-                }
+                Err(err) => ControlPlaneResponse::err(
+                    cp_req.id,
+                    JsonRpcError::new(err.rpc_code(), err.to_string()),
+                ),
             }
         }
         TypedControlPlaneRequest::SubmitComputeJob(_)
@@ -1475,20 +2142,27 @@ pub fn run_serve_stdio_loop<R: BufRead, W: Write>(
                 );
                 write_json_line(writer, &resp)?;
             }
+            Ok(BoundedLineRead::InvalidUtf8) => {
+                let resp = ControlPlaneResponse::err(
+                    JsonRpcId::Number(0),
+                    JsonRpcError::new(
+                        JSON_RPC_PARSE_ERROR,
+                        "parse error: line is not valid UTF-8",
+                    ),
+                );
+                write_json_line(writer, &resp)?;
+            }
             Ok(BoundedLineRead::Line(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let resp = dispatch_control_plane_line(trimmed, config);
-                write_json_line(writer, &resp)?;
+                if let Some(resp) = dispatch_control_plane_line_optional(trimmed, config) {
+                    write_json_line(writer, &resp)?;
+                }
             }
-            Err(err) => {
-                let resp = ControlPlaneResponse::err(
-                    JsonRpcId::Number(0),
-                    JsonRpcError::new(JSON_RPC_PARSE_ERROR, format!("stream read error: {err}")),
-                );
-                write_json_line(writer, &resp)?;
+            Err(io_err) => {
+                return Err(format!("stdin stream read error: {io_err}"));
             }
         }
     }
@@ -1499,6 +2173,11 @@ pub fn run_serve_stdio_loop<R: BufRead, W: Write>(
 // Minimal Spec-Compliant MCP Stdio Tool Bridge (`mcp-stdio`)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default)]
+pub struct McpStdioConfig {
+    pub workspace_root: Option<PathBuf>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct McpRequestEnvelope {
@@ -1508,6 +2187,24 @@ struct McpRequestEnvelope {
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct McpInitializeParams {
+    #[serde(default)]
+    protocol_version: Option<String>,
+    #[serde(default)]
+    capabilities: Option<Value>,
+    #[serde(default)]
+    client_info: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpToolsListParams {
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1593,7 +2290,10 @@ fn mcp_tool_definitions() -> Value {
     })
 }
 
-fn mcp_tool_result(payload: &impl Serialize) -> Result<Value, JsonRpcError> {
+fn mcp_tool_result_with_error(
+    payload: &impl Serialize,
+    is_error: bool,
+) -> Result<Value, JsonRpcError> {
     let structured = serde_json::to_value(payload)
         .map_err(|e| JsonRpcError::new(JSON_RPC_INTERNAL_ERROR, e.to_string()))?;
     let text = serde_json::to_string_pretty(&structured)
@@ -1606,11 +2306,37 @@ fn mcp_tool_result(payload: &impl Serialize) -> Result<Value, JsonRpcError> {
             }
         ],
         "structuredContent": structured,
-        "isError": false,
+        "isError": is_error,
     }))
 }
 
-fn execute_mcp_tool(name: &str, arguments: Value) -> Result<Value, JsonRpcError> {
+fn mcp_tool_error_result(message: &str, code: &str) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": message,
+            }
+        ],
+        "structuredContent": {
+            "error": message,
+            "code": code,
+        },
+        "isError": true,
+    })
+}
+
+fn execute_mcp_tool(
+    name: &str,
+    arguments: Value,
+    config: &McpStdioConfig,
+) -> Result<Value, JsonRpcError> {
+    if !arguments.is_null() && !arguments.is_object() {
+        return Err(JsonRpcError::new(
+            JSON_RPC_INVALID_PARAMS,
+            "MCP tools/call 'arguments' must be a JSON object",
+        ));
+    }
     let args_obj = if arguments.is_null() {
         Value::Object(serde_json::Map::new())
     } else {
@@ -1631,9 +2357,37 @@ fn execute_mcp_tool(name: &str, arguments: Value) -> Result<Value, JsonRpcError>
                 || !parsed.sar_scenes.is_empty();
 
             if let Some(mut ctx) = parsed.preflight {
+                if parsed.script_content.is_some() && ctx.script_content.is_some() {
+                    return Err(JsonRpcError::new(
+                        JSON_RPC_INVALID_PARAMS,
+                        "conflicting duplicate 'script_content' in both 'preflight' and top-level arguments",
+                    ));
+                }
+                if parsed.script_rel_path.is_some() && ctx.script_rel_path.is_some() {
+                    return Err(JsonRpcError::new(
+                        JSON_RPC_INVALID_PARAMS,
+                        "conflicting duplicate 'script_rel_path' in both 'preflight' and top-level arguments",
+                    ));
+                }
+                if parsed.input_crs.is_some() && ctx.input_crs.is_some() {
+                    return Err(JsonRpcError::new(
+                        JSON_RPC_INVALID_PARAMS,
+                        "conflicting duplicate 'input_crs' in both 'preflight' and top-level arguments",
+                    ));
+                }
+                if let Some(rel_path) = parsed.script_rel_path {
+                    ctx.script_rel_path = Some(rel_path);
+                }
+                if let Some(content) = parsed.script_content {
+                    ctx.script_content = Some(content);
+                }
+                if let Some(crs) = parsed.input_crs {
+                    ctx.input_crs = Some(crs);
+                }
+                ctx.sar_scenes.extend(parsed.sar_scenes);
                 if let Some(coh) = parsed.sar_mean_coherence {
                     ctx.sar_scenes.push(SarSceneMeta {
-                        scene_id: "scene_0".to_owned(),
+                        scene_id: format!("scene_{}", ctx.sar_scenes.len()),
                         mean_coherence: Some(coh),
                         ..Default::default()
                     });
@@ -1643,7 +2397,7 @@ fn execute_mcp_tool(name: &str, arguments: Value) -> Result<Value, JsonRpcError>
                 let mut scenes = parsed.sar_scenes;
                 if let Some(coh) = parsed.sar_mean_coherence {
                     scenes.push(SarSceneMeta {
-                        scene_id: "scene_0".to_owned(),
+                        scene_id: format!("scene_{}", scenes.len()),
                         mean_coherence: Some(coh),
                         ..Default::default()
                     });
@@ -1662,7 +2416,7 @@ fn execute_mcp_tool(name: &str, arguments: Value) -> Result<Value, JsonRpcError>
                 combined.merge(physics_guard::evaluate_postflight(&parsed.postflight));
             }
 
-            mcp_tool_result(&combined)
+            mcp_tool_result_with_error(&combined, false)
         }
         "eo_compute_plan" => {
             let params: ComputePlanRpcParams = serde_json::from_value(args_obj)
@@ -1673,29 +2427,50 @@ fn execute_mcp_tool(name: &str, arguments: Value) -> Result<Value, JsonRpcError>
                     "eo_compute_plan requires 'targets' array",
                 )
             })?;
-            let registry = load_registry_from_targets(targets)
-                .map_err(|e| JsonRpcError::new(JSON_RPC_INVALID_PARAMS, e))?;
-            let out = execute_plan_compute(
+            let registry = match load_registry_from_targets(targets) {
+                Ok(reg) => reg,
+                Err(err) => {
+                    return Ok(mcp_tool_error_result(&err, "target_registration_failed"));
+                }
+            };
+            match execute_plan_compute(
                 &registry,
                 &params.spec,
                 params.target_id.as_deref(),
                 params.requirements.as_ref(),
-            )
-            .map_err(|e| JsonRpcError::new(CONTROL_PLANE_VALIDATION_FAILED, e))?;
-            mcp_tool_result(&out)
+            ) {
+                Ok(out) => mcp_tool_result_with_error(&out, false),
+                Err(err) => Ok(mcp_tool_error_result(&err.to_string(), err.code_str())),
+            }
         }
         "eo_lineage_verify" => {
             let params: LineageVerifyRpcParams = serde_json::from_value(args_obj)
                 .map_err(|e| JsonRpcError::new(JSON_RPC_INVALID_PARAMS, e.to_string()))?;
-            let report = verify_workspace_lineage(Path::new(&params.workspace));
-            mcp_tool_result(&report)
+            let resolved_ws = match resolve_confined_workspace_path(
+                config.workspace_root.as_deref(),
+                Path::new(&params.workspace),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    let report = LineageVerifyReport {
+                        valid: false,
+                        workspace: params.workspace,
+                        lineage_path: String::new(),
+                        entry_count: 0,
+                        error: Some(err),
+                    };
+                    return mcp_tool_result_with_error(&report, true);
+                }
+            };
+            let report = verify_workspace_lineage(&resolved_ws);
+            mcp_tool_result_with_error(&report, !report.valid)
         }
         "eo_bench_pilot20" => {
             let _: EmptyRpcParams = serde_json::from_value(args_obj)
                 .map_err(|e| JsonRpcError::new(JSON_RPC_INVALID_PARAMS, e.to_string()))?;
             let scorecard = run_bench_pilot20_isolated()
                 .map_err(|e| JsonRpcError::new(JSON_RPC_INTERNAL_ERROR, e))?;
-            mcp_tool_result(&scorecard)
+            mcp_tool_result_with_error(&scorecard, false)
         }
         other => Err(JsonRpcError::new(
             JSON_RPC_INVALID_PARAMS,
@@ -1704,9 +2479,12 @@ fn execute_mcp_tool(name: &str, arguments: Value) -> Result<Value, JsonRpcError>
     }
 }
 
-/// Processes a single JSON-RPC 2.0 line for `mcp-stdio`. Returns `None` for
-/// valid JSON-RPC notifications (no `id`).
-pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
+/// Processes a single JSON-RPC 2.0 line for `mcp-stdio` with explicit
+/// [`McpStdioConfig`]. Returns `None` for valid JSON-RPC notifications (no `id`).
+pub fn dispatch_mcp_line_with_config(
+    line: &str,
+    config: &McpStdioConfig,
+) -> Option<ControlPlaneResponse> {
     if line.len() > MAX_JSON_RPC_MESSAGE_BYTES {
         return Some(ControlPlaneResponse::err(
             JsonRpcId::Number(0),
@@ -1727,10 +2505,48 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
         }
     };
 
-    let fallback_id = raw_val
-        .get("id")
+    let Some(raw_obj) = raw_val.as_object() else {
+        return Some(ControlPlaneResponse::err(
+            JsonRpcId::Number(0),
+            JsonRpcError::new(
+                JSON_RPC_INVALID_REQUEST,
+                "MCP JSON-RPC request must be a JSON object",
+            ),
+        ));
+    };
+
+    let id_field = raw_obj.get("id");
+    let fallback_id = id_field
         .and_then(|v| serde_json::from_value::<JsonRpcId>(v.clone()).ok())
+        .filter(|id| validate_stdio_id(id).is_ok())
         .unwrap_or(JsonRpcId::Number(0));
+
+    if let Some(raw_id) = id_field {
+        if raw_id.is_null() {
+            return Some(ControlPlaneResponse::err(
+                JsonRpcId::Number(0),
+                JsonRpcError::new(
+                    JSON_RPC_INVALID_REQUEST,
+                    "JSON-RPC 'id' must be a string or integer, not null",
+                ),
+            ));
+        }
+        let parsed_id = match serde_json::from_value::<JsonRpcId>(raw_id.clone()) {
+            Ok(id) => id,
+            Err(err) => {
+                return Some(ControlPlaneResponse::err(
+                    JsonRpcId::Number(0),
+                    JsonRpcError::new(
+                        JSON_RPC_INVALID_REQUEST,
+                        format!("invalid JSON-RPC 'id': {err}"),
+                    ),
+                ));
+            }
+        };
+        if let Err(err) = validate_stdio_id(&parsed_id) {
+            return Some(ControlPlaneResponse::err(JsonRpcId::Number(0), err));
+        }
+    }
 
     let envelope: McpRequestEnvelope = match serde_json::from_value(raw_val) {
         Ok(env) => env,
@@ -1747,7 +2563,7 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
 
     if envelope.jsonrpc != JSON_RPC_VERSION {
         return Some(ControlPlaneResponse::err(
-            envelope.id.unwrap_or(JsonRpcId::Number(0)),
+            fallback_id,
             JsonRpcError::new(
                 JSON_RPC_INVALID_REQUEST,
                 format!(
@@ -1761,17 +2577,34 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
     // Notifications omit `id` and expect no response.
     let id = envelope.id?;
 
-    if let Err(err) = validate_stdio_id(&id) {
-        return Some(ControlPlaneResponse::err(JsonRpcId::Number(0), err));
+    if !envelope.params.is_null() && !envelope.params.is_object() {
+        return Some(ControlPlaneResponse::err(
+            id,
+            JsonRpcError::new(
+                JSON_RPC_INVALID_PARAMS,
+                "JSON-RPC 'params' must be a JSON object",
+            ),
+        ));
     }
+    let params_obj = if envelope.params.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        envelope.params
+    };
 
     match envelope.method.as_str() {
         "initialize" => {
-            let requested = envelope
-                .params
-                .get("protocolVersion")
-                .and_then(Value::as_str);
-            let negotiated = match requested {
+            let init_params: McpInitializeParams = match serde_json::from_value(params_obj) {
+                Ok(p) => p,
+                Err(err) => {
+                    return Some(ControlPlaneResponse::err(
+                        id,
+                        JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
+                    ));
+                }
+            };
+            let _ = (&init_params.capabilities, &init_params.client_info);
+            let negotiated = match init_params.protocol_version.as_deref() {
                 Some(MCP_PROTOCOL_VERSION_FALLBACK) => MCP_PROTOCOL_VERSION_FALLBACK,
                 _ => MCP_PROTOCOL_VERSION_LATEST,
             };
@@ -1789,10 +2622,17 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
             });
             Some(response_ok_or_internal(id, &payload))
         }
-        "ping" => Some(response_ok_or_internal(id, &json!({}))),
-        "tools/list" => Some(response_ok_or_internal(id, &mcp_tool_definitions())),
-        "tools/call" => {
-            let params: McpToolCallParams = match serde_json::from_value(envelope.params) {
+        "ping" => {
+            if let Err(err) = serde_json::from_value::<EmptyRpcParams>(params_obj) {
+                return Some(ControlPlaneResponse::err(
+                    id,
+                    JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
+                ));
+            }
+            Some(response_ok_or_internal(id, &json!({})))
+        }
+        "tools/list" => {
+            let list_params: McpToolsListParams = match serde_json::from_value(params_obj) {
                 Ok(p) => p,
                 Err(err) => {
                     return Some(ControlPlaneResponse::err(
@@ -1801,7 +2641,20 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
                     ));
                 }
             };
-            match execute_mcp_tool(&params.name, params.arguments) {
+            let _ = &list_params.cursor;
+            Some(response_ok_or_internal(id, &mcp_tool_definitions()))
+        }
+        "tools/call" => {
+            let params: McpToolCallParams = match serde_json::from_value(params_obj) {
+                Ok(p) => p,
+                Err(err) => {
+                    return Some(ControlPlaneResponse::err(
+                        id,
+                        JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.to_string()),
+                    ));
+                }
+            };
+            match execute_mcp_tool(&params.name, params.arguments, config) {
                 Ok(result) => Some(response_ok_or_internal(id, &result)),
                 Err(rpc_err) => Some(ControlPlaneResponse::err(id, rpc_err)),
             }
@@ -1816,10 +2669,18 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
     }
 }
 
-/// Runs the bounded line-delimited MCP JSON-RPC 2.0 stdio bridge loop.
-pub fn run_mcp_stdio_loop<R: BufRead, W: Write>(
+/// Processes a single JSON-RPC 2.0 line for `mcp-stdio` with default
+/// (unconfined) configuration. Returns `None` for valid JSON-RPC notifications.
+pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
+    dispatch_mcp_line_with_config(line, &McpStdioConfig::default())
+}
+
+/// Runs the bounded line-delimited MCP JSON-RPC 2.0 stdio bridge loop with
+/// explicit [`McpStdioConfig`].
+pub fn run_mcp_stdio_loop_with_config<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
+    config: &McpStdioConfig,
 ) -> Result<(), String> {
     loop {
         match read_bounded_line(reader, MAX_JSON_RPC_MESSAGE_BYTES) {
@@ -1836,25 +2697,40 @@ pub fn run_mcp_stdio_loop<R: BufRead, W: Write>(
                 );
                 write_json_line(writer, &resp)?;
             }
+            Ok(BoundedLineRead::InvalidUtf8) => {
+                let resp = ControlPlaneResponse::err(
+                    JsonRpcId::Number(0),
+                    JsonRpcError::new(
+                        JSON_RPC_PARSE_ERROR,
+                        "parse error: line is not valid UTF-8",
+                    ),
+                );
+                write_json_line(writer, &resp)?;
+            }
             Ok(BoundedLineRead::Line(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(resp) = dispatch_mcp_line(trimmed) {
+                if let Some(resp) = dispatch_mcp_line_with_config(trimmed, config) {
                     write_json_line(writer, &resp)?;
                 }
             }
-            Err(err) => {
-                let resp = ControlPlaneResponse::err(
-                    JsonRpcId::Number(0),
-                    JsonRpcError::new(JSON_RPC_PARSE_ERROR, format!("stream read error: {err}")),
-                );
-                write_json_line(writer, &resp)?;
+            Err(io_err) => {
+                return Err(format!("stdin stream read error: {io_err}"));
             }
         }
     }
     Ok(())
+}
+
+/// Runs the bounded line-delimited MCP JSON-RPC 2.0 stdio bridge loop with
+/// default (unconfined) configuration.
+pub fn run_mcp_stdio_loop<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    run_mcp_stdio_loop_with_config(reader, writer, &McpStdioConfig::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,7 +2933,7 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                 workspace,
                 format,
                 output,
-                json: _,
+                json,
             } => match export_workspace_lineage_value(&workspace, format) {
                 Ok(val) => {
                     let pretty = match serde_json::to_string_pretty(&val) {
@@ -2068,23 +2944,27 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                         }
                     };
                     if let Some(out_path) = output {
-                        if fs::symlink_metadata(&out_path)
-                            .is_ok_and(|meta| meta.file_type().is_symlink())
-                        {
-                            let _ = writeln!(
-                                stderr,
-                                "error: refusing to write to symlink '{}'",
-                                out_path.display()
-                            );
+                        let payload = format!("{pretty}\n");
+                        if let Err(err) = write_atomic_no_symlink(&out_path, payload.as_bytes()) {
+                            let _ = writeln!(stderr, "error: {err}");
                             return EXIT_RUNTIME_ERROR;
                         }
-                        if let Err(err) = fs::write(&out_path, format!("{pretty}\n")) {
-                            let _ = writeln!(
-                                stderr,
-                                "error: failed to write '{}': {err}",
-                                out_path.display()
-                            );
-                            return EXIT_RUNTIME_ERROR;
+                        if json {
+                            let receipt = json!({
+                                "exported": true,
+                                "workspace": workspace.display().to_string(),
+                                "format": format,
+                                "output": out_path.display().to_string(),
+                            });
+                            match serde_json::to_string_pretty(&receipt) {
+                                Ok(text) => {
+                                    let _ = writeln!(stdout, "{text}");
+                                }
+                                Err(err) => {
+                                    let _ = writeln!(stderr, "error: {err}");
+                                    return EXIT_RUNTIME_ERROR;
+                                }
+                            }
                         }
                     } else {
                         let _ = writeln!(stdout, "{pretty}");
@@ -2125,6 +3005,16 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                 },
                 None => None,
             };
+            let workspace_root = match workspace_root {
+                Some(root) => match validate_and_canonicalize_workspace_root(&root) {
+                    Ok(canon) => Some(canon),
+                    Err(err) => {
+                        let _ = writeln!(stderr, "error: invalid --workspace-root: {err}");
+                        return EXIT_RUNTIME_ERROR;
+                    }
+                },
+                None => None,
+            };
             let registry = match targets {
                 Some(path) => match load_registry_from_file(&path) {
                     Ok(r) => r,
@@ -2148,13 +3038,26 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                 }
             }
         }
-        CliCommand::McpStdio { workspace_root: _ } => match run_mcp_stdio_loop(stdin, stdout) {
-            Ok(()) => EXIT_OK,
-            Err(err) => {
-                let _ = writeln!(stderr, "error: {err}");
-                EXIT_RUNTIME_ERROR
+        CliCommand::McpStdio { workspace_root } => {
+            let workspace_root = match workspace_root {
+                Some(root) => match validate_and_canonicalize_workspace_root(&root) {
+                    Ok(canon) => Some(canon),
+                    Err(err) => {
+                        let _ = writeln!(stderr, "error: invalid --workspace-root: {err}");
+                        return EXIT_RUNTIME_ERROR;
+                    }
+                },
+                None => None,
+            };
+            let config = McpStdioConfig { workspace_root };
+            match run_mcp_stdio_loop_with_config(stdin, stdout, &config) {
+                Ok(()) => EXIT_OK,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    EXIT_RUNTIME_ERROR
+                }
             }
-        },
+        }
     }
 }
 
@@ -2359,6 +3262,29 @@ where
     let mut stderr_lock = stderr.lock();
 
     match parse_cli_args(args) {
+        Ok(cmd) => run_cli_with_io(cmd, &mut stdin_lock, &mut stdout_lock, &mut stderr_lock),
+        Err(err) => {
+            let _ = writeln!(stderr_lock, "usage error: {err}");
+            EXIT_USAGE_ERROR
+        }
+    }
+}
+
+/// OS-native convenience entry point for `src/bin/eostage_cli.rs` that
+/// avoids panicking on non-UTF-8 arguments and exits with `EXIT_USAGE_ERROR`.
+pub fn run_cli_from_os_args<I, S>(args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut stdin_lock = stdin.lock();
+    let mut stdout_lock = stdout.lock();
+    let mut stderr_lock = stderr.lock();
+
+    match parse_cli_os_args(args) {
         Ok(cmd) => run_cli_with_io(cmd, &mut stdin_lock, &mut stdout_lock, &mut stderr_lock),
         Err(err) => {
             let _ = writeln!(stderr_lock, "usage error: {err}");
