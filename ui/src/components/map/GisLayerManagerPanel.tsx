@@ -800,7 +800,13 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     let geomKey = "";
     if (isPlainRecord(geojson)) {
       const rawType = typeof geojson.type === "string" ? geojson.type : "";
-      geomKey = `${rawType}:${JSON.stringify(geojson).length}`;
+      const serialized = JSON.stringify(geojson);
+      let hash = 2166136261;
+      for (let i = 0; i < serialized.length; i += 1) {
+        hash ^= serialized.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      geomKey = `${rawType}:${serialized.length}:${(hash >>> 0).toString(16)}`;
     }
     return `${activeAoiLayer.title}|${activeAoiLayer.subtitle ?? ""}|${bboxKey}|${geomKey}`;
   }, [activeAoiLayer]);

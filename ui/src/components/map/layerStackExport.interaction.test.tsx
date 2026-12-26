@@ -784,3 +784,78 @@ test("R2-P1-2: collapsing row, collapsing group, or removing layer clears export
     "Escape must NOT be swallowed after the target layer is removed from the store",
   );
 });
+
+test("Codex P1: editing AOI geometry without changing title, kind, or bbox updates exported geometry and clears stale feedback", async () => {
+  const sharedBbox = { west: 102.0, south: 22.0, east: 104.0, north: 24.0 };
+  const lowerRightTriangle = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [102.0, 22.0],
+        [104.0, 22.0],
+        [104.0, 24.0],
+        [102.0, 22.0],
+      ],
+    ],
+  };
+  const upperLeftTriangle = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [102.0, 22.0],
+        [104.0, 24.0],
+        [102.0, 24.0],
+        [102.0, 22.0],
+      ],
+    ],
+  };
+
+  const makeLayersWithAoiGeometry = (geojson: Record<string, unknown>) => {
+    const layers = seedExportTestLayers();
+    layers[0] = {
+      ...layers[0],
+      title: "同包络研究区",
+      source: { bbox: sharedBbox, geojson },
+    };
+    return layers;
+  };
+
+  act(() => {
+    syncDerivedMapLayers("manual", makeLayersWithAoiGeometry(lowerRightTriangle));
+  });
+
+  const exportedGeometries: unknown[] = [];
+  const onExportVectorLayer = async (
+    _layer: unknown,
+    format: SpatialVectorExportFormat,
+    features: Record<string, unknown>[],
+  ): Promise<ExportWorkbenchVectorResult> => {
+    exportedGeometries.push(features[0]?.geometry);
+    return makeExportOk(`/tmp/same_bbox_${exportedGeometries.length}.${format}`, format);
+  };
+
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
+  );
+
+  // First export writes lowerRightTriangle
+  expandLayerRow(view, "aoi:active");
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-aoi:active"));
+  fireEvent.click(view.getByTestId("gis-layer-export-format-aoi:active-geojson"));
+  await flushAsync();
+  assert.deepEqual(exportedGeometries[0], lowerRightTriangle);
+  assert.ok(view.getByTestId("gis-layer-export-feedback-aoi:active"));
+
+  // Update ONLY AOI geometry (same title, kind, bbox, and JSON length)
+  act(() => {
+    syncDerivedMapLayers("manual", makeLayersWithAoiGeometry(upperLeftTriangle));
+  });
+  assert.equal(view.queryByTestId("gis-layer-export-feedback-aoi:active"), null);
+
+  // Second export MUST write upperLeftTriangle, not the stale lowerRightTriangle
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-aoi:active"));
+  fireEvent.click(view.getByTestId("gis-layer-export-format-aoi:active-geojson"));
+  await flushAsync();
+  assert.equal(exportedGeometries.length, 2);
+  assert.deepEqual(exportedGeometries[1], upperLeftTriangle);
+});

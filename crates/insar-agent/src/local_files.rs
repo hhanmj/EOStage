@@ -5876,44 +5876,42 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resolve_scoped_directory_rejects_dangling_symlink_escape() {
         let base = unique_dir("dangling-symlink-scope");
         let inside = base.join("inside");
         let uncreated_outside = base.join("uncreated_outside");
         fs::create_dir_all(&inside).unwrap();
 
-        #[cfg(unix)]
-        {
-            let dangling = inside.join("escape_link");
-            std::os::unix::fs::symlink(&uncreated_outside, &dangling).unwrap();
+        let dangling = inside.join("escape_link");
+        std::os::unix::fs::symlink(&uncreated_outside, &dangling).unwrap();
 
-            assert!(matches!(
-                resolve_scoped_directory(&dangling.to_string_lossy(), true),
-                Err(LocalFileError::PathDenied(_))
-            ));
-            assert!(matches!(
-                resolve_scoped_directory(&dangling.join("nested").to_string_lossy(), true),
-                Err(LocalFileError::PathDenied(_))
-            ));
+        assert!(matches!(
+            resolve_scoped_directory(&dangling.to_string_lossy(), true),
+            Err(LocalFileError::PathDenied(_))
+        ));
+        assert!(matches!(
+            resolve_scoped_directory(&dangling.join("nested").to_string_lossy(), true),
+            Err(LocalFileError::PathDenied(_))
+        ));
 
-            let input = ExportVectorInput {
-                filename: "escape_test".to_owned(),
-                format: "geojson".to_owned(),
-                features: json!([{
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [102.5, 23.2]}
-                }]),
-                output_dir: Some(dangling.to_string_lossy().to_string()),
-                batch_id: None,
-                selected_only: None,
-                use_working_aoi: None,
-            };
-            assert!(matches!(
-                export_spatial_vector(&input, None),
-                Err(LocalFileError::PathDenied(_))
-            ));
-            assert!(!uncreated_outside.exists());
-        }
+        let input = ExportVectorInput {
+            filename: "escape_test".to_owned(),
+            format: "geojson".to_owned(),
+            features: json!([{
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [102.5, 23.2]}
+            }]),
+            output_dir: Some(dangling.to_string_lossy().to_string()),
+            batch_id: None,
+            selected_only: None,
+            use_working_aoi: None,
+        };
+        assert!(matches!(
+            export_spatial_vector(&input, None),
+            Err(LocalFileError::PathDenied(_))
+        ));
+        assert!(!uncreated_outside.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

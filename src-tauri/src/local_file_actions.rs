@@ -117,44 +117,131 @@ pub(crate) fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Resolve the default export directory for workbench one-click vector exports:
-/// use the configured download/export root when present, otherwise fall back to
-/// the user's Downloads directory (falling back to Documents) so clean installs
-/// work out of the box and land inside `authorized_roots`.
-pub(crate) fn default_workbench_export_root(configured: Option<&str>) -> Option<PathBuf> {
-    if let Some(root) = configured.map(str::trim).filter(|root| !root.is_empty()) {
-        return Some(PathBuf::from(root));
+fn current_home_dirs() -> Vec<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Resolve a candidate export directory path even when one or more trailing
+/// subdirectories have not been created yet.
+///
+/// Rejects relative paths, `.`/`..` traversal segments, control characters,
+/// UNC/device paths, dangling symlinks, and non-directory existing ancestors,
+/// then canonicalizes the nearest existing directory ancestor and re-appends
+/// the uncreated tail segments.
+fn canonicalize_directory_for_creation(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.chars().any(char::is_control)
+        || is_unc_or_device_path(&raw)
+        || raw
+            .split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..")
+    {
+        return None;
     }
-    let mut fallback_downloads: Option<PathBuf> = None;
-    for variable in ["HOME", "USERPROFILE"] {
-        if let Some(home) = std::env::var_os(variable) {
-            let home = PathBuf::from(home);
-            let downloads = home.join("Downloads");
-            if downloads.is_dir() {
-                return Some(downloads);
-            }
-            let documents = home.join("Documents");
-            if documents.is_dir() {
-                return Some(documents);
-            }
-            if fallback_downloads.is_none() {
-                fallback_downloads = Some(downloads);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return None;
+    }
+    let mut existing_ancestor: &Path = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing_ancestor.exists() {
+        if std::fs::symlink_metadata(existing_ancestor).is_ok() {
+            return None;
+        }
+        let name = existing_ancestor.file_name()?;
+        tail.push(name.to_os_string());
+        existing_ancestor = existing_ancestor.parent()?;
+    }
+    if !existing_ancestor.is_dir() {
+        return None;
+    }
+    let mut resolved = canonical(existing_ancestor)?;
+    if !resolved.is_dir() {
+        return None;
+    }
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Some(resolved)
+}
+
+fn authorized_export_roots_from_homes(configured: Option<&str>, homes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(root) = configured.map(str::trim).filter(|root| !root.is_empty()) {
+        if let Some(resolved) = canonicalize_directory_for_creation(Path::new(root)) {
+            roots.push(resolved);
+        }
+    }
+    for home in homes {
+        if !home.is_dir() {
+            continue;
+        }
+        for sub in ["Downloads", "Documents"] {
+            if let Some(resolved) = canonicalize_directory_for_creation(&home.join(sub)) {
+                if !roots.contains(&resolved) {
+                    roots.push(resolved);
+                }
             }
         }
     }
-    fallback_downloads
+    roots
 }
 
-/// Confine workbench vector exports strictly to `authorized_roots`.
-///
-/// Both the omitted (`None`) default root path and an explicit `Some(dir)` path
-/// go through the same validation pipeline: reject `.`/`..` segments and
-/// dangling symlinks, canonicalize the nearest existing ancestor, verify it
-/// lives inside `authorized_roots`, and strip Windows `\\?\` extended prefixes
-/// via [`windows_display_path`].
-pub(crate) fn resolve_workbench_export_directory(
+fn default_workbench_export_root_from_homes(
+    configured: Option<&str>,
+    homes: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(root) = configured.map(str::trim).filter(|root| !root.is_empty()) {
+        return Some(PathBuf::from(root));
+    }
+    let mut fallback: Option<PathBuf> = None;
+    for home in homes {
+        if !home.is_dir() {
+            continue;
+        }
+        let downloads = home.join("Downloads");
+        if downloads.is_dir() {
+            return Some(downloads);
+        }
+        let documents = home.join("Documents");
+        if documents.is_dir() {
+            return Some(documents);
+        }
+        if fallback.is_none() {
+            if canonicalize_directory_for_creation(&downloads).is_some() {
+                fallback = Some(downloads);
+            } else if canonicalize_directory_for_creation(&documents).is_some() {
+                fallback = Some(documents);
+            }
+        }
+    }
+    fallback
+}
+
+/// Resolve the default export directory for workbench one-click vector exports:
+/// use the configured download/export root when present, otherwise fall back to
+/// the user's Downloads directory (falling back to Documents) so clean installs
+/// work out of the box and land inside the authorized export roots.
+#[cfg(test)]
+pub(crate) fn default_workbench_export_root(configured: Option<&str>) -> Option<PathBuf> {
+    let homes = current_home_dirs();
+    default_workbench_export_root_from_homes(configured, &homes)
+}
+
+fn resolve_workbench_export_directory_with_homes(
     requested_output_dir: Option<&str>,
     configured_root: Option<&str>,
+    homes: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let (requested, err_code) = match requested_output_dir
         .map(str::trim)
@@ -162,62 +249,36 @@ pub(crate) fn resolve_workbench_export_directory(
     {
         Some(raw) => (PathBuf::from(raw), "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"),
         None => (
-            default_workbench_export_root(configured_root)
+            default_workbench_export_root_from_homes(configured_root, homes)
                 .ok_or_else(|| "V3_EXPORT_ROOT_UNAVAILABLE".to_string())?,
             "V3_EXPORT_ROOT_UNAVAILABLE",
         ),
     };
-    let raw = requested.to_string_lossy();
-    if raw.len() > 1024
-        || raw.chars().any(char::is_control)
-        || is_unc_or_device_path(&raw)
-        || raw
-            .split(['/', '\\'])
-            .any(|segment| segment == "." || segment == "..")
-    {
+    let resolved =
+        canonicalize_directory_for_creation(&requested).ok_or_else(|| err_code.to_string())?;
+    let roots = authorized_export_roots_from_homes(configured_root, homes);
+    if roots.is_empty() || !roots.iter().any(|root| resolved.starts_with(root)) {
         return Err(err_code.to_string());
-    }
-    if !requested.is_absolute()
-        || requested.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::CurDir | std::path::Component::ParentDir
-            )
-        })
-    {
-        return Err(err_code.to_string());
-    }
-    let roots = authorized_roots(configured_root);
-    if roots.is_empty() {
-        return Err(err_code.to_string());
-    }
-    let mut existing_ancestor: &Path = requested.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing_ancestor.exists() {
-        if std::fs::symlink_metadata(existing_ancestor).is_ok() {
-            return Err(err_code.to_string());
-        }
-        let Some(name) = existing_ancestor.file_name() else {
-            return Err(err_code.to_string());
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing_ancestor.parent() else {
-            return Err(err_code.to_string());
-        };
-        existing_ancestor = parent;
-    }
-    let canonical_ancestor = canonical(existing_ancestor).ok_or_else(|| err_code.to_string())?;
-    if !roots
-        .iter()
-        .any(|root| canonical_ancestor.starts_with(root))
-    {
-        return Err(err_code.to_string());
-    }
-    let mut resolved = canonical_ancestor;
-    for segment in tail.into_iter().rev() {
-        resolved.push(segment);
     }
     Ok(windows_display_path(&resolved))
+}
+
+/// Confine workbench vector exports strictly to authorized export roots
+/// (configured output root, plus `Downloads` and `Documents` under the user's
+/// home directory), resolving uncreated roots through their existing directory
+/// ancestors so the writer can create the selected root on first use.
+///
+/// Both the omitted (`None`) default root path and an explicit `Some(dir)` path
+/// go through the same validation pipeline: reject `.`/`..` segments, dangling
+/// symlinks, and non-directory ancestors, canonicalize the nearest existing
+/// ancestor, verify containment, and strip Windows `\\?\` extended prefixes via
+/// [`windows_display_path`].
+pub(crate) fn resolve_workbench_export_directory(
+    requested_output_dir: Option<&str>,
+    configured_root: Option<&str>,
+) -> Result<PathBuf, String> {
+    let homes = current_home_dirs();
+    resolve_workbench_export_directory_with_homes(requested_output_dir, configured_root, &homes)
 }
 
 /// Maximum number of local files accepted by a single atomic batch action
@@ -1523,13 +1584,13 @@ mod tests {
                 .as_nanos()
         ));
         let real_root = base.join("real_root");
-        let symlinked_root = base.join("symlinked_root");
-        let uncreated_outside = base.join("uncreated_outside_target");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&real_root).unwrap();
 
         #[cfg(unix)]
         {
+            let symlinked_root = base.join("symlinked_root");
+            let uncreated_outside = base.join("uncreated_outside_target");
             std::os::unix::fs::symlink(&real_root, &symlinked_root).unwrap();
             let dangling = real_root.join("dangling_escape");
             std::os::unix::fs::symlink(&uncreated_outside, &dangling).unwrap();
@@ -1574,6 +1635,192 @@ mod tests {
         assert_eq!(display_noop, real_root);
         #[cfg(windows)]
         assert!(!display_noop.to_string_lossy().starts_with(r"\\?\"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workbench_export_directory_allows_uncreated_configured_root_and_clean_home_while_blocking_escapes(
+    ) {
+        let base = std::env::temp_dir().join(format!(
+            "eostage-wb-uncreated-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let canonical_base = windows_display_path(&canonical(&base).unwrap());
+
+        // (a) Nonexistent configured output root beneath an existing parent succeeds
+        let uncreated_configured = base.join("new_exports").join("nested");
+        let uncreated_configured_str = uncreated_configured.to_string_lossy().to_string();
+        assert!(!uncreated_configured.exists());
+        let resolved_default = resolve_workbench_export_directory_with_homes(
+            None,
+            Some(&uncreated_configured_str),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_default,
+            canonical_base.join("new_exports").join("nested")
+        );
+
+        // Subdirectory under the uncreated configured root also succeeds
+        let sub_under_uncreated = uncreated_configured.join("batch_01");
+        let resolved_sub = resolve_workbench_export_directory_with_homes(
+            Some(&sub_under_uncreated.to_string_lossy()),
+            Some(&uncreated_configured_str),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_sub,
+            canonical_base
+                .join("new_exports")
+                .join("nested")
+                .join("batch_01")
+        );
+
+        // Parent or sibling outside the uncreated configured root is still rejected
+        assert_eq!(
+            resolve_workbench_export_directory_with_homes(
+                Some(&base.to_string_lossy()),
+                Some(&uncreated_configured_str),
+                &[],
+            )
+            .unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+        assert_eq!(
+            resolve_workbench_export_directory_with_homes(
+                Some(&base.join("new_exports_other").to_string_lossy()),
+                Some(&uncreated_configured_str),
+                &[],
+            )
+            .unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+        assert_eq!(
+            resolve_workbench_export_directory_with_homes(
+                Some(&format!("{}/../escape", uncreated_configured_str)),
+                Some(&uncreated_configured_str),
+                &[],
+            )
+            .unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+
+        // Regular file ancestor MUST be rejected
+        let blocking_file = base.join("not_a_dir");
+        std::fs::write(&blocking_file, b"file").unwrap();
+        assert_eq!(
+            resolve_workbench_export_directory_with_homes(
+                None,
+                Some(&blocking_file.join("exports").to_string_lossy()),
+                &[],
+            )
+            .unwrap_err(),
+            "V3_EXPORT_ROOT_UNAVAILABLE"
+        );
+
+        // (b) Clean home directory with neither Downloads nor Documents existing yet
+        let clean_home = base.join("clean_home");
+        std::fs::create_dir_all(&clean_home).unwrap();
+        let canonical_clean_home = windows_display_path(&canonical(&clean_home).unwrap());
+        assert!(!clean_home.join("Downloads").exists());
+        assert!(!clean_home.join("Documents").exists());
+
+        let clean_default = resolve_workbench_export_directory_with_homes(
+            None,
+            None,
+            std::slice::from_ref(&clean_home),
+        )
+        .unwrap();
+        assert_eq!(clean_default, canonical_clean_home.join("Downloads"));
+
+        // Explicit target under clean home's uncreated Documents also succeeds,
+        // while arbitrary folders under clean home outside Downloads/Documents fail
+        let clean_docs_sub = clean_home.join("Documents").join("aoi");
+        let resolved_docs_sub = resolve_workbench_export_directory_with_homes(
+            Some(&clean_docs_sub.to_string_lossy()),
+            None,
+            std::slice::from_ref(&clean_home),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_docs_sub,
+            canonical_clean_home.join("Documents").join("aoi")
+        );
+        assert_eq!(
+            resolve_workbench_export_directory_with_homes(
+                Some(&clean_home.join("Desktop").to_string_lossy()),
+                None,
+                std::slice::from_ref(&clean_home),
+            )
+            .unwrap_err(),
+            "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+        );
+
+        // (c) Dangling symlink & symlink escape protections still hold for uncreated roots
+        #[cfg(unix)]
+        {
+            let uncreated_outside = base.join("uncreated_outside_target");
+            let dangling_root = base.join("dangling_configured_root");
+            std::os::unix::fs::symlink(&uncreated_outside, &dangling_root).unwrap();
+            assert_eq!(
+                resolve_workbench_export_directory_with_homes(
+                    None,
+                    Some(&dangling_root.join("nested").to_string_lossy()),
+                    &[],
+                )
+                .unwrap_err(),
+                "V3_EXPORT_ROOT_UNAVAILABLE"
+            );
+
+            // Symlink inside an authorized root pointing outside is rejected even for nested uncreated path
+            let real_inside = base.join("real_inside");
+            let real_outside = base.join("real_outside");
+            std::fs::create_dir_all(&real_inside).unwrap();
+            std::fs::create_dir_all(&real_outside).unwrap();
+            let escape_link = real_inside.join("escape_link");
+            std::os::unix::fs::symlink(&real_outside, &escape_link).unwrap();
+            assert_eq!(
+                resolve_workbench_export_directory_with_homes(
+                    Some(&escape_link.join("nested").to_string_lossy()),
+                    Some(&real_inside.to_string_lossy()),
+                    &[],
+                )
+                .unwrap_err(),
+                "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+            );
+
+            // Clean home where Downloads is a dangling symlink rejects Downloads and falls back to Documents
+            let tainted_home = base.join("tainted_home");
+            std::fs::create_dir_all(&tainted_home).unwrap();
+            let canonical_tainted = windows_display_path(&canonical(&tainted_home).unwrap());
+            let tainted_downloads = tainted_home.join("Downloads");
+            std::os::unix::fs::symlink(&uncreated_outside, &tainted_downloads).unwrap();
+            assert_eq!(
+                resolve_workbench_export_directory_with_homes(
+                    Some(&tainted_downloads.to_string_lossy()),
+                    None,
+                    std::slice::from_ref(&tainted_home),
+                )
+                .unwrap_err(),
+                "V3_EXPORT_DIR_OUTSIDE_AUTHORIZED_ROOTS"
+            );
+            let fallback_docs = resolve_workbench_export_directory_with_homes(
+                None,
+                None,
+                std::slice::from_ref(&tainted_home),
+            )
+            .unwrap();
+            assert_eq!(fallback_docs, canonical_tainted.join("Documents"));
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
