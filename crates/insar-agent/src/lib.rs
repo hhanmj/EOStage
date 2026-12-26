@@ -2,6 +2,7 @@
 
 pub mod aoi;
 pub mod artifact_spill;
+pub mod bench_pilot;
 pub mod catalog;
 pub mod checkpoint;
 pub mod citation;
