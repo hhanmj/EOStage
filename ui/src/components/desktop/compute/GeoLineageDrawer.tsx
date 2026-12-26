@@ -17,6 +17,7 @@ import {
   computeReadWorkspaceLineage,
   computeSaveReproScript,
   computeVerifyLineageChain,
+  formatPythonEnvLabel,
   middleTruncatePath,
 } from "../../../lib/workspaceComputeBridge.ts";
 import type {
@@ -228,7 +229,7 @@ export function GeoLineageDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-sp-canvas/70"
+      className="fixed inset-0 z-[1200] flex justify-end bg-sp-canvas/70"
       role="dialog"
       aria-modal="true"
       aria-label={t("agent.geoCompute.drawerTitle")}
@@ -360,13 +361,11 @@ export function GeoLineageDrawer({
                         {middleTruncatePath(activeEntry.script.rel_path)} · sha256:
                         {activeEntry.script.sha256.slice(0, 12)}
                       </div>
-                      <div>
-                        {t("agent.geoCompute.envBadge", {
-                          kind: activeEntry.env_fingerprint.kind,
-                          name: activeEntry.env_fingerprint.name,
-                          version: activeEntry.env_fingerprint.python_version,
-                        })}
-                      </div>
+                      {formatPythonEnvLabel(activeEntry.env_fingerprint) && (
+                        <div data-testid="geo-lineage-env-badge">
+                          {formatPythonEnvLabel(activeEntry.env_fingerprint)}
+                        </div>
+                      )}
                     </div>
                   </section>
 

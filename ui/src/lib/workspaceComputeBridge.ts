@@ -117,6 +117,42 @@ export function middleTruncatePath(raw: string, maxLen = 52): string {
   return `${raw.slice(0, keepStart)}…${raw.slice(raw.length - keepEnd)}`;
 }
 
+export interface PythonEnvLabelInput {
+  kind?: string | null;
+  name?: string | null;
+  python_version?: string | null;
+}
+
+/**
+ * Formats the identity portion of a Python environment (`kind · name`),
+ * deduplicating identical `kind` and `name` (e.g. `system` + `system` -> `system`).
+ */
+export function formatPythonEnvIdentity(env: PythonEnvLabelInput): string {
+  const kind = (env.kind ?? "").trim();
+  const name = (env.name ?? "").trim();
+  if (kind && name) {
+    if (kind.toLowerCase() === name.toLowerCase()) {
+      return name;
+    }
+    return `${kind} · ${name}`;
+  }
+  return name || kind;
+}
+
+/**
+ * Formats a detected Python environment or GeoCompute `env_fingerprint` cleanly:
+ * - Deduplicates identical `kind` and `name` (`system` + `system` -> `system`).
+ * - Appends `(Python <version>)` ONLY when `python_version.trim()` is non-empty.
+ */
+export function formatPythonEnvLabel(env: PythonEnvLabelInput): string {
+  const identity = formatPythonEnvIdentity(env);
+  const rawVersion = (env.python_version ?? "").trim().replace(/^python\s+/i, "").trim();
+  if (!identity) {
+    return rawVersion ? `Python ${rawVersion}` : "";
+  }
+  return rawVersion ? `${identity} (Python ${rawVersion})` : identity;
+}
+
 function buildMockSpatialContext(
   workspaceId: string,
   spatial: WorkspaceSpatialUpdatePayload,

@@ -441,7 +441,6 @@ export function AgentToolGroupCard({
                 : null;
               const rowStatusLabel = t(resolveAgentStatusPresentation(row.status).labelKey);
               const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
-              const displayBrief = row.summaryZh || meta.defaultBriefZh;
               const rawRec = rawRound as Record<string, unknown> | undefined;
               const exportCard =
                 rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
@@ -472,6 +471,8 @@ export function AgentToolGroupCard({
                 parseGeoComputeOutput(rawRec?.output) ??
                 parseGeoComputeOutput(rawRec?.result) ??
                 parseGeoComputeOutput(outputSummary);
+              const geoComputeScriptPath = geoComputeOutput?.script?.rel_path?.trim() || null;
+              const displayBrief = row.summaryZh || geoComputeScriptPath || meta.defaultBriefZh;
               const rawRoundWithSources = rawRound as StreamToolRoundPayload | undefined;
               const rowWebSources = Array.isArray(rawRoundWithSources?.web_sources)
                 ? rawRoundWithSources.web_sources

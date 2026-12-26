@@ -372,6 +372,7 @@ export const agent: Messages["agent"] = {
     webSearch: "制御ウェブ検索",
     webFetch: "公開ウェブページ取得",
     proposePlan: "実行プラン作成",
+    geoCompute: "ローカル地理計算",
   },
   thinking: {
     durationSec: "{seconds}秒",
@@ -897,6 +898,7 @@ export const agent: Messages["agent"] = {
     manageMounts: "マウントと設定を管理",
     editWorkspaceHeading: "ワークスペース情報とライフサイクル",
     saveWorkspaceBtn: "名称を保存",
+    savePythonEnvBtn: "環境を保存",
     savingWorkspace: "保存中…",
     spatialHeading: "空間コンテキスト（対象範囲）",
     saveSpatialBtn: "対象範囲を保存",

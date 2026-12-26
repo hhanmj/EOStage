@@ -373,6 +373,7 @@ export const agent: Messages["agent"] = {
     webSearch: "Controlled web search",
     webFetch: "Fetch public web page",
     proposePlan: "Propose execution plan",
+    geoCompute: "Local Geo Compute",
   },
   thinking: {
     durationSec: "{seconds}s",
@@ -904,6 +905,7 @@ export const agent: Messages["agent"] = {
     manageMounts: "Manage Mounts & Settings",
     editWorkspaceHeading: "Workspace Metadata & Lifecycle",
     saveWorkspaceBtn: "Save Name",
+    savePythonEnvBtn: "Save env",
     savingWorkspace: "Saving…",
     spatialHeading: "Spatial Context (AOI)",
     saveSpatialBtn: "Save AOI",

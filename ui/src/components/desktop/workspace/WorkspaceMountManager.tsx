@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
 import {
+  formatPythonEnvIdentity,
+  formatPythonEnvLabel,
   middleTruncatePath,
   validateMountAlias,
   workspaceV2Archive,
@@ -334,13 +336,13 @@ export function WorkspaceMountManager({
   const matchedEnv = selectedEnv ? envs.find((item) => item.name === selectedEnv) : null;
   const selectedEnvLabel = selectedEnv
     ? matchedEnv
-      ? `${matchedEnv.kind} · ${selectedEnv} (Python ${matchedEnv.python_version})`
+      ? formatPythonEnvLabel(matchedEnv)
       : selectedEnv
     : t("agent.workspaceV2.pythonEnvDefault");
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-sp-canvas/70 p-4"
+      className="fixed inset-0 z-[1200] flex items-center justify-center bg-sp-canvas/70 p-4"
       role="dialog"
       aria-modal="true"
       aria-label={t("agent.workspaceV2.mountsTitle")}
@@ -648,28 +650,31 @@ export function WorkspaceMountManager({
                     >
                       <span>{t("agent.workspaceV2.pythonEnvDefault")}</span>
                     </button>
-                    {envs.map((env) => (
-                      <button
-                        key={`${env.kind}:${env.name}`}
-                        type="button"
-                        onClick={() => {
-                          setSelectedEnv(env.name);
-                          setEnvMenuOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-sp-hover ${
-                          selectedEnv === env.name
-                            ? "bg-sp-hover font-medium text-sp-accent"
-                            : "text-sp-text"
-                        }`}
-                      >
-                        <span className="truncate">
-                          {env.kind} · {env.name}
-                        </span>
-                        <span className="shrink-0 font-mono text-xs text-sp-text-muted">
-                          Python {env.python_version}
-                        </span>
-                      </button>
-                    ))}
+                    {envs.map((env) => {
+                      const version = env.python_version.trim().replace(/^python\s+/i, "").trim();
+                      return (
+                        <button
+                          key={`${env.kind}:${env.name}`}
+                          type="button"
+                          onClick={() => {
+                            setSelectedEnv(env.name);
+                            setEnvMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-sp-sm px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-sp-hover ${
+                            selectedEnv === env.name
+                              ? "bg-sp-hover font-medium text-sp-accent"
+                              : "text-sp-text"
+                          }`}
+                        >
+                          <span className="truncate">{formatPythonEnvIdentity(env)}</span>
+                          {version && (
+                            <span className="shrink-0 font-mono text-xs text-sp-text-muted">
+                              Python {version}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -680,7 +685,7 @@ export function WorkspaceMountManager({
                 className="inline-flex shrink-0 items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text transition-colors hover:bg-sp-hover disabled:opacity-50"
               >
                 <Save className="h-3 w-3" />
-                {t("agent.workspaceV2.saveWorkspaceBtn")}
+                {t("agent.workspaceV2.savePythonEnvBtn")}
               </button>
             </form>
 

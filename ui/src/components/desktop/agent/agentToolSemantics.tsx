@@ -147,6 +147,11 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     icon: SquareTerminal,
     defaultBriefZh: "调用宿主受控的外部 GIS 执行命令",
   },
+  geo_compute: {
+    category: "local_execution",
+    icon: Cpu,
+    defaultBriefZh: "运行受控 Python 地理计算",
+  },
   geo_vector_prepare: {
     category: "spatial",
     icon: ScanSearch,

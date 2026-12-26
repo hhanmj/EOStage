@@ -293,6 +293,8 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.gisLocalProcess");
     case "gis_external_execute":
       return t("agent.tools.gisExternalExecute");
+    case "geo_compute":
+      return t("agent.tools.geoCompute");
     case "geo_vector_prepare":
       return t("agent.tools.geoVectorPrepare");
     case "geo_vector_inspect_tile":

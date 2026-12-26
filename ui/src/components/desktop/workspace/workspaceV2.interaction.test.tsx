@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { I18nProvider } from "../../../i18n/index.ts";
+import { I18nProvider, setCurrentLocale } from "../../../i18n/index.ts";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+  type DesktopShellBridge,
+} from "../../../lib/desktopShellBridge.ts";
 import {
   resetWorkspaceComputeMockState,
   workspaceV2Create,
@@ -16,7 +21,9 @@ import { WorkspaceV2Bar } from "./WorkspaceV2Bar.tsx";
 
 test.afterEach(() => {
   cleanup();
+  clearTestDesktopShellBridge();
   resetWorkspaceComputeMockState();
+  setCurrentLocale("zh-CN");
 });
 
 test("WorkspaceCreateModal previews slug, closes on Escape, and creates & switches workspace", async () => {
@@ -134,7 +141,11 @@ test("WorkspaceMountManager defers alias error until blur, allows numeric-start 
     assert.equal(latestDetail.spatial_context?.aoi_name, "Minjiang Upper Basin");
   });
 
-  // Edit conda_env via dropdown and save
+  // Edit conda_env via dropdown and save; verify dedicated env save label (not "保存名称")
+  const saveEnvBtn = getByTestId("workspace-v2-save-env-btn");
+  assert.match(saveEnvBtn.textContent ?? "", /保存环境|Save env|環境を保存/);
+  assert.doesNotMatch(saveEnvBtn.textContent ?? "", /保存名称|Save Name|名称を保存/);
+
   fireEvent.click(getByTestId("workspace-v2-env-trigger"));
   const envMenu = getByTestId("workspace-v2-env-menu");
   const condaOption = Array.from(envMenu.querySelectorAll("button")).find((b) =>
@@ -142,7 +153,7 @@ test("WorkspaceMountManager defers alias error until blur, allows numeric-start 
   );
   assert.ok(condaOption, "expected eostage-geo env option in dropdown");
   fireEvent.click(condaOption!);
-  fireEvent.click(getByTestId("workspace-v2-save-env-btn"));
+  fireEvent.click(saveEnvBtn);
   await waitFor(() => {
     assert.equal(latestDetail.conda_env, "eostage-geo");
     assert.ok(getByTestId("workspace-v2-env-trigger").textContent?.includes("eostage-geo"));
@@ -215,5 +226,98 @@ test("WorkspaceV2Bar displays active workspace and refreshes on agent:workspace-
   await waitFor(() => {
     assert.ok(getByTestId("workspace-v2-bar").textContent?.includes("AOI Project"));
     assert.ok(getByTestId("workspace-v2-aoi-badge").textContent?.includes("Minjiang Valley"));
+  });
+});
+
+test("WorkspaceMountManager uses dedicated env save button i18n and formats system Python envs cleanly", async () => {
+  setCurrentLocale("zh-CN");
+  const created = await workspaceV2Create({
+    name: "Env Format Study",
+    root_dir: "/tmp/env-format-study",
+  });
+  const detailWithSystemEnv = {
+    ...created,
+    conda_env: "system",
+    detected_python_envs: [
+      { kind: "system", name: "system", python_version: "", package_count: 12 },
+      { kind: "conda", name: "eostage-geo", python_version: "3.11.9", package_count: 84 },
+    ],
+  };
+
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      workspaceV2ListPythonEnvs: async () => detailWithSystemEnv.detected_python_envs,
+    },
+  } as unknown as DesktopShellBridge);
+
+  const { getByTestId, rerender } = render(
+    <I18nProvider>
+      <WorkspaceMountManager
+        open={true}
+        detail={detailWithSystemEnv}
+        onClose={() => {}}
+        onUpdated={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  // Dedicated zh-CN save env button label (never "保存名称")
+  assert.equal(getByTestId("workspace-v2-save-env-btn").textContent?.trim(), "保存环境");
+  assert.equal(getByTestId("workspace-v2-save-name-btn").textContent?.trim(), "保存名称");
+
+  // Trigger deduplicates "system · system" and omits empty "(Python )"
+  const triggerText = getByTestId("workspace-v2-env-trigger").textContent?.trim() ?? "";
+  assert.equal(triggerText, "system");
+  assert.ok(!triggerText.includes("system · system"));
+  assert.ok(!triggerText.includes("(Python"));
+
+  // Open dropdown: system option has no "system · system" and no empty "Python "
+  fireEvent.click(getByTestId("workspace-v2-env-trigger"));
+  const menuText = getByTestId("workspace-v2-env-menu").textContent ?? "";
+  assert.ok(!menuText.includes("system · system"));
+  assert.ok(!menuText.includes("Python )"));
+  assert.ok(menuText.includes("conda · eostage-geo"));
+  assert.ok(menuText.includes("Python 3.11.9"));
+
+  // Verify system env WITH version formats as "system (Python 3.11.9)"
+  const detailWithVersionedSystem = {
+    ...detailWithSystemEnv,
+    detected_python_envs: [
+      { kind: "system", name: "system", python_version: "3.11.9", package_count: 12 },
+    ],
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      workspaceV2ListPythonEnvs: async () => detailWithVersionedSystem.detected_python_envs,
+    },
+  } as unknown as DesktopShellBridge);
+
+  rerender(
+    <I18nProvider>
+      <WorkspaceMountManager
+        open={false}
+        detail={detailWithVersionedSystem}
+        onClose={() => {}}
+        onUpdated={() => {}}
+      />
+    </I18nProvider>,
+  );
+  rerender(
+    <I18nProvider>
+      <WorkspaceMountManager
+        open={true}
+        detail={detailWithVersionedSystem}
+        onClose={() => {}}
+        onUpdated={() => {}}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.equal(
+      getByTestId("workspace-v2-env-trigger").textContent?.trim(),
+      "system (Python 3.11.9)",
+    );
   });
 });

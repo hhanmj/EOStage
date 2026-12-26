@@ -370,6 +370,7 @@ export const agent = {
     webSearch: "受控联网检索",
     webFetch: "安全读取公开网页",
     proposePlan: "生成多步检索与执行计划",
+    geoCompute: "本地地理计算",
   },
   thinking: {
     durationSec: "{seconds} 秒",
@@ -895,6 +896,7 @@ export const agent = {
     manageMounts: "管理挂载与设置",
     editWorkspaceHeading: "工作区信息与生命周期",
     saveWorkspaceBtn: "保存名称",
+    savePythonEnvBtn: "保存环境",
     savingWorkspace: "正在保存…",
     spatialHeading: "空间上下文（研究范围）",
     saveSpatialBtn: "保存研究范围",

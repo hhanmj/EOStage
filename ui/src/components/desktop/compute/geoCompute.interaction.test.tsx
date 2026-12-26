@@ -3,16 +3,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { I18nProvider } from "../../../i18n/index.ts";
+import { I18nProvider, setCurrentLocale } from "../../../i18n/index.ts";
 import {
   clearTestDesktopShellBridge,
   registerTestDesktopShellBridge,
   type DesktopShellBridge,
 } from "../../../lib/desktopShellBridge.ts";
 import { resetWorkspaceComputeMockState } from "../../../lib/workspaceComputeBridge.ts";
+import { resolveAgentToolDisplayName } from "../../../shell/api/agentLogic.ts";
 import { classifyStreamEvents } from "../../../shell/api/agentStreamLogic.ts";
 import type { AgentStreamEvent } from "../../../shell/api/agentBridgeTypes.ts";
 import type { GeoComputeOutput, LineageEntry } from "../../../shell/api/workspaceComputeTypes.ts";
+import { resolveToolSemanticMeta } from "../agent/agentToolSemantics.tsx";
 import { AgentToolGroupCard } from "../AgentToolGroupCard.tsx";
 import { GeoComputeCard } from "./GeoComputeCard.tsx";
 import { GeoLineageDrawer } from "./GeoLineageDrawer.tsx";
@@ -21,6 +23,7 @@ test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
   resetWorkspaceComputeMockState();
+  setCurrentLocale("zh-CN");
 });
 
 const SAMPLE_OUTPUT: GeoComputeOutput = {
@@ -306,5 +309,145 @@ test("GeoLineageDrawer verifies chain, saves repro natively (zero <a download>),
 
   await waitFor(() => {
     assert.match(errRender.getByTestId("geo-lineage-error").textContent ?? "", /Lineage hash mismatch/);
+  });
+});
+
+test("geo_compute resolves localized display names, accurate subtitle, clean system env badge, and z-[1200] lineage drawer", async () => {
+  setCurrentLocale("zh-CN");
+  assert.equal(resolveAgentToolDisplayName("geo_compute"), "本地地理计算");
+  setCurrentLocale("en");
+  assert.equal(resolveAgentToolDisplayName("geo_compute"), "Local Geo Compute");
+  setCurrentLocale("ja");
+  assert.equal(resolveAgentToolDisplayName("geo_compute"), "ローカル地理計算");
+  setCurrentLocale("zh-CN");
+
+  const sem = resolveToolSemanticMeta("geo_compute");
+  assert.equal(sem.defaultBriefZh, "运行受控 Python 地理计算");
+  assert.notEqual(sem.defaultBriefZh, "执行辅助诊断与上下文读取");
+
+  // Running tool_round without geo_compute_output falls back to accurate brief (never "执行辅助诊断与上下文读取")
+  const runningStream = classifyStreamEvents([
+    {
+      seq: 1,
+      kind: "tool_round",
+      payload: {
+        run_id: "agent-run-2",
+        call_id: "call-geo-running",
+        tool_id: "geo_compute",
+        status: "running",
+      },
+    },
+  ] as unknown as AgentStreamEvent[]);
+  const runningGroup = runningStream.find((it) => it.kind === "tool_group");
+  assert.ok(runningGroup && runningGroup.kind === "tool_group");
+
+  const runningRender = render(
+    <I18nProvider>
+      <AgentToolGroupCard item={runningGroup} defaultExpanded={true} />
+    </I18nProvider>,
+  );
+  const runningRowText = runningRender.getByTestId("agent-tool-row-trigger").textContent ?? "";
+  assert.ok(runningRowText.includes("本地地理计算"));
+  assert.ok(runningRowText.includes("运行受控 Python 地理计算"));
+  assert.ok(!runningRowText.includes("geo_compute"));
+  assert.ok(!runningRowText.includes("执行辅助诊断与上下文读取"));
+  cleanup();
+
+  // Completed tool_round with geo_compute_output uses script rel_path as subtitle & formats system env cleanly
+  const systemOutput: GeoComputeOutput = {
+    ...SAMPLE_OUTPUT,
+    script: { rel_path: "scripts/insar_coherence_qa.py", sha256: "abcdef1234567890" },
+    env_fingerprint: { kind: "system", name: "system", python_version: "3.11.9" },
+    artifacts: [],
+  };
+  const doneStream = classifyStreamEvents([
+    {
+      seq: 2,
+      kind: "tool_round",
+      payload: {
+        run_id: "agent-run-3",
+        call_id: "call-geo-done",
+        tool_id: "geo_compute",
+        status: "done",
+        duration_ms: 820,
+        geo_compute_output: systemOutput,
+      },
+    },
+  ] as unknown as AgentStreamEvent[]);
+  const doneGroup = doneStream.find((it) => it.kind === "tool_group");
+  assert.ok(doneGroup && doneGroup.kind === "tool_group");
+
+  const doneRender = render(
+    <I18nProvider>
+      <AgentToolGroupCard item={doneGroup} defaultExpanded={true} />
+    </I18nProvider>,
+  );
+  const doneRowText = doneRender.getByTestId("agent-tool-row-trigger").textContent ?? "";
+  assert.ok(doneRowText.includes("本地地理计算"));
+  assert.ok(doneRowText.includes("scripts/insar_coherence_qa.py"));
+  assert.ok(!doneRowText.includes("geo_compute"));
+  assert.ok(!doneRowText.includes("执行辅助诊断与上下文读取"));
+
+  // GeoComputeCard env badge formats "system (Python 3.11.9)", never "system · system"
+  const envBadgeText = doneRender.getByTestId("geo-compute-env-badge").textContent?.trim() ?? "";
+  assert.equal(envBadgeText, "system (Python 3.11.9)");
+  assert.ok(!envBadgeText.includes("system · system"));
+  cleanup();
+
+  // GeoComputeCard omits "(Python )" when version is empty
+  const emptyVersionRender = render(
+    <I18nProvider>
+      <GeoComputeCard
+        output={{
+          ...systemOutput,
+          env_fingerprint: { kind: "system", name: "system", python_version: "" },
+        }}
+      />
+    </I18nProvider>,
+  );
+  assert.equal(emptyVersionRender.getByTestId("geo-compute-env-badge").textContent?.trim(), "system");
+  cleanup();
+
+  // GeoLineageDrawer sits above the z-[1001] map expand handle (z-[1200]) and deduplicates system env
+  const systemEntry: LineageEntry = {
+    ...SAMPLE_ENTRY,
+    env_fingerprint: { kind: "system", name: "system", python_version: "3.11.9" },
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-geo",
+        entries: [systemEntry],
+        total_entries: 1,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async () => ({
+        workspace_id: "ws-geo",
+        run_id: "run-geo-01",
+        manifest: { run_id: "run-geo-01" },
+        lineage_entry: systemEntry,
+        chain_verified: true,
+        repro_script: "#!/usr/bin/env python3\nprint('ok')\n",
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  const drawerRender = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-geo" initialRunId="run-geo-01" onClose={() => {}} />
+    </I18nProvider>,
+  );
+  const drawerOverlay = drawerRender.getByTestId("geo-lineage-drawer");
+  assert.ok(
+    drawerOverlay.className.includes("z-[1200]"),
+    `GeoLineageDrawer must use z-[1200] to sit above the z-[1001] map handle, got: ${drawerOverlay.className}`,
+  );
+  await waitFor(() => {
+    assert.equal(
+      drawerRender.getByTestId("geo-lineage-env-badge").textContent?.trim(),
+      "system (Python 3.11.9)",
+    );
   });
 });

@@ -14,6 +14,7 @@ import {
 import { t } from "../../../i18n/index.ts";
 import {
   computeReadQuicklookDataUrl,
+  formatPythonEnvLabel,
   middleTruncatePath,
 } from "../../../lib/workspaceComputeBridge.ts";
 import type {
@@ -312,13 +313,12 @@ export function GeoComputeCard({ output, onOpenLineage }: GeoComputeCardProps) {
           <FileCode2 className="h-3 w-3 text-sp-text-muted" />
           {middleTruncatePath(output.script.rel_path)}
         </span>
-        {output.env_fingerprint && (
-          <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-muted">
-            {t("agent.geoCompute.envBadge", {
-              kind: output.env_fingerprint.kind,
-              name: output.env_fingerprint.name,
-              version: output.env_fingerprint.python_version,
-            })}
+        {output.env_fingerprint && formatPythonEnvLabel(output.env_fingerprint) && (
+          <span
+            className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-muted"
+            data-testid="geo-compute-env-badge"
+          >
+            {formatPythonEnvLabel(output.env_fingerprint)}
           </span>
         )}
       </div>

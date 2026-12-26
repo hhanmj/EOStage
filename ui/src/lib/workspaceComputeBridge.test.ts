@@ -19,6 +19,8 @@ import {
   computeReadWorkspaceLineage,
   computeSaveReproScript,
   computeVerifyLineageChain,
+  formatPythonEnvIdentity,
+  formatPythonEnvLabel,
   getCachedWorkspaceDetail,
   getCachedWorkspaceList,
   middleTruncatePath,
@@ -68,6 +70,33 @@ test("middleTruncatePath preserves start and basename for long paths", () => {
   assert.ok(truncated.length <= 42);
   assert.ok(truncated.includes("…"));
   assert.ok(truncated.endsWith("coherence_map_final.tif"));
+});
+
+test("formatPythonEnvLabel deduplicates identical kind/name and omits empty Python version", () => {
+  assert.equal(formatPythonEnvIdentity({ kind: "system", name: "system" }), "system");
+  assert.equal(formatPythonEnvIdentity({ kind: "System", name: "system" }), "system");
+  assert.equal(formatPythonEnvIdentity({ kind: "conda", name: "eostage-geo" }), "conda · eostage-geo");
+
+  assert.equal(
+    formatPythonEnvLabel({ kind: "system", name: "system", python_version: "" }),
+    "system",
+  );
+  assert.equal(
+    formatPythonEnvLabel({ kind: "system", name: "system", python_version: "   " }),
+    "system",
+  );
+  assert.equal(
+    formatPythonEnvLabel({ kind: "system", name: "system", python_version: "3.11.9" }),
+    "system (Python 3.11.9)",
+  );
+  assert.equal(
+    formatPythonEnvLabel({ kind: "conda", name: "eostage-geo", python_version: "3.11.9" }),
+    "conda · eostage-geo (Python 3.11.9)",
+  );
+  assert.equal(
+    formatPythonEnvLabel({ kind: "conda", name: "eostage-geo", python_version: "" }),
+    "conda · eostage-geo",
+  );
 });
 
 test("Workspace V2 mock fallback uses Rust spatial JSON shapes and supports CRUD, mounts, and manifest sync", async () => {
