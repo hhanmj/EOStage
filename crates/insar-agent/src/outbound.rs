@@ -32,7 +32,42 @@ fn safe_text(text: &str) -> bool {
 }
 /// A word as it may be sent: itself, the check's rewrite of it when that
 /// passes in turn, else [`TEXT_MARKER`].
+fn trim_handle_wrapper(word: &str) -> &str {
+    word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | '.'
+                | ';'
+                | '【'
+                | '】'
+                | '（'
+                | '）'
+                | '《'
+                | '》'
+                | '。'
+                | '，'
+                | '；'
+        )
+    })
+}
+
 fn sendable_word(word: &str) -> String {
+    if crate::subagent_verify::is_safe_artifact_handle_token(trim_handle_wrapper(word))
+        && safe_text(word)
+    {
+        return word.to_owned();
+    }
     if safe_text(word) {
         return word.to_owned();
     }
@@ -389,7 +424,16 @@ fn secret_span(run: &str) -> Option<(usize, usize)> {
 
 /// `word` with each secret-shaped run inside it replaced: the run may sit
 /// after Chinese text or an opening mark (`令牌【<jwt>】`, a backquote).
+/// Strictly validated canonical artifact handles (`blob:sha256:<64-lowercase-hex>`,
+/// `local://<run_id>/<seq>.log`, `local://scratch/...`, `local://scripts/...`,
+/// `stac://...`, `agent://<valid_subagent_id>.jsonl`, `s3://...`, `gee://...`)
+/// are preserved verbatim rather than rewritten as bare secrets.
 fn shape_word(word: &str) -> String {
+    if crate::subagent_verify::is_safe_artifact_handle_token(trim_handle_wrapper(word)) {
+        return word.to_owned();
+    }
+    const BLOB_PREFIX: &str = "blob:sha256:";
+    const SCHEME_PREFIXES: [&str; 5] = ["local:", "stac:", "agent:", "s3:", "gee:"];
     let mut output = String::with_capacity(word.len());
     let mut rest = word;
     while let Some(start) = rest.find(secret_char) {
@@ -398,13 +442,38 @@ fn shape_word(word: &str) -> String {
             .unwrap_or(rest.len() - start);
         let run = &rest[start..start + len];
         output.push_str(&rest[..start]);
-        match secret_span(run) {
-            Some((from, end)) => {
-                output.push_str(&run[..from]);
-                output.push_str(TEXT_MARKER);
-                output.push_str(&run[end..]);
+        let candidate = run.trim_end_matches('.');
+        let left_boundary_ok = |prefix: &str| {
+            output.ends_with(prefix)
+                && output[..output.len() - prefix.len()]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| {
+                        !c.is_ascii_alphanumeric() && !matches!(c, '_' | '/' | '\\' | ':')
+                    })
+        };
+        let is_canonical_handle = (left_boundary_ok(BLOB_PREFIX)
+            && crate::subagent_verify::is_safe_artifact_handle_token(&format!(
+                "{BLOB_PREFIX}{candidate}"
+            )))
+            || (run.starts_with("//")
+                && SCHEME_PREFIXES.iter().any(|prefix| {
+                    left_boundary_ok(prefix)
+                        && crate::subagent_verify::is_safe_artifact_handle_token(&format!(
+                            "{prefix}{candidate}"
+                        ))
+                }));
+        if is_canonical_handle {
+            output.push_str(run);
+        } else {
+            match secret_span(run) {
+                Some((from, end)) => {
+                    output.push_str(&run[..from]);
+                    output.push_str(TEXT_MARKER);
+                    output.push_str(&run[end..]);
+                }
+                None => output.push_str(run),
             }
-            None => output.push_str(run),
         }
         rest = &rest[start + len..];
     }
@@ -1177,6 +1246,9 @@ fn path_runs(text: &str) -> String {
 
 /// A string value as it may travel inside a JSON string.
 fn nested_string(text: &str) -> Value {
+    if crate::subagent_verify::is_safe_artifact_handle_token(text) && safe_text(text) {
+        return json!(text);
+    }
     // A credential header in a tool result (the loop's scrub may have left
     // `Bearer [redacted] <token>`) goes before the word checks.
     let redacted = redact_credentials(text);
@@ -1216,9 +1288,14 @@ pub fn nested_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(key, _)| {
+                .filter(|(key, entry)| {
                     let mut probe = serde_json::Map::new();
-                    probe.insert((*key).clone(), Value::Null);
+                    let probe_val = if entry.is_u64() {
+                        (*entry).clone()
+                    } else {
+                        Value::Null
+                    };
+                    probe.insert((*key).clone(), probe_val);
                     crate::run::safe_value(&Value::Object(probe)).is_ok()
                         && serde_json::to_string(key.as_str())
                             .map(|escaped| safe_text(&escaped))
@@ -2546,5 +2623,55 @@ mod tests {
             assert!(!serialized.contains("sk-proj-ABC1234567890xyz"));
             assert!(!serialized.contains("/etc/passwd"));
         }
+    }
+
+    #[test]
+    fn redact_words_and_messages_preserve_canonical_handles_while_redacting_bare_hex() {
+        let valid_sha = "0123456789abcdef".repeat(4);
+        let blob_uri = format!("blob:sha256:{valid_sha}");
+        let log_uri = "local://run-01/2.log";
+        let stac_uri = "stac://S1A_IW_SLC_20260101";
+
+        let prose = format!("Artifact {log_uri} with image {blob_uri} and item {stac_uri}.");
+        let redacted = redact_words(&prose);
+        assert_eq!(redacted, prose);
+        assert_eq!(
+            crate::run::safe_value(&json!(redacted)).ok(),
+            Some(json!(prose))
+        );
+
+        // Bare 64-hex secrets and malformed uppercase blob digests MUST still be redacted.
+        let bare_secret = "abcdef0123456789".repeat(4);
+        let upper_blob = format!("blob:sha256:{}", "ABCDEF0123456789".repeat(4));
+        let mixed = format!("Keep {blob_uri}, drop {bare_secret}, drop {upper_blob}.");
+        let mixed_out = redact_words(&mixed);
+        assert!(mixed_out.contains(&blob_uri));
+        assert!(!mixed_out.contains(&bare_secret));
+        assert!(!mixed_out.contains("ABCDEF0123456789"));
+        assert!(mixed_out.contains(TEXT_MARKER));
+
+        // Tool message carrying canonical handles survives `messages()` and `run::safe_value`.
+        let tool_msg = Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "call-h1",
+                "result": {
+                    "pruned": true,
+                    "spilled": true,
+                    "artifact_uri": log_uri,
+                    "thumbnail": blob_uri,
+                    "stac": stac_uri,
+                    "note": format!("[pruned tool output spilled to {log_uri} (40960 bytes)]")
+                }
+            })
+            .to_string(),
+        };
+        let sent = messages(&[tool_msg]);
+        assert!(sent[0].content.contains(log_uri));
+        assert!(sent[0].content.contains(&blob_uri));
+        assert!(sent[0].content.contains(stac_uri));
+        assert!(!sent[0].content.contains(VALUE_MARKER));
+        assert!(!sent[0].content.contains(TEXT_MARKER));
+        assert!(crate::run::safe_value(&json!(sent[0].content)).is_ok());
     }
 }

@@ -281,6 +281,10 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
             let mut safe = serde_json::Map::new();
             for (key, entry) in map {
                 let lower = key.to_ascii_lowercase();
+                let allowed_usage_metric_key = matches!(
+                    lower.as_str(),
+                    "input_tokens" | "output_tokens" | "max_input_tokens"
+                ) && entry.is_u64();
                 if [
                     "token",
                     "password",
@@ -295,6 +299,7 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
                 .iter()
                 .any(|s| lower.contains(s))
                     && !insar_agent_model::privacy::is_allowed_token_budget_key(&lower)
+                    && !allowed_usage_metric_key
                 {
                     return Err(RunError::Unsafe);
                 }
@@ -359,7 +364,12 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
             }) {
                 return Err(RunError::Unsafe);
             }
-            let stripped = kept.replace("https://", "").replace("http://", "");
+            let handles_stripped = strip_canonical_artifact_handles(
+                &crate::subagent_verify::strip_safe_artifact_handle_tokens(kept),
+            );
+            let stripped = handles_stripped
+                .replace("https://", "")
+                .replace("http://", "");
             let text = stripped.as_str();
             // Paths may be embedded within prose: conservative refusal is safer
             // than an incomplete regex scrub. Allowed refs must be relative.
@@ -386,6 +396,77 @@ pub fn safe_value(value: &Value) -> Result<Value, RunError> {
         }
         _ => Ok(value.clone()),
     }
+}
+
+/// Replaces strictly validated canonical artifact handle tokens
+/// (`local://<run_id>/<seq>.log`, `stac://<item_id>`, `blob:sha256:<64-hex>`)
+/// with an inert placeholder before `safe_value`'s `:/` and path checks.
+/// Malformed or traversal URIs (such as `local://../etc/passwd`) fail
+/// `ParsedHandleUri::parse` and remain untouched so `safe_value` fails closed.
+fn strip_canonical_artifact_handles(input: &str) -> String {
+    const PREFIXES: [&str; 3] = ["local://", "stac://", "blob:sha256:"];
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let next_match = PREFIXES
+            .iter()
+            .filter_map(|prefix| rest.find(prefix).map(|rel| (rel, *prefix)))
+            .min_by_key(|(rel, _)| *rel);
+        let Some((rel, prefix)) = next_match else {
+            output.push_str(rest);
+            break;
+        };
+
+        let start = cursor + rel;
+        output.push_str(&input[cursor..start]);
+
+        let left_ok = input[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '/' | '\\' | ':'));
+        let tail = &input[start..];
+        let token_len = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || !c.is_ascii()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '`' | ',' | ';' | '|' | ')' | ']' | '}' | '>' | '<' | '\\'
+                    )
+            })
+            .unwrap_or(tail.len());
+        let raw_token = &tail[..token_len];
+
+        let is_valid_canonical = |candidate: &str| {
+            crate::artifact_spill::ParsedHandleUri::parse(candidate).is_ok()
+                && crate::subagent_verify::is_safe_artifact_handle_token(candidate)
+        };
+        let valid_len = if !left_ok {
+            None
+        } else if is_valid_canonical(raw_token) {
+            Some(raw_token.len())
+        } else if let Some(trimmed) = raw_token.strip_suffix('.') {
+            if is_valid_canonical(trimmed) {
+                Some(trimmed.len())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(len) = valid_len {
+            output.push_str("[handle]");
+            cursor = start + len;
+        } else {
+            output.push_str(prefix);
+            cursor = start + prefix.len();
+        }
+    }
+
+    output
 }
 
 pub struct RunWriter {
@@ -1573,5 +1654,42 @@ mod tests {
         assert!(remaining.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_value_allows_canonical_artifact_handles_and_rejects_malformed_uris() {
+        let valid_sha = "0123456789abcdef".repeat(4);
+        let blob_uri = format!("blob:sha256:{valid_sha}");
+        for valid in [
+            json!("local://run-01/2.log"),
+            json!("[spilled artifact local://run_2026-01.a/42.log | 40960 bytes]"),
+            json!("stac://S1A_IW_SLC_20260101"),
+            json!(blob_uri),
+            json!({
+                "note": format!(
+                    "See local://run-01/3.log, stac://S1A_IW_SLC_20260101, and {blob_uri}."
+                )
+            }),
+        ] {
+            assert_eq!(
+                safe_value(&valid).expect("canonical handle must pass safe_value"),
+                valid
+            );
+        }
+
+        for malformed in [
+            json!("local://../secret.log"),
+            json!("local://../etc/passwd"),
+            json!("local://run-01/1.log/extra"),
+            json!("local://run-01/notnum.log"),
+            json!("stac://../secret"),
+            json!("C:/foo/bar.tif"),
+            json!("file:///etc/passwd"),
+        ] {
+            assert!(
+                matches!(safe_value(&malformed), Err(RunError::Unsafe)),
+                "malformed URI must fail closed in safe_value: {malformed}"
+            );
+        }
     }
 }

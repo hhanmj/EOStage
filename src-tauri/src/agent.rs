@@ -99,6 +99,104 @@ fn is_valid_wgs84_bbox(b: [f64; 4]) -> bool {
         && b[3] > b[1]
 }
 
+fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let bbox = if let Some(arr) = val.as_array() {
+        if arr.len() != 4 {
+            return None;
+        }
+        [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ]
+    } else {
+        [
+            val.get("west")?.as_f64()?,
+            val.get("south")?.as_f64()?,
+            val.get("east")?.as_f64()?,
+            val.get("north")?.as_f64()?,
+        ]
+    };
+    if bbox.iter().all(|x| x.is_finite())
+        && (-180.0..=180.0).contains(&bbox[0])
+        && (-180.0..=180.0).contains(&bbox[2])
+        && (-90.0..=90.0).contains(&bbox[1])
+        && (-90.0..=90.0).contains(&bbox[3])
+        && bbox[3] > bbox[1]
+        && (bbox[2] - bbox[0]).abs() > f64::EPSILON
+    {
+        Some(bbox)
+    } else {
+        None
+    }
+}
+
+const PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY: usize = 256;
+
+type PhysicsBreakerKey = (String, String, String);
+
+#[derive(Default)]
+struct PhysicsCircuitBreakerRegistry {
+    entries: std::collections::HashMap<
+        PhysicsBreakerKey,
+        insar_agent::physics_guard::PhysicsRepairCircuitBreaker,
+    >,
+    order: std::collections::VecDeque<PhysicsBreakerKey>,
+}
+
+impl PhysicsCircuitBreakerRegistry {
+    fn get_or_default(
+        &self,
+        key: &PhysicsBreakerKey,
+    ) -> insar_agent::physics_guard::PhysicsRepairCircuitBreaker {
+        self.entries.get(key).cloned().unwrap_or_default()
+    }
+
+    fn upsert(
+        &mut self,
+        key: PhysicsBreakerKey,
+        breaker: insar_agent::physics_guard::PhysicsRepairCircuitBreaker,
+    ) {
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.entries.insert(key, breaker);
+            return;
+        }
+        while self.entries.len() >= PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, breaker);
+    }
+}
+
+fn physics_circuit_breaker_registry() -> &'static Mutex<PhysicsCircuitBreakerRegistry> {
+    static REGISTRY: std::sync::OnceLock<Mutex<PhysicsCircuitBreakerRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(PhysicsCircuitBreakerRegistry::default()))
+}
+
+fn sanitize_geo_compute_output_value(val: &Value) -> Value {
+    let mut sanitized = crate::gee_cloud_suite::sanitize_for_agent_trace(val);
+    if let Some(raw_pg) = val.get("physics_guard") {
+        if let Ok(safe_pg) = insar_agent::run::safe_value(raw_pg) {
+            if let Some(obj) = sanitized.as_object_mut() {
+                obj.insert("physics_guard".to_owned(), safe_pg);
+            }
+        }
+    }
+    sanitized
+}
+
 impl DesktopGeeAgentService {
     /// Strict session isolation: extension tools must NEVER fall back to
     /// reading the global Manual Workbench AOI (`application_working_aoi`).
@@ -4110,6 +4208,11 @@ impl DesktopGeeAgentService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let run_id = input
+            .get("_eostage_run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut stripped = clean_input;
         if let Some(obj) = stripped.as_object_mut() {
             obj.remove("_eostage_session_id");
@@ -4133,11 +4236,15 @@ impl DesktopGeeAgentService {
             let mounts = store
                 .list_workspace_mounts(&parsed.workspace_id)
                 .map_err(|_| ())?;
-            Ok::<_, ()>((ws, mounts))
+            let spatial = store
+                .get_workspace_spatial_context(&parsed.workspace_id)
+                .ok()
+                .flatten();
+            Ok::<_, ()>((ws, mounts, spatial))
         });
-        let (ws_rec, mount_recs) = match ws_lookup {
-            Ok(Ok((Some(ws), mounts))) => (ws, mounts),
-            Ok(Ok((None, _))) => {
+        let (ws_rec, mount_recs, spatial_rec) = match ws_lookup {
+            Ok(Ok((Some(ws), mounts, spatial))) => (ws, mounts, spatial),
+            Ok(Ok((None, _, _))) => {
                 return Ok(json!({
                     "ok": false,
                     "tool_id": tool_id,
@@ -4154,6 +4261,10 @@ impl DesktopGeeAgentService {
                 }));
             }
         };
+        let aoi_bbox_wgs84 = spatial_rec
+            .as_ref()
+            .and_then(|s| s.aoi_bbox_json.as_deref())
+            .and_then(parse_workspace_aoi_bbox_json);
         let ws_root = ws_rec
             .root_dir
             .as_deref()
@@ -4183,56 +4294,86 @@ impl DesktopGeeAgentService {
         let ws_root_for_scrub = ws_root.clone();
         let policy =
             insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(ws_root, ro_mounts);
-        Ok(
-            match crate::compute_local::execute_geo_compute_request(
-                &app_data_dir,
-                &policy,
-                &mount_bindings,
-                &parsed,
-                session_id,
-                cancel_flag,
-            ) {
-                Ok(out) => {
-                    let mut val =
-                        serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
-                    // Strip local file:/// URIs and scrub absolute path tokens inline
-                    // inside stdout/stderr so multi-line Python tracebacks survive
-                    // sanitize_for_agent_trace and record_extension_execution cleanly.
-                    if let Some(logs) = val.get_mut("logs").and_then(Value::as_object_mut) {
-                        for key in ["stdout", "stderr"] {
-                            if let Some(s) = logs.get(key).and_then(Value::as_str) {
-                                let scrubbed = crate::compute_local::redact_paths_preserve_trace(
-                                    s,
-                                    Some(&ws_root_for_scrub),
-                                );
-                                logs.insert(key.to_owned(), json!(scrubbed));
-                            }
+        let breaker_key = run_id.map(|rid| {
+            (
+                session_id.unwrap_or("default").to_owned(),
+                rid.to_owned(),
+                parsed.workspace_id.clone(),
+            )
+        });
+        let mut breaker = match breaker_key.as_ref() {
+            Some(key) => {
+                let guard = physics_circuit_breaker_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.get_or_default(key)
+            }
+            None => insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default(),
+        };
+        let exec_res = crate::compute_local::execute_geo_compute_request_with_context(
+            &app_data_dir,
+            &policy,
+            &mount_bindings,
+            &parsed,
+            session_id,
+            cancel_flag,
+            aoi_bbox_wgs84,
+            Some(&mut breaker),
+        );
+        if let Ok(ref out) = exec_res {
+            if out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded {
+                breaker.reset_script(&out.script.rel_path);
+            }
+        }
+        if let Some(key) = breaker_key {
+            let mut guard = physics_circuit_breaker_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.upsert(key, breaker);
+        }
+        Ok(match exec_res {
+            Ok(out) => {
+                let is_ok = out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded;
+                let mut val = serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".to_owned(), json!(is_ok));
+                }
+                // Strip local file:/// URIs and scrub absolute path tokens inline
+                // inside stdout/stderr so multi-line Python tracebacks survive
+                // sanitize_for_agent_trace and record_extension_execution cleanly.
+                if let Some(logs) = val.get_mut("logs").and_then(Value::as_object_mut) {
+                    for key in ["stdout", "stderr"] {
+                        if let Some(s) = logs.get(key).and_then(Value::as_str) {
+                            let scrubbed = crate::compute_local::redact_paths_preserve_trace(
+                                s,
+                                Some(&ws_root_for_scrub),
+                            );
+                            logs.insert(key.to_owned(), json!(scrubbed));
                         }
                     }
-                    if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut)
-                    {
-                        for art in artifacts {
-                            if let Some(obj) = art.as_object_mut() {
-                                obj.remove("uri");
-                                obj.insert("workspace_id".to_owned(), json!(out.workspace_id));
-                            }
+                }
+                if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut) {
+                    for art in artifacts {
+                        if let Some(obj) = art.as_object_mut() {
+                            obj.remove("uri");
+                            obj.insert("workspace_id".to_owned(), json!(out.workspace_id));
                         }
                     }
-                    crate::gee_cloud_suite::sanitize_for_agent_trace(&val)
                 }
-                Err(err) => {
-                    let scrubbed_err = crate::compute_local::redact_paths_preserve_trace(
-                        &err,
-                        Some(&ws_root_for_scrub),
-                    );
-                    crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
-                        "ok": false,
-                        "tool_id": tool_id,
-                        "error": scrubbed_err,
-                    }))
-                }
-            },
-        )
+                sanitize_geo_compute_output_value(&val)
+            }
+            Err(err) => {
+                let scrubbed_err = crate::compute_local::redact_paths_preserve_trace(
+                    &err,
+                    Some(&ws_root_for_scrub),
+                );
+                crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": scrubbed_err,
+                }))
+            }
+        })
     }
 
     fn call_gis_extension_tool(&self, tool_id: &str, input: &Value) -> Result<Value, ErrorClass> {
@@ -15806,20 +15947,25 @@ data: [DONE]
                 SendContext::default(),
             )
             .unwrap();
-        let confirm = (0..3000)
-            .find_map(|_| {
-                let events = host.stream_poll(&session, 0).unwrap().events;
-                events
-                    .iter()
-                    .find(|event| event.kind == "confirm_card")
-                    .map(|event| event.payload.clone())
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "real desktop export must park on its confirm card: {:?}",
-                    host.stream_poll(&session, 0).unwrap().events
-                )
-            });
+        let mut confirm = None;
+        for _ in 0..1000 {
+            let events = host.stream_poll(&session, 0).unwrap().events;
+            if let Some(payload) = events
+                .iter()
+                .find(|event| event.kind == "confirm_card")
+                .map(|event| event.payload.clone())
+            {
+                confirm = Some(payload);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let confirm = confirm.unwrap_or_else(|| {
+            panic!(
+                "real desktop export must park on its confirm card: {:?}",
+                host.stream_poll(&session, 0).unwrap().events
+            )
+        });
         host.plan_approve(
             confirm["plan_id"].as_str().unwrap(),
             confirm["snapshot"].clone(),
@@ -17671,5 +17817,147 @@ data: [DONE]
         assert_eq!(tampered_res["code"], "AGENT_APPROVAL_REQUIRED");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn physics_circuit_breaker_registry_isolates_runs_resets_on_success_and_evicts_oldest() {
+        let mut reg = PhysicsCircuitBreakerRegistry::default();
+        let key_r1 = ("sess-1".to_owned(), "run-1".to_owned(), "ws-1".to_owned());
+        let key_r2 = ("sess-1".to_owned(), "run-2".to_owned(), "ws-1".to_owned());
+
+        // Exhaust all 4 total repair rounds across two scripts inside run-1.
+        let mut b1 = reg.get_or_default(&key_r1);
+        for _ in 0..3 {
+            assert!(
+                b1.record_and_check("scripts/step1.py", "PHY-CRS-001")
+                    .allowed
+            );
+        }
+        for _ in 0..3 {
+            assert!(
+                b1.record_and_check("scripts/step2.py", "PHY-OPT-004")
+                    .allowed
+            );
+        }
+        assert_eq!(b1.total_attempts(), 4);
+        assert!(
+            !b1.record_and_check("scripts/step3.py", "PHY-SAR-003")
+                .allowed
+        );
+        reg.upsert(key_r1.clone(), b1);
+
+        // Next turn (run-2) in the same session & workspace gets a fresh budget.
+        let mut b2 = reg.get_or_default(&key_r2);
+        let d0 = b2.record_and_check("scripts/step3.py", "PHY-SAR-003");
+        assert!(d0.allowed);
+        assert_eq!(d0.attempt, 0);
+        assert_eq!(d0.remaining_total, 4);
+        let d1 = b2.record_and_check("scripts/step3.py", "PHY-SAR-003");
+        assert!(d1.allowed);
+        assert_eq!(d1.attempt, 1);
+
+        // Simulating GeoComputeStatus::Succeeded resets scripts/step3.py tracking.
+        b2.reset_script("scripts/step3.py");
+        reg.upsert(key_r2.clone(), b2);
+        let mut b2_reloaded = reg.get_or_default(&key_r2);
+        let after_ok = b2_reloaded.record_and_check("scripts/step3.py", "PHY-SAR-003");
+        assert!(after_ok.allowed);
+        assert_eq!(after_ok.attempt, 0);
+        assert_eq!(after_ok.remaining_for_rule, 2);
+
+        // Bounded eviction at capacity 256 evicts ONLY the oldest entry, preserving active runs.
+        let mut cap_reg = PhysicsCircuitBreakerRegistry::default();
+        for idx in 0..PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY {
+            let k = ("sess".to_owned(), format!("run-{idx}"), "ws".to_owned());
+            let mut b = insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default();
+            b.record_and_check("scripts/s.py", "PHY-CRS-001");
+            b.record_and_check("scripts/s.py", "PHY-CRS-001");
+            cap_reg.upsert(k, b);
+        }
+        assert_eq!(
+            cap_reg.entries.len(),
+            PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY
+        );
+
+        let extra_key = ("sess".to_owned(), "run-256".to_owned(), "ws".to_owned());
+        let mut extra_b = insar_agent::physics_guard::PhysicsRepairCircuitBreaker::default();
+        extra_b.record_and_check("scripts/s.py", "PHY-CRS-001");
+        extra_b.record_and_check("scripts/s.py", "PHY-CRS-001");
+        cap_reg.upsert(extra_key.clone(), extra_b);
+
+        assert_eq!(
+            cap_reg.entries.len(),
+            PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY
+        );
+        // Oldest (run-0) evicted -> fresh breaker (total_attempts == 0).
+        let evicted_key = ("sess".to_owned(), "run-0".to_owned(), "ws".to_owned());
+        assert_eq!(cap_reg.get_or_default(&evicted_key).total_attempts(), 0);
+        // Second-oldest (run-1) and newest (run-256) remain intact (total_attempts == 1).
+        let survivor_key = ("sess".to_owned(), "run-1".to_owned(), "ws".to_owned());
+        assert_eq!(cap_reg.get_or_default(&survivor_key).total_attempts(), 1);
+        assert_eq!(cap_reg.get_or_default(&extra_key).total_attempts(), 1);
+    }
+
+    #[test]
+    fn sanitize_geo_compute_output_preserves_safe_physics_guard_snippets_without_middle_dot() {
+        let report = insar_agent::physics_guard::evaluate_preflight(
+            &insar_agent::physics_guard::PhysicsPreflightContext {
+                script_rel_path: Some("scripts/sar_db.py".into()),
+                script_content: Some("avg = sigma0_db.mean()\n".into()),
+                ..Default::default()
+            },
+        );
+        let raw = json!({
+            "ok": false,
+            "physics_guard": report,
+        });
+        let sanitized = sanitize_geo_compute_output_value(&raw);
+        let snippet = sanitized["physics_guard"]["findings"][0]["repair_hint"]["suggested_snippet"]
+            .as_str()
+            .expect("suggested_snippet present");
+        assert!(snippet.contains("backscatter_db * 0.1"), "{snippet}");
+        assert!(!snippet.contains('\u{00b7}'), "{snippet}");
+
+        // Even if a repair snippet contains " / " division, safe_value approves it and
+        // sanitize_geo_compute_output_value preserves valid Python syntax without middle-dot.
+        let division_raw = json!({
+            "ok": false,
+            "physics_guard": {
+                "passed": false,
+                "findings": [{
+                    "rule_id": "PHY-SAR-003",
+                    "repair_hint": {
+                        "suggested_snippet": "linear = np.power(10.0, backscatter_db / 10.0)"
+                    }
+                }]
+            }
+        });
+        let division_sanitized = sanitize_geo_compute_output_value(&division_raw);
+        let div_snippet = division_sanitized["physics_guard"]["findings"][0]["repair_hint"]
+            ["suggested_snippet"]
+            .as_str()
+            .expect("division snippet");
+        assert_eq!(
+            div_snippet,
+            "linear = np.power(10.0, backscatter_db / 10.0)"
+        );
+        assert!(!div_snippet.contains('\u{00b7}'));
+
+        // Unsafe host path inside physics_guard must still fall back to redaction.
+        let unsafe_raw = json!({
+            "ok": false,
+            "physics_guard": {
+                "passed": false,
+                "findings": [{
+                    "rule_id": "PHY-CRS-003",
+                    "message": "/Users/alice/private/out.tif"
+                }]
+            }
+        });
+        let unsafe_sanitized = sanitize_geo_compute_output_value(&unsafe_raw);
+        assert_eq!(
+            unsafe_sanitized["physics_guard"]["findings"][0]["message"].as_str(),
+            Some("[local]")
+        );
     }
 }
