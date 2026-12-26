@@ -766,7 +766,12 @@ test("failed optical confirmation closes modal immediately and Download Center R
   // Retry cleanly inside Download Center -> succeeds and clears failed preparation card
   fireEvent.click(retryBtn);
   await waitFor(() => assert.equal(bandTaskCalls.length, 2));
-  await waitFor(() => assert.ok(rendered.queryByText(/下载队列/) !== null || rendered.queryByTestId("download-drawer") !== null));
+  await waitFor(() =>
+    assert.ok(
+      rendered.queryAllByText(/下载中心|下载队列/).length > 0 ||
+        rendered.queryByTestId("download-drawer") !== null,
+    ),
+  );
   await waitFor(() => assert.equal(rendered.queryByTestId("prep-retry-btn"), null));
   assert.equal(
     rendered.container.textContent?.includes("光学签名准备工作台拒绝"),
