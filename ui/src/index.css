@@ -36,6 +36,9 @@
   --sp-elevated: #FFFFFF;
   --sp-selected: #EFEFEF;
   --sp-hover: rgba(0, 0, 0, 0.045);
+  --sp-nav-active-bg: rgba(0, 0, 0, 0.085);
+  --sp-nav-active-ring: rgba(0, 0, 0, 0.06);
+  --sp-nav-hover-bg: rgba(0, 0, 0, 0.032);
   --sp-line: rgba(0, 0, 0, 0.14); /* 对白 ≈1.4:1，指挥端 2026-10-27 决定（基线 3.x 补记） */
   --sp-divider: rgba(0, 0, 0, 0.06);
   --sp-text: #0D0D0D;
@@ -170,6 +173,9 @@
   --sp-elevated: #363636;
   --sp-selected: #353535;
   --sp-hover: rgba(255, 255, 255, 0.06);
+  --sp-nav-active-bg: rgba(255, 255, 255, 0.13);
+  --sp-nav-active-ring: rgba(255, 255, 255, 0.08);
+  --sp-nav-hover-bg: rgba(255, 255, 255, 0.055);
   --sp-line: rgba(255, 255, 255, 0.14); /* 指挥端 2026-10-27 决定；.sp-modern 内使用 0.08 发丝环框 */
   --sp-divider: rgba(255, 255, 255, 0.06);
   --sp-text: #FFFFFF;
@@ -253,6 +259,9 @@
   --sp-elevated: #363636;
   --sp-selected: #353535;
   --sp-hover: rgba(255, 255, 255, 0.06);
+  --sp-nav-active-bg: rgba(255, 255, 255, 0.13);
+  --sp-nav-active-ring: rgba(255, 255, 255, 0.08);
+  --sp-nav-hover-bg: rgba(255, 255, 255, 0.055);
   --sp-line: rgba(255, 255, 255, 0.08);
   --sp-divider: rgba(255, 255, 255, 0.06);
   --sp-text: #FFFFFF;
@@ -318,6 +327,9 @@
   --sp-elevated: #ffffff;
   --sp-selected: #efefef;
   --sp-hover: rgba(0, 0, 0, 0.045);
+  --sp-nav-active-bg: rgba(0, 0, 0, 0.085);
+  --sp-nav-active-ring: rgba(0, 0, 0, 0.06);
+  --sp-nav-hover-bg: rgba(0, 0, 0, 0.032);
   --sp-line: rgba(0, 0, 0, 0.08);
   --sp-divider: rgba(0, 0, 0, 0.06);
   --sp-sidebar-frost: #f9f9f9;
@@ -417,6 +429,9 @@
   --sp-elevated: #363636;
   --sp-selected: #353535;
   --sp-hover: rgba(255, 255, 255, 0.06);
+  --sp-nav-active-bg: rgba(255, 255, 255, 0.13);
+  --sp-nav-active-ring: rgba(255, 255, 255, 0.08);
+  --sp-nav-hover-bg: rgba(255, 255, 255, 0.055);
   --sp-line: rgba(255, 255, 255, 0.08);
   --sp-divider: rgba(255, 255, 255, 0.06);
   --sp-sidebar-frost: #232323;
@@ -1761,13 +1776,21 @@ select optgroup {
   align-items: center;
   border-radius: 9999px;
   padding: 2px;
-  background: var(--sp-line);
-  transition: background-color 150ms ease;
+  background: #d4d4d8;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.1);
+  transition: background-color 150ms ease, box-shadow 150ms ease;
   cursor: pointer;
+}
+
+.dark .eo-settings-switch,
+[data-theme="dark"] .eo-settings-switch {
+  background: rgba(255, 255, 255, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
 
 .eo-settings-switch[aria-checked="true"] {
   background: var(--sp-accent-fill);
+  box-shadow: none;
 }
 
 .eo-settings-switch-thumb {
@@ -1783,6 +1806,27 @@ select optgroup {
 .eo-settings-switch[aria-checked="true"] .eo-settings-switch-thumb {
   background: var(--sp-accent-ink, #ffffff);
   transform: translateX(14px);
+}
+
+.eo-settings-nav-item {
+  color: var(--sp-text-secondary);
+  font-weight: 400;
+}
+
+.eo-settings-nav-item:hover {
+  background: var(--sp-nav-hover-bg);
+  color: var(--sp-text);
+}
+
+.eo-settings-nav-item[data-active="true"] {
+  background: var(--sp-nav-active-bg);
+  color: var(--sp-text);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--sp-nav-active-ring);
+}
+
+.eo-settings-nav-hover-pill {
+  background: var(--sp-nav-hover-bg);
 }
 
 /* ==========================================================================

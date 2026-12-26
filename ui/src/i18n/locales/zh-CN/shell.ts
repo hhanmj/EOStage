@@ -555,7 +555,7 @@ export const shell = {
     mapWorkbench: "地图工作台",
     downloads: "下载中心",
     plugins: "插件与技能",
-    settings: "设置",
+    settings: "偏好设置",
     backToWorkspace: "返回工作区",
     back: "返回",
     collapseSidebar: "收起侧栏",

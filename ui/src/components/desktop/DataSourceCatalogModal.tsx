@@ -22,7 +22,8 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { isTopModalOverlay, ModalOverlay } from "@/components/ui/ModalOverlay";
+import { markTopModalOpen } from "@/shell/api/settingsModalLayer";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { useI18n } from "@/i18n";
 import { getStorage } from "@/lib/webStorage";
@@ -110,7 +111,12 @@ const VALID_CATALOG_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
   "auxiliary-geodesy",
   "gee-catalog",
 ]);
-const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S", "X", "optical"]);
+const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S"]);
+const RADAR_BAND_FILTER_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
+  "recent",
+  "primary-all",
+  "primary-sar",
+]);
 const VALID_ACCOUNT_TAGS: ReadonlySet<CatalogAccountTag> = new Set([
   "all",
   "free",
@@ -146,6 +152,7 @@ function loadLastCatalogModalState(): PersistedCatalogModalState | null {
         ? parsed.highlightedId.trim()
         : null;
     const bandFilter =
+      RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) &&
       typeof parsed.bandFilter === "string" &&
       VALID_BAND_TAGS.has(parsed.bandFilter as CatalogBandTag)
         ? (parsed.bandFilter as CatalogBandTag)
@@ -190,6 +197,8 @@ export interface DataSourceCatalogModalProps {
   accountStatuses?: Record<string, string>;
   /** Lock modal strictly to Google Earth Engine catalog items (e.g. when opened from GEE mode). */
   lockedToGee?: boolean;
+  /** Auto-close the modal when window location hash changes across routes (default true). */
+  closeOnHashChange?: boolean;
 }
 
 export function DataSourceCatalogModal({
@@ -202,6 +211,7 @@ export function DataSourceCatalogModal({
   onOpenAccountSettings,
   accountStatuses: externalAccountStatuses,
   lockedToGee = false,
+  closeOnHashChange = true,
 }: DataSourceCatalogModalProps) {
   const { t, locale } = useI18n();
 
@@ -214,6 +224,12 @@ export function DataSourceCatalogModal({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const geeAssetInputRef = useRef<HTMLInputElement | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const overlayIdRef = useRef<symbol | null>(null);
+  if (!overlayIdRef.current) {
+    overlayIdRef.current = Symbol("DataSourceCatalogModal");
+  }
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   // 1. 最近使用 ID 列表与实时账号会话状态
   const [recentIds, setRecentIds] = useState<string[]>([]);
@@ -425,6 +441,16 @@ export function DataSourceCatalogModal({
 
   const isCrossCategorySearch = !lockedToGee && searchQuery.trim().length > 0;
 
+  useEffect(() => {
+    if (
+      !RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) &&
+      !isCrossCategorySearch &&
+      bandFilter !== "all"
+    ) {
+      setBandFilter("all");
+    }
+  }, [activeCategory, isCrossCategorySearch, bandFilter]);
+
   // 4. 过滤当前条目列表
   const filteredItems = useMemo(
     () =>
@@ -553,42 +579,31 @@ export function DataSourceCatalogModal({
     [geeTheme, searchQuery]
   );
 
-  // 8. 键盘交互（全局 Esc, 上下移动, Enter 确认）
+  // 8. 登记顶层模态层（让窄屏地图浮层与先挂载的下载抽屉让位 Esc），并监听路由切换与栈顶键盘交互
+  useEffect(() => {
+    if (!isOpen) return;
+    return markTopModalOpen();
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !closeOnHashChange || typeof window === "undefined") return;
+    const handleHashChange = () => {
+      onCloseRef.current();
+    };
+    window.addEventListener("hashchange", handleHashChange);
+    return () => window.removeEventListener("hashchange", handleHashChange);
+  }, [isOpen, closeOnHashChange]);
+
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        const activeEl = document.activeElement;
-        if (
-          (activeEl instanceof HTMLInputElement ||
-            activeEl instanceof HTMLTextAreaElement) &&
-          Boolean(activeEl.closest("[data-testid='data-source-catalog-modal']"))
-        ) {
-          e.preventDefault();
-          if (activeEl.value.length > 0) {
-            if (activeEl === searchInputRef.current) {
-              setSearchQuery("");
-            } else if (activeEl === geeAssetInputRef.current) {
-              setCustomGeeAssetId("");
-            } else {
-              const proto =
-                activeEl instanceof HTMLTextAreaElement
-                  ? HTMLTextAreaElement.prototype
-                  : HTMLInputElement.prototype;
-              const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
-              descriptor?.set?.call(activeEl, "");
-              activeEl.dispatchEvent(new Event("input", { bubbles: true }));
-            }
-          } else {
-            activeEl.blur();
-          }
-          return;
-        }
-        e.preventDefault();
-        onClose();
-        return;
-      }
+      if (
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.defaultPrevented ||
+        !isTopModalOverlay(overlayIdRef.current!)
+      ) return;
 
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -682,11 +697,17 @@ export function DataSourceCatalogModal({
   };
 
   const handleCategorySelect = (cat: CatalogCategoryKey) => {
+    const nextBandFilter: CatalogBandTag = RADAR_BAND_FILTER_CATEGORIES.has(cat)
+      ? bandFilter
+      : "all";
+    if (nextBandFilter !== bandFilter) {
+      setBandFilter(nextBandFilter);
+    }
     setActiveCategory(cat);
     const nextFiltered = filterCatalogItems(allItems, {
       category: cat,
       query: searchQuery,
-      band: bandFilter,
+      band: nextBandFilter,
       account: accountFilter,
       recentIds,
     });
@@ -726,11 +747,13 @@ export function DataSourceCatalogModal({
 
   return (
     <ModalOverlay
+      overlayId={overlayIdRef.current}
       className="z-50 sp-modal-backdrop-enter"
       role="dialog"
       aria-modal={true}
       aria-label={t("panels.catalogModal.title")}
       closeOnBackdropClick={true}
+      closeOnEscape={true}
       onClose={onClose}
       transparentBackdrop={true}
     >
@@ -970,22 +993,33 @@ export function DataSourceCatalogModal({
 
             {!lockedToGee && (
               <>
-            {/* 波段筛选标签 */}
-            <div className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none">
-              {t("panels.catalogModal.band")}
-            </div>
-            <div className="flex flex-wrap gap-1 px-1">
-              {(["all", "C", "L", "S", "optical"] as CatalogBandTag[]).map((b) => (
-                <button
-                  key={b}
-                  type="button"
-                  className={chipClass(bandFilter === b)}
-                  onClick={() => setBandFilter(b)}
+            {/* 波段筛选标签（仅在雷达/全部主数据/最近使用或跨分类搜索下显示，避免非雷达分类下出现死芯片） */}
+            {(RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) || isCrossCategorySearch) && (
+              <>
+                <div
+                  data-testid="catalog-band-filter-heading"
+                  className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none"
                 >
-                  {b === "all" ? allChipLabel : b === "optical" ? t("panels.catalogModal.optical") : b}
-                </button>
-              ))}
-            </div>
+                  {t("panels.catalogModal.band")}
+                </div>
+                <div
+                  data-testid="catalog-band-filter-group"
+                  className="flex flex-wrap gap-1 px-1"
+                >
+                  {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
+                    <button
+                      key={b}
+                      type="button"
+                      data-testid={`catalog-band-chip-${b}`}
+                      className={chipClass(bandFilter === b)}
+                      onClick={() => setBandFilter(b)}
+                    >
+                      {b === "all" ? allChipLabel : b}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
 
             {/* 账号筛选标签 */}
             <div className="text-xs font-semibold text-sp-text-muted px-2 pt-2 pb-1 select-none">
@@ -1451,16 +1485,9 @@ export function DataSourceCatalogModal({
                       data-testid="catalog-credential-guidance-card"
                       className="rounded-sp-md border border-sp-line bg-sp-surface-muted p-3 flex flex-col gap-2 text-xs text-sp-text-secondary"
                     >
-                      <div className="flex items-start gap-1.5">
-                        <KeyRound className="h-3.5 w-3.5 shrink-0 mt-0.5 text-sp-text-muted" />
-                        <span className="leading-relaxed">
-                          {t("panels.catalogModal.channelCredentialsNeeded", {
-                            accounts: currentItem.accountText
-                              .replace(/（(?:待配置凭据|验证未通过|認証情報未設定|認証未確認)）|\((?:Pending credentials|Verification failed)\)/g, "")
-                              .trim(),
-                          })}
-                        </span>
-                      </div>
+                      <span className="leading-relaxed">
+                        {t("panels.catalogModal.channelCredentialsNeeded")}
+                      </span>
                       <button
                         type="button"
                         data-testid="catalog-open-account-settings-btn"

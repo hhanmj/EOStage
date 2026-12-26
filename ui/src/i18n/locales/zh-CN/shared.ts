@@ -476,7 +476,7 @@ export const shared = {
     workbench: "地图工作台",
     downloads: "下载中心",
     plugins: "插件与技能",
-    settings: "设置",
+    settings: "偏好设置",
   },
   statusState: {
     emptyTitle: "暂无数据",
