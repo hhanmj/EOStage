@@ -29,8 +29,8 @@ use insar_agent::headless_cli::{
     parse_cli_args, parse_cli_os_args, resolve_confined_workspace_path, run_cli_from_os_args,
     run_cli_with_io, run_mcp_stdio_loop, run_mcp_stdio_loop_with_config, run_serve_stdio_loop,
     verify_workspace_lineage, CliCommand, McpStdioConfig, PlanComputeEnvelope, PlanComputeError,
-    ServeStdioConfig, EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR,
-    MCP_PROTOCOL_VERSION_FALLBACK, MCP_PROTOCOL_VERSION_LATEST,
+    ServeStdioConfig, EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR, MCP_PROTOCOL_VERSION_FALLBACK,
+    MCP_PROTOCOL_VERSION_LATEST,
 };
 use insar_agent::lineage_fingerprint::{fingerprint_safe_directory, FingerprintStrategy};
 use insar_agent::WORKSPACE_MANIFEST_REL_PATH;
@@ -886,7 +886,9 @@ fn workspace_root_confinement_validated_at_startup_and_enforced_in_serve_and_mcp
     assert!(m_err.contains("workspace-root"));
 
     // 2. Direct helper rejects traversal and outside absolute paths with generic message
-    assert!(resolve_confined_workspace_path(Some(&root), std::path::Path::new("ws_inside")).is_ok());
+    assert!(
+        resolve_confined_workspace_path(Some(&root), std::path::Path::new("ws_inside")).is_ok()
+    );
     assert!(resolve_confined_workspace_path(Some(&root), &inside_ws).is_ok());
     let trav_err = resolve_confined_workspace_path(
         Some(&root),
@@ -1205,8 +1207,11 @@ fn stdio_loops_retry_eintr_recover_invalid_utf8_and_exit_on_fatal_io_error() {
         Err(std::io::ErrorKind::BrokenPipe),
     ]);
     let mut serve_out = Vec::new();
-    let serve_res =
-        run_serve_stdio_loop(&mut serve_reader, &mut serve_out, &ServeStdioConfig::default());
+    let serve_res = run_serve_stdio_loop(
+        &mut serve_reader,
+        &mut serve_out,
+        &ServeStdioConfig::default(),
+    );
     assert!(serve_res.is_err(), "fatal IO error must exit with Err");
 
     let serve_lines: Vec<ControlPlaneResponse> = String::from_utf8(serve_out)
@@ -1215,12 +1220,18 @@ fn stdio_loops_retry_eintr_recover_invalid_utf8_and_exit_on_fatal_io_error() {
         .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
         .collect();
     assert_eq!(serve_lines.len(), 3);
-    assert_eq!(serve_lines[0].result.as_ref().unwrap()["status"], json!("ok"));
+    assert_eq!(
+        serve_lines[0].result.as_ref().unwrap()["status"],
+        json!("ok")
+    );
     assert_eq!(
         serve_lines[1].error.as_ref().unwrap().code,
         JSON_RPC_PARSE_ERROR
     );
-    assert_eq!(serve_lines[2].result.as_ref().unwrap()["status"], json!("ok"));
+    assert_eq!(
+        serve_lines[2].result.as_ref().unwrap()["status"],
+        json!("ok")
+    );
 
     // 2. mcp-stdio: EINTR -> valid ping -> invalid UTF-8 -> valid ping -> fatal BrokenPipe
     let mut mcp_reader = FaultyBufReader::new(vec![
@@ -1562,8 +1573,14 @@ fn cli_flag_parsing_rejects_flag_like_values_and_fork_branch_without_new_branch(
     assert!(parse_cli_args(["plan-compute", "--spec", "-", "--targets", "t.json"]).is_ok());
 
     // `--checkpoint` alias reports actual flag token
-    let cp_err = parse_cli_args(["checkpoint", "rewind", "--workspace", "/tmp", "--checkpoint"])
-        .expect_err("missing value for --checkpoint");
+    let cp_err = parse_cli_args([
+        "checkpoint",
+        "rewind",
+        "--workspace",
+        "/tmp",
+        "--checkpoint",
+    ])
+    .expect_err("missing value for --checkpoint");
     assert!(cp_err.message.contains("--checkpoint"));
 
     // `--mode fork_branch` without `--new-branch` returns usage error (exit 2)

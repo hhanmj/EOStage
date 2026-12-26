@@ -929,8 +929,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<String, String> {
         ));
     }
 
-    let file =
-        File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let fd_meta = file
         .metadata()
         .map_err(|e| format!("failed to inspect opened file '{}': {e}", path.display()))?;
@@ -971,9 +970,7 @@ fn read_bounded_reader<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<S
             break;
         }
         if buf.len().saturating_add(n) > max_bytes {
-            return Err(format!(
-                "input exceeds maximum size of {max_bytes} bytes"
-            ));
+            return Err(format!("input exceeds maximum size of {max_bytes} bytes"));
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -1054,23 +1051,20 @@ pub fn execute_plan_compute(
         }
     };
 
-    let recommendation = match explicit_target_id {
-        Some(_) => registry.recommend_target(&uris, effective_reqs).ok(),
-        None => Some(
-            registry
-                .recommend_target(&uris, effective_reqs)
-                .map_err(|e| match e {
-                    ComputeTargetError::TargetUnavailable(msg) => {
-                        PlanComputeError::TargetNotFound(format!(
-                            "target recommendation failed: {msg}"
-                        ))
-                    }
+    let recommendation =
+        match explicit_target_id {
+            Some(_) => registry.recommend_target(&uris, effective_reqs).ok(),
+            None => Some(registry.recommend_target(&uris, effective_reqs).map_err(
+                |e| match e {
+                    ComputeTargetError::TargetUnavailable(msg) => PlanComputeError::TargetNotFound(
+                        format!("target recommendation failed: {msg}"),
+                    ),
                     other => PlanComputeError::ValidationFailed(format!(
                         "target recommendation failed: {other}"
                     )),
-                })?,
-        ),
-    };
+                },
+            )?),
+        };
 
     let selected_target_id = match explicit_target_id {
         Some(tid) => tid.to_owned(),
@@ -1087,9 +1081,9 @@ pub fn execute_plan_compute(
     let plan = registry
         .plan_job(&selected_target_id, spec)
         .map_err(|e| match e {
-            ComputeTargetError::TargetUnavailable(msg) => PlanComputeError::TargetNotFound(format!(
-                "plan_job failed for target '{selected_target_id}': {msg}"
-            )),
+            ComputeTargetError::TargetUnavailable(msg) => PlanComputeError::TargetNotFound(
+                format!("plan_job failed for target '{selected_target_id}': {msg}"),
+            ),
             other => PlanComputeError::ValidationFailed(format!(
                 "plan_job failed for target '{selected_target_id}': {other}"
             )),
@@ -1171,7 +1165,11 @@ fn validate_step_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_relative_no_symlinks(canon_ws: &Path, rel: &Path, label: &str) -> Result<Option<PathBuf>, String> {
+fn check_relative_no_symlinks(
+    canon_ws: &Path,
+    rel: &Path,
+    label: &str,
+) -> Result<Option<PathBuf>, String> {
     let mut cur = canon_ws.to_path_buf();
     let comps: Vec<Component<'_>> = rel.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
@@ -1195,10 +1193,7 @@ fn check_relative_no_symlinks(canon_ws: &Path, rel: &Path, label: &str) -> Resul
                 return Ok(None);
             }
             Err(err) => {
-                return Err(format!(
-                    "cannot inspect {label} '{}': {err}",
-                    cur.display()
-                ));
+                return Err(format!("cannot inspect {label} '{}': {err}", cur.display()));
             }
         }
     }
@@ -1236,14 +1231,17 @@ fn verify_lineage_entries_and_artifacts(
         }
         validate_step_args(&entry.args)?;
 
-        let script_rel = validate_confined_rel_path(&entry.script.rel_path, "lineage script.rel_path")?;
+        let script_rel =
+            validate_confined_rel_path(&entry.script.rel_path, "lineage script.rel_path")?;
         if !is_valid_sha256_hex(&entry.script.sha256) {
             return Err(format!(
                 "lineage entry '{}' has invalid script.sha256 digest",
                 entry.lineage_entry_id
             ));
         }
-        if let Some(script_abs) = check_relative_no_symlinks(canon_ws, &script_rel, "lineage script")? {
+        if let Some(script_abs) =
+            check_relative_no_symlinks(canon_ws, &script_rel, "lineage script")?
+        {
             let meta = fs::symlink_metadata(&script_abs)
                 .map_err(|e| format!("cannot inspect script '{}': {e}", script_abs.display()))?;
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1264,7 +1262,9 @@ fn verify_lineage_entries_and_artifacts(
 
         for out in &entry.outputs {
             let out_rel = validate_confined_rel_path(&out.rel_path, "lineage output.rel_path")?;
-            let strategy = out.fingerprint_strategy.unwrap_or(FingerprintStrategy::Sha256Full);
+            let strategy = out
+                .fingerprint_strategy
+                .unwrap_or(FingerprintStrategy::Sha256Full);
             if strategy == FingerprintStrategy::RemoteEtag {
                 if out.sha256.trim().is_empty() || out.sha256.chars().any(char::is_control) {
                     return Err(format!(
@@ -1280,7 +1280,8 @@ fn verify_lineage_entries_and_artifacts(
                     entry.lineage_entry_id, out.rel_path
                 ));
             }
-            if let Some(out_abs) = check_relative_no_symlinks(canon_ws, &out_rel, "lineage output")? {
+            if let Some(out_abs) = check_relative_no_symlinks(canon_ws, &out_rel, "lineage output")?
+            {
                 let actual = match strategy {
                     FingerprintStrategy::Sha256Full => {
                         let meta = fs::symlink_metadata(&out_abs).map_err(|e| {
@@ -1292,9 +1293,8 @@ fn verify_lineage_entries_and_artifacts(
                                 out.rel_path
                             ));
                         }
-                        geo_compute::sha256_file(&out_abs).map_err(|e| {
-                            format!("failed hashing output '{}': {e}", out.rel_path)
-                        })?
+                        geo_compute::sha256_file(&out_abs)
+                            .map_err(|e| format!("failed hashing output '{}': {e}", out.rel_path))?
                     }
                     FingerprintStrategy::SampledSha256V1 => {
                         lineage_fingerprint::fingerprint_file_sampled(&out_abs, None)
@@ -1306,7 +1306,10 @@ fn verify_lineage_entries_and_artifacts(
                     FingerprintStrategy::SafeManifestSha256V1 => {
                         lineage_fingerprint::fingerprint_safe_directory(&out_abs, None)
                             .map_err(|e| {
-                                format!("failed SAFE manifest fingerprint for '{}': {e}", out.rel_path)
+                                format!(
+                                    "failed SAFE manifest fingerprint for '{}': {e}",
+                                    out.rel_path
+                                )
                             })?
                             .digest
                     }
@@ -1649,13 +1652,11 @@ fn validate_stdio_id(id: &JsonRpcId) -> Result<(), JsonRpcError> {
 }
 
 fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
 
 fn is_real_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
 
 fn has_workspace_markers(dir: &Path) -> bool {
@@ -1666,8 +1667,7 @@ fn has_workspace_markers(dir: &Path) -> bool {
 }
 
 fn has_real_lineage_file(dir: &Path) -> bool {
-    is_real_dir(&dir.join(".eostage"))
-        && is_real_file(&dir.join(".eostage").join("lineage.jsonl"))
+    is_real_dir(&dir.join(".eostage")) && is_real_file(&dir.join(".eostage").join("lineage.jsonl"))
 }
 
 fn list_workspaces_under(root: &Path) -> Result<Vec<Value>, String> {
@@ -1813,9 +1813,7 @@ pub fn dispatch_control_plane_line_optional(
     }
 
     // Valid JSON-RPC 2.0 notifications omit `id` and emit no response.
-    let Some(id) = envelope.id.clone() else {
-        return None;
-    };
+    let id = envelope.id.clone()?;
 
     if let Some(auth) = config.auth.as_ref() {
         let auth_res = if let Some(header) = envelope.authorization.as_deref() {
@@ -2145,10 +2143,7 @@ pub fn run_serve_stdio_loop<R: BufRead, W: Write>(
             Ok(BoundedLineRead::InvalidUtf8) => {
                 let resp = ControlPlaneResponse::err(
                     JsonRpcId::Number(0),
-                    JsonRpcError::new(
-                        JSON_RPC_PARSE_ERROR,
-                        "parse error: line is not valid UTF-8",
-                    ),
+                    JsonRpcError::new(JSON_RPC_PARSE_ERROR, "parse error: line is not valid UTF-8"),
                 );
                 write_json_line(writer, &resp)?;
             }
@@ -2700,10 +2695,7 @@ pub fn run_mcp_stdio_loop_with_config<R: BufRead, W: Write>(
             Ok(BoundedLineRead::InvalidUtf8) => {
                 let resp = ControlPlaneResponse::err(
                     JsonRpcId::Number(0),
-                    JsonRpcError::new(
-                        JSON_RPC_PARSE_ERROR,
-                        "parse error: line is not valid UTF-8",
-                    ),
+                    JsonRpcError::new(JSON_RPC_PARSE_ERROR, "parse error: line is not valid UTF-8"),
                 );
                 write_json_line(writer, &resp)?;
             }
