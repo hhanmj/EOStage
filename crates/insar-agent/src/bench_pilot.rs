@@ -14,8 +14,10 @@
 //! 5. Isolated Scout & blind Verifier subagent discipline (`subagent_verify`)
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -24,37 +26,40 @@ use insar_agent_model::{Message, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::artifact_spill::{ArtifactSpiller, SpillOutcome};
+use crate::artifact_spill::{ArtifactSpillError, ArtifactSpiller, SpillOutcome, SpilloverPolicy};
 use crate::checkpoint::{
-    CaptureCheckpointRequest, CheckpointStore, RewindMode, RewindRequest, SnapshotPolicy,
+    CaptureCheckpointRequest, CheckpointError, CheckpointStore, RewindMode, RewindRequest,
+    SnapshotPolicy,
 };
 use crate::compaction::{prune_tool_outputs, PruneToolOutputsPolicy};
 use crate::compute_target::EnvFingerprint;
 use crate::geo_compute::{
     append_lineage_entry, postflight_geo_compute, postflight_geo_compute_with_options, sha256_hex,
     summarize_numeric_samples, validate_geo_compute_input, verify_lineage_chain,
-    GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeScriptInfo, GeoComputeStats, LineageEntry,
-    LineageInput, LineageOutput,
+    GeoComputeArtifact, GeoComputeError, GeoComputeHealthCheck, GeoComputeScriptInfo,
+    GeoComputeStats, LineageEntry, LineageInput, LineageOutput,
 };
 use crate::lineage_export::{
-    export_workspace_lineage, write_export_bundle_to_dir, LineageExportOptions,
-    STAC_PROCESSING_EXTENSION_URI,
+    export_entries_to_bundle, export_workspace_lineage, write_export_bundle_to_dir,
+    LineageExportError, LineageExportOptions, STAC_PROCESSING_EXTENSION_URI,
 };
 use crate::lineage_fingerprint::{
-    fingerprint_artifact, fingerprint_file_sampled_with_window, FingerprintStrategy,
+    fingerprint_artifact, fingerprint_artifact_cancellable, fingerprint_file_sampled_with_window,
+    FingerprintStrategy, FULL_HASH_THRESHOLD_BYTES,
 };
 use crate::outbound;
 use crate::physics_guard::{
-    evaluate_postflight, evaluate_preflight, recommend_metric_crs, OpticalInputMeta, PassDirection,
-    PhysicsPreflightContext, PostflightArtifactContext, SarSceneMeta, VerticalDatumKind,
+    evaluate_postflight, evaluate_preflight, recommend_metric_crs, GuardrailSeverity,
+    OpticalInputMeta, PassDirection, PhysicsPreflightContext, PostflightArtifactContext,
+    SarSceneMeta, VerticalDatumKind,
 };
 use crate::run;
 use crate::subagent_verify::{
     propagate_taint_to_parent, validate_concurrency, validate_spawn_depth, FindingSeverity,
-    SubagentBudget, SubagentFinding, SubagentReport, SubagentRole, SubagentStatus,
-    SubagentToolPolicy, SubagentUsage, SubagentWaveBatcher, ToolAuthorizationDecision,
-    ToolDenialReason, VerificationVerdict, VerifierBrief, VerifierReadonlyComputeRequest,
-    WaveHoldPolicy,
+    SubagentBudget, SubagentError, SubagentFinding, SubagentReport, SubagentRole, SubagentStatus,
+    SubagentToolPolicy, SubagentTranscriptStore, SubagentUsage, SubagentWaveBatcher,
+    ToolAuthorizationDecision, ToolDenialReason, VerificationVerdict, VerifierBrief,
+    VerifierReadonlyComputeRequest, WaveHoldPolicy,
 };
 
 /// Canonical schema version stamped on every Pilot 20 scorecard.
@@ -346,20 +351,62 @@ pub fn pilot20_catalog() -> Vec<BenchCase> {
     ]
 }
 
-/// Runs all 20 deterministic scientific benchmark cases inside isolated
-/// subdirectories under `temp_root` and returns a structured [`PilotScorecard`].
+static PILOT20_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct RunDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for RunDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn allocate_run_dir(temp_root: &Path) -> Result<RunDirGuard, std::io::Error> {
+    fs::create_dir_all(temp_root)?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = PILOT20_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = temp_root.join(format!("eostage-pilot20-run-{pid}-{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(RunDirGuard { path: candidate }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique benchmark run directory after 64 attempts",
+    ))
+}
+
+/// Runs all 20 deterministic scientific benchmark cases inside a unique
+/// per-run isolated subdirectory under `temp_root` (cleaned up on scope exit)
+/// and returns a structured [`PilotScorecard`].
 pub fn run_pilot20_suite(temp_root: &Path) -> PilotScorecard {
     let catalog = pilot20_catalog();
     let mut results = Vec::with_capacity(catalog.len());
+    let run_guard = allocate_run_dir(temp_root);
 
     for case in &catalog {
-        let case_dir = temp_root.join(&case.case_id);
         let start = Instant::now();
         let mut acc = CheckAccumulator::new();
-        if let Err(err) = fs::create_dir_all(&case_dir) {
-            acc.check(false, format!("create case workspace failed: {err}"));
-        } else {
-            run_case(&case.case_id, &case_dir, &mut acc);
+        match &run_guard {
+            Ok(guard) => {
+                let case_dir = guard.path.join(&case.case_id);
+                if let Err(err) = fs::create_dir(&case_dir) {
+                    acc.check(false, format!("create case workspace failed: {err}"));
+                } else {
+                    run_case(&case.case_id, &case_dir, &mut acc);
+                }
+            }
+            Err(err) => {
+                acc.check(
+                    false,
+                    format!("allocate isolated run directory failed: {err}"),
+                );
+            }
         }
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         results.push(acc.finish(&case.case_id, case.domain, elapsed_ms));
@@ -578,6 +625,21 @@ fn case_d1_03_vertical_datum_and_proj_network(acc: &mut CheckAccumulator) {
         "NISAR_DEM WGS84 ellipsoidal height with PROJ_NETWORK=OFF must pass cleanly",
     );
 
+    let converted_geoid_ctx = PhysicsPreflightContext {
+        script_rel_path: Some("scripts/topo_phase.py".to_owned()),
+        script_content: Some("os.environ['PROJ_NETWORK'] = 'OFF'\n".to_owned()),
+        dem_vertical_datum: Some(VerticalDatumKind::Egm2008),
+        target_is_sar_or_gnss_ellipsoidal: true,
+        geoid_to_ellipsoid_applied: true,
+        proj_network_enabled: Some(false),
+        ..Default::default()
+    };
+    let converted_rep = evaluate_preflight(&converted_geoid_ctx);
+    acc.check(
+        converted_rep.passed && converted_rep.findings.is_empty(),
+        "converted offline EGM2008 geoid DEM with PROJ_NETWORK=OFF must pass cleanly",
+    );
+
     let cross_dem_post = evaluate_postflight(&[PostflightArtifactContext {
         rel_path: "scratch/outputs/dem_diff.tif".to_owned(),
         health_check: summarize_numeric_samples(
@@ -660,6 +722,59 @@ fn case_d1_04_missing_crs_grid_and_discrete_resampling(acc: &mut CheckAccumulato
         post_rep.has_blocking() && post_rep.rule_ids().iter().any(|r| r == "PHY-CRS-003"),
         "artifact missing CRS must be blocked by PHY-CRS-003",
     );
+
+    let clean_weighted_ctx = PhysicsPreflightContext {
+        script_rel_path: Some("scripts/grid_weighted.py".to_owned()),
+        script_content: Some(
+            "weights = np.cos(np.deg2rad(ds['lat']))\navg = ds.weighted(weights).mean(dim=['lat', 'lon'])\n"
+                .to_owned(),
+        ),
+        aoi_centroid_lon_lat: Some((10.0, 55.0)),
+        aoi_bbox_wgs84: Some([8.0, 53.0, 12.0, 56.0]),
+        is_discrete_classification: false,
+        multi_raster_grid_mismatch: false,
+        ..Default::default()
+    };
+    let clean_weighted_rep = evaluate_preflight(&clean_weighted_ctx);
+    acc.check(
+        clean_weighted_rep.passed && clean_weighted_rep.findings.is_empty(),
+        "cos(lat)-weighted spatial mean on grid-aligned rasters must pass cleanly",
+    );
+
+    let clean_discrete_ctx = PhysicsPreflightContext {
+        script_rel_path: Some("scripts/grid_lc_nearest.py".to_owned()),
+        script_content: Some("out = ds.read(1, resampling=Resampling.nearest)\n".to_owned()),
+        is_discrete_classification: true,
+        multi_raster_grid_mismatch: false,
+        ..Default::default()
+    };
+    let clean_discrete_rep = evaluate_preflight(&clean_discrete_ctx);
+    acc.check(
+        clean_discrete_rep.passed && clean_discrete_rep.findings.is_empty(),
+        "Resampling.nearest on discrete classification raster must pass cleanly",
+    );
+
+    let clean_crs_post = evaluate_postflight(&[PostflightArtifactContext {
+        rel_path: "scratch/outputs/with_crs.tif".to_owned(),
+        health_check: summarize_numeric_samples(
+            &[10.0, 20.0, 30.0, 40.0],
+            Some(-9999.0),
+            Some("EPSG:32650".to_owned()),
+            vec![1, 2, 2],
+            Some("float32".to_owned()),
+        ),
+        vertical_datum: None,
+        is_cross_source_dem_diff: false,
+        is_constant_mask_expected: false,
+        physical_quantity: None,
+        sar_mean_coherence: None,
+        sar_phase_closure_median_rad: None,
+        sar_phase_closure_valid_pixels: None,
+    }]);
+    acc.check(
+        clean_crs_post.passed && clean_crs_post.findings.is_empty(),
+        "CRS-bearing output artifact must pass postflight cleanly",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -686,16 +801,35 @@ fn case_d2_01_ndvi_bounds_and_optical_calibration(acc: &mut CheckAccumulator) {
         "uncalibrated S2 L2A PB>=04.00 must be blocked by PHY-OPT-001",
     );
 
-    let bad_ndvi_hc = summarize_numeric_samples(
+    let cal_ctx = PhysicsPreflightContext {
+        script_rel_path: Some("scripts/s2_ndvi.py".to_owned()),
+        optical_inputs: vec![OpticalInputMeta {
+            sensor: "sentinel-2-l2a".to_owned(),
+            baseline: Some("05.09".to_owned()),
+            scale_factor_applied: true,
+            add_offset_applied: true,
+            nodata: Some(0.0),
+            nodata_masked: true,
+            physical_quantity: Some("reflectance".to_owned()),
+        }],
+        ..Default::default()
+    };
+    let cal_rep = evaluate_preflight(&cal_ctx);
+    acc.check(
+        cal_rep.passed && cal_rep.findings.is_empty(),
+        "calibrated S2 L2A PB>=04.00 preflight must pass cleanly",
+    );
+
+    let bad_ndvi_hi_hc = summarize_numeric_samples(
         &[0.15, 0.65, 1.42, 0.80],
         Some(-9999.0),
         Some("EPSG:32650".to_owned()),
         vec![1, 2, 2],
         Some("float32".to_owned()),
     );
-    let bad_ndvi_post = evaluate_postflight(&[PostflightArtifactContext {
-        rel_path: "scratch/outputs/ndvi_bad.tif".to_owned(),
-        health_check: bad_ndvi_hc,
+    let bad_ndvi_hi_post = evaluate_postflight(&[PostflightArtifactContext {
+        rel_path: "scratch/outputs/ndvi_bad_hi.tif".to_owned(),
+        health_check: bad_ndvi_hi_hc,
         vertical_datum: None,
         is_cross_source_dem_diff: false,
         is_constant_mask_expected: false,
@@ -705,8 +839,39 @@ fn case_d2_01_ndvi_bounds_and_optical_calibration(acc: &mut CheckAccumulator) {
         sar_phase_closure_valid_pixels: None,
     }]);
     acc.check(
-        bad_ndvi_post.has_blocking() && bad_ndvi_post.rule_ids().iter().any(|r| r == "PHY-OPT-001"),
-        "NDVI exceeding [-1, 1] physical range must be blocked by PHY-OPT-001",
+        bad_ndvi_hi_post.has_blocking()
+            && bad_ndvi_hi_post
+                .rule_ids()
+                .iter()
+                .any(|r| r == "PHY-OPT-001"),
+        "NDVI exceeding +1.0 upper bound must be blocked by PHY-OPT-001",
+    );
+
+    let bad_ndvi_lo_hc = summarize_numeric_samples(
+        &[-1.35, 0.12, 0.45, 0.60],
+        Some(-9999.0),
+        Some("EPSG:32650".to_owned()),
+        vec![1, 2, 2],
+        Some("float32".to_owned()),
+    );
+    let bad_ndvi_lo_post = evaluate_postflight(&[PostflightArtifactContext {
+        rel_path: "scratch/outputs/ndvi_bad_lo.tif".to_owned(),
+        health_check: bad_ndvi_lo_hc,
+        vertical_datum: None,
+        is_cross_source_dem_diff: false,
+        is_constant_mask_expected: false,
+        physical_quantity: Some("ndvi".to_owned()),
+        sar_mean_coherence: None,
+        sar_phase_closure_median_rad: None,
+        sar_phase_closure_valid_pixels: None,
+    }]);
+    acc.check(
+        bad_ndvi_lo_post.has_blocking()
+            && bad_ndvi_lo_post
+                .rule_ids()
+                .iter()
+                .any(|r| r == "PHY-OPT-001"),
+        "NDVI below -1.0 lower bound must be blocked by PHY-OPT-001",
     );
 
     let good_ndvi_hc = summarize_numeric_samples(
@@ -734,22 +899,52 @@ fn case_d2_01_ndvi_bounds_and_optical_calibration(acc: &mut CheckAccumulator) {
 }
 
 fn case_d2_02_insar_coherence_and_sar_guards(acc: &mut CheckAccumulator) {
-    let bad_coh_hc = summarize_numeric_samples(
-        &[0.12, 0.58, 1.25, 0.74],
-        Some(-9999.0),
-        Some("EPSG:32650".to_owned()),
-        vec![1, 2, 2],
-        Some("float32".to_owned()),
-    );
-    let coh_out_of_bounds = bad_coh_hc
-        .stats
-        .as_ref()
-        .and_then(|s| s.max)
-        .is_some_and(|hi| hi > 1.0);
-    acc.check(
-        coh_out_of_bounds,
-        "numeric health summary must expose InSAR coherence max > 1.0 violation",
-    );
+    for (label, bad_samples, bad_scalar) in [
+        ("coherence > 1.0", [0.12, 0.58, 1.25, 0.74], 1.25),
+        ("coherence < 0.0", [-0.15, 0.32, 0.64, 0.81], -0.15),
+    ] {
+        let pre_bad = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/insar_coh.py".to_owned()),
+            sar_scenes: vec![SarSceneMeta {
+                scene_id: "S1A_COH_BAD".to_owned(),
+                mean_coherence: Some(bad_scalar),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        acc.check(
+            !pre_bad.passed
+                && pre_bad.findings.iter().any(|f| {
+                    f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
+                }),
+            format!("preflight must block {label} via PHY-SAR-005"),
+        );
+
+        let post_bad = evaluate_postflight(&[PostflightArtifactContext {
+            rel_path: "scratch/outputs/coherence_bad.tif".to_owned(),
+            health_check: summarize_numeric_samples(
+                &bad_samples,
+                Some(-9999.0),
+                Some("EPSG:32650".to_owned()),
+                vec![1, 2, 2],
+                Some("float32".to_owned()),
+            ),
+            vertical_datum: None,
+            is_cross_source_dem_diff: false,
+            is_constant_mask_expected: false,
+            physical_quantity: Some("insar_coherence".to_owned()),
+            sar_mean_coherence: Some(bad_scalar),
+            sar_phase_closure_median_rad: None,
+            sar_phase_closure_valid_pixels: None,
+        }]);
+        acc.check(
+            !post_bad.passed
+                && post_bad.findings.iter().any(|f| {
+                    f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
+                }),
+            format!("postflight must block {label} via PHY-SAR-005"),
+        );
+    }
 
     let bad_sar_pre = evaluate_preflight(&PhysicsPreflightContext {
         script_rel_path: Some("scripts/insar_stack.py".to_owned()),
@@ -788,6 +983,44 @@ fn case_d2_02_insar_coherence_and_sar_guards(acc: &mut CheckAccumulator) {
         "mixed SAR stack must trigger PHY-SAR-001 through PHY-SAR-005",
     );
 
+    let clean_sar_pre = evaluate_preflight(&PhysicsPreflightContext {
+        script_rel_path: Some("scripts/insar_stack_clean.py".to_owned()),
+        script_content: Some(
+            "lin = np.power(10.0, sigma0_db / 10.0)\navg_db = 10.0 * np.log10(np.nanmean(lin))\n"
+                .to_owned(),
+        ),
+        sar_interferometric_or_los_stack: true,
+        sar_scenes: vec![
+            SarSceneMeta {
+                scene_id: "S1A_001".to_owned(),
+                pass_direction: Some(PassDirection::Ascending),
+                relative_orbit: Some(113),
+                polarization: Some("VV".to_owned()),
+                burst_start_delta_ms: Some(1.0),
+                perp_baseline_m: Some(90.0),
+                mean_coherence: Some(0.68),
+                phase_closure_median_rad: Some(0.08),
+                phase_closure_valid_pixels: Some(500),
+            },
+            SarSceneMeta {
+                scene_id: "S1A_002".to_owned(),
+                pass_direction: Some(PassDirection::Ascending),
+                relative_orbit: Some(113),
+                polarization: Some("VV".to_owned()),
+                burst_start_delta_ms: Some(0.8),
+                perp_baseline_m: Some(110.0),
+                mean_coherence: Some(0.72),
+                phase_closure_median_rad: Some(0.05),
+                phase_closure_valid_pixels: Some(500),
+            },
+        ],
+        ..Default::default()
+    });
+    acc.check(
+        clean_sar_pre.passed && clean_sar_pre.findings.is_empty(),
+        "clean co-orbit/co-pol/same-pass SAR stack with linear-power averaging must pass preflight",
+    );
+
     let low_coh_post = evaluate_postflight(&[PostflightArtifactContext {
         rel_path: "scratch/outputs/coherence.tif".to_owned(),
         health_check: summarize_numeric_samples(
@@ -800,14 +1033,19 @@ fn case_d2_02_insar_coherence_and_sar_guards(acc: &mut CheckAccumulator) {
         vertical_datum: None,
         is_cross_source_dem_diff: false,
         is_constant_mask_expected: false,
-        physical_quantity: None,
+        physical_quantity: Some("coherence".to_owned()),
         sar_mean_coherence: Some(0.13),
         sar_phase_closure_median_rad: Some(0.68),
         sar_phase_closure_valid_pixels: Some(500),
     }]);
     acc.check(
-        low_coh_post.has_warnings() && low_coh_post.rule_ids().iter().any(|r| r == "PHY-SAR-005"),
-        "low postflight coherence and elevated phase closure must warn with PHY-SAR-005",
+        low_coh_post.passed
+            && low_coh_post.has_warnings()
+            && low_coh_post
+                .rule_ids()
+                .iter()
+                .any(|r| r == "PHY-SAR-005"),
+        "low postflight coherence and elevated phase closure must warn with PHY-SAR-005 without blocking",
     );
 
     let clean_coh_post = evaluate_postflight(&[PostflightArtifactContext {
@@ -822,7 +1060,7 @@ fn case_d2_02_insar_coherence_and_sar_guards(acc: &mut CheckAccumulator) {
         vertical_datum: None,
         is_cross_source_dem_diff: false,
         is_constant_mask_expected: false,
-        physical_quantity: None,
+        physical_quantity: Some("insar_coherence".to_owned()),
         sar_mean_coherence: Some(0.67),
         sar_phase_closure_median_rad: Some(0.06),
         sar_phase_closure_valid_pixels: Some(500),
@@ -1050,6 +1288,53 @@ fn case_d3_01_spill_and_blob_externalization(case_dir: &Path, acc: &mut CheckAcc
         }
         Err(err) => acc.check(false, format!("externalize_base64_in_json failed: {err}")),
     }
+
+    acc.check(
+        matches!(
+            spiller.spill_text_if_needed("bench-run-01", 2, "short-inline-ok"),
+            Ok(SpillOutcome::Inline(ref s)) if s == "short-inline-ok"
+        ),
+        "sub-threshold output must remain SpillOutcome::Inline",
+    );
+    acc.check(
+        matches!(
+            spiller.spill_text_if_needed("../escape", 1, &big_text),
+            Err(ArtifactSpillError::InvalidRunId(_))
+        ),
+        "path-traversal run_id must be rejected with InvalidRunId",
+    );
+    acc.check(
+        matches!(
+            spiller.read_handle_range("local://../escape/1.log", 0, 64),
+            Err(ArtifactSpillError::InvalidHandleUri(_))
+        ),
+        "path-traversal local:// handle URI must be rejected with InvalidHandleUri",
+    );
+    let tight_spiller = ArtifactSpiller::new(
+        case_dir.to_path_buf(),
+        SpilloverPolicy {
+            max_blob_bytes: 64,
+            ..SpilloverPolicy::default()
+        },
+    );
+    acc.check(
+        matches!(
+            tight_spiller.spill_blob_bytes("image/png", &[0xAB; 128]),
+            Err(ArtifactSpillError::BlobTooLarge {
+                size: 128,
+                limit: 64
+            })
+        ),
+        "oversized blob must be rejected with BlobTooLarge",
+    );
+    let spoof_b64 = base64::engine::general_purpose::STANDARD.encode(vec![b'X'; 1_200]);
+    let spoof_orig = format!("data:image/png;base64,{spoof_b64}");
+    let mut spoof_payload = json!({ "spoof": &spoof_orig });
+    acc.check(
+        matches!(spiller.externalize_base64_in_json(&mut spoof_payload), Ok(ref h) if h.is_empty())
+            && spoof_payload["spoof"] == json!(&spoof_orig),
+        "spoofed non-image base64 payload must be skipped without externalization",
+    );
 }
 
 fn case_d3_02_utf8_multibyte_pagination(case_dir: &Path, acc: &mut CheckAccumulator) {
@@ -1105,6 +1390,49 @@ fn case_d3_02_utf8_multibyte_pagination(case_dir: &Path, acc: &mut CheckAccumula
         Ok(SpillOutcome::Inline(_)) => acc.check(false, "UTF-8 payload should spill"),
         Err(err) => acc.check(false, format!("UTF-8 spill failed: {err}")),
     }
+
+    acc.check(
+        matches!(
+            spiller.read_handle_range("local://../escape/1.log", 0, 32),
+            Err(ArtifactSpillError::InvalidHandleUri(_))
+        ),
+        "traversal handle URI must fail with InvalidHandleUri",
+    );
+    acc.check(
+        matches!(
+            spiller.read_handle_range("stac://asf/S1A_IW_SLC_001", 0, 32),
+            Err(ArtifactSpillError::UnsupportedHandleScheme(_))
+        ),
+        "unsupported handle scheme must fail with UnsupportedHandleScheme",
+    );
+    acc.check(
+        matches!(
+            spiller.read_handle_range("local://missing-run/99.log", 0, 32),
+            Err(ArtifactSpillError::NotFound(_))
+        ),
+        "missing handle artifact must fail with NotFound",
+    );
+    match spiller.spill_blob_bytes("application/octet-stream", &[0xFF, 0xFE, 0x00, 0x80]) {
+        Ok(bin_handle) => match spiller.read_handle_range(&bin_handle.uri(), 0, 64) {
+            Ok(chunk) => acc.check(
+                chunk.text.is_none() && chunk.bytes == [0xFF, 0xFE, 0x00, 0x80],
+                "non-UTF-8 binary blob must preserve raw bytes with text=None",
+            ),
+            Err(err) => acc.check(false, format!("binary blob read failed: {err}")),
+        },
+        Err(err) => acc.check(false, format!("binary blob spill failed: {err}")),
+    }
+    let transcript_store = SubagentTranscriptStore::new(case_dir.to_path_buf());
+    acc.check(
+        matches!(
+            transcript_store.read_range_bounded("sub_d3_02", 0, 3),
+            Err(SubagentError::InvalidReadLimit {
+                max_bytes: 3,
+                min_bytes: 4
+            })
+        ),
+        "SubagentTranscriptStore::read_range_bounded must reject max_bytes < 4 with InvalidReadLimit",
+    );
 }
 
 fn case_d3_03_stage1_pruning_integrity(case_dir: &Path, acc: &mut CheckAccumulator) {
@@ -1325,10 +1653,16 @@ fn case_d4_01_checkpoint_mutate_rewind(case_dir: &Path, acc: &mut CheckAccumulat
     });
     acc.check(cp.is_ok(), "capture_checkpoint must succeed");
 
-    // Destructive mutation + untracked note creation
-    let _ = fs::write(&script_path, b"print('CORRUPTED')\n");
-    let _ = fs::remove_file(&output_path);
-    let _ = fs::write(&untracked_path, b"keep-untracked-note");
+    // Destructive mutation + untracked note creation (verified on disk before rewind)
+    let mutate_ok = fs::write(&script_path, b"print('CORRUPTED')\n").is_ok()
+        && fs::remove_file(&output_path).is_ok()
+        && fs::write(&untracked_path, b"keep-untracked-note").is_ok();
+    acc.check(mutate_ok, "Zone-W destructive mutation setup must succeed");
+    acc.check(
+        fs::read(&script_path).ok().as_deref() == Some(b"print('CORRUPTED')\n")
+            && !output_path.exists(),
+        "disk mutation must be observable before rewind",
+    );
 
     match store.rewind(RewindRequest {
         session_id: "sess-d4-01".to_owned(),
@@ -1364,13 +1698,83 @@ fn case_d4_01_checkpoint_mutate_rewind(case_dir: &Path, acc: &mut CheckAccumulat
         }
         Err(err) => acc.check(false, format!("rewind failed: {err}")),
     }
+
+    for (label, bad_path) in [
+        ("path-traversal", "../escape.py"),
+        ("internal .eostage", ".eostage/snapshots/evil.json"),
+    ] {
+        let bad_cp = store.capture_checkpoint(CaptureCheckpointRequest {
+            session_id: "sess-d4-01".to_owned(),
+            checkpoint_id: Some("cp-bad-path".to_owned()),
+            parent_checkpoint_id: Some("cp-01".to_owned()),
+            branch_name: Some("main".to_owned()),
+            event_seq: 2,
+            run_id: "run-02".to_owned(),
+            step_index: 1,
+            explicit_touched_paths: Some(vec![bad_path.to_owned()]),
+            union_explicit_with_manifest_diff: false,
+            lineage_head_sha256: None,
+            branch_summary: None,
+        });
+        acc.check(
+            matches!(bad_cp, Err(CheckpointError::InvalidPath { .. })),
+            format!("{label} explicit_touched_paths must fail with InvalidPath"),
+        );
+    }
+
+    let missing_rewind = store.rewind(RewindRequest {
+        session_id: "sess-d4-01".to_owned(),
+        target_checkpoint_id: "cp-nonexistent".to_owned(),
+        mode: RewindMode::ConversationAndFiles,
+        active_branch: Some("main".to_owned()),
+        new_branch_name: None,
+        branch_summary_text: None,
+        materialize_files: true,
+    });
+    acc.check(
+        matches!(missing_rewind, Err(CheckpointError::CheckpointNotFound(_, _))),
+        "rewinding to missing checkpoint must fail with CheckpointNotFound",
+    );
+
+    if let Some(sha) = cp
+        .as_ref()
+        .ok()
+        .and_then(|node| node.zone_w_manifest.get("scripts/ndvi.py"))
+        .map(|entry| entry.sha256.clone())
+    {
+        let obj_path = ws
+            .join(".eostage")
+            .join("snapshots")
+            .join("objects")
+            .join(&sha[..2])
+            .join(&sha);
+        let corrupt_ok = fs::write(&obj_path, b"corrupted-object-blob").is_ok()
+            && fs::write(&script_path, b"print('mutated-before-corrupt-rewind')\n").is_ok();
+        acc.check(corrupt_ok, "corrupt object blob fixture setup must succeed");
+        let corrupt_rewind = store.rewind(RewindRequest {
+            session_id: "sess-d4-01".to_owned(),
+            target_checkpoint_id: "cp-01".to_owned(),
+            mode: RewindMode::ConversationAndFiles,
+            active_branch: Some("main".to_owned()),
+            new_branch_name: None,
+            branch_summary_text: None,
+            materialize_files: true,
+        });
+        acc.check(
+            matches!(corrupt_rewind, Err(CheckpointError::CorruptObject(_))),
+            "rewinding with corrupted object blob must fail with CorruptObject",
+        );
+    } else {
+        acc.check(false, "captured checkpoint must record scripts/ndvi.py sha256");
+    }
 }
 
 fn case_d4_02_non_destructive_fork_dag(case_dir: &Path, acc: &mut CheckAccumulator) {
     let ws = case_dir.join("zone_w");
     let script_path = ws.join("scripts").join("pipeline.py");
-    let _ = fs::create_dir_all(ws.join("scripts"));
-    let _ = fs::write(&script_path, b"step = 1\n");
+    let setup_ok = fs::create_dir_all(ws.join("scripts")).is_ok()
+        && fs::write(&script_path, b"step = 1\n").is_ok();
+    acc.check(setup_ok, "fork DAG fixture setup must succeed");
 
     let store = CheckpointStore::new(ws.clone(), SnapshotPolicy::default());
     let cp1 = store.capture_checkpoint(CaptureCheckpointRequest {
@@ -1386,7 +1790,10 @@ fn case_d4_02_non_destructive_fork_dag(case_dir: &Path, acc: &mut CheckAccumulat
         lineage_head_sha256: None,
         branch_summary: None,
     });
-    let _ = fs::write(&script_path, b"step = 2\n");
+    acc.check(
+        fs::write(&script_path, b"step = 2\n").is_ok(),
+        "step-2 script update must succeed",
+    );
     let cp2 = store.capture_checkpoint(CaptureCheckpointRequest {
         session_id: "sess-d4-02".to_owned(),
         checkpoint_id: Some("cp-main-2".to_owned()),
@@ -1459,11 +1866,56 @@ fn case_d4_02_non_destructive_fork_dag(case_dir: &Path, acc: &mut CheckAccumulat
         branches.len() == 2,
         "list_branches must report both main and alt-unwrapping branches",
     );
+
+    let dup_fork = store.rewind(RewindRequest {
+        session_id: "sess-d4-02".to_owned(),
+        target_checkpoint_id: "cp-root".to_owned(),
+        mode: RewindMode::ForkBranch,
+        active_branch: Some("main".to_owned()),
+        new_branch_name: Some("alt-unwrapping".to_owned()),
+        branch_summary_text: None,
+        materialize_files: false,
+    });
+    acc.check(
+        matches!(dup_fork, Err(CheckpointError::BranchAlreadyExists(_, _))),
+        "forking into an existing branch name must fail with BranchAlreadyExists",
+    );
+
+    let missing_branch = store.rewind(RewindRequest {
+        session_id: "sess-d4-02".to_owned(),
+        target_checkpoint_id: "cp-root".to_owned(),
+        mode: RewindMode::ForkBranch,
+        active_branch: Some("main".to_owned()),
+        new_branch_name: None,
+        branch_summary_text: None,
+        materialize_files: false,
+    });
+    acc.check(
+        matches!(missing_branch, Err(CheckpointError::MissingBranchName)),
+        "ForkBranch without new_branch_name must fail with MissingBranchName",
+    );
+
+    let bad_branch = store.rewind(RewindRequest {
+        session_id: "sess-d4-02".to_owned(),
+        target_checkpoint_id: "cp-root".to_owned(),
+        mode: RewindMode::ForkBranch,
+        active_branch: Some("main".to_owned()),
+        new_branch_name: Some("../escape-branch".to_owned()),
+        branch_summary_text: None,
+        materialize_files: false,
+    });
+    acc.check(
+        matches!(bad_branch, Err(CheckpointError::InvalidIdentifier { .. })),
+        "traversal branch name must fail with InvalidIdentifier",
+    );
 }
 
 fn case_d4_03_sampled_sha256_fingerprinting(case_dir: &Path, acc: &mut CheckAccumulator) {
     let small_file = case_dir.join("small_raster.tif");
-    let _ = fs::write(&small_file, b"deterministic-small-geotiff-payload");
+    acc.check(
+        fs::write(&small_file, b"deterministic-small-geotiff-payload").is_ok(),
+        "small raster fixture write must succeed",
+    );
     let full1 = fingerprint_artifact(&small_file);
     let full2 = fingerprint_artifact(&small_file);
     acc.check(
@@ -1480,7 +1932,10 @@ fn case_d4_03_sampled_sha256_fingerprinting(case_dir: &Path, acc: &mut CheckAccu
     for (i, b) in payload.iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
-    let _ = fs::write(&sampled_file, &payload);
+    acc.check(
+        fs::write(&sampled_file, &payload).is_ok(),
+        "sampled fixture write must succeed",
+    );
 
     let s1 = fingerprint_file_sampled_with_window(&sampled_file, 4_096, None);
     let s2 = fingerprint_file_sampled_with_window(&sampled_file, 4_096, None);
@@ -1495,13 +1950,67 @@ fn case_d4_03_sampled_sha256_fingerprinting(case_dir: &Path, acc: &mut CheckAccu
 
     // Mutate a byte in the middle window and confirm digest changes.
     payload[32_768] ^= 0xFF;
-    let _ = fs::write(&sampled_file, &payload);
+    acc.check(
+        fs::write(&sampled_file, &payload).is_ok(),
+        "mutated sampled fixture write must succeed",
+    );
     let s3 = fingerprint_file_sampled_with_window(&sampled_file, 4_096, None);
     acc.check(
         s1.is_ok()
             && s3.is_ok()
             && s1.as_ref().map(|f| &f.digest) != s3.as_ref().map(|f| &f.digest),
         "interior mutation must change SampledSha256V1 digest",
+    );
+
+    // Real fingerprint_artifact dispatch on a sparse >64 MiB file.
+    let sparse_file = case_dir.join("sparse_slc_over_64m.bin");
+    let sparse_len = FULL_HASH_THRESHOLD_BYTES + 1_048_576;
+    let sparse_ok = File::create(&sparse_file).and_then(|mut f| {
+        f.set_len(sparse_len)?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(b"SPARSE_HEAD_MARKER")?;
+        f.seek(SeekFrom::Start(sparse_len / 2))?;
+        f.write_all(b"SPARSE_MID_MARKER")?;
+        f.seek(SeekFrom::Start(sparse_len - 18))?;
+        f.write_all(b"SPARSE_TAIL_MARKER")?;
+        f.flush()
+    });
+    acc.check(
+        sparse_ok.is_ok(),
+        "sparse >64 MiB fixture creation must succeed",
+    );
+    let sparse_fp = fingerprint_artifact(&sparse_file);
+    acc.check(
+        sparse_fp.as_ref().is_ok_and(|f| {
+            f.strategy == FingerprintStrategy::SampledSha256V1 && f.size_bytes == sparse_len
+        }),
+        "fingerprint_artifact must dispatch >64 MiB files to SampledSha256V1",
+    );
+
+    // Negative/rejection checks
+    acc.check(
+        matches!(
+            fingerprint_file_sampled_with_window(&sampled_file, 0, None),
+            Err(GeoComputeError::InvalidInput(_))
+        ),
+        "window_bytes == 0 must be rejected with InvalidInput",
+    );
+    let broken_safe = case_dir.join("S1A_BROKEN.SAFE");
+    acc.check(
+        fs::create_dir(&broken_safe).is_ok(),
+        "broken .SAFE fixture directory creation must succeed",
+    );
+    acc.check(
+        matches!(
+            fingerprint_artifact(&broken_safe),
+            Err(GeoComputeError::InvalidInput(_))
+        ),
+        ".SAFE directory missing manifest.safe must be rejected with InvalidInput",
+    );
+    let cancel_flag = AtomicBool::new(true);
+    acc.check(
+        fingerprint_artifact_cancellable(&small_file, Some(&cancel_flag)).is_err(),
+        "pre-cancelled fingerprint_artifact_cancellable must return Err",
     );
 }
 
@@ -1514,10 +2023,11 @@ fn case_d4_04_prov_stac_lineage_export(case_dir: &Path, acc: &mut CheckAccumulat
 
     let script_bytes = b"print('ndvi complete')\n";
     let output_bytes = b"SYNTHETIC_NDVI_COG_BYTES";
-    let _ = fs::create_dir_all(ws.join("scripts"));
-    let _ = fs::create_dir_all(ws.join("scratch").join("outputs"));
-    let _ = fs::write(&script_path, script_bytes);
-    let _ = fs::write(&output_path, output_bytes);
+    let setup_ok = fs::create_dir_all(ws.join("scripts")).is_ok()
+        && fs::create_dir_all(ws.join("scratch").join("outputs")).is_ok()
+        && fs::write(&script_path, script_bytes).is_ok()
+        && fs::write(&output_path, output_bytes).is_ok();
+    acc.check(setup_ok, "lineage export workspace fixture setup must succeed");
 
     let entry = LineageEntry {
         schema_version: 1,
@@ -1551,7 +2061,7 @@ fn case_d4_04_prov_stac_lineage_export(case_dir: &Path, acc: &mut CheckAccumulat
         prev_entry_sha256: String::new(),
     };
 
-    let append_ok = append_lineage_entry(&lineage_path, entry).is_ok();
+    let append_ok = append_lineage_entry(&lineage_path, entry.clone()).is_ok();
     let chain_len = verify_lineage_chain(&lineage_path).unwrap_or(0);
     acc.check(
         append_ok && chain_len == 1,
@@ -1591,6 +2101,50 @@ fn case_d4_04_prov_stac_lineage_export(case_dir: &Path, acc: &mut CheckAccumulat
         }
         Err(err) => acc.check(false, format!("write_export_bundle_to_dir failed: {err}")),
     }
+
+    // Negative/rejection checks
+    acc.check(
+        matches!(
+            write_export_bundle_to_dir(&ws, &ws, &opts),
+            Err(LineageExportError::PathEscape(_))
+        ),
+        "exporting into overlapping out_dir == ws must fail with PathEscape",
+    );
+
+    let mut traversal_entry = entry;
+    traversal_entry.script.rel_path = "../escape.py".to_owned();
+    acc.check(
+        matches!(
+            export_entries_to_bundle(&[traversal_entry], &opts),
+            Err(LineageExportError::PathEscape(_))
+        ),
+        "traversal script rel_path must fail with PathEscape",
+    );
+
+    acc.check(
+        fs::write(&script_path, b"print('TAMPERED')\n").is_ok(),
+        "post-lineage script tamper setup must succeed",
+    );
+    acc.check(
+        matches!(
+            write_export_bundle_to_dir(&ws, &case_dir.join("export_tampered"), &opts),
+            Err(LineageExportError::ScriptIntegrityMismatch(_))
+        ),
+        "post-lineage script tampering must fail with ScriptIntegrityMismatch",
+    );
+
+    acc.check(
+        fs::write(&lineage_path, b"{\"tampered\":true}\n").is_ok(),
+        "tampered lineage.jsonl setup must succeed",
+    );
+    acc.check(
+        verify_lineage_chain(&lineage_path).is_err()
+            && matches!(
+                export_workspace_lineage(&ws, &opts),
+                Err(LineageExportError::ChainCorrupt(_))
+            ),
+        "tampered .eostage/lineage.jsonl must fail chain verification and export with ChainCorrupt",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,5 +2528,31 @@ fn case_d5_04_contradictory_evidence_and_wave_merge(acc: &mut CheckAccumulator) 
             );
         }
         _ => acc.check(false, "subagent report construction failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_accumulator_is_fail_closed_on_zero_assertions_and_partial_failures() {
+        let empty =
+            CheckAccumulator::new().finish("T-00", BenchDomain::CrsExtentVerticalDatum, 0);
+        assert!(!empty.passed);
+        assert_eq!(empty.assertions_total, 0);
+        assert_eq!(empty.assertions_passed, 0);
+
+        let mut partial = CheckAccumulator::new();
+        partial.check(true, "first assertion passes");
+        partial.check(false, "second assertion fails");
+        let res = partial.finish("T-01", BenchDomain::RasterPhysicsNodataBounds, 5);
+        assert!(!res.passed);
+        assert_eq!(res.assertions_total, 2);
+        assert_eq!(res.assertions_passed, 1);
+        assert!(res
+            .diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("second assertion fails")));
     }
 }

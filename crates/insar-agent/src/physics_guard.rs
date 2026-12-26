@@ -1355,7 +1355,30 @@ fn check_sar_preflight(
             }
         }
         if let Some(coh) = scene.mean_coherence {
-            if coh.is_finite() && coh < 0.2 {
+            if !coh.is_finite() || !(-1e-5..=1.0 + 1e-5).contains(&coh) {
+                findings.push(PhysicsFinding {
+                    rule_id: "PHY-SAR-005".to_owned(),
+                    domain: PhysicsDomain::Sar,
+                    stage: PhysicsStage::PreMeta,
+                    severity: GuardrailSeverity::Block,
+                    artifact_rel_path: ctx.script_rel_path.clone(),
+                    observed: json!({
+                        "scene_id": scene.scene_id,
+                        "mean_coherence": coh,
+                        "expected_range": [0.0, 1.0]
+                    }),
+                    message: format!(
+                        "Out-of-bounds mean interferometric coherence on '{}' ({coh}); physical coherence must lie within [0.0, 1.0].",
+                        scene.scene_id
+                    ),
+                    repair_hint: Some(RepairHint {
+                        action: "enforce_coherence_bounds".to_owned(),
+                        target_symbol: Some("mean_coherence".to_owned()),
+                        suggested_snippet: None,
+                        parameters: json!({ "expected_range": [0.0, 1.0] }),
+                    }),
+                });
+            } else if coh < 0.2 {
                 findings.push(PhysicsFinding {
                     rule_id: "PHY-SAR-005".to_owned(),
                     domain: PhysicsDomain::Sar,
@@ -1777,8 +1800,67 @@ fn check_artifact_postflight(art: &PostflightArtifactContext, findings: &mut Vec
     }
 
     // PHY-SAR-005 (post-flight coherence & phase-closure sanity checks)
+    if let (Some(qty), Some(stats)) = (art.physical_quantity.as_deref(), hc.stats.as_ref()) {
+        let is_coherence = matches!(
+            qty.to_ascii_lowercase().as_str(),
+            "coherence" | "insar_coherence" | "interferometric_coherence"
+        );
+        let out_of_range = stats
+            .min
+            .is_some_and(|v| !v.is_finite() || v < -1e-5)
+            || stats
+                .max
+                .is_some_and(|v| !v.is_finite() || v > 1.0 + 1e-5);
+        if is_coherence && out_of_range {
+            findings.push(PhysicsFinding {
+                rule_id: "PHY-SAR-005".to_owned(),
+                domain: PhysicsDomain::Sar,
+                stage: PhysicsStage::PostProbe,
+                severity: GuardrailSeverity::Block,
+                artifact_rel_path: Some(art.rel_path.clone()),
+                observed: json!({
+                    "physical_quantity": qty,
+                    "min": stats.min,
+                    "max": stats.max,
+                    "expected_range": [0.0, 1.0]
+                }),
+                message: format!(
+                    "Physical range violation for {qty} in '{}': observed [{:?}, {:?}] exceeds [0.0, 1.0].",
+                    art.rel_path, stats.min, stats.max
+                ),
+                repair_hint: Some(RepairHint {
+                    action: "enforce_coherence_bounds".to_owned(),
+                    target_symbol: Some(qty.to_owned()),
+                    suggested_snippet: None,
+                    parameters: json!({ "expected_range": [0.0, 1.0] }),
+                }),
+            });
+        }
+    }
     if let Some(coh) = art.sar_mean_coherence {
-        if coh.is_finite() && coh < 0.2 {
+        if !coh.is_finite() || !(-1e-5..=1.0 + 1e-5).contains(&coh) {
+            findings.push(PhysicsFinding {
+                rule_id: "PHY-SAR-005".to_owned(),
+                domain: PhysicsDomain::Sar,
+                stage: PhysicsStage::PostProbe,
+                severity: GuardrailSeverity::Block,
+                artifact_rel_path: Some(art.rel_path.clone()),
+                observed: json!({
+                    "mean_coherence": coh,
+                    "expected_range": [0.0, 1.0]
+                }),
+                message: format!(
+                    "Post-flight SAR coherence on '{}' ({coh}) falls outside physical bounds [0.0, 1.0].",
+                    art.rel_path
+                ),
+                repair_hint: Some(RepairHint {
+                    action: "enforce_coherence_bounds".to_owned(),
+                    target_symbol: Some("sar_mean_coherence".to_owned()),
+                    suggested_snippet: None,
+                    parameters: json!({ "expected_range": [0.0, 1.0] }),
+                }),
+            });
+        } else if coh < 0.2 {
             findings.push(PhysicsFinding {
                 rule_id: "PHY-SAR-005".to_owned(),
                 domain: PhysicsDomain::Sar,
@@ -2457,5 +2539,93 @@ area_m2, _ = geod.geometry_area_perimeter(poly)
         assert!(b_next.allowed);
         assert_eq!(b_next.attempt, 2);
         assert_eq!(breaker.total_attempts(), 3);
+    }
+
+    #[test]
+    fn sar_coherence_bounds_block_out_of_range_and_preserve_low_coherence_warning() {
+        for bad_coh in [1.25, -0.15, f64::NAN] {
+            let pre = evaluate_preflight(&PhysicsPreflightContext {
+                script_rel_path: Some("scripts/insar_coh.py".into()),
+                sar_scenes: vec![SarSceneMeta {
+                    scene_id: "S1A_BAD".into(),
+                    mean_coherence: Some(bad_coh),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            assert!(!pre.passed && pre.has_blocking(), "preflight {bad_coh}: {pre:?}");
+            assert!(pre.findings.iter().any(|f| {
+                f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
+            }));
+
+            let post_scalar = evaluate_postflight(&[PostflightArtifactContext {
+                rel_path: "scratch/outputs/coh.tif".into(),
+                health_check: healthy_check(Some("EPSG:32650"), 0.9, 0.2, 0.8),
+                vertical_datum: None,
+                is_cross_source_dem_diff: false,
+                is_constant_mask_expected: false,
+                physical_quantity: None,
+                sar_mean_coherence: Some(bad_coh),
+                sar_phase_closure_median_rad: None,
+                sar_phase_closure_valid_pixels: None,
+            }]);
+            assert!(
+                !post_scalar.passed && post_scalar.has_blocking(),
+                "postflight scalar {bad_coh}: {post_scalar:?}"
+            );
+            assert!(post_scalar.findings.iter().any(|f| {
+                f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
+            }));
+        }
+
+        for qty in ["coherence", "insar_coherence", "interferometric_coherence"] {
+            for (lo, hi) in [(0.12, 1.25), (-0.15, 0.72)] {
+                let post_stats = evaluate_postflight(&[PostflightArtifactContext {
+                    rel_path: "scratch/outputs/coh_stats.tif".into(),
+                    health_check: healthy_check(Some("EPSG:32650"), 0.9, lo, hi),
+                    vertical_datum: None,
+                    is_cross_source_dem_diff: false,
+                    is_constant_mask_expected: false,
+                    physical_quantity: Some(qty.into()),
+                    sar_mean_coherence: None,
+                    sar_phase_closure_median_rad: None,
+                    sar_phase_closure_valid_pixels: None,
+                }]);
+                assert!(
+                    !post_stats.passed && post_stats.has_blocking(),
+                    "postflight stats {qty} [{lo}, {hi}]: {post_stats:?}"
+                );
+                assert!(post_stats.findings.iter().any(|f| {
+                    f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
+                }));
+            }
+        }
+
+        let low_pre = evaluate_preflight(&PhysicsPreflightContext {
+            script_rel_path: Some("scripts/insar_coh.py".into()),
+            sar_scenes: vec![SarSceneMeta {
+                scene_id: "S1A_LOW".into(),
+                mean_coherence: Some(0.14),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(low_pre.passed && low_pre.has_warnings());
+        assert!(low_pre.findings.iter().any(|f| {
+            f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Warn
+        }));
+
+        let clean_post = evaluate_postflight(&[PostflightArtifactContext {
+            rel_path: "scratch/outputs/coh_ok.tif".into(),
+            health_check: healthy_check(Some("EPSG:32650"), 0.95, 0.0, 1.0),
+            vertical_datum: None,
+            is_cross_source_dem_diff: false,
+            is_constant_mask_expected: false,
+            physical_quantity: Some("insar_coherence".into()),
+            sar_mean_coherence: Some(0.68),
+            sar_phase_closure_median_rad: None,
+            sar_phase_closure_valid_pixels: None,
+        }]);
+        assert!(clean_post.passed && clean_post.findings.is_empty(), "{clean_post:?}");
     }
 }

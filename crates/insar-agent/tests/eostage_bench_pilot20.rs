@@ -127,3 +127,58 @@ fn pilot20_suite_passes_all_20_cases_roundtrips_json_and_is_deterministic() {
         assert_eq!(c1.diagnostic, c2.diagnostic);
     }
 }
+
+#[test]
+fn pilot20_suite_isolates_consecutive_runs_on_same_temp_root_with_zero_leftovers() {
+    let same_ws = TempWorkspace::new("same-root");
+    let first = run_pilot20_suite(same_ws.path());
+    let second = run_pilot20_suite(same_ws.path());
+
+    assert_eq!(first.passed_cases, PILOT20_TOTAL_CASES);
+    assert_eq!(second.passed_cases, PILOT20_TOTAL_CASES);
+    assert!((first.pass_rate - 1.0).abs() < f64::EPSILON);
+    assert!((second.pass_rate - 1.0).abs() < f64::EPSILON);
+    assert_eq!(first.domains, second.domains);
+
+    for (c1, c2) in first.cases.iter().zip(second.cases.iter()) {
+        assert_eq!(c1.case_id, c2.case_id);
+        assert_eq!(c1.domain, c2.domain);
+        assert!(c1.passed && c2.passed);
+        assert_eq!(c1.assertions_passed, c2.assertions_passed);
+        assert_eq!(c1.assertions_total, c2.assertions_total);
+        assert_eq!(c1.diagnostic, c2.diagnostic);
+    }
+
+    let leftovers: Vec<_> = fs::read_dir(same_ws.path())
+        .expect("read shared temp_root directory")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected zero leftover run directories under shared temp_root, found: {leftovers:?}"
+    );
+}
+
+#[test]
+fn pilot20_suite_fails_closed_without_panicking_when_temp_root_is_unwritable_file() {
+    let ws = TempWorkspace::new("unwritable-root");
+    let regular_file = ws.path().join("not_a_directory");
+    fs::write(&regular_file, b"regular-file-blocker").expect("create regular file temp_root");
+
+    let scorecard = run_pilot20_suite(&regular_file);
+    assert_eq!(scorecard.schema_version, PILOT20_SCHEMA_VERSION);
+    assert_eq!(scorecard.total_cases, PILOT20_TOTAL_CASES);
+    assert_eq!(scorecard.passed_cases, 0);
+    assert!((scorecard.pass_rate - 0.0).abs() < f64::EPSILON);
+
+    for rollup in &scorecard.domains {
+        assert_eq!(rollup.total_cases, PILOT20_CASES_PER_DOMAIN);
+        assert_eq!(rollup.passed_cases, 0);
+        assert!((rollup.pass_rate - 0.0).abs() < f64::EPSILON);
+    }
+    for case in &scorecard.cases {
+        assert!(!case.passed);
+        assert_eq!(case.assertions_passed, 0);
+        assert!(case.assertions_total > 0);
+        assert!(case.diagnostic.is_some());
+    }
+}
