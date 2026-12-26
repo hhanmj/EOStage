@@ -1,0 +1,384 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eostage.local/contracts/v3/declarative-catalog-plugin.v1.json",
+  "title": "EOStage Declarative Catalog Plugin Manifest v1",
+  "description": "Declarative manifest schema for SSRF-hardened, bbox-first STAC API v1 and HTTP JSON catalog plugins in EOStage.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "name",
+    "provider",
+    "domain",
+    "license",
+    "protocol",
+    "endpoint",
+    "auth",
+    "query_policy",
+    "result_mapping",
+    "collections"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "eostage.catalog-plugin.v1"
+    },
+    "id": {
+      "type": "string",
+      "description": "Unique lowercase plugin identifier. Must not contain '..' path traversal sequences.",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+      "minLength": 2,
+      "maxLength": 64
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "provider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "domain": {
+      "type": "string",
+      "description": "Scientific observation domain (e.g. optical, sar, elevation, thermal, hyperspectral, geophysical).",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "vertical_datum": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Optional vertical reference datum for elevation or height products (e.g. EGM2008, NAVD88, WGS84).",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 512
+    },
+    "protocol": {
+      "type": "string",
+      "enum": [
+        "stac_api_v1",
+        "http_json_template"
+      ]
+    },
+    "endpoint": {
+      "$ref": "#/$defs/endpoint_spec"
+    },
+    "auth": {
+      "$ref": "#/$defs/auth_spec"
+    },
+    "query_policy": {
+      "$ref": "#/$defs/query_policy"
+    },
+    "result_mapping": {
+      "$ref": "#/$defs/result_mapping"
+    },
+    "pagination": {
+      "$ref": "#/$defs/pagination_spec"
+    },
+    "collections": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      }
+    }
+  },
+  "$defs": {
+    "endpoint_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "base_url"
+      ],
+      "properties": {
+        "base_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[^\\s]+$",
+          "minLength": 10,
+          "maxLength": 512
+        },
+        "search_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "GET",
+            "POST",
+            null
+          ]
+        },
+        "allowed_hosts": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          }
+        },
+        "query_template": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "URL path/query template for http_json_template protocol. Only whitelisted placeholders ({west}, {south}, {east}, {north}, {start_date}, {end_date}, {limit}, {cursor}, {collection}) are permitted.",
+          "maxLength": 1024
+        },
+        "headers": {
+          "type": "object",
+          "description": "Optional non-secret static HTTP request headers.",
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "auth_spec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "env_var"
+          ],
+          "properties": {
+            "type": {
+              "const": "bearer_env"
+            },
+            "env_var": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "header_name",
+            "env_var"
+          ],
+          "properties": {
+            "type": {
+              "const": "header_env"
+            },
+            "header_name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "env_var": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+            },
+            "prefix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "param_name",
+            "env_var"
+          ],
+          "properties": {
+            "type": {
+              "const": "query_param_env"
+            },
+            "param_name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "env_var": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+            }
+          }
+        }
+      ]
+    },
+    "query_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bbox_first",
+        "max_limit",
+        "supports_datetime",
+        "supports_collections"
+      ],
+      "properties": {
+        "bbox_first": {
+          "type": "boolean",
+          "const": true,
+          "description": "Mandatory bbox-first remote query policy; raw multi-vertex polygons are never transmitted to remote endpoints."
+        },
+        "max_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "supports_datetime": {
+          "type": "boolean"
+        },
+        "supports_collections": {
+          "type": "boolean"
+        }
+      }
+    },
+    "result_mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items_path",
+        "id"
+      ],
+      "properties": {
+        "items_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "collection": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "datetime": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "bbox": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "geometry": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "assets_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "download_asset_keys": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "cloud_cover": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "next_cursor_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        }
+      }
+    },
+    "pagination_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "style"
+      ],
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": [
+            "none",
+            "cursor",
+            "stac_token",
+            "next_link"
+          ]
+        },
+        "cursor_param": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64
+        }
+      }
+    }
+  }
+}

@@ -3,6 +3,7 @@ pub mod bhoonidhi;
 pub mod boundary;
 pub mod catalog;
 pub mod cdse;
+pub mod declarative_catalog;
 pub mod diagnostics;
 pub mod gacos_artifact;
 pub mod gacos_delivery;
