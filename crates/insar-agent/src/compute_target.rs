@@ -391,10 +391,7 @@ fn is_disallowed_remote_host(host: &str) -> bool {
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
+                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast()
             }
             IpAddr::V6(v6) => {
                 let seg0 = v6.segments()[0];
@@ -733,9 +730,10 @@ impl DataUri {
                 Some(ep) if !ep.eq_ignore_ascii_case(cluster) => DataLocality::RemoteFetchRequired,
                 _ => DataLocality::CoLocatedReadOnly,
             },
-            (Self::Gee { .. } | Self::Stac { .. } | Self::S3 { .. }, ComputeTargetKind::CloudGee) => {
-                DataLocality::CloudNative
-            }
+            (
+                Self::Gee { .. } | Self::Stac { .. } | Self::S3 { .. },
+                ComputeTargetKind::CloudGee,
+            ) => DataLocality::CloudNative,
             _ => DataLocality::RemoteFetchRequired,
         }
     }
@@ -921,9 +919,7 @@ fn validate_extra_env(
                 "environment variable '{k}' is blocked"
             )));
         }
-        if !k
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        if !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || k.starts_with(|c: char| c.is_ascii_digit())
         {
             return Err(ComputeTargetError::SecurityRejected(format!(
@@ -1102,7 +1098,8 @@ fn validate_common_job_spec(spec: &ComputeJobSpec) -> Result<(), ComputeTargetEr
     }
     if !is_valid_strict_identifier(&spec.job_name) {
         return Err(ComputeTargetError::SecurityRejected(
-            "job_name must be 1..=64 ASCII alphanumeric/dot/underscore/hyphen characters".to_owned(),
+            "job_name must be 1..=64 ASCII alphanumeric/dot/underscore/hyphen characters"
+                .to_owned(),
         ));
     }
     spec.script_uri
@@ -1182,7 +1179,10 @@ impl LocalHostTarget {
         }
     }
 
-    pub fn plan_job(&self, spec: &ComputeJobSpec) -> Result<ComputeExecutionPlan, ComputeTargetError> {
+    pub fn plan_job(
+        &self,
+        spec: &ComputeJobSpec,
+    ) -> Result<ComputeExecutionPlan, ComputeTargetError> {
         self.validate()?;
         validate_common_job_spec(spec)?;
         if spec.walltime_sec > self.max_walltime_sec {
@@ -1407,7 +1407,10 @@ impl RemoteSshTarget {
     /// Builds a hardened dry-run SSH execution plan with POSIX single-quote
     /// escaping (`shell_single_quote`), strict OpenSSH safety options, and
     /// read-only mount verification. Never uses `sh -c` with interpolated strings.
-    pub fn plan_job(&self, spec: &ComputeJobSpec) -> Result<ComputeExecutionPlan, ComputeTargetError> {
+    pub fn plan_job(
+        &self,
+        spec: &ComputeJobSpec,
+    ) -> Result<ComputeExecutionPlan, ComputeTargetError> {
         self.validate()?;
         validate_common_job_spec(spec)?;
         if spec.walltime_sec > self.max_walltime_sec {
@@ -1708,7 +1711,10 @@ impl SlurmTarget {
         Ok(path.clone())
     }
 
-    pub fn plan_job(&self, spec: &ComputeJobSpec) -> Result<ComputeExecutionPlan, ComputeTargetError> {
+    pub fn plan_job(
+        &self,
+        spec: &ComputeJobSpec,
+    ) -> Result<ComputeExecutionPlan, ComputeTargetError> {
         self.plan_job_with_overrides(spec, None)
     }
 
@@ -1959,7 +1965,6 @@ pub struct SlurmJobStatusRecord {
 /// `TIMEOUT`, `OUT_OF_MEMORY`, etc.) to canonical `ComputeJobState`.
 pub fn parse_slurm_state(raw: &str) -> ComputeJobState {
     let token = raw
-        .trim()
         .split_whitespace()
         .next()
         .unwrap_or("")
@@ -2121,7 +2126,10 @@ impl CloudGeeTarget {
         }
     }
 
-    pub fn plan_job(&self, spec: &ComputeJobSpec) -> Result<ComputeExecutionPlan, ComputeTargetError> {
+    pub fn plan_job(
+        &self,
+        spec: &ComputeJobSpec,
+    ) -> Result<ComputeExecutionPlan, ComputeTargetError> {
         self.validate()?;
         validate_common_job_spec(spec)?;
         if spec.walltime_sec > self.max_walltime_sec {
@@ -2231,7 +2239,10 @@ impl RegisteredComputeTarget {
         }
     }
 
-    pub fn plan_job(&self, spec: &ComputeJobSpec) -> Result<ComputeExecutionPlan, ComputeTargetError> {
+    pub fn plan_job(
+        &self,
+        spec: &ComputeJobSpec,
+    ) -> Result<ComputeExecutionPlan, ComputeTargetError> {
         match self {
             Self::LocalHost(t) => t.plan_job(spec),
             Self::RemoteSsh(t) => t.plan_job(spec),
@@ -2367,10 +2378,8 @@ impl ComputeTargetRegistry {
             let mut remote_fetch_count = 0usize;
 
             for uri in uris {
-                let loc = uri.data_gravity_locality_for_endpoint(
-                    caps.kind,
-                    caps.endpoint_id.as_deref(),
-                );
+                let loc =
+                    uri.data_gravity_locality_for_endpoint(caps.kind, caps.endpoint_id.as_deref());
                 match loc {
                     DataLocality::CoLocatedReadOnly => {
                         score += 120;
@@ -2527,7 +2536,10 @@ mod tests {
             user: "researcher".to_owned(),
             allowed_hosts: vec!["gpu01.geolab.example.edu".to_owned()],
             allowed_ports: vec![22, 2222],
-            allowed_remote_roots: vec!["/data/sar_archive".to_owned(), "/scratch/eostage".to_owned()],
+            allowed_remote_roots: vec![
+                "/data/sar_archive".to_owned(),
+                "/scratch/eostage".to_owned(),
+            ],
             python_bin: "/opt/miniforge3/envs/insar/bin/python3".to_owned(),
             connect_timeout_sec: 15,
             known_hosts_file: Some("/etc/ssh/known_hosts".to_owned()),
@@ -2625,7 +2637,8 @@ mod tests {
             DataLocality::RemoteFetchRequired
         );
 
-        let ssh = DataUri::parse("ssh://researcher@gpu01.geolab.example.edu:2222/data/sar").unwrap();
+        let ssh =
+            DataUri::parse("ssh://researcher@gpu01.geolab.example.edu:2222/data/sar").unwrap();
         assert_eq!(
             ssh.canonical_uri(),
             "ssh://researcher@gpu01.geolab.example.edu:2222/data/sar"
@@ -2667,7 +2680,10 @@ mod tests {
         );
 
         let s3 = DataUri::parse("s3://copernicus-dem-30m/tiles/n37e036.tif").unwrap();
-        assert_eq!(s3.canonical_uri(), "s3://copernicus-dem-30m/tiles/n37e036.tif");
+        assert_eq!(
+            s3.canonical_uri(),
+            "s3://copernicus-dem-30m/tiles/n37e036.tif"
+        );
         assert_eq!(
             s3.data_gravity_locality(&ComputeTargetKind::CloudGee),
             DataLocality::CloudNative
@@ -2985,10 +3001,10 @@ mod tests {
         assert!(!rec_slurm.estimated_transfer_required);
 
         // 500 GiB SSH archive on gpu01 must route to lab-gpu-01, NEVER LocalHost.
-        let ssh_uris = vec![
-            DataUri::parse("ssh://researcher@gpu01.geolab.example.edu:2222/data/sar_archive/t42")
-                .unwrap(),
-        ];
+        let ssh_uris = vec![DataUri::parse(
+            "ssh://researcher@gpu01.geolab.example.edu:2222/data/sar_archive/t42",
+        )
+        .unwrap()];
         let rec_ssh = reg
             .recommend_target(
                 &ssh_uris,

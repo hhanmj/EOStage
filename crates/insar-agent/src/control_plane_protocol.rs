@@ -87,7 +87,7 @@ pub fn is_loopback_host(host: &str) -> bool {
     }
     unbracketed
         .parse::<IpAddr>()
-        .is_ok_and(IpAddr::is_loopback)
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl ControlPlaneBindPolicy {
@@ -101,7 +101,9 @@ impl ControlPlaneBindPolicy {
 
     pub fn validate(&self) -> Result<(), ControlPlaneProtocolError> {
         let host = self.host.trim();
-        if host.is_empty() || host.chars().any(char::is_control) || host.contains(char::is_whitespace)
+        if host.is_empty()
+            || host.chars().any(char::is_control)
+            || host.contains(char::is_whitespace)
         {
             return Err(ControlPlaneProtocolError::InvalidBindConfig(
                 "bind host is empty or contains invalid characters".to_owned(),
@@ -434,10 +436,7 @@ impl ControlPlaneRequest {
 
     pub fn parse_typed(&self) -> Result<TypedControlPlaneRequest, JsonRpcError> {
         if let Err(err) = self.validate() {
-            return Err(JsonRpcError::new(
-                JSON_RPC_INVALID_REQUEST,
-                err.to_string(),
-            ));
+            return Err(JsonRpcError::new(JSON_RPC_INVALID_REQUEST, err.to_string()));
         }
         let params_val = if self.params.is_null() {
             Value::Object(serde_json::Map::new())
@@ -738,7 +737,7 @@ mod tests {
         assert!(BearerTokenAuth::new("too-short").is_err());
         assert!(BearerTokenAuth::new("token with spaces 12345678901234567890").is_err());
 
-        let secret = "eostage_tok_0123456789abcdef0123456789abcdef";
+        let secret = "test_eostage_tok_0123456789abcdef01234567";
         let auth = BearerTokenAuth::new(secret).unwrap();
 
         // Debug output must never leak the raw secret.
