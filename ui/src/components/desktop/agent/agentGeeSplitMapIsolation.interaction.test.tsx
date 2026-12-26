@@ -306,9 +306,14 @@ test("F01: Agent GeeScriptConfirmCard push-to-map & swipe renders in agent:${ses
       agentPane.querySelector('[data-testid="gee-map-hud"]') !== null,
       "点击推送到地图后，Agent 右侧分屏地图必须真实渲染出 GEE 图层控制 HUD（不再掉入推图黑洞）"
     );
+    assert.equal(
+      agentPane.querySelector('[data-testid="gee-layer-stack-panel"]'),
+      null,
+      "Agent 右侧分屏地图不得再渲染重复竞争的底部 gee-layer-stack-panel，统一由 GisLayerManagerPanel 管理"
+    );
     assert.ok(
-      agentPane.querySelector('[data-testid="gee-layer-stack-panel"]') !== null,
-      "Agent 右侧分屏地图应展开显示当前会话的 GEE 图层栈面板"
+      agentPane.querySelector('[data-testid="raster-colorbar-legend-card"]') !== null,
+      "带色带元数据的栅格推送后，Agent 分屏地图应渲染可折叠色带图例卡"
     );
   });
   assert.ok(

@@ -1,17 +1,21 @@
-import { useId, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   ChevronDown,
+  Crosshair,
   Eraser,
   Eye,
   EyeOff,
   Globe2,
   GripVertical,
   Layers3,
+  Loader2,
   LocateFixed,
   Map as MapIcon,
+  MapPinned,
+  Palette,
   PencilRuler,
   Pin,
   PinOff,
@@ -19,6 +23,15 @@ import {
 } from "lucide-react";
 import type { Bbox } from "@/lib/bridge";
 import { useI18n } from "@/i18n";
+import { splitFilenameMiddle } from "@/lib/filenameTruncate";
+import {
+  GEE_PALETTE_PRESETS,
+  geeRestyleLayer,
+  resolveSessionIdFromWorkspaceId,
+  updateGeeMapLayer,
+  type GeeMapLayerItem,
+} from "@/lib/geeCloudSuiteClient";
+import type { MapLayerSourceKind } from "@/lib/mapLayers/types";
 import { cn } from "@/lib/utils";
 import {
   assignSwipeSlot,
@@ -26,24 +39,26 @@ import {
   clearSwipe,
   getMapLayerStoreSnapshot,
   isLayerEffectivelyVisible,
-  moveLayerByDelta,
   removeLayer,
   reorderLayer,
   requestZoomToLayer,
   selectOrderedLayers,
   selectWorkspaceState,
-  setGroupVisibility,
   setLayerOpacity,
   setLayerPinned,
   setLayerVisibility,
   setSwipePosition,
   subscribeMapLayerStore,
-  type MapLayerGroup,
   type MapLayerOrigin,
   type MapLayerPersistence,
   type MapLayerRecord,
   type MapWorkspaceId,
 } from "@/lib/mapLayerStore";
+import {
+  formatColorbarTickValue,
+  normalizePaletteColor,
+  stripStaticDemReducerSuffix,
+} from "./RasterColorbarLegendCard";
 
 export interface GisLayerManagerPanelProps {
   workspaceId: MapWorkspaceId;
@@ -65,6 +80,12 @@ export interface GisLayerManagerPanelProps {
    */
   swipeSupported?: boolean;
   onFocusBounds?: (bbox: Bbox) => void;
+  /** Sets a vector/polygon or bounded layer as the active workspace study AOI. */
+  onSetLayerAsAoi?: (layer: MapLayerRecord) => void;
+  /** Whether pixel/coordinate probe mode is currently active. */
+  probeModeActive?: boolean;
+  /** Toggles pixel/coordinate probe mode on the map canvas. */
+  onToggleProbeMode?: () => void;
   onToggleGeeLayer?: (geeLayerId: string, visible: boolean) => void;
   onOpacityGeeLayer?: (geeLayerId: string, opacity: number) => void;
   onPinGeeLayer?: (geeLayerId: string, pinned: boolean) => void;
@@ -92,6 +113,79 @@ export interface GisLayerManagerPanelProps {
   editingVertices?: boolean;
   /** Toggles interactive AOI vertex-edit mode from the `aoi:active` layer row. */
   onToggleEditVertices?: () => void;
+  /**
+   * True when a bottom-left RasterColorbarLegendCard is mounted on the map
+   * canvas, tightening the panel's vertical cap so the footer never collides
+   * with the colorbar card.
+   */
+  hasColorbarLegend?: boolean;
+}
+
+type LayerManagerGroupKey = MapLayerSourceKind | "study_area_vector";
+
+const SOURCE_KIND_GROUP_ORDER: readonly LayerManagerGroupKey[] = [
+  "local_file",
+  "gee_cloud",
+  "geo_compute",
+  "study_area_vector",
+  "catalog_overlay",
+  "insar_deck",
+];
+
+function resolveLayerSourceKindGroup(layer: MapLayerRecord): LayerManagerGroupKey {
+  if (layer.origin === "local" || layer.kind === "local_artifact") {
+    return "local_file";
+  }
+  if (layer.origin === "gee") {
+    return "gee_cloud";
+  }
+  if (layer.origin === "geo_compute") {
+    return "geo_compute";
+  }
+  if (layer.origin === "aoi" || layer.kind === "aoi") {
+    return "study_area_vector";
+  }
+  if (
+    layer.id.startsWith("insar:") ||
+    (layer.subtitle ?? "").trim().toLowerCase() === "insar_deck"
+  ) {
+    return "insar_deck";
+  }
+  return "catalog_overlay";
+}
+
+function sourceKindGroupLabelKey(sourceKind: LayerManagerGroupKey) {
+  switch (sourceKind) {
+    case "local_file":
+      return "panels.map.layerManagerGroupLocalFile" as const;
+    case "gee_cloud":
+      return "panels.map.layerManagerGroupGeeCloud" as const;
+    case "geo_compute":
+      return "panels.map.layerManagerGroupGeoCompute" as const;
+    case "study_area_vector":
+      return "panels.map.layerManagerGroupStudyAreaVector" as const;
+    case "catalog_overlay":
+      return "panels.map.layerManagerGroupCatalogOverlay" as const;
+    case "insar_deck":
+      return "panels.map.layerManagerGroupInsarDeck" as const;
+  }
+}
+
+function resolveLayerSwatchColor(layer: MapLayerRecord): string {
+  const itemColor = layer.legend.items?.[0]?.color;
+  if (typeof itemColor === "string" && itemColor.trim().length > 0) {
+    return normalizePaletteColor(itemColor);
+  }
+  const palette = layer.legend.continuous?.palette;
+  if (Array.isArray(palette) && palette.length > 0) {
+    const lastValid = [...palette]
+      .reverse()
+      .find((entry) => typeof entry === "string" && entry.trim().length > 0);
+    if (lastValid) {
+      return normalizePaletteColor(lastValid);
+    }
+  }
+  return "#94a3b8";
 }
 
 function originLabelKey(origin: MapLayerOrigin) {
@@ -198,18 +292,41 @@ function persistenceLabelKey(persistence: MapLayerPersistence) {
   }
 }
 
+function hasValidLayerBbox(bbox: Bbox | null | undefined): bbox is Bbox {
+  if (!bbox) return false;
+  return (
+    Number.isFinite(bbox.west) &&
+    Number.isFinite(bbox.south) &&
+    Number.isFinite(bbox.east) &&
+    Number.isFinite(bbox.north) &&
+    bbox.west < bbox.east &&
+    bbox.south < bbox.north
+  );
+}
+
 function LayerLegendStrip({
   layer,
   legendLabel,
   continuousLabel,
+  suppressContinuous,
 }: {
   layer: MapLayerRecord;
   legendLabel: string;
   continuousLabel: string;
+  suppressContinuous?: boolean;
 }) {
   const { continuous, items } = layer.legend;
-  if (continuous && continuous.palette.length > 0) {
-    const gradient = `linear-gradient(90deg, ${continuous.palette.join(", ")})`;
+  if (
+    !suppressContinuous &&
+    continuous &&
+    Array.isArray(continuous.palette) &&
+    continuous.palette.length >= 2 &&
+    continuous.palette.every((c) => typeof c === "string" && c.trim().length > 0) &&
+    Number.isFinite(continuous.min) &&
+    Number.isFinite(continuous.max)
+  ) {
+    const normalizedPalette = continuous.palette.map((c) => normalizePaletteColor(c));
+    const gradient = `linear-gradient(90deg, ${normalizedPalette.join(", ")})`;
     return (
       <div
         data-testid="gis-layer-legend"
@@ -227,8 +344,8 @@ function LayerLegendStrip({
           style={{ background: gradient, opacity: Math.max(0.15, layer.opacity) }}
         />
         <div className="mt-1 flex items-center justify-between text-xs tabular-nums text-sp-text-muted">
-          <span>{continuous.min}</span>
-          <span>{continuous.max}</span>
+          <span>{formatColorbarTickValue(continuous.min)}</span>
+          <span>{formatColorbarTickValue(continuous.max)}</span>
         </div>
       </div>
     );
@@ -258,15 +375,16 @@ function LayerLegendStrip({
   );
 }
 
-/** Kindsmanaged by the panel footer strip instead of stack rows. */
+/** Kinds managed by the panel footer strip instead of stack rows. */
 const FOOTER_MANAGED_KINDS = new Set<MapLayerRecord["kind"]>(["basemap", "place_labels", "terrain"]);
 
 /**
- * Production Variant A GIS Layer Manager:
- * Floating collapsible grouped layer stack with inline per-layer accordion
- * controls (visibility, opacity, drag & button reorder, pin clear-protection,
- * zoom-to-layer, conditional L/R swipe, remove/clear, and linked legend) plus
- * a compact footer strip for basemap / place labels / 3D terrain.
+ * Unified workspace-scoped GIS Layer Manager:
+ * Groups layers cleanly by `sourceKind` (`local_file`, `gee_cloud`, `geo_compute`,
+ * `catalog_overlay`, `insar_deck`) with middle-ellipsis filename truncation,
+ * drag-and-drop + keyboard Z-order reordering, polished 14px circular-thumb
+ * opacity slider, one-click Zoom to Layer & Set as AOI actions, conditional L/R
+ * swipe slots, pixel probe toggle, and collapsible basemap footer.
  */
 export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   const { t } = useI18n();
@@ -282,9 +400,13 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   );
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<MapLayerGroup, boolean>>({
-    overlay: false,
-    vector: false,
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<LayerManagerGroupKey, boolean>>({
+    local_file: false,
+    gee_cloud: false,
+    geo_compute: false,
+    study_area_vector: false,
+    catalog_overlay: false,
+    insar_deck: false,
   });
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -310,8 +432,6 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   const syncGeeSwipeIfApplicable = (nextLeftId: string | null, nextRightId: string | null, nextPos: number) => {
     const leftGee = nextLeftId ? workspace.layersById[nextLeftId]?.source.geeLayerId ?? null : null;
     const rightGee = nextRightId ? workspace.layersById[nextRightId]?.source.geeLayerId ?? null : null;
-    // Always notify (including the both-null case): replacing both sides with
-    // non-GEE layers must clear the mirrored cloud.swipe instead of leaving it stale.
     props.onSwipeGeeChange?.({
       enabled: Boolean(leftGee && rightGee && leftGee !== rightGee),
       leftLayerId: leftGee,
@@ -320,8 +440,8 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     });
   };
 
-  const handleToggleVisible = (layer: MapLayerRecord) => {
-    const nextVisible = !layer.visible;
+  const applyLayerVisibility = (layer: MapLayerRecord, nextVisible: boolean) => {
+    if (layer.visible === nextVisible) return;
     setLayerVisibility(props.workspaceId, layer.id, nextVisible);
     if (layer.source.geeLayerId) {
       props.onToggleGeeLayer?.(layer.source.geeLayerId, nextVisible);
@@ -331,6 +451,16 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     }
     if (layer.kind === "dem_geodata") {
       props.onToggleGeodataVisible?.(nextVisible);
+    }
+  };
+
+  const handleToggleVisible = (layer: MapLayerRecord) => {
+    applyLayerVisibility(layer, !layer.visible);
+  };
+
+  const handleToggleSourceKindGroupVisible = (groupLayers: MapLayerRecord[], nextVisible: boolean) => {
+    for (const layer of groupLayers) {
+      applyLayerVisibility(layer, nextVisible);
     }
   };
 
@@ -383,7 +513,6 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     if (cleared.includes("geodata:active")) {
       props.onClearGeodataOverlay?.();
     }
-    // Per-ID removal: only the unpinned preview IDs are dropped; pinned previews survive.
     for (const id of cleared) {
       if (!id.startsWith("preview:")) continue;
       const sceneId = id.slice("preview:".length).split(":")[0] ?? "";
@@ -423,45 +552,188 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     });
   };
 
-  const renderLayerRow = (layer: MapLayerRecord) => {
-    const globalIndex = orderedLayers.findIndex((item) => item.id === layer.id);
+  const [restyleOpenId, setRestyleOpenId] = useState<string | null>(null);
+  const [restyleMin, setRestyleMin] = useState<string>("");
+  const [restyleMax, setRestyleMax] = useState<string>("");
+  const [restylePalette, setRestylePalette] = useState<string[]>([]);
+  const [restyleBusyId, setRestyleBusyId] = useState<string | null>(null);
+  const [restyleError, setRestyleError] = useState<string | null>(null);
+  const restyleReqSeqRef = useRef(0);
+  const restyleOpenIdRef = useRef<string | null>(null);
+  restyleOpenIdRef.current = restyleOpenId;
+  const sessionId = resolveSessionIdFromWorkspaceId(props.workspaceId);
+
+  useEffect(() => {
+    restyleReqSeqRef.current += 1;
+    setRestyleOpenId(null);
+    setRestyleBusyId(null);
+    setRestyleError(null);
+  }, [props.workspaceId]);
+
+  const openRestyleFor = (geeLayer: GeeMapLayerItem) => {
+    if (geeLayer.operation === "before" || geeLayer.operation === "after") return;
+    if (restyleOpenId === geeLayer.id) {
+      setRestyleOpenId(null);
+      setRestyleError(null);
+      return;
+    }
+    setRestyleOpenId(geeLayer.id);
+    setRestyleMin(String(Number(geeLayer.visMin ?? 0).toFixed(2)));
+    setRestyleMax(String(Number(geeLayer.visMax ?? 1).toFixed(2)));
+    // Preserve empty palette on multi-band RGB composites so stretch-only restyle
+    // never injects single-band paletteColors.
+    setRestylePalette(
+      Array.isArray(geeLayer.palette) && geeLayer.palette.length >= 2 ? [...geeLayer.palette] : [],
+    );
+    setRestyleError(null);
+  };
+
+  const applyRestyle = async (geeLayer: GeeMapLayerItem, paletteOverride?: string[]) => {
+    if (!geeLayer.artifactId || geeLayer.operation === "before" || geeLayer.operation === "after") return;
+    const nextMin = Number.parseFloat(restyleMin.trim());
+    const nextMax = Number.parseFloat(restyleMax.trim());
+    if (!Number.isFinite(nextMin) || !Number.isFinite(nextMax) || nextMin >= nextMax) {
+      setRestyleError(t("mapWorkbench.gee.restyleInvalidRange"));
+      return;
+    }
+    const isRgbComposite = !Array.isArray(geeLayer.palette) || geeLayer.palette.length < 2;
+    const nextPalette = isRgbComposite ? [] : paletteOverride ?? restylePalette;
+    const reqSeq = ++restyleReqSeqRef.current;
+    setRestyleBusyId(geeLayer.id);
+    setRestyleError(null);
+    try {
+      const res = await geeRestyleLayer({
+        artifactId: geeLayer.artifactId,
+        sessionId,
+        visMin: nextMin,
+        visMax: nextMax,
+        palette: nextPalette.length >= 2 ? nextPalette : undefined,
+      });
+      updateGeeMapLayer(
+        geeLayer.id,
+        {
+          tileUrlTemplate: res.tile_url_template,
+          visMin: res.vis_min,
+          visMax: res.vis_max,
+          palette: res.palette,
+        },
+        props.workspaceId,
+      );
+      if (restyleReqSeqRef.current === reqSeq && restyleOpenIdRef.current === geeLayer.id) {
+        setRestylePalette(res.palette);
+        setRestyleMin(String(res.vis_min));
+        setRestyleMax(String(res.vis_max));
+      }
+    } catch (err: unknown) {
+      if (restyleReqSeqRef.current === reqSeq && restyleOpenIdRef.current === geeLayer.id) {
+        const msg = err instanceof Error ? err.message : "";
+        setRestyleError(msg || t("mapWorkbench.gee.errorCallFailed"));
+      }
+    } finally {
+      if (restyleReqSeqRef.current === reqSeq) {
+        setRestyleBusyId(null);
+      }
+    }
+  };
+
+  const groupedEntries = SOURCE_KIND_GROUP_ORDER.map((sourceKind) => ({
+    sourceKind,
+    layers: orderedLayers.filter((layer) => resolveLayerSourceKindGroup(layer) === sourceKind),
+  })).filter((entry) => entry.layers.length > 0);
+
+  const handleMoveLayer = (
+    layer: MapLayerRecord,
+    groupLayers: MapLayerRecord[],
+    delta: -1 | 1,
+  ) => {
+    if (!layer.reorderable) return;
+    const idxInGroup = groupLayers.findIndex((item) => item.id === layer.id);
+    const neighborInGroup =
+      idxInGroup >= 0 ? groupLayers[idxInGroup + delta] : undefined;
+    if (neighborInGroup?.reorderable) {
+      reorderLayer(props.workspaceId, layer.id, neighborInGroup.id);
+    }
+  };
+
+  const renderLayerRow = (layer: MapLayerRecord, groupLayers: MapLayerRecord[]) => {
+    const idxInGroup = groupLayers.findIndex((item) => item.id === layer.id);
     const expanded = expandedId === layer.id;
     const effectivelyVisible = isLayerEffectivelyVisible(workspace, layer);
     const isLeft = workspace.swipe.leftLayerId === layer.id;
     const isRight = workspace.swipe.rightLayerId === layer.id;
     const canMoveUp =
       layer.reorderable &&
-      globalIndex > 0 &&
-      Boolean(orderedLayers[globalIndex - 1]?.reorderable);
+      idxInGroup > 0 &&
+      Boolean(groupLayers[idxInGroup - 1]?.reorderable);
     const canMoveDown =
       layer.reorderable &&
-      globalIndex >= 0 &&
-      globalIndex < orderedLayers.length - 1 &&
-      Boolean(orderedLayers[globalIndex + 1]?.reorderable);
-    const swatchColor =
-      layer.legend.items?.[0]?.color ??
-      layer.legend.continuous?.palette?.[layer.legend.continuous.palette.length - 1] ??
-      "#94a3b8";
+      idxInGroup >= 0 &&
+      idxInGroup < groupLayers.length - 1 &&
+      Boolean(groupLayers[idxInGroup + 1]?.reorderable);
+    const rowSourceKind = resolveLayerSourceKindGroup(layer);
+    const geeLayer = layer.source.geeLayerId
+      ? workspace.cloud.layers.find((item) => item.id === layer.source.geeLayerId) ?? null
+      : null;
+    const canRestyleGeeLayer = Boolean(
+      geeLayer?.artifactId &&
+      geeLayer?.tileUrlTemplate &&
+      geeLayer.operation !== "before" &&
+      geeLayer.operation !== "after",
+    );
+    const swatchColor = resolveLayerSwatchColor(layer);
+    const displayTitle = stripStaticDemReducerSuffix(layer.title, layer.subtitle);
     const subtitleLabel = formatLayerSubtitle(layer, t);
+    const hasFileExtension = /\.[A-Za-z0-9]{1,8}$/.test(displayTitle.trim());
+    const [titleHead, titleTail] = hasFileExtension
+      ? splitFilenameMiddle(displayTitle)
+      : [displayTitle, ""];
+    const canSetAsAoi =
+      Boolean(props.onSetLayerAsAoi) &&
+      layer.kind !== "aoi" &&
+      hasValidLayerBbox(layer.source.bbox);
 
     return (
       <section
         key={layer.id}
         data-testid={`gis-layer-row-${layer.id}`}
         data-origin={layer.origin}
+        data-source-kind={rowSourceKind}
         data-visible={effectivelyVisible}
         data-pinned={layer.pinned}
         data-status={layer.status}
         role="listitem"
         draggable={layer.reorderable}
+        onKeyDown={(event) => {
+          if (!layer.reorderable || !event.altKey) return;
+          if (event.key === "ArrowUp" && canMoveUp) {
+            event.preventDefault();
+            handleMoveLayer(layer, groupLayers, -1);
+          } else if (event.key === "ArrowDown" && canMoveDown) {
+            event.preventDefault();
+            handleMoveLayer(layer, groupLayers, 1);
+          }
+        }}
         onDragStart={(event) => {
           if (!layer.reorderable) return;
+          const target = event.target instanceof Element ? event.target : null;
+          if (target?.closest("input, textarea, select, [data-no-drag='true']")) {
+            event.preventDefault();
+            return;
+          }
           setDragId(layer.id);
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("text/plain", layer.id);
         }}
         onDragOver={(event) => {
           if (!dragId || dragId === layer.id || !layer.reorderable) return;
+          const draggedLayer = workspace.layersById[dragId];
+          if (
+            !draggedLayer ||
+            !draggedLayer.reorderable ||
+            resolveLayerSourceKindGroup(draggedLayer) !== rowSourceKind
+          ) {
+            return;
+          }
           event.preventDefault();
           event.dataTransfer.dropEffect = "move";
           if (dragOverId !== layer.id) setDragOverId(layer.id);
@@ -474,8 +746,15 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           const sourceId = dragId || event.dataTransfer.getData("text/plain");
           setDragId(null);
           setDragOverId(null);
-          if (sourceId && sourceId !== layer.id) {
-            reorderLayer(props.workspaceId, sourceId, layer.id);
+          if (sourceId && sourceId !== layer.id && layer.reorderable) {
+            const sourceLayer = workspace.layersById[sourceId];
+            if (
+              sourceLayer &&
+              sourceLayer.reorderable &&
+              resolveLayerSourceKindGroup(sourceLayer) === rowSourceKind
+            ) {
+              reorderLayer(props.workspaceId, sourceId, layer.id);
+            }
           }
         }}
         onDragEnd={() => {
@@ -488,144 +767,195 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
           dragOverId === layer.id && "border-t-2 border-t-sp-accent bg-sp-accent/5",
         )}
       >
-        <div className="flex min-w-0 items-center gap-1 px-1.5 py-1.5">
-          <span
-            className={cn(
-              "inline-flex h-5 w-4 shrink-0 items-center justify-center text-sp-text-muted",
-              layer.reorderable ? "cursor-grab active:cursor-grabbing" : "opacity-25",
-            )}
-            title={
-              layer.reorderable
-                ? t("panels.map.layerManagerDragReorderHint")
-                : t("panels.map.layerManagerFixedLayerHint")
-            }
-            aria-hidden="true"
+        <div className="px-2 py-1.5">
+          <div
+            data-testid={`gis-layer-row-primary-${layer.id}`}
+            className="flex min-w-0 items-center gap-1.5"
           >
-            <GripVertical className="h-3.5 w-3.5" />
-          </span>
-
-          <button
-            type="button"
-            onClick={() => handleToggleVisible(layer)}
-            aria-label={t(
-              layer.visible ? "panels.map.layerManagerHideLayer" : "panels.map.layerManagerShowLayer",
-              { title: layer.title },
-            )}
-            aria-pressed={layer.visible}
-            className={cn(
-              "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm transition-colors hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
-              effectivelyVisible ? "text-sp-text" : "text-sp-text-muted",
-            )}
-          >
-            {effectivelyVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-          </button>
-
-          {layer.status === "error" ? (
-            <AlertTriangle
-              className="h-3.5 w-3.5 shrink-0 text-sp-danger-text"
-              aria-label={t("panels.map.layerManagerLoadError")}
-            />
-          ) : (
-            <span
-              className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/10"
-              style={{ background: swatchColor, opacity: effectivelyVisible ? 1 : 0.35 }}
-            />
-          )}
-
-          <button
-            type="button"
-            onClick={() => setExpandedId(expanded ? null : layer.id)}
-            aria-expanded={expanded}
-            aria-label={t(
-              expanded
-                ? "panels.map.layerManagerCollapseLayer"
-                : "panels.map.layerManagerExpandLayer",
-              { title: layer.title },
-            )}
-            className="min-w-0 flex-1 text-left cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded-sp-sm"
-          >
-            <div className="flex min-w-0 items-center gap-1.5">
+            {layer.reorderable ? (
+              <button
+                type="button"
+                data-testid={`gis-layer-drag-${layer.id}`}
+                aria-label={t("panels.map.layerManagerReorderKeyboardHint")}
+                title={t("panels.map.layerManagerReorderKeyboardHint")}
+                onKeyDown={(event) => {
+                  if (event.key === "ArrowUp" && canMoveUp) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    handleMoveLayer(layer, groupLayers, -1);
+                  } else if (event.key === "ArrowDown" && canMoveDown) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    handleMoveLayer(layer, groupLayers, 1);
+                  }
+                }}
+                className="inline-flex h-5 w-4 shrink-0 items-center justify-center rounded-sp-xs text-sp-text-muted cursor-grab active:cursor-grabbing hover:text-sp-text outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+              >
+                <GripVertical className="h-3.5 w-3.5" />
+              </button>
+            ) : (
               <span
+                className="inline-flex h-5 w-4 shrink-0 items-center justify-center text-sp-text-muted opacity-25"
+                title={t("panels.map.layerManagerFixedLayerHint")}
+                aria-hidden="true"
+              >
+                <GripVertical className="h-3.5 w-3.5" />
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => handleToggleVisible(layer)}
+              aria-label={t(
+                layer.visible ? "panels.map.layerManagerHideLayer" : "panels.map.layerManagerShowLayer",
+                { title: displayTitle },
+              )}
+              aria-pressed={layer.visible}
+              className={cn(
+                "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm transition-colors hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                effectivelyVisible ? "text-sp-text" : "text-sp-text-muted",
+              )}
+            >
+              {effectivelyVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            </button>
+
+            {layer.status === "error" ? (
+              <AlertTriangle
+                className="h-3.5 w-3.5 shrink-0 text-sp-danger-text"
+                aria-label={t("panels.map.layerManagerLoadError")}
+              />
+            ) : (
+              <span
+                data-testid={`gis-layer-swatch-${layer.id}`}
+                data-swatch-color={swatchColor}
+                className="h-2.5 w-2.5 shrink-0 rounded-full border border-sp-line/70"
+                style={{ background: swatchColor, opacity: effectivelyVisible ? 1 : 0.35 }}
+              />
+            )}
+
+            <button
+              type="button"
+              onClick={() => setExpandedId(expanded ? null : layer.id)}
+              aria-expanded={expanded}
+              aria-label={t(
+                expanded
+                  ? "panels.map.layerManagerCollapseLayer"
+                  : "panels.map.layerManagerExpandLayer",
+                { title: displayTitle },
+              )}
+              className="min-w-0 flex-1 text-left cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded-sp-sm"
+            >
+              <span
+                data-testid={`gis-layer-title-${layer.id}`}
                 className={cn(
-                  "truncate text-xs font-medium",
+                  "flex min-w-0 w-full items-baseline text-xs font-medium text-sp-text",
                   !effectivelyVisible && "text-sp-text-muted line-through",
                 )}
-                title={layer.title}
+                title={displayTitle}
               >
-                {layer.title}
+                <span className="min-w-0 truncate">{titleHead}</span>
+                {titleTail && <span className="shrink-0 whitespace-nowrap">{titleTail}</span>}
               </span>
-              <span
-                data-testid={`gis-layer-origin-badge-${layer.id}`}
-                className={cn(
-                  "shrink-0 rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
-                  originBadgeToneClass(layer.origin),
-                )}
-              >
-                {t(originLabelKey(layer.origin))}
-              </span>
-            </div>
-          </button>
+            </button>
 
-          <div className="flex shrink-0 items-center gap-0.5">
-            {layer.kind === "aoi" && props.canEditAoi && props.onToggleEditVertices && (
-              <button
-                type="button"
-                data-testid="gis-layer-aoi-edit-vertices-btn"
-                aria-label={t("panels.map.editAoiVertices")}
-                aria-pressed={Boolean(props.editingVertices)}
-                title={t("panels.map.editAoiVertices")}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  props.onToggleEditVertices?.();
-                }}
-                className={cn(
-                  "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
-                  props.editingVertices ? "bg-sp-accent/15 text-sp-accent" : "text-sp-text-secondary hover:text-sp-text",
-                )}
-              >
-                <PencilRuler className="h-3 w-3" />
-              </button>
-            )}
-            {layer.persistence === "ephemeral" && (
-              <button
-                type="button"
-                onClick={() => handleTogglePin(layer)}
-                aria-label={`${t(layer.pinned ? "panels.map.layerManagerUnpin" : "panels.map.layerManagerPin")} ${layer.title}`}
-                aria-pressed={layer.pinned}
-                title={t(layer.pinned ? "panels.map.layerManagerUnpin" : "panels.map.layerManagerPin")}
-                className={cn(
-                  "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
-                  layer.pinned ? "text-sp-accent" : "text-sp-text-muted",
-                )}
-              >
-                {layer.pinned ? <Pin className="h-3 w-3" /> : <PinOff className="h-3 w-3" />}
-              </button>
-            )}
-            {layer.source.bbox && (
-              <button
-                type="button"
-                onClick={() => handleFocusLayer(layer)}
-                aria-label={`${t("panels.map.layerManagerZoomTo")} ${layer.title}`}
-                title={t("panels.map.layerManagerZoomTo")}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
-              >
-                <LocateFixed className="h-3 w-3" />
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setExpandedId(expanded ? null : layer.id)}
               aria-hidden="true"
               tabIndex={-1}
-              className="inline-flex h-6 w-5 items-center justify-center rounded-sp-sm text-sp-text-muted hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+              className="inline-flex h-6 w-5 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-muted hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
             >
               <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", !expanded && "-rotate-90")} />
             </button>
           </div>
+
+          <div
+            data-testid={`gis-layer-row-meta-${layer.id}`}
+            className="mt-1 flex min-w-0 items-center justify-between gap-1.5 pl-[48px] pr-1.5"
+          >
+            <span
+              data-testid={`gis-layer-origin-badge-${layer.id}`}
+              className={cn(
+                "shrink-0 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
+                originBadgeToneClass(layer.origin),
+              )}
+            >
+              {t(originLabelKey(layer.origin))}
+            </span>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {layer.kind === "aoi" && props.canEditAoi && props.onToggleEditVertices && (
+                <button
+                  type="button"
+                  data-testid="gis-layer-aoi-edit-vertices-btn"
+                  aria-label={t("panels.map.editAoiVertices")}
+                  aria-pressed={Boolean(props.editingVertices)}
+                  title={t("panels.map.editAoiVertices")}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    props.onToggleEditVertices?.();
+                  }}
+                  className={cn(
+                    "inline-flex h-5 w-5 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    props.editingVertices ? "bg-sp-accent/15 text-sp-accent" : "text-sp-text-secondary hover:text-sp-text",
+                  )}
+                >
+                  <PencilRuler className="h-3 w-3" />
+                </button>
+              )}
+              {canSetAsAoi && (
+                <button
+                  type="button"
+                  data-testid={`gis-layer-set-aoi-${layer.id}`}
+                  onClick={() => props.onSetLayerAsAoi?.(layer)}
+                  aria-label={`${t("panels.map.layerManagerSetAsAoi")} ${layer.title}`}
+                  title={t("panels.map.layerManagerSetAsAoi")}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                >
+                  <MapPinned className="h-3 w-3" />
+                </button>
+              )}
+              {layer.persistence === "ephemeral" && (
+                <button
+                  type="button"
+                  onClick={() => handleTogglePin(layer)}
+                  aria-label={`${t(layer.pinned ? "panels.map.layerManagerUnpin" : "panels.map.layerManagerPin")} ${layer.title}`}
+                  aria-pressed={layer.pinned}
+                  title={t(layer.pinned ? "panels.map.layerManagerUnpin" : "panels.map.layerManagerPin")}
+                  className={cn(
+                    "inline-flex h-5 w-5 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    layer.pinned ? "text-sp-accent" : "text-sp-text-muted",
+                  )}
+                >
+                  {layer.pinned ? <Pin className="h-3 w-3" /> : <PinOff className="h-3 w-3" />}
+                </button>
+              )}
+              {layer.source.bbox && (
+                <button
+                  type="button"
+                  data-testid={`gis-layer-zoom-${layer.id}`}
+                  onClick={() => handleFocusLayer(layer)}
+                  aria-label={`${t("panels.map.layerManagerZoomTo")} ${displayTitle}`}
+                  title={t("panels.map.layerManagerZoomTo")}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                >
+                  <LocateFixed className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {expanded && (
-          <div className="space-y-2 border-t border-sp-line/50 px-2.5 pb-2.5 pt-2">
+          <div
+            draggable={false}
+            data-no-drag="true"
+            onDragStart={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            className="space-y-2 border-t border-sp-line/50 px-2.5 pb-2.5 pt-2"
+          >
             <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted">
               <span
                 data-testid={`gis-layer-subtitle-${layer.id}`}
@@ -634,7 +964,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               >
                 {subtitleLabel}
               </span>
-              <span className="shrink-0 rounded border border-sp-line px-1.5 py-0.5 text-xs">
+              <span className="shrink-0 rounded-sp-xs border border-sp-line px-1.5 py-0.5 text-xs">
                 {t(persistenceLabelKey(layer.persistence))}
               </span>
             </div>
@@ -648,20 +978,27 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             <div className="flex items-center gap-2">
               <label
                 htmlFor={`${panelId}-opacity-${layer.id}`}
-                className="text-xs text-sp-text-secondary"
+                className="shrink-0 text-xs text-sp-text-secondary"
               >
                 {t("panels.map.layerManagerOpacity")}
               </label>
               <input
                 id={`${panelId}-opacity-${layer.id}`}
+                data-testid={`gis-layer-opacity-${layer.id}`}
                 type="range"
                 min="0"
                 max="100"
+                draggable={false}
+                onPointerDown={(event) => event.stopPropagation()}
+                onDragStart={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
                 value={Math.round(layer.opacity * 100)}
                 onChange={(event) => handleOpacityChange(layer, Number(event.target.value) / 100)}
-                className="min-w-0 flex-1 accent-[var(--sp-accent)]"
+                className="sp-range-slider min-w-0 flex-1"
               />
-              <output className="w-9 text-right text-xs tabular-nums text-sp-text-secondary">
+              <output className="w-9 text-right text-xs font-mono tabular-nums text-sp-text-secondary">
                 {Math.round(layer.opacity * 100)}%
               </output>
             </div>
@@ -671,19 +1008,21 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 <>
                   <button
                     type="button"
+                    data-testid={`gis-layer-up-${layer.id}`}
                     disabled={!canMoveUp}
-                    onClick={() => moveLayerByDelta(props.workspaceId, layer.id, -1)}
+                    onClick={() => handleMoveLayer(layer, groupLayers, -1)}
                     aria-label={`${t("panels.map.layerManagerMoveUp")} ${layer.title}`}
-                    className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs hover:bg-sp-hover disabled:opacity-40 cursor-pointer"
+                    className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs hover:bg-sp-hover disabled:opacity-40 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                   >
                     <ArrowUp className="h-3 w-3" /> {t("panels.map.layerManagerMoveUp")}
                   </button>
                   <button
                     type="button"
+                    data-testid={`gis-layer-down-${layer.id}`}
                     disabled={!canMoveDown}
-                    onClick={() => moveLayerByDelta(props.workspaceId, layer.id, 1)}
+                    onClick={() => handleMoveLayer(layer, groupLayers, 1)}
                     aria-label={`${t("panels.map.layerManagerMoveDown")} ${layer.title}`}
-                    className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs hover:bg-sp-hover disabled:opacity-40 cursor-pointer"
+                    className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs hover:bg-sp-hover disabled:opacity-40 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                   >
                     <ArrowDown className="h-3 w-3" /> {t("panels.map.layerManagerMoveDown")}
                   </button>
@@ -701,7 +1040,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                     aria-pressed={isLeft}
                     onClick={() => handleAssignSwipe("left", isLeft ? null : layer.id)}
                     className={cn(
-                      "h-6 px-2 font-medium transition-colors cursor-pointer",
+                      "h-6 px-2 font-medium transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                       isLeft
                         ? "bg-sp-accent-fill text-sp-accent-ink"
                         : "text-sp-text-secondary hover:bg-sp-hover",
@@ -715,7 +1054,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                     aria-pressed={isRight}
                     onClick={() => handleAssignSwipe("right", isRight ? null : layer.id)}
                     className={cn(
-                      "h-6 border-l border-sp-line px-2 font-medium transition-colors cursor-pointer",
+                      "h-6 border-l border-sp-line px-2 font-medium transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
                       isRight
                         ? "bg-sp-accent-fill text-sp-accent-ink"
                         : "text-sp-text-secondary hover:bg-sp-hover",
@@ -726,17 +1065,113 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </div>
               )}
 
+              {canRestyleGeeLayer && geeLayer && (
+                <button
+                  type="button"
+                  data-testid={`gee-restyle-toggle-${geeLayer.id}`}
+                  aria-pressed={restyleOpenId === geeLayer.id}
+                  aria-label={t("mapWorkbench.gee.restyleToggleAria", { title: layer.title })}
+                  title={t("mapWorkbench.gee.restyleToggleTitle")}
+                  onClick={() => openRestyleFor(geeLayer)}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    restyleOpenId === geeLayer.id
+                      ? "border-sp-accent bg-sp-accent/15 text-sp-accent font-medium"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  <Palette className="h-3 w-3" /> {t("mapWorkbench.gee.restyleToggleTitle")}
+                </button>
+              )}
+
               {layer.removable && (
                 <button
                   type="button"
                   onClick={() => handleRemoveLayer(layer)}
                   aria-label={`${t("panels.map.layerManagerRemove")} ${layer.title}`}
-                  className="ml-auto inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-danger-text hover:bg-sp-hover cursor-pointer"
+                  className="ml-auto inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-danger-text hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
                 >
                   <Trash2 className="h-3 w-3" /> {t("panels.map.layerManagerRemove")}
                 </button>
               )}
             </div>
+
+            {canRestyleGeeLayer && geeLayer && restyleOpenId === geeLayer.id && (
+              <div
+                data-testid={`gee-restyle-panel-${geeLayer.id}`}
+                className="space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-surface p-2 text-xs"
+              >
+                {Array.isArray(geeLayer.palette) && geeLayer.palette.length >= 2 && (
+                  <div className="space-y-1">
+                    <span className="block text-xs text-sp-text-muted">
+                      {t("mapWorkbench.gee.restylePaletteLabel")}
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {GEE_PALETTE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`gee-restyle-preset-${preset.id}`}
+                          disabled={restyleBusyId === geeLayer.id}
+                          onClick={() => {
+                            setRestylePalette([...preset.colors]);
+                            void applyRestyle(geeLayer, [...preset.colors]);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-sp-xs border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                        >
+                          <span
+                            className="inline-block h-2 w-5 rounded-full"
+                            style={{
+                              background: `linear-gradient(90deg, ${preset.colors.join(", ")})`,
+                            }}
+                          />
+                          <span>{preset.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="flex items-end gap-1.5">
+                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-xs text-sp-text-muted">
+                    <span>{t("mapWorkbench.gee.restyleMinLabel")}</span>
+                    <input
+                      type="number"
+                      step="any"
+                      data-testid={`gee-restyle-min-${geeLayer.id}`}
+                      value={restyleMin}
+                      onChange={(event) => setRestyleMin(event.target.value)}
+                      className="h-6 w-full rounded-sp-xs border border-sp-line bg-sp-card px-1.5 font-mono text-xs tabular-nums text-sp-text outline-none focus:border-sp-accent"
+                    />
+                  </label>
+                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-xs text-sp-text-muted">
+                    <span>{t("mapWorkbench.gee.restyleMaxLabel")}</span>
+                    <input
+                      type="number"
+                      step="any"
+                      data-testid={`gee-restyle-max-${geeLayer.id}`}
+                      value={restyleMax}
+                      onChange={(event) => setRestyleMax(event.target.value)}
+                      className="h-6 w-full rounded-sp-xs border border-sp-line bg-sp-card px-1.5 font-mono text-xs tabular-nums text-sp-text outline-none focus:border-sp-accent"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    data-testid={`gee-restyle-apply-${geeLayer.id}`}
+                    disabled={restyleBusyId === geeLayer.id}
+                    onClick={() => void applyRestyle(geeLayer)}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-xs bg-sp-accent-fill px-2 text-xs font-medium text-sp-accent-ink hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    {restyleBusyId === geeLayer.id && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>{t("mapWorkbench.gee.restyleApplyBtn")}</span>
+                  </button>
+                </div>
+                {restyleError && (
+                  <div role="alert" className="text-xs text-sp-danger-text">
+                    {restyleError}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center gap-2 text-xs text-sp-text-muted">
               <span className="inline-flex items-center gap-1">
@@ -762,6 +1197,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               layer={layer}
               legendLabel={t("panels.map.layerManagerLegend")}
               continuousLabel={t("panels.map.layerManagerContinuousLegend")}
+              suppressContinuous={Boolean(props.hasColorbarLegend)}
             />
           </div>
         )}
@@ -770,33 +1206,72 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   };
 
   return (
-    <div data-testid="gis-layer-manager" className="flex max-h-[min(72vh,calc(100%-3.75rem))] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface">
+    <div
+      data-testid="gis-layer-manager"
+      className={cn(
+        "flex min-h-0 w-full max-w-[calc(100vw-4rem)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface",
+        props.hasColorbarLegend
+          ? "max-h-[min(56vh,calc(100%-13.5rem))]"
+          : "max-h-[min(58vh,calc(100%-12.5rem))]",
+      )}
+    >
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-card px-2.5 py-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <Layers3 className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
-          <span className="truncate text-xs font-semibold text-sp-text">
+          <span
+            data-testid="gis-layer-manager-title"
+            className="shrink-0 whitespace-nowrap text-xs font-semibold text-sp-text"
+          >
             {t("panels.map.layerManagerTitle")}
           </span>
-          <span className="rounded-full bg-sp-surface px-1.5 py-0.5 text-xs tabular-nums text-sp-text-muted">
+          <span
+            data-testid="gis-layer-manager-count"
+            className="shrink-0 whitespace-nowrap rounded-full bg-sp-surface px-1.5 py-0.5 text-xs font-mono tabular-nums text-sp-text-muted"
+          >
             {visibleCount}/{orderedLayers.length}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={handleClearEphemeral}
-          disabled={ephemeralUnpinnedCount === 0}
-          title={t("panels.map.layerManagerClearEphemeralTitle")}
-          aria-label={t("panels.map.layerManagerClearEphemeral")}
-          className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text disabled:opacity-40 cursor-pointer"
-        >
-          <Eraser className="h-3 w-3" /> {t("panels.map.layerManagerClearEphemeral")}
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {props.onToggleProbeMode && visibleCount > 0 && (
+            <button
+              type="button"
+              data-testid="gis-layer-probe-toggle"
+              aria-pressed={Boolean(props.probeModeActive)}
+              aria-label={t("panels.map.layerManagerProbeToggle")}
+              title={
+                props.probeModeActive
+                  ? t("panels.map.layerManagerProbeActive")
+                  : t("panels.map.layerManagerProbeToggle")
+              }
+              onClick={props.onToggleProbeMode}
+              className={cn(
+                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-sp-sm border px-1.5 text-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                props.probeModeActive
+                  ? "border-sp-accent bg-sp-accent/15 text-sp-accent font-medium"
+                  : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+              )}
+            >
+              <Crosshair className="h-3 w-3 shrink-0" />
+              <span>{t("panels.map.layerManagerProbeToggle")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleClearEphemeral}
+            disabled={ephemeralUnpinnedCount === 0}
+            title={t("panels.map.layerManagerClearEphemeralTitle")}
+            aria-label={t("panels.map.layerManagerClearEphemeral")}
+            className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text disabled:opacity-40 cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+          >
+            <Eraser className="h-3 w-3 shrink-0" /> {t("panels.map.layerManagerClearEphemeral")}
+          </button>
+        </div>
       </div>
 
       {hasAnySwipe && (
         <div
           data-testid="gis-layer-swipe-bar"
-          className="space-y-1.5 border-b border-sp-line bg-sp-accent/5 px-2.5 py-2 text-xs"
+          className="shrink-0 space-y-1.5 border-b border-sp-line bg-sp-accent/5 px-2.5 py-2 text-xs"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="truncate font-medium text-sp-text">
@@ -809,7 +1284,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               type="button"
               onClick={handleClearSwipe}
               aria-label={t("panels.map.layerManagerSwipeClear")}
-              className="shrink-0 text-sp-text-secondary hover:text-sp-text cursor-pointer"
+              className="shrink-0 text-sp-text-secondary hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded-sp-xs"
             >
               {t("panels.map.layerManagerSwipeClear")}
             </button>
@@ -823,9 +1298,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 max="98"
                 value={workspace.swipe.positionPct}
                 onChange={(event) => handleSwipePos(Number(event.target.value))}
-                className="min-w-0 flex-1 accent-[var(--sp-accent)]"
+                className="sp-range-slider min-w-0 flex-1"
               />
-              <output className="w-9 text-right tabular-nums text-sp-text-secondary">
+              <output className="w-9 text-right font-mono tabular-nums text-sp-text-secondary">
                 {workspace.swipe.positionPct}%
               </output>
             </div>
@@ -833,74 +1308,72 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         </div>
       )}
 
-      <div role="list" aria-label={t("panels.map.layerManagerTitle")} className="min-h-0 flex-1 overflow-y-auto">
-        {(["overlay", "vector"] as const).map((group) => {
-          const groupLayers = orderedLayers.filter((layer) => layer.group === group);
-          const groupTitle = t(
-            group === "overlay"
-              ? "panels.map.layerManagerGroupOverlay"
-              : "panels.map.layerManagerGroupVector",
-          );
-          const groupEmptyHint = t(
-            group === "overlay"
-              ? "panels.map.layerManagerEmptyOverlay"
-              : "panels.map.layerManagerEmptyVector",
-          );
-          const groupVisible = workspace.groupVisible[group];
-          const isCollapsed = collapsedGroups[group];
-          return (
-            <div
-              key={group}
-              data-testid={`gis-layer-group-${group}`}
-              className="border-b border-sp-line last:border-b-0"
-            >
-              <div className="flex items-center justify-between bg-sp-canvas/60 px-2 py-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCollapsedGroups((prev) => ({ ...prev, [group]: !prev[group] }))
-                  }
-                  aria-expanded={!isCollapsed}
-                  className="flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text cursor-pointer"
-                >
-                  <ChevronDown
-                    className={cn("h-3 w-3 transition-transform", isCollapsed && "-rotate-90")}
-                  />
-                  <span>{groupTitle}</span>
-                  <span className="tabular-nums text-sp-text-muted">({groupLayers.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGroupVisibility(props.workspaceId, group, !groupVisible)}
-                  aria-label={t(
-                    groupVisible
-                      ? "panels.map.layerManagerGroupHide"
-                      : "panels.map.layerManagerGroupShow",
-                    { group: groupTitle },
-                  )}
-                  aria-pressed={groupVisible}
-                  className={cn(
-                    "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
-                    groupVisible ? "text-sp-text-secondary" : "text-sp-text-muted",
-                  )}
-                >
-                  {groupVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                </button>
-              </div>
-              {!isCollapsed && (
-                <div>
-                  {groupLayers.length === 0 ? (
-                    <p className="px-2.5 py-2 text-xs leading-5 text-sp-text-muted">
-                      {groupEmptyHint}
-                    </p>
-                  ) : (
-                    groupLayers.map(renderLayerRow)
-                  )}
+      <div role="list" aria-label={t("panels.map.layerManagerTitle")} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+        {groupedEntries.length === 0 ? (
+          <p
+            data-testid="gis-layer-empty-state"
+            className="px-3 py-4 text-xs leading-5 text-sp-text-muted"
+          >
+            {t("panels.map.layerManagerEmptyAll")}
+          </p>
+        ) : (
+          groupedEntries.map(({ sourceKind, layers: groupLayers }) => {
+            const groupTitle = t(sourceKindGroupLabelKey(sourceKind));
+            const anyVisible = groupLayers.some((layer) =>
+              isLayerEffectivelyVisible(workspace, layer),
+            );
+            const isCollapsed = collapsedGroups[sourceKind];
+            return (
+              <div
+                key={sourceKind}
+                data-testid={`gis-layer-group-${sourceKind}`}
+                className="border-b border-sp-line last:border-b-0"
+              >
+                <div className="flex items-center justify-between bg-sp-canvas/60 px-2 py-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedGroups((prev) => ({
+                        ...prev,
+                        [sourceKind]: !prev[sourceKind],
+                      }))
+                    }
+                    aria-expanded={!isCollapsed}
+                    className="flex items-center gap-1 text-xs font-medium text-sp-text-secondary hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded-sp-xs"
+                  >
+                    <ChevronDown
+                      className={cn("h-3 w-3 transition-transform", isCollapsed && "-rotate-90")}
+                    />
+                    <span>{groupTitle}</span>
+                    <span className="font-mono tabular-nums text-sp-text-muted">({groupLayers.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSourceKindGroupVisible(groupLayers, !anyVisible)}
+                    aria-label={t(
+                      anyVisible
+                        ? "panels.map.layerManagerGroupHide"
+                        : "panels.map.layerManagerGroupShow",
+                      { group: groupTitle },
+                    )}
+                    aria-pressed={anyVisible}
+                    className={cn(
+                      "inline-flex h-6 w-6 items-center justify-center rounded-sp-sm hover:bg-sp-hover cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                      anyVisible ? "text-sp-text-secondary" : "text-sp-text-muted",
+                    )}
+                  >
+                    {anyVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                  </button>
                 </div>
-              )}
-            </div>
-          );
-        })}
+                {!isCollapsed && (
+                  <div>
+                    {groupLayers.map((layer) => renderLayerRow(layer, groupLayers))}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
       </div>
 
       {props.footer && (
@@ -916,7 +1389,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             aria-controls={`${panelId}-basemap-body`}
             aria-label={t("panels.map.basemapSectionTitle")}
             onClick={() => setBasemapOpen((prev) => !prev)}
-            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-sp-hover cursor-pointer transition-colors"
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-sp-hover cursor-pointer transition-colors outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
           >
             <span className="flex min-w-0 items-center gap-1.5">
               <MapIcon className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
@@ -926,7 +1399,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               {props.footerSummary && (
                 <span
                   data-testid="gis-basemap-tiles-summary"
-                  className="min-w-0 truncate rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-[11px] leading-none text-sp-text-muted"
+                  className="min-w-0 truncate rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs leading-none text-sp-text-muted"
                   title={`${props.footerSummary.basemapLabel} · ${props.footerSummary.labelsLabel}`}
                 >
                   {props.footerSummary.basemapLabel} · {props.footerSummary.labelsLabel}
@@ -944,7 +1417,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
             <div
               id={`${panelId}-basemap-body`}
               data-testid="gis-basemap-tiles-body"
-              className="max-h-[min(46vh,20rem)] overflow-y-auto border-t border-sp-line/70"
+              className="max-h-[min(32vh,14rem)] overflow-y-auto border-t border-sp-line/70"
             >
               {props.footer}
             </div>
