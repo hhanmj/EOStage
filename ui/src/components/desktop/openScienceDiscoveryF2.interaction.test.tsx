@@ -896,3 +896,45 @@ test("Codex P2 fixes: Enter/Space on pin/compare buttons never triggers row sele
   assert.equal(resolveCalls[0].doi_or_id, "45678", "figshare:45678 must strip namespaced prefix");
   assert.equal(resolveCalls[1].doi_or_id, zenodoUrl, "DataCite hit resolvable via Zenodo URL must pass landing URL");
 });
+
+test("DataSourceCatalogModal keeps left sidebar pure navigation and places inline filters in center column", () => {
+  const view = render(
+    <DataSourceCatalogModal
+      isOpen
+      initialCategory="primary-sar"
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="science.sentinel-1.slc.v1"
+      onClose={() => {}}
+      onSelectSource={() => {}}
+    />
+  );
+
+  // Left sidebar must remain pure category navigation (no band or scientific facet filters)
+  const sidebarNav = view.getByTestId("catalog-sidebar-nav");
+  assert.equal(sidebarNav.querySelector('[data-testid="catalog-scientific-facets-toggle"]'), null);
+  assert.equal(sidebarNav.querySelector('[data-testid="catalog-band-filter-group"]'), null);
+  assert.equal(sidebarNav.querySelector('[data-testid="catalog-scientific-facets-panel"]'), null);
+
+  // Filters live in the center inline filter bar
+  const inlineFilterBar = view.getByTestId("catalog-inline-filter-bar");
+  assert.ok(inlineFilterBar.querySelector('[data-testid="catalog-band-filter-group"]'));
+  assert.ok(inlineFilterBar.querySelector('[data-testid="catalog-scientific-facets-toggle"]'));
+
+  // Expanding scientific facets keeps the panel out of the left sidebar
+  fireEvent.click(view.getByTestId("catalog-scientific-facets-toggle"));
+  assert.ok(view.getByTestId("catalog-scientific-facets-panel"));
+  assert.equal(sidebarNav.querySelector('[data-testid="catalog-scientific-facets-panel"]'), null);
+
+  // Opening DatasetComparisonDrawer hides the center inline filter bar cleanly
+  fireEvent.click(view.getByTestId("catalog-nav-primary-dem"));
+  fireEvent.click(view.getByTestId("catalog-compare-btn-dem.cop30.v1"));
+  fireEvent.click(view.getByTestId("catalog-compare-btn-dem.nisar-dem.v1"));
+  fireEvent.click(view.getByTestId("catalog-open-comparison-btn"));
+
+  assert.ok(view.getByTestId("catalog-comparison-drawer"));
+  assert.equal(view.queryByTestId("catalog-inline-filter-bar"), null);
+  assert.equal(view.queryByTestId("catalog-scientific-facets-toggle"), null);
+  assert.equal(view.queryByTestId("catalog-scientific-facets-panel"), null);
+  assert.equal(sidebarNav.querySelector('[data-testid="catalog-scientific-facets-toggle"]'), null);
+  assert.equal(sidebarNav.querySelector('[data-testid="catalog-band-filter-group"]'), null);
+});

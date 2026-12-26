@@ -978,7 +978,7 @@ export function DataSourceCatalogModal({
 
         {/* 主体三栏布局 */}
         <div className="flex flex-1 min-h-0 divide-x divide-sp-line">
-          {/* 左栏：分类导航与快捷筛选（lockedToGee 时仅保留 GEE 目录） */}
+          {/* 左栏：纯分类导航（lockedToGee 时仅保留 GEE 目录） */}
           <div
             data-testid="catalog-sidebar-nav"
             className="w-[208px] shrink-0 p-2 bg-sp-surface-muted flex flex-col gap-1 overflow-y-auto"
@@ -1191,209 +1191,6 @@ export function DataSourceCatalogModal({
               </div>
             )}
 
-            {!lockedToGee && !isOpenScienceMode && (
-              <>
-            {/* 波段筛选标签（仅在雷达/全部主数据/最近使用或自由文本搜索且未切换非 SAR 传感器/高程基准时显示） */}
-            {showRadarBandFilter && (
-              <>
-                <div
-                  data-testid="catalog-band-filter-heading"
-                  className="text-xs font-semibold text-sp-text-muted px-2 pt-2.5 pb-1 select-none"
-                >
-                  {t("panels.catalogModal.band")}
-                </div>
-                <div
-                  data-testid="catalog-band-filter-group"
-                  className="flex flex-wrap gap-1 px-1"
-                >
-                  {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
-                    <button
-                      key={b}
-                      type="button"
-                      data-testid={`catalog-band-chip-${b}`}
-                      className={chipClass(bandFilter === b)}
-                      onClick={() => setBandFilter(b)}
-                    >
-                      {b === "all" ? allChipLabel : b}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            {/* 账号筛选标签 */}
-            <div className="text-xs font-semibold text-sp-text-muted px-2 pt-2 pb-1 select-none">
-              {t("panels.catalogModal.account")}
-            </div>
-            <div className="flex flex-wrap gap-1 px-1">
-              {(["all", "free", "account_required"] as CatalogAccountTag[]).map((a) => (
-                <button
-                  key={a}
-                  type="button"
-                  className={chipClass(accountFilter === a)}
-                  onClick={() => setAccountFilter(a)}
-                >
-                  {a === "all"
-                    ? allChipLabel
-                    : a === "free"
-                    ? t("panels.catalogModal.free")
-                    : t("panels.catalogModal.accountRequired")}
-                </button>
-              ))}
-            </div>
-
-            {/* 可折叠科学属性筛选面板 */}
-            <div className="pt-2 mt-1 border-t border-sp-line/70">
-              <button
-                type="button"
-                data-testid="catalog-scientific-facets-toggle"
-                aria-expanded={facetsExpanded}
-                onClick={() => setFacetsExpanded((v) => !v)}
-                className="w-full h-7 px-2 rounded-[6px] flex items-center justify-between gap-1.5 text-xs font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
-              >
-                <span className="inline-flex items-center gap-1.5 min-w-0">
-                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                  <span className="truncate">{t("panels.catalogModal.scientificFacetsToggle")}</span>
-                </span>
-                <span className="inline-flex items-center gap-1 shrink-0">
-                  {activeScientificFacetCount > 0 && (
-                    <span
-                      data-testid="catalog-scientific-facets-count"
-                      className="px-1.5 py-0 rounded-full bg-sp-selected border border-sp-line text-xs text-sp-text tabular-nums"
-                    >
-                      {activeScientificFacetCount}
-                    </span>
-                  )}
-                  {facetsExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5 text-sp-text-muted" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 text-sp-text-muted" />
-                  )}
-                </span>
-              </button>
-
-              {facetsExpanded && (
-                <div
-                  data-testid="catalog-scientific-facets-panel"
-                  className="px-1 pt-2 pb-1 flex flex-col gap-2"
-                >
-                  {/* 高程基准 */}
-                  <div className="flex flex-col gap-1">
-                    <span className="text-xs text-sp-text-muted px-1">
-                      {t("panels.catalogModal.facetVerticalDatum")}
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      {(["all", "egm2008", "egm96", "wgs84_ellipsoid"] as VerticalDatumKind[]).map(
-                        (d) => (
-                          <button
-                            key={d}
-                            type="button"
-                            data-testid={`catalog-facet-datum-${d}`}
-                            className={chipClass(scientificFacets.verticalDatum === d)}
-                            onClick={() =>
-                              setScientificFacets((prev) => ({ ...prev, verticalDatum: d }))
-                            }
-                          >
-                            {d === "all" ? allChipLabel : formatVerticalDatumBadge(d, locale)}
-                          </button>
-                        )
-                      )}
-                    </div>
-                  </div>
-
-                  {/* 空间分辨率 */}
-                  <div className="flex flex-col gap-1">
-                    <span className="text-xs text-sp-text-muted px-1">
-                      {t("panels.catalogModal.facetResolution")}
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      {(
-                        [
-                          { id: "all", label: allChipLabel },
-                          { id: "sub_10m", label: t("panels.catalogModal.facetResSub10m") },
-                          { id: "10m_30m", label: t("panels.catalogModal.facetRes10to30m") },
-                          { id: "30m_250m", label: t("panels.catalogModal.facetRes30to250m") },
-                          { id: "coarse_or_vector", label: t("panels.catalogModal.facetResCoarseVector") },
-                        ] as Array<{ id: SpatialResolutionTier; label: string }>
-                      ).map((r) => (
-                        <button
-                          key={r.id}
-                          type="button"
-                          data-testid={`catalog-facet-res-${r.id}`}
-                          className={chipClass(scientificFacets.resolutionTier === r.id)}
-                          onClick={() =>
-                            setScientificFacets((prev) => ({ ...prev, resolutionTier: r.id }))
-                          }
-                        >
-                          {r.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* 开放许可 */}
-                  <div className="flex flex-col gap-1">
-                    <span className="text-xs text-sp-text-muted px-1">
-                      {t("panels.catalogModal.facetLicense")}
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      {(
-                        [
-                          { id: "all", label: allChipLabel },
-                          { id: "open_free", label: t("panels.catalogModal.facetLicenseOpenFree") },
-                          { id: "open_account", label: t("panels.catalogModal.facetLicenseOpenAccount") },
-                        ] as Array<{ id: CatalogLicenseTier; label: string }>
-                      ).map((l) => (
-                        <button
-                          key={l.id}
-                          type="button"
-                          data-testid={`catalog-facet-license-${l.id}`}
-                          className={chipClass(scientificFacets.licenseTier === l.id)}
-                          onClick={() =>
-                            setScientificFacets((prev) => ({ ...prev, licenseTier: l.id }))
-                          }
-                        >
-                          {l.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* 传感器家族 */}
-                  <div className="flex flex-col gap-1">
-                    <span className="text-xs text-sp-text-muted px-1">
-                      {t("panels.catalogModal.facetSensorFamily")}
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      {(
-                        [
-                          { id: "all", label: allChipLabel },
-                          { id: "sar", label: t("panels.catalogModal.facetSensorSar") },
-                          { id: "optical", label: t("panels.catalogModal.facetSensorOptical") },
-                          { id: "dem_altimetry", label: t("panels.catalogModal.facetSensorDemAltimetry") },
-                          { id: "atmospheric_climate", label: t("panels.catalogModal.facetSensorAtmoClimate") },
-                          { id: "geodesy_vector", label: t("panels.catalogModal.facetSensorGeodesyVector") },
-                        ] as Array<{ id: CatalogSensorFamily; label: string }>
-                      ).map((s) => (
-                        <button
-                          key={s.id}
-                          type="button"
-                          data-testid={`catalog-facet-sensor-${s.id}`}
-                          className={chipClass(scientificFacets.sensorFamily === s.id)}
-                          onClick={() =>
-                            setScientificFacets((prev) => ({ ...prev, sensorFamily: s.id }))
-                          }
-                        >
-                          {s.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-              </>
-            )}
           </div>
 
           {isOpenScienceMode ? (
@@ -1458,6 +1255,214 @@ export function DataSourceCatalogModal({
                   );
                 })}
               </div>
+            )}
+
+            {/* 内联横向筛选栏（波段 / 账号 / 可折叠科学属性筛选） */}
+            {!lockedToGee && (
+              <>
+                <div
+                  data-testid="catalog-inline-filter-bar"
+                  className="shrink-0 px-2.5 py-1.5 border-b border-sp-line bg-sp-surface-muted/25 flex flex-wrap items-center gap-x-3 gap-y-1.5"
+                >
+                  {showRadarBandFilter && (
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        data-testid="catalog-band-filter-heading"
+                        className="text-xs font-medium text-sp-text-muted shrink-0 select-none"
+                      >
+                        {t("panels.catalogModal.band")}
+                      </span>
+                      <div
+                        data-testid="catalog-band-filter-group"
+                        className="flex items-center gap-1"
+                      >
+                        {(["all", "C", "L", "S"] as CatalogBandTag[]).map((b) => (
+                          <button
+                            key={b}
+                            type="button"
+                            data-testid={`catalog-band-chip-${b}`}
+                            className={chipClass(bandFilter === b)}
+                            onClick={() => setBandFilter(b)}
+                          >
+                            {b === "all" ? allChipLabel : b}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-sp-text-muted shrink-0 select-none">
+                      {t("panels.catalogModal.account")}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {(["all", "free", "account_required"] as CatalogAccountTag[]).map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          className={chipClass(accountFilter === a)}
+                          onClick={() => setAccountFilter(a)}
+                        >
+                          {a === "all"
+                            ? allChipLabel
+                            : a === "free"
+                              ? t("panels.catalogModal.free")
+                              : t("panels.catalogModal.accountRequired")}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="catalog-scientific-facets-toggle"
+                    aria-expanded={facetsExpanded}
+                    onClick={() => setFacetsExpanded((v) => !v)}
+                    className={cn(
+                      "ml-auto h-6 px-2 rounded-full border inline-flex items-center gap-1 text-xs font-medium shrink-0 cursor-pointer select-none transition-colors duration-fast outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                      facetsExpanded || activeScientificFacetCount > 0
+                        ? "bg-sp-selected border-sp-text text-sp-text"
+                        : "bg-sp-surface border-sp-line text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                    )}
+                  >
+                    <SlidersHorizontal className="h-3 w-3 shrink-0 text-sp-text-muted" />
+                    <span>{t("panels.catalogModal.scientificFacetsToggle")}</span>
+                    {activeScientificFacetCount > 0 && (
+                      <span
+                        data-testid="catalog-scientific-facets-count"
+                        className="px-1.5 py-0 rounded-full bg-sp-surface border border-sp-line text-xs text-sp-text tabular-nums leading-tight"
+                      >
+                        {activeScientificFacetCount}
+                      </span>
+                    )}
+                    {facetsExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
+                    )}
+                  </button>
+                </div>
+
+                {facetsExpanded && (
+                  <div
+                    data-testid="catalog-scientific-facets-panel"
+                    className="shrink-0 px-2.5 py-2 border-b border-sp-line bg-sp-surface-muted/40 flex flex-col gap-1.5"
+                  >
+                    {/* 高程基准 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetVerticalDatum")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(["all", "egm2008", "egm96", "wgs84_ellipsoid"] as VerticalDatumKind[]).map(
+                          (d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              data-testid={`catalog-facet-datum-${d}`}
+                              className={chipClass(scientificFacets.verticalDatum === d)}
+                              onClick={() =>
+                                setScientificFacets((prev) => ({ ...prev, verticalDatum: d }))
+                              }
+                            >
+                              {d === "all" ? allChipLabel : formatVerticalDatumBadge(d, locale)}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 空间分辨率 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetResolution")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(
+                          [
+                            { id: "all", label: allChipLabel },
+                            { id: "sub_10m", label: t("panels.catalogModal.facetResSub10m") },
+                            { id: "10m_30m", label: t("panels.catalogModal.facetRes10to30m") },
+                            { id: "30m_250m", label: t("panels.catalogModal.facetRes30to250m") },
+                            { id: "coarse_or_vector", label: t("panels.catalogModal.facetResCoarseVector") },
+                          ] as Array<{ id: SpatialResolutionTier; label: string }>
+                        ).map((r) => (
+                          <button
+                            key={r.id}
+                            type="button"
+                            data-testid={`catalog-facet-res-${r.id}`}
+                            className={chipClass(scientificFacets.resolutionTier === r.id)}
+                            onClick={() =>
+                              setScientificFacets((prev) => ({ ...prev, resolutionTier: r.id }))
+                            }
+                          >
+                            {r.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 开放许可 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetLicense")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(
+                          [
+                            { id: "all", label: allChipLabel },
+                            { id: "open_free", label: t("panels.catalogModal.facetLicenseOpenFree") },
+                            { id: "open_account", label: t("panels.catalogModal.facetLicenseOpenAccount") },
+                          ] as Array<{ id: CatalogLicenseTier; label: string }>
+                        ).map((l) => (
+                          <button
+                            key={l.id}
+                            type="button"
+                            data-testid={`catalog-facet-license-${l.id}`}
+                            className={chipClass(scientificFacets.licenseTier === l.id)}
+                            onClick={() =>
+                              setScientificFacets((prev) => ({ ...prev, licenseTier: l.id }))
+                            }
+                          >
+                            {l.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 传感器家族 */}
+                    <div className="flex items-start gap-2">
+                      <span className="w-[68px] shrink-0 text-xs text-sp-text-muted pt-0.5 leading-snug select-none">
+                        {t("panels.catalogModal.facetSensorFamily")}
+                      </span>
+                      <div className="flex flex-wrap gap-1 flex-1 min-w-0">
+                        {(
+                          [
+                            { id: "all", label: allChipLabel },
+                            { id: "sar", label: t("panels.catalogModal.facetSensorSar") },
+                            { id: "optical", label: t("panels.catalogModal.facetSensorOptical") },
+                            { id: "dem_altimetry", label: t("panels.catalogModal.facetSensorDemAltimetry") },
+                            { id: "atmospheric_climate", label: t("panels.catalogModal.facetSensorAtmoClimate") },
+                            { id: "geodesy_vector", label: t("panels.catalogModal.facetSensorGeodesyVector") },
+                          ] as Array<{ id: CatalogSensorFamily; label: string }>
+                        ).map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            data-testid={`catalog-facet-sensor-${s.id}`}
+                            className={chipClass(scientificFacets.sensorFamily === s.id)}
+                            onClick={() =>
+                              setScientificFacets((prev) => ({ ...prev, sensorFamily: s.id }))
+                            }
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
           <div
