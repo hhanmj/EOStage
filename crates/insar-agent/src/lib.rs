@@ -8,6 +8,7 @@ pub mod checkpoint;
 pub mod citation;
 pub mod compaction;
 pub mod compute_target;
+pub mod control_plane_protocol;
 pub mod data_uri;
 pub mod eval_harness;
 pub mod executor;

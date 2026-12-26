@@ -501,6 +501,43 @@ fn validate_canonical_scheme_body(scheme_lower: &str, rest: &str) -> bool {
         };
         return validate_subagent_id(stem).is_ok();
     }
+    if scheme_lower == "slurm" {
+        let Some((cluster, path_rest)) = rest.split_once('/') else {
+            return false;
+        };
+        let cluster_lower = cluster.to_ascii_lowercase();
+        if cluster.is_empty()
+            || cluster.len() > 64
+            || cluster.starts_with('-')
+            || cluster_lower == "localhost"
+            || cluster_lower.ends_with(".localhost")
+            || !cluster
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        if path_rest.is_empty() {
+            return false;
+        }
+        let mut seg_count = 0usize;
+        for seg in path_rest.split('/') {
+            seg_count += 1;
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.starts_with('-')
+                || is_windows_reserved_or_trailing_dot(seg)
+                || is_sensitive_dotfile_segment(seg)
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return false;
+            }
+        }
+        return seg_count > 0 && !contains_secret_token_shape(rest);
+    }
     let mut seg_count = 0usize;
     for seg in rest.split('/') {
         seg_count += 1;
@@ -534,7 +571,7 @@ fn validate_canonical_scheme_body(scheme_lower: &str, rest: &str) -> bool {
 /// Accepts ONLY:
 /// - `blob:sha256:<64-lowercase-hex>`
 /// - `agent://<valid_subagent_id>.jsonl`
-/// - `stac://<segments>`, `local://<segments>`, `s3://<segments>`, `gee://<segments>`
+/// - `stac://<segments>`, `local://<segments>`, `s3://<segments>`, `gee://<segments>`, `slurm://<cluster>/<path>`
 ///
 /// Rejects `file://`, drive letters (`C:/`), traversal (`..`), percent-encoding (`%`),
 /// query/fragment/userinfo (`?`, `#`, `@`), extra `:`, host-path roots on `local://`,
@@ -555,7 +592,7 @@ pub fn is_safe_artifact_handle_token(token: &str) -> bool {
     let scheme_lower = scheme.to_ascii_lowercase();
     if !matches!(
         scheme_lower.as_str(),
-        "stac" | "local" | "agent" | "s3" | "gee"
+        "stac" | "local" | "agent" | "s3" | "gee" | "slurm"
     ) {
         return false;
     }
@@ -778,7 +815,7 @@ pub fn validate_evidence_handle_uri(raw: &str) -> Result<String, SubagentError> 
 
         if !matches!(
             scheme_lower.as_str(),
-            "stac" | "local" | "agent" | "s3" | "gee"
+            "stac" | "local" | "agent" | "s3" | "gee" | "slurm"
         ) {
             return Err(SubagentError::InvalidEvidenceHandle {
                 uri: trimmed.to_owned(),
@@ -4173,5 +4210,35 @@ mod tests {
         assert_eq!(offset, "遥感🛰️测量".len() as u64);
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn p2_2_slurm_scheme_handles_accepted_and_malformed_rejected() {
+        let valid = "slurm://earth-hpc/gpfs/sar_archive/track042";
+        assert!(is_safe_artifact_handle_token(valid));
+        assert_eq!(
+            validate_evidence_handle_uri(valid).expect("valid slurm handle"),
+            valid
+        );
+
+        for invalid in [
+            "slurm://localhost/gpfs/sar_archive/track042",
+            "slurm://-badcluster/gpfs/sar_archive/track042",
+            "slurm://earth-hpc",
+            "slurm://earth-hpc/",
+            "slurm://earth-hpc/gpfs/../secret",
+            "slurm://earth-hpc/gpfs/-flag/file.tif",
+            "slurm://earth-hpc/gpfs/.ssh/id_rsa",
+            "slurm://earth-hpc/gpfs/a;id",
+        ] {
+            assert!(
+                !is_safe_artifact_handle_token(invalid),
+                "expected is_safe_artifact_handle_token to reject {invalid}"
+            );
+            assert!(
+                validate_evidence_handle_uri(invalid).is_err(),
+                "expected validate_evidence_handle_uri to reject {invalid}"
+            );
+        }
     }
 }
