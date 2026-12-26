@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Archive,
@@ -18,6 +19,8 @@ import {
 } from "lucide-react";
 import { t } from "../../../i18n/index.ts";
 import { revealLocalDirectory } from "../../../lib/bridge.ts";
+import { getDesktopShellBridge, isTauriDesktopHost } from "../../../lib/desktopShellBridge.ts";
+import { notifySessionsChanged } from "../useSessionOrganizer.ts";
 import {
   buildSpatialRenamePayload,
   formatPythonEnvIdentity,
@@ -50,6 +53,36 @@ function isMacPlatform(): boolean {
   return /mac/i.test(platform);
 }
 
+async function collectWorkspaceSessionIds(workspaceId: string): Promise<string[]> {
+  if (!isTauriDesktopHost()) return [];
+  try {
+    const agent = getDesktopShellBridge()?.agent;
+    if (!agent?.sessionsList) return [];
+    const allSessions = await agent.sessionsList({ includeArchived: true });
+    return allSessions
+      .filter((s) => s.workspace_id === workspaceId)
+      .map((s) => s.session_id);
+  } catch {
+    return [];
+  }
+}
+
+async function detachWorkspaceSessionIds(sessionIds: readonly string[]): Promise<void> {
+  if (!isTauriDesktopHost()) return;
+  try {
+    const agent = getDesktopShellBridge()?.agent;
+    if (!agent?.sessionsMove) return;
+    if (sessionIds.length > 0) {
+      await Promise.all(
+        sessionIds.map((sessionId) => agent.sessionsMove(sessionId, null).catch(() => null)),
+      );
+    }
+    notifySessionsChanged();
+  } catch {
+    // non-fatal
+  }
+}
+
 export interface WorkspaceMountManagerProps {
   open: boolean;
   detail: WorkspaceDetailView | null;
@@ -57,6 +90,10 @@ export interface WorkspaceMountManagerProps {
   onUpdated: (detail: WorkspaceDetailView) => void;
   onRemovedOrArchived?: () => void;
   onRenameOverride?: (workspaceId: string, nextName: string) => Promise<boolean>;
+  isLegacyOnly?: boolean;
+  onLegacyPickFolder?: (workspaceId: string) => Promise<boolean>;
+  onLegacyUnbindFolder?: (workspaceId: string) => Promise<boolean>;
+  onLegacyDelete?: (workspaceId: string) => Promise<boolean>;
 }
 
 export function WorkspaceMountManager({
@@ -66,6 +103,10 @@ export function WorkspaceMountManager({
   onUpdated,
   onRemovedOrArchived,
   onRenameOverride,
+  isLegacyOnly = false,
+  onLegacyPickFolder,
+  onLegacyUnbindFolder,
+  onLegacyDelete,
 }: WorkspaceMountManagerProps) {
   const [alias, setAlias] = useState("");
   const [aliasTouched, setAliasTouched] = useState(false);
@@ -80,6 +121,7 @@ export function WorkspaceMountManager({
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const envDropdownRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open || !detail) return;
@@ -91,6 +133,7 @@ export function WorkspaceMountManager({
     setConfirmDelete(false);
     setAliasTouched(false);
     setError(null);
+    if (isLegacyOnly) return;
     let active = true;
     void workspaceV2ListPythonEnvs(detail.workspace.workspace_id)
       .then((list) => {
@@ -104,6 +147,7 @@ export function WorkspaceMountManager({
     };
   }, [
     open,
+    isLegacyOnly,
     detail?.workspace.workspace_id,
     detail?.workspace.name,
     detail?.spatial_context?.aoi_name,
@@ -111,23 +155,46 @@ export function WorkspaceMountManager({
   ]);
 
   useEffect(() => {
+    if (!open || !envMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (envDropdownRef.current?.contains(target)) return;
+      setEnvMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [open, envMenuOpen]);
+
+  useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
-        e.stopPropagation();
+        if (busy || syncing) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (envMenuOpen) {
+          setEnvMenuOpen(false);
+          return;
+        }
+        if (confirmDelete) {
+          setConfirmDelete(false);
+          return;
+        }
         onClose();
       }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, busy, syncing, envMenuOpen, confirmDelete]);
 
   const aliasValidation = useMemo(() => {
     if (!aliasTouched || !alias) return null;
     return validateMountAlias(alias);
   }, [alias, aliasTouched]);
 
-  if (!open || !detail) return null;
+  if (!open || !detail || typeof document === "undefined") return null;
 
   const roMounts = detail.mounts.filter((m) => m.zone === "R");
   const aliasErrorText =
@@ -332,14 +399,52 @@ export function WorkspaceMountManager({
     }
   };
 
+  const handleLegacyPickFolder = async () => {
+    if (!onLegacyPickFolder || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onLegacyPickFolder(detail.workspace.workspace_id);
+    } catch (err) {
+      setError(
+        t("agent.workspaceV2.updateError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLegacyUnbindFolder = async () => {
+    if (!onLegacyUnbindFolder || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onLegacyUnbindFolder(detail.workspace.workspace_id);
+    } catch (err) {
+      setError(
+        t("agent.workspaceV2.updateError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleToggleArchiveWorkspace = async () => {
-    if (busy || detail.workspace.is_default) return;
+    if (busy || detail.workspace.is_default || isLegacyOnly) return;
     const nextArchived = !detail.workspace.archived;
     setBusy(true);
     setError(null);
     try {
+      const affectedSessionIds = nextArchived
+        ? await collectWorkspaceSessionIds(detail.workspace.workspace_id)
+        : [];
       await workspaceV2Archive(detail.workspace.workspace_id, nextArchived);
       if (nextArchived) {
+        await detachWorkspaceSessionIds(affectedSessionIds);
         onRemovedOrArchived?.();
       } else {
         const refreshed = await workspaceV2GetDetail(detail.workspace.workspace_id);
@@ -365,7 +470,23 @@ export function WorkspaceMountManager({
     setBusy(true);
     setError(null);
     try {
+      if (isLegacyOnly) {
+        if (!onLegacyDelete) return;
+        const ok = await onLegacyDelete(detail.workspace.workspace_id);
+        if (ok) {
+          onRemovedOrArchived?.();
+        } else {
+          setError(
+            t("agent.workspaceV2.deleteError", {
+              error: t("shell.sessions.errors.workspaceDelete"),
+            }),
+          );
+        }
+        return;
+      }
+      const affectedSessionIds = await collectWorkspaceSessionIds(detail.workspace.workspace_id);
       await workspaceV2Delete(detail.workspace.workspace_id);
+      await detachWorkspaceSessionIds(affectedSessionIds);
       onRemovedOrArchived?.();
     } catch (err) {
       setError(
@@ -389,7 +510,7 @@ export function WorkspaceMountManager({
       : selectedEnv
     : t("agent.workspaceV2.pythonEnvDefault");
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px] dark:bg-black/65"
       role="dialog"
@@ -397,7 +518,7 @@ export function WorkspaceMountManager({
       aria-label={t("agent.workspaceV2.projectSettingsTitle")}
       data-testid="workspace-v2-mount-manager"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !busy && !syncing) onClose();
       }}
     >
       <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-sp-modal border border-sp-line bg-sp-surface shadow-sp-modal dark:bg-sp-card">
@@ -412,9 +533,12 @@ export function WorkspaceMountManager({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            disabled={busy || syncing}
+            onClick={() => {
+              if (!busy && !syncing) onClose();
+            }}
             aria-label={t("agent.workspaceV2.close")}
-            className="rounded-sp-sm p-1.5 text-sp-text-muted outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer"
+            className="rounded-sp-sm p-1.5 text-sp-text-muted outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -451,7 +575,7 @@ export function WorkspaceMountManager({
             </form>
           </section>
 
-          {/* 源文件夹（可写 Zone-W）+ workspace.toml 同步 */}
+          {/* 源文件夹（可写 Zone-W）+ workspace.toml 同步（旧版项目仅显示文件夹绑定与打开） */}
           <section className="rounded-sp-card border border-sp-line bg-sp-card p-3.5 dark:bg-sp-surface/60">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sp-text">
@@ -459,52 +583,87 @@ export function WorkspaceMountManager({
                 {t("agent.workspaceV2.zoneWLabel")}
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${
-                    detail.manifest_synced
-                      ? "bg-sp-success-bg text-sp-success-text"
-                      : "bg-sp-warning-bg text-sp-warning-text"
-                  }`}
-                  data-testid="workspace-v2-manifest-badge"
-                >
-                  {detail.manifest_synced ? (
-                    <CheckCircle2 className="h-3 w-3" />
-                  ) : (
-                    <AlertTriangle className="h-3 w-3" />
-                  )}
-                  {detail.manifest_synced
-                    ? t("agent.workspaceV2.manifestSynced")
-                    : t("agent.workspaceV2.manifestOutOfSync")}
-                </span>
+                {!isLegacyOnly && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${
+                      detail.manifest_synced
+                        ? "bg-sp-success-bg text-sp-success-text"
+                        : "bg-sp-warning-bg text-sp-warning-text"
+                    }`}
+                    data-testid="workspace-v2-manifest-badge"
+                  >
+                    {detail.manifest_synced ? (
+                      <CheckCircle2 className="h-3 w-3" />
+                    ) : (
+                      <AlertTriangle className="h-3 w-3" />
+                    )}
+                    {detail.manifest_synced
+                      ? t("agent.workspaceV2.manifestSynced")
+                      : t("agent.workspaceV2.manifestOutOfSync")}
+                  </span>
+                )}
+                {isLegacyOnly && onLegacyPickFolder && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleLegacyPickFolder()}
+                    data-testid="workspace-v2-legacy-pick-folder-btn"
+                    className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer dark:bg-sp-card"
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                    {rootDisplay ? t("shell.sessions.changeFolder") : t("shell.sessions.setFolder")}
+                  </button>
+                )}
+                {isLegacyOnly && rootDisplay && onLegacyUnbindFolder && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleLegacyUnbindFolder()}
+                    data-testid="workspace-v2-legacy-unbind-folder-btn"
+                    className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text-secondary outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer dark:bg-sp-card"
+                  >
+                    {t("shell.sessions.unbindFolder")}
+                  </button>
+                )}
                 <button
                   type="button"
+                  disabled={busy || !rootDisplay}
                   onClick={() => void handleOpenSourceFolder()}
                   data-testid="workspace-v2-open-folder-btn"
-                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer dark:bg-sp-card"
+                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer dark:bg-sp-card"
                 >
                   <FolderOpen className="h-3 w-3" />
                   {openFolderLabel}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSyncManifest()}
-                  disabled={syncing}
-                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
-                >
-                  <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
-                  {syncing
-                    ? t("agent.workspaceV2.syncingManifest")
-                    : t("agent.workspaceV2.syncManifest")}
-                </button>
+                {!isLegacyOnly && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncManifest()}
+                    disabled={syncing}
+                    data-testid="workspace-v2-sync-manifest-btn"
+                    className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-xs font-medium text-sp-text outline-none transition-colors hover:bg-sp-hover focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
+                    {syncing
+                      ? t("agent.workspaceV2.syncingManifest")
+                      : t("agent.workspaceV2.syncManifest")}
+                  </button>
+                )}
               </div>
             </div>
-            <div
-              title={rootDisplay}
-              className="mt-2 truncate font-mono text-xs text-sp-text-secondary"
-            >
-              {middleTruncatePath(rootDisplay)}
-            </div>
-            {detail.manifest_path && (
+            {rootDisplay ? (
+              <div
+                title={rootDisplay}
+                className="mt-2 truncate font-mono text-xs text-sp-text-secondary"
+              >
+                {middleTruncatePath(rootDisplay)}
+              </div>
+            ) : (
+              <div className="mt-2 text-xs text-sp-text-muted">
+                {t("shell.sessions.openFolderUnavailable")}
+              </div>
+            )}
+            {!isLegacyOnly && detail.manifest_path && (
               <div
                 title={detail.manifest_path}
                 className="mt-1 truncate font-mono text-xs text-sp-text-muted"
@@ -514,6 +673,8 @@ export function WorkspaceMountManager({
             )}
           </section>
 
+          {!isLegacyOnly && (
+            <>
           {/* 只读挂载外部原始数据目录（Zone-R） */}
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -680,14 +841,20 @@ export function WorkspaceMountManager({
             </div>
           </form>
 
+            </>
+          )}
+
           {/* 计算环境、研究范围与生命周期 */}
+          {(!isLegacyOnly || !detail.workspace.is_default) && (
           <section className="space-y-3 rounded-sp-card border border-sp-line bg-sp-card p-3.5 dark:bg-sp-surface/60">
             <div className="text-xs font-semibold text-sp-text">
               {t("agent.workspaceV2.editWorkspaceHeading")}
             </div>
 
+            {!isLegacyOnly && (
+              <>
             <form onSubmit={handleSaveCondaEnv} className="flex items-center gap-2">
-              <div className="relative min-w-0 flex-1">
+              <div ref={envDropdownRef} className="relative min-w-0 flex-1">
                 <button
                   type="button"
                   onClick={() => setEnvMenuOpen((v) => !v)}
@@ -783,29 +950,37 @@ export function WorkspaceMountManager({
                 {t("agent.workspaceV2.saveSpatialBtn")}
               </button>
             </form>
+              </>
+            )}
 
             {!detail.workspace.is_default && (
-              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-sp-line pt-2.5">
-                <button
-                  type="button"
-                  onClick={() => void handleToggleArchiveWorkspace()}
-                  disabled={busy}
-                  data-testid={
-                    detail.workspace.archived
-                      ? "workspace-v2-restore-btn"
-                      : "workspace-v2-archive-btn"
-                  }
-                  className="inline-flex items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text-secondary outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
-                >
-                  {detail.workspace.archived ? (
-                    <ArchiveRestore className="h-3.5 w-3.5" />
-                  ) : (
-                    <Archive className="h-3.5 w-3.5" />
-                  )}
-                  {detail.workspace.archived
-                    ? t("agent.workspaceV2.restoreWorkspaceBtn")
-                    : t("agent.workspaceV2.archiveWorkspaceBtn")}
-                </button>
+              <div
+                className={`flex flex-wrap items-center justify-end gap-2 ${
+                  isLegacyOnly ? "" : "border-t border-sp-line pt-2.5"
+                }`}
+              >
+                {!isLegacyOnly && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleArchiveWorkspace()}
+                    disabled={busy}
+                    data-testid={
+                      detail.workspace.archived
+                        ? "workspace-v2-restore-btn"
+                        : "workspace-v2-archive-btn"
+                    }
+                    className="inline-flex items-center gap-1 rounded-sp-md border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text-secondary outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:opacity-50 cursor-pointer dark:bg-sp-card"
+                  >
+                    {detail.workspace.archived ? (
+                      <ArchiveRestore className="h-3.5 w-3.5" />
+                    ) : (
+                      <Archive className="h-3.5 w-3.5" />
+                    )}
+                    {detail.workspace.archived
+                      ? t("agent.workspaceV2.restoreWorkspaceBtn")
+                      : t("agent.workspaceV2.archiveWorkspaceBtn")}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleDeleteWorkspace()}
@@ -821,6 +996,7 @@ export function WorkspaceMountManager({
               </div>
             )}
           </section>
+          )}
 
           {error && (
             <div className="rounded-sp-md border border-sp-danger-text/30 bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text">
@@ -829,6 +1005,7 @@ export function WorkspaceMountManager({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

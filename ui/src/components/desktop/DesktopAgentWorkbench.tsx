@@ -3677,19 +3677,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
   >([]);
   const [isSteering, setIsSteering] = useState(false);
   const [activeWorkspaceV2, setActiveWorkspaceV2] = useState<WorkspaceDetailView | null>(null);
+  const workspaceSyncReqSeqRef = useRef(0);
   useEffect(() => {
     let alive = true;
     const syncActiveWorkspace = async () => {
+      const reqSeq = ++workspaceSyncReqSeqRef.current;
       try {
         const list = await workspaceV2List(false);
-        if (!alive) return;
+        if (!alive || reqSeq !== workspaceSyncReqSeqRef.current) return;
         const active = list.find((item) => item.active) ?? list[0] ?? null;
         if (!active) {
           setActiveWorkspaceV2(null);
           return;
         }
         const detail = await workspaceV2GetDetail(active.workspace.workspace_id);
-        if (alive) setActiveWorkspaceV2(detail);
+        if (!alive || reqSeq !== workspaceSyncReqSeqRef.current) return;
+        setActiveWorkspaceV2(detail);
       } catch {
         // Keep prior active workspace snapshot on transient bridge errors.
       }
@@ -3711,6 +3714,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
     workspaceId: string | null;
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
+  const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+  useEffect(() => {
+    setLineageDrawerState((prev) => {
+      if (!prev.open && prev.workspaceId === null && prev.runId === null) {
+        return prev;
+      }
+      if (activeWorkspaceV2Id === null || prev.workspaceId !== activeWorkspaceV2Id) {
+        return { open: false, workspaceId: null, runId: null };
+      }
+      return prev;
+    });
+  }, [activeWorkspaceV2Id]);
   const [steerQueueItems, setSteerQueueItems] = useState<SteerItem[]>([]);
   const steerQueueItemsRef = useRef<SteerItem[]>([]);
   steerQueueItemsRef.current = steerQueueItems;
@@ -9872,7 +9887,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         open={lineageDrawerState.open}
         workspaceId={lineageDrawerState.workspaceId ?? activeWorkspaceV2?.workspace.workspace_id ?? null}
         initialRunId={lineageDrawerState.runId}
-        onClose={() => setLineageDrawerState((prev) => ({ ...prev, open: false }))}
+        onClose={() => setLineageDrawerState({ open: false, workspaceId: null, runId: null })}
       />
     </div>
   );

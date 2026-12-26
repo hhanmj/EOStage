@@ -576,6 +576,56 @@ export async function workspaceV2SelectActive(workspaceId: string): Promise<Work
   return activeDetail;
 }
 
+let sessionWorkspaceSyncSeq = 0;
+
+/**
+ * Synchronizes the active Workspace V2 selection with the active session's
+ * `workspace_id`.
+ * - If `workspaceId` matches a non-archived V2 project, activates it.
+ * - If `workspaceId` is `null` (standalone chat / new chat / legacy-only
+ *   project) and a non-default V2 project is currently active, reverts to the
+ *   V2 default workspace (`is_default === true`).
+ */
+export async function syncActiveWorkspaceV2ForSession(
+  workspaceId: string | null | undefined,
+): Promise<string | null> {
+  const reqSeq = ++sessionWorkspaceSyncSeq;
+  try {
+    const list = await workspaceV2List(false);
+    if (reqSeq !== sessionWorkspaceSyncSeq) return null;
+    const currentActive = list.find((item) => item.active) ?? null;
+    const trimmed = typeof workspaceId === "string" ? workspaceId.trim() : "";
+    const target = trimmed
+      ? list.find((item) => item.workspace.workspace_id === trimmed) ?? null
+      : null;
+
+    if (target) {
+      if (currentActive?.workspace.workspace_id !== target.workspace.workspace_id) {
+        await workspaceV2SelectActive(target.workspace.workspace_id);
+        if (reqSeq !== sessionWorkspaceSyncSeq) return null;
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("agent:workspace-sync"));
+        }
+      }
+      return target.workspace.workspace_id;
+    }
+
+    const defaultWs = list.find((item) => item.workspace.is_default) ?? null;
+    if (defaultWs && currentActive && !currentActive.workspace.is_default) {
+      await workspaceV2SelectActive(defaultWs.workspace.workspace_id);
+      if (reqSeq !== sessionWorkspaceSyncSeq) return null;
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("agent:workspace-sync"));
+      }
+      return defaultWs.workspace.workspace_id;
+    }
+
+    return currentActive?.workspace.workspace_id ?? defaultWs?.workspace.workspace_id ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function workspaceV2MountsList(workspaceId: string): Promise<WorkspaceDataMountView[]> {
   const { isTauri, agent } = resolveBridgeState();
   if (agent?.workspaceV2MountsList) {

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronDown,
   ChevronRight,
@@ -64,16 +65,19 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
-        e.stopPropagation();
+        if (submitting) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
         onClose();
       }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, submitting]);
 
-  if (!open) return null;
+  if (!open || typeof document === "undefined") return null;
 
   const canSubmit = name.trim().length > 0 && rootDir.trim().length > 0 && !submitting;
   const canAddMount =
@@ -176,7 +180,7 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px] dark:bg-black/65"
       role="dialog"
@@ -184,7 +188,7 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
       aria-label={t("agent.workspaceV2.createTitle")}
       data-testid="workspace-v2-create-modal"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
       <div className="w-full max-w-[480px] rounded-sp-modal border border-sp-line bg-sp-surface shadow-sp-modal dark:bg-sp-card">
@@ -194,9 +198,12 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            disabled={submitting}
+            onClick={() => {
+              if (!submitting) onClose();
+            }}
             aria-label={t("agent.workspaceV2.close")}
-            className="rounded-sp-sm p-1 text-sp-text-muted outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer"
+            className="rounded-sp-sm p-1 text-sp-text-muted outline-none transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:ring-1 focus-visible:ring-sp-text-secondary disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -438,6 +445,7 @@ export function WorkspaceCreateModal({ open, onClose, onCreated }: WorkspaceCrea
           </div>
         </form>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

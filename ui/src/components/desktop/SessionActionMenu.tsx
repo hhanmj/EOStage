@@ -124,7 +124,13 @@ function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack,
     } else if (e.key === "Tab") {
       e.preventDefault();
       onDismiss();
-    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1) {
+    } else if (
+      !e.nativeEvent.isComposing &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      e.key.length === 1
+    ) {
       const upper = e.key.toUpperCase();
       const matched = items.find(
         (item) =>

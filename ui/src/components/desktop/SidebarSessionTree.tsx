@@ -35,8 +35,8 @@ import {
 } from "../../shell/api/sessionOrganize.ts";
 import { revealLocalDirectory } from "@/lib/bridge";
 import {
+  syncActiveWorkspaceV2ForSession,
   workspaceV2GetDetail,
-  workspaceV2SelectActive,
 } from "../../lib/workspaceComputeBridge";
 import type { WorkspaceDetailView } from "../../shell/api/workspaceComputeTypes";
 import { InlineRenameInput, OrganizeNoteBar, SessionActionMenu } from "./SessionActionMenu";
@@ -206,6 +206,37 @@ export function SidebarSessionTree({
   const [confirmDelete, setConfirmDelete] = useState<AgentWorkspace | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [settingsModal, setSettingsModal] = useState<{ detail: WorkspaceDetailView; isLegacyOnly: boolean } | null>(null);
+
+  useEffect(() => {
+    if (!settingsModal?.isLegacyOnly) return;
+    const ws = organizer.workspaces.find(
+      (item) => item.workspace_id === settingsModal.detail.workspace.workspace_id
+    );
+    if (!ws) return;
+    const nextFolder = ws.folder ?? null;
+    if (
+      ws.name === settingsModal.detail.workspace.name &&
+      nextFolder === settingsModal.detail.workspace.root_dir
+    ) {
+      return;
+    }
+    setSettingsModal((prev) =>
+      prev && prev.isLegacyOnly && prev.detail.workspace.workspace_id === ws.workspace_id
+        ? {
+            ...prev,
+            detail: {
+              ...prev.detail,
+              workspace: {
+                ...prev.detail.workspace,
+                name: ws.name,
+                root_dir: nextFolder,
+                scratch_root: nextFolder ?? "",
+              },
+            },
+          }
+        : prev
+    );
+  }, [organizer.workspaces, settingsModal]);
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const [recentCollapsed, setRecentCollapsed] = useState(false);
   const [showSearchInput, setShowSearchInput] = useState(false);
@@ -332,6 +363,17 @@ export function SidebarSessionTree({
     });
   }, []);
 
+  const moveSessionWithWorkspaceSync = useCallback(
+    async (sessionId: string, targetWorkspaceId: string | null) => {
+      const ok = await organizer.moveSession(sessionId, targetWorkspaceId);
+      if (ok && sessionId === activeSessionId) {
+        void syncActiveWorkspaceV2ForSession(targetWorkspaceId);
+      }
+      return ok;
+    },
+    [organizer, activeSessionId]
+  );
+
   const handleSessionAction = (session: AgentSessionSummary, action: SessionMenuAction) => {
     switch (action.kind) {
       case "rename":
@@ -346,7 +388,7 @@ export function SidebarSessionTree({
         void organizer.setArchived(session.session_id, action.kind === "archive");
         break;
       case "move":
-        void organizer.moveSession(session.session_id, action.workspaceId);
+        void moveSessionWithWorkspaceSync(session.session_id, action.workspaceId);
         break;
       case "export":
         void organizer.exportSession(session.session_id, action.format);
@@ -438,6 +480,7 @@ export function SidebarSessionTree({
         writeCollapsed(next);
         return next;
       });
+      void syncActiveWorkspaceV2ForSession(workspaceId);
       onOpenSession(created.session_id);
     }
   };
@@ -461,7 +504,7 @@ export function SidebarSessionTree({
       writeCollapsed(next);
       return next;
     });
-    void organizer.moveSession(sid, workspaceId);
+    void moveSessionWithWorkspaceSync(sid, workspaceId);
   };
 
   const handleDropOnUnfiled = (e: React.DragEvent) => {
@@ -472,7 +515,7 @@ export function SidebarSessionTree({
     setDraggedSessionId(null);
     if (!sid || !canOrganize) return;
     setRecentCollapsed(false);
-    void organizer.moveSession(sid, null);
+    void moveSessionWithWorkspaceSync(sid, null);
   };
 
   const resolveDropTargetFromElement = (el: Element | null | undefined): string | null => {
@@ -567,7 +610,7 @@ export function SidebarSessionTree({
       if (resolved === "__unfiled__") {
         if (currentWsId !== null) {
           setRecentCollapsed(false);
-          void organizer.moveSession(session.session_id, null);
+          void moveSessionWithWorkspaceSync(session.session_id, null);
         }
         return;
       }
@@ -579,7 +622,7 @@ export function SidebarSessionTree({
           writeCollapsed(next);
           return next;
         });
-        void organizer.moveSession(session.session_id, resolved);
+        void moveSessionWithWorkspaceSync(session.session_id, resolved);
       }
     };
 
@@ -676,6 +719,7 @@ export function SidebarSessionTree({
               suppressNextClickRef.current = false;
               return;
             }
+            void syncActiveWorkspaceV2ForSession(session.workspace_id ?? null);
             onOpenSession(session.session_id);
           }}
           title={title}
@@ -853,15 +897,6 @@ export function SidebarSessionTree({
                             aria-expanded={!isCollapsed}
                             onClick={() => {
                               toggleCollapsed(workspace.workspace_id);
-                              void workspaceV2SelectActive(workspace.workspace_id)
-                                .then(() => {
-                                  if (typeof window !== "undefined") {
-                                    window.dispatchEvent(new Event("agent:workspace-sync"));
-                                  }
-                                })
-                                .catch(() => {
-                                  // Legacy-only workspace may not exist in Workspace V2 store
-                                });
                             }}
                             title={workspace.folder ? `${workspace.name}\n${workspace.folder}` : workspace.name}
                             className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-[9px] pl-2.5 pr-14 text-left text-[12.5px] outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary cursor-pointer overflow-hidden whitespace-nowrap"
@@ -1055,6 +1090,7 @@ export function SidebarSessionTree({
             <button
               type="button"
               onClick={() => {
+                void syncActiveWorkspaceV2ForSession(null);
                 if (onNewChat) onNewChat();
                 else onNavigate("agent");
               }}
@@ -1175,10 +1211,26 @@ export function SidebarSessionTree({
       <WorkspaceMountManager
         open={settingsModal !== null}
         detail={settingsModal?.detail ?? null}
+        isLegacyOnly={settingsModal?.isLegacyOnly ?? false}
         onClose={() => setSettingsModal(null)}
         onRenameOverride={
           settingsModal?.isLegacyOnly
             ? (wsId, nextName) => organizer.renameWorkspace(wsId, nextName)
+            : undefined
+        }
+        onLegacyPickFolder={
+          settingsModal?.isLegacyOnly
+            ? (wsId) => organizer.pickWorkspaceFolder(wsId)
+            : undefined
+        }
+        onLegacyUnbindFolder={
+          settingsModal?.isLegacyOnly
+            ? (wsId) => organizer.unbindWorkspaceFolder(wsId)
+            : undefined
+        }
+        onLegacyDelete={
+          settingsModal?.isLegacyOnly
+            ? (wsId) => organizer.deleteWorkspace(wsId)
             : undefined
         }
         onUpdated={(updated) => {

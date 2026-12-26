@@ -99,6 +99,7 @@ import { DesktopAgentDrawer, type AgentSpatialArtifact } from "./DesktopAgentDra
 import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWorkbench";
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import {
+  syncActiveWorkspaceV2ForSession,
   workspaceV2Create,
   workspaceV2List,
   workspaceV2PickDirectory,
@@ -1011,6 +1012,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return () => window.removeEventListener("keydown", onKey);
   }, [shellFontSize, changeShellFontSize]);
 
+  const paletteSessionsRef = useRef<AgentSessionSummary[]>([]);
+
   const handleOpenSessionFromNav = useCallback(
     (sessionId: string) => {
       setAgentOpenSessionId(sessionId);
@@ -1019,6 +1022,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       activeAgentSessionIdRef.current = sessionId;
       setActiveAgentSessionId(sessionId);
       setAgentSessionWorkspace(peekAgentSessionWorkspaceState(sessionId));
+      const matched = paletteSessionsRef.current.find((s) => s.session_id === sessionId);
+      if (matched) {
+        void syncActiveWorkspaceV2ForSession(matched.workspace_id ?? null);
+      }
       if (import.meta.env.DEV && isFixtureBackend()) {
         setAgentPanelOpen(true);
       }
@@ -14464,6 +14471,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         workspaceV2List(false).catch(() => []),
         agent?.workspacesList ? agent.workspacesList().catch(() => []) : Promise.resolve([]),
       ]);
+      paletteSessionsRef.current = list;
       setPaletteSessions(list);
       const v2Mapped = wsV2List.map((item) => ({
         workspace_id: item.workspace.workspace_id,
@@ -14609,6 +14617,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
     return null;
   }, [activeAgentSessionId, activeWorkspaceV2Id, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
+
+  useEffect(() => {
+    if (newChatNonce > 0) {
+      void syncActiveWorkspaceV2ForSession(null);
+    }
+  }, [newChatNonce]);
 
   const handleSelectWorkspace = useCallback(
     async (workspaceId: string) => {
