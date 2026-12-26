@@ -27,8 +27,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::geo_compute::{
-    reject_remote_or_vsi_arg, validate_script_rel_path, DEFAULT_GEO_COMPUTE_TIMEOUT_SEC,
-    MAX_GEO_COMPUTE_ARGS, MAX_GEO_COMPUTE_TIMEOUT_SEC, MIN_GEO_COMPUTE_TIMEOUT_SEC,
+    validate_geo_compute_input, GeoComputeInput, DEFAULT_GEO_COMPUTE_TIMEOUT_SEC,
 };
 use crate::history;
 use crate::outbound;
@@ -43,6 +42,9 @@ pub const HARD_MAX_SUBAGENT_CONCURRENCY: usize = 4;
 pub const MAX_SUBAGENT_SUMMARY_CHARS: usize = 2_000;
 /// Maximum UTF-8 character count preserved in a `MergedWaveReport::compact_summary`.
 pub const MAX_MERGED_WAVE_SUMMARY_CHARS: usize = 4_000;
+/// Minimum byte limit accepted by bounded transcript reads so every valid
+/// UTF-8 scalar value (1..=4 bytes) fits in a single page without stalling.
+pub const MIN_TRANSCRIPT_READ_BYTES: usize = 4;
 /// Maximum bytes read back from a stored subagent JSONL transcript in one call.
 pub const MAX_TRANSCRIPT_READ_BYTES: usize = 65_536;
 /// Maximum findings retained in a single `SubagentReport`.
@@ -91,6 +93,8 @@ pub enum SubagentError {
     UnsafePayload,
     #[error("transcript path escapes workspace boundary or traverses a symlink")]
     UnsafeTranscriptPath,
+    #[error("invalid transcript read limit {max_bytes}: minimum is {min_bytes} bytes")]
+    InvalidReadLimit { max_bytes: usize, min_bytes: usize },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -275,16 +279,6 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
         .collect();
     let final_line = resanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars_utf8(&final_line, max_chars)
-}
-
-fn sanitize_multiline_bounded(raw: &str, max_chars: usize) -> String {
-    let bounded = prebound_raw_slice(raw, max_chars);
-    let cleaned: String = bounded
-        .chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
-        .collect();
-    let scrubbed = history::outbound_text(cleaned.trim());
-    truncate_chars_utf8(&scrubbed, max_chars)
 }
 
 /// Returns `true` if `segment` matches a Windows reserved DOS device stem
@@ -1064,23 +1058,149 @@ fn dynamic_markdown_fence(content: &str) -> String {
     "`".repeat(max_run.max(2) + 1)
 }
 
+const BLIND_BRIEF_TITLE: &str = "## Independent Blind-Context Verification Brief";
+const BLIND_AUDIT_PREAMBLE: &str = "BLIND-AUDIT PREAMBLE: You have zero access to parent reasoning, chain-of-thought, or draft conclusions. Evaluate every acceptance criterion strictly from the validated evidence handles, excerpts, and metrics below. Emit a structured verdict (pass | warn | fail) grounded solely in verifiable artifacts.";
+
+struct OptionalPromptSection {
+    heading: &'static str,
+    lang: &'static str,
+    body: String,
+    pre_omitted_chars: usize,
+}
+
+fn sanitize_multiline_with_omitted(raw: &str, max_chars: usize) -> (String, usize) {
+    let trimmed = raw.trim();
+    let pre_cap = max_chars.saturating_mul(4).max(MIN_PRESCRUB_RAW_CHARS);
+    let (prebounded, pre_omitted) = match trimmed.char_indices().nth(pre_cap) {
+        Some((byte_idx, _)) => (&trimmed[..byte_idx], trimmed[byte_idx..].chars().count()),
+        None => (trimmed, 0),
+    };
+    let cleaned: String = prebounded
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect();
+    let scrubbed = history::outbound_text(cleaned.trim());
+    let scrubbed_chars = scrubbed.chars().count();
+    if scrubbed_chars > max_chars {
+        let kept = truncate_chars_utf8(&scrubbed, max_chars);
+        let kept_chars = kept.chars().count();
+        (
+            kept,
+            pre_omitted.saturating_add(scrubbed_chars.saturating_sub(kept_chars)),
+        )
+    } else {
+        (scrubbed, pre_omitted)
+    }
+}
+
+fn render_optional_section_full(sec: &OptionalPromptSection) -> String {
+    let fence = dynamic_markdown_fence(&sec.body);
+    if sec.pre_omitted_chars == 0 {
+        format!(
+            "### {}\n{}{}\n{}\n{}",
+            sec.heading, fence, sec.lang, sec.body, fence
+        )
+    } else {
+        format!(
+            "### {}\n{}{}\n{}\n{}\n[omitted {} chars due to blind prompt budget]",
+            sec.heading, fence, sec.lang, sec.body, fence, sec.pre_omitted_chars
+        )
+    }
+}
+
+fn render_optional_section_bounded(
+    sec: &OptionalPromptSection,
+    max_total_chars: usize,
+) -> Option<String> {
+    let full = render_optional_section_full(sec);
+    if full.chars().count() <= max_total_chars {
+        return Some(full);
+    }
+    let body_total_chars = sec
+        .body
+        .chars()
+        .count()
+        .saturating_add(sec.pre_omitted_chars);
+    let fence = dynamic_markdown_fence(&sec.body);
+    let prefix = format!("### {}\n{}{}\n", sec.heading, fence, sec.lang);
+    let worst_suffix =
+        format!("\n{fence}\n[omitted {body_total_chars} chars due to blind prompt budget]");
+    let overhead = prefix
+        .chars()
+        .count()
+        .saturating_add(worst_suffix.chars().count());
+    if max_total_chars > overhead {
+        let body_budget = max_total_chars - overhead;
+        let clipped = truncate_chars_utf8(&sec.body, body_budget);
+        let kept = clipped.chars().count();
+        let omitted = body_total_chars.saturating_sub(kept);
+        let rendered = format!(
+            "{prefix}{clipped}\n{fence}\n[omitted {omitted} chars due to blind prompt budget]"
+        );
+        if rendered.chars().count() <= max_total_chars {
+            return Some(rendered);
+        }
+    }
+    let notice_only = format!(
+        "### {}\n[omitted {body_total_chars} chars due to blind prompt budget]",
+        sec.heading
+    );
+    if notice_only.chars().count() <= max_total_chars {
+        Some(notice_only)
+    } else {
+        None
+    }
+}
+
 impl VerifierBrief {
-    /// Validates all blind-context invariants:
-    /// - At least one non-empty acceptance criterion AFTER sanitization (blocks control-only strings).
-    /// - Every `evidence_handle_uris` entry passes strict handle validation and is NOT `agent://`.
-    /// - `metrics_summary` passes `run::safe_value`.
-    pub fn validate(&self) -> Result<(), SubagentError> {
-        let has_criterion = self
-            .acceptance_criteria
-            .iter()
-            .any(|c| !sanitize_single_line(c, MAX_CRITERION_CHARS).is_empty());
-        if !has_criterion {
+    fn render_mandatory_header_and_criteria(&self) -> Result<String, SubagentError> {
+        if self.acceptance_criteria.len() > MAX_CRITERIA_COUNT {
+            return Err(SubagentError::InvalidBrief {
+                field: "acceptance_criteria",
+                reason: "acceptance criteria count exceeds maximum limit",
+            });
+        }
+        let mut criteria = Vec::with_capacity(self.acceptance_criteria.len());
+        for raw in &self.acceptance_criteria {
+            let clean = sanitize_single_line(raw, MAX_CRITERION_CHARS + 1);
+            if clean.chars().count() > MAX_CRITERION_CHARS {
+                return Err(SubagentError::InvalidBrief {
+                    field: "acceptance_criteria",
+                    reason: "acceptance criterion exceeds maximum character length",
+                });
+            }
+            if !clean.is_empty() {
+                criteria.push(format!("{}. {clean}", criteria.len() + 1));
+            }
+        }
+        if criteria.is_empty() {
             return Err(SubagentError::InvalidBrief {
                 field: "acceptance_criteria",
                 reason:
                     "at least one non-empty acceptance criterion is required after sanitization",
             });
         }
+        let mandatory = format!(
+            "{BLIND_BRIEF_TITLE}\n\n{BLIND_AUDIT_PREAMBLE}\n\n### Acceptance Criteria\n{}",
+            criteria.join("\n")
+        );
+        if mandatory.chars().count() > MAX_BLIND_PROMPT_CHARS {
+            return Err(SubagentError::InvalidBrief {
+                field: "acceptance_criteria",
+                reason: "header and acceptance criteria exceed blind prompt character budget",
+            });
+        }
+        Ok(mandatory)
+    }
+
+    /// Validates all blind-context invariants:
+    /// - At least one non-empty acceptance criterion AFTER sanitization (blocks control-only strings),
+    ///   with count `<= MAX_CRITERIA_COUNT`, per-criterion length `<= MAX_CRITERION_CHARS`, and
+    ///   rendered header + criteria fitting inside `MAX_BLIND_PROMPT_CHARS`.
+    /// - Every `evidence_handle_uris` entry passes strict handle validation and is NOT `agent://`.
+    /// - `metrics_summary` passes `run::safe_value`.
+    pub fn validate(&self) -> Result<(), SubagentError> {
+        self.render_mandatory_header_and_criteria()?;
         if self.evidence_handle_uris.len() > MAX_HANDLE_URIS_COUNT {
             return Err(SubagentError::InvalidBrief {
                 field: "evidence_handle_uris",
@@ -1100,36 +1220,18 @@ impl VerifierBrief {
         Ok(())
     }
 
-    /// Produces a deterministic, scrubbed, bounded prompt with an explicit
-    /// blind-audit preamble. Fails closed if any evidence handle or metric
-    /// payload violates isolation rules.
+    /// Produces a deterministic, scrubbed, explicitly budgeted prompt with an
+    /// explicit blind-audit preamble. Preserves 100% of required acceptance
+    /// criteria intact (rejecting oversized criteria instead of silently dropping
+    /// them), allocates remaining budget explicitly across evidence handles and
+    /// optional excerpts, and marks any clipped optional excerpt with
+    /// `[omitted N chars due to blind prompt budget]`.
     pub fn build_blind_prompt(&self) -> Result<String, SubagentError> {
         self.validate()?;
         let safe_metrics = run::safe_value(&self.metrics_summary)?;
-        let mut sections = Vec::new();
-        sections.push("## Independent Blind-Context Verification Brief".to_owned());
-        sections.push(
-            "BLIND-AUDIT PREAMBLE: You have zero access to parent reasoning, chain-of-thought, or draft conclusions. Evaluate every acceptance criterion strictly from the validated evidence handles, excerpts, and metrics below. Emit a structured verdict (pass | warn | fail) grounded solely in verifiable artifacts."
-                .to_owned(),
-        );
-
-        let criteria: Vec<String> = self
-            .acceptance_criteria
-            .iter()
-            .map(|c| sanitize_single_line(c, MAX_CRITERION_CHARS))
-            .filter(|c| !c.is_empty())
-            .take(MAX_CRITERIA_COUNT)
-            .enumerate()
-            .map(|(i, c)| format!("{}. {c}", i + 1))
-            .collect();
-        if criteria.is_empty() {
-            return Err(SubagentError::InvalidBrief {
-                field: "acceptance_criteria",
-                reason:
-                    "at least one non-empty acceptance criterion is required after sanitization",
-            });
-        }
-        sections.push(format!("### Acceptance Criteria\n{}", criteria.join("\n")));
+        let mandatory = self.render_mandatory_header_and_criteria()?;
+        let mut sections = vec![mandatory];
+        let mut remaining = MAX_BLIND_PROMPT_CHARS.saturating_sub(sections[0].chars().count());
 
         if !self.evidence_handle_uris.is_empty() {
             let handles: Vec<String> = self
@@ -1137,40 +1239,142 @@ impl VerifierBrief {
                 .iter()
                 .map(|u| format!("- {}", u.trim()))
                 .collect();
-            sections.push(format!("### Evidence Handles\n{}", handles.join("\n")));
+            let full_evidence = format!("### Evidence Handles\n{}", handles.join("\n"));
+            let full_cost = 2usize.saturating_add(full_evidence.chars().count());
+            if full_cost <= remaining {
+                sections.push(full_evidence);
+                remaining -= full_cost;
+            } else {
+                let total_handles = handles.len();
+                let header = "### Evidence Handles";
+                let mut kept = Vec::new();
+                let mut used = 2usize.saturating_add(header.chars().count());
+                for (idx, line) in handles.iter().enumerate() {
+                    let omitted_after = total_handles.saturating_sub(idx + 1);
+                    let notice_len = if omitted_after > 0 {
+                        format!("\n[omitted {omitted_after} evidence handle(s) due to blind prompt budget]")
+                            .chars()
+                            .count()
+                    } else {
+                        0
+                    };
+                    let line_cost = 1usize.saturating_add(line.chars().count());
+                    if used.saturating_add(line_cost).saturating_add(notice_len) <= remaining {
+                        kept.push(line.as_str());
+                        used += line_cost;
+                    } else {
+                        break;
+                    }
+                }
+                let omitted = total_handles.saturating_sub(kept.len());
+                let notice =
+                    format!("[omitted {omitted} evidence handle(s) due to blind prompt budget]");
+                let section = if kept.is_empty() {
+                    format!("{header}\n{notice}")
+                } else {
+                    format!("{header}\n{}\n{notice}", kept.join("\n"))
+                };
+                let section_cost = 2usize.saturating_add(section.chars().count());
+                if section_cost > remaining {
+                    return Err(SubagentError::InvalidBrief {
+                        field: "evidence_handle_uris",
+                        reason: "insufficient blind prompt budget to include evidence handles",
+                    });
+                }
+                sections.push(section);
+                remaining -= section_cost;
+            }
         }
 
+        let mut optional_sections = Vec::new();
         if let Some(ref script) = self.script_excerpt {
-            let clean = sanitize_multiline_bounded(script, MAX_VERIFIER_EXCERPT_CHARS);
+            let (clean, pre_omitted) =
+                sanitize_multiline_with_omitted(script, MAX_VERIFIER_EXCERPT_CHARS);
             if !clean.is_empty() {
-                let fence = dynamic_markdown_fence(&clean);
-                sections.push(format!("### Script Excerpt\n{fence}\n{clean}\n{fence}"));
+                optional_sections.push(OptionalPromptSection {
+                    heading: "Script Excerpt",
+                    lang: "",
+                    body: clean,
+                    pre_omitted_chars: pre_omitted,
+                });
             }
         }
-
         if let Some(ref lineage) = self.lineage_excerpt {
-            let clean = sanitize_multiline_bounded(lineage, MAX_VERIFIER_EXCERPT_CHARS);
+            let (clean, pre_omitted) =
+                sanitize_multiline_with_omitted(lineage, MAX_VERIFIER_EXCERPT_CHARS);
             if !clean.is_empty() {
-                let fence = dynamic_markdown_fence(&clean);
-                sections.push(format!(
-                    "### Lineage Excerpt\n{fence}text\n{clean}\n{fence}"
-                ));
+                optional_sections.push(OptionalPromptSection {
+                    heading: "Lineage Excerpt",
+                    lang: "text",
+                    body: clean,
+                    pre_omitted_chars: pre_omitted,
+                });
             }
         }
-
         if !safe_metrics.is_null() {
-            let metrics_text =
-                sanitize_multiline_bounded(&safe_metrics.to_string(), MAX_VERIFIER_EXCERPT_CHARS);
-            if !metrics_text.is_empty() {
-                let fence = dynamic_markdown_fence(&metrics_text);
-                sections.push(format!(
-                    "### Metrics Summary\n{fence}json\n{metrics_text}\n{fence}"
-                ));
+            let metrics_raw = safe_metrics.to_string();
+            let (clean, pre_omitted) =
+                sanitize_multiline_with_omitted(&metrics_raw, MAX_VERIFIER_EXCERPT_CHARS);
+            if !clean.is_empty() {
+                optional_sections.push(OptionalPromptSection {
+                    heading: "Metrics Summary",
+                    lang: "json",
+                    body: clean,
+                    pre_omitted_chars: pre_omitted,
+                });
             }
         }
 
-        let joined = sections.join("\n\n");
-        Ok(truncate_chars_utf8(&joined, MAX_BLIND_PROMPT_CHARS))
+        if !optional_sections.is_empty() {
+            let sep_cost = optional_sections.len().saturating_mul(2);
+            let Some(mut pool) = remaining.checked_sub(sep_cost) else {
+                return Err(SubagentError::InvalidBrief {
+                    field: "acceptance_criteria",
+                    reason: "insufficient blind prompt budget for provided brief sections",
+                });
+            };
+            let full_lens: Vec<usize> = optional_sections
+                .iter()
+                .map(|s| render_optional_section_full(s).chars().count())
+                .collect();
+            let mut alloc = vec![0usize; optional_sections.len()];
+            let mut unresolved: Vec<usize> = (0..optional_sections.len()).collect();
+            while !unresolved.is_empty() {
+                let share = pool / unresolved.len();
+                let mut settled_any = false;
+                let mut next_unresolved = Vec::with_capacity(unresolved.len());
+                for idx in unresolved {
+                    if full_lens[idx] <= share {
+                        alloc[idx] = full_lens[idx];
+                        pool = pool.saturating_sub(full_lens[idx]);
+                        settled_any = true;
+                    } else {
+                        next_unresolved.push(idx);
+                    }
+                }
+                unresolved = next_unresolved;
+                if !settled_any {
+                    let count = unresolved.len();
+                    let base = pool / count;
+                    let extra = pool % count;
+                    for (pos, idx) in unresolved.into_iter().enumerate() {
+                        alloc[idx] = base + usize::from(pos < extra);
+                    }
+                    break;
+                }
+            }
+            for (sec, budget) in optional_sections.iter().zip(alloc) {
+                let rendered = render_optional_section_bounded(sec, budget).ok_or(
+                    SubagentError::InvalidBrief {
+                        field: "acceptance_criteria",
+                        reason: "insufficient blind prompt budget for provided brief sections",
+                    },
+                )?;
+                sections.push(rendered);
+            }
+        }
+
+        Ok(sections.join("\n\n"))
     }
 }
 
@@ -1180,14 +1384,15 @@ fn default_verifier_timeout_sec() -> u64 {
 
 /// Strictly typed readonly `geo_compute` payload accepted for `Verifier` subagents.
 ///
-/// Rejects unknown keys (including `script_content` and `auto_inspect`), enforces
-/// `readonly_verify == true`, forbids writes and non-local targets, and validates
-/// `script_rel_path`, `args`, `input_mounts`, and `timeout_sec`.
+/// Mirrors the host `GeoComputeInput` schema (`#[serde(deny_unknown_fields)]`),
+/// forbids `script_content`, `auto_inspect`, `write_outputs`, and `allow_writes`,
+/// enforces `readonly_verify == true` and local target only, and validates all
+/// fields directly against `validate_geo_compute_input` so every authorized
+/// payload is accepted by the host executor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifierReadonlyComputeRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
+    pub workspace_id: String,
     pub script_rel_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_name: Option<String>,
@@ -1200,15 +1405,28 @@ pub struct VerifierReadonlyComputeRequest {
     pub readonly_verify: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_outputs: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allow_writes: Option<bool>,
 }
 
 impl VerifierReadonlyComputeRequest {
+    /// Converts this validated verifier request into a host `GeoComputeInput`
+    /// with `readonly_verify = true`, `script_content = None`, and `auto_inspect = false`.
+    pub fn into_geo_compute_input(self) -> GeoComputeInput {
+        GeoComputeInput {
+            workspace_id: self.workspace_id,
+            script_rel_path: self.script_rel_path,
+            script_content: None,
+            env_name: self.env_name,
+            args: self.args,
+            input_mounts: self.input_mounts,
+            timeout_sec: self.timeout_sec,
+            auto_inspect: false,
+            readonly_verify: true,
+            target: self.target.or_else(|| Some("local".to_owned())),
+        }
+    }
+
     /// Parses and validates a raw JSON tool argument object for a verifier
-    /// `geo_compute` call.
+    /// `geo_compute` call, verifying direct compatibility with host `GeoComputeInput`.
     pub fn parse_and_validate(args: &Value) -> Result<Self, String> {
         let Some(map) = args.as_object() else {
             return Err("geo_compute arguments must be a JSON object".to_owned());
@@ -1220,12 +1438,8 @@ impl VerifierReadonlyComputeRequest {
             return Err("verifier geo_compute forbids `auto_inspect`".to_owned());
         }
         for flag in ["write_outputs", "allow_writes"] {
-            if let Some(val) = map.get(flag) {
-                if *val != Value::Bool(false) {
-                    return Err(format!(
-                        "verifier geo_compute requires `{flag}` to be absent or exact boolean false"
-                    ));
-                }
+            if map.contains_key(flag) {
+                return Err(format!("verifier geo_compute forbids `{flag}`"));
             }
         }
         if map.get("readonly_verify") != Some(&Value::Bool(true)) {
@@ -1235,50 +1449,19 @@ impl VerifierReadonlyComputeRequest {
         let req: Self = serde_json::from_value(args.clone())
             .map_err(|err| format!("invalid verifier geo_compute payload: {err}"))?;
 
-        if !req.readonly_verify || req.write_outputs == Some(true) || req.allow_writes == Some(true)
-        {
+        if !req.readonly_verify {
             return Err(
                 "verifier geo_compute requires readonly_verify=true with zero writes".to_owned(),
             );
         }
-        if let Some(raw_ws) = req.workspace_id.as_deref() {
-            let ws = raw_ws.trim();
-            if ws.is_empty()
-                || raw_ws.len() > 128
-                || raw_ws.chars().any(char::is_control)
-                || ws.contains('/')
-                || ws.contains('\\')
-                || ws.contains("..")
-            {
-                return Err("invalid workspace_id".to_owned());
-            }
-        }
-        if let Some(raw_env) = req.env_name.as_deref() {
-            if raw_env.len() > 128 || raw_env.chars().any(char::is_control) {
-                return Err("invalid env_name".to_owned());
-            }
-        }
-        if !matches!(req.target.as_deref(), None | Some("local")) {
-            return Err("verifier geo_compute allows only local execution target".to_owned());
-        }
-        let normalized_script = validate_script_rel_path(&req.script_rel_path)
-            .map_err(|err| format!("invalid script_rel_path: {err}"))?;
+
+        let host_input: GeoComputeInput = serde_json::from_value(args.clone()).map_err(|err| {
+            format!("verifier geo_compute payload incompatible with host GeoComputeInput: {err}")
+        })?;
+        let normalized_script = validate_geo_compute_input(&host_input)
+            .map_err(|err| format!("invalid verifier geo_compute input: {err}"))?;
         if contains_forbidden_fs_target(&normalized_script) {
             return Err("script_rel_path targets a restricted directory or dotfile".to_owned());
-        }
-        if !(MIN_GEO_COMPUTE_TIMEOUT_SEC..=MAX_GEO_COMPUTE_TIMEOUT_SEC).contains(&req.timeout_sec) {
-            return Err(format!(
-                "timeout_sec must be within {MIN_GEO_COMPUTE_TIMEOUT_SEC}..={MAX_GEO_COMPUTE_TIMEOUT_SEC}"
-            ));
-        }
-        if req.args.len() > MAX_GEO_COMPUTE_ARGS {
-            return Err(format!(
-                "args must contain at most {MAX_GEO_COMPUTE_ARGS} entries"
-            ));
-        }
-        for arg in &req.args {
-            reject_remote_or_vsi_arg(arg)
-                .map_err(|err| format!("forbidden geo_compute arg: {err}"))?;
         }
         for mount in &req.input_mounts {
             if mount.trim().is_empty() || contains_forbidden_fs_target(mount) {
@@ -2239,16 +2422,25 @@ impl SubagentTranscriptStore {
     /// Reads at most `min(max_bytes, MAX_TRANSCRIPT_READ_BYTES)` bytes starting
     /// at `offset_bytes` without creating directories on disk.
     ///
-    /// Uses $O(N)$ `Utf8Error::valid_up_to()`, skips leading UTF-8 continuation
-    /// bytes when `offset_bytes > 0` lands mid-codepoint, handles shrunk files
-    /// safely, and sets `truncated` whenever more bytes remain or an incomplete
-    /// trailing UTF-8 sequence was clipped.
+    /// Rejects `max_bytes < MIN_TRANSCRIPT_READ_BYTES` (4) so every valid UTF-8
+    /// scalar value fits in a single page and pagination always makes forward
+    /// progress without silently dropping characters. Uses $O(N)$
+    /// `Utf8Error::valid_up_to()`, skips leading UTF-8 continuation bytes when
+    /// `offset_bytes > 0` lands mid-codepoint, handles shrunk files safely, and
+    /// sets `truncated` whenever more bytes remain or an incomplete trailing
+    /// UTF-8 sequence was clipped.
     pub fn read_range_bounded(
         &self,
         subagent_id: &str,
         offset_bytes: u64,
         max_bytes: usize,
     ) -> Result<BoundedTranscriptRangeRead, SubagentError> {
+        if max_bytes < MIN_TRANSCRIPT_READ_BYTES {
+            return Err(SubagentError::InvalidReadLimit {
+                max_bytes,
+                min_bytes: MIN_TRANSCRIPT_READ_BYTES,
+            });
+        }
         let valid_id = validate_subagent_id(subagent_id)?;
         let path = self.resolve_transcript_path_readonly(&valid_id)?;
         let limit = max_bytes.min(MAX_TRANSCRIPT_READ_BYTES);
@@ -2608,10 +2800,12 @@ mod tests {
     #[test]
     fn p0_1_verifier_compute_taint_gate_typed_allowlist_and_dotfile_blocking() {
         let valid_compute = json!({
+            "workspace_id": "ws_insar_01",
             "script_rel_path": "scripts/verify_coh.py",
             "readonly_verify": true,
             "target": "local",
             "args": ["--min-coh", "0.45"],
+            "input_mounts": ["raw_sar"],
             "timeout_sec": 60
         });
         assert_eq!(
@@ -2625,6 +2819,16 @@ mod tests {
                 false
             ),
             ToolAuthorizationDecision::Allow
+        );
+        // Every authorized verifier geo_compute payload MUST deserialize directly into
+        // host GeoComputeInput and pass validate_geo_compute_input.
+        let host_input: GeoComputeInput = serde_json::from_value(valid_compute.clone())
+            .expect("authorized verifier payload must deserialize into host GeoComputeInput");
+        assert!(host_input.readonly_verify);
+        assert_eq!(host_input.target.as_deref(), Some("local"));
+        assert_eq!(
+            validate_geo_compute_input(&host_input).expect("host input must validate"),
+            "scripts/verify_coh.py"
         );
 
         // Web-tainted turn MUST deny headless geo_compute with TaintedComputeRequiresApproval!
@@ -2644,18 +2848,22 @@ mod tests {
             }
         ));
 
-        // Forbidden keys (script_content, auto_inspect, unknown), non-bool flags, writes, remote target
+        // Forbidden keys (script_content, auto_inspect, write_outputs, allow_writes, unknown),
+        // missing workspace_id, non-bool flags, writes, remote target
         let bad_compute_cases = [
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "script_content": "print(1)"}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "auto_inspect": true}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "unknown_flag": 1}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": "true"}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "write_outputs": "true"}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "allow_writes": 1}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "write_outputs": true}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "remote"}),
-            json!({"readonly_verify": true, "target": "local"}),
-            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "args": ["/vsis3/bucket/a.tif"]}),
+            json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "local"}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "script_content": "print(1)"}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "auto_inspect": true}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "unknown_flag": 1}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": "true"}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "write_outputs": false}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "allow_writes": false}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "write_outputs": "true"}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "allow_writes": 1}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "write_outputs": true}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "remote"}),
+            json!({"workspace_id": "ws_1", "readonly_verify": true, "target": "local"}),
+            json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "args": ["/vsis3/bucket/a.tif"]}),
         ];
         for bad in bad_compute_cases {
             assert!(
@@ -2773,7 +2981,7 @@ mod tests {
                 0,
                 6,
                 "geo_compute",
-                &json!({"script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "local"}),
+                &json!({"workspace_id": "ws_1", "script_rel_path": "scripts/v.py", "readonly_verify": true, "target": "local"}),
                 Some(&parent_allowed),
                 false
             ),
@@ -3738,7 +3946,7 @@ mod tests {
             );
         }
 
-        // Valid workspace_id and env_name are accepted.
+        // Valid workspace_id, env_name, and mount alias are accepted.
         assert_eq!(
             SubagentToolPolicy::authorize_tool_call(
                 SubagentRole::Verifier,
@@ -3751,7 +3959,7 @@ mod tests {
                     "script_rel_path": "scripts/verify_coh.py",
                     "readonly_verify": true,
                     "target": "local",
-                    "input_mounts": ["local://scratch/coherence.tif"]
+                    "input_mounts": ["raw_sar"]
                 }),
                 None,
                 false
@@ -3807,6 +4015,7 @@ mod tests {
         ];
         for bad_env in bad_env_names {
             let payload = json!({
+                "workspace_id": "ws_insar_01",
                 "env_name": bad_env,
                 "script_rel_path": "scripts/verify_coh.py",
                 "readonly_verify": true,
@@ -3832,5 +4041,127 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn codex_p2_blind_prompt_preserves_acceptance_criteria_and_reports_clipped_excerpts() {
+        // 1. 32 long criteria (~500 chars each = ~16,000 chars > MAX_BLIND_PROMPT_CHARS)
+        //    MUST be rejected rather than silently truncated.
+        let oversized_criteria: Vec<String> = (1..=32)
+            .map(|i| format!("CRIT_{i:02}: {}", "x".repeat(480)))
+            .collect();
+        let oversized_brief = VerifierBrief {
+            acceptance_criteria: oversized_criteria,
+            evidence_handle_uris: vec!["local://scratch/coherence.tif".into()],
+            script_excerpt: None,
+            lineage_excerpt: None,
+            metrics_summary: Value::Null,
+        };
+        assert!(matches!(
+            oversized_brief.validate(),
+            Err(SubagentError::InvalidBrief {
+                field: "acceptance_criteria",
+                ..
+            })
+        ));
+        assert!(matches!(
+            oversized_brief.build_blind_prompt(),
+            Err(SubagentError::InvalidBrief {
+                field: "acceptance_criteria",
+                ..
+            })
+        ));
+
+        // 2. Moderate criteria + evidence handles + huge script/lineage excerpts MUST
+        //    preserve 100% of criteria and evidence handles while explicitly noting
+        //    clipped optional excerpts and staying within MAX_BLIND_PROMPT_CHARS.
+        let moderate_criteria: Vec<String> = (1..=6)
+            .map(|i| format!("CHECK_{i:02}: Verify physical invariant #{i} holds across AOI."))
+            .collect();
+        let handles = vec![
+            "local://scratch/coherence.tif".to_owned(),
+            "stac://asf/S1A_IW_SLC_001".to_owned(),
+            format!("blob:sha256:{}", sample_sha256()),
+        ];
+        let huge_script = format!("def verify():\n{}\n", "    x = 1\n".repeat(900));
+        let huge_lineage = format!("lineage:\n{}\n", "step -> ok\n".repeat(900));
+        let moderate_brief = VerifierBrief {
+            acceptance_criteria: moderate_criteria.clone(),
+            evidence_handle_uris: handles.clone(),
+            script_excerpt: Some(huge_script),
+            lineage_excerpt: Some(huge_lineage),
+            metrics_summary: json!({"coherence_mean": 0.71, "valid_fraction": 0.98}),
+        };
+        let prompt = moderate_brief
+            .build_blind_prompt()
+            .expect("moderate brief must succeed");
+        assert!(
+            prompt.chars().count() <= MAX_BLIND_PROMPT_CHARS,
+            "prompt exceeded MAX_BLIND_PROMPT_CHARS: {}",
+            prompt.chars().count()
+        );
+        for c in &moderate_criteria {
+            assert!(
+                prompt.contains(c),
+                "acceptance criterion was dropped or truncated: {c}"
+            );
+        }
+        for h in &handles {
+            assert!(prompt.contains(h), "evidence handle was dropped: {h}");
+        }
+        assert!(prompt.contains("coherence_mean"));
+        assert!(prompt.contains("[omitted "));
+        assert!(prompt.contains(" chars due to blind prompt budget]"));
+        assert!(run::safe_value(&Value::String(prompt)).is_ok());
+    }
+
+    #[test]
+    fn codex_p2_utf8_pagination_rejects_sub_codepoint_limits_and_terminates_losslessly() {
+        let ws = temp_workspace("codex-p2-utf8-page");
+        let store = SubagentTranscriptStore::new(&ws);
+        let path = store.transcript_path("sub_cjk_page").expect("path");
+        fs::write(&path, "遥感🛰️测量").expect("write raw utf8");
+
+        // Sub-codepoint limits (0, 1, 2, 3) MUST fail explicitly with InvalidReadLimit
+        // instead of returning a non-advancing cursor.
+        for bad_limit in [0usize, 1, 2, 3] {
+            assert!(
+                matches!(
+                    store.read_range_bounded("sub_cjk_page", 0, bad_limit),
+                    Err(SubagentError::InvalidReadLimit {
+                        max_bytes,
+                        min_bytes: MIN_TRANSCRIPT_READ_BYTES
+                    }) if max_bytes == bad_limit
+                ),
+                "expected InvalidReadLimit for max_bytes={bad_limit}"
+            );
+        }
+
+        // Minimum valid page size (4 bytes) paginates 3-byte CJK + 4-byte emoji +
+        // 3-byte variation selector losslessly with strictly advancing cursors.
+        let mut offset = 0u64;
+        let mut collected = String::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 16, "pagination must terminate");
+            let page = store
+                .read_range_bounded("sub_cjk_page", offset, MIN_TRANSCRIPT_READ_BYTES)
+                .expect("4-byte page read");
+            assert!(
+                page.next_offset_bytes > offset || page.eof,
+                "cursor must strictly advance on page {pages}"
+            );
+            assert!(page.bytes_read <= MIN_TRANSCRIPT_READ_BYTES);
+            collected.push_str(&page.content);
+            offset = page.next_offset_bytes;
+            if page.eof {
+                break;
+            }
+        }
+        assert_eq!(collected, "遥感🛰️测量");
+        assert_eq!(offset, "遥感🛰️测量".len() as u64);
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }
