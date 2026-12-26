@@ -158,8 +158,9 @@ test("production layer manager renders grouped stack rows and hides footer-manag
   assert.equal(view.queryByTestId("gis-layer-row-system:basemap"), null);
   assert.equal(view.queryByTestId("gis-layer-row-system:place-labels"), null);
   assert.equal(view.queryByTestId("gis-layer-row-system:terrain"), null);
-  assert.ok(view.getByTestId("gis-layer-group-overlay"));
-  assert.ok(view.getByTestId("gis-layer-group-vector"));
+  assert.ok(view.getByTestId("gis-layer-group-gee_cloud"));
+  assert.ok(view.getByTestId("gis-layer-group-catalog_overlay"));
+  assert.equal(view.queryByTestId("gis-layer-group-local_file"), null);
 });
 
 test("basemap / tiles footer starts collapsed and expands only from its summary row", () => {
@@ -718,4 +719,250 @@ test("reclassified local_raster and geo_compute rasters retain L/R swipe control
   const previewRow = view.getByTestId("gis-layer-row-preview:quicklook-1");
   fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
   assert.equal(previewRow.querySelector('button[aria-label*="卷帘"]'), null);
+});
+
+test("Slice 2: groups cleanly by sourceKind, preserves file extensions via middle-ellipsis, supports keyboard reorder, Set-as-AOI, and probe toggle", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  resetMapLayerStoreForTest();
+  syncDerivedMapLayers("manual", [
+    {
+      id: "gee:local-long-vec",
+      kind: "local_artifact",
+      group: "vector",
+      origin: "local",
+      title: "yangtze_basin_watershed_boundary_2026_v2.geojson",
+      subtitle: "local_vector",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "local-long-vec" },
+    },
+    {
+      id: "gee:local-dem-tif",
+      kind: "local_artifact",
+      group: "overlay",
+      origin: "local",
+      title: "copernicus_dem_glo30_clipped_tile.tif",
+      subtitle: "local_raster",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "local-dem-tif" },
+    },
+    {
+      id: "gee:cloud-ndvi",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "Sentinel-2 NDVI",
+      subtitle: "gee_cloud",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.8,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "cloud-ndvi" },
+    },
+    {
+      id: "gee:compute-buf",
+      kind: "gee_vector",
+      group: "vector",
+      origin: "geo_compute",
+      title: "river_buffer_5km.shp",
+      subtitle: "geo_compute",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, geeLayerId: "compute-buf" },
+    },
+    {
+      id: "preview:s1-ql",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Sentinel-1 Quicklook",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: false,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "https://example.invalid/s1.png", sceneId: "s1" },
+    },
+  ]);
+
+  const aoiCalls: string[] = [];
+  let probeToggles = 0;
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      probeModeActive={false}
+      onToggleProbeMode={() => {
+        probeToggles += 1;
+      }}
+      onSetLayerAsAoi={(layer) => aoiCalls.push(layer.id)}
+    />,
+  );
+
+  // All 4 canonical sourceKind groups render with localized Chinese labels
+  assert.ok(view.getByTestId("gis-layer-group-local_file").textContent?.includes("本地文件"));
+  assert.ok(view.getByTestId("gis-layer-group-gee_cloud").textContent?.includes("GEE 云端"));
+  assert.ok(view.getByTestId("gis-layer-group-geo_compute").textContent?.includes("地理计算"));
+  assert.ok(view.getByTestId("gis-layer-group-catalog_overlay").textContent?.includes("检索结果"));
+
+  // Middle-ellipsis preserves .geojson / .tif extensions in non-shrinking tail span
+  const vecTitle = view.getByTestId("gis-layer-title-gee:local-long-vec");
+  const vecSpans = vecTitle.querySelectorAll("span");
+  assert.equal(vecSpans.length, 2);
+  assert.ok(vecSpans[1].textContent?.endsWith(".geojson"));
+  assert.ok(vecSpans[1].className.includes("shrink-0"));
+
+  const tifTitle = view.getByTestId("gis-layer-title-gee:local-dem-tif");
+  assert.ok(tifTitle.querySelectorAll("span")[1]?.textContent?.endsWith(".tif"));
+
+  // Opacity slider uses polished 14px circular-thumb .sp-range-slider class
+  const vecRow = view.getByTestId("gis-layer-row-gee:local-long-vec");
+  fireEvent.click(vecRow.querySelector("button[aria-expanded]") as HTMLElement);
+  const slider = view.getByTestId("gis-layer-opacity-gee:local-long-vec");
+  assert.ok(slider.className.includes("sp-range-slider"));
+
+  // Keyboard ArrowDown/ArrowUp on drag handle reorders local_file layers in the unified store
+  const beforeOrder = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+  const idxVecBefore = beforeOrder.indexOf("gee:local-long-vec");
+  const idxTifBefore = beforeOrder.indexOf("gee:local-dem-tif");
+  const dragBtn = view.getByTestId("gis-layer-drag-gee:local-long-vec");
+  fireEvent.keyDown(dragBtn, { key: idxVecBefore < idxTifBefore ? "ArrowDown" : "ArrowUp" });
+  const afterOrder = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+  if (idxVecBefore < idxTifBefore) {
+    assert.ok(afterOrder.indexOf("gee:local-long-vec") > afterOrder.indexOf("gee:local-dem-tif"));
+  } else {
+    assert.ok(afterOrder.indexOf("gee:local-long-vec") < afterOrder.indexOf("gee:local-dem-tif"));
+  }
+
+  // One-click Set as AOI action fires callback
+  fireEvent.click(view.getByTestId("gis-layer-set-aoi-gee:local-long-vec"));
+  assert.deepEqual(aoiCalls, ["gee:local-long-vec"]);
+
+  // Pixel probe toggle fires callback
+  fireEvent.click(view.getByTestId("gis-layer-probe-toggle"));
+  assert.equal(probeToggles, 1);
+});
+
+test("Slice 2: RasterColorbarLegendCard renders gradient, min/mid/max/unit, collapses, and switches entries", async () => {
+  const { RasterColorbarLegendCard } = await import("./RasterColorbarLegendCard");
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  const view = render(
+    <RasterColorbarLegendCard
+      entries={[
+        {
+          id: "ndvi-1",
+          title: "sentinel2_summer_ndvi_composite.tif",
+          palette: ["#8c510a", "#f6e8c3", "#01665e"],
+          min: -0.2,
+          max: 0.8,
+          unit: "NDVI",
+        },
+        {
+          id: "dem-2",
+          title: "copernicus_dem_elevation.tif",
+          palette: ["#1e293b", "#94a3b8", "#f8fafc"],
+          min: 100,
+          max: 2500,
+          unit: "m",
+        },
+      ]}
+    />,
+  );
+  assert.ok(view.getByTestId("raster-colorbar-legend-card"));
+  assert.equal(view.getByTestId("raster-colorbar-min").textContent, "-0.20");
+  assert.equal(view.getByTestId("raster-colorbar-max").textContent, "0.80 NDVI");
+
+  // Switch to second legend entry
+  fireEvent.click(view.getByTestId("raster-colorbar-legend-tab-dem-2"));
+  assert.equal(view.getByTestId("raster-colorbar-min").textContent, "100.0");
+  assert.equal(view.getByTestId("raster-colorbar-max").textContent, "2500 m");
+
+  // Collapse hides gradient bar
+  fireEvent.click(view.getByTestId("raster-colorbar-legend-toggle"));
+  assert.equal(view.queryByTestId("raster-colorbar-gradient"), null);
+});
+
+test("Slice 2: VectorFeatureInspectorPopover caps attribute rows, supports Escape dismiss, and fires Set-as-AOI on polygons", async () => {
+  const { VectorFeatureInspectorPopover } = await import("./VectorFeatureInspectorPopover");
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  const props: Record<string, unknown> = {};
+  for (let i = 1; i <= 25; i++) {
+    props[`field_${i}`] = `val_${i}`;
+  }
+  let closed = 0;
+  let aoiSet = 0;
+  const view = render(
+    <VectorFeatureInspectorPopover
+      feature={{
+        layerId: "local-vec-1",
+        layerTitle: "study_watershed_polygons.geojson",
+        geometryType: "Polygon",
+        properties: props,
+        lon: 114.31234,
+        lat: 30.59876,
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[114, 30], [115, 30], [115, 31], [114, 31], [114, 30]]],
+        },
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSetFeatureAsAoi={() => {
+        aoiSet += 1;
+      }}
+    />,
+  );
+
+  assert.ok(view.getByTestId("vector-feature-inspector-popover"));
+  assert.ok(view.getByTestId("vector-feature-prop-field_1"));
+  assert.ok(view.getByTestId("vector-feature-prop-field_20"));
+  assert.equal(view.queryByTestId("vector-feature-prop-field_21"), null);
+  assert.ok(view.getByTestId("vector-feature-inspector-overflow").textContent?.includes("5"));
+
+  // Set as AOI button works on polygon feature
+  fireEvent.click(view.getByTestId("vector-feature-inspector-set-aoi"));
+  assert.equal(aoiSet, 1);
+
+  // Escape key dismisses popover
+  fireEvent.keyDown(window, { key: "Escape" });
+  assert.equal(closed, 1);
 });

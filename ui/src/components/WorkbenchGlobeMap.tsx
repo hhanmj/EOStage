@@ -251,6 +251,29 @@ function syncCollection(
     map.setLayoutProperty(outlineId, "visibility", visible ? "visible" : "none");
     map.setPaintProperty(outlineId, "line-opacity", effectiveLineOpacity);
   }
+  if (layerId === "globe-aoi-fill") {
+    const topOutlineId = "globe-aoi-top-outline";
+    const aoiAnchor = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
+    if (!map.getLayer(topOutlineId)) {
+      map.addLayer(
+        {
+          id: topOutlineId,
+          type: "line",
+          source: sourceId,
+          layout: { visibility: visible ? "visible" : "none" },
+          paint: {
+            "line-color": style.line,
+            "line-width": style.width,
+            "line-opacity": effectiveLineOpacity,
+          },
+        },
+        aoiAnchor,
+      );
+    } else {
+      map.setLayoutProperty(topOutlineId, "visibility", visible ? "visible" : "none");
+      map.setPaintProperty(topOutlineId, "line-opacity", effectiveLineOpacity);
+    }
+  }
 }
 
 const GLOBE_SCENES_SOURCE_ID = "globe-scenes";
@@ -876,6 +899,7 @@ function ensureAoiOnTop(map: MapLibreMap): void {
 
   const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
   const aoiEditOrder = [
+    "globe-aoi-top-outline",
     AOI_FILL_LAYER_ID,
     AOI_LINE_LAYER_ID,
     AOI_MIDPOINTS_LAYER_ID,
@@ -944,6 +968,7 @@ export function WorkbenchGlobeMap({
   onDrawActiveChange,
   probeModeActive = false,
   onMapProbeClick,
+  onVectorFeatureClick,
   loadRuntime = loadMapLibreRuntime,
   loadImage = loadMapLibreImage,
   isVisible = true,
@@ -986,7 +1011,27 @@ export function WorkbenchGlobeMap({
   onPointDraw?: (lat: number, lng: number) => void;
   onDrawActiveChange?: (active: boolean) => void;
   probeModeActive?: boolean;
-  onMapProbeClick?: (coord: { lon: number; lat: number; point: { x: number; y: number } }) => void;
+  onMapProbeClick?: (coord: {
+    lon: number;
+    lat: number;
+    point: { x: number; y: number };
+    queriedFeatures?: Array<{
+      layerId: string;
+      geometryType?: string;
+      properties: Record<string, unknown>;
+    }>;
+  }) => void;
+  onVectorFeatureClick?: (
+    hit: {
+      layerId: string;
+      layerTitle: string;
+      geometryType?: string;
+      properties: Record<string, unknown>;
+      lon: number;
+      lat: number;
+      geometry?: Record<string, unknown> | null;
+    } | null,
+  ) => void;
   loadRuntime?: () => Promise<GlobeRuntime>;
   loadImage?: (url: string) => Promise<HTMLImageElement>;
   isVisible?: boolean;
@@ -1088,6 +1133,7 @@ export function WorkbenchGlobeMap({
   const onDrawActiveChangeRef = useRef(onDrawActiveChange);
   const probeModeActiveRef = useRef(probeModeActive);
   const onMapProbeClickRef = useRef(onMapProbeClick);
+  const onVectorFeatureClickRef = useRef(onVectorFeatureClick);
   const onZoomControlsChangeRef = useRef(onZoomControlsChange);
 
   const machineRef = useRef<AoiDrawStateMachine>(new AoiDrawStateMachine());
@@ -1137,6 +1183,7 @@ export function WorkbenchGlobeMap({
   onDrawActiveChangeRef.current = onDrawActiveChange;
   probeModeActiveRef.current = probeModeActive;
   onMapProbeClickRef.current = onMapProbeClick;
+  onVectorFeatureClickRef.current = onVectorFeatureClick;
   onZoomControlsChangeRef.current = onZoomControlsChange;
 
   const wrappedLoadRuntime = useCallback(async () => {
@@ -1687,6 +1734,43 @@ export function WorkbenchGlobeMap({
         emitStatus(map);
       };
 
+      const collectVectorInspectorLayerIds = (): string[] => {
+        const ids: string[] = [];
+        const candidateIds = new Set<string>();
+        const styleLayers = (map as unknown as { getStyle?: () => { layers?: Array<{ id?: string }> } }).getStyle?.()?.layers ?? [];
+        for (const lyr of styleLayers) {
+          const id = lyr?.id;
+          if (!id) continue;
+          if (
+            id.startsWith("eostage-reg-lyr-") &&
+            (id.endsWith("-fill") || id.endsWith("-line") || id.endsWith("-point"))
+          ) {
+            candidateIds.add(id);
+          } else if (id.startsWith("globe-gee-vec-") || id.startsWith("globe-external-vector:")) {
+            candidateIds.add(id);
+          }
+        }
+        for (const id of candidateIds) {
+          if (map.getLayer(id)) ids.push(id);
+        }
+        return ids;
+      };
+
+      const resolveVectorLayerTitle = (mapLayerId: string): { layerId: string; title: string } => {
+        const regs = registryLayersRef.current ?? [];
+        for (const rec of regs) {
+          const encoded = rec.id.replace(/[^A-Za-z0-9_-]/g, (ch) => `_u${ch.codePointAt(0)?.toString(16) ?? "0"}_`);
+          if (mapLayerId.startsWith(`eostage-reg-lyr-${encoded}-`)) {
+            return { layerId: rec.id, title: rec.title };
+          }
+        }
+        const geeVec = layersRef.current.geeVectorLayers?.find((v) => mapLayerId.startsWith(`globe-gee-vec-${v.id}`));
+        if (geeVec) return { layerId: geeVec.id, title: geeVec.id };
+        const extVec = layersRef.current.externalVectors?.find((v) => mapLayerId.startsWith(`globe-external-vector:${v.id}`));
+        if (extVec) return { layerId: extVec.id, title: extVec.id };
+        return { layerId: mapLayerId, title: "Vector Layer" };
+      };
+
       const onClick = (event: { point: { x: number; y: number }; originalEvent?: { detail?: number } }) => {
         if ((event.originalEvent?.detail ?? 1) >= 2) return;
         const coord = safeMapPointerLonLat({
@@ -1696,15 +1780,60 @@ export function WorkbenchGlobeMap({
         });
         if (!coord) return;
         if (probeModeActiveRef.current && onMapProbeClickRef.current) {
-          onMapProbeClickRef.current({ lon: coord[0], lat: coord[1], point: event.point });
+          let queriedFeatures: Array<{ layerId: string; geometryType?: string; properties: Record<string, unknown> }> = [];
+          if (styleReadyRef.current && typeof map.queryRenderedFeatures === "function") {
+            try {
+              const rawHits = map.queryRenderedFeatures(event.point as never) ?? [];
+              queriedFeatures = rawHits.slice(0, 8).map((feat: any) => ({
+                layerId: String(feat?.layer?.id ?? ""),
+                geometryType: typeof feat?.geometry?.type === "string" ? feat.geometry.type : undefined,
+                properties: (feat?.properties && typeof feat.properties === "object" ? feat.properties : {}) as Record<string, unknown>,
+              }));
+            } catch {
+              queriedFeatures = [];
+            }
+          }
+          onMapProbeClickRef.current({ lon: coord[0], lat: coord[1], point: event.point, queriedFeatures });
           return;
         }
         if (drawActiveRef.current) return;
-        if (!styleReadyRef.current || !map.getLayer("globe-scene-fill")) return;
-        const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
-        const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
-        if (typeof sceneId === "string" && sceneId) {
-          onSceneSelectRef.current?.(sceneId);
+        if (!styleReadyRef.current) return;
+        let matchedScene = false;
+        if (map.getLayer("globe-scene-fill")) {
+          const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+          const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
+          if (typeof sceneId === "string" && sceneId) {
+            matchedScene = true;
+            onSceneSelectRef.current?.(sceneId);
+          }
+        }
+        if (onVectorFeatureClickRef.current && typeof map.queryRenderedFeatures === "function") {
+          const vectorLayerIds = collectVectorInspectorLayerIds();
+          if (vectorLayerIds.length > 0) {
+            try {
+              const vecHits = map.queryRenderedFeatures(event.point as never, { layers: vectorLayerIds }) ?? [];
+              const topHit = vecHits[0] as any;
+              if (topHit) {
+                const rawMapLayerId = String(topHit?.layer?.id ?? vectorLayerIds[0] ?? "");
+                const resolved = resolveVectorLayerTitle(rawMapLayerId);
+                onVectorFeatureClickRef.current({
+                  layerId: resolved.layerId,
+                  layerTitle: resolved.title,
+                  geometryType: typeof topHit?.geometry?.type === "string" ? topHit.geometry.type : undefined,
+                  properties: (topHit?.properties && typeof topHit.properties === "object" ? topHit.properties : {}) as Record<string, unknown>,
+                  lon: coord[0],
+                  lat: coord[1],
+                  geometry: topHit?.geometry && typeof topHit.geometry === "object" ? topHit.geometry : null,
+                });
+                return;
+              }
+            } catch {
+              // Ignore query errors during style transitions.
+            }
+          }
+          if (!matchedScene) {
+            onVectorFeatureClickRef.current(null);
+          }
         }
       };
 
