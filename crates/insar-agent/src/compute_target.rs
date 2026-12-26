@@ -438,10 +438,7 @@ fn is_disallowed_remote_host(host: &str, disallow_private: bool) -> bool {
         };
     }
     // Catch shorthand IPv6 link-local notation with zone id (e.g. fe80::1%eth0).
-    if lower.starts_with("fe80:") {
-        return true;
-    }
-    false
+    lower.starts_with("fe80:")
 }
 
 /// Validates an RFC 1123 hostname, canonical dotted-quad IPv4 literal, or
@@ -865,10 +862,22 @@ impl TryFrom<&DataURI> for DataUri {
                     path: path_str.to_owned(),
                 }
             }
-            DataURI::S3 { bucket, key, .. } => Self::S3 {
-                bucket: bucket.clone(),
-                key: key.trim_start_matches('/').to_owned(),
-            },
+            DataURI::S3 {
+                bucket,
+                key,
+                region,
+                endpoint,
+            } => {
+                if endpoint.is_some() || region.is_some() {
+                    return Err(DataUriParseError::InvalidFormat(
+                        "cannot convert DataURI::S3 with custom endpoint or region without losing storage identity".to_owned(),
+                    ));
+                }
+                Self::S3 {
+                    bucket: bucket.clone(),
+                    key: key.trim_start_matches('/').to_owned(),
+                }
+            }
             DataURI::Ssh {
                 host,
                 port,
@@ -1718,8 +1727,20 @@ impl RemoteSshTarget {
         }
     }
 
+    fn matches_ssh_authority(&self, host: &str, port: Option<u16>, user: Option<&str>) -> bool {
+        host.eq_ignore_ascii_case(&self.host)
+            && port.is_none_or(|p| p == self.port)
+            && user.is_none_or(|u| u == self.user)
+    }
+
     fn extract_authorized_remote_path(&self, uri: &DataUri) -> Result<String, ComputeTargetError> {
-        let DataUri::Ssh { host, path, .. } = uri else {
+        let DataUri::Ssh {
+            host,
+            port,
+            user,
+            path,
+        } = uri
+        else {
             return Err(ComputeTargetError::UnsupportedUriScheme(
                 uri.scheme().to_owned(),
             ));
@@ -1729,6 +1750,22 @@ impl RemoteSshTarget {
                 "ssh URI host '{host}' does not match target host '{}'",
                 self.host
             )));
+        }
+        if let Some(uri_port) = port {
+            if *uri_port != self.port {
+                return Err(ComputeTargetError::AccessDenied(format!(
+                    "ssh URI port {uri_port} does not match target port {}",
+                    self.port
+                )));
+            }
+        }
+        if let Some(uri_user) = user {
+            if uri_user != &self.user {
+                return Err(ComputeTargetError::AccessDenied(format!(
+                    "ssh URI user '{uri_user}' does not match target user '{}'",
+                    self.user
+                )));
+            }
         }
         if !posix_path_under_allowed_roots(path, &self.allowed_remote_roots) {
             return Err(ComputeTargetError::AccessDenied(format!(
@@ -2718,8 +2755,16 @@ impl RegisteredComputeTarget {
                 }
             }
             (Self::LocalHost(_), DataUri::Blob { .. }) => DataLocality::CoLocatedReadOnly,
-            (Self::RemoteSsh(t), DataUri::Ssh { host, path, .. }) => {
-                if host.eq_ignore_ascii_case(&t.host)
+            (
+                Self::RemoteSsh(t),
+                DataUri::Ssh {
+                    host,
+                    port,
+                    user,
+                    path,
+                },
+            ) => {
+                if t.matches_ssh_authority(host, *port, user.as_deref())
                     && posix_path_under_allowed_roots(path, &t.allowed_remote_roots)
                 {
                     DataLocality::CoLocatedReadOnly
@@ -4104,6 +4149,84 @@ mod tests {
         assert!(matches!(
             DataURI::try_from(&slurm_new),
             Err(DataUriError::UnsupportedScheme(_))
+        ));
+
+        // Reject lossy DataURI::S3 conversion when custom endpoint or region is present.
+        let s3_with_endpoint = DataURI::S3 {
+            bucket: "copernicus-dem-30m".to_owned(),
+            key: "tiles/n37e036.tif".to_owned(),
+            region: None,
+            endpoint: Some("https://minio.lab.example".to_owned()),
+        };
+        assert!(matches!(
+            DataUri::try_from(&s3_with_endpoint),
+            Err(DataUriParseError::InvalidFormat(_))
+        ));
+        let s3_with_region = DataURI::S3 {
+            bucket: "copernicus-dem-30m".to_owned(),
+            key: "tiles/n37e036.tif".to_owned(),
+            region: Some("eu-central-1".to_owned()),
+            endpoint: None,
+        };
+        assert!(matches!(
+            DataUri::try_from(&s3_with_region),
+            Err(DataUriParseError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn codex_p2_ssh_authority_validates_port_and_user_in_plan_and_locality() {
+        let ssh = RemoteSshTarget {
+            target_id: "lab-gpu".to_owned(),
+            host: "gpu01.geo.lab".to_owned(),
+            port: 22,
+            user: "insar".to_owned(),
+            python_bin: "/opt/conda/bin/python".to_owned(),
+            allowed_hosts: vec!["gpu01.geo.lab".to_owned()],
+            allowed_ports: vec![22],
+            allowed_remote_roots: vec!["/data/sar".to_owned()],
+            known_hosts_file: Some("/etc/ssh/ssh_known_hosts".to_owned()),
+            identity_file: None,
+            max_concurrency: 2,
+            supports_gpu: true,
+            max_walltime_sec: 3600,
+            connect_timeout_sec: 15,
+            max_cpus: Some(16),
+            max_memory_mb: Some(65536),
+        };
+        let registered = RegisteredComputeTarget::RemoteSsh(ssh.clone());
+
+        let matching = DataUri::parse("ssh://insar@gpu01.geo.lab:22/data/sar/a.tif").unwrap();
+        let implicit_match = DataUri::parse("ssh://gpu01.geo.lab/data/sar/a.tif").unwrap();
+        let wrong_port = DataUri::parse("ssh://insar@gpu01.geo.lab:2222/data/sar/a.tif").unwrap();
+        let wrong_user = DataUri::parse("ssh://other@gpu01.geo.lab:22/data/sar/a.tif").unwrap();
+
+        assert_eq!(
+            registered.uri_locality(&matching),
+            DataLocality::CoLocatedReadOnly
+        );
+        assert_eq!(
+            registered.uri_locality(&implicit_match),
+            DataLocality::CoLocatedReadOnly
+        );
+        assert_eq!(
+            registered.uri_locality(&wrong_port),
+            DataLocality::RemoteFetchRequired
+        );
+        assert_eq!(
+            registered.uri_locality(&wrong_user),
+            DataLocality::RemoteFetchRequired
+        );
+
+        assert!(ssh.extract_authorized_remote_path(&matching).is_ok());
+        assert!(ssh.extract_authorized_remote_path(&implicit_match).is_ok());
+        assert!(matches!(
+            ssh.extract_authorized_remote_path(&wrong_port),
+            Err(ComputeTargetError::AccessDenied(_))
+        ));
+        assert!(matches!(
+            ssh.extract_authorized_remote_path(&wrong_user),
+            Err(ComputeTargetError::AccessDenied(_))
         ));
     }
 }

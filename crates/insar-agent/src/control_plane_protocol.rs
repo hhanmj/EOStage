@@ -650,12 +650,23 @@ impl ControlPlaneRequest {
     }
 }
 
+fn deserialize_present_json_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlPlaneResponse {
     pub jsonrpc: String,
     pub id: JsonRpcId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_json_value"
+    )]
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
@@ -1284,5 +1295,26 @@ mod tests {
         let parsed = SseEventEnvelope::parse_sse_frame(double_space_data).unwrap();
         assert_eq!(parsed.id, "evt-1");
         assert_eq!(parsed.data, ControlPlaneRunEvent::Heartbeat { seq: 7 });
+    }
+
+    #[test]
+    fn codex_p2_response_preserves_explicit_null_result_round_trip() {
+        let resp = ControlPlaneResponse::ok(JsonRpcId::Number(42), &Value::Null).unwrap();
+        assert!(resp.validate().is_ok());
+
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"result\":null"));
+
+        let decoded: ControlPlaneResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.result, Some(Value::Null));
+        assert!(decoded.error.is_none());
+        assert!(decoded.validate().is_ok());
+
+        // Absent result AND absent error must still fail validation.
+        let missing: ControlPlaneResponse =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":42}"#).unwrap();
+        assert!(missing.result.is_none());
+        assert!(missing.error.is_none());
+        assert!(missing.validate().is_err());
     }
 }
