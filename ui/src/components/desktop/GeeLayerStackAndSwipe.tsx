@@ -319,9 +319,15 @@ export function GeeLayerStackHud({
   const swipeableLayers = layers.filter(
     (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
   );
-  const hasLocalLayers = layers.some(
-    (l) => l.sourceKind === "local_raster" || l.sourceKind === "local_vector"
-  );
+  const isLocalLayer = (
+    l: Pick<GeeMapLayerItem, "id" | "operation" | "sourceKind" | "localPath">
+  ): boolean =>
+    l.sourceKind === "local_raster" ||
+    l.sourceKind === "local_vector" ||
+    l.operation === "geo_vector" ||
+    l.id.startsWith("geo-vector:") ||
+    Boolean(l.localPath);
+  const hasLocalLayers = layers.some(isLocalLayer);
   const swipeBadgesTopClass =
     hasTopSplitHeader && hasControlledPin && onClearSwipe ? "top-24" : "top-14";
 
@@ -541,7 +547,11 @@ export function GeeLayerStackHud({
                 )}
                 <button
                   type="button"
-                  aria-label={t("mapWorkbench.gee.collapseLayerStackAria")}
+                  aria-label={
+                    hasLocalLayers
+                      ? t("mapWorkbench.gee.unifiedCollapseLayerStackAria")
+                      : t("mapWorkbench.gee.collapseLayerStackAria")
+                  }
                   onClick={() => setPanelOpen(false)}
                   className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
                 >
@@ -553,6 +563,7 @@ export function GeeLayerStackHud({
             <div className="flex flex-col gap-2">
               {layers.map((layer) => {
                 const isPeriodLayer = layer.operation === "before" || layer.operation === "after";
+                const layerIsLocal = isLocalLayer(layer);
                 const isLeft = swipe.enabled && swipe.leftLayerId === layer.id;
                 const isRight = swipe.enabled && swipe.rightLayerId === layer.id;
                 const gradientCss =
@@ -590,6 +601,19 @@ export function GeeLayerStackHud({
                         title={formatCleanSwipeLayerTitle(layer.title)}
                       >
                         {formatCleanSwipeLayerTitle(layer.title)}
+                      </span>
+                      <span
+                        data-testid={`gee-layer-source-badge-${layer.id}`}
+                        className={cn(
+                          "h-5 inline-flex items-center rounded-full border px-2 text-xs font-semibold whitespace-nowrap shrink-0",
+                          layerIsLocal
+                            ? "border-sp-line bg-sp-surface-muted text-sp-text-secondary"
+                            : "border-sp-accent/30 bg-sp-accent/10 text-sp-accent"
+                        )}
+                      >
+                        {layerIsLocal
+                          ? t("mapWorkbench.gee.sourceBadgeLocal")
+                          : t("mapWorkbench.gee.sourceBadgeGee")}
                       </span>
                       {layer.artifactId && layer.tileUrlTemplate && !isPeriodLayer && (
                         <button
@@ -853,7 +877,11 @@ export function GeeLayerStackHud({
             className="h-7 rounded-full border border-sp-line bg-sp-surface/92 px-3 text-[13px] font-semibold text-sp-text shadow-overlay hover:bg-sp-surface inline-flex items-center gap-2 cursor-pointer"
           >
             <Layers className="h-3.5 w-3.5 text-sp-accent" />
-            <span>{t("mapWorkbench.gee.layerPillLabel", { count: layers.length })}</span>
+            <span>
+              {hasLocalLayers
+                ? t("mapWorkbench.gee.unifiedLayerPillLabel", { count: layers.length })
+                : t("mapWorkbench.gee.layerPillLabel", { count: layers.length })}
+            </span>
             {activeSwipePair && (
               <span className="text-sp-accent">{t("mapWorkbench.gee.swipingTag")}</span>
             )}

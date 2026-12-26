@@ -114,6 +114,8 @@ export type CoreTaskActiveProgressProjection = {
   idle: number;
   /** Items waiting for a local resource (the NISAR output writer); absent on hosts before downloader D1. */
   waiting?: number;
+  /** Explicit backend signal that local post-processing (e.g. DEM mosaic/geoid conversion) is running. */
+  post_processing?: boolean;
 };
 
 /** A distinct stable failure code of the task's failed items. */
@@ -738,15 +740,30 @@ function parseTaskActiveItem(value: unknown): CoreTaskActiveItemProjection | nul
 function parseTaskActiveProgress(value: unknown): CoreTaskActiveProgressProjection | null | undefined {
   if (value === undefined || value === null) return null;
   const source = record(value);
-  if (!source || !exactKeys(source, ["without_progress", "transferring", "idle", "waiting"])) return undefined;
+  if (!source || !exactKeys(source, ["without_progress", "transferring", "idle", "waiting", "post_processing"])) return undefined;
   const withoutProgress = safeInteger(source.without_progress);
   const transferring = safeInteger(source.transferring);
   const idle = safeInteger(source.idle);
   if (withoutProgress === null || transferring === null || idle === null) return undefined;
-  if (source.waiting === undefined) return { without_progress: withoutProgress, transferring, idle };
-  const waiting = safeInteger(source.waiting);
-  if (waiting === null) return undefined;
-  return { without_progress: withoutProgress, transferring, idle, waiting };
+  let waiting: number | undefined;
+  if (source.waiting !== undefined) {
+    const parsedWaiting = safeInteger(source.waiting);
+    if (parsedWaiting === null) return undefined;
+    waiting = parsedWaiting;
+  }
+  let postProcessing: boolean | undefined;
+  if (source.post_processing !== undefined) {
+    const parsedPostProcessing = boolean(source.post_processing);
+    if (parsedPostProcessing === null) return undefined;
+    postProcessing = parsedPostProcessing;
+  }
+  return {
+    without_progress: withoutProgress,
+    transferring,
+    idle,
+    ...(waiting !== undefined ? { waiting } : {}),
+    ...(postProcessing !== undefined ? { post_processing: postProcessing } : {}),
+  };
 }
 
 /** The Store sends at most eight entries (an overflow sentinel included). */

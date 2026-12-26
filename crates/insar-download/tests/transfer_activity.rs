@@ -339,3 +339,51 @@ fn resumed_body_uses_the_existing_partial_length_as_its_rate_baseline() {
         .unwrap();
     assert_eq!(resumed.bytes_per_second, MIB as f64);
 }
+
+#[test]
+fn post_processing_flag_is_explicit_and_cleared_on_body_start_or_close() {
+    let base = Instant::now();
+    let tracker = TaskTransferActivityRegistry::default();
+
+    // Fast <1s transfer warmup: bytes received, rate still 0.0 -> NOT post-processing.
+    tracker.body_started("dem-task", "item-1", 1, base).unwrap();
+    let warmup = tracker
+        .observe_bytes(
+            "dem-task",
+            "item-1",
+            1,
+            512 * 1024,
+            base + Duration::from_millis(200),
+        )
+        .unwrap();
+    assert_eq!(warmup.bytes_per_second, 0.0);
+    assert!(!warmup.post_processing);
+    assert!(!tracker.is_post_processing("dem-task"));
+
+    // Explicit PostProcessingStarted flips the flag on.
+    tracker
+        .body_stopped("dem-task", "item-1", 1, base + Duration::from_millis(250))
+        .unwrap();
+    tracker.set_post_processing("dem-task", true).unwrap();
+    assert!(tracker.is_post_processing("dem-task"));
+    let during = tracker
+        .sample("dem-task", base + Duration::from_millis(300))
+        .unwrap();
+    assert!(during.post_processing);
+    assert_eq!(during.bytes_per_second, 0.0);
+
+    // Starting a new body transfer clears post_processing.
+    tracker
+        .body_started("dem-task", "item-2", 1, base + Duration::from_millis(400))
+        .unwrap();
+    assert!(!tracker.is_post_processing("dem-task"));
+
+    // close_task also clears post_processing.
+    tracker.set_post_processing("dem-task", true).unwrap();
+    assert!(tracker.is_post_processing("dem-task"));
+    let closed = tracker
+        .close_task("dem-task", base + Duration::from_millis(500))
+        .unwrap();
+    assert!(!closed.post_processing);
+    assert!(!tracker.is_post_processing("dem-task"));
+}

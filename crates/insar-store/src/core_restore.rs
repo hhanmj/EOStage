@@ -197,6 +197,11 @@ pub struct StoreTaskActiveProgressSummary {
     /// counted in `idle`.
     #[serde(default)]
     pub waiting: u64,
+    /// True only while an active worker explicitly reports local
+    /// post-processing (e.g. DEM geoid/SARscape conversion or antimeridian
+    /// window merge). Never inferred from zero transfer rate or idle counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_processing: bool,
 }
 
 /// One distinct failure code of a task's failed items. `local` is set when
@@ -5719,6 +5724,7 @@ fn load_task_telemetries(
                     transferring: as_u64(transferring, "negative active item count")?,
                     idle: as_u64(idle, "negative active item count")?,
                     waiting: as_u64(waiting, "negative active item count")?,
+                    post_processing: false,
                 },
             },
         );

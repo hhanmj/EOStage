@@ -6681,11 +6681,37 @@ pub async fn application_runtime_component_install(
 ) -> Result<crate::application::RuntimeComponentInstallResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    // Register the cancel token synchronously BEFORE entering spawn_blocking /
+    // wait_startup_warmup so a rapid cancel immediately after invoke never
+    // races ahead of registration.
+    let cancel_guard = crate::application::RuntimeComponentInstallCancelGuard::register(
+        request.component_id.trim(),
+    );
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<ApplicationServiceState>().wait_startup_warmup();
-        let result = crate::application::install_runtime_component(&request).map_err(|err| {
-            ShellError::application_service_with_context("V3_RUNTIME_COMPONENT_INSTALL_FAILED", err)
+        cancel_guard.check().map_err(|err| {
+            ShellError::application_service_with_context(
+                crate::application::E_COMPONENT_INSTALL_CANCELLED,
+                err,
+            )
         })?;
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
+        cancel_guard.check().map_err(|err| {
+            ShellError::application_service_with_context(
+                crate::application::E_COMPONENT_INSTALL_CANCELLED,
+                err,
+            )
+        })?;
+        let result =
+            crate::application::install_runtime_component_with_cancel_guard(&request, cancel_guard)
+                .map_err(|err| {
+                    let code = if err.starts_with(crate::application::E_COMPONENT_INSTALL_CANCELLED)
+                    {
+                        crate::application::E_COMPONENT_INSTALL_CANCELLED
+                    } else {
+                        "V3_RUNTIME_COMPONENT_INSTALL_FAILED"
+                    };
+                    ShellError::application_service_with_context(code, err)
+                })?;
         if matches!(
             request.component_id.trim(),
             "native-gis-runtime" | "vertical-grid-egm96" | "vertical-grid-egm2008"
@@ -6697,6 +6723,17 @@ pub async fn application_runtime_component_install(
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_cancel_runtime_component_install(
+    window: tauri::WebviewWindow,
+    component_id: Option<String>,
+) -> Result<crate::application::RuntimeComponentCancelResult, ShellError> {
+    validate_application_window(&window)?;
+    Ok(crate::application::cancel_runtime_component_install(
+        component_id.as_deref(),
+    ))
 }
 
 #[tauri::command]

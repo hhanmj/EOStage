@@ -158,6 +158,41 @@ export function parseTaskPauseReason(raw: unknown): TaskPauseReason | null {
   };
 }
 
+function parseTaskOverviewActiveProgress(
+  raw: unknown,
+): StoreTaskSummary["active_progress"] {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObject(raw)) {
+    throw new Error("TASK_OVERVIEW_INVALID: active_progress must be object or null");
+  }
+  const without_progress = expectNumber(
+    raw.without_progress,
+    "active_progress.without_progress",
+  );
+  const transferring = expectNumber(raw.transferring, "active_progress.transferring");
+  const idle = expectNumber(raw.idle, "active_progress.idle");
+  const waiting =
+    raw.waiting === undefined || raw.waiting === null
+      ? 0
+      : expectNumber(raw.waiting, "active_progress.waiting");
+  let post_processing: boolean | undefined;
+  if (raw.post_processing !== undefined && raw.post_processing !== null) {
+    if (typeof raw.post_processing !== "boolean") {
+      throw new Error(
+        "TASK_OVERVIEW_INVALID: active_progress.post_processing must be boolean",
+      );
+    }
+    post_processing = raw.post_processing;
+  }
+  return {
+    without_progress,
+    transferring,
+    idle,
+    waiting,
+    ...(post_processing !== undefined ? { post_processing } : {}),
+  };
+}
+
 export function parseStoreTaskSummary(raw: unknown): StoreTaskSummary {
   if (!isObject(raw)) {
     throw new Error("TASK_OVERVIEW_INVALID: StoreTaskSummary must be an object");
@@ -167,6 +202,8 @@ export function parseStoreTaskSummary(raw: unknown): StoreTaskSummary {
   if (!VALID_TASK_STATUSES.includes(status)) {
     throw new Error(`TASK_OVERVIEW_INVALID: invalid status '${raw.status}'`);
   }
+
+  const activeProgress = parseTaskOverviewActiveProgress(raw.active_progress);
 
   return {
     task_id: expectString(raw.task_id, "task_id"),
@@ -201,6 +238,7 @@ export function parseStoreTaskSummary(raw: unknown): StoreTaskSummary {
       "network_bytes_received",
     ),
     operation: parseTaskOverviewOperation(raw.operation),
+    ...(activeProgress !== undefined ? { active_progress: activeProgress } : {}),
     bytes_per_second: expectNullableNumber(raw.bytes_per_second, "bytes_per_second") ?? undefined,
     transfer_active_millis: expectNullableNumber(raw.transfer_active_millis, "transfer_active_millis") ?? undefined,
     failure: parseTaskFailureSummary(raw.failure),

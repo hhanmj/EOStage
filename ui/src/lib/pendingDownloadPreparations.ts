@@ -73,7 +73,7 @@ function extractDatasetFamilies(tokens: ReadonlyArray<string | null | undefined>
   if (/\bgem\b|active[-_\s]?fault/.test(joined)) families.add("gem");
   if (/\bgee\b|earth[-_\s]?engine/.test(joined)) families.add("gee");
   if (/xyz|wayback/.test(joined)) families.add("xyz");
-  if (/\bdem\b|cop30|glo[-_\s]?30|srtm/.test(joined)) families.add("dem");
+  if (/\bdem\b|cop30|cop90|glo[-_\s]?30|glo[-_\s]?90|srtm|aw3d30|nasadem|fabdem|gem[-_\s]?15|aster[-_\s]?gdem|nisar[-_\s]?dem/.test(joined)) families.add("dem");
   if (/orbit|poeorb|resorb/.test(joined)) families.add("orbit");
   if (/gacos/.test(joined)) families.add("gacos");
   if (/licsar|comet/.test(joined)) families.add("licsar");
@@ -280,4 +280,134 @@ export function upsertFailedPendingPreparation(
     return prev.map((item) => (item.id === fallback.id ? applyPatch(item) : item));
   }
   return [applyPatch(fallback), ...prev];
+}
+
+export interface DedicatedDownloadPreparationRunnerOptions {
+  prepId: string;
+  title: string;
+  count: number;
+  outputRoot: string;
+  resourceId: string;
+  snapshotBaselineTaskIds: () => readonly string[];
+  setPendingPreparations: (
+    updater: (
+      prev: DesktopPendingDownloadPreparation[],
+    ) => DesktopPendingDownloadPreparation[],
+  ) => void;
+  setDownloadBusy: (busy: boolean) => void;
+  clearLastTriggerError: () => void;
+  getLastTriggerError: () => string | null;
+  fallbackErrorText: string;
+  formatError: (cause: unknown) => string;
+  resolveAccountAction: (
+    errOrMsg: unknown,
+    resourceId: string,
+  ) => { actionAccountId?: AccountId | null; actionLabel?: string | null };
+  execute: () => Promise<boolean | "deferred">;
+  isMounted: () => boolean;
+  isStaleContext: () => boolean;
+  onSuccess: () => void;
+  onErrorNotice: (message: string) => void;
+}
+
+/**
+ * Runs a dedicated non-blocking download preparation (e.g. DEM or Orbit) with
+ * an immediate optimistic `preparing` card, stale-context/unmount guards,
+ * automatic cleanup on success, and `upsertFailedPendingPreparation` with
+ * retry + account-action recovery on failure or exception.
+ */
+export function runDedicatedDownloadPreparation(
+  options: DedicatedDownloadPreparationRunnerOptions,
+): Promise<boolean> {
+  let prepSettledAsFailed = false;
+  const baselineTaskIds = options.snapshotBaselineTaskIds();
+  const preparation: DesktopPendingDownloadPreparation = {
+    id: options.prepId,
+    title: options.title,
+    count: options.count,
+    outputRoot: options.outputRoot,
+    status: "preparing",
+    createdAtMs: Date.now(),
+    baselineTaskIds,
+    resourceId: options.resourceId,
+    error: undefined,
+    onRetry: () => {
+      void runDedicatedDownloadPreparation(options);
+    },
+  };
+
+  // Synchronously insert the optimistic card before any await so the Download
+  // Drawer renders it on the very first frame.
+  options.setPendingPreparations((prev) =>
+    prev.some((item) => item.id === options.prepId)
+      ? prev.map((item) => (item.id === options.prepId ? preparation : item))
+      : [preparation, ...prev],
+  );
+  options.clearLastTriggerError();
+  options.setDownloadBusy(true);
+
+  return (async () => {
+    try {
+      const outcome = await options.execute();
+      if (!options.isMounted()) return false;
+      if (options.isStaleContext() || outcome === "deferred") {
+        options.setPendingPreparations((prev) =>
+          prev.filter((item) => item.id !== options.prepId),
+        );
+        return false;
+      }
+      const ok = Boolean(outcome);
+      if (!ok) {
+        const errMsg = options.getLastTriggerError() || options.fallbackErrorText;
+        const accountAction = options.resolveAccountAction(errMsg, options.resourceId);
+        prepSettledAsFailed = true;
+        options.setPendingPreparations((prev) =>
+          upsertFailedPendingPreparation(prev, preparation, {
+            error: errMsg,
+            actionAccountId: accountAction.actionAccountId,
+            actionLabel: accountAction.actionLabel,
+          }),
+        );
+        options.onErrorNotice(errMsg);
+        return false;
+      }
+      options.setPendingPreparations((prev) =>
+        prev.filter((item) => item.id !== options.prepId),
+      );
+      options.onSuccess();
+      return true;
+    } catch (cause) {
+      if (!options.isMounted()) return false;
+      if (options.isStaleContext()) {
+        options.setPendingPreparations((prev) =>
+          prev.filter((item) => item.id !== options.prepId),
+        );
+        return false;
+      }
+      const message =
+        cause instanceof Error && cause.message.trim()
+          ? cause.message.trim()
+          : options.formatError(cause);
+      const accountAction = options.resolveAccountAction(cause, options.resourceId);
+      prepSettledAsFailed = true;
+      options.setPendingPreparations((prev) =>
+        upsertFailedPendingPreparation(prev, preparation, {
+          error: message,
+          actionAccountId: accountAction.actionAccountId,
+          actionLabel: accountAction.actionLabel,
+        }),
+      );
+      options.onErrorNotice(message);
+      return false;
+    } finally {
+      if (!prepSettledAsFailed && options.isMounted()) {
+        options.setPendingPreparations((prev) =>
+          prev.filter((item) => !(item.id === options.prepId && item.status === "preparing")),
+        );
+      }
+      if (options.isMounted()) {
+        options.setDownloadBusy(false);
+      }
+    }
+  })();
 }

@@ -6431,8 +6431,13 @@ function mockDemPlan(
   options?: DemExportOptions,
 ): Json {
   const b = bbox;
-  const flags = resolveDemExportFlags(options, true);
+  const rawFlags = resolveDemExportFlags(options, true);
   const sourceDatum = mockSourceDatum(dataset);
+  const flags = {
+    convertToWgs84Ellipsoid:
+      sourceDatum === "WGS84_ELLIPSOID" ? false : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : sourceDatum;
   const stem = demSourceStem(dataset);
   const rawDemPath = `${root}\\${stem}.tif`;
@@ -7995,11 +8000,13 @@ async function startTauriDemForCurrentAoi(
       code: "RESOURCE_REGISTRY_UNAVAILABLE",
     };
   }
+  const isAlreadyEllipsoidDataset =
+    identity.dataset === "NISAR_DEM" || identity.dataset.endsWith("_ELLIPSOIDAL");
   const hasExplicitFlags =
     options &&
     (typeof options.convertToWgs84Ellipsoid === "boolean" ||
       typeof options.exportSarscape === "boolean");
-  const flags = hasExplicitFlags
+  const rawFlags = hasExplicitFlags
     ? {
         convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
         exportSarscape: Boolean(options?.exportSarscape),
@@ -8008,6 +8015,12 @@ async function startTauriDemForCurrentAoi(
         convertToWgs84Ellipsoid: Boolean(convert),
         exportSarscape: Boolean(convert),
       };
+  const flags = {
+    convertToWgs84Ellipsoid: isAlreadyEllipsoidDataset
+      ? false
+      : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const root = standaloneDemOutputRoot(outputDir);
   const taskId = stableUiNodeId(
     "dem-task-standalone",
@@ -9042,17 +9055,21 @@ export function standaloneDemOutputRoot(outputDir: string): string {
   return outputDir.trim() || (isWindowsRuntime() ? "C:\\EOStage\\standalone-dem" : "/eostage/standalone-dem");
 }
 
-function standaloneDemSourceDatum(inputPath: string, dataset: string, requested: string): string {
+export function standaloneDemSourceDatum(inputPath: string, dataset: string, requested: string): string {
   const normalized = requested.trim().toUpperCase();
   if (normalized && normalized !== "AUTO") return normalized;
   const datasetKey = dataset.trim().toUpperCase();
   if (datasetKey === "COP30" || datasetKey === "COP90" || datasetKey === "FABDEM") return "EGM2008";
   if (datasetKey === "SRTM_GL1_ELLIPSOIDAL" || datasetKey === "AW3D30_ELLIPSOIDAL" || datasetKey === "NISAR_DEM") return "WGS84_ELLIPSOID";
   if (["NASADEM", "SRTM_GL3", "SRTM_GL1", "AW3D30", "GEM15_DTM", "GEM15_DSM", "ASTER_GDEM_V3", "ASTGTM"].includes(datasetKey)) return "EGM96";
-  const lower = inputPath.toLowerCase();
-  if (lower.includes("ellipsoid")) return "WGS84_ELLIPSOID";
-  if (/egm2008|cop30|cop90|fabdem|copernicus|glo[-_ ]?30|glo[-_ ]?90/.test(lower)) return "EGM2008";
-  if (/egm96|nasadem|srtm|aw3d30|gem15|gem-15|aster|astgtm/.test(lower)) return "EGM96";
+  // Inspect ONLY the filename basename (never parent directory segments like D:\WGS84\srtm.tif).
+  const baseName = (inputPath.split(/[\\/]/).pop() || inputPath).toLowerCase();
+  // Match explicit ellipsoidal markers only; never treat bare horizontal CRS 'wgs84' as vertical ellipsoid.
+  if (/(^|[^a-z0-9])(ellipsoid|ellipsoidal|wgs84[-_ ]?ellipsoid|ellipsoid[-_ ]?height|nisar[-_ ]?dem)([^a-z0-9]|$)/.test(baseName)) {
+    return "WGS84_ELLIPSOID";
+  }
+  if (/egm2008|cop30|cop90|fabdem|copernicus|glo[-_ ]?30|glo[-_ ]?90/.test(baseName)) return "EGM2008";
+  if (/egm96|nasadem|srtm|aw3d30|gem[-_ ]?15|aster|astgtm/.test(baseName)) return "EGM96";
   return "UNKNOWN";
 }
 
@@ -9088,7 +9105,7 @@ async function planStandaloneDemConversion(
   if (!identity) {
     return { ok: false, error: "该 DEM 数据集未在 ResourceRegistry 中登记正式任务路由", code: "RESOURCE_REGISTRY_UNAVAILABLE" };
   }
-  const flags = resolveDemExportFlags(options, true);
+  const rawFlags = resolveDemExportFlags(options, true);
   const root = standaloneDemOutputRoot(outputDir);
   const source = standaloneDemSourceDatum(inputPath, dataset, sourceVerticalDatum);
   if (source === "UNKNOWN") {
@@ -9098,6 +9115,11 @@ async function planStandaloneDemConversion(
       code: "DEM_SOURCE_DATUM_REQUIRED",
     };
   }
+  const flags = {
+    convertToWgs84Ellipsoid:
+      source === "WGS84_ELLIPSOID" ? false : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : source;
   const response = await runApplicationStandaloneDem({
     request_id: stableUiNodeId("standalone-dem-plan", `${dataset}-${inputPath}-${flags.convertToWgs84Ellipsoid ? "wgs84" : "raw"}-${flags.exportSarscape ? "sar" : "nosar"}`),
@@ -9201,6 +9223,15 @@ async function runStandaloneDemConversion(
       code: "DEM_SOURCE_DATUM_REQUIRED",
     };
   }
+  const convertToWgs84Ellipsoid = source !== "WGS84_ELLIPSOID";
+  const exportSarscape = outputMode === "sarscape";
+  if (!convertToWgs84Ellipsoid && !exportSarscape) {
+    return {
+      ok: false,
+      error: "源 DEM 已是 WGS84 椭球高，无需重复执行椭球高转换；如需 SARscape 格式请切换为 SARscape 导出模式。",
+      code: "DEM_ALREADY_WGS84_ELLIPSOID",
+    };
+  }
   const response = await runApplicationStandaloneDem({
     request_id: stableUiNodeId("standalone-dem-convert", `${dataset}-${inputPath}-${outputMode}`),
     dataset: identity.dataset,
@@ -9212,8 +9243,8 @@ async function runStandaloneDemConversion(
     source_vertical_datum: source,
     target_vertical_datum: "WGS84_ELLIPSOID",
     output_mode: outputMode,
-    convert_to_wgs84_ellipsoid: true,
-    export_sarscape: outputMode === "sarscape",
+    convert_to_wgs84_ellipsoid: convertToWgs84Ellipsoid,
+    export_sarscape: exportSarscape,
   });
   if ("ok" in response && response.ok === false) return applicationError(response);
   const envelope = recordValue(response);
@@ -11307,6 +11338,26 @@ export async function installRuntimeComponent(
     install_path: `runtime/${request.component_id}`,
     status: "ready",
     detail: `已从 ${request.source} 完成校验并原子安装`,
+  };
+}
+
+export async function cancelRuntimeComponentInstall(
+  componentId?: string,
+): Promise<{ ok: boolean; cancelled: boolean; cancelled_count: number; component_id: string | null }> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof bridge.application.cancelRuntimeComponentInstall === "function"
+    ) {
+      return await bridge.application.cancelRuntimeComponentInstall(componentId);
+    }
+  }
+  return {
+    ok: true,
+    cancelled: false,
+    cancelled_count: 0,
+    component_id: componentId ?? null,
   };
 }
 

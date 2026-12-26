@@ -1980,12 +1980,22 @@ export interface LocalPmTilesInfo {
   bytes: number;
 }
 
+export interface RuntimeComponentCancelResult {
+  ok: boolean;
+  cancelled: boolean;
+  cancelled_count: number;
+  component_id: string | null;
+}
+
 export type DesktopApplicationBridge = {
   getRuntimeComponents?(): Promise<RuntimeComponentsReport>;
   fetchExtensionRegistry?(registryUrl?: string): Promise<ExtensionRegistryReport>;
   installRuntimeComponent?(
     request: RuntimeComponentInstallRequest,
   ): Promise<RuntimeComponentInstallResult>;
+  cancelRuntimeComponentInstall?(
+    componentId?: string,
+  ): Promise<RuntimeComponentCancelResult>;
   uninstallRuntimeComponent?(
     componentId: string,
   ): Promise<RuntimeComponentUninstallResult>;

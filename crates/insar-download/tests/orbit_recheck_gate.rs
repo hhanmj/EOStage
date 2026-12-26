@@ -364,6 +364,7 @@ impl DownloadWorker for ScriptedWorker {
             active_millis: 1,
             active_count: 0,
             bytes_per_second: 0.0,
+            post_processing: false,
         })
     }
 

@@ -26,6 +26,7 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { ApplicationTask, TaskLifecycleStatus, AccountState } from "@/shell/api/types";
 import { partitionTasks, getAvailableTaskActions } from "@/shell/api/taskLogic";
+import { isDemTaskConvertingPhase } from "@/shell/api/accountLogic";
 import { getTasks } from "@/shell/api";
 import { DesktopDownloadDrawer, StatusBadge } from "./DesktopDownloadDrawer";
 import { DesktopAgentWorkbench } from "./DesktopAgentWorkbench";
@@ -659,7 +660,7 @@ export function DesktopHarness({
                           {task.name}
                         </h3>
                       </div>
-                      <StatusBadge status={task.status} category={task.category} />
+                      <StatusBadge status={task.status} category={task.category} converting={isDemTaskConvertingPhase(task)} />
                     </div>
 
                     {/* 进度条 */}
