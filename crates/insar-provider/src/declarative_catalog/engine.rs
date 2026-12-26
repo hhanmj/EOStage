@@ -47,9 +47,7 @@ struct SplitBboxCursor {
     west: SplitHalfState,
 }
 
-fn decode_split_cursor(
-    raw: Option<&str>,
-) -> Result<SplitBboxCursor, DeclarativeCatalogError> {
+fn decode_split_cursor(raw: Option<&str>) -> Result<SplitBboxCursor, DeclarativeCatalogError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(SplitBboxCursor {
             east: SplitHalfState::Initial,
@@ -68,9 +66,7 @@ fn decode_split_cursor(
     })
 }
 
-fn encode_split_cursor(
-    cursor: &SplitBboxCursor,
-) -> Result<String, DeclarativeCatalogError> {
+fn encode_split_cursor(cursor: &SplitBboxCursor) -> Result<String, DeclarativeCatalogError> {
     let encoded = serde_json::to_string(cursor).map_err(|err| {
         DeclarativeCatalogError::DecodeError(format!(
             "failed to encode antimeridian split pagination cursor: {err}"
@@ -587,9 +583,9 @@ impl DeclarativeCatalogEngine {
                         ))
                     })?;
                 let next_url = current_validated.url.join(location_raw).map_err(|err| {
-                    DeclarativeCatalogError::SecurityViolation(scrubber.scrub(&format!(
-                        "invalid redirect Location URL: {err}"
-                    )))
+                    DeclarativeCatalogError::SecurityViolation(
+                        scrubber.scrub(&format!("invalid redirect Location URL: {err}")),
+                    )
                 })?;
                 let next_validated = security::redirect_target_allowed_with_addrs(
                     Some(&initial_url),
@@ -600,7 +596,7 @@ impl DeclarativeCatalogEngine {
                 )
                 .map_err(|err| scrub_catalog_error(err, &scrubber))?;
 
-                if matches!(status_code, 301 | 302 | 303) && current_method == HttpMethod::Post {
+                if matches!(status_code, 301..=303) && current_method == HttpMethod::Post {
                     current_method = HttpMethod::Get;
                     current_body = None;
                 }
@@ -621,9 +617,9 @@ impl DeclarativeCatalogEngine {
             let bytes = security::read_bounded_bytes(response, self.security.max_response_bytes)
                 .map_err(|err| scrub_catalog_error(err, &scrubber))?;
             return serde_json::from_slice(&bytes).map_err(|err| {
-                DeclarativeCatalogError::DecodeError(scrubber.scrub(&format!(
-                    "invalid JSON response payload: {err}"
-                )))
+                DeclarativeCatalogError::DecodeError(
+                    scrubber.scrub(&format!("invalid JSON response payload: {err}")),
+                )
             });
         }
 
@@ -661,11 +657,8 @@ fn collect_filtered_items(
         if !seen_ids.insert(item.id.clone()) {
             continue;
         }
-        let intersection = spatial::local_polygon_intersects_item(
-            aoi,
-            item.bbox,
-            item.geometry.as_ref(),
-        );
+        let intersection =
+            spatial::local_polygon_intersects_item(aoi, item.bbox, item.geometry.as_ref());
         item.intersects_aoi = intersection.intersects;
         item.overlap_ratio = intersection.overlap_ratio;
 
@@ -771,7 +764,10 @@ fn build_initial_request(
     }
 }
 
-fn assert_within_base_scope(base_url: &Url, target_url: &Url) -> Result<(), DeclarativeCatalogError> {
+fn assert_within_base_scope(
+    base_url: &Url,
+    target_url: &Url,
+) -> Result<(), DeclarativeCatalogError> {
     if target_url.origin() != base_url.origin() {
         return Err(DeclarativeCatalogError::SecurityViolation(
             "resolved catalog request URL escapes endpoint.base_url origin".to_owned(),
@@ -1041,11 +1037,12 @@ fn resolve_auth(
             })?;
             let trimmed = secret.trim();
             scrubber.add_secret(trimmed);
-            let mut header_val = HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
-                DeclarativeCatalogError::SecurityViolation(format!(
-                    "environment variable '{env_var}' contains invalid HTTP header characters"
-                ))
-            })?;
+            let mut header_val =
+                HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
+                    DeclarativeCatalogError::SecurityViolation(format!(
+                        "environment variable '{env_var}' contains invalid HTTP header characters"
+                    ))
+                })?;
             header_val.set_sensitive(true);
             Ok(ResolvedAuth::Header {
                 name: reqwest::header::AUTHORIZATION,

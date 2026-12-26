@@ -171,11 +171,7 @@ fn shift_ring(ring: &[[f64; 2]], shift: f64) -> Vec<[f64; 2]> {
 fn shift_polygon(poly: &SimplePolygon, shift: f64) -> SimplePolygon {
     SimplePolygon {
         exterior: shift_ring(&poly.exterior, shift),
-        holes: poly
-            .holes
-            .iter()
-            .map(|h| shift_ring(h, shift))
-            .collect(),
+        holes: poly.holes.iter().map(|h| shift_ring(h, shift)).collect(),
     }
 }
 

@@ -817,7 +817,10 @@ fn p0_1_antimeridian_local_intersection_fiji_and_chukotka() {
         Some([178.5, -17.5, 179.5, -16.5]),
         Some(&east_geom),
     );
-    assert!(east_res.intersects, "Fiji eastern-half scene must intersect");
+    assert!(
+        east_res.intersects,
+        "Fiji eastern-half scene must intersect"
+    );
     assert!(east_res.overlap_ratio > 0.0);
 
     // Western-half interior scene
@@ -830,7 +833,10 @@ fn p0_1_antimeridian_local_intersection_fiji_and_chukotka() {
         Some([-179.5, -17.5, -178.5, -16.5]),
         Some(&west_geom),
     );
-    assert!(west_res.intersects, "Fiji western-half scene must intersect");
+    assert!(
+        west_res.intersects,
+        "Fiji western-half scene must intersect"
+    );
     assert!(west_res.overlap_ratio > 0.0);
 
     // Antimeridian-straddling bbox-only item (west > east)
@@ -877,8 +883,7 @@ fn p0_1_antimeridian_local_intersection_fiji_and_chukotka() {
         "coordinates": [[[0.0, 65.5], [1.0, 65.5], [1.0, 66.5], [0.0, 66.5], [0.0, 65.5]]]
     });
     assert!(
-        !local_polygon_intersects_item(&chukotka_aoi, None, Some(&prime_meridian_scene))
-            .intersects,
+        !local_polygon_intersects_item(&chukotka_aoi, None, Some(&prime_meridian_scene)).intersects,
         "Prime Meridian scene must NOT intersect Chukotka AOI"
     );
 }
@@ -974,7 +979,10 @@ fn p0_1_antimeridian_e2e_search_keeps_east_west_straddling_and_filters_outside()
     assert_eq!(captured.len(), 2);
     assert_eq!(result.filtered_out_count, 1);
     let ids: Vec<&str> = result.items.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(ids, vec!["fiji-east-hit", "fiji-west-hit", "fiji-straddle-hit"]);
+    assert_eq!(
+        ids,
+        vec!["fiji-east-hit", "fiji-west-hit", "fiji-straddle-hit"]
+    );
     assert!(result.next_cursor.is_none());
 }
 
@@ -984,7 +992,11 @@ fn p0_2_empty_allowlist_pins_to_base_host_and_blocks_cross_host_redirect() {
         &json!({"features": []}).to_string(),
     )]);
     // Redirect from 127.0.0.1 -> localhost (different host) with empty allowed_hosts.
-    let target_loc = mk_url("http", &format!("localhost:{}", target_addr.port()), "/search");
+    let target_loc = mk_url(
+        "http",
+        &format!("localhost:{}", target_addr.port()),
+        "/search",
+    );
     let redirect_resp = format!(
         "HTTP/1.1 302 Found\r\nLocation: {target_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
@@ -1042,10 +1054,8 @@ fn p0_2_cross_origin_redirect_strips_custom_header_env_and_query_param_env() {
     );
     let (origin_addr, origin_handle) = spawn_tokio_loopback_server(vec![redirect_resp]);
 
-    let mut manifest = loopback_stac_manifest(
-        "hdr-redirect",
-        mk_url("http", &origin_addr.to_string(), ""),
-    );
+    let mut manifest =
+        loopback_stac_manifest("hdr-redirect", mk_url("http", &origin_addr.to_string(), ""));
     manifest.auth = AuthSpec::HeaderEnv {
         header_name: "X-Api-Key".to_owned(),
         env_var: "EOSTAGE_TEST_P02_HDR_KEY".to_owned(),
@@ -1088,7 +1098,10 @@ fn p0_2_cross_origin_redirect_strips_custom_header_env_and_query_param_env() {
     );
     assert!(
         !dest_reqs[0].headers.contains(&hdr_val)
-            && !dest_reqs[0].headers.to_ascii_lowercase().contains("x-api-key"),
+            && !dest_reqs[0]
+                .headers
+                .to_ascii_lowercase()
+                .contains("x-api-key"),
         "cross-origin redirect target MUST NOT receive HeaderEnv value: {}",
         dest_reqs[0].headers
     );
@@ -1096,17 +1109,16 @@ fn p0_2_cross_origin_redirect_strips_custom_header_env_and_query_param_env() {
     assert!(dest_reqs[0].request_line.starts_with("GET /redirected "));
 
     // Case 2: QueryParamEnv across cross-origin redirect
-    let (dest2_addr, dest2_handle) = spawn_tokio_loopback_server(vec![http_json_response(&ok_body)]);
+    let (dest2_addr, dest2_handle) =
+        spawn_tokio_loopback_server(vec![http_json_response(&ok_body)]);
     let dest2_loc = mk_url("http", &dest2_addr.to_string(), "/redirected");
     let redirect2_resp = format!(
         "HTTP/1.1 302 Found\r\nLocation: {dest2_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     let (origin2_addr, origin2_handle) = spawn_tokio_loopback_server(vec![redirect2_resp]);
 
-    let mut qp_manifest = loopback_stac_manifest(
-        "qp-redirect",
-        mk_url("http", &origin2_addr.to_string(), ""),
-    );
+    let mut qp_manifest =
+        loopback_stac_manifest("qp-redirect", mk_url("http", &origin2_addr.to_string(), ""));
     qp_manifest.auth = AuthSpec::QueryParamEnv {
         param_name: "api_key".to_owned(),
         env_var: "EOSTAGE_TEST_P02_QP_KEY".to_owned(),
@@ -1224,7 +1236,8 @@ fn p1_1_stac_6_element_3d_bbox_parsed_and_bad_lengths_rejected() {
             }
         ]
     });
-    let (addr, server_handle) = spawn_tokio_loopback_server(vec![http_json_response(&resp.to_string())]);
+    let (addr, server_handle) =
+        spawn_tokio_loopback_server(vec![http_json_response(&resp.to_string())]);
 
     let mut registry = CatalogPluginRegistry::new();
     registry
@@ -1273,7 +1286,8 @@ fn p1_1_stac_6_element_3d_bbox_parsed_and_bad_lengths_rejected() {
 #[test]
 fn p1_2_stac_api_v1_get_serializes_bbox_collections_datetime_limit_and_cursor() {
     let resp = json!({"type": "FeatureCollection", "features": []});
-    let (addr, server_handle) = spawn_tokio_loopback_server(vec![http_json_response(&resp.to_string())]);
+    let (addr, server_handle) =
+        spawn_tokio_loopback_server(vec![http_json_response(&resp.to_string())]);
 
     let mut manifest = loopback_stac_manifest("stac-get", mk_url("http", &addr.to_string(), ""));
     manifest.endpoint.method = Some(HttpMethod::Get);
@@ -1290,8 +1304,9 @@ fn p1_2_stac_api_v1_get_serializes_bbox_collections_datetime_limit_and_cursor() 
             ..Default::default()
         },
     );
-    let aoi = AoiPolygon::from_exterior(vec![[10.0, 20.0], [11.0, 20.0], [11.0, 21.0], [10.0, 21.0]])
-        .expect("aoi");
+    let aoi =
+        AoiPolygon::from_exterior(vec![[10.0, 20.0], [11.0, 20.0], [11.0, 21.0], [10.0, 21.0]])
+            .expect("aoi");
     engine
         .search(&DeclarativeCatalogQuery {
             plugin_id: "stac-get".to_owned(),
@@ -1314,7 +1329,10 @@ fn p1_2_stac_api_v1_get_serializes_bbox_collections_datetime_limit_and_cursor() 
     let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
     assert_eq!(params.get("bbox").map(String::as_str), Some("10,20,11,21"));
     assert_eq!(params.get("limit").map(String::as_str), Some("7"));
-    assert_eq!(params.get("collections").map(String::as_str), Some("col-a,col-b"));
+    assert_eq!(
+        params.get("collections").map(String::as_str),
+        Some("col-a,col-b")
+    );
     assert_eq!(
         params.get("datetime").map(String::as_str),
         Some("2025-01-01T00:00:00Z/2025-01-31T23:59:59Z")
@@ -1446,7 +1464,10 @@ fn p1_3_antimeridian_split_pagination_respects_limit_and_advances_halves_indepen
     let b2: Value = serde_json::from_str(&captured[1].body).expect("b2");
     assert_eq!(b2.get("token").and_then(Value::as_str), Some("east-p2"));
     let b3: Value = serde_json::from_str(&captured[2].body).expect("b3");
-    assert!(b3.get("token").is_none(), "west initial must not receive east cursor");
+    assert!(
+        b3.get("token").is_none(),
+        "west initial must not receive east cursor"
+    );
     assert_eq!(b3.get("limit").and_then(Value::as_u64), Some(1));
     let b4: Value = serde_json::from_str(&captured[3].body).expect("b4");
     assert_eq!(b4.get("token").and_then(Value::as_str), Some("west-p2"));
@@ -1519,7 +1540,10 @@ fn p1_4_path_traversal_query_fragment_and_ipv6_hardening() {
 
 #[test]
 fn p1_5_stac_links_next_extracts_token_from_href_and_custom_body_param() {
-    let next_path = format!("/api/stac/v1/search?{}={}&limit=10", "token", "page2_href_99");
+    let next_path = format!(
+        "/api/stac/v1/search?{}={}&limit=10",
+        "token", "page2_href_99"
+    );
     let next_href = mk_url("https", "planetarycomputer.microsoft.com", &next_path);
     let body_href = mk_url(
         "https",
@@ -1628,9 +1652,8 @@ fn p2_1_schema_alignment_pagination_omitted_and_bounds_enforced() {
     assert!(too_many_cols.validate().is_err());
 
     let mut too_many_hosts = manifest.clone();
-    too_many_hosts.endpoint.allowed_hosts = (0..33)
-        .map(|i| format!("host{i}.example.com"))
-        .collect();
+    too_many_hosts.endpoint.allowed_hosts =
+        (0..33).map(|i| format!("host{i}.example.com")).collect();
     assert!(too_many_hosts.validate().is_err());
 
     let mut too_long_name = manifest.clone();
