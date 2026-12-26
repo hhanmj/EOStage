@@ -16,6 +16,7 @@ pub mod fact_verifier;
 pub mod geo_compute;
 pub mod goal_manifest;
 pub mod guardrails;
+pub mod headless_cli;
 pub mod history;
 pub mod host;
 pub mod ledger;

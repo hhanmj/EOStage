@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Deterministic local Agent tools, plans, execution, and evidence."
 
+[[bin]]
+name = "eostage-cli"
+path = "src/bin/eostage_cli.rs"
+
 [dependencies]
 insar-store = { path = "../insar-store" }
 insar-agent-model = { path = "../insar-agent-model" }
