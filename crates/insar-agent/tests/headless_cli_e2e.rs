@@ -256,17 +256,17 @@ fn plan_compute_tb_scale_gravity_routes_to_slurm_and_generates_dry_run_sbatch() 
     assert_eq!(out["selected_target_id"], json!("hpc-slurm"));
     assert_eq!(out["recommendation"]["target_kind"], json!("slurm_hpc"));
     assert_eq!(out["plan"]["target_kind"], json!("slurm_hpc"));
-    assert_eq!(
-        out["plan"]["argv"][0],
-        json!("sbatch")
-    );
+    assert_eq!(out["plan"]["argv"][0], json!("sbatch"));
     let batch_script = out["plan"]["batch_script"]
         .as_str()
         .expect("slurm batch script present");
     assert!(batch_script.contains("#SBATCH --job-name=mintpy_sbas_tb"));
     assert!(batch_script.contains("#SBATCH --partition=geo-gpu"));
     assert!(batch_script.contains("test -r '/gpfs/sar_archive/nisar_rslc_2tb'"));
-    assert!(!out["warnings"].as_array().expect("warnings array").is_empty());
+    assert!(!out["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .is_empty());
 
     // 2. From stdin (`--spec -`)
     let (stdin_code, stdin_out, stdin_err) = run_cmd(
@@ -374,15 +374,14 @@ fn lineage_verify_intact_tampered_symlink_and_export_provo_stac() {
             .expect("create symlink");
 
         let sym_str = sym_dir.to_str().expect("utf8 sym dir");
-        let (sym_code, sym_out, _) =
-            run_cmd(&["lineage", "verify", "--workspace", sym_str, "--json"], b"");
+        let (sym_code, sym_out, _) = run_cmd(
+            &["lineage", "verify", "--workspace", sym_str, "--json"],
+            b"",
+        );
         assert_eq!(sym_code, EXIT_RUNTIME_ERROR);
         let sym_val: Value = serde_json::from_str(&sym_out).expect("symlink verify JSON");
         assert_eq!(sym_val["valid"], json!(false));
-        assert!(sym_val["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("symlink"));
+        assert!(sym_val["error"].as_str().unwrap_or("").contains("symlink"));
 
         let _ = fs::remove_dir_all(&sym_dir);
     }
@@ -633,14 +632,20 @@ fn serve_stdio_full_dispatch_auth_oversized_unknown_fields_and_null_result_round
     );
     // 4. lineage.verify -> valid 2 entries
     assert_eq!(responses[3].result.as_ref().unwrap()["valid"], json!(true));
-    assert_eq!(responses[3].result.as_ref().unwrap()["entry_count"], json!(2));
+    assert_eq!(
+        responses[3].result.as_ref().unwrap()["entry_count"],
+        json!(2)
+    );
     // 5. bench.run -> 20/20
     assert_eq!(
         responses[4].result.as_ref().unwrap()["passed_cases"],
         json!(PILOT20_TOTAL_CASES)
     );
     // 6. Malformed -> -32700
-    assert_eq!(responses[5].error.as_ref().unwrap().code, JSON_RPC_PARSE_ERROR);
+    assert_eq!(
+        responses[5].error.as_ref().unwrap().code,
+        JSON_RPC_PARSE_ERROR
+    );
     // 7. Unknown field -> -32600
     assert_eq!(
         responses[6].error.as_ref().unwrap().code,
@@ -671,8 +676,8 @@ fn serve_stdio_full_dispatch_auth_oversized_unknown_fields_and_null_result_round
     );
 
     // Explicit `result: null` round-trip invariant on ControlPlaneResponse
-    let null_resp = ControlPlaneResponse::ok(JsonRpcId::Number(99), &Value::Null)
-        .expect("ok null response");
+    let null_resp =
+        ControlPlaneResponse::ok(JsonRpcId::Number(99), &Value::Null).expect("ok null response");
     let null_wire = serde_json::to_string(&null_resp).expect("serialize null resp");
     assert!(null_wire.contains("\"result\":null"));
     let decoded_null: ControlPlaneResponse =
@@ -686,7 +691,7 @@ fn serve_stdio_full_dispatch_auth_oversized_unknown_fields_and_null_result_round
 #[test]
 fn mcp_stdio_initialize_tools_list_physics_guard_and_unknown_tool() {
     let ws = seed_verified_lineage_workspace("mcp_stdio");
-    let reqs = vec![
+    let reqs = [
         // 1. initialize (2025-03-26)
         json!({
             "jsonrpc": "2.0",

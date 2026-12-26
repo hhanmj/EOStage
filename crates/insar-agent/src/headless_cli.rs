@@ -169,11 +169,7 @@ Options:\n\
   -V, --version   Show version information\n"
 }
 
-fn take_flag_value(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<String, CliParseError> {
+fn take_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, CliParseError> {
     *idx += 1;
     match args.get(*idx) {
         Some(val) if !val.is_empty() => Ok(val.clone()),
@@ -237,7 +233,9 @@ fn parse_plan_compute_args(args: &[String]) -> Result<CliCommand, CliParseError>
         match args[i].as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--spec" => spec = Some(take_flag_value(args, &mut i, "--spec")?),
-            "--targets" => targets = Some(PathBuf::from(take_flag_value(args, &mut i, "--targets")?)),
+            "--targets" => {
+                targets = Some(PathBuf::from(take_flag_value(args, &mut i, "--targets")?))
+            }
             "--target" => target_id = Some(take_flag_value(args, &mut i, "--target")?),
             "--requirements" => {
                 requirements = Some(PathBuf::from(take_flag_value(
@@ -256,12 +254,10 @@ fn parse_plan_compute_args(args: &[String]) -> Result<CliCommand, CliParseError>
         i += 1;
     }
 
-    let spec = spec.ok_or_else(|| {
-        CliParseError::new("'plan-compute' requires --spec <json-file-or-stdin>")
-    })?;
-    let targets = targets.ok_or_else(|| {
-        CliParseError::new("'plan-compute' requires --targets <json-file>")
-    })?;
+    let spec = spec
+        .ok_or_else(|| CliParseError::new("'plan-compute' requires --spec <json-file-or-stdin>"))?;
+    let targets = targets
+        .ok_or_else(|| CliParseError::new("'plan-compute' requires --targets <json-file>"))?;
 
     Ok(CliCommand::PlanCompute {
         spec,
@@ -288,11 +284,8 @@ fn parse_lineage_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                 match args[i].as_str() {
                     "-h" | "--help" => return Ok(CliCommand::Help),
                     "--workspace" => {
-                        workspace = Some(PathBuf::from(take_flag_value(
-                            args,
-                            &mut i,
-                            "--workspace",
-                        )?))
+                        workspace =
+                            Some(PathBuf::from(take_flag_value(args, &mut i, "--workspace")?))
                     }
                     "--json" => json_out = true,
                     other => {
@@ -303,9 +296,8 @@ fn parse_lineage_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                 }
                 i += 1;
             }
-            let workspace = workspace.ok_or_else(|| {
-                CliParseError::new("'lineage verify' requires --workspace <dir>")
-            })?;
+            let workspace = workspace
+                .ok_or_else(|| CliParseError::new("'lineage verify' requires --workspace <dir>"))?;
             Ok(CliCommand::Lineage(LineageSubcommand::Verify {
                 workspace,
                 json: json_out,
@@ -321,11 +313,8 @@ fn parse_lineage_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                 match args[i].as_str() {
                     "-h" | "--help" => return Ok(CliCommand::Help),
                     "--workspace" => {
-                        workspace = Some(PathBuf::from(take_flag_value(
-                            args,
-                            &mut i,
-                            "--workspace",
-                        )?))
+                        workspace =
+                            Some(PathBuf::from(take_flag_value(args, &mut i, "--workspace")?))
                     }
                     "--format" => {
                         let raw = take_flag_value(args, &mut i, "--format")?;
@@ -351,9 +340,8 @@ fn parse_lineage_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                 }
                 i += 1;
             }
-            let workspace = workspace.ok_or_else(|| {
-                CliParseError::new("'lineage export' requires --workspace <dir>")
-            })?;
+            let workspace = workspace
+                .ok_or_else(|| CliParseError::new("'lineage export' requires --workspace <dir>"))?;
             let format = format.ok_or_else(|| {
                 CliParseError::new("'lineage export' requires --format <provo|stac>")
             })?;
@@ -387,11 +375,8 @@ fn parse_checkpoint_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                 match args[i].as_str() {
                     "-h" | "--help" => return Ok(CliCommand::Help),
                     "--workspace" => {
-                        workspace = Some(PathBuf::from(take_flag_value(
-                            args,
-                            &mut i,
-                            "--workspace",
-                        )?))
+                        workspace =
+                            Some(PathBuf::from(take_flag_value(args, &mut i, "--workspace")?))
                     }
                     "--session" => session_id = take_flag_value(args, &mut i, "--session")?,
                     "--json" => json_out = true,
@@ -426,20 +411,15 @@ fn parse_checkpoint_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                 match args[i].as_str() {
                     "-h" | "--help" => return Ok(CliCommand::Help),
                     "--workspace" => {
-                        workspace = Some(PathBuf::from(take_flag_value(
-                            args,
-                            &mut i,
-                            "--workspace",
-                        )?))
+                        workspace =
+                            Some(PathBuf::from(take_flag_value(args, &mut i, "--workspace")?))
                     }
                     "--session" => session_id = take_flag_value(args, &mut i, "--session")?,
                     "--run-id" => run_id = take_flag_value(args, &mut i, "--run-id")?,
                     "--step" => {
                         let raw = take_flag_value(args, &mut i, "--step")?;
                         step_index = raw.parse::<u64>().map_err(|_| {
-                            CliParseError::new(format!(
-                                "invalid integer '{raw}' for --step"
-                            ))
+                            CliParseError::new(format!("invalid integer '{raw}' for --step"))
                         })?;
                     }
                     "--branch" => branch = Some(take_flag_value(args, &mut i, "--branch")?),
@@ -484,11 +464,8 @@ fn parse_checkpoint_args(args: &[String]) -> Result<CliCommand, CliParseError> {
                 match args[i].as_str() {
                     "-h" | "--help" => return Ok(CliCommand::Help),
                     "--workspace" => {
-                        workspace = Some(PathBuf::from(take_flag_value(
-                            args,
-                            &mut i,
-                            "--workspace",
-                        )?))
+                        workspace =
+                            Some(PathBuf::from(take_flag_value(args, &mut i, "--workspace")?))
                     }
                     "--session" => session_id = take_flag_value(args, &mut i, "--session")?,
                     "--to" | "--checkpoint" => {
@@ -747,8 +724,8 @@ fn parse_plan_compute_input(raw: &str) -> Result<PlanComputeEnvelope, String> {
         serde_json::from_value::<PlanComputeEnvelope>(val)
             .map_err(|e| format!("invalid compute plan envelope JSON: {e}"))
     } else {
-        let spec: ComputeJobSpec = serde_json::from_value(val)
-            .map_err(|e| format!("invalid ComputeJobSpec JSON: {e}"))?;
+        let spec: ComputeJobSpec =
+            serde_json::from_value(val).map_err(|e| format!("invalid ComputeJobSpec JSON: {e}"))?;
         Ok(PlanComputeEnvelope {
             spec,
             target_id: None,
@@ -838,8 +815,12 @@ fn resolve_safe_lineage_path(workspace: &Path) -> Result<PathBuf, String> {
             workspace.display()
         ));
     }
-    let canon_ws = fs::canonicalize(workspace)
-        .map_err(|e| format!("failed to canonicalize workspace '{}': {e}", workspace.display()))?;
+    let canon_ws = fs::canonicalize(workspace).map_err(|e| {
+        format!(
+            "failed to canonicalize workspace '{}': {e}",
+            workspace.display()
+        )
+    })?;
 
     let dot_eostage = workspace.join(".eostage");
     let dot_meta = fs::symlink_metadata(&dot_eostage)
@@ -851,10 +832,7 @@ fn resolve_safe_lineage_path(workspace: &Path) -> Result<PathBuf, String> {
         ));
     }
     if !dot_meta.is_dir() {
-        return Err(format!(
-            "'{}' is not a directory",
-            dot_eostage.display()
-        ));
+        return Err(format!("'{}' is not a directory", dot_eostage.display()));
     }
 
     let lineage_path = dot_eostage.join("lineage.jsonl");
@@ -873,12 +851,8 @@ fn resolve_safe_lineage_path(workspace: &Path) -> Result<PathBuf, String> {
         ));
     }
 
-    let canon_lineage = fs::canonicalize(&lineage_path).map_err(|e| {
-        format!(
-            "failed to canonicalize '{}': {e}",
-            lineage_path.display()
-        )
-    })?;
+    let canon_lineage = fs::canonicalize(&lineage_path)
+        .map_err(|e| format!("failed to canonicalize '{}': {e}", lineage_path.display()))?;
     if !canon_lineage.starts_with(&canon_ws) {
         return Err(format!(
             "lineage path '{}' escapes workspace root '{}'",
@@ -1129,8 +1103,8 @@ fn list_workspaces_under(root: &Path) -> Result<Vec<Value>, String> {
         }));
     }
 
-    let read_dir = fs::read_dir(root)
-        .map_err(|e| format!("failed to list '{}': {e}", root.display()))?;
+    let read_dir =
+        fs::read_dir(root).map_err(|e| format!("failed to list '{}': {e}", root.display()))?;
     for item in read_dir {
         let Ok(entry) = item else {
             continue;
@@ -1738,9 +1712,7 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
             JsonRpcId::Number(0),
             JsonRpcError::new(
                 JSON_RPC_INVALID_REQUEST,
-                format!(
-                    "MCP JSON-RPC message exceeds maximum {MAX_JSON_RPC_MESSAGE_BYTES} bytes"
-                ),
+                format!("MCP JSON-RPC message exceeds maximum {MAX_JSON_RPC_MESSAGE_BYTES} bytes"),
             ),
         ));
     }
@@ -1787,9 +1759,7 @@ pub fn dispatch_mcp_line(line: &str) -> Option<ControlPlaneResponse> {
     }
 
     // Notifications omit `id` and expect no response.
-    let Some(id) = envelope.id else {
-        return None;
-    };
+    let id = envelope.id?;
 
     if let Err(err) = validate_stdio_id(&id) {
         return Some(ControlPlaneResponse::err(JsonRpcId::Number(0), err));
@@ -1905,7 +1875,10 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
             EXIT_OK
         }
         CliCommand::Version => {
-            let _ = writeln!(stdout, "{CLI_NAME} {CLI_VERSION} ({CONTROL_PLANE_PROTOCOL_VERSION})");
+            let _ = writeln!(
+                stdout,
+                "{CLI_NAME} {CLI_VERSION} ({CONTROL_PLANE_PROTOCOL_VERSION})"
+            );
             EXIT_OK
         }
         CliCommand::Bench { json } => match run_bench_pilot20_isolated() {
@@ -1916,7 +1889,8 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                             let _ = writeln!(stdout, "{text}");
                         }
                         Err(err) => {
-                            let _ = writeln!(stderr, "error: failed to serialize bench JSON: {err}");
+                            let _ =
+                                writeln!(stderr, "error: failed to serialize bench JSON: {err}");
                             return EXIT_RUNTIME_ERROR;
                         }
                     }
@@ -1933,7 +1907,9 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                         let _ = writeln!(
                             stdout,
                             "  - {}: {}/{} passed",
-                            domain.domain, domain.passed, domain.total
+                            domain.domain.as_str(),
+                            domain.passed_cases,
+                            domain.total_cases
                         );
                     }
                 }
@@ -1987,17 +1963,18 @@ pub fn run_cli_with_io<R: BufRead, W: Write, E: Write>(
                 }
             };
             let cli_reqs = match requirements {
-                Some(path) => match read_bounded_file(&path, MAX_JSON_RPC_MESSAGE_BYTES)
-                    .and_then(|s| {
+                Some(path) => {
+                    match read_bounded_file(&path, MAX_JSON_RPC_MESSAGE_BYTES).and_then(|s| {
                         serde_json::from_str::<ComputeJobRequirements>(&s)
                             .map_err(|e| format!("invalid requirements JSON: {e}"))
                     }) {
-                    Ok(r) => Some(r),
-                    Err(err) => {
-                        let _ = writeln!(stderr, "error: {err}");
-                        return EXIT_RUNTIME_ERROR;
+                        Ok(r) => Some(r),
+                        Err(err) => {
+                            let _ = writeln!(stderr, "error: {err}");
+                            return EXIT_RUNTIME_ERROR;
+                        }
                     }
-                },
+                }
                 None => envelope.requirements,
             };
             let effective_target = target_id.or(envelope.target_id);
@@ -2412,7 +2389,15 @@ mod tests {
         assert!(parse_cli_args(["bench", "--bogus"]).is_err());
         assert!(parse_cli_args(["plan-compute", "--spec", "a.json"]).is_err());
         assert!(parse_cli_args(["lineage", "verify"]).is_err());
-        assert!(parse_cli_args(["lineage", "export", "--workspace", "/tmp", "--format", "xml"]).is_err());
+        assert!(parse_cli_args([
+            "lineage",
+            "export",
+            "--workspace",
+            "/tmp",
+            "--format",
+            "xml"
+        ])
+        .is_err());
         assert!(parse_cli_args(["checkpoint", "rewind", "--workspace", "/tmp"]).is_err());
     }
 
@@ -2497,14 +2482,20 @@ mod tests {
     #[test]
     fn mcp_stdio_handles_initialize_notifications_tools_list_and_physics_guard() {
         // Notification (no id) emits no response
-        assert!(dispatch_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        assert!(
+            dispatch_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
 
         // initialize negotiates protocol version
         let init = dispatch_mcp_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
         )
         .unwrap();
-        assert_eq!(init.result.as_ref().unwrap()["protocolVersion"], json!("2024-11-05"));
+        assert_eq!(
+            init.result.as_ref().unwrap()["protocolVersion"],
+            json!("2024-11-05")
+        );
 
         // tools/list returns all 4 primitives
         let list = dispatch_mcp_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
