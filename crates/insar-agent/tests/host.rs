@@ -893,9 +893,11 @@ fn spatial_vector_input_handles_use_working_aoi_and_mutual_exclusion() {
         "format": "geojson",
         "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [103.0, 23.0]}, "properties": {}}]
     });
-    assert!(insar_agent::host::input_problem("export_spatial_vector", &with_features)
-        .as_deref()
-        .is_some_and(|msg| msg.contains("use_working_aoi") && msg.contains("features")));
+    assert!(
+        insar_agent::host::input_problem("export_spatial_vector", &with_features)
+            .as_deref()
+            .is_some_and(|msg| msg.contains("use_working_aoi") && msg.contains("features"))
+    );
 
     let with_batch = json!({
         "use_working_aoi": true,
@@ -903,9 +905,11 @@ fn spatial_vector_input_handles_use_working_aoi_and_mutual_exclusion() {
         "format": "geojson",
         "batch_id": "batch-1"
     });
-    assert!(insar_agent::host::input_problem("export_spatial_vector", &with_batch)
-        .as_deref()
-        .is_some_and(|msg| msg.contains("use_working_aoi") && msg.contains("batch_id")));
+    assert!(
+        insar_agent::host::input_problem("export_spatial_vector", &with_batch)
+            .as_deref()
+            .is_some_and(|msg| msg.contains("use_working_aoi") && msg.contains("batch_id"))
+    );
 
     let dir = std::env::temp_dir().join(format!(
         "eostage-host-working-aoi-export-{}",

@@ -958,9 +958,10 @@ fn local_file_export<S: UnifiedApplication>(
                         request.selected_only.unwrap_or(false),
                         default_root.as_deref(),
                     )?,
-                    None => {
-                        crate::local_files::export_spatial_vector(&request, default_root.as_deref())?
-                    }
+                    None => crate::local_files::export_spatial_vector(
+                        &request,
+                        default_root.as_deref(),
+                    )?,
                 }
             };
             json!({"ok": true, "export": exported})

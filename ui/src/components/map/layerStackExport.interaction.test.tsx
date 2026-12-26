@@ -2,6 +2,7 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 import React from "react";
+import { act } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
 import {
@@ -141,8 +142,10 @@ function seedExportTestLayers(): DerivedMapLayerInput[] {
 }
 
 async function flushAsync(): Promise<void> {
-  await Promise.resolve();
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await act(async () => {
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 }
 
 function expandLayerRow(view: ReturnType<typeof render>, layerId: string): void {
@@ -162,11 +165,27 @@ beforeEach(() => {
   syncDerivedMapLayers("manual", seedExportTestLayers());
 });
 
-test("AOI and local vector rows render Export dropdown; raster and scene footprint rows do not", () => {
-  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> => ({
+function makeExportOk(
+  path: string,
+  format: SpatialVectorExportFormat = "geojson",
+  featureCount = 1,
+): ExportWorkbenchVectorResult {
+  const filename = path.split("/").pop() ?? `out.${format}`;
+  return {
     ok: true,
-    outputPath: "/tmp/out.geojson",
-  });
+    path,
+    filename,
+    format,
+    feature_count: featureCount,
+    size_bytes: 1024,
+    renamed_from_existing: false,
+    companion_files: [],
+  };
+}
+
+test("AOI and local vector rows render Export dropdown; raster and scene footprint rows do not", () => {
+  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> =>
+    makeExportOk("/tmp/out.geojson");
   const view = render(
     <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
   );
@@ -211,12 +230,7 @@ test("clicking GeoJSON / KML / KMZ / SHP invokes export callback with full 2400-
     features: Record<string, unknown>[],
   ): Promise<ExportWorkbenchVectorResult> => {
     calls.push({ layerId: layer.id, format, features });
-    return {
-      ok: true,
-      outputPath: `/tmp/honghe.${format}`,
-      format,
-      featureCount: features.length,
-    };
+    return makeExportOk(`/tmp/honghe.${format}`, format, features.length);
   };
 
   const view = render(
@@ -253,10 +267,8 @@ test("clicking GeoJSON / KML / KMZ / SHP invokes export callback with full 2400-
 });
 
 test("Escape key and outside-click cleanly dismiss the export dropdown menu", () => {
-  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> => ({
-    ok: true,
-    outputPath: "/tmp/out.geojson",
-  });
+  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> =>
+    makeExportOk("/tmp/out.geojson");
   const view = render(
     <GisLayerManagerPanel workspaceId="manual" onExportVectorLayer={onExportVectorLayer} />,
   );
@@ -283,9 +295,9 @@ test("success feedback renders exported path + Reveal in Finder action, and erro
     format: SpatialVectorExportFormat,
   ): Promise<ExportWorkbenchVectorResult> => {
     if (shouldFail) {
-      return { ok: false, error: "Disk full" };
+      return { ok: false, error: "Disk full", code: "V3_EXPORT_VECTOR_FAILED" };
     }
-    return { ok: true, outputPath: `/Users/demo/Exports/honghe.${format}`, format };
+    return makeExportOk(`/Users/demo/Exports/honghe.${format}`, format);
   };
 
   const view = render(
@@ -330,10 +342,8 @@ test("3-language i18n (zh-CN, en, ja) renders localized export labels with zero 
     en: "Export",
     ja: "エクスポート",
   };
-  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> => ({
-    ok: true,
-    outputPath: "/tmp/out.geojson",
-  });
+  const onExportVectorLayer = async (): Promise<ExportWorkbenchVectorResult> =>
+    makeExportOk("/tmp/out.geojson");
 
   for (const locale of ["zh-CN", "en", "ja"] as const) {
     cleanup();

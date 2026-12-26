@@ -402,16 +402,12 @@ const FOOTER_MANAGED_KINDS = new Set<MapLayerRecord["kind"]>(["basemap", "place_
  * swipe slots, pixel probe toggle, and collapsible basemap footer.
  */
 
-const SPATIAL_VECTOR_EXPORT_FORMATS: readonly {
-  format: SpatialVectorExportFormat;
-  labelKey: string;
-  ext: string;
-}[] = [
+const SPATIAL_VECTOR_EXPORT_FORMATS = [
   { format: "geojson", labelKey: "panels.map.layerManagerExportFormatGeojson", ext: ".geojson" },
   { format: "kml", labelKey: "panels.map.layerManagerExportFormatKml", ext: ".kml" },
   { format: "kmz", labelKey: "panels.map.layerManagerExportFormatKmz", ext: ".kmz" },
   { format: "shp", labelKey: "panels.map.layerManagerExportFormatShp", ext: ".shp" },
-];
+] as const;
 
 const NON_EXPORTABLE_VECTOR_KINDS = new Set<string>([
   "gee_raster",
@@ -790,7 +786,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     try {
       const result = await props.onExportVectorLayer(layer, format, features);
       if (result.ok) {
-        const outputPath = typeof result.outputPath === "string" ? result.outputPath : undefined;
+        const outputPath = typeof result.path === "string" ? result.path : undefined;
         setExportFeedbackByLayerId((prev) => ({
           ...prev,
           [layer.id]: {

@@ -3387,7 +3387,7 @@ function WorkbenchMapComponent({
       features: Record<string, unknown>[],
     ): Promise<ExportWorkbenchVectorResult> => {
       if (!isTauriDesktopHost()) {
-        return { ok: false, error: t("panels.map.layerManagerExportDesktopOnly") };
+        return { ok: false, error: t("panels.map.layerManagerExportDesktopOnly"), code: "GUI003" };
       }
       return exportWorkbenchVector({
         format,

@@ -3421,9 +3421,7 @@ pub fn export_spatial_vector_from_batch(
 /// geometry plus available AOI metadata properties (`name`, `label`,
 /// `area_km2`, `source`, `bbox`).
 pub fn working_aoi_to_feature(working_aoi: &Value) -> Result<Value, LocalFileError> {
-    if working_aoi.is_null()
-        || working_aoi.get("state").and_then(Value::as_str) == Some("none")
-    {
+    if working_aoi.is_null() || working_aoi.get("state").and_then(Value::as_str) == Some("none") {
         return Err(LocalFileError::Invalid(
             "use_working_aoi",
             "no working_aoi is currently bound; set a working AOI first before exporting".into(),
@@ -4185,6 +4183,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4213,6 +4212,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4245,6 +4245,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4273,6 +4274,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4362,6 +4364,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4390,6 +4393,7 @@ mod tests {
                     output_dir: Some(dir.to_string_lossy().to_string()),
                     batch_id: None,
                     selected_only: None,
+                    use_working_aoi: None,
                 },
                 None,
             )
@@ -4760,6 +4764,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4832,6 +4837,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4903,6 +4909,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().to_string()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -4999,6 +5006,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().into()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -5031,6 +5039,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().into()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -5074,6 +5083,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().into()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -5110,6 +5120,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().into()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -5128,6 +5139,7 @@ mod tests {
             output_dir: Some(dir.to_string_lossy().into()),
             batch_id: None,
             selected_only: None,
+            use_working_aoi: None,
         };
         let (_, first) = export_spatial_vector(&input("scene"), None).unwrap();
         assert!(!first.renamed_from_existing);
@@ -5271,6 +5283,7 @@ mod tests {
                 output_dir: Some(dir.to_string_lossy().into()),
                 batch_id: None,
                 selected_only: None,
+                use_working_aoi: None,
             },
             None,
         )
@@ -5356,6 +5369,7 @@ mod tests {
                         output_dir: Some(dir.to_string_lossy().into()),
                         batch_id: None,
                         selected_only: None,
+                        use_working_aoi: None,
                     },
                     None,
                 )
@@ -5589,7 +5603,9 @@ mod tests {
         let kml_text = fs::read_to_string(&kml_path).unwrap();
         let coord_start = kml_text.find("<coordinates>").unwrap() + "<coordinates>".len();
         let coord_end = kml_text[coord_start..].find("</coordinates>").unwrap() + coord_start;
-        let kml_tuples: Vec<&str> = kml_text[coord_start..coord_end].split_whitespace().collect();
+        let kml_tuples: Vec<&str> = kml_text[coord_start..coord_end]
+            .split_whitespace()
+            .collect();
         assert_eq!(kml_tuples.len(), expected_ring_positions);
         assert!(kml_text.contains("红河哈尼族彝族自治州"));
 
@@ -5607,7 +5623,11 @@ mod tests {
         let kmz_file = fs::File::open(&kmz_path).unwrap();
         let mut archive = zip::ZipArchive::new(kmz_file).unwrap();
         let mut doc_kml = String::new();
-        archive.by_name("doc.kml").unwrap().read_to_string(&mut doc_kml).unwrap();
+        archive
+            .by_name("doc.kml")
+            .unwrap()
+            .read_to_string(&mut doc_kml)
+            .unwrap();
         let kmz_start = doc_kml.find("<coordinates>").unwrap() + "<coordinates>".len();
         let kmz_end = doc_kml[kmz_start..].find("</coordinates>").unwrap() + kmz_start;
         let kmz_tuples: Vec<&str> = doc_kml[kmz_start..kmz_end].split_whitespace().collect();
@@ -5681,7 +5701,13 @@ mod tests {
             Err(LocalFileError::Invalid("use_working_aoi", _))
         ));
         assert!(matches!(
-            export_spatial_vector_from_working_aoi("aoi", "geojson", Some(&dir_str), &json!({"state": "none"}), None),
+            export_spatial_vector_from_working_aoi(
+                "aoi",
+                "geojson",
+                Some(&dir_str),
+                &json!({"state": "none"}),
+                None
+            ),
             Err(LocalFileError::Invalid("use_working_aoi", _))
         ));
 
