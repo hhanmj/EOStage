@@ -1548,3 +1548,180 @@ test("Visual QA R1 P1-1: component queue/dequeue/cancel/complete/fail banners sh
     view.unmount();
   }
 });
+
+test("Codex P2: remounted RuntimeToolsSettingsSection receives completion/error banners and refreshes installed badges when shared installs finish", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+
+  const installedIds = new Set<string>();
+  const resolvers = new Map<
+    string,
+    {
+      resolve: (res: RuntimeComponentInstallResult) => void;
+      reject: (err: unknown) => void;
+    }
+  >();
+
+  let panelAFetchCount = 0;
+  let panelBFetchCount = 0;
+
+  const buildReport = (): RuntimeComponentsReport => ({
+    ...mockRuntimeComponentsReport,
+    components: mockRuntimeComponentsReport.components.map((comp) =>
+      installedIds.has(comp.id)
+        ? {
+            ...comp,
+            status: "ready",
+            version: "1.2.0",
+            total_bytes: 12_345_678,
+            detail: "installed",
+            can_uninstall: true,
+          }
+        : comp,
+    ),
+  });
+
+  const sharedInstaller = (req: RuntimeComponentInstallRequest) =>
+    new Promise<RuntimeComponentInstallResult>((resolve, reject) => {
+      resolvers.set(req.component_id, { resolve, reject });
+    });
+
+  // 1. Mount panel A and start installing native-gis-runtime
+  const panelA = render(
+    <I18nProvider>
+      <RuntimeToolsSettingsSection
+        fetchRegistryOverride={async () => mockRegistryReport}
+        getRuntimeComponentsOverride={async () => {
+          panelAFetchCount += 1;
+          return buildReport();
+        }}
+        installRuntimeComponentOverride={sharedInstaller}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(panelA.queryByTestId("mirror-install-btn-native-gis-runtime") !== null);
+  });
+  fireEvent.click(panelA.getByTestId("mirror-install-btn-native-gis-runtime"));
+  await waitFor(() => {
+    assert.ok(panelA.queryByTestId("cancel-install-btn-native-gis-runtime") !== null);
+  });
+
+  // 2. Unmount panel A (user switches settings category while install runs)
+  const panelAFetchesBeforeUnmount = panelAFetchCount;
+  panelA.unmount();
+
+  // 3. Remount panel B while native-gis-runtime is still installing, and queue egm96 + egm2008 from panel B
+  const panelB = render(
+    <I18nProvider>
+      <RuntimeToolsSettingsSection
+        fetchRegistryOverride={async () => mockRegistryReport}
+        getRuntimeComponentsOverride={async () => {
+          panelBFetchCount += 1;
+          return buildReport();
+        }}
+        installRuntimeComponentOverride={sharedInstaller}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(panelB.queryByTestId("cancel-install-btn-native-gis-runtime") !== null);
+    assert.ok(panelB.queryByTestId("mirror-install-btn-vertical-grid-egm96") !== null);
+    assert.ok(panelB.queryByTestId("mirror-install-btn-vertical-grid-egm2008") !== null);
+  });
+  const panelBFetchesAfterMount = panelBFetchCount;
+
+  fireEvent.click(panelB.getByTestId("mirror-install-btn-vertical-grid-egm96"));
+  fireEvent.click(panelB.getByTestId("mirror-install-btn-vertical-grid-egm2008"));
+  await waitFor(() => {
+    assert.ok(panelB.queryByTestId("remove-queued-install-btn-vertical-grid-egm96") !== null);
+    assert.ok(panelB.queryByTestId("remove-queued-install-btn-vertical-grid-egm2008") !== null);
+  });
+
+  // 4. Complete native-gis-runtime -> panel B (NOT unmounted panel A) must refresh and show localized completion banner
+  installedIds.add("native-gis-runtime");
+  resolvers.get("native-gis-runtime")?.resolve({
+    ok: true,
+    component_id: "native-gis-runtime",
+    version: "1.2.0",
+    sha256: "a".repeat(64),
+    bytes_installed: 25_000_000,
+    install_path: "runtime/gis",
+    status: "ready",
+    detail: "verified",
+  });
+
+  await waitFor(() => {
+    assert.ok(panelBFetchCount > panelBFetchesAfterMount, "panel B must refresh runtime components after job 1 finishes");
+    const banner = panelB.getByTestId("runtime-install-banner").textContent || "";
+    assert.ok(banner.includes("Native GIS 高级地理信息引擎"), `panel B banner missing localized name: ${banner}`);
+    assert.equal(banner.includes("native-gis-runtime"), false);
+    assert.equal(
+      panelB.getByTestId("runtime-status-badge-native-gis-runtime").textContent?.trim(),
+      "已就绪",
+      "installed native-gis-runtime badge must update to 已就绪 in panel B",
+    );
+    assert.ok(panelB.queryByTestId("cancel-install-btn-vertical-grid-egm96") !== null);
+  });
+  assert.equal(panelAFetchCount, panelAFetchesBeforeUnmount, "unmounted panel A must not refetch");
+
+  // 5. Complete egm96 (queued from panel B while executing in panel A's runInstallQueue closure)
+  const panelBFetchesBeforeJob2 = panelBFetchCount;
+  installedIds.add("vertical-grid-egm96");
+  resolvers.get("vertical-grid-egm96")?.resolve({
+    ok: true,
+    component_id: "vertical-grid-egm96",
+    version: "1.0.0",
+    sha256: "b".repeat(64),
+    bytes_installed: 2_700_000,
+    install_path: "runtime/vertical-grids",
+    status: "ready",
+    detail: "verified",
+  });
+
+  await waitFor(() => {
+    assert.ok(panelBFetchCount > panelBFetchesBeforeJob2, "panel B must refresh runtime components after job 2 finishes");
+    const banner = panelB.getByTestId("runtime-install-banner").textContent || "";
+    assert.ok(banner.includes("EGM96 大地水准面高程基准数据"), `panel B banner missing egm96 localized name: ${banner}`);
+    assert.equal(banner.includes("vertical-grid-egm96"), false);
+    assert.equal(
+      panelB.getByTestId("runtime-status-badge-vertical-grid-egm96").textContent?.trim(),
+      "已就绪",
+      "installed egm96 badge must update from 未安装 to 已就绪 in panel B",
+    );
+    assert.ok(panelB.queryByTestId("cancel-install-btn-vertical-grid-egm2008") !== null);
+  });
+
+  // 6. Fail egm2008 -> panel B must display localized error banner and refresh
+  const panelBFetchesBeforeJob3 = panelBFetchCount;
+  resolvers.get("vertical-grid-egm2008")?.reject(
+    new Error("checksum mismatch for vertical-grid-egm2008"),
+  );
+
+  await waitFor(() => {
+    assert.ok(panelBFetchCount > panelBFetchesBeforeJob3, "panel B must refresh runtime components after job 3 fails");
+    const banner = panelB.getByTestId("runtime-install-banner").textContent || "";
+    assert.ok(banner.includes("EGM2008 2.5分高精度全球大地水准面"), `panel B error banner missing localized name: ${banner}`);
+    assert.equal(banner.includes("vertical-grid-egm2008"), false);
+    assert.equal(panelB.queryByTestId("cancel-install-btn-vertical-grid-egm2008"), null);
+  });
+
+  panelB.unmount();
+
+  // 7. Remount panel C after all banners were already acknowledged -> no stale banner re-displayed
+  const panelC = render(
+    <I18nProvider>
+      <RuntimeToolsSettingsSection
+        fetchRegistryOverride={async () => mockRegistryReport}
+        getRuntimeComponentsOverride={async () => buildReport()}
+        installRuntimeComponentOverride={sharedInstaller}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(panelC.queryByTestId("mirror-install-btn-vertical-grid-egm2008") !== null);
+  });
+  assert.equal(panelC.queryByTestId("runtime-install-banner"), null);
+  panelC.unmount();
+});

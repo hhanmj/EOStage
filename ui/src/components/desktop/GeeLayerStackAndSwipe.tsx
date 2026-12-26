@@ -605,7 +605,7 @@ export function GeeLayerStackHud({
                       <span
                         data-testid={`gee-layer-source-badge-${layer.id}`}
                         className={cn(
-                          "rounded-full border px-1.5 py-0.5 text-xs font-medium whitespace-nowrap shrink-0",
+                          "h-5 inline-flex items-center rounded-full border px-2 text-xs font-semibold whitespace-nowrap shrink-0",
                           layerIsLocal
                             ? "border-sp-line bg-sp-surface-muted text-sp-text-secondary"
                             : "border-sp-accent/30 bg-sp-accent/10 text-sp-accent"

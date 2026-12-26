@@ -337,10 +337,18 @@ function isSameRegistryReport(
   }
 }
 
+export interface SharedRuntimeInstallOutcome {
+  rev: number;
+  kind: "success" | "error" | "cancelled";
+  message: string;
+}
+
 interface SharedRuntimeInstallQueueSnapshot {
   installingId: string | null;
   cancellingId: string | null;
   queuedIds: string[];
+  refreshRevision: number;
+  lastOutcome: SharedRuntimeInstallOutcome | null;
 }
 
 const sharedRuntimeInstallState = {
@@ -349,6 +357,10 @@ const sharedRuntimeInstallState = {
   activeId: null as string | null,
   cancellingId: null as string | null,
   cancelledActiveIds: new Set<string>(),
+  refreshRevision: 0,
+  outcomeRev: 0,
+  acknowledgedOutcomeRev: 0,
+  lastOutcome: null as SharedRuntimeInstallOutcome | null,
   listeners: new Set<(snap: SharedRuntimeInstallQueueSnapshot) => void>(),
 };
 
@@ -357,6 +369,8 @@ function snapshotSharedRuntimeInstallState(): SharedRuntimeInstallQueueSnapshot 
     installingId: sharedRuntimeInstallState.activeId,
     cancellingId: sharedRuntimeInstallState.cancellingId,
     queuedIds: sharedRuntimeInstallState.queue.map((item) => item.componentId),
+    refreshRevision: sharedRuntimeInstallState.refreshRevision,
+    lastOutcome: sharedRuntimeInstallState.lastOutcome,
   };
 }
 
@@ -371,6 +385,23 @@ function notifySharedRuntimeInstallListeners(): void {
   }
 }
 
+function publishSharedRuntimeInstallOutcome(
+  kind: SharedRuntimeInstallOutcome["kind"],
+  message: string,
+  bumpRefresh: boolean,
+): void {
+  if (bumpRefresh) {
+    sharedRuntimeInstallState.refreshRevision += 1;
+  }
+  sharedRuntimeInstallState.outcomeRev += 1;
+  sharedRuntimeInstallState.lastOutcome = {
+    rev: sharedRuntimeInstallState.outcomeRev,
+    kind,
+    message,
+  };
+  notifySharedRuntimeInstallListeners();
+}
+
 export function clearRuntimeRegistryReportCacheForTests(): void {
   memoryRegistryReportCache = null;
   sharedRuntimeInstallState.queue = [];
@@ -378,6 +409,10 @@ export function clearRuntimeRegistryReportCacheForTests(): void {
   sharedRuntimeInstallState.activeId = null;
   sharedRuntimeInstallState.cancellingId = null;
   sharedRuntimeInstallState.cancelledActiveIds.clear();
+  sharedRuntimeInstallState.refreshRevision = 0;
+  sharedRuntimeInstallState.outcomeRev = 0;
+  sharedRuntimeInstallState.acknowledgedOutcomeRev = 0;
+  sharedRuntimeInstallState.lastOutcome = null;
   sharedRuntimeInstallState.listeners.clear();
   if (typeof window !== "undefined") {
     try {
@@ -395,6 +430,9 @@ interface QueuedRuntimeInstallJob {
   expectedSha256?: string;
   versionLabel?: string;
   isLocal?: boolean;
+  installer?: (
+    request: RuntimeComponentInstallRequest,
+  ) => Promise<RuntimeComponentInstallResult>;
 }
 
 function isRuntimeInstallCancelledError(err: unknown): boolean {
@@ -5511,18 +5549,19 @@ export function RuntimeToolsSettingsSection({
   const [queuedComponentIds, setQueuedComponentIds] = useState<string[]>(() =>
     sharedRuntimeInstallState.queue.map((item) => item.componentId),
   );
+  const isMountedRef = useRef(true);
   useEffect(() => {
-    const syncFromShared = (snap: SharedRuntimeInstallQueueSnapshot) => {
-      setInstallingComponentId(snap.installingId);
-      setCancellingComponentId(snap.cancellingId);
-      setQueuedComponentIds(snap.queuedIds);
-    };
-    sharedRuntimeInstallState.listeners.add(syncFromShared);
-    syncFromShared(snapshotSharedRuntimeInstallState());
+    isMountedRef.current = true;
     return () => {
-      sharedRuntimeInstallState.listeners.delete(syncFromShared);
+      isMountedRef.current = false;
     };
   }, []);
+  const seenRefreshRevRef = useRef<number>(
+    sharedRuntimeInstallState.refreshRevision,
+  );
+  const seenOutcomeRevRef = useRef<number>(
+    sharedRuntimeInstallState.acknowledgedOutcomeRev,
+  );
   const [uninstallingComponentId, setUninstallingComponentId] = useState<
     string | null
   >(null);
@@ -5573,23 +5612,63 @@ export function RuntimeToolsSettingsSection({
   const { spinClass: runtimeSpinClass } = useFullTurnSpin(runtimeLoading);
   const showInstallingSpinner = useDelayedFlag(Boolean(installingComponentId));
 
+  const runtimeFetchGenRef = useRef(0);
   const fetchRuntimeComponents = useCallback(async (manual = false) => {
+    const reqGen = ++runtimeFetchGenRef.current;
     setRuntimeLoading(true);
     try {
       const fetcher = getRuntimeComponentsOverride ?? getRuntimeComponents;
       const report = await fetcher();
+      if (!isMountedRef.current || reqGen !== runtimeFetchGenRef.current) {
+        return;
+      }
       setRuntimeReport(report);
       if (manual) {
         emitTopToast({ text: t("shell.pluginsPage.runtimeToastChecked"), tone: "success" });
       }
     } catch {
+      if (!isMountedRef.current || reqGen !== runtimeFetchGenRef.current) {
+        return;
+      }
       if (manual) {
         emitTopToast({ text: t("shell.pluginsPage.runtimeToastCheckFailed"), tone: "danger" });
       }
     } finally {
-      setRuntimeLoading(false);
+      if (isMountedRef.current && reqGen === runtimeFetchGenRef.current) {
+        setRuntimeLoading(false);
+      }
     }
   }, [getRuntimeComponentsOverride, t]);
+
+  const fetchRuntimeComponentsRef = useRef(fetchRuntimeComponents);
+  fetchRuntimeComponentsRef.current = fetchRuntimeComponents;
+
+  useEffect(() => {
+    const syncFromShared = (snap: SharedRuntimeInstallQueueSnapshot) => {
+      setInstallingComponentId(snap.installingId);
+      setCancellingComponentId(snap.cancellingId);
+      setQueuedComponentIds(snap.queuedIds);
+      if (snap.lastOutcome && snap.lastOutcome.rev > seenOutcomeRevRef.current) {
+        seenOutcomeRevRef.current = snap.lastOutcome.rev;
+        if (snap.lastOutcome.rev > sharedRuntimeInstallState.acknowledgedOutcomeRev) {
+          sharedRuntimeInstallState.acknowledgedOutcomeRev = snap.lastOutcome.rev;
+        }
+        setRuntimeBanner({
+          type: snap.lastOutcome.kind === "error" ? "error" : "success",
+          text: snap.lastOutcome.message,
+        });
+      }
+      if (snap.refreshRevision > seenRefreshRevRef.current) {
+        seenRefreshRevRef.current = snap.refreshRevision;
+        void fetchRuntimeComponentsRef.current(false);
+      }
+    };
+    sharedRuntimeInstallState.listeners.add(syncFromShared);
+    syncFromShared(snapshotSharedRuntimeInstallState());
+    return () => {
+      sharedRuntimeInstallState.listeners.delete(syncFromShared);
+    };
+  }, []);
 
   const handleLoadRegistryRef = useRef<
     ((overrideUrl?: string, manual?: boolean) => Promise<void>) | null
@@ -5821,10 +5900,12 @@ export function RuntimeToolsSettingsSection({
   const runInstallQueue = useCallback(async () => {
     if (sharedRuntimeInstallState.running) return;
     sharedRuntimeInstallState.running = true;
-    const installer = installRuntimeComponentOverride ?? installRuntimeComponent;
+    const defaultInstaller =
+      installRuntimeComponentOverride ?? installRuntimeComponent;
     try {
       while (sharedRuntimeInstallState.queue.length > 0) {
         const job = sharedRuntimeInstallState.queue.shift()!;
+        const installer = job.installer ?? defaultInstaller;
         const displayName = resolveRuntimeComponentLabel(
           job.componentId,
           job.displayName,
@@ -5851,15 +5932,18 @@ export function RuntimeToolsSettingsSection({
             source: job.source,
             expected_sha256: job.expectedSha256,
           });
-          if (job.isLocal && localInstallOpenIdRef.current === job.componentId) {
+          if (
+            isMountedRef.current &&
+            job.isLocal &&
+            localInstallOpenIdRef.current === job.componentId
+          ) {
             setLocalInstallOpenId(null);
             setLocalSourceInput("");
             setLocalSha256Input("");
           }
-          await fetchRuntimeComponents();
-          setRuntimeBanner({
-            type: "success",
-            text: job.isLocal
+          publishSharedRuntimeInstallOutcome(
+            "success",
+            job.isLocal
               ? t("shell.pluginsPage.localInstallSuccess", {
                   id: displayName,
                   sha: res.sha256.slice(0, 12),
@@ -5871,7 +5955,8 @@ export function RuntimeToolsSettingsSection({
                   sha: res.sha256.slice(0, 12),
                   detail: res.detail,
                 }),
-          });
+            true,
+          );
           completeLongWork(lwId, {
             doneTitle: job.isLocal
               ? t("shell.pluginsPage.localInstallDoneTitle", { id: displayName })
@@ -5886,10 +5971,11 @@ export function RuntimeToolsSettingsSection({
             isRuntimeInstallCancelledError(err);
           if (wasCancelled) {
             dismissLongWork(lwId);
-            setRuntimeBanner({
-              type: "success",
-              text: t("shell.pluginsPage.installCancelled", { id: displayName }),
-            });
+            publishSharedRuntimeInstallOutcome(
+              "cancelled",
+              t("shell.pluginsPage.installCancelled", { id: displayName }),
+              true,
+            );
           } else {
             const rawDetail =
               err?.context ||
@@ -5906,10 +5992,7 @@ export function RuntimeToolsSettingsSection({
                 ? sanitizedDetail
                 : `${baseFailed}: ${sanitizedDetail}`
               : baseFailed;
-            setRuntimeBanner({
-              type: "error",
-              text: msg,
-            });
+            publishSharedRuntimeInstallOutcome("error", msg, true);
             failLongWork(lwId, msg);
           }
         } finally {
@@ -5923,7 +6006,7 @@ export function RuntimeToolsSettingsSection({
       sharedRuntimeInstallState.running = false;
       notifySharedRuntimeInstallListeners();
     }
-  }, [fetchRuntimeComponents, installRuntimeComponentOverride, resolveRuntimeComponentLabel, t]);
+  }, [installRuntimeComponentOverride, resolveRuntimeComponentLabel, t]);
 
   const enqueueRuntimeInstall = useCallback(
     (job: QueuedRuntimeInstallJob) => {
@@ -5933,7 +6016,12 @@ export function RuntimeToolsSettingsSection({
       ) {
         return;
       }
-      sharedRuntimeInstallState.queue.push(job);
+      sharedRuntimeInstallState.queue.push({
+        ...job,
+        installer:
+          job.installer ??
+          (installRuntimeComponentOverride ?? installRuntimeComponent),
+      });
       if (sharedRuntimeInstallState.running) {
         notifySharedRuntimeInstallListeners();
         const displayName = resolveRuntimeComponentLabel(
@@ -5952,7 +6040,7 @@ export function RuntimeToolsSettingsSection({
       setRuntimeBanner(null);
       void runInstallQueue();
     },
-    [resolveRuntimeComponentLabel, runInstallQueue, t],
+    [installRuntimeComponentOverride, resolveRuntimeComponentLabel, runInstallQueue, t],
   );
 
   const handleCancelActiveInstall = useCallback(
