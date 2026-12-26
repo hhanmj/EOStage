@@ -914,9 +914,10 @@ fn case_d2_02_insar_coherence_and_sar_guards(acc: &mut CheckAccumulator) {
         });
         acc.check(
             !pre_bad.passed
-                && pre_bad.findings.iter().any(|f| {
-                    f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
-                }),
+                && pre_bad
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block),
             format!("preflight must block {label} via PHY-SAR-005"),
         );
 
@@ -939,9 +940,10 @@ fn case_d2_02_insar_coherence_and_sar_guards(acc: &mut CheckAccumulator) {
         }]);
         acc.check(
             !post_bad.passed
-                && post_bad.findings.iter().any(|f| {
-                    f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
-                }),
+                && post_bad
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block),
             format!("postflight must block {label} via PHY-SAR-005"),
         );
     }
@@ -1400,7 +1402,7 @@ fn case_d3_02_utf8_multibyte_pagination(case_dir: &Path, acc: &mut CheckAccumula
     );
     acc.check(
         matches!(
-            spiller.read_handle_range("stac://asf/S1A_IW_SLC_001", 0, 32),
+            spiller.read_handle_range("stac://S1A_IW_SLC_001", 0, 32),
             Err(ArtifactSpillError::UnsupportedHandleScheme(_))
         ),
         "unsupported handle scheme must fail with UnsupportedHandleScheme",
@@ -1732,7 +1734,10 @@ fn case_d4_01_checkpoint_mutate_rewind(case_dir: &Path, acc: &mut CheckAccumulat
         materialize_files: true,
     });
     acc.check(
-        matches!(missing_rewind, Err(CheckpointError::CheckpointNotFound(_, _))),
+        matches!(
+            missing_rewind,
+            Err(CheckpointError::CheckpointNotFound(_, _))
+        ),
         "rewinding to missing checkpoint must fail with CheckpointNotFound",
     );
 
@@ -1765,7 +1770,10 @@ fn case_d4_01_checkpoint_mutate_rewind(case_dir: &Path, acc: &mut CheckAccumulat
             "rewinding with corrupted object blob must fail with CorruptObject",
         );
     } else {
-        acc.check(false, "captured checkpoint must record scripts/ndvi.py sha256");
+        acc.check(
+            false,
+            "captured checkpoint must record scripts/ndvi.py sha256",
+        );
     }
 }
 
@@ -2027,7 +2035,10 @@ fn case_d4_04_prov_stac_lineage_export(case_dir: &Path, acc: &mut CheckAccumulat
         && fs::create_dir_all(ws.join("scratch").join("outputs")).is_ok()
         && fs::write(&script_path, script_bytes).is_ok()
         && fs::write(&output_path, output_bytes).is_ok();
-    acc.check(setup_ok, "lineage export workspace fixture setup must succeed");
+    acc.check(
+        setup_ok,
+        "lineage export workspace fixture setup must succeed",
+    );
 
     let entry = LineageEntry {
         schema_version: 1,
@@ -2537,8 +2548,7 @@ mod tests {
 
     #[test]
     fn check_accumulator_is_fail_closed_on_zero_assertions_and_partial_failures() {
-        let empty =
-            CheckAccumulator::new().finish("T-00", BenchDomain::CrsExtentVerticalDatum, 0);
+        let empty = CheckAccumulator::new().finish("T-00", BenchDomain::CrsExtentVerticalDatum, 0);
         assert!(!empty.passed);
         assert_eq!(empty.assertions_total, 0);
         assert_eq!(empty.assertions_passed, 0);

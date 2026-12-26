@@ -1805,12 +1805,8 @@ fn check_artifact_postflight(art: &PostflightArtifactContext, findings: &mut Vec
             qty.to_ascii_lowercase().as_str(),
             "coherence" | "insar_coherence" | "interferometric_coherence"
         );
-        let out_of_range = stats
-            .min
-            .is_some_and(|v| !v.is_finite() || v < -1e-5)
-            || stats
-                .max
-                .is_some_and(|v| !v.is_finite() || v > 1.0 + 1e-5);
+        let out_of_range = stats.min.is_some_and(|v| !v.is_finite() || v < -1e-5)
+            || stats.max.is_some_and(|v| !v.is_finite() || v > 1.0 + 1e-5);
         if is_coherence && out_of_range {
             findings.push(PhysicsFinding {
                 rule_id: "PHY-SAR-005".to_owned(),
@@ -2553,10 +2549,14 @@ area_m2, _ = geod.geometry_area_perimeter(poly)
                 }],
                 ..Default::default()
             });
-            assert!(!pre.passed && pre.has_blocking(), "preflight {bad_coh}: {pre:?}");
-            assert!(pre.findings.iter().any(|f| {
-                f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
-            }));
+            assert!(
+                !pre.passed && pre.has_blocking(),
+                "preflight {bad_coh}: {pre:?}"
+            );
+            assert!(pre
+                .findings
+                .iter()
+                .any(|f| { f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block }));
 
             let post_scalar = evaluate_postflight(&[PostflightArtifactContext {
                 rel_path: "scratch/outputs/coh.tif".into(),
@@ -2573,9 +2573,10 @@ area_m2, _ = geod.geometry_area_perimeter(poly)
                 !post_scalar.passed && post_scalar.has_blocking(),
                 "postflight scalar {bad_coh}: {post_scalar:?}"
             );
-            assert!(post_scalar.findings.iter().any(|f| {
-                f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block
-            }));
+            assert!(post_scalar
+                .findings
+                .iter()
+                .any(|f| { f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block }));
         }
 
         for qty in ["coherence", "insar_coherence", "interferometric_coherence"] {
@@ -2611,9 +2612,10 @@ area_m2, _ = geod.geometry_area_perimeter(poly)
             ..Default::default()
         });
         assert!(low_pre.passed && low_pre.has_warnings());
-        assert!(low_pre.findings.iter().any(|f| {
-            f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Warn
-        }));
+        assert!(low_pre
+            .findings
+            .iter()
+            .any(|f| { f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Warn }));
 
         let clean_post = evaluate_postflight(&[PostflightArtifactContext {
             rel_path: "scratch/outputs/coh_ok.tif".into(),
@@ -2626,6 +2628,9 @@ area_m2, _ = geod.geometry_area_perimeter(poly)
             sar_phase_closure_median_rad: None,
             sar_phase_closure_valid_pixels: None,
         }]);
-        assert!(clean_post.passed && clean_post.findings.is_empty(), "{clean_post:?}");
+        assert!(
+            clean_post.passed && clean_post.findings.is_empty(),
+            "{clean_post:?}"
+        );
     }
 }
