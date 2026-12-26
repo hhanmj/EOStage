@@ -307,10 +307,14 @@ STANDBY_KEY_ID = "eostage-release-2026-standby"
 PLATFORM_WINDOWS_X86_64_NSIS = "windows-x86_64-nsis"
 PLATFORM_DARWIN_AARCH64_APP_TAR = "darwin-aarch64-app-tar"
 PLATFORM_DARWIN_AARCH64_DMG = "darwin-aarch64-dmg"
+PLATFORM_LINUX_X86_64_APPIMAGE = "linux-x86_64-appimage"
+PLATFORM_LINUX_X86_64_DEB = "linux-x86_64-deb"
 
 INSTALL_KIND_WINDOWS_NSIS = "windows_nsis"
 INSTALL_KIND_MACOS_APP_TAR_GZ = "macos_app_tar_gz"
 INSTALL_KIND_MACOS_DMG = "macos_dmg"
+INSTALL_KIND_LINUX_APPIMAGE = "linux_appimage"
+INSTALL_KIND_LINUX_DEB = "linux_deb"
 
 
 def _normalize_version(value: str) -> str:
@@ -415,6 +419,18 @@ def _cmd_build(args: argparse.Namespace) -> int:
         artifacts[PLATFORM_DARWIN_AARCH64_DMG] = _build_artifact_entry(
             p,
             install_kind=INSTALL_KIND_MACOS_DMG,
+        )
+    if args.linux_appimage:
+        p = Path(args.linux_appimage)
+        artifacts[PLATFORM_LINUX_X86_64_APPIMAGE] = _build_artifact_entry(
+            p,
+            install_kind=INSTALL_KIND_LINUX_APPIMAGE,
+        )
+    if args.linux_deb:
+        p = Path(args.linux_deb)
+        artifacts[PLATFORM_LINUX_X86_64_DEB] = _build_artifact_entry(
+            p,
+            install_kind=INSTALL_KIND_LINUX_DEB,
         )
 
     if not artifacts:
@@ -557,6 +573,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_build.add_argument("--win-exe", default="")
     p_build.add_argument("--macos-app-tar-gz", default="")
     p_build.add_argument("--macos-dmg", default="")
+    p_build.add_argument("--linux-appimage", default="")
+    p_build.add_argument("--linux-deb", default="")
     p_build.add_argument("--output", required=True)
     p_build.set_defaults(func=_cmd_build)
 

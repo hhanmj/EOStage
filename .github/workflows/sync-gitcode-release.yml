@@ -225,12 +225,16 @@ jobs:
           win_name = f"EOStage_{version}_x64-setup.exe"
           mac_name = f"EOStage_{version}_aarch64.dmg"
           mac_tar_name = f"EOStage_{version}_aarch64.app.tar.gz"
+          linux_appimage_name = f"EOStage_{version}_amd64.AppImage"
+          linux_deb_name = f"EOStage_{version}_amd64.deb"
           manifest_v1_name = "release-manifest.v1.json"
           manifest_v1_sig_name = "release-manifest.v1.json.sig"
           required_names = [win_name, mac_name, "SHA256SUMS.txt"]
           optional_names = [
               "latest-release.json",
               mac_tar_name,
+              linux_appimage_name,
+              linux_deb_name,
               manifest_v1_name,
               manifest_v1_sig_name,
           ]
@@ -307,8 +311,9 @@ jobs:
               expected_sums[fname] = digest
 
           checksum_names = [win_name, mac_name]
-          if mac_tar_name in local_files:
-              checksum_names.append(mac_tar_name)
+          for opt_installer in (mac_tar_name, linux_appimage_name, linux_deb_name):
+              if opt_installer in local_files:
+                  checksum_names.append(opt_installer)
           for installer_name in checksum_names:
               expected_digest = expected_sums.get(installer_name)
               if not expected_digest:
@@ -326,7 +331,12 @@ jobs:
               if manifest_obj.get("schema_version") != 1 or manifest_obj.get("version") != version:
                   sys.exit("latest-release.json version/schema_version mismatch")
               assets_obj = manifest_obj.get("assets") or {}
-              for key, expected_name in (("windows_x64", win_name), ("macos_aarch64", mac_name)):
+              latest_checks = [("windows_x64", win_name), ("macos_aarch64", mac_name)]
+              if linux_appimage_name in local_files:
+                  latest_checks.append(("linux_x86_64_appimage", linux_appimage_name))
+              if linux_deb_name in local_files:
+                  latest_checks.append(("linux_x86_64_deb", linux_deb_name))
+              for key, expected_name in latest_checks:
                   entry = assets_obj.get(key) or {}
                   if (
                       entry.get("name") != expected_name
@@ -362,7 +372,7 @@ jobs:
                   if not isinstance(entry, dict):
                       sys.exit(f"{manifest_v1_name} artifact {plat_key!r} is not an object")
                   art_name = str(entry.get("filename") or "").strip()
-                  if art_name in (win_name, mac_name, mac_tar_name):
+                  if art_name in (win_name, mac_name, mac_tar_name, linux_appimage_name, linux_deb_name):
                       if art_name not in local_files:
                           sys.exit(
                               f"{manifest_v1_name} references {art_name}, but it is missing from GitHub release {tag}"
