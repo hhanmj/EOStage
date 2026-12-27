@@ -3,12 +3,15 @@ import test from "node:test";
 
 import {
   LAST_DOWNLOAD_DIR_STORAGE_KEY,
+  beginOptimisticLastDownloadDir,
   hydrateLastDownloadDirFromDesktop,
   normalizeOutputDirForCompare,
   readLastDownloadDir,
   rememberLastDownloadDir,
   resetLastDownloadDirCacheForTests,
   resolvePreferredDownloadDir,
+  rollbackLastDownloadDirIfCurrent,
+  rollbackLastDownloadDirIfEpoch,
   shouldShowResetToDefaultDir,
   subscribeLastDownloadDirChange,
   writeLastDownloadDir,
@@ -461,6 +464,156 @@ test("rememberLastDownloadDir overlapping failed saves restore lastValidatedDir 
     }
   } finally {
     unsubscribe();
+    env.restore();
+  }
+});
+
+test("rollbackLastDownloadDirIfEpoch clears desktop disk pref when previousDir is empty and prevents resurrection on hydration", async () => {
+  const env = installMemoryLocalStorage();
+  let diskPref: string | null = null;
+  const setCalls: string[] = [];
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    ready: async () => true,
+    application: {
+      desktopLastDownloadDirGet: async () => diskPref,
+      desktopLastDownloadDirSet: async (dir: string) => {
+        setCalls.push(dir);
+        diskPref = dir.trim() ? dir.trim() : null;
+        return diskPref;
+      },
+    } as never,
+    window: {} as never,
+    dialog: {
+      pickOpenFile: async () => ({ ok: true, path: "" }),
+      pickOpenFiles: async () => ({ ok: true, path: "", paths: [] }),
+      pickDirectory: async () => ({ ok: true, path: "" }),
+    },
+  });
+  try {
+    // Hydrate initially empty on desktop host.
+    assert.equal(await hydrateLastDownloadDirFromDesktop(), "");
+    assert.equal(diskPref, null);
+
+    // Optimistic save before task submission writes to memory, localStorage, and disk.
+    const token = beginOptimisticLastDownloadDir("/data/first-attempt");
+    assert.ok(token);
+    assert.equal(token.previousDir, "");
+    assert.equal(readLastDownloadDir(), "/data/first-attempt");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(diskPref, "/data/first-attempt");
+
+    // Task fails -> epoch rollback to "" MUST invoke desktopLastDownloadDirSet("").
+    const rolledBack = rollbackLastDownloadDirIfEpoch(token.epoch, token.previousDir);
+    assert.equal(rolledBack, true);
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(setCalls, ["/data/first-attempt", ""]);
+    assert.equal(diskPref, null);
+
+    // Subsequent hydration MUST NOT resurrect the rolled-back directory.
+    assert.equal(await hydrateLastDownloadDirFromDesktop(), "");
+    assert.equal(readLastDownloadDir(), "");
+
+    // Backwards-compatible rollbackLastDownloadDirIfCurrent also clears disk on "".
+    setCalls.length = 0;
+    rememberLastDownloadDir("/data/second-attempt");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(diskPref, "/data/second-attempt");
+    rollbackLastDownloadDirIfCurrent("/data/second-attempt", "");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(setCalls, ["/data/second-attempt", ""]);
+    assert.equal(diskPref, null);
+    assert.equal(await hydrateLastDownloadDirFromDesktop(), "");
+  } finally {
+    clearTestDesktopShellBridge();
+    env.restore();
+  }
+});
+
+test("rollbackLastDownloadDirIfEpoch succeeds after backend canonicalization mutates lastValidatedDir", async () => {
+  const env = installMemoryLocalStorage();
+  let diskPref: string | null = "/data/prev-valid";
+  const setCalls: string[] = [];
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    ready: async () => true,
+    application: {
+      desktopLastDownloadDirGet: async () => diskPref,
+      desktopLastDownloadDirSet: async (dir: string) => {
+        setCalls.push(dir);
+        if (!dir.trim()) {
+          diskPref = null;
+          return null;
+        }
+        // Simulate std::fs::canonicalize resolving `..` / symlink target.
+        const canonical = dir.includes("/sub/../")
+          ? dir.replace("/sub/../", "/")
+          : dir;
+        diskPref = canonical;
+        return canonical;
+      },
+    } as never,
+    window: {} as never,
+    dialog: {
+      pickOpenFile: async () => ({ ok: true, path: "" }),
+      pickOpenFiles: async () => ({ ok: true, path: "", paths: [] }),
+      pickDirectory: async () => ({ ok: true, path: "" }),
+    },
+  });
+  try {
+    assert.equal(await hydrateLastDownloadDirFromDesktop(), "/data/prev-valid");
+    const token = beginOptimisticLastDownloadDir("/data/sub/../canonical-out");
+    assert.ok(token);
+    assert.equal(token.previousDir, "/data/prev-valid");
+
+    // Backend canonicalizes path before task submission fails.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/canonical-out");
+    assert.equal(diskPref, "/data/canonical-out");
+
+    // Epoch-based rollback STILL matches and restores /data/prev-valid cleanly.
+    const rolledBack = rollbackLastDownloadDirIfEpoch(token.epoch, token.previousDir);
+    assert.equal(rolledBack, true);
+    assert.equal(readLastDownloadDir(), "/data/prev-valid");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(diskPref, "/data/prev-valid");
+    assert.deepEqual(setCalls, ["/data/sub/../canonical-out", "/data/prev-valid"]);
+  } finally {
+    clearTestDesktopShellBridge();
+    env.restore();
+  }
+});
+
+test("rollbackLastDownloadDirIfEpoch never clobbers a newer concurrent confirmation for the exact same directory", async () => {
+  const env = installMemoryLocalStorage();
+  const persisted: string[] = [];
+  const writer = async (dir: string) => {
+    persisted.push(dir);
+    return dir.trim() ? dir : null;
+  };
+  try {
+    writeLastDownloadDir("/data/initial");
+
+    // Submission A starts with /data/shared-out (epoch N)
+    const tokenA = beginOptimisticLastDownloadDir("/data/shared-out", writer);
+    assert.ok(tokenA);
+    assert.equal(tokenA.previousDir, "/data/initial");
+
+    // While A is in flight, Submission B confirms the EXACT same directory /data/shared-out (epoch N+1) and succeeds.
+    const tokenB = beginOptimisticLastDownloadDir("/data/shared-out", writer);
+    assert.ok(tokenB);
+    assert.ok(tokenB.epoch > tokenA.epoch);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/shared-out");
+
+    // Submission A subsequently fails and tries to roll back -> MUST be ignored!
+    const rolledBack = rollbackLastDownloadDirIfEpoch(tokenA.epoch, tokenA.previousDir, writer);
+    assert.equal(rolledBack, false);
+    assert.equal(readLastDownloadDir(), "/data/shared-out");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/shared-out");
+  } finally {
     env.restore();
   }
 });

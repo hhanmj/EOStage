@@ -45,10 +45,12 @@ import {
   pickDirectory,
 } from "@/lib/bridge";
 import {
+  beginOptimisticLastDownloadDir,
   readLastDownloadDir,
   rememberLastDownloadDir,
   resolvePreferredDownloadDir,
-  rollbackLastDownloadDirIfCurrent,
+  rollbackLastDownloadDirIfEpoch,
+  type OptimisticLastDownloadDirToken,
 } from "@/lib/lastDownloadDir";
 import {
   createDownloadAcquisitionDraft,
@@ -542,15 +544,14 @@ export function TaskSourceBatchPanel({
     if (!acquireSourceMutationInFlight(taskId)) {
       throw new Error(t("downloads.sourceBatch.guardUnavailable"));
     }
-    const previousLastDownloadDir = readLastDownloadDir();
-    const optimisticOutputRoot = confirmed.outputRoot.trim();
+    let optimisticDirToken: OptimisticLastDownloadDirToken | null = null;
     let successorPersisted = false;
     try {
       setMutationBusy(true);
       setMutationError(null);
       setMutationNotice(null);
       if (confirmed.outputRoot.trim()) {
-        rememberLastDownloadDir(confirmed.outputRoot.trim());
+        optimisticDirToken = beginOptimisticLastDownloadDir(confirmed.outputRoot.trim());
       }
       const currentGen = ++mutationGeneration.current;
       const initialTaskId = taskId;
@@ -620,6 +621,9 @@ export function TaskSourceBatchPanel({
         // Late response protection: if user switched task or component unmounted,
         // retain gate in unconfirmed state and never touch new task UI.
         if (currentGen !== mutationGeneration.current || initialTaskId !== activeTaskIdRef.current) {
+          if (!isDirectOk && optimisticDirToken) {
+            rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
+          }
           finishSourceMutation(
             gate,
             false,
@@ -660,8 +664,8 @@ export function TaskSourceBatchPanel({
         }
       }
     } catch (lockError) {
-      if (!successorPersisted && optimisticOutputRoot) {
-        rollbackLastDownloadDirIfCurrent(optimisticOutputRoot, previousLastDownloadDir);
+      if (!successorPersisted && optimisticDirToken) {
+        rollbackLastDownloadDirIfEpoch(optimisticDirToken.epoch, optimisticDirToken.previousDir);
       }
       if (activeTaskIdRef.current === taskId) {
         setMutationBusy(false);

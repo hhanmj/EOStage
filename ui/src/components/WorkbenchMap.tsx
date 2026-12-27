@@ -3468,10 +3468,10 @@ function WorkbenchMapComponent({
         group: "vector",
         origin: "workbench",
         title: t("panels.map.legendXyzTileCoverageExtent"),
-        persistence: "ephemeral",
+        persistence: "system",
         visible: true,
         opacity: 1,
-        pinned: false,
+        pinned: true,
         removable: false,
         reorderable: false,
         swipeEligible: false,
@@ -4072,7 +4072,7 @@ function WorkbenchMapComponent({
       });
     }
 
-    if (renderedXyzTileCoverageBbox) {
+    if (renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent")) {
       items.push({
         key: "xyz-tile-coverage",
         dot: (
@@ -4156,6 +4156,7 @@ function WorkbenchMapComponent({
     aoiOverlayRendered,
     renderedDemEnvelopeBbox,
     renderedXyzTileCoverageBbox,
+    gisEffectiveVisible,
     footprintCount,
     visibleScenes,
     hasOrbitDirection,
@@ -5989,7 +5990,7 @@ function WorkbenchMapComponent({
                 {t("panels.map.legendDemExtent")}
               </span>
             )}
-            {renderedXyzTileCoverageBbox && (
+            {renderedXyzTileCoverageBbox && gisEffectiveVisible("xyz:tile-coverage-extent") && (
               <span
                 data-testid="legend-xyz-tile-coverage-extent"
                 className="hidden shrink-0 items-center gap-1 text-sky-600 md:inline-flex dark:text-sky-300"

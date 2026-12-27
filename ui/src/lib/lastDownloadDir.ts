@@ -266,6 +266,88 @@ export function rememberLastDownloadDir(
   return clean;
 }
 
+export interface OptimisticLastDownloadDirToken {
+  clean: string;
+  previousDir: string;
+  epoch: number;
+}
+
+/**
+ * Synchronously persist an optimistic download directory before an async task
+ * submission starts, returning a monotonic write-epoch token so the caller can
+ * safely roll back on failure without clobbering concurrent confirmations or
+ * breaking when backend canonicalization rewrites the path string.
+ */
+export function beginOptimisticLastDownloadDir(
+  rawDir?: string | null,
+  persistDesktop?: (path: string) => Promise<unknown>,
+): OptimisticLastDownloadDirToken | null {
+  const previousDir = readLastDownloadDir();
+  const clean = rememberLastDownloadDir(rawDir, persistDesktop);
+  if (!clean) return null;
+  return {
+    clean,
+    previousDir,
+    epoch: hydrationEpoch,
+  };
+}
+
+function clearLastDownloadDirStateAndDisk(
+  persistDesktop?: (path: string) => Promise<unknown>,
+): void {
+  const rollbackEpoch = ++hydrationEpoch;
+  lastValidatedDir = "";
+  lastValidatedEpoch = rollbackEpoch;
+  pendingOptimisticDir = null;
+  safeWriteStorage("");
+  notifyListeners("");
+
+  const hasWriter =
+    typeof persistDesktop === "function" || hasDesktopDirSetter();
+  if (!hasWriter) return;
+
+  const writer =
+    persistDesktop ??
+    ((path: string) => {
+      const fn = getDesktopShellBridge()?.application?.desktopLastDownloadDirSet;
+      return typeof fn === "function" ? fn(path) : Promise.resolve("");
+    });
+
+  void Promise.resolve()
+    .then(() => writer(""))
+    .catch(() => {
+      // Fail-closed local state is already cleared; ignore disk clear errors.
+    });
+}
+
+/**
+ * Roll back an optimistic `beginOptimisticLastDownloadDir` write when the
+ * caller's submission fails, strictly guarded by monotonic write epoch so:
+ * - backend path canonicalization (`..` / symlinks) does not break rollback;
+ * - a newer concurrent confirmation (even for the exact same directory) is
+ *   never clobbered by an older failing attempt;
+ * - rolling back to `""` clears `desktop_ui_prefs.v1.json` on disk via
+ *   `desktopLastDownloadDirSet("")` so hydration never resurrects the rolled-back path.
+ */
+export function rollbackLastDownloadDirIfEpoch(
+  epoch: number,
+  previousDir: string,
+  persistDesktop?: (path: string) => Promise<unknown>,
+): boolean {
+  if (!Number.isFinite(epoch) || epoch <= 0 || hydrationEpoch !== epoch) {
+    return false;
+  }
+  const cleanPrev = nonTemporaryOutputDir(previousDir);
+  if (cleanPrev) {
+    // Never keep the rolled-back directory as a validated fallback if restoring previousDir fails.
+    lastValidatedDir = "";
+    rememberLastDownloadDir(cleanPrev, persistDesktop);
+    return true;
+  }
+  clearLastDownloadDirStateAndDisk(persistDesktop);
+  return true;
+}
+
 /**
  * Roll back an optimistic `rememberLastDownloadDir` write when the caller's
  * submission fails, only if no newer confirmation has overwritten it since.
@@ -273,21 +355,18 @@ export function rememberLastDownloadDir(
 export function rollbackLastDownloadDirIfCurrent(
   expectedCurrentDir: string,
   previousDir: string,
+  persistDesktop?: (path: string) => Promise<unknown>,
 ): void {
   const currentKey = normalizeOutputDirForCompare(readLastDownloadDir());
   const expectedKey = normalizeOutputDirForCompare(expectedCurrentDir);
   if (!expectedKey || currentKey !== expectedKey) return;
   const cleanPrev = nonTemporaryOutputDir(previousDir);
   if (cleanPrev) {
-    rememberLastDownloadDir(cleanPrev);
+    lastValidatedDir = "";
+    rememberLastDownloadDir(cleanPrev, persistDesktop);
     return;
   }
-  hydrationEpoch += 1;
-  lastValidatedDir = "";
-  lastValidatedEpoch = hydrationEpoch;
-  pendingOptimisticDir = null;
-  safeWriteStorage("");
-  notifyListeners("");
+  clearLastDownloadDirStateAndDisk(persistDesktop);
 }
 
 /**

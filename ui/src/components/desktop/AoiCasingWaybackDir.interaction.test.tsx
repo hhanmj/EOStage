@@ -9,7 +9,10 @@ import { fileURLToPath } from "node:url";
 import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { WorkbenchMap } from "../WorkbenchMap";
+import { GisLayerManagerPanel } from "../map/GisLayerManagerPanel";
 import {
+  clearEphemeralLayers,
+  getMapLayerStoreSnapshot,
   resetMapLayerStoreForTest,
   setLayerOpacity,
   setLayerVisibility,
@@ -213,19 +216,54 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
   await runWorkspaceCheck("agent");
 });
 
-test("Wayback/XYZ tile coverage computes exact Web Mercator tile-grid envelope, renders dashed extent box cleanly, and clears on source switch", async () => {
-  // 1) Unit verification of computeXyzTileCoverageBbox
-  const envelope = computeXyzTileCoverageBbox(testAoiBbox, [10, 12]);
-  assert.ok(envelope, "valid AOI + zooms must yield tile coverage envelope");
-  assert.equal(envelope.zoom, 12, "must pick finest zoom level");
-  assert.ok(envelope.bbox.west <= testAoiBbox.west);
-  assert.ok(envelope.bbox.east >= testAoiBbox.east);
-  assert.ok(envelope.bbox.south <= testAoiBbox.south);
-  assert.ok(envelope.bbox.north >= testAoiBbox.north);
-  assert.ok(
-    envelope.bbox.west < testAoiBbox.west || envelope.bbox.east > testAoiBbox.east,
-    "tile-aligned envelope should extend to Web Mercator tile boundaries",
+test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelope, respects maxZoomOverride/clipToAoi, enforces system lifecycle & legend sync, and excludes Set-as-AOI", async () => {
+  // 1) Unit verification of computeXyzTileCoverageBbox (coarsest zoom union)
+  const multiEnvelope = computeXyzTileCoverageBbox(testAoiBbox, [10, 12, 16]);
+  const z10Envelope = computeXyzTileCoverageBbox(testAoiBbox, [10]);
+  const z16Envelope = computeXyzTileCoverageBbox(testAoiBbox, [16]);
+  assert.ok(multiEnvelope, "valid AOI + zooms must yield tile coverage envelope");
+  assert.ok(z10Envelope);
+  assert.ok(z16Envelope);
+  assert.equal(multiEnvelope.zoom, 10, "must record coarsest zoom (zooms[0]) as outermost zoom");
+  assert.deepEqual(
+    multiEnvelope.bbox,
+    z10Envelope.bbox,
+    "Web Mercator union envelope across [10, 12, 16] must match coarsest zoom Z10 envelope",
   );
+  // Envelope(z_min) >= Envelope(z_max) >= AOI
+  assert.ok(multiEnvelope.bbox.west <= z16Envelope.bbox.west);
+  assert.ok(multiEnvelope.bbox.east >= z16Envelope.bbox.east);
+  assert.ok(multiEnvelope.bbox.south <= z16Envelope.bbox.south);
+  assert.ok(multiEnvelope.bbox.north >= z16Envelope.bbox.north);
+  assert.ok(
+    multiEnvelope.bbox.west < z16Envelope.bbox.west ||
+      multiEnvelope.bbox.east > z16Envelope.bbox.east ||
+      multiEnvelope.bbox.south < z16Envelope.bbox.south ||
+      multiEnvelope.bbox.north > z16Envelope.bbox.north,
+    "coarsest zoom Z10 envelope must strictly expand beyond finer Z16 tile bounds",
+  );
+  assert.ok(multiEnvelope.bbox.west <= testAoiBbox.west);
+  assert.ok(multiEnvelope.bbox.east >= testAoiBbox.east);
+  assert.ok(multiEnvelope.bbox.south <= testAoiBbox.south);
+  assert.ok(multiEnvelope.bbox.north >= testAoiBbox.north);
+
+  // Wayback probed maxZoomOverride clipping
+  assert.equal(
+    computeXyzTileCoverageBbox(testAoiBbox, [18], {
+      source: "esri_wayback",
+      maxZoomOverride: 15,
+    }),
+    null,
+    "zooms above Wayback probed maxZoomOverride must be filtered out",
+  );
+  const waybackClipped = computeXyzTileCoverageBbox(testAoiBbox, [14, 18], {
+    source: "esri_wayback",
+    maxZoomOverride: 15,
+  });
+  assert.ok(waybackClipped);
+  assert.equal(waybackClipped.zoom, 14);
+
+  const envelope = multiEnvelope;
   assert.equal(computeXyzTileCoverageBbox(testAoiBbox, []), null);
   assert.equal(
     computeXyzTileCoverageBbox({ west: 120, south: 30, east: 110, north: 31 }, [12]),
@@ -252,9 +290,9 @@ test("Wayback/XYZ tile coverage computes exact Web Mercator tile-grid envelope, 
     assert.equal(label.includes("足迹"), false);
   }
 
-  // 3) Map rendering + legend + clean removal when switched away from XYZ tiles
+  // 3) Map rendering + system persistence + legend visibility sync + GisLayerManagerPanel guards
   const globe = createMapLibreRuntime(true, testSceneKey);
-  const renderMap = (coverageBbox: Bbox | null) => (
+  const renderMap = (coverageBbox: Bbox | null, declutter = false) => (
     <div style={{ width: 960, height: 600 }}>
       <WorkbenchMap
         mapWorkspaceId="manual"
@@ -264,8 +302,8 @@ test("Wayback/XYZ tile coverage computes exact Web Mercator tile-grid envelope, 
         aoiName="Wayback AOI"
         xyzTileCoverageBbox={coverageBbox}
         scenes={[]}
-        chrome="default"
-        declutter={false}
+        chrome={declutter ? "panel" : "default"}
+        declutter={declutter}
         layerKey="cartoLight"
         tiandituToken=""
         onLayerChange={() => {}}
@@ -280,6 +318,10 @@ test("Wayback/XYZ tile coverage computes exact Web Mercator tile-grid envelope, 
         globeRuntimeLoader={async () => globe.runtime}
         globeImageLoader={fakeImageLoader}
       />
+      <GisLayerManagerPanel
+        workspaceId="manual"
+        onSetLayerAsAoi={() => {}}
+      />
     </div>
   );
 
@@ -289,6 +331,37 @@ test("Wayback/XYZ tile coverage computes exact Web Mercator tile-grid envelope, 
     assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-casing"));
     assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-fill"));
   });
+
+  // System persistence & pinned: must NOT be deleted by clearEphemeralLayers or enable Clear Temporary Layers
+  const layerRecord = getMapLayerStoreSnapshot().workspaces.manual?.layersById["xyz:tile-coverage-extent"];
+  assert.ok(layerRecord, "xyz:tile-coverage-extent must be registered in mapLayerStore");
+  assert.equal(layerRecord.persistence, "system");
+  assert.equal(layerRecord.pinned, true);
+  assert.equal(layerRecord.removable, false);
+
+  // Clear Temporary Layers button must NOT be rendered/enabled solely because xyz:tile-coverage-extent exists
+  assert.equal(
+    view.queryByTestId("gis-layer-clear-ephemeral"),
+    null,
+    "xyz:tile-coverage-extent must NOT enable Clear Temporary Layers",
+  );
+  // Calling clearEphemeralLayers directly must NOT remove xyz:tile-coverage-extent
+  await act(async () => {
+    const cleared = clearEphemeralLayers("manual");
+    assert.equal(cleared.includes("xyz:tile-coverage-extent"), false);
+  });
+  assert.ok(
+    getMapLayerStoreSnapshot().workspaces.manual?.layersById["xyz:tile-coverage-extent"],
+    "clearEphemeralLayers must preserve xyz:tile-coverage-extent",
+  );
+
+  // GisLayerManagerPanel must NOT render "Set as AOI" button on xyz:tile-coverage-extent
+  assert.ok(view.getByTestId("gis-layer-row-xyz:tile-coverage-extent"));
+  assert.equal(
+    view.queryByTestId("gis-layer-set-aoi-xyz:tile-coverage-extent"),
+    null,
+    "derived system extent layer must NOT expose Set as AOI button",
+  );
 
   const fillLayer = globe.layers.get("globe-extra-xyz-tile-coverage-extent-fill");
   const casingLayer = globe.layers.get("globe-extra-xyz-tile-coverage-extent-casing");
@@ -314,8 +387,38 @@ test("Wayback/XYZ tile coverage computes exact Web Mercator tile-grid envelope, 
   const legendEl = view.getByTestId("legend-xyz-tile-coverage-extent");
   assert.ok(legendEl.textContent?.includes("瓦片覆盖范围"));
 
+  // Hiding xyz:tile-coverage-extent via Eye toggle MUST hide BOTH map overlay AND legend badge
+  await act(async () => {
+    setLayerVisibility("manual", "xyz:tile-coverage-extent", false);
+  });
+  await waitFor(() => {
+    assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"), false);
+    assert.equal(view.queryByTestId("legend-xyz-tile-coverage-extent"), null);
+  });
+
+  // Also verify declutter legend hides xyz-tile-coverage while layer is hidden, and restores when shown
+  view.rerender(renderMap(envelope.bbox, true));
+  await waitFor(() => {
+    const dockGrid = view.getByTestId("map-dock-legend-grid");
+    assert.equal(dockGrid.textContent?.includes("瓦片覆盖范围"), false);
+  });
+  await act(async () => {
+    setLayerVisibility("manual", "xyz:tile-coverage-extent", true);
+  });
+  await waitFor(() => {
+    assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"));
+    const dockGrid = view.getByTestId("map-dock-legend-grid");
+    assert.equal(dockGrid.textContent?.includes("瓦片覆盖范围"), true);
+  });
+
+  // Restore default chrome and verify legend reappears
+  view.rerender(renderMap(envelope.bbox, false));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("legend-xyz-tile-coverage-extent"));
+  });
+
   // Switching away from auxiliary.xyz-tiles.v1 or clearing AOI clears the overlay & legend cleanly
-  view.rerender(renderMap(null));
+  view.rerender(renderMap(null, false));
   await waitFor(() => {
     assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"), false);
     assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-casing"), false);
@@ -381,18 +484,36 @@ test("rememberLastDownloadDir persists synchronously BEFORE async triggers settl
     "utf8",
   );
 
+  // DesktopWorkbench xyzTileCoverageBbox must sync opticalDrafts & Wayback probed maxZoomOverride
+  const covMemoIdx = desktopWorkbenchSrc.indexOf("const xyzTileCoverageBbox = useMemo(");
+  assert.ok(covMemoIdx > 0);
+  const covMemoEnd = desktopWorkbenchSrc.indexOf("useEffect(() => {", covMemoIdx);
+  const covMemoSrc = desktopWorkbenchSrc.slice(covMemoIdx, covMemoEnd);
+  assert.ok(
+    covMemoSrc.includes('opticalDrafts["auxiliary.xyz-tiles.v1"]'),
+    "xyzTileCoverageBbox must read opticalDrafts['auxiliary.xyz-tiles.v1']",
+  );
+  assert.ok(
+    covMemoSrc.includes("maxZoomOverride: isWayback ? opts.xyzWaybackProbedMaxZoom : undefined"),
+    "xyzTileCoverageBbox must forward Wayback probed maxZoomOverride",
+  );
+  assert.ok(
+    covMemoSrc.includes("opticalDrafts, toolOptionsNonce"),
+    "xyzTileCoverageBbox useMemo must depend on opticalDrafts",
+  );
+
   // DownloadDestinationConfirmation dedicated/ASF branch (XYZ tiles, DEM, Orbit, ASF, open-geodata)
   const dedicatedIdx = desktopWorkbenchSrc.indexOf(
     'if (dedicatedAction === "xyz_tiles") {',
   );
   assert.ok(dedicatedIdx > 0);
   const beforeDedicated = desktopWorkbenchSrc.slice(
-    Math.max(0, dedicatedIdx - 420),
+    Math.max(0, dedicatedIdx - 520),
     dedicatedIdx,
   );
   assert.ok(
-    beforeDedicated.includes("rememberLastDownloadDir(cleanOut);"),
-    "DesktopWorkbench dedicated/ASF confirm must call rememberLastDownloadDir(cleanOut) BEFORE xyz_tiles/dem/orbit/batch awaits",
+    beforeDedicated.includes("beginOptimisticLastDownloadDir(cleanOut)"),
+    "DesktopWorkbench dedicated/ASF confirm must call beginOptimisticLastDownloadDir(cleanOut) BEFORE xyz_tiles/dem/orbit/batch awaits",
   );
 
   // DownloadDestinationConfirmation deferred standard/optical/SAR branch
@@ -403,25 +524,33 @@ test("rememberLastDownloadDir persists synchronously BEFORE async triggers settl
     deferredIdx,
   );
   assert.ok(
-    beforeDeferred.includes("rememberLastDownloadDir(confirmed.outputRoot.trim());"),
-    "DesktopWorkbench deferred confirm must call rememberLastDownloadDir BEFORE runDeferredConfirm()",
+    beforeDeferred.includes("beginOptimisticLastDownloadDir(confirmed.outputRoot.trim())"),
+    "DesktopWorkbench deferred confirm must call beginOptimisticLastDownloadDir BEFORE runDeferredConfirm()",
   );
 
-  // LandsatDownloadConfirmation
-  const landsatIdx = desktopWorkbenchSrc.indexOf("void runLandsatPreparation();");
-  assert.ok(landsatIdx > 0);
-  const beforeLandsat = desktopWorkbenchSrc.slice(
-    Math.max(0, landsatIdx - 1800),
-    landsatIdx,
+  // LandsatDownloadConfirmation: anchor strictly BEFORE `const runLandsatPreparation = async () =>`
+  const landsatDeferIdx = desktopWorkbenchSrc.indexOf("onDeferToDownloadCenter={(confirmed, execute");
+  assert.ok(landsatDeferIdx > 0);
+  const landsatRunDeclIdx = desktopWorkbenchSrc.indexOf(
+    "const runLandsatPreparation = async () => {",
+    landsatDeferIdx,
   );
+  assert.ok(landsatRunDeclIdx > landsatDeferIdx);
+  const beforeLandsatRunDecl = desktopWorkbenchSrc.slice(landsatDeferIdx, landsatRunDeclIdx);
   assert.ok(
-    beforeLandsat.includes("rememberLastDownloadDir(confirmed.outputRoot);"),
-    "LandsatDownloadConfirmation must call rememberLastDownloadDir BEFORE runLandsatPreparation()",
+    beforeLandsatRunDecl.includes("beginOptimisticLastDownloadDir(confirmed.outputRoot.trim())"),
+    "LandsatDownloadConfirmation must call beginOptimisticLastDownloadDir(confirmed.outputRoot.trim()) strictly BEFORE runLandsatPreparation declaration",
+  );
+  const landsatEndIdx = desktopWorkbenchSrc.indexOf("void runLandsatPreparation();", landsatRunDeclIdx);
+  const landsatBody = desktopWorkbenchSrc.slice(landsatRunDeclIdx, landsatEndIdx);
+  assert.ok(
+    landsatBody.includes("rollbackLastDownloadDirIfEpoch("),
+    "LandsatDownloadConfirmation must roll back optimistic dir on preparation failure",
   );
 
   // OpticalAoiClipModal
   const opticalClipIdx = desktopWorkbenchSrc.indexOf(
-    "await startOpticalDerivedClipOrMosaicTask(request);",
+    "res = await startOpticalDerivedClipOrMosaicTask(request);",
   );
   assert.ok(opticalClipIdx > 0);
   const beforeOpticalClip = desktopWorkbenchSrc.slice(
@@ -429,25 +558,35 @@ test("rememberLastDownloadDir persists synchronously BEFORE async triggers settl
     opticalClipIdx,
   );
   assert.ok(
-    beforeOpticalClip.includes("rememberLastDownloadDir(request.output_root.trim());"),
-    "OpticalAoiClipModal must call rememberLastDownloadDir BEFORE startOpticalDerivedClipOrMosaicTask",
+    beforeOpticalClip.includes("beginOptimisticLastDownloadDir(request.output_root.trim())"),
+    "OpticalAoiClipModal must call beginOptimisticLastDownloadDir BEFORE startOpticalDerivedClipOrMosaicTask",
+  );
+  const afterOpticalClip = desktopWorkbenchSrc.slice(opticalClipIdx, opticalClipIdx + 1200);
+  assert.ok(
+    afterOpticalClip.includes("rollbackLastDownloadDirIfEpoch("),
+    "OpticalAoiClipModal must roll back optimistic dir on failure/missing runtime component",
   );
 
   // NISAR subset batch confirm
   const nisarConfirmIdx = desktopWorkbenchSrc.indexOf(
-    "await confirmNisarSubsetBatchTaskV2(request);",
+    "const confirmed = await confirmNisarSubsetBatchTaskV2(request);",
   );
   assert.ok(nisarConfirmIdx > 0);
   const beforeNisarConfirm = desktopWorkbenchSrc.slice(
-    Math.max(0, nisarConfirmIdx - 450),
+    Math.max(0, nisarConfirmIdx - 650),
     nisarConfirmIdx,
   );
   assert.ok(
-    beforeNisarConfirm.includes("rememberLastDownloadDir(request.output_root.trim());"),
-    "handleConfirmNisarSubsetBatch must call rememberLastDownloadDir BEFORE confirmNisarSubsetBatchTaskV2",
+    beforeNisarConfirm.includes("beginOptimisticLastDownloadDir(request.output_root.trim())"),
+    "handleConfirmNisarSubsetBatch must call beginOptimisticLastDownloadDir BEFORE confirmNisarSubsetBatchTaskV2",
+  );
+  const afterNisarConfirm = desktopWorkbenchSrc.slice(nisarConfirmIdx, nisarConfirmIdx + 2000);
+  assert.ok(
+    afterNisarConfirm.includes("rollbackLastDownloadDirIfEpoch("),
+    "handleConfirmNisarSubsetBatch must roll back optimistic dir on failure",
   );
 
-  // TaskSourceBatchPanel historical successor confirm
+  // TaskSourceBatchPanel historical successor confirm (including late task-switch failure branch)
   const successorFnIdx = taskSourceBatchSrc.indexOf(
     "async function onConfirmHistoricalSuccessor(",
   );
@@ -459,8 +598,13 @@ test("rememberLastDownloadDir persists synchronously BEFORE async triggers settl
   assert.ok(batchExecIdx > successorFnIdx);
   const beforeBatchExec = taskSourceBatchSrc.slice(successorFnIdx, batchExecIdx);
   assert.ok(
-    beforeBatchExec.includes("rememberLastDownloadDir(confirmed.outputRoot.trim());"),
-    "TaskSourceBatchPanel must call rememberLastDownloadDir BEFORE executeFrozenMutation",
+    beforeBatchExec.includes("beginOptimisticLastDownloadDir(confirmed.outputRoot.trim())"),
+    "TaskSourceBatchPanel must call beginOptimisticLastDownloadDir BEFORE executeFrozenMutation",
+  );
+  const afterBatchExec = taskSourceBatchSrc.slice(batchExecIdx, batchExecIdx + 2400);
+  assert.ok(
+    afterBatchExec.includes("if (!isDirectOk && optimisticDirToken)"),
+    "TaskSourceBatchPanel late task-switch early return must roll back optimistic dir on !isDirectOk",
   );
 
   // DesktopAgentWorkbench plan approval
@@ -473,7 +617,12 @@ test("rememberLastDownloadDir persists synchronously BEFORE async triggers settl
     planApproveIdx,
   );
   assert.ok(
-    beforePlanApprove.includes("rememberLastDownloadDir(outputDir.trim());"),
-    "DesktopAgentWorkbench handleApprovePlan must call rememberLastDownloadDir BEFORE bridge.agent.planApprove",
+    beforePlanApprove.includes("beginOptimisticLastDownloadDir(outputDir.trim())"),
+    "DesktopAgentWorkbench handleApprovePlan must call beginOptimisticLastDownloadDir BEFORE bridge.agent.planApprove",
+  );
+  const afterPlanApprove = desktopAgentSrc.slice(planApproveIdx, planApproveIdx + 1800);
+  assert.ok(
+    afterPlanApprove.includes("rollbackLastDownloadDirIfEpoch("),
+    "DesktopAgentWorkbench handleApprovePlan must roll back optimistic dir when planApprove fails",
   );
 });
