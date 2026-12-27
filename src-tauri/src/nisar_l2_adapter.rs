@@ -21,6 +21,8 @@ pub const NISAR_L_BAND_WAVELENGTH_M: f64 = 0.238_403_545;
 pub const NISAR_S_BAND_WAVELENGTH_M: f64 = 0.093_685_143;
 /// Subdirectory under a MintPy workspace where adapted NISAR GUNW pairs are staged atomically.
 pub const NISAR_ADAPTED_SUBDIR: &str = "nisar_gunw_adapted";
+/// Adaptation format version hashed into `raw_input_signature` for idempotent cache reuse.
+pub const NISAR_ADAPTER_VERSION: &str = "2";
 /// Filename of the machine-readable adaptation report written next to adapted pair directories.
 pub const NISAR_ADAPTATION_MANIFEST_FILENAME: &str = "adaptation_manifest.json";
 
@@ -186,6 +188,12 @@ pub struct NisarGunwGranuleProbe {
     #[serde(default)]
     pub has_ionosphere: bool,
     #[serde(default)]
+    pub ionosphere_pols: Vec<String>,
+    #[serde(default)]
+    pub pass_direction: Option<String>,
+    #[serde(default)]
+    pub relative_orbit: Option<u32>,
+    #[serde(default)]
     pub date1: Option<String>,
     #[serde(default)]
     pub date2: Option<String>,
@@ -212,6 +220,10 @@ pub struct NisarAdaptationManifest {
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
+    pub adapter_version: Option<String>,
+    #[serde(default)]
+    pub raw_input_signature: Option<String>,
+    #[serde(default)]
     pub source_kind: String,
     #[serde(default)]
     pub band: String,
@@ -227,6 +239,22 @@ pub struct NisarAdaptationManifest {
     pub center_frequency_hz: Option<f64>,
     #[serde(default)]
     pub epsg: Option<i64>,
+    #[serde(default)]
+    pub dem_available: Option<bool>,
+    #[serde(default)]
+    pub alooks: Option<u32>,
+    #[serde(default)]
+    pub rlooks: Option<u32>,
+    #[serde(default)]
+    pub ncorrlooks: Option<f64>,
+    #[serde(default)]
+    pub common_bounds: Option<[f64; 4]>,
+    #[serde(default)]
+    pub common_dims: Option<[u32; 2]>,
+    #[serde(default)]
+    pub pixel_size: Option<[f64; 2]>,
+    #[serde(default)]
+    pub output_files: Vec<String>,
     #[serde(default)]
     pub pair_count: usize,
     #[serde(default)]
@@ -269,15 +297,20 @@ pub fn parse_nisar_gunw_filename(filename: &str) -> Option<NisarGunwMetadata> {
         return None;
     };
 
-    let upper_stem = stem.to_ascii_uppercase();
+    // Strip optional EOStage collision-avoidance `-<8hex>` suffix after `_SUBSET` / `_MOSAIC_SUBSET`.
+    let (stem_no_hash, has_subset_hash) = strip_optional_hex8_suffix(stem);
+    let upper_stem = stem_no_hash.to_ascii_uppercase();
     let is_mosaic_subset = upper_stem.ends_with("_MOSAIC_SUBSET");
     let is_subset = is_mosaic_subset || upper_stem.ends_with("_SUBSET");
     let core = if is_mosaic_subset {
-        &stem[..stem.len() - "_MOSAIC_SUBSET".len()]
+        &stem_no_hash[..stem_no_hash.len() - "_MOSAIC_SUBSET".len()]
     } else if is_subset {
-        &stem[..stem.len() - "_SUBSET".len()]
-    } else {
+        &stem_no_hash[..stem_no_hash.len() - "_SUBSET".len()]
+    } else if has_subset_hash {
+        // Unrecognized `-<8hex>` suffix without `_SUBSET`; restore original stem.
         stem
+    } else {
+        stem_no_hash
     };
 
     let parts: Vec<&str> = core.split('_').collect();
@@ -310,14 +343,12 @@ pub fn parse_nisar_gunw_filename(filename: &str) -> Option<NisarGunwMetadata> {
     let mut frequency_hint = None;
     let mut version = None;
 
-    if parts.len() >= 11
+    if parts.len() >= 8
         && parts[4].len() == 3
         && parts[4].bytes().all(|b| b.is_ascii_digit())
         && parts[5].len() == 3
         && parts[5].bytes().all(|b| b.is_ascii_digit())
         && (parts[6].eq_ignore_ascii_case("A") || parts[6].eq_ignore_ascii_case("D"))
-        && parts[7].len() == 3
-        && parts[7].bytes().all(|b| b.is_ascii_digit())
     {
         cycle_number = parts[4].parse::<u32>().ok();
         relative_orbit = parts[5].parse::<u32>().ok();
@@ -326,35 +357,38 @@ pub fn parse_nisar_gunw_filename(filename: &str) -> Option<NisarGunwMetadata> {
         } else {
             "DESCENDING".to_owned()
         });
-        frame_number = parts[7].parse::<u32>().ok();
 
-        let mut cursor = 8;
-        if cursor < parts.len()
-            && !looks_like_yyyymmdd_token(parts[cursor])
-            && parts[cursor].bytes().all(|b| b.is_ascii_digit())
-        {
-            mode_id = Some(parts[cursor].to_owned());
-            cursor += 1;
-        }
-        if cursor < parts.len()
-            && !looks_like_yyyymmdd_token(parts[cursor])
-            && parts[cursor].bytes().all(|b| b.is_ascii_digit())
-        {
-            resolution = Some(parts[cursor].to_owned());
-            cursor += 1;
-        }
-        if cursor < parts.len()
-            && parts[cursor].len() == 2
-            && parts[cursor].bytes().all(|b| b.is_ascii_alphabetic())
-        {
-            polarization_tag = Some(parts[cursor].to_ascii_uppercase());
-            cursor += 1;
-        }
-        if cursor < parts.len()
-            && parts[cursor].len() == 1
-            && (parts[cursor].eq_ignore_ascii_case("A") || parts[cursor].eq_ignore_ascii_case("B"))
-        {
-            frequency_hint = Some(parts[cursor].to_ascii_uppercase());
+        if let Some(parsed_frame) = parse_nisar_frame_token(parts[7]) {
+            frame_number = Some(parsed_frame);
+            let mut cursor = 8;
+            if cursor < parts.len()
+                && !looks_like_yyyymmdd_token(parts[cursor])
+                && parts[cursor].bytes().all(|b| b.is_ascii_digit())
+            {
+                mode_id = Some(parts[cursor].to_owned());
+                cursor += 1;
+            }
+            if cursor < parts.len()
+                && !looks_like_yyyymmdd_token(parts[cursor])
+                && parts[cursor].bytes().all(|b| b.is_ascii_digit())
+            {
+                resolution = Some(parts[cursor].to_owned());
+                cursor += 1;
+            }
+            if cursor < parts.len()
+                && (parts[cursor].len() == 2 || parts[cursor].len() == 4)
+                && parts[cursor].bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                polarization_tag = Some(parts[cursor].to_ascii_uppercase());
+                cursor += 1;
+            }
+            if cursor < parts.len()
+                && parts[cursor].len() == 1
+                && (parts[cursor].eq_ignore_ascii_case("A")
+                    || parts[cursor].eq_ignore_ascii_case("B"))
+            {
+                frequency_hint = Some(parts[cursor].to_ascii_uppercase());
+            }
         }
     }
 
@@ -403,6 +437,36 @@ pub fn parse_nisar_gunw_filename(filename: &str) -> Option<NisarGunwMetadata> {
         is_mosaic_subset,
         nominal_wavelength_m: band.nominal_wavelength_m(),
     })
+}
+
+fn strip_optional_hex8_suffix(stem: &str) -> (&str, bool) {
+    if stem.len() > 9 {
+        let sep_idx = stem.len() - 9;
+        if stem.as_bytes()[sep_idx] == b'-'
+            && stem[sep_idx + 1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return (&stem[..sep_idx], true);
+        }
+    }
+    (stem, false)
+}
+
+fn parse_nisar_frame_token(tok: &str) -> Option<u32> {
+    let body = tok
+        .strip_prefix('F')
+        .or_else(|| tok.strip_prefix('f'))
+        .unwrap_or(tok);
+    if body.len() == 3 && body.bytes().all(|b| b.is_ascii_digit()) {
+        return body.parse::<u32>().ok();
+    }
+    if body.len() == 7
+        && body.as_bytes()[3] == b'-'
+        && body[..3].bytes().all(|b| b.is_ascii_digit())
+        && body[4..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return body[..3].parse::<u32>().ok();
+    }
+    None
 }
 
 fn looks_like_yyyymmdd_token(tok: &str) -> bool {
@@ -485,6 +549,45 @@ pub fn validate_nisar_gunw_stack_preflight(
         ));
     }
     let band = bands.into_iter().next().unwrap_or_else(|| "L".to_owned());
+
+    // 1b. Orbit pass direction consistency (`ASCENDING` vs `DESCENDING`).
+    let mut pass_dirs: BTreeSet<String> = BTreeSet::new();
+    for p in probes {
+        if let Some(ref pd) = p.pass_direction {
+            let norm = pd.trim().to_ascii_uppercase();
+            if !norm.is_empty() {
+                pass_dirs.insert(norm);
+            }
+        }
+    }
+    if pass_dirs.len() > 1 {
+        let listed = pass_dirs.into_iter().collect::<Vec<_>>().join(", ");
+        return Err(nisar_err(
+            "NISAR_GUNW_MIXED_ORBIT_DIRECTION",
+            &format!(
+                "检测到升轨与降轨混用 ({listed})，禁止将不同观察几何的 GUNW 混入同一 LOS 时序栈。"
+            ),
+        ));
+    }
+
+    // 1c. Relative orbit / track consistency.
+    let mut tracks: BTreeSet<u32> = BTreeSet::new();
+    for p in probes {
+        if let Some(trk) = p.relative_orbit {
+            tracks.insert(trk);
+        }
+    }
+    if tracks.len() > 1 {
+        let listed = tracks
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(nisar_err(
+            "NISAR_GUNW_MIXED_TRACK",
+            &format!("检测到不同相对轨道号 ({listed})，请按相同轨道拆分后再执行 MintPy 时序反演。"),
+        ));
+    }
 
     // 2. UTM EPSG consistency.
     let mut epsgs: BTreeSet<i64> = BTreeSet::new();
@@ -591,7 +694,18 @@ pub fn validate_nisar_gunw_stack_preflight(
             })?
     };
 
-    let ionosphere_available_count = probes.iter().filter(|p| p.has_ionosphere).count();
+    let ionosphere_available_count = probes
+        .iter()
+        .filter(|p| {
+            if !p.ionosphere_pols.is_empty() {
+                p.ionosphere_pols
+                    .iter()
+                    .any(|pol| pol.eq_ignore_ascii_case(&selected_polarization))
+            } else {
+                p.has_ionosphere
+            }
+        })
+        .count();
     let ionosphere_missing_count = probes.len().saturating_sub(ionosphere_available_count);
     let mut warnings = Vec::new();
     if cfg.apply_ionosphere_correction && ionosphere_missing_count > 0 {
@@ -679,6 +793,109 @@ fn collect_nisar_gunw_recursive(
             collect_nisar_gunw_recursive(&child, depth + 1, scanned, seen, out);
         }
     }
+}
+
+/// Computes a stable signature over the raw NISAR GUNW inputs and normalized adapter config
+/// so unchanged stacks reuse `nisar_gunw_adapted/` without rewriting GeoTIFF timestamps.
+pub fn compute_nisar_raw_input_signature(
+    files: &[PathBuf],
+    config: &NisarGunwAdapterConfig,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-nisar-adapt-v:");
+    hasher.update(NISAR_ADAPTER_VERSION.as_bytes());
+    hasher.update(format!(
+        "|freq={}|pol={}|iono={}|coh={}",
+        config.frequency.trim().to_ascii_uppercase(),
+        config
+            .polarization
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_else(|| "AUTO".to_owned()),
+        config.apply_ionosphere_correction,
+        config
+            .min_coherence_mask
+            .map(|v| format!("{v:.6}"))
+            .unwrap_or_else(|| "none".to_owned())
+    ));
+
+    let mut rows: Vec<String> = files
+        .iter()
+        .map(|p| {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let (size, secs, nanos) = fs::metadata(p)
+                .map(|m| {
+                    let (s, n) = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs(), d.subsec_nanos()))
+                        .unwrap_or((0, 0));
+                    (m.len(), s, n)
+                })
+                .unwrap_or((0, 0, 0));
+            format!("{fname}:{size}:{secs}:{nanos}")
+        })
+        .collect();
+    rows.sort();
+    for r in rows {
+        hasher.update(b"|in:");
+        hasher.update(r.as_bytes());
+    }
+    let digest = hasher.finalize();
+    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Returns `true` when `adapted_dir` contains a valid `adaptation_manifest.json` matching
+/// `expected_sig` and every recorded adapted GeoTIFF output still exists as a regular file.
+pub fn nisar_adaptation_cache_is_valid(adapted_dir: &Path, expected_sig: &str) -> bool {
+    let Some(manifest) = read_adaptation_manifest(adapted_dir) else {
+        return false;
+    };
+    if manifest.source_kind != "nisar_gunw"
+        || manifest.pair_count == 0
+        || manifest.adapter_version.as_deref() != Some(NISAR_ADAPTER_VERSION)
+        || manifest.raw_input_signature.as_deref() != Some(expected_sig)
+    {
+        return false;
+    }
+    if !manifest.output_files.is_empty() {
+        return manifest.output_files.iter().all(|rel| {
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute()
+                || rel_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return false;
+            }
+            let full = adapted_dir.join(rel_path);
+            fs::symlink_metadata(&full)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+        });
+    }
+    if manifest.pairs.is_empty() {
+        return false;
+    }
+    manifest.pairs.iter().all(|pair| {
+        let Some(stem) = pair.get("pair_stem").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let pdir = adapted_dir.join(stem);
+        let unw = pdir.join(format!("{stem}_unw_phase.tif"));
+        let corr = pdir.join(format!("{stem}_corr.tif"));
+        fs::symlink_metadata(&unw)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && fs::symlink_metadata(&corr)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+    })
 }
 
 /// Reads `adaptation_manifest.json` from an adapted NISAR GUNW directory when present.
@@ -989,9 +1206,114 @@ mod tests {
             frequencies: freqs.iter().map(|s| (*s).to_owned()).collect(),
             polarizations: pols.iter().map(|s| (*s).to_owned()).collect(),
             has_ionosphere: has_iono,
+            ionosphere_pols: if has_iono {
+                pols.iter().map(|s| (*s).to_owned()).collect()
+            } else {
+                Vec::new()
+            },
+            pass_direction: Some("DESCENDING".to_owned()),
+            relative_orbit: Some(163),
             date1: Some("20260101".to_owned()),
             date2: Some("20260113".to_owned()),
         }
+    }
+
+    #[test]
+    fn parses_multiframe_and_hashed_subset_filenames() {
+        let hashed_mosaic = "NISAR_L2_PR_GUNW_001_005_A_073-074_2000_SHNA_A_20260101T000000_20260101T000100_20260113T000000_20260113T000100_P05006_F_N_J_001_MOSAIC_SUBSET-1a2b3c4d.h5";
+        let m =
+            parse_nisar_gunw_filename(hashed_mosaic).expect("should parse hashed mosaic subset");
+        assert_eq!(m.band, NisarRadarBand::L);
+        assert_eq!(m.cycle_number, Some(1));
+        assert_eq!(m.relative_orbit, Some(5));
+        assert_eq!(m.pass_direction.as_deref(), Some("ASCENDING"));
+        assert_eq!(m.frame_number, Some(73));
+        assert_eq!(m.polarization_tag.as_deref(), Some("SHNA"));
+        assert_eq!(m.frequency_hint.as_deref(), Some("A"));
+        assert!(m.is_subset);
+        assert!(m.is_mosaic_subset);
+
+        let f_prefixed = "NISAR_L2_PR_GUNW_037_163_D_F073-074_2005_SH_A_20261206T225743_20261218T225743_001_SUBSET-deadbeef.h5";
+        let mf = parse_nisar_gunw_filename(f_prefixed)
+            .expect("should parse F-prefixed multiframe subset");
+        assert_eq!(mf.pass_direction.as_deref(), Some("DESCENDING"));
+        assert_eq!(mf.frame_number, Some(73));
+        assert!(mf.is_subset);
+        assert!(!mf.is_mosaic_subset);
+    }
+
+    #[test]
+    fn preflight_rejects_mixed_orbit_direction_and_mixed_track() {
+        let cfg = NisarGunwAdapterConfig::default();
+        let mut p_asc = sample_probe("a.h5", "L", Some(32649), &["A"], &["HH"], true);
+        p_asc.pass_direction = Some("ASCENDING".to_owned());
+        let p_desc = sample_probe("b.h5", "L", Some(32649), &["A"], &["HH"], true);
+        assert_eq!(
+            validate_nisar_gunw_stack_preflight(&[p_asc, p_desc], &cfg)
+                .unwrap_err()
+                .code,
+            "NISAR_GUNW_MIXED_ORBIT_DIRECTION"
+        );
+
+        let mut p_t2 = sample_probe("c.h5", "L", Some(32649), &["A"], &["HH"], true);
+        p_t2.relative_orbit = Some(164);
+        let p_t1 = sample_probe("d.h5", "L", Some(32649), &["A"], &["HH"], true);
+        assert_eq!(
+            validate_nisar_gunw_stack_preflight(&[p_t1, p_t2], &cfg)
+                .unwrap_err()
+                .code,
+            "NISAR_GUNW_MIXED_TRACK"
+        );
+    }
+
+    #[test]
+    fn adaptation_cache_validates_signature_and_output_files() {
+        let dir =
+            std::env::temp_dir().join(format!("eostage_nisar_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("raw");
+        let adapted_dir = dir.join("nisar_gunw_adapted");
+        let pair_dir = adapted_dir.join("pair1");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&pair_dir).unwrap();
+
+        let h5_file = raw_dir.join("NISAR_L2_PR_GUNW_037_163_D_073_20260101_20260113_001.h5");
+        fs::write(&h5_file, b"synthetic").unwrap();
+        let cfg = NisarGunwAdapterConfig::default();
+        let sig = compute_nisar_raw_input_signature(std::slice::from_ref(&h5_file), &cfg);
+
+        let unw = pair_dir.join("pair1_unw_phase.tif");
+        fs::write(&unw, b"tif").unwrap();
+        let manifest = NisarAdaptationManifest {
+            schema_version: 2,
+            adapter_version: Some(NISAR_ADAPTER_VERSION.to_owned()),
+            raw_input_signature: Some(sig.clone()),
+            source_kind: "nisar_gunw".to_owned(),
+            pair_count: 1,
+            output_files: vec!["pair1/pair1_unw_phase.tif".to_owned()],
+            ..Default::default()
+        };
+        fs::write(
+            adapted_dir.join(NISAR_ADAPTATION_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(nisar_adaptation_cache_is_valid(&adapted_dir, &sig));
+
+        // Changing adapter config invalidates cache signature.
+        let cfg_off = NisarGunwAdapterConfig {
+            apply_ionosphere_correction: false,
+            ..Default::default()
+        };
+        let sig_off = compute_nisar_raw_input_signature(&[h5_file], &cfg_off);
+        assert!(!nisar_adaptation_cache_is_valid(&adapted_dir, &sig_off));
+
+        // Removing a listed output invalidates cache.
+        fs::remove_file(&unw).unwrap();
+        assert!(!nisar_adaptation_cache_is_valid(&adapted_dir, &sig));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1085,7 +1407,9 @@ mod tests {
     #[test]
     fn qc_section_and_cfg_generation_include_wavelength_and_iono_state() {
         let manifest = NisarAdaptationManifest {
-            schema_version: 1,
+            schema_version: 2,
+            adapter_version: Some(NISAR_ADAPTER_VERSION.to_owned()),
+            raw_input_signature: Some("sig123".to_owned()),
             source_kind: "nisar_gunw".to_owned(),
             band: "L".to_owned(),
             sar_group: "LSAR".to_owned(),
@@ -1094,6 +1418,14 @@ mod tests {
             wavelength_m: Some(NISAR_L_BAND_WAVELENGTH_M),
             center_frequency_hz: Some(1_257_500_000.0),
             epsg: Some(32649),
+            dem_available: Some(false),
+            alooks: Some(4),
+            rlooks: Some(2),
+            ncorrlooks: Some(8.0),
+            common_bounds: None,
+            common_dims: None,
+            pixel_size: None,
+            output_files: Vec::new(),
             pair_count: 3,
             epoch_dates: vec!["20260101".to_owned(), "20260113".to_owned()],
             apply_ionosphere_requested: true,

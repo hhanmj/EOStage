@@ -7,6 +7,7 @@ import {
   insarMintpyListOperators,
   insarMintpyProbe,
   insarMintpyQueryPixel,
+  resolveNisarPipelineOptions,
   setInsarMintpyTestAdapterForTests,
   willShapefileExceedDbfLimit,
 } from "./insarMintpy.ts";
@@ -15,6 +16,38 @@ test("willShapefileExceedDbfLimit respects 7 fixed + 248 max epochs = 255 ceilin
   assert.equal(willShapefileExceedDbfLimit(248), false);
   assert.equal(willShapefileExceedDbfLimit(249), true);
   assert.equal(willShapefileExceedDbfLimit(250), true);
+});
+
+test("resolveNisarPipelineOptions isolates non-NISAR targets and honors overrides", () => {
+  const dirtyState = {
+    applyIonosphere: false,
+    frequency: "B" as const,
+    polarization: "HV",
+  };
+  // HyP3 target must NEVER inherit stale NISAR fields.
+  assert.deepEqual(resolveNisarPipelineOptions("hyp3", dirtyState, { nisar_frequency: "B" }), {});
+  assert.deepEqual(resolveNisarPipelineOptions(null, dirtyState), {});
+
+  // NISAR target uses state when no overrides supplied.
+  assert.deepEqual(resolveNisarPipelineOptions("nisar_gunw", dirtyState), {
+    nisar_apply_ionosphere_correction: false,
+    nisar_frequency: "B",
+    nisar_polarization: "HV",
+  });
+
+  // Explicit overrides take precedence and AUTO maps to null.
+  assert.deepEqual(
+    resolveNisarPipelineOptions("nisar_gunw", dirtyState, {
+      nisar_apply_ionosphere_correction: true,
+      nisar_frequency: "frequencyA",
+      nisar_polarization: "auto",
+    }),
+    {
+      nisar_apply_ionosphere_correction: true,
+      nisar_frequency: "A",
+      nisar_polarization: null,
+    },
+  );
 });
 
 test("insarMintpy test adapter handles operator listing, probe, corrections, pixel, and export", async () => {

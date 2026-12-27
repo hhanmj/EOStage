@@ -60,6 +60,7 @@ import {
   insarMintpyQueryPixel,
   insarMintpyQueryResult,
   insarMintpyRunPipeline,
+  resolveNisarPipelineOptions,
   subscribeInsarPipelineEvents,
   type InsarErrorPrescription,
   type InsarPipelineRunStatus,
@@ -584,6 +585,9 @@ export function InsarInversionTab({
     setLastRunElapsedMs(null);
     setRunStageFailure(null);
     setRunCancelled(false);
+    setNisarApplyIono(true);
+    setNisarFrequency("A");
+    setNisarPolarization("AUTO");
     if (!runningPipeline) {
       pixelQueryTrackerRef.current.resetOverlay();
       setActivePipelineWs("");
@@ -1191,6 +1195,17 @@ export function InsarInversionTab({
         ? overrideParams.tropo_method.trim()
         : tropoMethod;
 
+    const targetStack = resolvedStack ?? activeStack;
+    const nisarOpts = resolveNisarPipelineOptions(
+      targetStack?.source_kind,
+      {
+        applyIonosphere: nisarApplyIono,
+        frequency: nisarFrequency,
+        polarization: nisarPolarization,
+      },
+      overrideParams,
+    );
+
     const paramsSnapshot: Record<string, unknown> = {
       network_coherence_based: effCohBased,
       network_min_coherence: effCoh,
@@ -1199,6 +1214,7 @@ export function InsarInversionTab({
       unwrap_error_method: effUnwrap,
       tropo_method: effTropo,
       inversion_weight_func: effWeightFunc,
+      ...nisarOpts,
     };
 
     const makeUniqueFallbackRunId = () =>
@@ -1340,16 +1356,7 @@ export function InsarInversionTab({
           tropo_method: effTropo,
           inversion_weight_func: effWeightFunc,
           auto_clip_align: true,
-          ...(activeStack?.source_kind === "nisar_gunw"
-            ? {
-                nisar_apply_ionosphere_correction: nisarApplyIono,
-                nisar_frequency: nisarFrequency,
-                nisar_polarization:
-                  nisarPolarization && nisarPolarization !== "AUTO"
-                    ? nisarPolarization
-                    : null,
-              }
-            : {}),
+          ...nisarOpts,
         },
       });
       if (!mountedRef.current) return;
@@ -1539,6 +1546,9 @@ export function InsarInversionTab({
         setPipelinePrescription(null);
         setRunStageFailure(null);
         setRunCancelled(false);
+        setNisarApplyIono(true);
+        setNisarFrequency("A");
+        setNisarPolarization("AUTO");
 
         if (!trimmed) {
           setActivePipelineWs("");
@@ -1818,6 +1828,20 @@ export function InsarInversionTab({
         }
         if (typeof eff.tropo_method === "string" && eff.tropo_method.trim()) {
           setTropoMethod(eff.tropo_method.trim() as Hyp3MintpyTropoMethod);
+        }
+        if (typeof eff.nisar_apply_ionosphere_correction === "boolean") {
+          setNisarApplyIono(eff.nisar_apply_ionosphere_correction);
+        }
+        if (typeof eff.nisar_frequency === "string" && eff.nisar_frequency.trim()) {
+          const nf = eff.nisar_frequency.trim().toUpperCase();
+          setNisarFrequency(nf === "B" || nf === "FREQUENCYB" ? "B" : "A");
+        }
+        if ("nisar_polarization" in eff) {
+          const npol =
+            typeof eff.nisar_polarization === "string"
+              ? eff.nisar_polarization.trim().toUpperCase()
+              : "";
+          setNisarPolarization(npol || "AUTO");
         }
       },
     };

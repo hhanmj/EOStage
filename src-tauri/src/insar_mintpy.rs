@@ -917,6 +917,20 @@ fn run_worker_sync_with_logs(
             "MINTPY_TROPO_OUTPUT_MISSING" => "MINTPY_TROPO_OUTPUT_MISSING",
             "RESULT_NOT_READY" => "RESULT_NOT_READY",
             "EXPORT_EMPTY_DATA" => "EXPORT_EMPTY_DATA",
+            "NISAR_GUNW_EMPTY_STACK" => "NISAR_GUNW_EMPTY_STACK",
+            "NISAR_GUNW_INVALID_FREQUENCY" => "NISAR_GUNW_INVALID_FREQUENCY",
+            "NISAR_GUNW_MIXED_BAND" => "NISAR_GUNW_MIXED_BAND",
+            "NISAR_GUNW_MIXED_UTM" => "NISAR_GUNW_MIXED_UTM",
+            "NISAR_GUNW_MIXED_FREQUENCY" => "NISAR_GUNW_MIXED_FREQUENCY",
+            "NISAR_GUNW_MISSING_COMMON_POL" => "NISAR_GUNW_MISSING_COMMON_POL",
+            "NISAR_GUNW_INVALID_COHERENCE_MASK" => "NISAR_GUNW_INVALID_COHERENCE_MASK",
+            "NISAR_GUNW_MIXED_ORBIT_DIRECTION" => "NISAR_GUNW_MIXED_ORBIT_DIRECTION",
+            "NISAR_GUNW_MIXED_TRACK" => "NISAR_GUNW_MIXED_TRACK",
+            "NISAR_GUNW_INVALID_PAIR_DATES" => "NISAR_GUNW_INVALID_PAIR_DATES",
+            "NISAR_GUNW_INVALID_RADAR_GRID" => "NISAR_GUNW_INVALID_RADAR_GRID",
+            "NISAR_GUNW_INVALID_STRUCTURE" => "NISAR_GUNW_INVALID_STRUCTURE",
+            "NISAR_GUNW_DEM_MISSING" => "NISAR_GUNW_DEM_MISSING",
+            "NISAR_GUNW_HDF5_INVALID" => "NISAR_GUNW_HDF5_INVALID",
             _ => "INSAR_WORKER_ERROR",
         };
         return Err(insar_err(leaked_code, msg));
@@ -1205,17 +1219,55 @@ pub fn list_operators(app_data_dir: &Path) -> Vec<InsarOperatorDescriptor> {
     ]
 }
 
-pub(crate) fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path) -> PathBuf {
+/// Resolves the effective input directory explicitly scoped to the active source kind
+/// so cross-source workspace reuse can never mix HyP3 `aligned/` with NISAR `nisar_gunw_adapted/`.
+pub(crate) fn locate_effective_input_root_for_source(
+    input_dir: &Path,
+    workspace_dir: &Path,
+    is_nisar_gunw: bool,
+) -> PathBuf {
+    if is_nisar_gunw {
+        let nisar_adapted = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        if crate::nisar_l2_adapter::read_adaptation_manifest(&nisar_adapted)
+            .is_some_and(|m| m.source_kind == "nisar_gunw")
+        {
+            return nisar_adapted;
+        }
+        return input_dir.to_path_buf();
+    }
     let aligned = workspace_dir.join("aligned");
     if aligned.join("clip_manifest.json").is_file() {
         return aligned;
     }
-    let nisar_adapted = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
-    if nisar_adapted
-        .join(crate::nisar_l2_adapter::NISAR_ADAPTATION_MANIFEST_FILENAME)
-        .is_file()
-    {
-        return nisar_adapted;
+    for sub in ["interferograms", "hyp3"] {
+        let cand = input_dir.join(sub);
+        if cand.is_dir()
+            && any_pair_has_layer(
+                &cand,
+                &[
+                    "_unw_phase_clip.tif",
+                    "_unw_phase_clipped.tif",
+                    "_unw_phase.tif",
+                ],
+            )
+        {
+            return cand;
+        }
+    }
+    input_dir.to_path_buf()
+}
+
+pub(crate) fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path) -> PathBuf {
+    let cfg_path = workspace_dir.join("mintpy").join("smallbaselineApp.cfg");
+    let cfg_is_nisar = fs::read_to_string(&cfg_path)
+        .ok()
+        .is_some_and(|txt| txt.contains("# EOStage-Source: nisar_l2_gunw"));
+    if cfg_is_nisar {
+        return locate_effective_input_root_for_source(input_dir, workspace_dir, true);
+    }
+    let aligned = workspace_dir.join("aligned");
+    if aligned.join("clip_manifest.json").is_file() {
+        return aligned;
     }
     for sub in ["interferograms", "hyp3"] {
         let cand = input_dir.join(sub);
@@ -2689,6 +2741,7 @@ pub fn clip_align_workspace(
     let allow_temp = cfg!(test);
     let input_dir = validate_insar_dir(&req.input_dir, allow_temp, "输入目录")?;
     let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
+    reject_symlinked_mintpy_subtrees(&workspace_dir)?;
     check_free_disk_space(&workspace_dir)?;
 
     let nisar_files = crate::nisar_l2_adapter::discover_nisar_gunw_files(&input_dir);
@@ -2897,17 +2950,19 @@ pub(crate) fn reject_symlinked_mintpy_subtrees(workspace_dir: &Path) -> Result<(
             }
         }
     }
-    // Also reject ANY direct symlink entry under `mintpy/` before cleanup or write.
-    let mintpy_dir = workspace_dir.join("mintpy");
-    if let Ok(entries) = fs::read_dir(&mintpy_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Ok(md) = fs::symlink_metadata(&p) {
-                if md.file_type().is_symlink() {
-                    return Err(insar_err(
-                        "INSAR_UNSAFE_PATH",
-                        "MintPy 目录内检测到符号链接条目，已拒绝写入。",
-                    ));
+    // Also reject ANY direct symlink entry under `mintpy/` or `nisar_gunw_adapted/` before cleanup or write.
+    for scan_rel in ["mintpy", crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR] {
+        let scan_dir = workspace_dir.join(scan_rel);
+        if let Ok(entries) = fs::read_dir(&scan_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(md) = fs::symlink_metadata(&p) {
+                    if md.file_type().is_symlink() {
+                        return Err(insar_err(
+                            "INSAR_UNSAFE_PATH",
+                            &format!("`{scan_rel}` 目录内检测到符号链接条目，已拒绝写入。"),
+                        ));
+                    }
                 }
             }
         }
@@ -3092,72 +3147,105 @@ pub fn run_pipeline_with_events(
         let aligned_dir = workspace_dir.join("aligned");
         let nisar_adapted_dir = workspace_dir.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
         if let Some(ref ncfg) = nisar_adapter_cfg {
-            status.current_step = Some("adapt_nisar_gunw".to_owned());
-            status.updated_at = Utc::now().to_rfc3339();
-            persist_run_status(&mintpy_dir, &status);
-            runtime.record_status(&run_key, &status);
-            emit_pipeline_event(
-                event_sink.as_ref(),
-                InsarPipelineEvent::StepStarted {
-                    run_id: run_id.clone(),
-                    workspace_dir: ws_str.clone(),
-                    step: "adapt_nisar_gunw".to_owned(),
-                    step_index: 0,
-                    timestamp: status.updated_at.clone(),
-                },
-            );
-            let adapt_t0 = Instant::now();
-            let adapt_cfg = serde_json::json!({
-                "input_dir": input_dir.to_string_lossy().to_string(),
-                "adapted_dir": nisar_adapted_dir.to_string_lossy().to_string(),
-                "frequency": ncfg.frequency,
-                "polarization": ncfg.polarization,
-                "apply_ionosphere_correction": ncfg.apply_ionosphere_correction,
-            });
-            let (adapt_val, _) = run_worker_sync_with_logs(
-                app_data_dir,
-                req.params.conda_env_path.as_deref(),
-                "adapt_nisar_gunw",
-                &adapt_cfg,
-                Duration::from_secs(600),
-                &controller,
-                Some(&mut logs_tail),
-                make_log_cb("adapt_nisar_gunw"),
-            )?;
-            let adapt_elapsed_ms = adapt_t0.elapsed().as_millis() as u64;
-            let iono_applied = adapt_val
-                .get("ionosphere_applied_count")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let pair_cnt = adapt_val
-                .get("pair_count")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            append_pipeline_lifecycle_log(
-                &mut logs_tail,
-                event_sink.as_ref(),
-                &run_id,
-                &ws_str,
-                "adapt_nisar_gunw",
-                format!(
-                    "[adapt_nisar_gunw] completed in {} (pairs={pair_cnt}, iono_applied={iono_applied})",
-                    format_lifecycle_duration_ms(adapt_elapsed_ms)
-                ),
-            );
-            emit_pipeline_event(
-                event_sink.as_ref(),
-                InsarPipelineEvent::StepFinished {
-                    run_id: run_id.clone(),
-                    workspace_dir: ws_str.clone(),
-                    step: "adapt_nisar_gunw".to_owned(),
-                    status: "completed".to_owned(),
-                    duration_ms: adapt_elapsed_ms,
-                    fingerprint: None,
-                    skipped_cached: false,
-                    message: None,
-                    timestamp: Utc::now().to_rfc3339(),
-                },
-            );
+            let raw_sig =
+                crate::nisar_l2_adapter::compute_nisar_raw_input_signature(&nisar_gunw_files, ncfg);
+            let cache_hit = !req.params.force_restart
+                && crate::nisar_l2_adapter::nisar_adaptation_cache_is_valid(
+                    &nisar_adapted_dir,
+                    &raw_sig,
+                );
+            if cache_hit {
+                append_pipeline_lifecycle_log(
+                    &mut logs_tail,
+                    event_sink.as_ref(),
+                    &run_id,
+                    &ws_str,
+                    "adapt_nisar_gunw",
+                    "[adapt_nisar_gunw] skipped_cached — raw NISAR inputs and adapter config unchanged".to_owned(),
+                );
+                emit_pipeline_event(
+                    event_sink.as_ref(),
+                    InsarPipelineEvent::StepFinished {
+                        run_id: run_id.clone(),
+                        workspace_dir: ws_str.clone(),
+                        step: "adapt_nisar_gunw".to_owned(),
+                        status: "skipped_cached".to_owned(),
+                        duration_ms: 0,
+                        fingerprint: Some(raw_sig),
+                        skipped_cached: true,
+                        message: Some("命中 NISAR 适配签名缓存，跳过重复解包".to_owned()),
+                        timestamp: Utc::now().to_rfc3339(),
+                    },
+                );
+            } else {
+                status.current_step = Some("adapt_nisar_gunw".to_owned());
+                status.updated_at = Utc::now().to_rfc3339();
+                persist_run_status(&mintpy_dir, &status);
+                runtime.record_status(&run_key, &status);
+                emit_pipeline_event(
+                    event_sink.as_ref(),
+                    InsarPipelineEvent::StepStarted {
+                        run_id: run_id.clone(),
+                        workspace_dir: ws_str.clone(),
+                        step: "adapt_nisar_gunw".to_owned(),
+                        step_index: 0,
+                        timestamp: status.updated_at.clone(),
+                    },
+                );
+                let adapt_t0 = Instant::now();
+                let adapt_cfg = serde_json::json!({
+                    "input_dir": input_dir.to_string_lossy().to_string(),
+                    "adapted_dir": nisar_adapted_dir.to_string_lossy().to_string(),
+                    "frequency": ncfg.frequency,
+                    "polarization": ncfg.polarization,
+                    "apply_ionosphere_correction": ncfg.apply_ionosphere_correction,
+                    "raw_input_signature": raw_sig,
+                });
+                let (adapt_val, _) = run_worker_sync_with_logs(
+                    app_data_dir,
+                    req.params.conda_env_path.as_deref(),
+                    "adapt_nisar_gunw",
+                    &adapt_cfg,
+                    Duration::from_secs(600),
+                    &controller,
+                    Some(&mut logs_tail),
+                    make_log_cb("adapt_nisar_gunw"),
+                )?;
+                let adapt_elapsed_ms = adapt_t0.elapsed().as_millis() as u64;
+                let iono_applied = adapt_val
+                    .get("ionosphere_applied_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let pair_cnt = adapt_val
+                    .get("pair_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                append_pipeline_lifecycle_log(
+                    &mut logs_tail,
+                    event_sink.as_ref(),
+                    &run_id,
+                    &ws_str,
+                    "adapt_nisar_gunw",
+                    format!(
+                        "[adapt_nisar_gunw] completed in {} (pairs={pair_cnt}, iono_applied={iono_applied})",
+                        format_lifecycle_duration_ms(adapt_elapsed_ms)
+                    ),
+                );
+                emit_pipeline_event(
+                    event_sink.as_ref(),
+                    InsarPipelineEvent::StepFinished {
+                        run_id: run_id.clone(),
+                        workspace_dir: ws_str.clone(),
+                        step: "adapt_nisar_gunw".to_owned(),
+                        status: "completed".to_owned(),
+                        duration_ms: adapt_elapsed_ms,
+                        fingerprint: Some(raw_sig),
+                        skipped_cached: false,
+                        message: None,
+                        timestamp: Utc::now().to_rfc3339(),
+                    },
+                );
+            }
         } else if (req.params.auto_clip_align || needs_clip)
             && !aligned_dir.join("clip_manifest.json").is_file()
         {
@@ -3229,7 +3317,8 @@ pub fn run_pipeline_with_events(
             );
         }
 
-        let effective_input = locate_effective_input_root(&input_dir, &workspace_dir);
+        let effective_input =
+            locate_effective_input_root_for_source(&input_dir, &workspace_dir, is_nisar_gunw_input);
         let pair_signatures = collect_relative_pair_signature(&effective_input);
         if pair_signatures.is_empty() && req.params.custom_cfg_path.is_none() {
             if let Some(non_hyp3_err) = detect_non_hyp3_input_error(&effective_input) {
@@ -6273,7 +6362,9 @@ with h5py.File(d / "velocity.h5", "w") as f:
         let adapted = ws.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
         fs::create_dir_all(&adapted).unwrap();
         let manifest = crate::nisar_l2_adapter::NisarAdaptationManifest {
-            schema_version: 1,
+            schema_version: 2,
+            adapter_version: Some(crate::nisar_l2_adapter::NISAR_ADAPTER_VERSION.to_owned()),
+            raw_input_signature: Some("abc123".to_owned()),
             source_kind: "nisar_gunw".to_owned(),
             band: "L".to_owned(),
             sar_group: "LSAR".to_owned(),
@@ -6282,6 +6373,14 @@ with h5py.File(d / "velocity.h5", "w") as f:
             wavelength_m: Some(crate::nisar_l2_adapter::NISAR_L_BAND_WAVELENGTH_M),
             center_frequency_hz: Some(1_257_500_000.0),
             epsg: Some(32649),
+            dem_available: Some(true),
+            alooks: Some(4),
+            rlooks: Some(2),
+            ncorrlooks: Some(8.0),
+            common_bounds: None,
+            common_dims: None,
+            pixel_size: None,
+            output_files: Vec::new(),
             pair_count: 2,
             epoch_dates: vec!["20260101".to_owned(), "20260113".to_owned()],
             apply_ionosphere_requested: true,
@@ -6304,5 +6403,71 @@ with h5py.File(d / "velocity.h5", "w") as f:
         assert!(brief.contains("HH"));
         assert!(brief.contains("已应用 (2/2 对)"));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn locate_effective_input_root_isolates_hyp3_and_nisar_workspaces() {
+        let ws = temp_test_dir("source_aware_root");
+        let raw_in = ws.join("raw_in");
+        let aligned = ws.join("aligned");
+        let adapted = ws.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        fs::create_dir_all(&raw_in).unwrap();
+        fs::create_dir_all(&aligned).unwrap();
+        fs::create_dir_all(&adapted).unwrap();
+        fs::write(aligned.join("clip_manifest.json"), b"{}").unwrap();
+        let manifest = crate::nisar_l2_adapter::NisarAdaptationManifest {
+            schema_version: 2,
+            source_kind: "nisar_gunw".to_owned(),
+            ..Default::default()
+        };
+        fs::write(
+            adapted.join(crate::nisar_l2_adapter::NISAR_ADAPTATION_MANIFEST_FILENAME),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // NISAR run MUST ignore stale HyP3 `aligned/clip_manifest.json`.
+        assert_eq!(
+            locate_effective_input_root_for_source(&raw_in, &ws, true),
+            adapted
+        );
+        // HyP3 run MUST ignore `nisar_gunw_adapted/`.
+        assert_eq!(
+            locate_effective_input_root_for_source(&raw_in, &ws, false),
+            aligned
+        );
+
+        // Even without `aligned/`, HyP3 must NOT fall into `nisar_gunw_adapted/`.
+        fs::remove_dir_all(&aligned).unwrap();
+        assert_eq!(
+            locate_effective_input_root_for_source(&raw_in, &ws, false),
+            raw_in
+        );
+        assert_eq!(locate_effective_input_root(&raw_in, &ws), raw_in);
+
+        // When smallbaselineApp.cfg explicitly marks NISAR source, default resolver picks adapted dir.
+        fs::create_dir_all(ws.join("mintpy")).unwrap();
+        fs::write(
+            ws.join("mintpy").join("smallbaselineApp.cfg"),
+            "# EOStage-Source: nisar_l2_gunw\n",
+        )
+        .unwrap();
+        assert_eq!(locate_effective_input_root(&raw_in, &ws), adapted);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinked_mintpy_subtrees_blocks_nisar_adapted_child_symlink() {
+        let ws = temp_test_dir("nisar_symlink_guard");
+        let adapted = ws.join(crate::nisar_l2_adapter::NISAR_ADAPTED_SUBDIR);
+        let outside = temp_test_dir("nisar_symlink_outside");
+        fs::create_dir_all(&adapted).unwrap();
+        std::os::unix::fs::symlink(&outside, adapted.join("escape_link")).unwrap();
+
+        let err = reject_symlinked_mintpy_subtrees(&ws).unwrap_err();
+        assert_eq!(err.code, "INSAR_UNSAFE_PATH");
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

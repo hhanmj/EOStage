@@ -615,3 +615,49 @@ export async function insarCheckTransitWeather(
   if (testAdapter?.checkTransitWeather) return testAdapter.checkTransitWeather(request);
   return invokeInsar<InsarTransitWeatherReport>("insar_check_transit_weather", { request });
 }
+
+export interface NisarRunOptionResolution {
+  nisar_apply_ionosphere_correction?: boolean;
+  nisar_frequency?: "A" | "B";
+  nisar_polarization?: string | null;
+}
+
+/**
+ * Resolves NISAR L2 GUNW pipeline options strictly from the resolved target
+ * stack and explicit override parameters so HyP3/Workbench runs never leak or
+ * drop `nisar_*` fields.
+ */
+export function resolveNisarPipelineOptions(
+  targetSourceKind: string | null | undefined,
+  state: {
+    applyIonosphere: boolean;
+    frequency: "A" | "B";
+    polarization: string;
+  },
+  overrideParams?: Record<string, unknown> | null,
+): NisarRunOptionResolution {
+  if (targetSourceKind !== "nisar_gunw") {
+    return {};
+  }
+  const applyIono =
+    typeof overrideParams?.nisar_apply_ionosphere_correction === "boolean"
+      ? overrideParams.nisar_apply_ionosphere_correction
+      : state.applyIonosphere;
+  const rawFreq =
+    typeof overrideParams?.nisar_frequency === "string" && overrideParams.nisar_frequency.trim()
+      ? overrideParams.nisar_frequency.trim().toUpperCase()
+      : state.frequency;
+  const frequency: "A" | "B" = rawFreq === "B" || rawFreq === "FREQUENCYB" ? "B" : "A";
+  const rawPol =
+    overrideParams && "nisar_polarization" in overrideParams
+      ? typeof overrideParams.nisar_polarization === "string"
+        ? overrideParams.nisar_polarization.trim().toUpperCase()
+        : ""
+      : state.polarization.trim().toUpperCase();
+  const polarization = rawPol && rawPol !== "AUTO" ? rawPol : null;
+  return {
+    nisar_apply_ionosphere_correction: applyIono,
+    nisar_frequency: frequency,
+    nisar_polarization: polarization,
+  };
+}

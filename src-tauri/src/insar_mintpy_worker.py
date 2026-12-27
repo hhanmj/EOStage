@@ -308,6 +308,9 @@ def mode_probe(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 NISAR_SPEED_OF_LIGHT_M_S = 299_792_458.0
+NISAR_EARTH_RADIUS_M = 6_371_000.0
+NISAR_NOMINAL_HEIGHT_M = 747_000.0
+NISAR_ADAPTER_VERSION = "2"
 NISAR_NOMINAL_WAVELENGTH_M = {
     "L": 0.238403545,
     "S": 0.093685143,
@@ -315,6 +318,8 @@ NISAR_NOMINAL_WAVELENGTH_M = {
 NISAR_PREFERRED_POLS = ("HH", "VV", "HV", "VH")
 NISAR_ADAPTATION_MANIFEST_NAME = "adaptation_manifest.json"
 _NISAR_GUNW_RE = re.compile(r"^NISAR_(L2|S2|LSAR|SSAR)_[A-Z0-9]+_GUNW_.*\.h5(df5)?$", re.IGNORECASE)
+_NISAR_DATE_RE = re.compile(r"^\d{8}$")
+_NISAR_TRACK_RE = re.compile(r"^NISAR_(?:L2|S2|LSAR|SSAR)_[A-Z0-9]+_GUNW_\d{3}_(\d{3})_([AD])_", re.IGNORECASE)
 
 
 def discover_nisar_gunw_files(input_dir: Path, max_depth: int = 3) -> list[Path]:
@@ -412,6 +417,100 @@ def _read_nisar_dates(h5: Any, sar_group: str, filename: str) -> tuple[str | Non
     return d1, d2
 
 
+def _parse_iso_utc_seconds(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    m = re.search(r"(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?", raw)
+    if not m:
+        return None
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    frac = float(f"0.{m.group(4)}") if m.group(4) else 0.0
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 60):
+        return None
+    return hh * 3600.0 + mm * 60.0 + ss + frac
+
+
+def _is_valid_yyyymmdd(val: str | None) -> bool:
+    import datetime
+
+    if not val or not _NISAR_DATE_RE.match(val):
+        return False
+    try:
+        datetime.date(int(val[0:4]), int(val[4:6]), int(val[6:8]))
+        return True
+    except ValueError:
+        return False
+
+
+def _normalize_pass_direction(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    up = raw.strip().upper()
+    if up.startswith("ASC"):
+        return "ASCENDING"
+    if up.startswith("DESC"):
+        return "DESCENDING"
+    return up or None
+
+
+def _compute_utm_zone_from_epsg(epsg: int | None) -> str | None:
+    if epsg is None:
+        return None
+    if 32601 <= epsg <= 32660:
+        return f"{epsg - 32600}N"
+    if 32701 <= epsg <= 32760:
+        return f"{epsg - 32700}S"
+    return None
+
+
+def _compute_bounds_from_axes(x_coords: Any, y_coords: Any) -> tuple[list[float], float, float, int, int] | None:
+    import numpy as np
+
+    x = np.asarray(x_coords, dtype=np.float64).ravel()
+    y = np.asarray(y_coords, dtype=np.float64).ravel()
+    if x.size == 0 or y.size == 0 or not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
+        return None
+    dx = abs(float(x[1] - x[0])) if x.size >= 2 else 1.0
+    dy = abs(float(y[1] - y[0])) if y.size >= 2 else 1.0
+    if dx <= 0.0 or dy <= 0.0:
+        return None
+    xmin = float(np.min(x)) - 0.5 * dx
+    xmax = float(np.max(x)) + 0.5 * dx
+    ymin = float(np.min(y)) - 0.5 * dy
+    ymax = float(np.max(y)) + 0.5 * dy
+    return [xmin, ymin, xmax, ymax], dx, dy, int(x.size), int(y.size)
+
+
+def _compute_nisar_raw_input_signature_py(
+    files: list[Path],
+    frequency: str,
+    requested_pol: str | None,
+    apply_iono: bool,
+    min_coh_mask: float | None,
+) -> str:
+    pol_norm = str(requested_pol).strip().upper() if requested_pol else "AUTO"
+    if not pol_norm:
+        pol_norm = "AUTO"
+    coh_norm = f"{min_coh_mask:.6f}" if min_coh_mask is not None else "none"
+    h = hashlib.sha256()
+    h.update(b"eostage-nisar-adapt-v:")
+    h.update(NISAR_ADAPTER_VERSION.encode("utf-8"))
+    h.update(f"|freq={frequency}|pol={pol_norm}|iono={str(apply_iono).lower()}|coh={coh_norm}".encode("utf-8"))
+    rows: list[str] = []
+    for p in files:
+        try:
+            st = p.stat()
+            secs = int(st.st_mtime_ns // 1_000_000_000)
+            nanos = int(st.st_mtime_ns % 1_000_000_000)
+            rows.append(f"{p.name}:{st.st_size}:{secs}:{nanos}")
+        except OSError:
+            rows.append(f"{p.name}:0:0:0")
+    for r in sorted(rows):
+        h.update(b"|in:")
+        h.update(r.encode("utf-8"))
+    return h.hexdigest()[:24]
+
+
 def _read_nisar_granule_probe(h5_path: Path, req_freq: str = "A") -> dict[str, Any]:
     import h5py
     import numpy as np
@@ -426,10 +525,19 @@ def _read_nisar_granule_probe(h5_path: Path, req_freq: str = "A") -> dict[str, A
         ]
         freq_key = f"frequency{req_freq}"
         avail_pols: list[str] = []
+        pol_key_map: dict[str, str] = {}
+        ionosphere_pols: list[str] = []
         epsg: int | None = None
-        has_iono = False
+        bounds: list[float] | None = None
+        dx: float | None = None
+        dy: float | None = None
+        width: int | None = None
+        height: int | None = None
         center_freq_hz: float | None = None
         wavelength_m = NISAR_NOMINAL_WAVELENGTH_M[band]
+        alooks: int | None = None
+        rlooks: int | None = None
+        ncorrlooks: float | None = None
 
         if freq_key in grids:
             fgrp = grids[freq_key]
@@ -443,26 +551,85 @@ def _read_nisar_granule_probe(h5_path: Path, req_freq: str = "A") -> dict[str, A
                 for p_name in sorted(unw_root.keys()):
                     pgrp = unw_root[p_name]
                     if hasattr(pgrp, "keys") and "unwrappedPhase" in pgrp:
-                        avail_pols.append(p_name.upper())
+                        up_name = p_name.upper()
+                        avail_pols.append(up_name)
+                        pol_key_map[up_name] = p_name
+                        if "ionospherePhaseScreen" in pgrp:
+                            ionosphere_pols.append(up_name)
                 if "projection" in unw_root:
                     try:
                         epsg = int(np.asarray(unw_root["projection"][()]).ravel()[0])
                     except Exception:
                         epsg = None
                 if avail_pols:
-                    first_pol = unw_root[avail_pols[0]]
+                    first_pol = unw_root[pol_key_map[avail_pols[0]]]
                     if epsg is None and "projection" in first_pol:
                         try:
                             epsg = int(np.asarray(first_pol["projection"][()]).ravel()[0])
                         except Exception:
                             epsg = None
-                    has_iono = "ionospherePhaseScreen" in first_pol
+                    x_ds = first_pol.get("xCoordinates") if "xCoordinates" in first_pol else unw_root.get("xCoordinates")
+                    y_ds = first_pol.get("yCoordinates") if "yCoordinates" in first_pol else unw_root.get("yCoordinates")
+                    if x_ds is not None and y_ds is not None:
+                        binfo = _compute_bounds_from_axes(x_ds[()], y_ds[()])
+                        if binfo is not None:
+                            bounds, dx, dy, width, height = binfo
+
+        # Read processing looks metadata when present.
+        params_path = (
+            f"science/{sar_group}/GUNW/metadata/processingInformation/"
+            f"parameters/unwrappedInterferogram/{freq_key}"
+        )
+        p_grp = h5.get(params_path)
+        if p_grp is not None:
+            for lk_name, target in (("numberOfAzimuthLooks", "a"), ("numberOfRangeLooks", "r")):
+                if lk_name in p_grp:
+                    try:
+                        val = int(round(float(np.asarray(p_grp[lk_name][()]).ravel()[0])))
+                        if val > 0:
+                            if target == "a":
+                                alooks = val
+                            else:
+                                rlooks = val
+                    except Exception:
+                        pass
+            if "numberOfIndependentLooks" in p_grp:
+                try:
+                    val = float(np.asarray(p_grp["numberOfIndependentLooks"][()]).ravel()[0])
+                    if math.isfinite(val) and val > 0.0:
+                        ncorrlooks = val
+                except Exception:
+                    pass
 
         d1, d2 = _read_nisar_dates(h5, sar_group, h5_path.name)
-        pass_dir = None
+        pass_dir: str | None = None
+        relative_orbit: int | None = None
+        center_line_utc: float | None = None
         id_grp = h5.get(f"science/{sar_group}/identification")
-        if id_grp is not None and "orbitPassDirection" in id_grp:
-            pass_dir = _decode_scalar_str(id_grp["orbitPassDirection"][()])
+        if id_grp is not None:
+            if "orbitPassDirection" in id_grp:
+                pass_dir = _normalize_pass_direction(_decode_scalar_str(id_grp["orbitPassDirection"][()]))
+            if "trackNumber" in id_grp:
+                try:
+                    relative_orbit = int(np.asarray(id_grp["trackNumber"][()]).ravel()[0])
+                except Exception:
+                    relative_orbit = None
+            t_start = _parse_iso_utc_seconds(_decode_scalar_str(id_grp["referenceZeroDopplerStartTime"][()])) if "referenceZeroDopplerStartTime" in id_grp else None
+            t_end = _parse_iso_utc_seconds(_decode_scalar_str(id_grp["referenceZeroDopplerEndTime"][()])) if "referenceZeroDopplerEndTime" in id_grp else None
+            if t_start is not None and t_end is not None:
+                center_line_utc = 0.5 * (t_start + t_end)
+            elif t_start is not None:
+                center_line_utc = t_start
+            elif t_end is not None:
+                center_line_utc = t_end
+
+        if relative_orbit is None or pass_dir is None:
+            m_trk = _NISAR_TRACK_RE.match(h5_path.name)
+            if m_trk:
+                if relative_orbit is None:
+                    relative_orbit = int(m_trk.group(1))
+                if pass_dir is None:
+                    pass_dir = "ASCENDING" if m_trk.group(2).upper() == "A" else "DESCENDING"
 
         return {
             "file_path": str(h5_path),
@@ -472,13 +639,74 @@ def _read_nisar_granule_probe(h5_path: Path, req_freq: str = "A") -> dict[str, A
             "epsg": epsg,
             "frequencies": avail_freqs,
             "polarizations": avail_pols,
-            "has_ionosphere": has_iono,
+            "pol_key_map": pol_key_map,
+            "ionosphere_pols": sorted(ionosphere_pols),
+            "has_ionosphere": bool(ionosphere_pols),
+            "bounds": bounds,
+            "dx": dx,
+            "dy": dy,
+            "width": width,
+            "height": height,
             "center_frequency_hz": center_freq_hz,
             "wavelength_m": wavelength_m,
+            "alooks": alooks,
+            "rlooks": rlooks,
+            "ncorrlooks": ncorrlooks,
+            "center_line_utc": center_line_utc,
             "date1": d1,
             "date2": d2,
             "pass_direction": pass_dir,
+            "relative_orbit": relative_orbit,
         }
+
+
+def _compute_common_grid_from_probes(probes: list[dict[str, Any]]) -> dict[str, Any]:
+    with_bounds = [p for p in probes if p.get("bounds") and p.get("dx") and p.get("dy")]
+    if not with_bounds:
+        return {
+            "has_common_overlap": False,
+            "common_bounds": None,
+            "pixel_size": None,
+            "common_dims": None,
+            "needs_clip_align": False,
+        }
+    inter_xmin = max(float(p["bounds"][0]) for p in with_bounds)
+    inter_ymin = max(float(p["bounds"][1]) for p in with_bounds)
+    inter_xmax = min(float(p["bounds"][2]) for p in with_bounds)
+    inter_ymax = min(float(p["bounds"][3]) for p in with_bounds)
+    ref_dx = min(float(p["dx"]) for p in with_bounds)
+    ref_dy = min(float(p["dy"]) for p in with_bounds)
+    has_overlap = (inter_xmax > inter_xmin) and (inter_ymax > inter_ymin) and ref_dx > 0 and ref_dy > 0
+    if not has_overlap:
+        return {
+            "has_common_overlap": False,
+            "common_bounds": None,
+            "pixel_size": [ref_dx, ref_dy],
+            "common_dims": None,
+            "needs_clip_align": True,
+        }
+    common_w = max(1, int(round((inter_xmax - inter_xmin) / ref_dx)))
+    common_h = max(1, int(round((inter_ymax - inter_ymin) / ref_dy)))
+    ref = with_bounds[0]
+    same_grid = all(
+        abs(float(p["bounds"][i]) - float(ref["bounds"][i])) <= max(ref_dx, ref_dy) * 0.25
+        for p in with_bounds
+        for i in range(4)
+    ) and all(
+        p.get("width") == ref.get("width") and p.get("height") == ref.get("height")
+        for p in with_bounds
+    ) and all(
+        abs(float(p["dx"]) - ref_dx) <= ref_dx * 1e-4
+        and abs(float(p["dy"]) - ref_dy) <= ref_dy * 1e-4
+        for p in with_bounds
+    )
+    return {
+        "has_common_overlap": True,
+        "common_bounds": [inter_xmin, inter_ymin, inter_xmin + common_w * ref_dx, inter_ymin + common_h * ref_dy],
+        "pixel_size": [ref_dx, ref_dy],
+        "common_dims": [common_w, common_h],
+        "needs_clip_align": not same_grid,
+    }
 
 
 def _validate_nisar_stack_probes(
@@ -509,6 +737,20 @@ def _validate_nisar_stack_probes(
         )
     band = bands[0]
 
+    pass_dirs = sorted({str(p["pass_direction"]).upper() for p in probes if p.get("pass_direction")})
+    if len(pass_dirs) > 1:
+        raise WorkerError(
+            "NISAR_GUNW_MIXED_ORBIT_DIRECTION",
+            f"检测到升轨与降轨混用 ({', '.join(pass_dirs)})，禁止将不同观察几何的 GUNW 混入同一 LOS 时序栈。",
+        )
+
+    tracks = sorted({int(p["relative_orbit"]) for p in probes if p.get("relative_orbit") is not None})
+    if len(tracks) > 1:
+        raise WorkerError(
+            "NISAR_GUNW_MIXED_TRACK",
+            f"检测到不同相对轨道号 ({', '.join(str(t) for t in tracks)})，请按相同轨道拆分后再运行 MintPy。",
+        )
+
     epsgs = sorted({int(p["epsg"]) for p in probes if p.get("epsg") is not None})
     if len(epsgs) > 1:
         listed = ", ".join(f"EPSG:{e}" for e in epsgs)
@@ -517,6 +759,13 @@ def _validate_nisar_stack_probes(
             f"检测到不同投影坐标系 ({listed})，请按相同 UTM 带拆分后再运行 MintPy。",
         )
     epsg = epsgs[0] if epsgs else None
+
+    for p in probes:
+        if not _is_valid_yyyymmdd(p.get("date1")) or not _is_valid_yyyymmdd(p.get("date2")):
+            raise WorkerError(
+                "NISAR_GUNW_INVALID_PAIR_DATES",
+                f"文件 `{p['filename']}` 缺少合法的参考/辅助采集日期 (YYYYMMDD)。",
+            )
 
     for p in probes:
         freqs = [str(f).upper() for f in (p.get("frequencies") or [])]
@@ -553,13 +802,20 @@ def _validate_nisar_stack_probes(
     else:
         selected_pol = next((p for p in NISAR_PREFERRED_POLS if p in common_pols), sorted(common_pols)[0])
 
-    iono_avail = sum(1 for p in probes if p.get("has_ionosphere"))
-    iono_missing = len(probes) - iono_avail
-    warnings_list: list[str] = []
-    if apply_iono and iono_missing > 0:
-        warnings_list.append(
-            f"已开启官方电离层相位屏改正，但有 {iono_missing}/{len(probes)} 对干涉图缺少 ionospherePhaseScreen，这些像对将保留原始解缠相位并显式降级标记。"
+    grid_info = _compute_common_grid_from_probes(probes)
+    if any(p.get("bounds") for p in probes) and not grid_info["has_common_overlap"]:
+        raise WorkerError(
+            "INSAR_NO_COMMON_OVERLAP",
+            "所选 NISAR L2 GUNW 干涉栈各景之间没有空间公共重叠区域，请按同一覆盖区拆分后再运行。",
         )
+
+    # Evaluate ionosphere availability strictly on the RESOLVED selected polarization.
+    iono_avail = sum(
+        1
+        for p in probes
+        if selected_pol in {str(x).upper() for x in (p.get("ionosphere_pols") or [])}
+    )
+    iono_missing = len(probes) - iono_avail
     return {
         "band": band,
         "sar_group": probes[0]["sar_group"],
@@ -570,7 +826,9 @@ def _validate_nisar_stack_probes(
         "pair_count": len(probes),
         "ionosphere_available_count": iono_avail,
         "ionosphere_missing_count": iono_missing,
-        "warnings": warnings_list,
+        "grid_info": grid_info,
+        "pass_direction": pass_dirs[0] if pass_dirs else None,
+        "relative_orbit": tracks[0] if tracks else None,
     }
 
 
@@ -585,24 +843,37 @@ def probe_nisar_gunw_stack(nisar_files: list[Path], req_freq: str = "A") -> dict
         all_freqs.update(p.get("frequencies") or [])
         pset = set(p.get("polarizations") or [])
         common_pols = pset if common_pols is None else (common_pols & pset)
+    selected_pol = (
+        next((pol for pol in NISAR_PREFERRED_POLS if common_pols and pol in common_pols), sorted(common_pols)[0])
+        if common_pols
+        else None
+    )
+    iono_count = (
+        sum(1 for p in probes if selected_pol in (p.get("ionosphere_pols") or []))
+        if selected_pol
+        else 0
+    )
     crs_consistent = len(epsgs) <= 1
+    grid_info = _compute_common_grid_from_probes(probes)
+    has_overlap = crs_consistent and len(probes) > 0 and grid_info["has_common_overlap"]
     return {
         "source_kind": "nisar_gunw",
         "band": bands[0] if len(bands) == 1 else ",".join(bands),
         "wavelength_m": probes[0]["wavelength_m"] if probes else None,
         "available_frequencies": sorted(all_freqs),
         "common_polarizations": sorted(common_pols or set()),
-        "ionosphere_available_count": sum(1 for p in probes if p.get("has_ionosphere")),
+        "selected_polarization": selected_pol,
+        "ionosphere_available_count": iono_count,
         "pair_count": len(probes),
         "epoch_count": len(epochs),
         "epochs": epochs,
-        "has_common_overlap": crs_consistent and len(probes) > 0,
-        "needs_clip_align": False,
-        "common_bounds": None,
+        "has_common_overlap": has_overlap,
+        "needs_clip_align": grid_info["needs_clip_align"],
+        "common_bounds": grid_info["common_bounds"],
         "crs_epsg": epsgs[0] if len(epsgs) == 1 else None,
         "crs_consistent": crs_consistent,
-        "pixel_size": None,
-        "common_dims": None,
+        "pixel_size": grid_info["pixel_size"],
+        "common_dims": grid_info["common_dims"],
         "estimated_stack_mb": 0.0,
         "conncomp_count": len(probes),
         "water_mask_count": 0,
@@ -679,16 +950,12 @@ def _bilinear_resample_masked(src: Any, src_x: Any, src_y: Any, dst_x: Any, dst_
     out = np.full((dy.size, dx.size), np.nan, dtype=np.float32)
     if ny == 0 or nx == 0 or dy.size == 0 or dx.size == 0:
         return out
-    if ny == 1 and nx == 1:
-        if math.isfinite(float(z[0, 0])):
-            out[:, :] = np.float32(z[0, 0])
-        return out
 
-    # Compute clamped continuous indices; out-of-range coordinates remain NaN.
-    tol_x = 1e-6 * max(1.0, abs(float(sx[-1] - sx[0]))) if nx > 1 else 1e-6
-    tol_y = 1e-6 * max(1.0, abs(float(sy[-1] - sy[0]))) if ny > 1 else 1e-6
-    in_x = (dx >= sx[0] - tol_x) & (dx <= sx[-1] + tol_x) if nx > 1 else np.ones(dx.size, dtype=bool)
-    in_y = (dy >= sy[0] - tol_y) & (dy <= sy[-1] + tol_y) if ny > 1 else np.ones(dy.size, dtype=bool)
+    # Compute clamped continuous indices; out-of-range coordinates remain NaN (including singleton axes).
+    tol_x = 1e-6 * max(1.0, abs(float(sx[-1] - sx[0]))) if nx > 1 else 1e-6 * max(1.0, abs(float(sx[0])))
+    tol_y = 1e-6 * max(1.0, abs(float(sy[-1] - sy[0]))) if ny > 1 else 1e-6 * max(1.0, abs(float(sy[0])))
+    in_x = (dx >= sx[0] - tol_x) & (dx <= sx[-1] + tol_x)
+    in_y = (dy >= sy[0] - tol_y) & (dy <= sy[-1] + tol_y)
 
     if nx > 1:
         ix = np.searchsorted(sx, np.clip(dx, sx[0], sx[-1]), side="right") - 1
@@ -788,6 +1055,151 @@ def _compute_los_angles_deg(lx: Any, ly: Any, lz: Any) -> tuple[Any, Any]:
     return inc, az
 
 
+def _reproject_array_to_grid(
+    src_arr: Any,
+    src_gt: list[float],
+    epsg: int | None,
+    dst_gt: list[float],
+    dst_w: int,
+    dst_h: int,
+    nearest: bool = False,
+) -> Any:
+    """Warps a Float32 array from `src_gt` onto `(dst_gt, dst_w, dst_h)` using GDAL MEM."""
+    import numpy as np
+    from osgeo import gdal, osr
+
+    gdal.UseExceptions()
+    data = np.asarray(src_arr, dtype=np.float32)
+    sh, sw = data.shape
+    if (
+        sw == dst_w
+        and sh == dst_h
+        and all(abs(src_gt[i] - dst_gt[i]) <= 1e-6 * max(1.0, abs(dst_gt[i])) for i in range(6))
+    ):
+        return data
+
+    mem_drv = gdal.GetDriverByName("MEM")
+    src_ds = mem_drv.Create("", sw, sh, 1, gdal.GDT_Float32)
+    src_ds.SetGeoTransform(src_gt)
+    wkt = ""
+    if epsg is not None:
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(int(epsg))
+        wkt = srs.ExportToWkt()
+        src_ds.SetProjection(wkt)
+    sband = src_ds.GetRasterBand(1)
+    sband.SetNoDataValue(float("nan"))
+    sband.WriteArray(data)
+
+    dst_ds = mem_drv.Create("", dst_w, dst_h, 1, gdal.GDT_Float32)
+    dst_ds.SetGeoTransform(dst_gt)
+    if wkt:
+        dst_ds.SetProjection(wkt)
+    dband = dst_ds.GetRasterBand(1)
+    dband.SetNoDataValue(float("nan"))
+    dband.Fill(float("nan"))
+
+    alg = gdal.GRA_NearestNeighbour if nearest else gdal.GRA_Bilinear
+    try:
+        gdal.ReprojectImage(src_ds, dst_ds, wkt, wkt, alg)
+        out = dst_ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+        return out
+    finally:
+        src_ds = None
+        dst_ds = None
+
+
+def _interpolate_cube_along_height(cube: Any, h_axis: Any, target_dem: Any) -> Any:
+    """Linearly interpolates a 3-D `(N_h, N_y, N_x)` radarGrid cube at per-pixel elevation."""
+    import numpy as np
+
+    c = np.asarray(cube, dtype=np.float64)
+    h = np.asarray(h_axis, dtype=np.float64).ravel()
+    dem = np.asarray(target_dem, dtype=np.float64)
+    if h.size != c.shape[0]:
+        raise WorkerError(
+            "NISAR_GUNW_INVALID_RADAR_GRID",
+            f"radarGrid 3-D 立方体高程维 ({c.shape[0]}) 与 heightAboveEllipsoid ({h.size}) 不一致。",
+        )
+    if h.size == 1:
+        return c[0].astype(np.float32)
+    if h[0] > h[-1]:
+        h = h[::-1]
+        c = c[::-1, :, :]
+
+    ny, nx = dem.shape
+    out = np.full((ny, nx), np.nan, dtype=np.float32)
+    finite_dem = np.isfinite(dem)
+    if not np.any(finite_dem):
+        return out
+    clamped = np.clip(dem[finite_dem], h[0], h[-1])
+    idx = np.searchsorted(h, clamped, side="right") - 1
+    i0 = np.clip(idx, 0, h.size - 2)
+    i1 = i0 + 1
+    denom = np.where(h[i1] != h[i0], h[i1] - h[i0], 1.0)
+    w = np.clip((clamped - h[i0]) / denom, 0.0, 1.0)
+    ys, xs = np.nonzero(finite_dem)
+    v0 = c[i0, ys, xs]
+    v1 = c[i1, ys, xs]
+    good = np.isfinite(v0) & np.isfinite(v1)
+    vals = np.full(clamped.shape, np.nan, dtype=np.float32)
+    vals[good] = ((1.0 - w[good]) * v0[good] + w[good] * v1[good]).astype(np.float32)
+    out[ys, xs] = vals
+    return out
+
+
+def _promote_file_pair_atomically(
+    tmp_a: Path, dst_a: Path, tmp_b: Path, dst_b: Path
+) -> None:
+    """Atomically promotes two staged files with backup rollback if the second replace fails."""
+    bak_a: Path | None = None
+    bak_b: Path | None = None
+    promoted_a = False
+    try:
+        if dst_a.exists():
+            bak_a = dst_a.with_name(f".{dst_a.name}.bak_{os.getpid()}_{os.urandom(3).hex()}")
+            os.replace(dst_a, bak_a)
+        if dst_b.exists():
+            bak_b = dst_b.with_name(f".{dst_b.name}.bak_{os.getpid()}_{os.urandom(3).hex()}")
+            os.replace(dst_b, bak_b)
+        os.replace(tmp_a, dst_a)
+        promoted_a = True
+        os.replace(tmp_b, dst_b)
+    except Exception:
+        if promoted_a:
+            try:
+                if bak_a is not None and bak_a.exists():
+                    os.replace(bak_a, dst_a)
+                elif dst_a.exists():
+                    dst_a.unlink()
+            except OSError:
+                pass
+        elif bak_a is not None and bak_a.exists() and not dst_a.exists():
+            try:
+                os.replace(bak_a, dst_a)
+            except OSError:
+                pass
+        if bak_b is not None and bak_b.exists() and not dst_b.exists():
+            try:
+                os.replace(bak_b, dst_b)
+            except OSError:
+                pass
+        for tp in (tmp_a, tmp_b):
+            if tp.exists():
+                try:
+                    tp.unlink()
+                except OSError:
+                    pass
+        raise
+    else:
+        for bp in (bak_a, bak_b):
+            if bp is not None and bp.exists():
+                try:
+                    bp.unlink()
+                except OSError:
+                    pass
+
+
 def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
     import h5py
     import numpy as np
@@ -822,19 +1234,71 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
     selected_pol = preflight["selected_polarization"]
     sar_group = preflight["sar_group"]
     band = preflight["band"]
-    warnings_list: list[str] = list(preflight["warnings"])
+    grid_info = preflight["grid_info"]
+    warnings_list: list[str] = []
+
+    raw_sig = str(cfg.get("raw_input_signature") or "").strip() or _compute_nisar_raw_input_signature_py(
+        nisar_files, selected_freq, req_pol, apply_iono, min_coh_mask
+    )
+
+    # Determine common North-Up target grid across the stack.
+    common_bounds = grid_info.get("common_bounds")
+    pixel_size = grid_info.get("pixel_size")
+    common_dims = grid_info.get("common_dims")
+    target_gt: list[float] | None = None
+    target_w: int | None = None
+    target_h: int | None = None
+    if common_bounds and pixel_size and common_dims:
+        target_w, target_h = int(common_dims[0]), int(common_dims[1])
+        target_gt = [
+            float(common_bounds[0]),
+            float(pixel_size[0]),
+            0.0,
+            float(common_bounds[3]),
+            0.0,
+            -float(pixel_size[1]),
+        ]
+
+    # Optional external 2-D DEM GeoTIFF for 3-D radarGrid elevation interpolation.
+    ext_dem_path_raw = cfg.get("dem_path")
+    ext_dem_arr: Any = None
+    ext_dem_gt: list[float] | None = None
+    if ext_dem_path_raw:
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        eds = gdal.Open(str(ext_dem_path_raw), gdal.GA_ReadOnly)
+        if eds is not None:
+            try:
+                ext_dem_arr = eds.GetRasterBand(1).ReadAsArray().astype(np.float32)
+                ext_dem_gt = [float(v) for v in eds.GetGeoTransform()]
+            finally:
+                eds = None
 
     adapted_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = adapted_dir.parent / f".{adapted_dir.name}.staging_{os.getpid()}_{os.urandom(4).hex()}"
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     pair_records: list[dict[str, Any]] = []
+    output_files: list[str] = []
     epochs_set: set[str] = set()
     iono_applied_count = 0
     iono_missing_count = 0
+    dem_available_any = False
+    dem_missing_warned = False
     wavelength_m: float | None = None
     center_freq_hz: float | None = None
     epsg_final: int | None = preflight["epsg"]
+    alooks_final: int = next((int(p["alooks"]) for p in probes if p.get("alooks")), 1)
+    rlooks_final: int = next((int(p["rlooks"]) for p in probes if p.get("rlooks")), 1)
+    ncorrlooks_final: float = next(
+        (float(p["ncorrlooks"]) for p in probes if p.get("ncorrlooks")),
+        float(alooks_final * rlooks_final),
+    )
+    center_line_utc_final: float = next(
+        (float(p["center_line_utc"]) for p in probes if p.get("center_line_utc") is not None),
+        0.0,
+    )
 
     try:
         used_stems: set[str] = set()
@@ -861,7 +1325,8 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                     wavelength_m = NISAR_NOMINAL_WAVELENGTH_M[band]
 
                 unw_root = freq_grp["unwrappedInterferogram"]
-                pol_grp = unw_root[selected_pol]
+                real_pol_key = (probe.get("pol_key_map") or {}).get(selected_pol, selected_pol)
+                pol_grp = unw_root[real_pol_key]
 
                 # Coordinates may live on pol_grp or unw_root
                 x_ds = pol_grp["xCoordinates"] if "xCoordinates" in pol_grp else unw_root["xCoordinates"]
@@ -886,7 +1351,7 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                 )
 
                 # Normalize everything strictly to canonical North-Up (pixel_size_y < 0).
-                unw_nu, x_nu, y_nu, gt = _normalize_to_north_up(unw_raw, x_raw, y_raw)
+                unw_nu, x_nu, y_nu, src_gt = _normalize_to_north_up(unw_raw, x_raw, y_raw)
                 corr_nu, _, _, _ = _normalize_to_north_up(corr_raw, x_raw, y_raw)
                 conncomp_nu = (
                     _normalize_to_north_up(conncomp_raw, x_raw, y_raw)[0]
@@ -901,7 +1366,6 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                     if iono_available:
                         iono_ds = pol_grp["ionospherePhaseScreen"]
                         iono_raw = _extract_masked_float32(iono_ds)
-                        # Ionosphere screen may sit on a coarser grid; locate its axis arrays.
                         if iono_raw.shape == unw_raw.shape:
                             iono_nu, _, _, _ = _normalize_to_north_up(iono_raw, x_raw, y_raw)
                         else:
@@ -918,7 +1382,6 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                             if iono_x is None:
                                 iono_x = np.linspace(x_nu[0], x_nu[-1], iono_raw.shape[1])
                             if iono_y is None:
-                                # Preserve orientation of the source y-axis matching y_raw.
                                 iono_y = np.linspace(y_raw[0], y_raw[-1], iono_raw.shape[0])
                             iono_nu = _bilinear_resample_masked(iono_raw, iono_x, iono_y, x_nu, y_nu)
                         # NASA NISAR GUNW ATBD sign convention: unw_corr = unw_raw - iono_upsampled
@@ -927,40 +1390,127 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                         iono_applied_count += 1
                     else:
                         iono_missing_count += 1
-                        iono_warning = f"{h5_path.name}: 缺少 ionospherePhaseScreen，保留原始解缠相位。"
+                        iono_warning = f"{h5_path.name}: 极化 {selected_pol} 缺少 ionospherePhaseScreen，保留原始解缠相位。"
 
                 if min_coh_mask is not None:
                     low_coh = (~np.isfinite(corr_nu)) | (corr_nu < np.float32(min_coh_mask))
                     unw_nu[low_coh] = np.nan
 
-                _write_geotiff_float32(pair_dir / f"{stem}_unw_phase.tif", unw_nu, gt, epsg)
-                _write_geotiff_float32(pair_dir / f"{stem}_corr.tif", corr_nu, gt, epsg)
-                if conncomp_nu is not None:
-                    _write_geotiff_float32(pair_dir / f"{stem}_conncomp.tif", conncomp_nu, gt, epsg)
+                # Align every pair onto the common intersection grid when stack grids differ.
+                out_gt = target_gt if (target_gt is not None and target_w is not None and target_h is not None) else src_gt
+                out_w = target_w if target_w is not None else int(unw_nu.shape[1])
+                out_h = target_h if target_h is not None else int(unw_nu.shape[0])
+                out_x = out_gt[0] + (np.arange(out_w, dtype=np.float64) + 0.5) * out_gt[1]
+                out_y = out_gt[3] + (np.arange(out_h, dtype=np.float64) + 0.5) * out_gt[5]
 
-                # Radar grid metadata: DEM height and LOS unit vectors / angles.
+                unw_out = _reproject_array_to_grid(unw_nu, src_gt, epsg, out_gt, out_w, out_h, nearest=False)
+                corr_out = _reproject_array_to_grid(corr_nu, src_gt, epsg, out_gt, out_w, out_h, nearest=False)
+                conncomp_out = (
+                    _reproject_array_to_grid(conncomp_nu, src_gt, epsg, out_gt, out_w, out_h, nearest=True)
+                    if conncomp_nu is not None
+                    else None
+                )
+
+                _write_geotiff_float32(pair_dir / f"{stem}_unw_phase.tif", unw_out, out_gt, epsg)
+                output_files.append(f"{stem}/{stem}_unw_phase.tif")
+                _write_geotiff_float32(pair_dir / f"{stem}_corr.tif", corr_out, out_gt, epsg)
+                output_files.append(f"{stem}/{stem}_corr.tif")
+                if conncomp_out is not None:
+                    _write_geotiff_float32(pair_dir / f"{stem}_conncomp.tif", conncomp_out, out_gt, epsg)
+                    output_files.append(f"{stem}/{stem}_conncomp.tif")
+
+                # Radar grid metadata: handle standard NASA 1-D `heightAboveEllipsoid` axis + 3-D cubes,
+                # as well as legacy 2-D `heightAboveEllipsoid` DEM grids.
                 rg_path = f"science/{sar_group}/GUNW/metadata/radarGrid"
                 bperp_m: float | None = None
+                pair_dem_available = False
                 if rg_path in h5:
                     rg = h5[rg_path]
                     rg_x = np.asarray(rg["xCoordinates"][()], dtype=np.float64).ravel() if "xCoordinates" in rg else None
                     rg_y = np.asarray(rg["yCoordinates"][()], dtype=np.float64).ravel() if "yCoordinates" in rg else None
 
-                    def _resample_rg(arr3d_or_2d: Any) -> Any:
-                        arr = _extract_masked_float32(arr3d_or_2d)
-                        if arr.ndim == 3:
-                            arr = arr[0]
-                        if rg_x is not None and rg_y is not None and arr.shape == (rg_y.size, rg_x.size):
-                            return _bilinear_resample_masked(arr, rg_x, rg_y, x_nu, y_nu)
-                        if arr.shape == unw_nu.shape:
-                            return _normalize_to_north_up(arr, x_raw, y_raw)[0]
-                        rx = np.linspace(x_raw[0], x_raw[-1], arr.shape[1])
-                        ry = np.linspace(y_raw[0], y_raw[-1], arr.shape[0])
-                        return _bilinear_resample_masked(arr, rx, ry, x_nu, y_nu)
+                    h_axis: Any = None
+                    dem_out: Any = None
+                    if ext_dem_arr is not None and ext_dem_gt is not None:
+                        dem_out = _reproject_array_to_grid(ext_dem_arr, ext_dem_gt, epsg, out_gt, out_w, out_h, nearest=False)
+                        pair_dem_available = True
 
                     if "heightAboveEllipsoid" in rg:
-                        dem_nu = _resample_rg(rg["heightAboveEllipsoid"])
-                        _write_geotiff_float32(pair_dir / f"{stem}_dem.tif", dem_nu, gt, epsg)
+                        h_raw = _extract_masked_float32(rg["heightAboveEllipsoid"])
+                        if h_raw.ndim == 1:
+                            h_axis = h_raw.astype(np.float64)
+                        elif h_raw.ndim == 2:
+                            if rg_x is not None and rg_y is not None and h_raw.shape == (rg_y.size, rg_x.size):
+                                dem_rg = _bilinear_resample_masked(h_raw, rg_x, rg_y, out_x, out_y)
+                            elif h_raw.shape == unw_nu.shape:
+                                dem_nu = _normalize_to_north_up(h_raw, x_raw, y_raw)[0]
+                                dem_rg = _reproject_array_to_grid(dem_nu, src_gt, epsg, out_gt, out_w, out_h, nearest=False)
+                            else:
+                                rx = np.linspace(float(x_raw[0]), float(x_raw[-1]), h_raw.shape[1])
+                                ry = np.linspace(float(y_raw[0]), float(y_raw[-1]), h_raw.shape[0])
+                                dem_rg = _bilinear_resample_masked(h_raw, rx, ry, out_x, out_y)
+                            if dem_out is None:
+                                dem_out = dem_rg
+                                pair_dem_available = True
+                        else:
+                            raise WorkerError(
+                                "NISAR_GUNW_INVALID_RADAR_GRID",
+                                f"heightAboveEllipsoid 维度非法 ({h_raw.ndim}D)，仅支持 1-D 高程轴或 2-D DEM。",
+                            )
+
+                    if dem_out is not None:
+                        _write_geotiff_float32(pair_dir / f"{stem}_dem.tif", dem_out, out_gt, epsg)
+                        output_files.append(f"{stem}/{stem}_dem.tif")
+                        dem_available_any = True
+                    elif not dem_missing_warned:
+                        dem_missing_warned = True
+                        warnings_list.append(
+                            "NISAR_GUNW_DEM_MISSING: 官方 NISAR L2 GUNW 的 heightAboveEllipsoid 为 1-D 高程轴且未提供外部 DEM；"
+                            "3-D radarGrid 几何查找表已按最接近椭球面 0 m 的高程层切片。如需地形高程改正请提供外部 DEM GeoTIFF。"
+                        )
+
+                    def _resample_rg(arr_ds: Any) -> Any:
+                        arr = _extract_masked_float32(arr_ds)
+                        if arr.ndim < 2 or arr.ndim > 3:
+                            raise WorkerError(
+                                "NISAR_GUNW_INVALID_RADAR_GRID",
+                                f"radarGrid 栅格 `{getattr(arr_ds, 'name', '')}` 维度非法 ({arr.ndim}D)，期望 2-D 或 3-D 数组。",
+                            )
+                        if arr.ndim == 3:
+                            if h_axis is not None and h_axis.size == arr.shape[0]:
+                                if dem_out is not None:
+                                    # Resample cube planes horizontally onto (out_y, out_x) then interpolate along h_axis.
+                                    if rg_x is not None and rg_y is not None and arr.shape[1:] == (rg_y.size, rg_x.size):
+                                        sx, sy = rg_x, rg_y
+                                    else:
+                                        sx = np.linspace(float(x_raw[0]), float(x_raw[-1]), arr.shape[2])
+                                        sy = np.linspace(float(y_raw[0]), float(y_raw[-1]), arr.shape[1])
+                                    planes = np.stack(
+                                        [_bilinear_resample_masked(arr[k], sx, sy, out_x, out_y) for k in range(arr.shape[0])],
+                                        axis=0,
+                                    )
+                                    return _interpolate_cube_along_height(planes, h_axis, dem_out)
+                                # Closest slice to ellipsoid 0 m (never blindly index 0).
+                                z_idx = int(np.argmin(np.abs(h_axis)))
+                                arr = arr[z_idx]
+                            else:
+                                z_idx = arr.shape[0] // 2
+                                arr = arr[z_idx]
+                        if rg_x is not None and rg_y is not None and arr.shape == (rg_y.size, rg_x.size):
+                            return _bilinear_resample_masked(arr, rg_x, rg_y, out_x, out_y)
+                        if arr.shape == unw_nu.shape:
+                            arr_nu = _normalize_to_north_up(arr, x_raw, y_raw)[0]
+                            return _reproject_array_to_grid(arr_nu, src_gt, epsg, out_gt, out_w, out_h, nearest=False)
+                        rx = np.linspace(float(x_raw[0]), float(x_raw[-1]), arr.shape[1])
+                        ry = np.linspace(float(y_raw[0]), float(y_raw[-1]), arr.shape[0])
+                        return _bilinear_resample_masked(arr, rx, ry, out_x, out_y)
+
+                    inc_written = False
+                    if "incidenceAngle" in rg:
+                        inc_out = _resample_rg(rg["incidenceAngle"])
+                        _write_geotiff_float32(pair_dir / f"{stem}_lv_theta.tif", inc_out, out_gt, epsg)
+                        output_files.append(f"{stem}/{stem}_lv_theta.tif")
+                        inc_written = True
 
                     if "losUnitVectorX" in rg and "losUnitVectorY" in rg:
                         lx = _resample_rg(rg["losUnitVectorX"])
@@ -970,12 +1520,12 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                         else:
                             l2 = np.clip(1.0 - (lx * lx + ly * ly), 0.0, 1.0)
                             lz = np.sqrt(l2).astype(np.float32)
-                        inc_deg, az_deg = _compute_los_angles_deg(lx, ly, lz)
-                        _write_geotiff_float32(pair_dir / f"{stem}_lv_theta.tif", inc_deg, gt, epsg)
-                        _write_geotiff_float32(pair_dir / f"{stem}_lv_phi.tif", az_deg, gt, epsg)
-                    elif "incidenceAngle" in rg:
-                        inc_nu = _resample_rg(rg["incidenceAngle"])
-                        _write_geotiff_float32(pair_dir / f"{stem}_lv_theta.tif", inc_nu, gt, epsg)
+                        derived_inc, az_deg = _compute_los_angles_deg(lx, ly, lz)
+                        if not inc_written:
+                            _write_geotiff_float32(pair_dir / f"{stem}_lv_theta.tif", derived_inc, out_gt, epsg)
+                            output_files.append(f"{stem}/{stem}_lv_theta.tif")
+                        _write_geotiff_float32(pair_dir / f"{stem}_lv_phi.tif", az_deg, out_gt, epsg)
+                        output_files.append(f"{stem}/{stem}_lv_phi.tif")
 
                     if "perpendicularBaseline" in rg:
                         bp_arr = _extract_masked_float32(rg["perpendicularBaseline"])
@@ -983,19 +1533,17 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                         if finite_bp.size > 0:
                             bperp_m = float(np.median(finite_bp))
 
-                valid_pixels = int(np.isfinite(unw_nu).sum())
-                nan_pixels = int(unw_nu.size - valid_pixels)
+                valid_pixels = int(np.isfinite(unw_out).sum())
+                nan_pixels = int(unw_out.size - valid_pixels)
                 conncomp_ratio = (
-                    float((np.isfinite(conncomp_nu) & (conncomp_nu > 0)).sum() / max(1, conncomp_nu.size))
-                    if conncomp_nu is not None
+                    float((np.isfinite(conncomp_out) & (conncomp_out > 0)).sum() / max(1, conncomp_out.size))
+                    if conncomp_out is not None
                     else None
                 )
                 d1 = probe.get("date1")
                 d2 = probe.get("date2")
-                if d1:
-                    epochs_set.add(d1)
-                if d2:
-                    epochs_set.add(d2)
+                epochs_set.add(str(d1))
+                epochs_set.add(str(d2))
 
                 pair_records.append(
                     {
@@ -1004,12 +1552,14 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                         "date1": d1,
                         "date2": d2,
                         "pass_direction": probe.get("pass_direction"),
+                        "relative_orbit": probe.get("relative_orbit"),
                         "epsg": epsg,
-                        "width": int(unw_nu.shape[1]),
-                        "height": int(unw_nu.shape[0]),
-                        "geotransform": gt,
+                        "width": out_w,
+                        "height": out_h,
+                        "geotransform": out_gt,
                         "bperp_m": bperp_m,
-                        "has_conncomp": conncomp_nu is not None,
+                        "dem_available": pair_dem_available,
+                        "has_conncomp": conncomp_out is not None,
                         "conncomp_valid_ratio": round(conncomp_ratio, 6) if conncomp_ratio is not None else None,
                         "ionosphere_available": iono_available,
                         "ionosphere_applied": iono_applied,
@@ -1019,8 +1569,16 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
+        # Derive ionosphere warning strictly from real per-pair adaptation outcomes.
+        if apply_iono and iono_missing_count > 0:
+            warnings_list.append(
+                f"NISAR_GUNW_IONOSPHERE_MISSING: 已开启官方电离层相位屏改正，但有 {iono_missing_count}/{len(pair_records)} 对干涉图（极化 {selected_pol}）缺少 ionospherePhaseScreen，已保留原始解缠相位并显式降级标记。"
+            )
+
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "adapter_version": NISAR_ADAPTER_VERSION,
+            "raw_input_signature": raw_sig,
             "source_kind": "nisar_gunw",
             "band": band,
             "sar_group": sar_group,
@@ -1029,6 +1587,17 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
             "wavelength_m": wavelength_m,
             "center_frequency_hz": center_freq_hz,
             "epsg": epsg_final,
+            "dem_available": dem_available_any,
+            "alooks": alooks_final,
+            "rlooks": rlooks_final,
+            "ncorrlooks": ncorrlooks_final,
+            "center_line_utc": center_line_utc_final,
+            "pass_direction": preflight.get("pass_direction"),
+            "relative_orbit": preflight.get("relative_orbit"),
+            "common_bounds": common_bounds,
+            "common_dims": common_dims,
+            "pixel_size": pixel_size,
+            "output_files": sorted(output_files),
             "pair_count": len(pair_records),
             "epoch_dates": sorted(epochs_set),
             "apply_ionosphere_requested": apply_iono,
@@ -1042,12 +1611,21 @@ def mode_adapt_nisar_gunw(cfg: dict[str, Any]) -> dict[str, Any]:
             encoding="utf-8",
         )
 
-        # Atomic directory promotion: move previous adapted dir aside only after staging succeeds.
+        # Atomic directory promotion with guaranteed backup restoration on second-replace failure.
         backup_dir: Path | None = None
         if adapted_dir.exists():
             backup_dir = adapted_dir.parent / f".{adapted_dir.name}.old_{os.getpid()}_{os.urandom(3).hex()}"
             os.replace(adapted_dir, backup_dir)
-        os.replace(staging_dir, adapted_dir)
+        try:
+            os.replace(staging_dir, adapted_dir)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists():
+                try:
+                    os.replace(backup_dir, adapted_dir)
+                except OSError:
+                    # Leave backup_dir intact so previous data remains recoverable.
+                    pass
+            raise
         if backup_dir is not None and backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -1062,7 +1640,9 @@ def build_mintpy_inputs_from_nisar_adapted(
     adapted_dir: Path,
 ) -> dict[str, Any]:
     """Builds native MintPy `inputs/ifgramStack.h5` and `inputs/geometryGeo.h5` from
-    adapted North-Up GeoTIFF pairs preserving exact NISAR L/S-band wavelength."""
+    adapted North-Up GeoTIFF pairs preserving exact NISAR L/S-band wavelength and
+    all downstream MintPy metadata contracts (`ALOOKS`/`RLOOKS`/`NCORRLOOKS`,
+    `UTM_ZONE`, `X_UNIT`/`Y_UNIT`, `CENTER_LINE_UTC`)."""
     import h5py
     import numpy as np
     from osgeo import gdal
@@ -1085,14 +1665,53 @@ def build_mintpy_inputs_from_nisar_adapted(
         finally:
             ds = None
 
-    first = pairs[0]
-    first_dir = adapted_dir / first["pair_stem"]
-    ref_unw, ref_gt = _read_tif(first_dir / f"{first['pair_stem']}_unw_phase.tif")
-    height, width = ref_unw.shape
-    epsg = manifest.get("epsg")
+    epsg_raw = manifest.get("epsg")
+    epsg = int(epsg_raw) if epsg_raw is not None else None
+
+    # Compute true common intersection across all adapted GeoTIFFs (defense in depth).
+    metas: list[tuple[list[float], int, int]] = []
+    for rec in pairs:
+        stem = rec["pair_stem"]
+        pdir = adapted_dir / stem
+        arr, gt = _read_tif(pdir / f"{stem}_unw_phase.tif")
+        metas.append((gt, int(arr.shape[1]), int(arr.shape[0])))
+
+    bounds_list = [
+        (
+            gt[0],
+            gt[3] + h * gt[5],
+            gt[0] + w * gt[1],
+            gt[3],
+            abs(gt[1]),
+            abs(gt[5]),
+        )
+        for gt, w, h in metas
+    ]
+    inter_xmin = max(b[0] for b in bounds_list)
+    inter_ymin = max(b[1] for b in bounds_list)
+    inter_xmax = min(b[2] for b in bounds_list)
+    inter_ymax = min(b[3] for b in bounds_list)
+    ref_dx = min(b[4] for b in bounds_list)
+    ref_dy = min(b[5] for b in bounds_list)
+    if inter_xmax <= inter_xmin or inter_ymax <= inter_ymin or ref_dx <= 0 or ref_dy <= 0:
+        raise WorkerError(
+            "INSAR_NO_COMMON_OVERLAP",
+            "适配后的 NISAR L2 GUNW GeoTIFF 栅格之间没有空间公共重叠区域。",
+        )
+
+    width = max(1, int(round((inter_xmax - inter_xmin) / ref_dx)))
+    height = max(1, int(round((inter_ymax - inter_ymin) / ref_dy)))
+    ref_gt = [inter_xmin, ref_dx, 0.0, inter_ymax, 0.0, -ref_dy]
+
     wavelength = float(manifest.get("wavelength_m") or NISAR_NOMINAL_WAVELENGTH_M.get(manifest.get("band", "L"), 0.238403545))
     center_freq = float(manifest.get("center_frequency_hz") or (NISAR_SPEED_OF_LIGHT_M_S / wavelength))
-    orbit_dir = str(first.get("pass_direction") or "DESCENDING").upper()
+    orbit_dir = str(manifest.get("pass_direction") or pairs[0].get("pass_direction") or "DESCENDING").upper()
+    alooks = int(manifest.get("alooks") or 1)
+    rlooks = int(manifest.get("rlooks") or 1)
+    ncorrlooks = float(manifest.get("ncorrlooks") or (alooks * rlooks))
+    if not math.isfinite(ncorrlooks) or ncorrlooks <= 0.0:
+        ncorrlooks = float(max(1, alooks * rlooks))
+    center_line_utc = float(manifest.get("center_line_utc") if manifest.get("center_line_utc") is not None else 0.0)
 
     inputs_dir = mintpy_dir / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
@@ -1118,36 +1737,43 @@ def build_mintpy_inputs_from_nisar_adapted(
     for i, rec in enumerate(pairs):
         stem = rec["pair_stem"]
         pdir = adapted_dir / stem
-        unw_a, _ = _read_tif(pdir / f"{stem}_unw_phase.tif")
-        coh_a, _ = _read_tif(pdir / f"{stem}_corr.tif")
-        h_i, w_i = min(height, unw_a.shape[0]), min(width, unw_a.shape[1])
-        unw_stack[i, :h_i, :w_i] = unw_a[:h_i, :w_i]
-        coh_stack[i, :h_i, :w_i] = coh_a[:h_i, :w_i]
-        cc_path = pdir / f"{stem}_conncomp.tif"
-        if cc_stack is not None and cc_path.is_file():
-            cc_a, _ = _read_tif(cc_path)
-            cc_stack[i, :h_i, :w_i] = np.where(np.isfinite(cc_a[:h_i, :w_i]), cc_a[:h_i, :w_i], 0.0)
-        d1 = str(rec.get("date1") or "20260101")
-        d2 = str(rec.get("date2") or "20260113")
+        d1 = str(rec.get("date1") or "").strip()
+        d2 = str(rec.get("date2") or "").strip()
+        if not _is_valid_yyyymmdd(d1) or not _is_valid_yyyymmdd(d2):
+            raise WorkerError(
+                "NISAR_GUNW_INVALID_PAIR_DATES",
+                f"干涉对 `{stem}` 缺少合法的 8 位采集日期 (date1={d1!r}, date2={d2!r})。",
+            )
         dates[i, 0] = d1.encode("ascii")
         dates[i, 1] = d2.encode("ascii")
+
+        unw_a, unw_gt = _read_tif(pdir / f"{stem}_unw_phase.tif")
+        coh_a, coh_gt = _read_tif(pdir / f"{stem}_corr.tif")
+        unw_stack[i] = _reproject_array_to_grid(unw_a, unw_gt, epsg, ref_gt, width, height, nearest=False)
+        coh_stack[i] = _reproject_array_to_grid(coh_a, coh_gt, epsg, ref_gt, width, height, nearest=False)
+        cc_path = pdir / f"{stem}_conncomp.tif"
+        if cc_stack is not None and cc_path.is_file():
+            cc_a, cc_gt = _read_tif(cc_path)
+            cc_aligned = _reproject_array_to_grid(cc_a, cc_gt, epsg, ref_gt, width, height, nearest=True)
+            cc_stack[i] = np.where(np.isfinite(cc_aligned), cc_aligned, 0.0)
         if rec.get("bperp_m") is not None:
             bperp[i] = float(rec["bperp_m"])
 
         if not wrote_dem and (pdir / f"{stem}_dem.tif").is_file():
-            a, _ = _read_tif(pdir / f"{stem}_dem.tif")
-            dem_arr[:h_i, :w_i] = a[:h_i, :w_i]
+            a, gt_a = _read_tif(pdir / f"{stem}_dem.tif")
+            dem_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
             wrote_dem = True
         if not wrote_inc and (pdir / f"{stem}_lv_theta.tif").is_file():
-            a, _ = _read_tif(pdir / f"{stem}_lv_theta.tif")
-            inc_arr[:h_i, :w_i] = a[:h_i, :w_i]
+            a, gt_a = _read_tif(pdir / f"{stem}_lv_theta.tif")
+            inc_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
             wrote_inc = True
         if not wrote_az and (pdir / f"{stem}_lv_phi.tif").is_file():
-            a, _ = _read_tif(pdir / f"{stem}_lv_phi.tif")
-            az_arr[:h_i, :w_i] = a[:h_i, :w_i]
+            a, gt_a = _read_tif(pdir / f"{stem}_lv_phi.tif")
+            az_arr = _reproject_array_to_grid(a, gt_a, epsg, ref_gt, width, height, nearest=False)
             wrote_az = True
 
-    common_attrs = {
+    coord_unit = "degrees" if epsg == 4326 else "meters"
+    common_attrs: dict[str, str] = {
         "PROCESSOR": "nisar",
         "PLATFORM": "NISAR",
         "WAVELENGTH": f"{wavelength:.9f}",
@@ -1159,41 +1785,71 @@ def build_mintpy_inputs_from_nisar_adapted(
         "Y_FIRST": f"{ref_gt[3]:.8f}",
         "X_STEP": f"{ref_gt[1]:.8f}",
         "Y_STEP": f"{ref_gt[5]:.8f}",
+        "X_UNIT": coord_unit,
+        "Y_UNIT": coord_unit,
+        "ALOOKS": str(alooks),
+        "RLOOKS": str(rlooks),
+        "NCORRLOOKS": f"{ncorrlooks:.6f}",
+        "CENTER_LINE_UTC": f"{center_line_utc:.3f}",
+        "HEIGHT": f"{NISAR_NOMINAL_HEIGHT_M:.1f}",
+        "EARTH_RADIUS": f"{NISAR_EARTH_RADIUS_M:.1f}",
+        "RANGE_PIXEL_SIZE": f"{ref_dx:.6f}",
+        "AZIMUTH_PIXEL_SIZE": f"{ref_dy:.6f}",
         "DATA_TYPE": "float32",
         "UNIT": "radian",
         "NO_DATA_VALUE": "nan",
     }
     if epsg is not None:
-        common_attrs["EPSG"] = str(int(epsg))
+        common_attrs["EPSG"] = str(epsg)
+        utm_zone = _compute_utm_zone_from_epsg(epsg)
+        if utm_zone is not None:
+            common_attrs["UTM_ZONE"] = utm_zone
     all_dates = sorted({d.decode("ascii") for pair in dates for d in pair})
     if all_dates:
         common_attrs["START_DATE"] = all_dates[0]
         common_attrs["END_DATE"] = all_dates[-1]
 
-    tmp_ifgram = inputs_dir / f".ifgramStack.h5.{os.getpid()}.tmp"
-    with h5py.File(tmp_ifgram, "w") as f:
-        for k, v in common_attrs.items():
-            f.attrs[k] = v
-        f.attrs["FILE_TYPE"] = "ifgramStack"
-        f.create_dataset("unwrapPhase", data=unw_stack, dtype=np.float32)
-        f.create_dataset("coherence", data=coh_stack, dtype=np.float32)
-        if cc_stack is not None:
-            f.create_dataset("connectComponent", data=cc_stack, dtype=np.float32)
-        f.create_dataset("date", data=dates)
-        f.create_dataset("bperp", data=bperp, dtype=np.float32)
-        f.create_dataset("dropIfgram", data=drop_ifgram, dtype=np.bool_)
-    os.replace(tmp_ifgram, ifgram_path)
+    tmp_ifgram = inputs_dir / f".ifgramStack.h5.{os.getpid()}_{os.urandom(3).hex()}.tmp"
+    tmp_geom = inputs_dir / f".geometryGeo.h5.{os.getpid()}_{os.urandom(3).hex()}.tmp"
+    try:
+        with h5py.File(tmp_ifgram, "w") as f:
+            for k, v in common_attrs.items():
+                f.attrs[k] = v
+            f.attrs["FILE_TYPE"] = "ifgramStack"
+            f.create_dataset("unwrapPhase", data=unw_stack, dtype=np.float32)
+            f.create_dataset("coherence", data=coh_stack, dtype=np.float32)
+            if cc_stack is not None:
+                f.create_dataset("connectComponent", data=cc_stack, dtype=np.float32)
+            f.create_dataset("date", data=dates)
+            f.create_dataset("bperp", data=bperp, dtype=np.float32)
+            f.create_dataset("dropIfgram", data=drop_ifgram, dtype=np.bool_)
 
-    tmp_geom = inputs_dir / f".geometryGeo.h5.{os.getpid()}.tmp"
-    with h5py.File(tmp_geom, "w") as f:
-        for k, v in common_attrs.items():
-            f.attrs[k] = v
-        f.attrs["FILE_TYPE"] = "geometry"
-        f.attrs["UNIT"] = "m"
-        f.create_dataset("height", data=dem_arr, dtype=np.float32)
-        f.create_dataset("incidenceAngle", data=inc_arr, dtype=np.float32)
-        f.create_dataset("azimuthAngle", data=az_arr, dtype=np.float32)
-    os.replace(tmp_geom, geom_path)
+        with h5py.File(tmp_geom, "w") as f:
+            for k, v in common_attrs.items():
+                f.attrs[k] = v
+            f.attrs["FILE_TYPE"] = "geometry"
+            f.attrs["UNIT"] = "m"
+            f.create_dataset("height", data=dem_arr, dtype=np.float32)
+            f.create_dataset("incidenceAngle", data=inc_arr, dtype=np.float32)
+            f.create_dataset("azimuthAngle", data=az_arr, dtype=np.float32)
+
+        # Validate both temporary HDF5 outputs exist and are readable before promoting either.
+        with h5py.File(tmp_ifgram, "r") as f_chk:
+            if f_chk["unwrapPhase"].shape != (n, height, width):
+                raise WorkerError("NISAR_GUNW_HDF5_INVALID", "生成的 ifgramStack.h5 维度校验失败。")
+        with h5py.File(tmp_geom, "r") as g_chk:
+            if g_chk["height"].shape != (height, width):
+                raise WorkerError("NISAR_GUNW_HDF5_INVALID", "生成的 geometryGeo.h5 维度校验失败。")
+
+        _promote_file_pair_atomically(tmp_ifgram, ifgram_path, tmp_geom, geom_path)
+    except Exception:
+        for tp in (tmp_ifgram, tmp_geom):
+            if tp.exists():
+                try:
+                    tp.unlink()
+                except OSError:
+                    pass
+        raise
 
     return {
         "ifgram_stack_path": str(ifgram_path),
@@ -1201,6 +1857,7 @@ def build_mintpy_inputs_from_nisar_adapted(
         "wavelength_m": wavelength,
         "pair_count": n,
         "epoch_count": len(all_dates),
+        "dem_available": wrote_dem,
     }
 
 
@@ -2073,7 +2730,7 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
     if mintpy_dir.name == "mintpy":
         workspace_root = mintpy_dir.parent
         if workspace_root != mintpy_dir and not workspace_root.is_symlink():
-            for subdir_name in ("interferograms", "aligned", "GACOS"):
+            for subdir_name in ("interferograms", "aligned", "GACOS", "nisar_gunw_adapted"):
                 managed_dir = workspace_root / subdir_name
                 if not managed_dir.is_symlink() and managed_dir.is_dir():
                     remove_appledouble_sidecars(managed_dir)
