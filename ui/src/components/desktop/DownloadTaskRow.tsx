@@ -56,6 +56,7 @@ import {
   isDownloadSpeedStale,
   isNisarSubsetTaskLike,
   pauseReasonLine,
+  taskBboxCenter,
   resolveTaskEffectiveTotalBytes,
   STALE_SPEED_IDLE_MS,
   taskCardSizeLine,
@@ -115,6 +116,8 @@ import {
 } from "./downloadFilterLogic.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
+import { BurstLocal2SafeActionBar } from "./BurstLocal2SafeActionBar.tsx";
+import { CompletedTaskRasterProbe } from "./CompletedTaskRasterProbe.tsx";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
 
 interface OrbitTaskPage {
@@ -2332,6 +2335,20 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
               </button>
             </div>
           )}
+          <BurstLocal2SafeActionBar task={task} compact />
+          {!isGacosWebform &&
+            task.status === "completed" &&
+            outputDir !== null &&
+            !String(task.category).includes("orbit") && (() => {
+              const center = taskBboxCenter(task.bbox);
+              return (
+                <CompletedTaskRasterProbe
+                  sourcePath={outputDir}
+                  defaultLon={center?.lon ?? null}
+                  defaultLat={center?.lat ?? null}
+                />
+              );
+            })()}
           {isIndependentOrbit ? (
             <>
               {independentOrbitRows()}

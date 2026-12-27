@@ -1,0 +1,20 @@
+[package]
+name = "insar-burst-l2"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95.0"
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Sentinel-1 single-burst TOPS D-InSAR interferometry engine with exact Range-Doppler geometry, GeoTIFF DEM coupling, and scientific preview generation."
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+insar-s1-safe = { path = "../insar-s1-safe" }
+num-complex = "0.4"
+png = "0.17"
+quick-xml = "0.41"
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"

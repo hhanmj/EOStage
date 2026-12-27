@@ -1,0 +1,86 @@
+[
+  {
+    "id": "asf-hyp3-docs",
+    "title": "ASF HyP3 官方文档",
+    "topics": ["hyp3", "on-demand", "insar", "jobs"],
+    "url": "https://hyp3-docs.asf.alaska.edu/",
+    "summary": "ASF 按需 InSAR/对地观测处理服务 HyP3 的功能、产品类型与作业提交说明。"
+  },
+  {
+    "id": "hyp3-products",
+    "title": "HyP3 产品说明",
+    "topics": ["hyp3", "insar", "products"],
+    "url": "https://hyp3-docs.asf.alaska.edu/products/",
+    "summary": "HyP3 InSAR、offset 等产品格式、参数与质量说明。"
+  },
+  {
+    "id": "hyp3-api",
+    "title": "ASF HyP3 API",
+    "topics": ["hyp3", "api", "jobs", "credits"],
+    "url": "https://hyp3-api.asf.alaska.edu/",
+    "summary": "HyP3 REST API 端点、作业状态与配额/积分查询的权威入口。"
+  },
+  {
+    "id": "earthdata-login",
+    "title": "NASA Earthdata Login",
+    "topics": ["earthdata", "auth", "token", "eula"],
+    "url": "https://urs.earthdata.nasa.gov/",
+    "summary": "Earthdata 身份认证、令牌管理与应用授权的官方门户。"
+  },
+  {
+    "id": "earthdata-login-guide",
+    "title": "Earthdata 登录与 .netrc 指南",
+    "topics": ["earthdata", "guide", "netrc"],
+    "url": "https://www.earthdata.nasa.gov/learn",
+    "summary": "Earthdata Login 账号、.netrc 与令牌配置说明（未验证：NASA 站点对自动抓取可能返回 403）。"
+  },
+  {
+    "id": "asf-vertex",
+    "title": "ASF Vertex 数据检索",
+    "topics": ["asf", "sentinel-1", "search"],
+    "url": "https://search.asf.alaska.edu/",
+    "summary": "ASF 数据检索与下载门户，支持 Sentinel-1 等 SAR 数据筛选。"
+  },
+  {
+    "id": "mintpy-docs",
+    "title": "MintPy 官方文档",
+    "topics": ["mintpy", "timeseries", "inversion"],
+    "url": "https://mintpy.readthedocs.io/",
+    "summary": "MintPy 时序 InSAR 反演、参考点与误差校正的权威文档。"
+  },
+  {
+    "id": "mintpy-repo",
+    "title": "MintPy 源码仓库",
+    "topics": ["mintpy", "github", "smallbaseline"],
+    "url": "https://github.com/insarlab/MintPy",
+    "summary": "MintPy 源代码、示例与问题追踪入口。"
+  },
+  {
+    "id": "isce2-repo",
+    "title": "ISCE2 源码仓库",
+    "topics": ["isce2", "insar", "processor"],
+    "url": "https://github.com/isce-framework/isce2",
+    "summary": "ISCE2 InSAR 处理器源代码、文档与发布入口。"
+  },
+  {
+    "id": "aria-tools",
+    "title": "ARIA-tools",
+    "topics": ["aria", "insar", "gacos", "troposphere"],
+    "url": "https://github.com/aria-tools/ARIA-tools",
+    "summary": "ARIA 产品下载、大气校正与 GACOS 集成的官方工具。"
+  },
+  {
+    "id": "sentinel1-sentiwiki",
+    "title": "Sentinel-1 任务与产品 (SentiWiki)",
+    "topics": ["sentinel-1", "esa", "product"],
+    "url": "https://sentiwiki.copernicus.eu/web/sentinel-1",
+    "summary": "ESA Sentinel-1 任务、成像模式与产品规范的权威百科。"
+  },
+  {
+    "id": "copernicus-dataspace-docs",
+    "title": "Copernicus Data Space 文档",
+    "topics": ["sentinel-1", "copernicus", "access"],
+    "url": "https://documentation.dataspace.copernicus.eu/",
+    "summary": "Copernicus Sentinel 数据访问、处理与 API 的官方文档。"
+  }
+]

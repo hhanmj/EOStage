@@ -161,7 +161,7 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, eleva
 - [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via optional staged native GDAL/PROJ runtime
 - [x] **GeoAgent & extensions:** plain-language search, controlled web search/fetch with SSRF protection (pre-DNS IP pinning on direct and user-supplied URLs) and `SourceLedger` citations, and local spatial analysis on the map, plus skills, MCP connectors, and `.zip` plugins
 - [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows & macOS)
-- [ ] **Cloud InSAR processing & deformation viewer:** ASF HyP3 on-demand interferometry and MintPy velocity / point time-series map overlay *(in progress)*
+- [ ] **InSAR processing & deformation viewer:** cloud ASF HyP3 on-demand interferometry and local MintPy velocity / point time-series map overlay *(in progress)*
 - [ ] **3D Earth & satellite orbit situational stage:** live orbit tracks, solar terminator, and historical footprint timeline *(in progress; 2D/3D basemap toggle with free terrain, smooth decoupled 3D zoom, and free bearing shipped)*
 - [x] **In-app auto-updates** with SHA-256 checksum verification of downloaded packages
 - [x] **New data sources:** OPERA RTC-S1, MPC S1 RTC, GEM Active Faults, and Bhoonidhi

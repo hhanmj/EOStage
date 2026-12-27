@@ -149,7 +149,7 @@ export function SpSelect({
         onClick={() => !disabled && setIsOpen((prev) => !prev)}
         className={cn(
           "w-full rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text flex items-center justify-between gap-1.5 transition-colors duration-fast outline-none",
-          "hover:bg-sp-hover focus-visible:border-sp-accent focus-visible:ring-1 focus-visible:ring-sp-accent",
+          "hover:bg-sp-hover focus-visible:border-sp-text/40 focus-visible:ring-2 focus-visible:ring-sp-text/15",
           disabled && "opacity-50 cursor-not-allowed hover:bg-sp-surface",
           sizeClasses,
           triggerClassName

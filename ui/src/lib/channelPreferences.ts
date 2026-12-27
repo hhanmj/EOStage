@@ -9,6 +9,7 @@ import {
   loadAgentDisabledItemsBackend,
   saveAgentDisabledItemsBackend,
 } from "./bridge.ts";
+import { notifyChannelsChanged } from "@/shell/api/agentChannelsEvents";
 
 const DISABLED_PROVIDERS_KEY = "eostage.channels.disabledProviders.v1";
 const DISABLED_MODELS_KEY = "eostage.channels.disabledModels.v1";
@@ -60,17 +61,17 @@ export function loadAllDisabledModelKeys(): string[] {
 
 export async function syncDisabledPreferencesToBackend(
   overrideSkills?: string[]
-): Promise<void> {
+): Promise<boolean> {
   const disabledProviders = Object.entries(loadDisabledProviders())
     .filter(([, v]) => Boolean(v))
     .map(([k]) => k);
   const disabledModels = loadAllDisabledModelKeys();
   const disabledSkills = overrideSkills ?? Array.from(loadDisabledSkillIds());
-  await saveAgentDisabledItemsBackend({
+  return await saveAgentDisabledItemsBackend({
     disabled_providers: disabledProviders,
     disabled_models: disabledModels,
     disabled_skills: disabledSkills,
-  }).catch(() => {});
+  }).catch(() => false);
 }
 
 export const CHANNEL_PREFERENCES_CHANGED_EVENT = "eostage:channel-preferences-changed";
@@ -141,7 +142,7 @@ export async function persistProviderEnabled(channelId: string, enabled: boolean
     window.localStorage.setItem(DISABLED_PROVIDERS_KEY, JSON.stringify(map));
   }
   notifyPreferencesChanged();
-  void syncDisabledPreferencesToBackend();
+  if (await syncDisabledPreferencesToBackend()) notifyChannelsChanged();
 }
 
 export async function persistModelEnabled(
@@ -180,5 +181,5 @@ export async function persistModelEnabled(
   }
   window.localStorage.setItem(DISABLED_MODELS_KEY, JSON.stringify(all));
   notifyPreferencesChanged();
-  void syncDisabledPreferencesToBackend();
+  if (await syncDisabledPreferencesToBackend()) notifyChannelsChanged();
 }

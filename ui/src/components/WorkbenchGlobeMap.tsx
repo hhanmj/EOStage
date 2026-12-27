@@ -9,6 +9,8 @@ import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { sampleMapLibreMetersPerPixel as computeMapLibreMetersPerPixel } from "@/lib/mapScale";
 import { isUiSmokeMode, markUiSmoke } from "@/lib/uiSmoke";
 import {
+  type GlobeExternalVectorLayer,
+  type GlobeExternalVectorPointStyle,
   type GlobeExtraVectorLayer,
   type GlobeGeeRasterLayer,
   type GlobeLayers,
@@ -579,9 +581,33 @@ function normalizeVectorGeoJson(raw: unknown): FeatureCollection {
   return { type: "FeatureCollection", features: [] };
 }
 
+/**
+ * Builds a MapLibre expression that picks a value per `properties.kind`.
+ * Falls back to the kind-less point style, then to the caller default.
+ */
+function externalVectorKindExpression(
+  points: readonly GlobeExternalVectorPointStyle[] | undefined,
+  pick: (style: GlobeExternalVectorPointStyle) => string | number,
+  fallback: string | number,
+): string | number | unknown[] {
+  const kinded = (points ?? []).filter(
+    (style): style is GlobeExternalVectorPointStyle & { kind: string } =>
+      typeof style.kind === "string" && style.kind.length > 0,
+  );
+  const defaultStyle = (points ?? []).find((style) => !style.kind);
+  const defaultValue = defaultStyle ? pick(defaultStyle) : fallback;
+  if (kinded.length === 0) return defaultValue;
+  return [
+    "match",
+    ["get", "kind"],
+    ...kinded.flatMap((style) => [style.kind, pick(style)]),
+    defaultValue,
+  ];
+}
+
 function syncExternalVectors(
   map: MapLibreMap,
-  vectors: readonly { id: string; geojson: unknown; opacity: number }[],
+  vectors: readonly GlobeExternalVectorLayer[],
   activeIds: Set<string>,
   prefix = "globe-external-vector:",
   colors = { fill: "#8b5cf6", line: "#8b5cf6", point: "#8b5cf6" },
@@ -598,10 +624,23 @@ function syncExternalVectors(
     const fillId = sourceId;
     const outlineId = `${sourceId}-outline`;
     const pointId = `${sourceId}-point`;
+    const labelId = `${sourceId}-label`;
     nextIds.add(sourceId);
     const data = normalizeVectorGeoJson(vec.geojson);
     const opacity = Math.max(0, Math.min(1, vec.opacity ?? 1));
     const fillOpacity = opacity * 0.35;
+    const pointColor = externalVectorKindExpression(vec.points, (style) => style.color, colors.point);
+    const pointRadius = externalVectorKindExpression(vec.points, (style) => style.radius, 5);
+    const pointStrokeColor = externalVectorKindExpression(
+      vec.points,
+      (style) => style.strokeColor ?? "#ffffff",
+      "#ffffff",
+    );
+    const pointStrokeWidth = externalVectorKindExpression(
+      vec.points,
+      (style) => style.strokeWidth ?? 1.5,
+      1.5,
+    );
 
     const existing = map.getSource(sourceId);
     if (existing?.type === "geojson") {
@@ -643,11 +682,11 @@ function syncExternalVectors(
           source: sourceId,
           filter: ["==", ["geometry-type"], "Point"],
           paint: {
-            "circle-radius": 5,
-            "circle-color": colors.point,
+            "circle-radius": pointRadius as never,
+            "circle-color": pointColor as never,
             "circle-opacity": opacity,
-            "circle-stroke-color": "#ffffff",
-            "circle-stroke-width": 1.5,
+            "circle-stroke-color": pointStrokeColor as never,
+            "circle-stroke-width": pointStrokeWidth as never,
           },
         },
         anchor,
@@ -655,11 +694,47 @@ function syncExternalVectors(
     } else {
       map.setPaintProperty(pointId, "circle-opacity", opacity);
     }
+    if (vec.label) {
+      const labelFilter = (
+        vec.label.kinds && vec.label.kinds.length > 0
+          ? [
+              "all",
+              ["==", ["geometry-type"], "Point"],
+              ["in", ["get", "kind"], ["literal", [...vec.label.kinds]]],
+            ]
+          : ["==", ["geometry-type"], "Point"]
+      ) as never;
+      if (!map.getLayer(labelId)) {
+        map.addLayer(
+          {
+            id: labelId,
+            type: "symbol",
+            source: sourceId,
+            filter: labelFilter,
+            layout: {
+              "text-field": ["to-string", ["get", vec.label.field]],
+              "text-size": vec.label.size ?? 11,
+              "text-offset": [...(vec.label.offset ?? [0, -1.25])],
+              "text-anchor": "bottom",
+              "text-allow-overlap": true,
+              "text-ignore-placement": true,
+            },
+            paint: {
+              "text-color": vec.label.color,
+              "text-halo-color": vec.label.haloColor ?? "#ffffff",
+              "text-halo-width": 2.2,
+              "text-halo-blur": 0.5,
+            },
+          },
+          anchor,
+        );
+      }
+    }
   }
 
   for (const staleId of Array.from(activeIds)) {
     if (nextIds.has(staleId)) continue;
-    for (const lid of [`${staleId}-point`, `${staleId}-outline`, staleId]) {
+    for (const lid of [`${staleId}-label`, `${staleId}-point`, `${staleId}-outline`, staleId]) {
       if (map.getLayer(lid)) map.removeLayer(lid);
     }
     if (map.getSource(staleId)) map.removeSource(staleId);
@@ -979,6 +1054,7 @@ export function WorkbenchGlobeMap({
   hoverStore = null,
   swipePosition,
   onSceneSelect,
+  onMapClick,
   onSceneDoubleClick,
   onSceneHover,
   onAoiHover,
@@ -1006,6 +1082,9 @@ export function WorkbenchGlobeMap({
   isVisible = true,
   resizeSuspended = false,
   focusBoundsRequest = null,
+  focusPadding,
+  focusMaxZoom,
+  focusDurationMs,
   onError,
 }: {
   projection?: MapLibreProjectionType;
@@ -1023,6 +1102,7 @@ export function WorkbenchGlobeMap({
   hoverStore?: SceneHoverStore | null;
   swipePosition?: number;
   onSceneSelect?: (sceneId: string) => void;
+  onMapClick?: (lat: number, lng: number) => void;
   onSceneDoubleClick?: (sceneId: string) => void;
   onSceneHover?: (sceneId: string | null, point: { x: number; y: number } | null) => void;
   onAoiHover?: (point: { x: number; y: number } | null) => void;
@@ -1069,6 +1149,9 @@ export function WorkbenchGlobeMap({
   isVisible?: boolean;
   resizeSuspended?: boolean;
   focusBoundsRequest?: { bbox: Bbox; nonce?: number; seq?: number } | null;
+  focusPadding?: { top: number; right: number; bottom: number; left: number };
+  focusMaxZoom?: number;
+  focusDurationMs?: number;
   onError?: () => void;
 }) {
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -1151,6 +1234,7 @@ export function WorkbenchGlobeMap({
   const drawActiveRef = useRef(drawActive);
   const pointerRef = useRef<[number, number] | null | undefined>(undefined);
   const onSceneSelectRef = useRef(onSceneSelect);
+  const onMapClickRef = useRef(onMapClick);
   const onSceneDoubleClickRef = useRef(onSceneDoubleClick);
   const onSceneHoverRef = useRef(onSceneHover);
   const onAoiHoverRef = useRef(onAoiHover);
@@ -1201,6 +1285,7 @@ export function WorkbenchGlobeMap({
   drawModeRef.current = drawMode;
   drawActiveRef.current = drawActive;
   onSceneSelectRef.current = onSceneSelect;
+  onMapClickRef.current = onMapClick;
   onSceneDoubleClickRef.current = onSceneDoubleClick;
   onSceneHoverRef.current = onSceneHover;
   onAoiHoverRef.current = onAoiHover;
@@ -1243,15 +1328,19 @@ export function WorkbenchGlobeMap({
     pendingZoomTargetRef.current = null;
     const container = map.getContainer?.();
     const width = container?.clientWidth || 640;
+    const effectivePadding = focusPadding ?? FOCUS_FIT_PADDING;
+    const effectiveMaxZoom = focusMaxZoom ?? 13;
+    const reduced = durationOverride === 0 || prefersReducedMotion();
+    const effectiveDuration = durationOverride ?? (reduced ? 0 : focusDurationMs);
     const isMercator = projectionRef.current === "mercator";
     const cmd = computeSceneFocusCamera({
       bbox: targetBbox,
       geojson,
       currentBearing: isMercator ? 0 : map.getBearing(),
       width,
-      maxZoom: 13,
-      padding: FOCUS_FIT_PADDING,
-      reducedMotion: durationOverride === 0 || prefersReducedMotion(),
+      maxZoom: effectiveMaxZoom,
+      padding: effectivePadding,
+      reducedMotion: reduced,
     });
     if (!cmd) return;
     const targetBearing = isMercator ? 0 : cmd.bearing;
@@ -1262,7 +1351,7 @@ export function WorkbenchGlobeMap({
         zoom: cmd.zoom,
         bearing: targetBearing,
         ...mercatorPitch,
-        duration: durationOverride ?? cmd.duration,
+        duration: effectiveDuration ?? cmd.duration,
       });
     } else if (cmd.kind === "fitBounds") {
       map.fitBounds(cmd.bounds, {
@@ -1270,17 +1359,17 @@ export function WorkbenchGlobeMap({
         maxZoom: cmd.maxZoom,
         bearing: targetBearing,
         ...mercatorPitch,
-        duration: durationOverride ?? cmd.duration,
+        duration: effectiveDuration ?? cmd.duration,
       });
     } else {
       map.fitBounds(
         [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
         {
-          padding: FOCUS_FIT_PADDING,
-          maxZoom: 13,
+          padding: effectivePadding,
+          maxZoom: effectiveMaxZoom,
           bearing: isMercator ? 0 : map.getBearing(),
           ...mercatorPitch,
-          duration: durationOverride ?? 0,
+          duration: effectiveDuration ?? 0,
         },
       );
     }
@@ -1295,7 +1384,7 @@ export function WorkbenchGlobeMap({
         north: targetBbox.north,
       },
     });
-  }, []);
+  }, [focusDurationMs, focusMaxZoom, focusPadding]);
 
   const syncRasterImages = useCallback(
     (map: MapLibreMap, images: readonly GlobeRasterOverlay[]) => {
@@ -1870,6 +1959,11 @@ export function WorkbenchGlobeMap({
           onMapProbeClickRef.current({ lon: coord[0], lat: coord[1], point: event.point, queriedFeatures });
           return;
         }
+        if (onMapClickRef.current) {
+          onMapClickRef.current(coord[1], coord[0]);
+          return;
+        }
+        if (drawActiveRef.current) return;
         if (!styleReadyRef.current) return;
         if (onVectorFeatureClickRef.current && typeof map.queryRenderedFeatures === "function") {
           const vectorLayerIds = collectVectorInspectorLayerIds();

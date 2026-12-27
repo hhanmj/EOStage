@@ -1180,7 +1180,8 @@ export function buildSendContext(
   aoi: { label?: string; name?: string; geometry: unknown } | null,
   timeRange: { start: string | null; end: string | null } | null,
   source: string | null,
-  model?: AgentSendContext["model"]
+  model?: AgentSendContext["model"],
+  insarContext?: AgentSendContext["insar_context"],
 ): AgentSendContext {
   return {
     aoi:
@@ -1198,6 +1199,9 @@ export function buildSendContext(
       : null,
     source: source ?? null,
     ...(model ? { model } : {}),
+    // WS1: the passive process snapshot travels as its own read-only field;
+    // it is never folded into `source` or the user text.
+    ...(insarContext ? { insar_context: insarContext } : {}),
   };
 }
 

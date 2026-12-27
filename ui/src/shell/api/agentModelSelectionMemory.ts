@@ -77,15 +77,22 @@ export function loadSessionModelSelections(): SessionSelectionMap {
  * Persist one conversation's selection. Only that conversation's entry is
  * written; the global default follows the latest choice so a brand-new
  * conversation still inherits what the user is currently using.
+ *
+ * Pass `{ updateGlobal: false }` when the write must stay scoped to that
+ * conversation (e.g. sending from a saved or ephemeral floating session must
+ * never replace the global draft default).
  */
 export function saveSessionModelSelection(
   sessionId: string | null,
   selection: AgentModelSelection | null,
+  options: { updateGlobal?: boolean } = {},
 ): void {
   const key = sessionId || GLOBAL_MODEL_SESSION_KEY;
   const { map } = readStorageMap();
   map[key] = selection;
-  map[GLOBAL_MODEL_SESSION_KEY] = selection;
+  if (options.updateGlobal !== false) {
+    map[GLOBAL_MODEL_SESSION_KEY] = selection;
+  }
   writeStorageMap(map);
 }
 
