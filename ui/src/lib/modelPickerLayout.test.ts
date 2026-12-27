@@ -67,7 +67,12 @@ test("model picker uses a single w-[320px] card with strict fixed heights and ze
 test("model picker preserves widened trigger label for long model names", () => {
   assert.match(
     source,
-    /max-w-\[220px\] sm:max-w-\[260px\]/,
-    "trigger container and label must preserve widened max-w-[220px] sm:max-w-[260px]",
+    /max-w-\[220px\] @min-\[480px\]:max-w-\[240px\] @min-\[680px\]:max-w-\[260px\]/,
+    "trigger container must preserve container-query widened max-w-[220px]..260px",
+  );
+  assert.match(
+    source,
+    /data-testid="agent-model-picker-label"[\s\S]*?title=\{fullLabel\}/,
+    "trigger label must keep full model title tooltip",
   );
 });
