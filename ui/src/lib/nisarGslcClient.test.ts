@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  NISAR_GSLC_ALL_ERROR_CODES,
   NISAR_GSLC_ERROR_CODES,
+  NISAR_GSLC_EXTRACTOR_ERROR_CODES,
   NISAR_GSLC_PROGRESS_EVENT,
   extractNisarGslcErrorCode,
+  isNisarGslcAllErrorCode,
   isNisarGslcErrorCode,
   isTauriDesktopHost,
   listenNisarGslcProgress,
@@ -17,16 +20,27 @@ import {
   type NisarGslcTransport,
 } from "./nisarGslcClient.ts";
 
-test("NISAR GSLC error code guards recognize all 6 fail-closed codes", () => {
+test("NISAR GSLC error code guards recognize all 6 grid codes and 3 extractor codes", () => {
   assert.equal(NISAR_GSLC_ERROR_CODES.length, 6);
+  assert.equal(NISAR_GSLC_EXTRACTOR_ERROR_CODES.length, 3);
+  assert.equal(NISAR_GSLC_ALL_ERROR_CODES.length, 9);
+
   for (const code of NISAR_GSLC_ERROR_CODES) {
     assert.equal(isNisarGslcErrorCode(code), true);
+    assert.equal(isNisarGslcAllErrorCode(code), true);
     assert.equal(extractNisarGslcErrorCode(code), code);
     assert.equal(extractNisarGslcErrorCode(new Error(`backend rejected: ${code}`)), code);
     assert.equal(extractNisarGslcErrorCode({ error_code: code }), code);
     assert.equal(extractNisarGslcErrorCode({ code }), code);
   }
+  for (const code of NISAR_GSLC_EXTRACTOR_ERROR_CODES) {
+    assert.equal(isNisarGslcErrorCode(code), false);
+    assert.equal(isNisarGslcAllErrorCode(code), true);
+    assert.equal(extractNisarGslcErrorCode(new Error(`${code}: detail`)), code);
+    assert.equal(extractNisarGslcErrorCode({ error_code: code }), code);
+  }
   assert.equal(isNisarGslcErrorCode("UNKNOWN_ERROR"), false);
+  assert.equal(isNisarGslcAllErrorCode("UNKNOWN_ERROR"), false);
   assert.equal(extractNisarGslcErrorCode(new Error("generic failure")), null);
 });
 
@@ -92,18 +106,44 @@ test("forwards typed IPC payloads for preflight, single pair, and SBAS", async (
     output_dir: "/proj/03_Ifg_Stacks/nisar_gslc_20260112_20260124_A_HH",
     mintpy_pair_dir: "/proj/03_Ifg_Stacks/nisar_gslc_20260112_20260124_A_HH/mintpy",
     qc_report: {
+      schema_version: 1,
       epsg: 32645,
-      wavelength_m: 0.2384035,
-      dx_m: 40,
-      dy_m: -40,
-      overlap_width: 256,
-      overlap_height: 256,
+      origin_m: [499_990, 3_100_010],
+      pixel_scale_m: [40, 40],
+      output_shape: [256, 256],
       overlap_ratio: 0.94,
+      wavelength_m: 0.2384035,
+      pass_direction: "ASCENDING",
+      frequency: "A",
+      polarization: "HH",
+      master_date: "20260112",
+      secondary_date: "20260124",
       temporal_baseline_days: 12,
+      wgs84_bbox: [87.0, 28.0, 87.2, 28.2],
+      valid_pixel_ratio: 0.96,
       mean_coherence: 0.78,
-      valid_pixel_fraction: 0.96,
-      unwrap_method: "mcf",
+      goldstein_mean_alpha: 0.45,
+      unwrap_qc: {
+        unwrapper: "mcf",
+        unwrap_method: "mcf",
+        unwrapped_valid_ratio: 0.95,
+        residue_count: 12,
+        residue_density: 0.0002,
+        connected_components: 1,
+        main_component_ratio: 1.0,
+        re_wrapped_rmse_rad: 0.012,
+        reference_pixel: [128, 128],
+        reference_latlon: [28.1, 87.1],
+        reference_wrapped_phase_rad: 0.0,
+        los_min_mm: -25.0,
+        los_max_mm: 18.0,
+        los_mean_mm: -1.2,
+        los_p98_abs_mm: 22.5,
+      },
+      mintpy_pair_stem: "NISAR_20260112T001530_20260124T001530_A_HHP012",
       warnings: [],
+      total_elapsed_ms: 420,
+      artifacts: [],
     },
     wgs84_bbox: [87.0, 28.0, 87.2, 28.2],
   };
@@ -154,6 +194,10 @@ test("forwards typed IPC payloads for preflight, single pair, and SBAS", async (
     transport,
   );
   assert.equal(pair.qc_report.mean_coherence, 0.78);
+  assert.deepEqual(pair.qc_report.output_shape, [256, 256]);
+  assert.deepEqual(pair.qc_report.pixel_scale_m, [40, 40]);
+  assert.equal(pair.qc_report.valid_pixel_ratio, 0.96);
+  assert.equal(pair.qc_report.unwrap_qc.unwrap_method, "mcf");
   assert.equal(calls[1]?.command, "run_nisar_gslc_pair");
 
   const sbas = await runNisarGslcSbas(
@@ -161,6 +205,8 @@ test("forwards typed IPC payloads for preflight, single pair, and SBAS", async (
       epoch_h5_paths: ["/data/e1.h5", "/data/e2.h5", "/data/e3.h5"],
       frequency: "B",
       polarization: "VV",
+      conda_env_path: "/opt/conda/envs/eostage-insar",
+      goldstein_enabled: true,
       k_nearest: 2,
       resume_skip_valid: true,
     },
@@ -170,7 +216,7 @@ test("forwards typed IPC payloads for preflight, single pair, and SBAS", async (
   assert.equal(calls[2]?.command, "run_nisar_gslc_sbas");
 });
 
-test("fail-closed client validation rejects cross-pol and invalid SBAS epochs", async () => {
+test("fail-closed client validation rejects cross-pol, out-of-range WGS84 AOI, and blank SBAS paths", async () => {
   const noopTransport: NisarGslcTransport = {
     invoke: async () => {
       throw new Error("should not be called");
@@ -188,7 +234,22 @@ test("fail-closed client validation rejects cross-pol and invalid SBAS epochs", 
         },
         noopTransport,
       ),
-    /NISAR_GSLC_POL_UNSUPPORTED/,
+    (err: unknown) => extractNisarGslcErrorCode(err) === "NISAR_GSLC_POL_UNSUPPORTED",
+  );
+
+  await assert.rejects(
+    () =>
+      preflightNisarGslcPair(
+        {
+          master_h5: "/data/m.h5",
+          secondary_h5: "/data/s.h5",
+          frequency: "A",
+          polarization: "HH",
+          aoi_wgs84_bbox: [-190, 10, 10, 20],
+        },
+        noopTransport,
+      ),
+    (err: unknown) => extractNisarGslcErrorCode(err) === "NISAR_GSLC_INVALID_AOI",
   );
 
   await assert.rejects(
@@ -202,6 +263,19 @@ test("fail-closed client validation rejects cross-pol and invalid SBAS epochs", 
         noopTransport,
       ),
     /at least 2/,
+  );
+
+  await assert.rejects(
+    () =>
+      runNisarGslcSbas(
+        {
+          epoch_h5_paths: ["/data/e1.h5", "   "],
+          frequency: "A",
+          polarization: "HH",
+        },
+        noopTransport,
+      ),
+    /non-empty/,
   );
 });
 

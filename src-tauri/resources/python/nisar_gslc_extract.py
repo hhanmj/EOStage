@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Optional, Tuple
 
 SPEED_OF_LIGHT_M_S = 299792458.0
@@ -22,6 +23,8 @@ ALLOWED_FREQUENCIES = ("A", "B")
 ALLOWED_COPOL = ("HH", "VV")
 DEFAULT_MAX_PIXELS = 64_000_000
 STRIP_ROWS = 512
+STRIP_MAX_PIXELS = 4_000_000
+SPACING_UNIFORMITY_REL_TOL = 1e-4
 
 ERR_CRS_MISMATCH = "NISAR_GSLC_CRS_MISMATCH"
 ERR_POL_UNSUPPORTED = "NISAR_GSLC_POL_UNSUPPORTED"
@@ -80,8 +83,7 @@ def is_valid_utm_epsg(epsg: int) -> bool:
     return (32601 <= epsg <= 32660) or (32701 <= epsg <= 32760)
 
 
-def _wgs84_to_utm_math(lon_deg: float, lat_deg: float, epsg: int) -> Tuple[float, float]:
-    """Pure-math WGS84 (EPSG:4326) to UTM Transverse Mercator fallback."""
+def _utm_zone_and_lon0(epsg: int) -> Tuple[int, float, float]:
     if 32601 <= epsg <= 32660:
         zone = epsg - 32600
         false_northing = 0.0
@@ -92,6 +94,13 @@ def _wgs84_to_utm_math(lon_deg: float, lat_deg: float, epsg: int) -> Tuple[float
         raise NisarGslcError(
             ERR_CRS_MISMATCH, f"Unsupported non-UTM EPSG code: {epsg}"
         )
+    lon0_deg = (zone - 1) * 6.0 - 180.0 + 3.0
+    return zone, lon0_deg, false_northing
+
+
+def _wgs84_to_utm_math(lon_deg: float, lat_deg: float, epsg: int) -> Tuple[float, float]:
+    """Pure-math WGS84 (EPSG:4326) to UTM Transverse Mercator fallback."""
+    _zone, lon0_deg, false_northing = _utm_zone_and_lon0(epsg)
 
     a = 6378137.0
     f = 1.0 / 298.257223563
@@ -100,8 +109,8 @@ def _wgs84_to_utm_math(lon_deg: float, lat_deg: float, epsg: int) -> Tuple[float
     k0 = 0.9996
 
     lat = math.radians(lat_deg)
-    lon = math.radians(lon_deg)
-    lon0 = math.radians((zone - 1) * 6.0 - 180.0 + 3.0)
+    dlon_deg = ((lon_deg - lon0_deg + 180.0) % 360.0) - 180.0
+    dlon = math.radians(dlon_deg)
 
     sin_lat = math.sin(lat)
     cos_lat = math.cos(lat)
@@ -110,7 +119,7 @@ def _wgs84_to_utm_math(lon_deg: float, lat_deg: float, epsg: int) -> Tuple[float
     n = a / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
     t = tan_lat * tan_lat
     c = ep2 * cos_lat * cos_lat
-    a_term = cos_lat * (lon - lon0)
+    a_term = cos_lat * dlon
 
     e4 = e2 * e2
     e6 = e4 * e2
@@ -141,23 +150,78 @@ def _wgs84_to_utm_math(lon_deg: float, lat_deg: float, epsg: int) -> Tuple[float
     return easting, northing
 
 
+def _clamp_aoi_to_utm_envelope(
+    bbox: Tuple[float, float, float, float], epsg: int
+) -> list[Tuple[float, float, float, float]]:
+    """Intersect WGS84 AOI with the valid UTM zone envelope (lon0 +/- 9 deg, lat [-80, 84])."""
+    west, south, east, north = bbox
+    _zone, lon0_deg, _fn = _utm_zone_and_lon0(epsg)
+
+    lat_min = max(south, -80.0)
+    lat_max = min(north, 84.0)
+    if lat_min >= lat_max:
+        raise NisarGslcError(
+            ERR_LOW_OVERLAP,
+            "Requested WGS84 AOI lies outside the valid UTM latitude domain [-80, 84].",
+        )
+
+    env_lo = lon0_deg - 9.0
+    env_hi = lon0_deg + 9.0
+    lon_intervals: list[Tuple[float, float]] = []
+    if env_lo < -180.0:
+        lon_intervals.append((-180.0, env_hi))
+        lon_intervals.append((env_lo + 360.0, 180.0))
+    elif env_hi > 180.0:
+        lon_intervals.append((env_lo, 180.0))
+        lon_intervals.append((-180.0, env_hi - 360.0))
+    else:
+        lon_intervals.append((env_lo, env_hi))
+
+    sub_boxes: list[Tuple[float, float, float, float]] = []
+    for lo, hi in lon_intervals:
+        sub_w = max(west, lo)
+        sub_e = min(east, hi)
+        if sub_w < sub_e:
+            sub_boxes.append((sub_w, lat_min, sub_e, lat_max))
+
+    if not sub_boxes:
+        raise NisarGslcError(
+            ERR_LOW_OVERLAP,
+            f"Requested WGS84 AOI does not intersect UTM EPSG:{epsg} valid longitude envelope.",
+        )
+    return sub_boxes
+
+
+def _linspace_1d(start: float, stop: float, count: int) -> list[float]:
+    if count <= 1:
+        return [start]
+    step = (stop - start) / float(count - 1)
+    return [start + i * step for i in range(count - 1)] + [stop]
+
+
 def wgs84_bbox_to_utm_bounds(
     bbox: Tuple[float, float, float, float], epsg: int
 ) -> Tuple[float, float, float, float]:
-    """Convert WGS84 (west, south, east, north) to UTM (min_x, min_y, max_x, max_y)."""
-    west, south, east, north = bbox
-    mid_lon = 0.5 * (west + east)
-    mid_lat = 0.5 * (south + north)
-    sample_pts = [
-        (west, south),
-        (east, south),
-        (east, north),
-        (west, north),
-        (mid_lon, south),
-        (mid_lon, north),
-        (west, mid_lat),
-        (east, mid_lat),
-    ]
+    """Convert WGS84 (west, south, east, north) to UTM (min_x, min_y, max_x, max_y).
+
+    Clamps to the valid UTM zone envelope before projection and densifies the
+    sampling grid (17x17 + explicit lon0 and equator points) so antimeridian
+    zones, wide enclosing AOIs, and asymmetric curved parallels stay accurate.
+    """
+    _zone, lon0_deg, _fn = _utm_zone_and_lon0(epsg)
+    sub_boxes = _clamp_aoi_to_utm_envelope(bbox, epsg)
+
+    sample_pts: list[Tuple[float, float]] = []
+    for sub_w, sub_s, sub_e, sub_n in sub_boxes:
+        lons = _linspace_1d(sub_w, sub_e, 17)
+        if sub_w < lon0_deg < sub_e:
+            lons.append(lon0_deg)
+        lats = _linspace_1d(sub_s, sub_n, 17)
+        if sub_s < 0.0 < sub_n:
+            lats.append(0.0)
+        for lat in lats:
+            for lon in lons:
+                sample_pts.append((lon, lat))
 
     transformer = None
     try:
@@ -169,8 +233,8 @@ def wgs84_bbox_to_utm_bounds(
     except Exception:
         transformer = None
 
-    xs = []
-    ys = []
+    xs: list[float] = []
+    ys: list[float] = []
     if transformer is not None:
         for lon, lat in sample_pts:
             x, y = transformer.transform(lon, lat)
@@ -202,7 +266,7 @@ def wgs84_bbox_to_utm_bounds(
                 xs.append(x)
                 ys.append(y)
 
-    if not all(math.isfinite(v) for v in xs + ys):
+    if not xs or not all(math.isfinite(v) for v in xs + ys):
         raise NisarGslcError(
             ERR_INVALID_AOI, "AOI coordinates produced non-finite UTM projection values."
         )
@@ -233,18 +297,51 @@ def parse_aoi_wgs84(raw: Optional[str]) -> Optional[Tuple[float, float, float, f
     return west, south, east, north
 
 
-def _validate_input_path(raw_path: str) -> Path:
+def _is_macos_system_root_symlink(path: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    expected = {
+        "/var": ("private/var", "/private/var"),
+        "/tmp": ("private/tmp", "/private/tmp"),
+        "/etc": ("private/etc", "/private/etc"),
+    }.get(str(path))
+    if expected is None:
+        return False
+    try:
+        return os.readlink(str(path)) in expected
+    except OSError:
+        return False
+
+
+def _validate_no_control_unc_or_symlink_ancestors(raw_path: str, label: str) -> Path:
     if not raw_path or not raw_path.strip():
-        raise NisarGslcError(ERR_INVALID_AOI, "Input HDF5 path is empty.")
-    path = Path(raw_path)
+        raise NisarGslcError(ERR_INVALID_AOI, f"{label} path is empty.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise NisarGslcError(
+            ERR_INVALID_AOI, f"{label} path must not contain control characters."
+        )
+    trimmed = raw_path.strip()
+    if trimmed.startswith("\\\\") or trimmed.startswith("//"):
+        raise NisarGslcError(
+            ERR_INVALID_AOI, f"{label} path must not use UNC or device prefixes."
+        )
+    path = Path(trimmed)
     if ".." in path.parts:
         raise NisarGslcError(
-            ERR_INVALID_AOI, "Input HDF5 path must not contain parent traversal ('..')."
+            ERR_INVALID_AOI, f"{label} path must not contain parent traversal ('..')."
         )
-    if os.path.islink(raw_path):
-        raise NisarGslcError(
-            ERR_INVALID_AOI, "Symlink input HDF5 files are rejected for safety."
-        )
+    check_path = path if path.is_absolute() else (Path.cwd() / path)
+    for candidate in (check_path, *check_path.parents):
+        if os.path.islink(str(candidate)) and not _is_macos_system_root_symlink(candidate):
+            raise NisarGslcError(
+                ERR_INVALID_AOI,
+                f"{label} path must not be or traverse a symlink: {candidate.name}",
+            )
+    return path
+
+
+def _validate_input_path(raw_path: str) -> Path:
+    path = _validate_no_control_unc_or_symlink_ancestors(raw_path, "Input HDF5")
     if not path.is_file():
         raise NisarGslcError(
             ERR_MISSING_DATASET, f"Input HDF5 file does not exist: {raw_path}"
@@ -253,23 +350,10 @@ def _validate_input_path(raw_path: str) -> Path:
 
 
 def _validate_output_dir(raw_dir: str) -> Path:
-    if not raw_dir or not raw_dir.strip():
-        raise NisarGslcError(ERR_INVALID_AOI, "Output directory path is empty.")
-    out_dir = Path(raw_dir)
-    if ".." in out_dir.parts:
-        raise NisarGslcError(
-            ERR_INVALID_AOI,
-            "Output directory must not contain parent traversal ('..').",
-        )
-    if os.path.islink(raw_dir):
-        raise NisarGslcError(
-            ERR_INVALID_AOI, "Symlink output directory is rejected for safety."
-        )
+    out_dir = _validate_no_control_unc_or_symlink_ancestors(raw_dir, "Output directory")
     out_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.islink(str(out_dir)):
-        raise NisarGslcError(
-            ERR_INVALID_AOI, "Symlink output directory is rejected for safety."
-        )
+    # Re-verify after mkdir in case of race conditions.
+    _validate_no_control_unc_or_symlink_ancestors(str(out_dir), "Output directory")
     return out_dir
 
 
@@ -286,32 +370,46 @@ def _assert_inside_output_dir(out_dir: Path, target: Path) -> None:
         )
 
 
-def _atomic_write_json(out_dir: Path, filename: str, payload: dict[str, Any]) -> Path:
-    target = out_dir / filename
-    _assert_inside_output_dir(out_dir, target)
-    tmp_path = out_dir / f".{filename}.{os.getpid()}.tmp"
-    _assert_inside_output_dir(out_dir, tmp_path)
+def compute_strip_rows(width: int) -> int:
+    """Adapt strip height to keep peak transient strip RAM under ~64 MB."""
+    return max(1, min(STRIP_ROWS, STRIP_MAX_PIXELS // max(1, int(width))))
+
+
+def _extract_fill_value(dset: Any) -> Optional[Tuple[float, float]]:
+    if "_FillValue" not in dset.attrs:
+        return None
+    raw = dset.attrs["_FillValue"]
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
-    return target
+        if hasattr(raw, "dtype") and raw.dtype.names and len(raw.dtype.names) == 2:
+            r_val = float(raw[raw.dtype.names[0]])
+            i_val = float(raw[raw.dtype.names[1]])
+        else:
+            if hasattr(raw, "item"):
+                raw = raw.item()
+            if isinstance(raw, complex):
+                r_val, i_val = float(raw.real), float(raw.imag)
+            else:
+                r_val, i_val = float(raw), 0.0
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(r_val) and math.isfinite(i_val) and (r_val != 0.0 or i_val != 0.0):
+        return r_val, i_val
+    return None
 
 
-def _slab_to_complex64_le(slab: Any, np_mod: Any) -> Any:
+def _slab_to_complex64_le(
+    slab: Any, np_mod: Any, fill_value: Optional[Tuple[float, float]] = None
+) -> Any:
     dt = slab.dtype
     if np_mod.issubdtype(dt, np_mod.complexfloating):
-        return np_mod.ascontiguousarray(slab, dtype=np_mod.dtype("<c8"))
+        out = np_mod.ascontiguousarray(slab, dtype=np_mod.dtype("<c8"))
+        if fill_value is not None:
+            fv = np_mod.complex64(complex(fill_value[0], fill_value[1]))
+            mask = out == fv
+            if np_mod.any(mask):
+                out = out.copy()
+                out[mask] = np_mod.complex64(complex(float("nan"), float("nan")))
+        return out
     if dt.names and len(dt.names) == 2:
         names_lower = {name.lower(): name for name in dt.names}
         if "r" in names_lower and "i" in names_lower:
@@ -320,9 +418,24 @@ def _slab_to_complex64_le(slab: Any, np_mod: Any) -> Any:
             r_field, i_field = names_lower["real"], names_lower["imag"]
         else:
             r_field, i_field = dt.names[0], dt.names[1]
+        if not (
+            np_mod.issubdtype(dt[r_field], np_mod.floating)
+            and np_mod.issubdtype(dt[i_field], np_mod.floating)
+        ):
+            raise NisarGslcError(
+                ERR_MISSING_DATASET,
+                f"Compound GSLC dtype fields must be floating-point, got: {dt}",
+            )
         out = np_mod.empty(slab.shape + (2,), dtype=np_mod.dtype("<f4"))
         out[..., 0] = slab[r_field].astype(np_mod.dtype("<f4"), copy=False)
         out[..., 1] = slab[i_field].astype(np_mod.dtype("<f4"), copy=False)
+        if fill_value is not None:
+            fv_r = np_mod.float32(fill_value[0])
+            fv_i = np_mod.float32(fill_value[1])
+            mask = (out[..., 0] == fv_r) & (out[..., 1] == fv_i)
+            if np_mod.any(mask):
+                out[mask, 0] = np_mod.float32("nan")
+                out[mask, 1] = np_mod.float32("nan")
         return np_mod.ascontiguousarray(out)
     raise NisarGslcError(
         ERR_MISSING_DATASET, f"Unsupported GSLC complex dataset dtype: {dt}"
@@ -330,9 +443,10 @@ def _slab_to_complex64_le(slab: Any, np_mod: Any) -> Any:
 
 
 def _compute_axis_window(
-    coords: Any, vmin: float, vmax: float, np_mod: Any
+    coords: Any, step: float, vmin: float, vmax: float, np_mod: Any
 ) -> Tuple[int, int]:
-    mask = (coords >= vmin) & (coords <= vmax)
+    half = 0.5 * abs(step)
+    mask = ((coords + half) >= vmin) & ((coords - half) <= vmax)
     indices = np_mod.nonzero(mask)[0]
     if indices.size == 0:
         raise NisarGslcError(
@@ -374,6 +488,73 @@ def _read_epsg(grid_group: Any) -> int:
             f"GSLC projection EPSG:{epsg} is not a supported projected UTM CRS (32601..32660 / 32701..32760).",
         )
     return epsg
+
+
+def _read_optional_u32(group: Any, name: str) -> Optional[int]:
+    if name not in group:
+        return None
+    val = _decode_scalar_int(group[name][()], name)
+    if val < 0:
+        raise NisarGslcError(
+            ERR_MISSING_DATASET, f"Dataset '{name}' must be non-negative, got {val}."
+        )
+    return val
+
+
+def _sample_radar_grid_center(ds: Any) -> Optional[float]:
+    try:
+        shape = ds.shape
+        if not shape:
+            val = float(ds[()])
+        else:
+            idx = tuple(s // 2 for s in shape)
+            val = float(ds[idx])
+    except Exception:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _read_radar_grid_los(
+    sensor_grp: Any,
+) -> Tuple[Optional[float], Optional[list[float]]]:
+    rg_path = "GSLC/metadata/radarGrid"
+    if rg_path not in sensor_grp:
+        return None, None
+    rg = sensor_grp[rg_path]
+
+    incidence_deg: Optional[float] = None
+    if "incidenceAngle" in rg:
+        inc = _sample_radar_grid_center(rg["incidenceAngle"])
+        if inc is not None and 0.0 < inc < 90.0:
+            incidence_deg = inc
+
+    look_vector_enu: Optional[list[float]] = None
+    if "losUnitVectorX" in rg and "losUnitVectorY" in rg:
+        lx = _sample_radar_grid_center(rg["losUnitVectorX"])
+        ly = _sample_radar_grid_center(rg["losUnitVectorY"])
+        if lx is not None and ly is not None:
+            lz: Optional[float] = None
+            if "losUnitVectorZ" in rg:
+                lz = _sample_radar_grid_center(rg["losUnitVectorZ"])
+            else:
+                lz_sq = 1.0 - lx * lx - ly * ly
+                if lz_sq >= -1e-6:
+                    lz = math.sqrt(max(0.0, lz_sq))
+            if lz is not None and math.isfinite(lz):
+                norm = math.sqrt(lx * lx + ly * ly + lz * lz)
+                if norm > 1e-6:
+                    look_vector_enu = [lx / norm, ly / norm, lz / norm]
+    return incidence_deg, look_vector_enu
+
+
+def _unlink_silent(path: Optional[Path]) -> None:
+    if path is None:
+        return
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
 
 
 def run_nisar_gslc(
@@ -449,15 +630,12 @@ def run_nisar_gslc(
             if "orbitPassDirection" in ident
             else "Unknown"
         )
-        track = (
-            _decode_scalar_int(ident["trackNumber"][()], "trackNumber")
-            if "trackNumber" in ident
-            else 0
-        )
-        frame = (
-            _decode_scalar_int(ident["frameNumber"][()], "frameNumber")
-            if "frameNumber" in ident
-            else 0
+        track = _read_optional_u32(ident, "trackNumber")
+        frame = _read_optional_u32(ident, "frameNumber")
+        granule_id = (
+            _decode_scalar_str(ident["granuleId"][()]) or None
+            if "granuleId" in ident
+            else None
         )
 
         grid_path = f"GSLC/grids/frequency{freq}"
@@ -469,12 +647,22 @@ def run_nisar_gslc(
         grid = sensor_grp[grid_path]
 
         epsg = _read_epsg(grid)
-        for req_name in ("xCoordinates", "yCoordinates", "centerFrequency"):
+        for req_name in ("xCoordinates", "yCoordinates"):
             if req_name not in grid:
                 raise NisarGslcError(
                     ERR_MISSING_DATASET,
                     f"Missing required GSLC grid dataset '{req_name}'.",
                 )
+        freq_ds_name = (
+            "centerFrequency"
+            if "centerFrequency" in grid
+            else ("processedCenterFrequency" if "processedCenterFrequency" in grid else None)
+        )
+        if freq_ds_name is None:
+            raise NisarGslcError(
+                ERR_MISSING_DATASET,
+                "Missing required GSLC grid dataset 'centerFrequency' (or 'processedCenterFrequency').",
+            )
         if pol not in grid:
             raise NisarGslcError(
                 ERR_MISSING_DATASET,
@@ -485,19 +673,37 @@ def run_nisar_gslc(
         y_coords = np.asarray(grid["yCoordinates"][:], dtype=np.float64)
         if x_coords.ndim != 1 or y_coords.ndim != 1 or x_coords.size < 2 or y_coords.size < 2:
             raise NisarGslcError(
-                ERR_MISSING_DATASET, "xCoordinates and yCoordinates must be 1D arrays with >= 2 elements."
+                ERR_MISSING_DATASET,
+                "xCoordinates and yCoordinates must be 1D arrays with >= 2 elements.",
             )
-        dx = float(x_coords[1] - x_coords[0])
-        dy = float(y_coords[1] - y_coords[0])
-        if not (math.isfinite(dx) and math.isfinite(dy) and dx != 0.0 and dy != 0.0):
+        if not (np.all(np.isfinite(x_coords)) and np.all(np.isfinite(y_coords))):
             raise NisarGslcError(
-                ERR_MISSING_DATASET, "GSLC grid spacing dx/dy must be finite and non-zero."
+                ERR_MISSING_DATASET,
+                "xCoordinates and yCoordinates must contain only finite values.",
             )
 
-        center_freq_hz = _decode_scalar_float(grid["centerFrequency"][()], "centerFrequency")
+        dx = float(x_coords[1] - x_coords[0])
+        dy = float(y_coords[1] - y_coords[0])
+        if not (math.isfinite(dx) and math.isfinite(dy) and dx > 0.0 and dy < 0.0):
+            raise NisarGslcError(
+                ERR_MISSING_DATASET,
+                f"GSLC grid must be north-up with dx > 0 and dy < 0 (got dx={dx}, dy={dy}).",
+            )
+        x_diffs = np.diff(x_coords)
+        y_diffs = np.diff(y_coords)
+        if (
+            float(np.max(np.abs(x_diffs - dx))) > SPACING_UNIFORMITY_REL_TOL * abs(dx)
+            or float(np.max(np.abs(y_diffs - dy))) > SPACING_UNIFORMITY_REL_TOL * abs(dy)
+        ):
+            raise NisarGslcError(
+                ERR_MISSING_DATASET,
+                "GSLC xCoordinates/yCoordinates must have uniform monotonic spacing.",
+            )
+
+        center_freq_hz = _decode_scalar_float(grid[freq_ds_name][()], freq_ds_name)
         if center_freq_hz <= 0.0:
             raise NisarGslcError(
-                ERR_MISSING_DATASET, "centerFrequency must be strictly positive."
+                ERR_MISSING_DATASET, f"{freq_ds_name} must be strictly positive."
             )
         wavelength_m = SPEED_OF_LIGHT_M_S / center_freq_hz
 
@@ -511,8 +717,8 @@ def run_nisar_gslc(
         full_height, full_width = int(y_coords.size), int(x_coords.size)
         if aoi_bbox is not None:
             min_x, min_y, max_x, max_y = wgs84_bbox_to_utm_bounds(aoi_bbox, epsg)
-            col_start, col_end = _compute_axis_window(x_coords, min_x, max_x, np)
-            row_start, row_end = _compute_axis_window(y_coords, min_y, max_y, np)
+            col_start, col_end = _compute_axis_window(x_coords, dx, min_x, max_x, np)
+            row_start, row_end = _compute_axis_window(y_coords, dy, min_y, max_y, np)
         else:
             row_start, row_end = 0, full_height
             col_start, col_end = 0, full_width
@@ -529,14 +735,20 @@ def run_nisar_gslc(
                 f"Requested slice {width}x{height} ({width * height} px) exceeds --max-pixels cap ({max_pixels}).",
             )
 
+        incidence_deg, look_vector_enu = _read_radar_grid_los(sensor_grp)
+
+        # Convert NISAR PixelIsPoint center coordinates to RasterPixelIsArea upper-left outer corner.
+        origin_x = float(x_coords[col_start]) - 0.5 * dx
+        origin_y = float(y_coords[row_start]) - 0.5 * dy
+
         meta: dict[str, Any] = {
             "ok": True,
             "mode": mode,
             "sensor": sensor,
             "product_type": product_type,
             "epsg": epsg,
-            "origin_x": float(x_coords[col_start]),
-            "origin_y": float(y_coords[row_start]),
+            "origin_x": origin_x,
+            "origin_y": origin_y,
             "dx": dx,
             "dy": dy,
             "width": width,
@@ -552,6 +764,9 @@ def run_nisar_gslc(
             "pass_direction": pass_dir,
             "track": track,
             "frame": frame,
+            "granule_id": granule_id,
+            "incidence_deg": incidence_deg,
+            "look_vector_enu": look_vector_enu,
             "frequency": freq,
             "polarization": pol,
             "acq_time_utc": z_start,
@@ -563,39 +778,71 @@ def run_nisar_gslc(
         if mode == "extract":
             assert out_dir_path is not None
             bin_target = out_dir_path / "complex_f32.bin"
+            meta_target = out_dir_path / "meta.json"
             _assert_inside_output_dir(out_dir_path, bin_target)
-            tmp_bin = out_dir_path / f".complex_f32.bin.{os.getpid()}.tmp"
-            _assert_inside_output_dir(out_dir_path, tmp_bin)
-            bytes_written = 0
+            _assert_inside_output_dir(out_dir_path, meta_target)
+
+            fill_value = _extract_fill_value(dset)
+            strip_rows = compute_strip_rows(width)
+
+            tmp_bin: Optional[Path] = None
+            tmp_meta: Optional[Path] = None
+            bin_committed = False
             try:
-                with open(tmp_bin, "wb") as fh:
-                    for r0 in range(row_start, row_end, STRIP_ROWS):
-                        r1 = min(r0 + STRIP_ROWS, row_end)
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=str(out_dir_path),
+                    prefix=".complex_f32.bin.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_bin = Path(fh.name)
+                    bytes_written = 0
+                    for r0 in range(row_start, row_end, strip_rows):
+                        r1 = min(r0 + strip_rows, row_end)
                         slab = dset[r0:r1, col_start:col_end]
-                        packed = _slab_to_complex64_le(slab, np)
-                        raw_bytes = packed.tobytes()
-                        fh.write(raw_bytes)
-                        bytes_written += len(raw_bytes)
+                        packed = _slab_to_complex64_le(slab, np, fill_value=fill_value)
+                        mv = memoryview(packed).cast("B")
+                        fh.write(mv)
+                        bytes_written += mv.nbytes
                     fh.flush()
                     os.fsync(fh.fileno())
+
                 expected_bytes = width * height * 8
                 if bytes_written != expected_bytes:
                     raise NisarGslcError(
                         ERR_MISSING_DATASET,
                         f"Binary size mismatch: wrote {bytes_written} bytes, expected {expected_bytes}.",
                     )
-                os.replace(tmp_bin, bin_target)
-            except Exception:
-                if tmp_bin.exists():
-                    try:
-                        tmp_bin.unlink()
-                    except OSError:
-                        pass
-                raise
 
-            meta["complex_bin_path"] = str(bin_target)
-            meta["meta_json_path"] = str(out_dir_path / "meta.json")
-            _atomic_write_json(out_dir_path, "meta.json", meta)
+                meta["complex_bin_path"] = str(bin_target)
+                meta["meta_json_path"] = str(meta_target)
+
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(out_dir_path),
+                    prefix=".meta.json.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as mfh:
+                    tmp_meta = Path(mfh.name)
+                    json.dump(meta, mfh, indent=2, sort_keys=True)
+                    mfh.write("\n")
+                    mfh.flush()
+                    os.fsync(mfh.fileno())
+
+                os.replace(tmp_bin, bin_target)
+                tmp_bin = None
+                bin_committed = True
+                os.replace(tmp_meta, meta_target)
+                tmp_meta = None
+            except Exception:
+                _unlink_silent(tmp_bin)
+                _unlink_silent(tmp_meta)
+                if bin_committed:
+                    _unlink_silent(bin_target)
+                raise
 
         return meta
 

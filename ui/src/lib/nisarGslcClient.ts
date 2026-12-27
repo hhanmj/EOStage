@@ -15,7 +15,20 @@ export const NISAR_GSLC_ERROR_CODES = [
   "NISAR_GSLC_PASS_OR_FREQ_MISMATCH",
 ] as const;
 
+export const NISAR_GSLC_EXTRACTOR_ERROR_CODES = [
+  "NISAR_GSLC_INVALID_AOI",
+  "NISAR_GSLC_MISSING_DATASET",
+  "NISAR_GSLC_OOM_GUARD",
+] as const;
+
+export const NISAR_GSLC_ALL_ERROR_CODES = [
+  ...NISAR_GSLC_ERROR_CODES,
+  ...NISAR_GSLC_EXTRACTOR_ERROR_CODES,
+] as const;
+
 export type NisarGslcErrorCode = (typeof NISAR_GSLC_ERROR_CODES)[number];
+export type NisarGslcExtractorErrorCode = (typeof NISAR_GSLC_EXTRACTOR_ERROR_CODES)[number];
+export type NisarGslcAllErrorCode = (typeof NISAR_GSLC_ALL_ERROR_CODES)[number];
 export type NisarGslcFrequency = "A" | "B";
 export type NisarGslcPolarization = "HH" | "VV";
 export type NisarGslcUnwrapMethod = "mcf" | "quality_guided";
@@ -64,19 +77,53 @@ export interface NisarGslcPairRequest extends NisarGslcPreflightRequest {
   export_mintpy_compat?: boolean;
 }
 
-export interface NisarGslcQcReport {
-  epsg: number;
-  wavelength_m: number;
-  dx_m: number;
-  dy_m: number;
-  overlap_width: number;
-  overlap_height: number;
-  overlap_ratio: number;
-  temporal_baseline_days: number;
-  mean_coherence: number;
-  valid_pixel_fraction: number;
+export interface NisarGslcUnwrapQcReport {
+  unwrapper: string;
   unwrap_method: NisarGslcUnwrapMethod | string;
+  unwrapped_valid_ratio: number;
+  residue_count: number;
+  residue_density: number;
+  connected_components: number;
+  main_component_ratio: number;
+  re_wrapped_rmse_rad: number;
+  reference_pixel: [number, number];
+  reference_latlon: [number, number];
+  reference_wrapped_phase_rad: number;
+  los_min_mm: number;
+  los_max_mm: number;
+  los_mean_mm: number;
+  los_p98_abs_mm: number;
+}
+
+export interface NisarGslcArtifactEntry {
+  relative_path: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface NisarGslcQcReport {
+  schema_version: number;
+  epsg: number;
+  origin_m: [number, number];
+  pixel_scale_m: [number, number];
+  output_shape: [number, number];
+  overlap_ratio: number;
+  wavelength_m: number;
+  pass_direction: string;
+  frequency: NisarGslcFrequency | string;
+  polarization: NisarGslcPolarization | string;
+  master_date: string;
+  secondary_date: string;
+  temporal_baseline_days: number;
+  wgs84_bbox: NisarGslcBboxWgs84;
+  valid_pixel_ratio: number;
+  mean_coherence: number;
+  goldstein_mean_alpha: number;
+  unwrap_qc: NisarGslcUnwrapQcReport;
+  mintpy_pair_stem?: string | null;
   warnings: string[];
+  total_elapsed_ms: number;
+  artifacts: NisarGslcArtifactEntry[];
 }
 
 export interface NisarGslcPairResponse {
@@ -96,10 +143,12 @@ export interface NisarGslcSbasRequest {
   frequency: NisarGslcFrequency;
   polarization: NisarGslcPolarization;
   aoi_wgs84_bbox?: NisarGslcBboxWgs84;
+  conda_env_path?: string;
   max_temporal_baseline_days?: number;
   k_nearest?: number;
   multilook_x?: number;
   multilook_y?: number;
+  goldstein_enabled?: boolean;
   unwrap_method?: NisarGslcUnwrapMethod;
   coherence_threshold?: number;
   resume_skip_valid?: boolean;
@@ -131,26 +180,31 @@ export interface NisarGslcTransport {
   ) => Promise<() => void>;
 }
 
-const ERROR_CODE_SET: ReadonlySet<string> = new Set(NISAR_GSLC_ERROR_CODES);
+const GRID_ERROR_CODE_SET: ReadonlySet<string> = new Set(NISAR_GSLC_ERROR_CODES);
+const ALL_ERROR_CODE_SET: ReadonlySet<string> = new Set(NISAR_GSLC_ALL_ERROR_CODES);
 
 export function isNisarGslcErrorCode(value: unknown): value is NisarGslcErrorCode {
-  return typeof value === "string" && ERROR_CODE_SET.has(value);
+  return typeof value === "string" && GRID_ERROR_CODE_SET.has(value);
 }
 
-export function extractNisarGslcErrorCode(error: unknown): NisarGslcErrorCode | null {
-  if (isNisarGslcErrorCode(error)) return error;
+export function isNisarGslcAllErrorCode(value: unknown): value is NisarGslcAllErrorCode {
+  return typeof value === "string" && ALL_ERROR_CODE_SET.has(value);
+}
+
+export function extractNisarGslcErrorCode(error: unknown): NisarGslcAllErrorCode | null {
+  if (isNisarGslcAllErrorCode(error)) return error;
   if (error && typeof error === "object") {
     const rec = error as Record<string, unknown>;
-    if (isNisarGslcErrorCode(rec.code)) return rec.code;
-    if (isNisarGslcErrorCode(rec.error_code)) return rec.error_code;
+    if (isNisarGslcAllErrorCode(rec.code)) return rec.code;
+    if (isNisarGslcAllErrorCode(rec.error_code)) return rec.error_code;
     if (typeof rec.message === "string") {
-      for (const code of NISAR_GSLC_ERROR_CODES) {
+      for (const code of NISAR_GSLC_ALL_ERROR_CODES) {
         if (rec.message.includes(code)) return code;
       }
     }
   }
   if (typeof error === "string") {
-    for (const code of NISAR_GSLC_ERROR_CODES) {
+    for (const code of NISAR_GSLC_ALL_ERROR_CODES) {
       if (error.includes(code)) return code;
     }
   }
@@ -204,10 +258,16 @@ function assertValidCommonFields(
       !Array.isArray(aoi) ||
       aoi.length !== 4 ||
       !aoi.every((n) => typeof n === "number" && Number.isFinite(n)) ||
+      aoi[0] < -180 ||
+      aoi[2] > 180 ||
+      aoi[1] < -90 ||
+      aoi[3] > 90 ||
       aoi[0] >= aoi[2] ||
       aoi[1] >= aoi[3]
     ) {
-      throw new Error("NISAR_GSLC_INVALID_AOI: aoi_wgs84_bbox must be [west, south, east, north].");
+      throw new Error(
+        "NISAR_GSLC_INVALID_AOI: aoi_wgs84_bbox must satisfy -180 <= west < east <= 180 and -90 <= south < north <= 90.",
+      );
     }
   }
 }
@@ -241,8 +301,14 @@ export async function runNisarGslcSbas(
   transport?: NisarGslcTransport,
 ): Promise<NisarGslcSbasResponse> {
   assertValidCommonFields(request.frequency, request.polarization, request.aoi_wgs84_bbox);
-  if (!Array.isArray(request.epoch_h5_paths) || request.epoch_h5_paths.length < 2) {
-    throw new Error("epoch_h5_paths must contain at least 2 NISAR L2 GSLC HDF5 paths.");
+  if (
+    !Array.isArray(request.epoch_h5_paths) ||
+    request.epoch_h5_paths.length < 2 ||
+    request.epoch_h5_paths.some((p) => typeof p !== "string" || !p.trim())
+  ) {
+    throw new Error(
+      "epoch_h5_paths must contain at least 2 non-empty NISAR L2 GSLC HDF5 paths.",
+    );
   }
   const client = await resolveTransport(transport);
   return client.invoke<NisarGslcSbasResponse>("run_nisar_gslc_sbas", { request });
