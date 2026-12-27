@@ -1,21 +1,31 @@
 /**
  * AgentModelPicker.tsx
- * EOStage-style split floating Channel + Model picker with search input
- * and bottom horizontal stepped Reasoning Intensity Slider (`思考强度 <label> [Ctrl+T]`).
+ * Click-only trigger + top-aligned channel-switching Model Picker:
+ * - The bottom trigger button is 100% click-only; default open state renders
+ *   only the right-hand Models Card (`w-[312px]`) with a channel header,
+ *   per-channel model search, content-fitting `max-h-[216px]` scrollable model
+ *   list, and bottom Reasoning Intensity Slider.
+ * - On wide layouts, hovering or clicking the top channel header reveals the
+ *   top-aligned Left Channel Switcher Card (`w-[224px]`) flush with the top
+ *   edge of the Models Card (`0px` horizontal/vertical shift) with an `8px`
+ *   hover bridge; clicking a hover-opened header pins it open.
+ * - On narrow split panes, clicking the channel header switches in-place inside
+ *   the `w-[312px]` card (click-only) to prevent clipping.
+ * - Channel rows are 100% click-to-switch; model rows are 100% click-to-select;
+ *   two-step Escape closes the channel switcher first, then closes the popover
+ *   and restores trigger focus.
  * Styled natively for both EOStage Light and Dark themes.
  *
  * State ownership:
- * - `requested`  — the conversation's remembered selection (per-conversation memory).
+ * - `requested` — the conversation's remembered selection (per-conversation memory).
  * - `selection` — the model that will actually be sent (validated once via
  *   resolveSelectionHealth; a stale remembered choice is never rendered as a
  *   selection and never silently coerced to another model).
- * - `activeChannelId` — the previewed provider while browsing; it only drives
- *   the models pane and is never rendered as the selection.
  */
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Box, Check, ChevronRight, RefreshCw, Search, X } from "lucide-react";
+import { Box, Check, ChevronLeft, RefreshCw, Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -61,9 +71,42 @@ import {
 import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
 const GLOBAL_SESSION = GLOBAL_MODEL_SESSION_KEY;
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
-const HOVER_OPEN_DELAY_MS = 250;
 /** Fallback only for choosing an opening side before the portal can be measured. */
-const ESTIMATED_POPOVER_HEIGHT = 372;
+const ESTIMATED_POPOVER_HEIGHT = 400;
+const MODELS_LIST_MAX_HEIGHT = 216;
+const CHANNELS_LIST_MAX_HEIGHT = 216;
+const MODELS_CARD_WIDTH = 312;
+const MIN_MODELS_CARD_WIDTH = 276;
+const CHANNEL_CARD_WIDTH = 224;
+const DUAL_CARD_GAP = 8;
+const DUAL_CARD_TOTAL_WIDTH = MODELS_CARD_WIDTH + DUAL_CARD_GAP + CHANNEL_CARD_WIDTH;
+const CHANNEL_HOVER_CLOSE_DELAY_MS = 180;
+
+interface PopoverLayoutState {
+  fixed: boolean;
+  side: "up" | "down";
+  left: number;
+  top: number | null;
+  bottom: number | null;
+  maxHeight: number;
+  channelsMaxHeight: number;
+  clampedShift: number;
+  paneWidth: number;
+  dualSideBySide: boolean;
+}
+
+const INITIAL_POPOVER_LAYOUT: PopoverLayoutState = {
+  fixed: false,
+  side: "up",
+  left: 0,
+  top: null,
+  bottom: null,
+  maxHeight: 480,
+  channelsMaxHeight: 480,
+  clampedShift: 0,
+  paneWidth: 0,
+  dualSideBySide: true,
+};
 
 /** Synchronize both per-session and global default model selection from external switches (e.g. ErrorCard fallback). */
 export function syncAgentModelSelection(
@@ -115,7 +158,8 @@ export function AgentModelPicker({
 }: AgentModelPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [channelsPaneOpen, setChannelsPaneOpen] = useState(true);
+  const [channelsPaneOpen, setChannelsPaneOpen] = useState(false);
+  const [activeChannelIdState, setActiveChannelIdState] = useState<string | null>(null);
   const [authMetaMap, setAuthMetaMap] = useState<Record<string, ChannelAuthMeta>>({});
 
   useEffect(() => {
@@ -142,51 +186,40 @@ export function AgentModelPicker({
   );
   const [prefRevision, setPrefRevision] = useState(0);
   const [memory, setMemory] = useState<Record<string, AgentModelSelection | null>>({});
-  const [activeChannelIdState, setActiveChannelIdState] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   const [syncingOfficial, setSyncingOfficial] = useState(false);
   const [officialSyncStatus, setOfficialSyncStatus] = useState<{
     kind: "ok" | "err";
     text: string;
   } | null>(null);
-  const [popoverLayout, setPopoverLayout] = useState<{
-    fixed: boolean;
-    side: "up" | "down";
-    left: number;
-    top: number | null;
-    bottom: number | null;
-    maxHeight: number;
-    clampedShift: number;
-    paneWidth: number;
-  }>({
-    fixed: false,
-    side: "up",
-    left: 0,
-    top: null,
-    bottom: null,
-    maxHeight: 420,
-    clampedShift: 0,
-    paneWidth: 0,
-  });
+  const [popoverLayout, setPopoverLayout] = useState<PopoverLayoutState>(INITIAL_POPOVER_LAYOUT);
   const memoryRef = useRef(memory);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const channelsPaneOpenRef = useRef(channelsPaneOpen);
+  channelsPaneOpenRef.current = channelsPaneOpen;
+  const channelsOpenedByHoverRef = useRef(false);
+  const channelHoverCloseTimerRef = useRef<number | null>(null);
+  const prevOpenRef = useRef(false);
+  const prevChannelsPaneOpenRef = useRef(false);
+  const pendingFocusChannelSwitcherRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const modelsPaneRef = useRef<HTMLDivElement>(null);
-  const channelButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const channelSwitcherRef = useRef<HTMLButtonElement>(null);
   const prevCloseNonceRef = useRef(closeNonce);
-  const openRef = useRef(false);
-  const readyRef = useRef(ready);
-  const hoverArmedRef = useRef(false);
-  openRef.current = open;
-  readyRef.current = ready;
   const sessionKey = sessionId || GLOBAL_SESSION;
   const prevSessionKeyRef = useRef(sessionKey);
   const mountedRef = useRef(true);
   const syncSeqRef = useRef(0);
   const syncStatusTimerRef = useRef<number | null>(null);
-  const hoverOpenTimerRef = useRef<number | null>(null);
+
+  const canShowSideBySide = popoverLayout.fixed
+    ? popoverLayout.dualSideBySide
+    : typeof window === "undefined" || (window.innerWidth || 1280) >= DUAL_CARD_TOTAL_WIDTH + 24;
+  const canShowSideBySideRef = useRef(canShowSideBySide);
+  canShowSideBySideRef.current = canShowSideBySide;
 
   const clearSyncStatusTimer = useCallback(() => {
     if (syncStatusTimerRef.current !== null && typeof window !== "undefined") {
@@ -195,12 +228,74 @@ export function AgentModelPicker({
     }
   }, []);
 
-  const cancelHoverOpen = useCallback(() => {
-    if (hoverOpenTimerRef.current !== null && typeof window !== "undefined") {
-      window.clearTimeout(hoverOpenTimerRef.current);
-      hoverOpenTimerRef.current = null;
+  const clearChannelHoverCloseTimer = useCallback(() => {
+    if (channelHoverCloseTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(channelHoverCloseTimerRef.current);
+      channelHoverCloseTimerRef.current = null;
     }
   }, []);
+
+  const scheduleChannelHoverClose = useCallback(() => {
+    if (!channelsOpenedByHoverRef.current || typeof window === "undefined") return;
+    clearChannelHoverCloseTimer();
+    channelHoverCloseTimerRef.current = window.setTimeout(() => {
+      channelHoverCloseTimerRef.current = null;
+      if (!mountedRef.current || !channelsOpenedByHoverRef.current) return;
+      const channelsWrapper = menuRef.current?.querySelector<HTMLElement>(
+        '[data-testid="model-picker-channels-wrapper"]'
+      );
+      if (
+        typeof document !== "undefined" &&
+        channelsWrapper &&
+        channelsWrapper.contains(document.activeElement)
+      ) {
+        pendingFocusChannelSwitcherRef.current = true;
+      }
+      channelsOpenedByHoverRef.current = false;
+      channelsPaneOpenRef.current = false;
+      setChannelsPaneOpen(false);
+    }, CHANNEL_HOVER_CLOSE_DELAY_MS);
+  }, [clearChannelHoverCloseTimer]);
+
+  const handleChannelHeaderMouseEnter = useCallback(() => {
+    clearChannelHoverCloseTimer();
+    if (!canShowSideBySideRef.current) return;
+    if (!channelsPaneOpenRef.current) {
+      channelsOpenedByHoverRef.current = true;
+      channelsPaneOpenRef.current = true;
+      setChannelsPaneOpen(true);
+    }
+  }, [clearChannelHoverCloseTimer]);
+
+  const handleChannelHeaderMouseLeave = useCallback(() => {
+    if (channelsOpenedByHoverRef.current) {
+      scheduleChannelHoverClose();
+    }
+  }, [scheduleChannelHoverClose]);
+
+  const handleChannelWrapperMouseEnter = useCallback(() => {
+    clearChannelHoverCloseTimer();
+  }, [clearChannelHoverCloseTimer]);
+
+  const handleChannelWrapperMouseLeave = useCallback(() => {
+    if (channelsOpenedByHoverRef.current) {
+      scheduleChannelHoverClose();
+    }
+  }, [scheduleChannelHoverClose]);
+
+  const handleChannelHeaderClick = useCallback(() => {
+    clearChannelHoverCloseTimer();
+    if (channelsOpenedByHoverRef.current) {
+      channelsOpenedByHoverRef.current = false;
+      channelsPaneOpenRef.current = true;
+      setChannelsPaneOpen(true);
+      return;
+    }
+    channelsOpenedByHoverRef.current = false;
+    const nextOpen = !channelsPaneOpenRef.current;
+    channelsPaneOpenRef.current = nextOpen;
+    setChannelsPaneOpen(nextOpen);
+  }, [clearChannelHoverCloseTimer]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -208,9 +303,9 @@ export function AgentModelPicker({
       mountedRef.current = false;
       syncSeqRef.current += 1;
       clearSyncStatusTimer();
-      cancelHoverOpen();
+      clearChannelHoverCloseTimer();
     };
-  }, [cancelHoverOpen, clearSyncStatusTimer]);
+  }, [clearChannelHoverCloseTimer, clearSyncStatusTimer]);
 
   const handleSyncOfficialModels = useCallback(async () => {
     if (syncingOfficial) return;
@@ -248,85 +343,165 @@ export function AgentModelPicker({
   const updatePopoverPosition = useCallback(() => {
     const triggerEl = triggerRef.current;
     if (!triggerEl || typeof window === "undefined") {
-      setPopoverLayout({
-        fixed: false,
-        side: "up",
-        left: 0,
-        top: null,
-        bottom: null,
-        maxHeight: 420,
-        clampedShift: 0,
-        paneWidth: 0,
-      });
+      setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
       return;
     }
     const rect = triggerEl.getBoundingClientRect();
     if (rect.width === 0 && rect.right === 0 && rect.top === 0 && rect.bottom === 0) {
-      setPopoverLayout({
-        fixed: false,
-        side: "up",
-        left: 0,
-        top: null,
-        bottom: null,
-        maxHeight: 420,
-        clampedShift: 0,
-        paneWidth: 0,
-      });
+      setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
       return;
     }
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 800;
     const safeMargin = 12;
     const topInset = 52;
-    const chatPane = triggerEl.closest("section.chat");
+    const chatPane = triggerEl.closest("section.chat, .agent-empty");
     const chatPaneLeft = chatPane ? Math.round(chatPane.getBoundingClientRect().left) : 0;
     const chatPaneRight = chatPane ? Math.round(chatPane.getBoundingClientRect().right) : vw;
     const safeLeft = Math.max(safeMargin, chatPaneLeft > 0 ? chatPaneLeft + 8 : safeMargin);
-    const nominalWidth = channelsPaneOpen ? (compact ? 426 : 496) : compact ? 260 : 300;
-    const minPickerWidth = compact ? 260 : 300;
-    const popoverWidth = Math.min(nominalWidth, Math.max(minPickerWidth, vw - safeMargin * 2));
-    const naturalLeft = rect.right - popoverWidth;
+
+    const nominalWidth = MODELS_CARD_WIDTH;
+    const minPickerWidth = MIN_MODELS_CARD_WIDTH;
+    const singlePopoverWidth = Math.min(nominalWidth, Math.max(minPickerWidth, vw - safeMargin * 2));
+    const singleNaturalLeft = rect.right - singlePopoverWidth;
     // Prefer staying inside the chat pane. When the pane cannot hold even the
     // minimum picker, position viewport-bound: shift left into the viewport
-    // instead of overflowing the right edge or squeezing panes below minimum.
+    // instead of overflowing the right edge or squeezing the card below minimum.
     const availableInChat = chatPaneRight - safeLeft;
     const chatFitsMinimum = availableInChat >= minPickerWidth;
-    const maxLeft = chatFitsMinimum
-      ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
-      : Math.max(safeMargin, vw - safeMargin - popoverWidth);
-    const lowerLeft = chatFitsMinimum ? safeLeft : safeMargin;
-    const clampedLeft = Math.round(Math.min(maxLeft, Math.max(lowerLeft, naturalLeft)));
-    const clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
-    const paneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - clampedLeft));
+    const singleMaxLeft = chatFitsMinimum
+      ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - singlePopoverWidth, vw - safeMargin - singlePopoverWidth))
+      : Math.max(safeMargin, vw - safeMargin - singlePopoverWidth);
+    const singleLowerLeft = chatFitsMinimum ? safeLeft : safeMargin;
+    const singleClampedLeft = Math.round(
+      Math.min(singleMaxLeft, Math.max(singleLowerLeft, singleNaturalLeft))
+    );
+    const singleClampedShift = Math.max(0, Math.round(singleClampedLeft - singleNaturalLeft));
+    const singlePaneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - singleClampedLeft));
+
+    const chatAvailableWidth = chatPane
+      ? Math.max(0, Math.min(chatPaneRight - 8, vw - safeMargin) - safeLeft)
+      : vw - safeMargin * 2;
+    const dualLowerLeft = chatPane ? safeLeft : safeMargin;
+    // Only expand the left Channel Card side-by-side when 232px (card + gap)
+    // fits strictly to the left of the Models Card without pushing it right.
+    const dualSideBySide =
+      chatAvailableWidth >= DUAL_CARD_TOTAL_WIDTH &&
+      vw - safeMargin * 2 >= DUAL_CARD_TOTAL_WIDTH &&
+      singlePaneWidth === MODELS_CARD_WIDTH &&
+      singleClampedLeft - dualLowerLeft >= CHANNEL_CARD_WIDTH + DUAL_CARD_GAP;
+
+    const clampedLeft = singleClampedLeft;
+    const clampedShift = singleClampedShift;
+    const paneWidth = singlePaneWidth;
 
     const spaceAbove = rect.top - topInset - 8;
     const spaceBelow = vh - rect.bottom - safeMargin - 8;
-    const measuredHeight = menuRef.current?.getBoundingClientRect().height ?? 0;
-    const estimatedHeight = measuredHeight > 0 ? measuredHeight : ESTIMATED_POPOVER_HEIGHT;
-    const side: "up" | "down" =
-      spaceAbove >= estimatedHeight || spaceAbove >= spaceBelow ? "up" : "down";
-    const maxHeight = Math.max(0, Math.floor(side === "up" ? spaceAbove : spaceBelow));
 
-    setPopoverLayout({
-      fixed: true,
-      side,
-      left: clampedLeft,
-      top: side === "down" ? Math.round(rect.bottom + 8) : null,
-      bottom: side === "up" ? Math.max(safeMargin, Math.round(vh - rect.top + 8)) : null,
-      maxHeight,
-      clampedShift,
-      paneWidth,
+    const measureCardDesiredHeight = (
+      cardEl: HTMLElement | null,
+      listSelector: string,
+      listCap: number,
+    ): number => {
+      if (!cardEl) return 0;
+      const listEl = cardEl.querySelector<HTMLElement>(listSelector);
+      const cardRect = cardEl.getBoundingClientRect();
+      if (listEl) {
+        const listRect = listEl.getBoundingClientRect();
+        const desiredListHeight = Math.min(
+          listCap,
+          listEl.scrollHeight > 0 ? listEl.scrollHeight : listRect.height,
+        );
+        const candidate = Math.max(0, cardRect.height - listRect.height) + desiredListHeight;
+        if (candidate > 0) return candidate;
+      }
+      return cardRect.height > 0 ? cardRect.height : 0;
+    };
+
+    let measuredDesiredHeight = 0;
+    const menuEl = menuRef.current;
+    const cardEl = menuEl?.querySelector<HTMLElement>('[data-testid="model-picker-card"]') ?? null;
+    if (menuEl) {
+      const modelsCardDesired =
+        measureCardDesiredHeight(cardEl, '[data-testid="model-picker-models-list"]', MODELS_LIST_MAX_HEIGHT) ||
+        measureCardDesiredHeight(cardEl, '[data-testid="model-picker-channels-list"]', CHANNELS_LIST_MAX_HEIGHT);
+      measuredDesiredHeight = modelsCardDesired;
+      if (measuredDesiredHeight === 0) {
+        const menuHeight = menuEl.getBoundingClientRect().height;
+        if (menuHeight > 0) {
+          measuredDesiredHeight = menuHeight;
+        }
+      }
+    }
+    const desiredHeight =
+      measuredDesiredHeight > 0 ? measuredDesiredHeight : ESTIMATED_POPOVER_HEIGHT;
+
+    setPopoverLayout((prev) => {
+      let side: "up" | "down";
+      if (prev.fixed && openRef.current) {
+        const activeSpace = prev.side === "up" ? spaceAbove : spaceBelow;
+        const oppositeSpace = prev.side === "up" ? spaceBelow : spaceAbove;
+        if (activeSpace < desiredHeight && oppositeSpace > activeSpace) {
+          side = prev.side === "up" ? "down" : "up";
+        } else {
+          side = prev.side;
+        }
+      } else {
+        side = spaceAbove >= desiredHeight || spaceAbove >= spaceBelow ? "up" : "down";
+      }
+      const maxHeight = Math.max(0, Math.floor(side === "up" ? spaceAbove : spaceBelow));
+      const bottom = side === "up" ? Math.max(safeMargin, Math.round(vh - rect.top + 8)) : null;
+      let channelsMaxHeight = maxHeight;
+      if (side === "up" && bottom !== null) {
+        const cardBottomFromTop = vh - bottom;
+        const cardRect = cardEl?.getBoundingClientRect();
+        const measuredCardHeight =
+          cardRect && cardRect.height > 0
+            ? Math.min(maxHeight, cardRect.height)
+            : Math.min(maxHeight, desiredHeight);
+        const modelsTop =
+          cardRect && cardRect.height > 0 && cardRect.top > 0
+            ? cardRect.top
+            : Math.max(topInset, cardBottomFromTop - measuredCardHeight);
+        const availableBelowModelsTop = Math.floor(vh - modelsTop - safeMargin);
+        channelsMaxHeight = Math.max(0, Math.min(maxHeight, availableBelowModelsTop));
+      }
+      const next: PopoverLayoutState = {
+        fixed: true,
+        side,
+        left: clampedLeft,
+        top: side === "down" ? Math.round(rect.bottom + 8) : null,
+        bottom,
+        maxHeight,
+        channelsMaxHeight,
+        clampedShift,
+        paneWidth,
+        dualSideBySide,
+      };
+      if (
+        prev.fixed === next.fixed &&
+        prev.side === next.side &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.bottom === next.bottom &&
+        prev.maxHeight === next.maxHeight &&
+        prev.channelsMaxHeight === next.channelsMaxHeight &&
+        prev.clampedShift === next.clampedShift &&
+        prev.paneWidth === next.paneWidth &&
+        prev.dualSideBySide === next.dualSideBySide
+      ) {
+        return prev;
+      }
+      return next;
     });
-  }, [channelsPaneOpen, compact]);
+  }, []);
 
   useEffect(() => {
     if (closeNonce !== prevCloseNonceRef.current) {
       prevCloseNonceRef.current = closeNonce;
-      hoverArmedRef.current = false;
-      cancelHoverOpen();
       setOpen(false);
     }
-  }, [cancelHoverOpen, closeNonce]);
+  }, [closeNonce]);
 
   useEffect(() => {
     const bump = () => setPrefRevision((prev) => prev + 1);
@@ -462,6 +637,21 @@ export function AgentModelPicker({
         )
       : null);
 
+  const resolvedChannelId = useMemo(() => {
+    if (activeChannelIdState && groups.some((g) => g.channel.id === activeChannelIdState)) {
+      return activeChannelIdState;
+    }
+    if (displaySelection?.channel_id && groups.some((g) => g.channel.id === displaySelection.channel_id)) {
+      return displaySelection.channel_id;
+    }
+    return effectiveDefaultGroup?.channel.id ?? groups[0]?.channel.id ?? null;
+  }, [activeChannelIdState, displaySelection?.channel_id, effectiveDefaultGroup?.channel.id, groups]);
+
+  const activeGroup = useMemo(
+    () => (resolvedChannelId ? groups.find((g) => g.channel.id === resolvedChannelId) ?? null : null),
+    [groups, resolvedChannelId]
+  );
+
   const fullLabel = useMemo(() => {
     if (health.status === "stale") {
       // Preserve the conversation's stale identity verbatim; never relabel it
@@ -486,19 +676,6 @@ export function AgentModelPicker({
     [enabledChannels, displaySelection, health, preferVision, ready],
   );
 
-  const activeGroup = useMemo(() => {
-    if (groups.length === 0) return null;
-    if (open && activeChannelIdState) {
-      const found = groups.find((g) => g.channel.id === activeChannelIdState);
-      if (found) return found;
-    }
-    if (displaySelection) {
-      const fromSelection = groups.find((g) => g.channel.id === displaySelection.channel_id);
-      if (fromSelection) return fromSelection;
-    }
-    return groups.find((g) => g.channel.is_default) ?? groups[0];
-  }, [activeChannelIdState, displaySelection, groups, open]);
-
   const filteredModels = useMemo(() => {
     if (!activeGroup) return [];
     const q = modelSearch.trim().toLowerCase();
@@ -510,7 +687,7 @@ export function AgentModelPicker({
   }, [activeGroup, modelSearch]);
 
   // Resolve the model controlled by the bottom Reasoning Intensity Slider from
-  // the selected provider/model only: a previewed provider must never take
+  // the selected provider/model only so viewing another channel never takes
   // over the slider or the Ctrl+T shortcut.
   const sliderTargetGroup = useMemo(
     () =>
@@ -546,13 +723,31 @@ export function AgentModelPicker({
     (next: AgentModelSelection | null, shouldClose: boolean = true) => {
       remember(next);
       if (shouldClose) {
+        clearChannelHoverCloseTimer();
+        channelsOpenedByHoverRef.current = false;
+        channelsPaneOpenRef.current = false;
+        setChannelsPaneOpen(false);
         setOpen(false);
         triggerRef.current?.focus();
       }
       onChange?.(next);
     },
-    [onChange, remember]
+    [clearChannelHoverCloseTimer, onChange, remember]
   );
+
+  const selectViewedChannel = useCallback((channelId: string) => {
+    setActiveChannelIdState(channelId);
+    setModelSearch("");
+    if (!canShowSideBySideRef.current) {
+      clearChannelHoverCloseTimer();
+      channelsOpenedByHoverRef.current = false;
+      channelsPaneOpenRef.current = false;
+      pendingFocusChannelSwitcherRef.current = true;
+      setChannelsPaneOpen(false);
+    } else {
+      channelSwitcherRef.current?.focus();
+    }
+  }, [clearChannelHoverCloseTimer]);
 
   // Vision routing may upgrade a valid text-only free choice to the model
   // Rust will send for image turns; persist and announce that resolution. A
@@ -579,8 +774,6 @@ export function AgentModelPicker({
   useEffect(() => {
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
-      hoverArmedRef.current = false;
-      cancelHoverOpen();
       if (
         !Object.prototype.hasOwnProperty.call(memoryRef.current, sessionKey) ||
         (isolateGlobal && sessionKey === GLOBAL_SESSION)
@@ -593,72 +786,40 @@ export function AgentModelPicker({
       const hydratedHealth = resolveSelectionHealth(enabledChannelsRef.current, hydrated, {
         preferVision,
       });
-      // Publish every healthy resolution — including a conversation with no
-      // explicit choice whose backend default applies — so the composer's
-      // model/context state follows the conversation. A stale hydration
-      // publishes nothing; the parent detects recovery from its own read.
       if (hydratedHealth.status !== "stale") {
         onChange?.(hydratedHealth.selection);
       }
     }
-  }, [cancelHoverOpen, isolateGlobal, onChange, preferVision, sessionKey]);
+  }, [isolateGlobal, onChange, preferVision, sessionKey]);
 
-  const previewChannel = useCallback(
-    (channelId: string) => {
-      if (activeGroup?.channel.id === channelId) return;
-      syncSeqRef.current += 1;
-      setSyncingOfficial(false);
-      clearSyncStatusTimer();
-      setOfficialSyncStatus(null);
-      setActiveChannelIdState(channelId);
-      setModelSearch("");
-    },
-    [activeGroup?.channel.id, clearSyncStatusTimer]
-  );
-
-  const openWithProviderList = useCallback(() => {
-    cancelHoverOpen();
-    hoverArmedRef.current = false;
+  const openModelPicker = useCallback(() => {
+    clearChannelHoverCloseTimer();
+    channelsOpenedByHoverRef.current = false;
+    channelsPaneOpenRef.current = false;
     setModelSearch("");
-    setChannelsPaneOpen(true);
+    setChannelsPaneOpen(false);
+    setActiveChannelIdState(null);
     setOpen(true);
-    const initialCh =
-      selection?.channel_id ??
-      groups.find((g) => g.channel.is_default)?.channel.id ??
-      groups[0]?.channel.id ??
-      null;
-    setActiveChannelIdState(initialCh);
-  }, [cancelHoverOpen, groups, selection]);
+    triggerRef.current?.focus();
+  }, [clearChannelHoverCloseTimer]);
 
   // The composer recovery banner asks the user to switch models: open the
-  // provider list directly from that prompt.
-  const openWithProviderListRef = useRef<() => void>(() => {});
+  // models card directly from that prompt.
+  const openModelPickerRef = useRef<() => void>(() => {});
   useEffect(() => {
-    openWithProviderListRef.current = () => {
-      if (!open) openWithProviderList();
+    openModelPickerRef.current = () => {
+      if (!open) {
+        openModelPicker();
+      }
+      triggerRef.current?.focus();
     };
-  }, [open, openWithProviderList]);
+  }, [open, openModelPicker]);
   useEffect(() => {
     if (!ready) return;
-    const onOpenPicker = () => openWithProviderListRef.current();
+    const onOpenPicker = () => openModelPickerRef.current();
     window.addEventListener("eostage:agent-open-model-picker", onOpenPicker);
     return () => window.removeEventListener("eostage:agent-open-model-picker", onOpenPicker);
   }, [ready]);
-
-  const handleTriggerEnter = useCallback(() => {
-    if (open || !ready) return;
-    hoverArmedRef.current = true;
-    cancelHoverOpen();
-    if (typeof window === "undefined") return;
-    hoverOpenTimerRef.current = window.setTimeout(() => {
-      hoverOpenTimerRef.current = null;
-      if (!mountedRef.current) return;
-      // Recheck eligibility when the timer fires: hover/focus may have moved on.
-      if (openRef.current || !readyRef.current || !hoverArmedRef.current) return;
-      hoverArmedRef.current = false;
-      openWithProviderList();
-    }, HOVER_OPEN_DELAY_MS);
-  }, [cancelHoverOpen, open, openWithProviderList, ready]);
 
   const handleSelectReasoningLevel = useCallback(
     (channelId: string, model: AgentChannelModel, level: string) => {
@@ -715,22 +876,95 @@ export function AgentModelPicker({
   }, [enabledChannels.length, groups, handleCycleReasoningLevel, ready, sliderTargetGroup, sliderTargetModel]);
 
   const close = useCallback(() => {
-    cancelHoverOpen();
-    setOpen(false);
+    clearChannelHoverCloseTimer();
+    channelsOpenedByHoverRef.current = false;
+    channelsPaneOpenRef.current = false;
     setChannelsPaneOpen(false);
-  }, [cancelHoverOpen]);
+    setOpen(false);
+  }, [clearChannelHoverCloseTimer]);
 
-  useEffect(() => {
-    if (!open) {
-      setChannelsPaneOpen(false);
-      setActiveChannelIdState(null);
-    }
-  }, [open]);
+  const hasOfficialSyncStatus = Boolean(officialSyncStatus);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    const wasOpen = prevOpenRef.current;
+    const wasChannelsPaneOpen = prevChannelsPaneOpenRef.current;
+    prevOpenRef.current = open;
+    prevChannelsPaneOpenRef.current = open && channelsPaneOpen;
+    if (!open) {
+      setPopoverLayout((prev) => (prev.fixed ? INITIAL_POPOVER_LAYOUT : prev));
+      return;
+    }
+    if (!canShowSideBySide && channelsPaneOpen) {
+      if (channelsOpenedByHoverRef.current) {
+        clearChannelHoverCloseTimer();
+        channelsOpenedByHoverRef.current = false;
+        channelsPaneOpenRef.current = false;
+        if (
+          typeof document !== "undefined" &&
+          !(menuRef.current && menuRef.current.contains(document.activeElement))
+        ) {
+          pendingFocusChannelSwitcherRef.current = true;
+        }
+        setChannelsPaneOpen(false);
+        return;
+      }
+      if (
+        typeof document !== "undefined" &&
+        !(menuRef.current && menuRef.current.contains(document.activeElement))
+      ) {
+        const activeChannelEl =
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [aria-current='true']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [role^='menuitem']"
+          );
+        activeChannelEl?.focus();
+      }
+    }
+    if (
+      !wasOpen &&
+      typeof document !== "undefined" &&
+      document.activeElement !== triggerRef.current &&
+      !(menuRef.current && menuRef.current.contains(document.activeElement))
+    ) {
+      triggerRef.current?.focus();
+    }
+    if (!wasChannelsPaneOpen && channelsPaneOpen) {
+      pendingFocusChannelSwitcherRef.current = false;
+      if (!channelsOpenedByHoverRef.current) {
+        const activeChannelEl =
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [aria-current='true']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [aria-checked='true']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] [role^='menuitem']"
+          ) ??
+          menuRef.current?.querySelector<HTMLElement>(
+            "[data-testid='model-picker-channels-list'] button[data-testid^='model-picker-channel-']"
+          );
+        activeChannelEl?.focus();
+      }
+    } else if (pendingFocusChannelSwitcherRef.current && !channelsPaneOpen) {
+      pendingFocusChannelSwitcherRef.current = false;
+      channelSwitcherRef.current?.focus();
+    }
     updatePopoverPosition();
-  }, [open, channelsPaneOpen, updatePopoverPosition]);
+  }, [
+    open,
+    groups,
+    health.status,
+    channelsPaneOpen,
+    canShowSideBySide,
+    resolvedChannelId,
+    filteredModels.length,
+    hasOfficialSyncStatus,
+    clearChannelHoverCloseTimer,
+    updatePopoverPosition,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -742,24 +976,93 @@ export function AgentModelPicker({
         !containerRef.current.contains(target) &&
         !(menuRef.current && menuRef.current.contains(target))
       ) {
-        setOpen(false);
+        close();
       }
     };
     const keydown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        setOpen(false);
+        if (channelsPaneOpenRef.current) {
+          clearChannelHoverCloseTimer();
+          channelsOpenedByHoverRef.current = false;
+          channelsPaneOpenRef.current = false;
+          pendingFocusChannelSwitcherRef.current = true;
+          setChannelsPaneOpen(false);
+          channelSwitcherRef.current?.focus();
+          return;
+        }
+        close();
         triggerRef.current?.focus();
+        return;
       }
+      const isSearchFocused = document.activeElement === searchInputRef.current;
       if (
-        ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) &&
+        (event.key === "ArrowRight" || event.key === "ArrowLeft") &&
+        !isSearchFocused &&
+        menuRef.current &&
+        menuRef.current.contains(document.activeElement)
+      ) {
+        const channelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list']"
+        );
+        const modelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-models-list']"
+        );
+        if (
+          event.key === "ArrowRight" &&
+          channelsListEl &&
+          modelsListEl &&
+          channelsListEl.contains(document.activeElement)
+        ) {
+          const target =
+            modelsListEl.querySelector<HTMLElement>("[aria-checked='true']") ??
+            modelsListEl.querySelector<HTMLElement>("[role^='menuitem']");
+          if (target) {
+            event.preventDefault();
+            target.focus();
+            return;
+          }
+        }
+        if (
+          event.key === "ArrowLeft" &&
+          channelsListEl &&
+          modelsListEl &&
+          modelsListEl.contains(document.activeElement)
+        ) {
+          const target =
+            channelsListEl.querySelector<HTMLElement>("[aria-current='true']") ??
+            channelsListEl.querySelector<HTMLElement>("[aria-checked='true']") ??
+            channelsListEl.querySelector<HTMLElement>("[role^='menuitem']");
+          if (target) {
+            event.preventDefault();
+            target.focus();
+            return;
+          }
+        }
+      }
+      const isNavKey = ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key);
+      if (
+        isNavKey &&
+        !(isSearchFocused && (event.key === "Home" || event.key === "End")) &&
         menuRef.current &&
         (menuRef.current.contains(document.activeElement) ||
-          document.activeElement === triggerRef.current) &&
-        document.activeElement !== searchInputRef.current
+          document.activeElement === triggerRef.current)
       ) {
         event.preventDefault();
-        const items = Array.from(menuRef.current.querySelectorAll<HTMLElement>("[role^='menuitem']"));
+        const channelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-channels-list']"
+        );
+        const modelsListEl = menuRef.current.querySelector<HTMLElement>(
+          "[data-testid='model-picker-models-list']"
+        );
+        const focusInChannels =
+          Boolean(channelsListEl && channelsListEl.contains(document.activeElement)) ||
+          (Boolean(channelsListEl) && !modelsListEl);
+        const targetSelector = focusInChannels
+          ? "[data-testid='model-picker-channels-list'] [role^='menuitem']"
+          : "[data-testid='model-picker-models-list'] [role^='menuitem']";
+        const items = Array.from(menuRef.current.querySelectorAll<HTMLElement>(targetSelector));
         if (items.length === 0) return;
         const index = items.indexOf(document.activeElement as HTMLElement);
         const next =
@@ -767,34 +1070,51 @@ export function AgentModelPicker({
             ? 0
             : event.key === "End"
               ? items.length - 1
-              : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+              : index < 0
+                ? event.key === "ArrowDown"
+                  ? 0
+                  : items.length - 1
+                : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
         items[next]?.focus();
       }
     };
     const onResize = () => {
       updatePopoverPosition();
     };
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) {
+        return;
+      }
+      updatePopoverPosition();
+    };
     document.addEventListener("mousedown", outside);
     document.addEventListener("keydown", keydown);
     window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
       document.removeEventListener("mousedown", outside);
       document.removeEventListener("keydown", keydown);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open, updatePopoverPosition]);
+  }, [clearChannelHoverCloseTimer, close, open, updatePopoverPosition]);
 
   useEffect(() => {
     if (!open) {
       syncSeqRef.current += 1;
       clearSyncStatusTimer();
+      clearChannelHoverCloseTimer();
+      channelsOpenedByHoverRef.current = false;
       setOfficialSyncStatus(null);
       setSyncingOfficial(false);
+      setChannelsPaneOpen(false);
+      setActiveChannelIdState(null);
+      prevChannelsPaneOpenRef.current = false;
+      pendingFocusChannelSwitcherRef.current = false;
     }
-  }, [clearSyncStatusTimer, open]);
+  }, [clearChannelHoverCloseTimer, clearSyncStatusTimer, open]);
 
   const handleToggleOpen = () => {
-    cancelHoverOpen();
     if (!ready && groups.length === 0 && channels.length === 0) {
       onGoSettings?.();
       return;
@@ -803,7 +1123,7 @@ export function AgentModelPicker({
       close();
       return;
     }
-    openWithProviderList();
+    openModelPicker();
   };
 
   const activeSliderLevel =
@@ -820,22 +1140,85 @@ export function AgentModelPicker({
       ? (document.querySelector(".sp-modern") ?? document.body)
       : null;
 
-  // When the chat pane is too narrow for the full picker, both panes shrink
-  // proportionally to the available width (viewport-bound positioning). When
-  // the provider pane is collapsed, the model pane takes the full width.
-  const paneGap = compact ? 6 : 8;
-  const channelsPaneWidth = channelsPaneOpen && popoverLayout.paneWidth
-    ? Math.max(140, Math.round(((popoverLayout.paneWidth - paneGap) * (compact ? 168 : 196)) / (compact ? 426 : 496)))
-    : undefined;
-  const modelsPaneWidth = popoverLayout.paneWidth
-    ? channelsPaneOpen
-      ? popoverLayout.paneWidth - paneGap - (channelsPaneWidth ?? 0)
-      : popoverLayout.paneWidth
-    : undefined;
+  const cardWidth = popoverLayout.paneWidth || undefined;
 
   const guestFreeCatalogEmpty =
     groups.length === 0 &&
     channels.some((channel) => isOfficialChannelId(channel.id) && !channel.key_ready);
+
+  const showDualSideBySide = channelsPaneOpen && canShowSideBySide && groups.length > 0;
+  const showChannelsInPlace = channelsPaneOpen && !canShowSideBySide && groups.length > 0;
+
+  const renderChannelListAndFooter = () => (
+    <>
+      <div
+        data-testid="model-picker-channels-list"
+        className="eo-visible-scrollbar max-h-[216px] min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-1.5 space-y-0.5"
+      >
+        {groups.map((group) => {
+          const label = channelDisplayName(group.channel);
+          const isOfficial = isOfficialChannelId(group.channel.id);
+          const pill = channelAuthBadgeText(group.channel);
+          const showBadge =
+            !isOfficial &&
+            Boolean(pill) &&
+            !label.toLowerCase().includes(pill.toLowerCase());
+          const isViewing = group.channel.id === activeGroup?.channel.id;
+          return (
+            <button
+              key={group.channel.id}
+              type="button"
+              role="menuitemradio"
+              aria-checked={isViewing}
+              aria-current={isViewing ? "true" : undefined}
+              data-testid={`model-picker-channel-${group.channel.id}`}
+              onClick={() => selectViewedChannel(group.channel.id)}
+              className={cn(
+                "flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                isViewing && "bg-sp-selected font-medium"
+              )}
+            >
+              <Box className="h-3.5 w-3.5 shrink-0 text-sp-text-muted stroke-[1.6]" />
+              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span className="min-w-0 truncate" title={label}>
+                  {label}
+                </span>
+                {showBadge && (
+                  <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
+                    {pill}
+                  </span>
+                )}
+              </span>
+              {isViewing && (
+                <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div className="flex h-9 shrink-0 items-center border-t border-sp-divider px-1.5">
+        <button
+          type="button"
+          data-testid="model-picker-manage-btn"
+          onClick={() => {
+            close();
+            onGoSettings?.();
+          }}
+          className="flex h-7 w-full cursor-pointer items-center rounded-[7px] px-2.5 text-left text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+        >
+          {t("agent.modelPicker.manageModels")}
+        </button>
+      </div>
+    </>
+  );
+
+  const activeLabel = activeGroup ? channelDisplayName(activeGroup.channel) : "";
+  const activeIsOfficial = activeGroup ? isOfficialChannelId(activeGroup.channel.id) : false;
+  const activePill = activeGroup ? channelAuthBadgeText(activeGroup.channel) : "";
+  const showActiveBadge =
+    !activeIsOfficial &&
+    Boolean(activePill) &&
+    !activeLabel.toLowerCase().includes(activePill.toLowerCase());
 
   const popoverNode = open ? (
     <div
@@ -845,11 +1228,15 @@ export function AgentModelPicker({
       data-testid="agent-model-picker-popover"
       data-clamped-shift={popoverLayout.clampedShift}
       data-placement={popoverLayout.side}
+      data-channels-mode={
+        showDualSideBySide ? "side-by-side" : showChannelsInPlace ? "in-place" : "closed"
+      }
       style={
         popoverLayout.fixed
           ? {
               position: "fixed",
               left: `${popoverLayout.left}px`,
+              width: cardWidth ? `${cardWidth}px` : undefined,
               ...(popoverLayout.top !== null ? { top: `${popoverLayout.top}px` } : {}),
               ...(popoverLayout.bottom !== null ? { bottom: `${popoverLayout.bottom}px` } : {}),
               zIndex: 90,
@@ -860,341 +1247,339 @@ export function AgentModelPicker({
       }
       className={cn(
         "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none items-start",
-        !popoverLayout.fixed && "absolute bottom-[calc(100%+8px)] z-50",
-        compact ? "gap-1.5" : "gap-2"
+        !popoverLayout.fixed && "absolute bottom-[calc(100%+8px)] z-50"
       )}
     >
-      {/* Left Floating Pane: Enabled Channels + 管理模型 (opened when the provider control is hovered or clicked) */}
-      {channelsPaneOpen && (
-      <div
-        data-testid="model-picker-channels-pane"
-        style={{
-          width: channelsPaneWidth ? `${channelsPaneWidth}px` : undefined,
-          maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
-        }}
-        className={cn(
-          "flex h-auto min-w-0 shrink-0 flex-col self-start overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
-          compact ? "w-[168px]" : "w-[196px]"
-        )}
-      >
+      {/* First-class empty state for a guest catalog with zero free models. */}
+      {groups.length === 0 && guestFreeCatalogEmpty ? (
         <div
-          data-testid="model-picker-channels-list"
-          className="min-h-0 max-h-[300px] shrink overflow-y-auto p-1.5 space-y-0.5"
+          data-testid="model-picker-empty-free-catalog"
+          style={{
+            width: cardWidth ? `${cardWidth}px` : undefined,
+            maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
+          }}
+          className="flex w-[312px] min-w-[276px] flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface p-4 shadow-overlay dark:bg-sp-card"
         >
-              {groups.length === 0 ? (
+          <EmptyState
+            kind="no-access"
+            size="page"
+            title={t("agent.modelPicker.emptyFreeCatalogTitle")}
+            description={t("agent.modelPicker.emptyFreeCatalogDesc")}
+            primaryAction={{
+              label: t("agent.modelPicker.emptyFreeCatalogSettings"),
+              onClick: () => {
+                close();
+                onGoSettings?.();
+              },
+            }}
+          />
+        </div>
+      ) : (
+        <>
+          {/* Top-aligned left Channel Switcher card (wide mode) with 8px continuous hover bridge */}
+          {showDualSideBySide && (
+            <div
+              data-testid="model-picker-channels-wrapper"
+              onMouseEnter={handleChannelWrapperMouseEnter}
+              onMouseLeave={handleChannelWrapperMouseLeave}
+              className="absolute right-full top-0 z-10 pr-2"
+            >
+              <div
+                data-testid="model-picker-channels-pane"
+                style={{
+                  maxHeight: popoverLayout.fixed ? `${popoverLayout.channelsMaxHeight}px` : undefined,
+                }}
+                className="flex w-[224px] shrink-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface shadow-overlay dark:bg-sp-card"
+              >
+                {renderChannelListAndFooter()}
+              </div>
+            </div>
+          )}
+
+          {/* Right-hand Models Card (or single card with narrow in-place channel switcher) */}
+          <div
+            data-testid="model-picker-card"
+            style={{
+              width: cardWidth ? `${cardWidth}px` : undefined,
+              maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
+            }}
+            className="flex w-[312px] min-w-[276px] flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface shadow-overlay dark:bg-sp-card"
+          >
+            {/* Stale recovery prompt: the remembered model is unavailable; the user must switch. */}
+            {health.status === "stale" && (
+              <div
+                data-testid="model-picker-model-stale-banner"
+                role="alert"
+                className="flex shrink-0 items-center gap-1.5 border-b border-sp-divider bg-sp-warning-bg/70 px-2.5 py-1.5 text-xs text-sp-warning-text"
+              >
+                <span className="min-w-0 truncate">
+                  {t("agent.modelPicker.staleBanner", { model: health.staleIdentity.model_id })}
+                </span>
+              </div>
+            )}
+
+            {groups.length > 0 && activeGroup ? (
+              showChannelsInPlace ? (
+                /* Narrow split-pane fallback: render Channel Switcher in-place */
+                <div
+                  data-testid="model-picker-channels-pane"
+                  className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                >
+                  <div className="flex h-10 shrink-0 items-center border-b border-sp-divider px-2">
+                    <button
+                      type="button"
+                      data-testid="model-picker-back-to-models-btn"
+                      onClick={() => {
+                        clearChannelHoverCloseTimer();
+                        channelsOpenedByHoverRef.current = false;
+                        pendingFocusChannelSwitcherRef.current = true;
+                        setChannelsPaneOpen(false);
+                      }}
+                      className="flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t("agent.modelPicker.backToModels")}</span>
+                    </button>
+                  </div>
+                  {renderChannelListAndFooter()}
+                </div>
+              ) : (
+                <>
+                  <div
+                    data-testid="model-picker-models-pane"
+                    style={{
+                      width: cardWidth ? `${cardWidth}px` : undefined,
+                    }}
+                    className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                  >
+                    {/* Top Row (h-10): channel switcher header (hover or click in wide mode, click-only in narrow) + optional official sync */}
+                    <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-sp-divider px-2">
+                      <button
+                        ref={channelSwitcherRef}
+                        type="button"
+                        data-testid="model-picker-active-channel-header"
+                        aria-expanded={channelsPaneOpen}
+                        aria-label={
+                          channelsPaneOpen
+                            ? t("agent.modelPicker.collapseChannels")
+                            : t("agent.modelPicker.switchChannel")
+                        }
+                        title={
+                          channelsPaneOpen
+                            ? t("agent.modelPicker.collapseChannels")
+                            : t("agent.modelPicker.switchChannel")
+                        }
+                        onMouseEnter={handleChannelHeaderMouseEnter}
+                        onMouseLeave={handleChannelHeaderMouseLeave}
+                        onClick={handleChannelHeaderClick}
+                        className={cn(
+                          "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-1.5 text-left transition-colors duration-fast ease-sp hover:bg-sp-hover outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                          channelsPaneOpen && "bg-sp-hover/70"
+                        )}
+                      >
+                        <Box className="h-3.5 w-3.5 shrink-0 text-sp-text-muted stroke-[1.6]" />
+                        <span
+                          className="min-w-0 truncate text-xs font-medium text-sp-text"
+                          title={activeLabel}
+                        >
+                          {activeLabel}
+                        </span>
+                        {showActiveBadge && (
+                          <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
+                            {activePill}
+                          </span>
+                        )}
+                        <ChevronLeft
+                          className={cn(
+                            "ml-auto h-3.5 w-3.5 shrink-0 text-sp-text-muted transition-colors duration-fast ease-sp",
+                            channelsPaneOpen && "text-sp-text"
+                          )}
+                        />
+                      </button>
+
+                      {activeIsOfficial && (
+                        <button
+                          type="button"
+                          data-testid="model-picker-sync-official-btn"
+                          aria-label={t("agent.modelPicker.syncOfficialTitle")}
+                          title={t("agent.modelPicker.syncOfficialTitle")}
+                          disabled={syncingOfficial}
+                          onClick={() => void handleSyncOfficialModels()}
+                          className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[6px] border border-sp-line/60 bg-sp-surface-muted/80 px-1.5 text-xs font-medium text-sp-text-secondary transition-colors duration-fast ease-sp hover:bg-sp-hover hover:text-sp-text disabled:cursor-not-allowed disabled:opacity-60 outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+                        >
+                          <RefreshCw
+                            className={cn(
+                              "h-3 w-3 shrink-0 stroke-[1.6]",
+                              syncingOfficial && "animate-spin"
+                            )}
+                          />
+                          <span>
+                            {syncingOfficial
+                              ? t("agent.modelPicker.syncing")
+                              : t("agent.modelPicker.sync")}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Search Row (h-9) filtering models inside activeGroup */}
+                    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-sp-divider px-3">
+                      <Search className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                      <input
+                        ref={searchInputRef}
+                        type="text"
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                        placeholder={t("agent.modelPicker.searchPlaceholder")}
+                        aria-label={t("agent.modelPicker.searchAria")}
+                        data-testid="model-picker-search-input"
+                        className="min-w-0 flex-1 bg-transparent text-xs text-sp-text placeholder:text-sp-text-muted outline-none"
+                      />
+                      {modelSearch && (
+                        <button
+                          type="button"
+                          aria-label={t("agent.modelPicker.clearSearchAria")}
+                          onClick={() => setModelSearch("")}
+                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-sp-text-muted hover:text-sp-text cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Content-fitting scrollable models list (caps at 216px, zero blank void) */}
+                    <div
+                      data-testid="model-picker-models-list"
+                      className="eo-visible-scrollbar max-h-[216px] min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-1.5 space-y-0.5"
+                    >
+                      {filteredModels.length === 0 ? (
+                        <EmptyState
+                          kind="no-results"
+                          size="menu"
+                          title={
+                            modelSearch.trim()
+                              ? t("agent.modelPicker.noMatchQuery", { query: modelSearch.trim() })
+                              : t("agent.modelPicker.noMatch")
+                          }
+                          className="py-4"
+                        />
+                      ) : (
+                        filteredModels.map((model) => {
+                          const modelActive =
+                            displaySelection?.channel_id === activeGroup.channel.id &&
+                            displaySelection?.model_id === model.id;
+                          const preservedLevel =
+                            modelActive &&
+                            selection?.reasoning_level &&
+                            model.reasoning_levels?.some((l) => l.level === selection.reasoning_level)
+                              ? selection.reasoning_level
+                              : null;
+                          const modelSelection = buildModelSelection(
+                            enabledChannels,
+                            activeGroup.channel.id,
+                            model.id,
+                            preservedLevel
+                          );
+                          const activateModel = () => {
+                            choose(modelSelection, true);
+                          };
+                          return (
+                            <div
+                              key={`${activeGroup.channel.id}::${model.id}`}
+                              role="menuitemradio"
+                              aria-checked={modelActive}
+                              data-testid={`model-picker-model-${model.id}`}
+                              data-channel-id={activeGroup.channel.id}
+                              tabIndex={0}
+                              onClick={activateModel}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" || event.key === " ") {
+                                  event.preventDefault();
+                                  activateModel();
+                                }
+                              }}
+                              className={cn(
+                                "flex h-8 cursor-pointer items-center gap-2 rounded-[7px] px-2.5 text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                                modelActive && "bg-sp-selected font-medium"
+                              )}
+                            >
+                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                <span className="min-w-0 truncate" title={model.id}>
+                                  {model.id}
+                                </span>
+                                {activeIsOfficial && model.is_free === true && (
+                                  <span
+                                    data-testid={`model-picker-free-badge-${model.id}`}
+                                    className="eo-settings-badge eo-settings-badge-free shrink-0"
+                                  >
+                                    Free
+                                  </span>
+                                )}
+                              </span>
+                              {modelActive && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {officialSyncStatus && (
+                      <p
+                        data-testid="model-picker-sync-status"
+                        role={officialSyncStatus.kind === "err" ? "alert" : "status"}
+                        className={cn(
+                          "shrink-0 border-t border-sp-divider bg-sp-surface-muted/70 px-2.5 py-1.5 text-xs leading-tight",
+                          officialSyncStatus.kind === "err"
+                            ? "text-sp-text"
+                            : "text-sp-text-secondary"
+                        )}
+                      >
+                        {officialSyncStatus.text}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Bottom Footer: Reasoning Intensity Slider (driven strictly by selected model) */}
+                  {sliderTargetModel && sliderTargetGroup && (
+                    <ReasoningIntensitySlider
+                      modelDisplayName={sliderTargetModel.id}
+                      levels={sliderTargetModel.reasoning_levels ?? []}
+                      activeLevel={activeSliderLevel}
+                      onSelectLevel={(level) =>
+                        handleSelectReasoningLevel(sliderTargetGroup.channel.id, sliderTargetModel, level)
+                      }
+                      onCycle={handleCycleReasoningLevel}
+                    />
+                  )}
+                </>
+              )
+            ) : (
+              <div className="flex shrink-0 items-center justify-center p-4">
                 <EmptyState
                   kind="no-results"
                   size="menu"
                   title={t("agent.modelPicker.noChannel")}
-                  className="py-6"
-                />
-              ) : (
-                groups.map((group, groupIndex) => {
-                  const isViewing = activeGroup?.channel.id === group.channel.id;
-                  const isSelectedChannel = displaySelection?.channel_id === group.channel.id;
-                  const pill = channelAuthBadgeText(group.channel);
-                  const label = channelDisplayName(group.channel);
-                  return (
-                    <button
-                      key={group.channel.id}
-                      type="button"
-                      data-testid={`model-picker-channel-${group.channel.id}`}
-                      aria-current={isViewing ? "true" : undefined}
-                      ref={(node) => {
-                        channelButtonRefs.current[group.channel.id] = node;
-                      }}
-                      tabIndex={isViewing ? 0 : -1}
-                      onClick={() => previewChannel(group.channel.id)}
-                      onMouseEnter={() => previewChannel(group.channel.id)}
-                      onFocus={() => previewChannel(group.channel.id)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Tab" && !event.shiftKey) {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          modelsPaneRef.current
-                            ?.querySelector<HTMLElement>("button:not([disabled]), input, [tabindex='0']")
-                            ?.focus();
-                          return;
+                  primaryAction={
+                    onGoSettings
+                      ? {
+                          label: t("agent.modelPicker.manageModels"),
+                          onClick: () => {
+                            close();
+                            onGoSettings();
+                          },
                         }
-                        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-                        event.preventDefault();
-                        event.stopPropagation();
-                        const nextIndex =
-                          event.key === "Home"
-                            ? 0
-                            : event.key === "End"
-                              ? groups.length - 1
-                              : (groupIndex + (event.key === "ArrowDown" ? 1 : -1) + groups.length) % groups.length;
-                        const nextChannel = groups[nextIndex];
-                        if (!nextChannel) return;
-                        previewChannel(nextChannel.channel.id);
-                        channelButtonRefs.current[nextChannel.channel.id]?.focus();
-                      }}
-                      className={cn(
-                        "flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
-                        isViewing && "bg-sp-selected font-medium"
-                      )}
-                    >
-                      <Box className="h-3.5 w-3.5 shrink-0 text-sp-text-muted stroke-[1.6]" />
-                      <span className="flex min-w-0 flex-1 items-center gap-1">
-                        <span className="min-w-0 truncate" title={label}>
-                          {label}
-                        </span>
-                        <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
-                          {pill}
-                        </span>
-                      </span>
-                      {isSelectedChannel && (
-                        <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
-                      )}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-
-            <div className="shrink-0 border-t border-sp-divider p-1.5">
-              <button
-                type="button"
-                data-testid="model-picker-manage-btn"
-                onClick={() => {
-                  close();
-                  onGoSettings?.();
-                }}
-                className="flex h-8 w-full cursor-pointer items-center rounded-[7px] px-2.5 text-left text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp"
-              >
-                {t("agent.modelPicker.manageModels")}
-              </button>
-            </div>
-          </div>
-      )}
-
-          {/* Right Floating Pane: Active Channel Header + Search + Model List + Bottom Reasoning Slider */}
-          {activeGroup && (
-            <div
-              ref={modelsPaneRef}
-              data-testid="model-picker-models-pane"
-              style={{
-                width: modelsPaneWidth ? `${modelsPaneWidth}px` : undefined,
-                maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
-              }}
-              className={cn(
-                "flex h-auto min-w-0 flex-col self-start overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
-                compact ? "w-[252px]" : "w-[292px]"
-              )}
-            >
-              {/* Stale recovery prompt: the remembered model is unavailable; the user must switch. */}
-              {health.status === "stale" && (
-                <div
-                  data-testid="model-picker-model-stale-banner"
-                  role="alert"
-                  className="flex shrink-0 items-center gap-1.5 border-b border-sp-divider bg-sp-warning-bg/70 px-2.5 py-1.5 text-xs text-sp-warning-text"
-                >
-                  <span className="min-w-0 truncate">
-                    {t("agent.modelPicker.staleBanner", { model: health.staleIdentity.model_id })}
-                  </span>
-                </div>
-              )}
-              {/* Active Channel Header (`>` to open settings) + Optional Official Model Sync */}
-              <div className="shrink-0 p-1.5 pb-1">
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    data-testid="model-picker-active-channel-header"
-                    aria-expanded={channelsPaneOpen}
-                    onClick={() => setChannelsPaneOpen((prev) => !prev)}
-                    title={channelsPaneOpen ? t("agent.modelPicker.collapseChannels") : t("agent.modelPicker.switchChannel")}
-                    className="flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[8px] border border-sp-line/60 bg-sp-surface-muted/80 px-2.5 text-left text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp"
-                  >
-                    <Box className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary stroke-[1.6]" />
-                    <span className="min-w-0 truncate">{channelDisplayName(activeGroup.channel)}</span>
-                    <span className="shrink-0 rounded-[4px] border border-sp-line/70 bg-sp-surface px-1.5 py-0.5 text-xs font-medium leading-none text-sp-text-muted">
-                      {channelAuthBadgeText(activeGroup.channel)}
-                    </span>
-                    <ChevronRight
-                      className={cn(
-                        "ml-auto h-3.5 w-3.5 shrink-0 text-sp-text-muted transition-transform duration-150",
-                        channelsPaneOpen && "rotate-180"
-                      )}
-                    />
-                  </button>
-                  {isOfficialChannelId(activeGroup.channel.id) && (
-                    <button
-                      type="button"
-                      data-testid="model-picker-sync-official-btn"
-                      aria-label={t("agent.modelPicker.syncOfficialTitle")}
-                      title={t("agent.modelPicker.syncOfficialTitle")}
-                      disabled={syncingOfficial}
-                      onClick={() => void handleSyncOfficialModels()}
-                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[8px] border border-sp-line/60 bg-sp-surface-muted/80 px-2 text-xs font-medium text-sp-text-secondary transition-colors duration-fast ease-sp hover:bg-sp-hover hover:text-sp-text disabled:cursor-not-allowed disabled:opacity-60 outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
-                    >
-                      <RefreshCw
-                        className={cn(
-                          "h-3.5 w-3.5 shrink-0 stroke-[1.6]",
-                          syncingOfficial && "animate-spin"
-                        )}
-                      />
-                      <span>{syncingOfficial ? t("agent.modelPicker.syncing") : t("agent.modelPicker.sync")}</span>
-                    </button>
-                  )}
-                </div>
-                {officialSyncStatus && (
-                  <p
-                    data-testid="model-picker-sync-status"
-                    role={officialSyncStatus.kind === "err" ? "alert" : "status"}
-                    className={cn(
-                      "px-1 pt-1 text-xs leading-tight",
-                      officialSyncStatus.kind === "err"
-                        ? "text-sp-text"
-                        : "text-sp-text-secondary"
-                    )}
-                  >
-                    {officialSyncStatus.text}
-                  </p>
-                )}
-              </div>
-
-              {/* Search Bar */}
-              <div className="flex shrink-0 items-center gap-2 border-b border-sp-divider px-3 py-2">
-                <span className="shrink-0 text-xs text-sp-text-muted">{t("agent.modelPicker.modelLabel")}</span>
-                <Search className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={modelSearch}
-                  onChange={(e) => setModelSearch(e.target.value)}
-                  placeholder={t("agent.modelPicker.searchPlaceholder")}
-                  aria-label={t("agent.modelPicker.searchAria")}
-                  data-testid="model-picker-search-input"
-                  className="min-w-0 flex-1 bg-transparent text-xs text-sp-text placeholder:text-sp-text-muted outline-none"
-                />
-                {modelSearch && (
-                  <button
-                    type="button"
-                    aria-label={t("agent.modelPicker.clearSearchAria")}
-                    onClick={() => setModelSearch("")}
-                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-sp-text-muted hover:text-sp-text cursor-pointer"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-
-              {/* Scrollable Model List */}
-              <div
-                data-testid="model-picker-models-list"
-                className="min-h-0 max-h-[260px] shrink overflow-y-auto p-1.5 space-y-0.5"
-              >
-                {filteredModels.length === 0 ? (
-                  <EmptyState
-                    kind="no-results"
-                    size="menu"
-                    title={
-                      modelSearch.trim()
-                        ? t("agent.modelPicker.noMatchQuery", { query: modelSearch.trim() })
-                        : t("agent.modelPicker.noMatch")
-                    }
-                    className="py-6"
-                  />
-                ) : (
-                  filteredModels.map((model) => {
-                    const modelActive =
-                      displaySelection?.channel_id === activeGroup.channel.id &&
-                      displaySelection?.model_id === model.id;
-                    const preservedLevel =
-                      modelActive &&
-                      selection?.reasoning_level &&
-                      model.reasoning_levels?.some((l) => l.level === selection.reasoning_level)
-                        ? selection.reasoning_level
-                        : null;
-                    const modelSelection = buildModelSelection(
-                      enabledChannels,
-                      activeGroup.channel.id,
-                      model.id,
-                      preservedLevel
-                    );
-                    const activateModel = () => {
-                      choose(modelSelection, true);
-                    };
-                    const modelDisplayName = model.id;
-                    return (
-                      <div
-                        key={model.id}
-                        role="menuitemradio"
-                        aria-checked={modelActive}
-                        data-testid={`model-picker-model-${model.id}`}
-                        tabIndex={0}
-                        onClick={activateModel}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
-                            activateModel();
-                          }
-                        }}
-                        className={cn(
-                          "flex h-8 cursor-pointer items-center gap-2 rounded-[7px] px-2.5 text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
-                          modelActive && "bg-sp-selected font-medium"
-                        )}
-                      >
-                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                          <span className="min-w-0 truncate" title={model.id}>
-                            {modelDisplayName}
-                          </span>
-                          {isOfficialChannelId(activeGroup.channel.id) && model.is_free === true && (
-                            <span
-                              data-testid={`model-picker-free-badge-${model.id}`}
-                              className="eo-settings-badge eo-settings-badge-free shrink-0"
-                            >
-                              Free
-                            </span>
-                          )}
-                        </span>
-                        {modelActive && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {/* Bottom Reasoning Intensity Slider */}
-              {sliderTargetModel && (
-                <ReasoningIntensitySlider
-                  modelDisplayName={sliderTargetModel.id}
-                  levels={sliderTargetModel.reasoning_levels ?? []}
-                  activeLevel={activeSliderLevel}
-                  onSelectLevel={(level) =>
-                    handleSelectReasoningLevel(activeGroup.channel.id, sliderTargetModel, level)
+                      : undefined
                   }
-                  onCycle={handleCycleReasoningLevel}
+                  className="py-4"
                 />
-              )}
-            </div>
-          )}
-
-          {/* First-class empty state for a guest catalog with zero free models. */}
-          {!activeGroup && guestFreeCatalogEmpty && (
-            <div
-              data-testid="model-picker-empty-free-catalog"
-              className="flex w-[292px] flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay p-4"
-            >
-              <EmptyState
-                kind="no-access"
-                size="page"
-                title={t("agent.modelPicker.emptyFreeCatalogTitle")}
-                description={t("agent.modelPicker.emptyFreeCatalogDesc")}
-                primaryAction={{
-                  label: t("agent.modelPicker.emptyFreeCatalogSettings"),
-                  onClick: () => {
-                    close();
-                    onGoSettings?.();
-                  },
-                }}
-              />
-            </div>
-          )}
-        </div>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
   ) : null;
 
   return (
@@ -1232,16 +1617,6 @@ export function AgentModelPicker({
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={handleToggleOpen}
-        onMouseEnter={handleTriggerEnter}
-        onMouseLeave={() => {
-          hoverArmedRef.current = false;
-          cancelHoverOpen();
-        }}
-        onFocus={handleTriggerEnter}
-        onBlur={() => {
-          hoverArmedRef.current = false;
-          cancelHoverOpen();
-        }}
         className={cn(
           "flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-[6px] px-2 text-[12.5px] text-[#71717a] transition-colors hover:bg-[#f4f4f5] hover:text-[#18181b] cursor-pointer outline-none dark:text-[#a1a1aa] dark:hover:bg-[#27272a] dark:hover:text-white",
           open && "bg-[#f4f4f5] text-[#18181b] dark:bg-[#27272a] dark:text-white",

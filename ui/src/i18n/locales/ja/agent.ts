@@ -823,6 +823,7 @@ export const agent: Messages["agent"] = {
     manageModels: "モデルを管理",
     collapseChannels: "チャネル一覧を閉じる",
     switchChannel: "モデルチャネルを切替",
+    backToModels: "戻る",
     syncOfficialTitle: "最新の公式モデルを同期",
     syncing: "同期中",
     sync: "同期",
